@@ -30,7 +30,7 @@ const EXPLORE_MENU = {
       label: "Quickstart",
       title: "Create and run your first Solana project",
       ctaText: "Read the quickstart",
-      ctaHref: "/docs/intro/quick-start",
+      ctaHref: "/developers/docs/quickstart",
     },
     business: {
       label: "Enterprise",
@@ -52,12 +52,12 @@ const EXPLORE_MENU = {
   },
   links: {
     builder: [
-      { title: "Docs", href: "/docs" },
+      { title: "Docs", href: "/developers/docs" },
       { title: "Cookbook", href: "/developers/cookbook" },
       { title: "Templates", href: "/developers/templates" },
       { title: "Developer hub", href: "/developers" },
       { title: "Chain migration", href: "/developers/migrate-to-solana" },
-      { title: "RPC docs", href: "/docs/rpc" },
+      { title: "RPC docs", href: "/developers/docs/rpc" },
     ],
     business: [
       { title: "Stablecoins", href: "/solutions/stablecoins" },

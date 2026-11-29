@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { getPathnameWithoutLocale } from "@workspace/i18n/pathname";
 import { config, isProxiedPath } from "@@/src/middleware";
 
 describe("Cross-app middleware routing", () => {
@@ -14,6 +15,15 @@ describe("Cross-app middleware routing", () => {
     expect(isProxiedPath("/builder/faq")).toBe(true);
     expect(appRouteMatcher.test("/builder")).toBe(false);
     expect(appRouteMatcher.test("/uk/builder")).toBe(true);
+  });
+
+  it("bypasses the main app middleware for docs-app developer docs", () => {
+    expect(isProxiedPath(getPathnameWithoutLocale("/developers/docs/x"))).toBe(
+      true,
+    );
+    expect(
+      isProxiedPath(getPathnameWithoutLocale("/ja/developers/docs/x")),
+    ).toBe(true);
   });
 
   it("keeps Learn routes in the main app", () => {
