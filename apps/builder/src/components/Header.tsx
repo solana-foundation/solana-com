@@ -46,7 +46,7 @@ export async function Header({ locale }: { locale: string }) {
         <CtaLink
           href={links.register}
           pendingLabel={t("cta.pending")}
-          className="h-10 bg-bldr-purple px-4 text-[14px] leading-none tracking-[-0.4px] text-surface"
+          className="h-10 bg-bldr-orange px-4 text-[14px] leading-none tracking-[-0.4px] text-surface"
           hoverClassName="hover:bg-[rgb(var(--bldr-btn-hover))]"
         >
           {t("cta.register")}

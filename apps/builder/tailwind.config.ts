@@ -34,6 +34,7 @@ const config: Config = {
         ink: "rgb(var(--bldr-fg) / <alpha-value>)",
         bldr: {
           purple: "#7745FF",
+          orange: "#FF6A2B",
         },
       },
       maxWidth: {
