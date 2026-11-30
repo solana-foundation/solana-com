@@ -2,6 +2,27 @@ import { createMiddleware, routing } from "@workspace/i18n/middleware";
 import { NextRequest, NextResponse } from "next/server";
 import { locales } from "@workspace/i18n/config";
 import { getPathnameWithoutLocale } from "@workspace/i18n/pathname";
+import { prefersAgentsMarkdown } from "@/lib/agents-content-negotiation";
+
+function withAgentsDiscovery(response: Response, markdown = false) {
+  const vary = response.headers.get("Vary");
+  if (
+    !vary?.split(",").some((value) => value.trim().toLowerCase() === "accept")
+  ) {
+    response.headers.set("Vary", vary ? `${vary}, Accept` : "Accept");
+  }
+  response.headers.append(
+    "Link",
+    '<https://solana.com/agents.md>; rel="alternate"; type="text/markdown"; hreflang="en"',
+  );
+  if (markdown) {
+    response.headers.append(
+      "Link",
+      '<https://solana.com/agents>; rel="canonical"',
+    );
+  }
+  return response;
+}
 
 // The main web app uses routing with locale detection enabled
 // and doesn't need preserveProxiedLocaleCookie since it's the source of truth
@@ -109,10 +130,20 @@ export default async function middleware(req: NextRequest) {
   const wantsMarkdown = acceptHeader.includes("text/markdown");
 
   // /agents has a Markdown twin at /agents.md (English only).
-  if (wantsMarkdown && normalizedPath === "/agents") {
-    const url = req.nextUrl.clone();
-    url.pathname = "/agents.md";
-    return NextResponse.rewrite(url);
+  if (normalizedPath === "/agents" || normalizedPath === "/agents.md") {
+    if (
+      normalizedPath === "/agents.md" ||
+      prefersAgentsMarkdown(acceptHeader)
+    ) {
+      const url = new URL(req.url);
+      url.pathname = "/agents.md";
+      const response =
+        pathname === "/agents.md"
+          ? NextResponse.next()
+          : NextResponse.rewrite(url);
+      return withAgentsDiscovery(response, true);
+    }
+    return withAgentsDiscovery(await handleI18nRouting(req));
   }
 
   if (
@@ -153,6 +184,8 @@ export const config = {
   matcher: [
     "/SKILL.md",
     "/skill.md",
+    "/agents.md",
+    "/:locale/agents.md",
     "/learn/:path*.md",
     "/:locale/learn/:path*.md",
     "/((?!api|opengraph|_next|_vercel|accelerate|breakpoint|changelog|docs|news(?!letter)|reports|podcasts|upgrade|upgrades|media-assets|templates-assets|.*\\..*).*)",

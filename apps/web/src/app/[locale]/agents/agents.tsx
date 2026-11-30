@@ -14,6 +14,7 @@ import { Divider } from "@/components/solutions/divider.v2";
 import type { NewsItem } from "@/components/solutions/latest-news.v2";
 import {
   CLOSING_LINKS,
+  AGENTS_MARKDOWN_PATH,
   MORE_LINKS,
   PATHS,
   TRUST_ITEMS,
@@ -343,6 +344,14 @@ export async function AgentsPage({
               >
                 {t("hero.body")}
               </p>
+              <a
+                href={AGENTS_MARKDOWN_PATH}
+                hrefLang="en"
+                type="text/markdown"
+                className={`mt-4 inline-flex rounded-sm text-sm text-nd-mid-em-text underline underline-offset-4 hover:text-white ${focusRing}`}
+              >
+                {t("hero.markdown")}
+              </a>
               <div className="mt-8">
                 <PathTablist />
               </div>
