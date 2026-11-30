@@ -19,12 +19,14 @@ export function Tabs({
   selected: controlledSelected,
   onSelect,
   tablistClassName = "",
+  variant = "pill",
 }: {
   label: string;
   items: { name: ReactNode; key?: string; content: ReactNode }[];
   selected?: number;
   onSelect?: (index: number) => void;
   tablistClassName?: string;
+  variant?: "pill" | "underline";
 }) {
   const [uncontrolledSelected, setUncontrolledSelected] = useState(0);
   const selected = controlledSelected ?? uncontrolledSelected;
@@ -71,7 +73,11 @@ export function Tabs({
       <div
         role="tablist"
         aria-label={label}
-        className={`inline-flex max-w-full gap-2 overflow-x-auto font-sans ${tablistClassName}`}
+        className={
+          variant === "underline"
+            ? `flex max-w-full gap-6 overflow-x-auto border-b border-nd-border-light font-sans ${tablistClassName}`
+            : `inline-flex max-w-full gap-2 overflow-x-auto font-sans ${tablistClassName}`
+        }
       >
         {items.map((item, index) => (
           <button
@@ -87,7 +93,11 @@ export function Tabs({
             tabIndex={selected === index ? 0 : -1}
             onClick={() => select(index)}
             onKeyDown={(event) => onKeyDown(event, index)}
-            className={`h-10 shrink-0 whitespace-nowrap rounded-full px-4 text-base leading-[22px] tracking-[-0.16px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#14F195] ${selected === index ? "!bg-white text-black hover:!bg-[#ececec]" : "!bg-white/[0.08] text-white hover:!bg-white/[0.12]"}`}
+            className={
+              variant === "underline"
+                ? `-mb-px shrink-0 whitespace-nowrap border-b-2 !bg-transparent pb-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#14F195] ${selected === index ? "border-nd-highlight-green text-white" : "border-transparent text-nd-mid-em-text hover:text-white"}`
+                : `h-10 shrink-0 whitespace-nowrap rounded-full px-4 text-base leading-[22px] tracking-[-0.16px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#14F195] ${selected === index ? "!bg-white text-black hover:!bg-[#ececec]" : "!bg-white/[0.08] text-white hover:!bg-white/[0.12]"}`
+            }
           >
             {item.name}
           </button>

@@ -52,7 +52,7 @@ export const PAID_FLOW: readonly FlowStage[] = [
 ];
 export const FREE_FLOW: readonly FlowStage[] = ["request", "success"];
 
-/** Stage colours for the scene, its HTML overlay, and the no-WebGL fallback. */
+/** Stage colours for the scene and its HTML overlay. */
 export const STAGE_COLORS: Record<FlowStage, string> = {
   request: "#ffffff",
   challenge: "#ffb547",

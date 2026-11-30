@@ -3,6 +3,7 @@ import { getTranslations } from "@workspace/i18n/server";
 import { Accordion as LandingAccordion } from "@workspace/ui/landing";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
+import { Badge } from "@/component-library/badge";
 import { Divider } from "@/components/solutions/divider.v2";
 import type { NewsItem } from "@/components/solutions/latest-news.v2";
 import {
@@ -21,21 +22,21 @@ import {
   FlowVisual,
   LatestNews,
   PageSelectionColor,
-  PathTabs,
+  PathPanels,
+  PathTablist,
   PromptCards,
   TrackedCopyCommand,
   TrackedLink,
 } from "./interactions";
 
 const container = "mx-auto w-full max-w-[1440px] px-5 md:px-8 xl:px-10";
-const sectionSpacing = "py-16 md:py-24 xl:py-32";
-const eyebrow =
-  "m-0 font-brand-mono text-xs uppercase tracking-[0.2em] text-nd-highlight-green";
+const sectionSpacing = "py-14 md:py-20 xl:py-24";
+/** Eyebrows use the design-system badge as a full pill. */
+const eyebrow = "rounded-full px-2.5";
 const muted = "text-nd-mid-em-text";
-const card = "rounded-2xl border border-nd-border-light bg-white/[0.03]";
 const focusRing =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-nd-highlight-green";
-const buttonBase = `inline-flex items-center gap-2 rounded-full px-5 py-3 text-base font-medium tracking-[-0.16px] no-underline transition-colors md:text-lg ${focusRing}`;
+const buttonBase = `inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-medium tracking-[-0.01em] no-underline transition-colors md:text-base ${focusRing}`;
 const buttonVariants = {
   primary: `${buttonBase} bg-white text-black hover:bg-white/90 hover:text-black`,
   secondary: `${buttonBase} border border-nd-border-prominent text-white hover:border-nd-border-hovered hover:text-white`,
@@ -60,17 +61,21 @@ function SectionHeader({
   body?: string;
 }) {
   return (
-    <header className="mb-10 max-w-3xl md:mb-14">
-      {eyebrowText && <p className={`${eyebrow} mb-4`}>{eyebrowText}</p>}
+    <header className="mb-8 max-w-2xl md:mb-10">
+      {eyebrowText && (
+        <div className="mb-4">
+          <Badge className={eyebrow} title={eyebrowText} />
+        </div>
+      )}
       <h2
         id={id}
-        className="m-0 font-brand text-[32px] font-medium leading-[1.15] tracking-[-0.04em] text-white md:text-5xl"
+        className="m-0 font-brand text-[30px] font-medium leading-[1.15] tracking-[-0.035em] text-white md:text-4xl xl:text-[44px]"
       >
         {headline}
       </h2>
       {body && (
         <p
-          className={`mb-0 mt-5 text-base leading-relaxed md:text-xl ${muted}`}
+          className={`mb-0 mt-4 text-base leading-relaxed md:text-lg ${muted}`}
         >
           {body}
         </p>
@@ -118,7 +123,7 @@ function OfferingAction({ offering, t }: { offering: Offering; t: T }) {
             className={buttonVariants.secondary}
           >
             {label}
-            <LinkIcon href={href} className="!size-5" />
+            <LinkIcon href={href} className="!size-4" />
           </TrackedLink>
         </div>
       );
@@ -126,61 +131,116 @@ function OfferingAction({ offering, t }: { offering: Offering; t: T }) {
   }
 }
 
-function PathPanel({ path, t }: { path: AgentPath; t: T }) {
+function OfferingLinks({ offering, t }: { offering: Offering; t: T }) {
+  if (!offering.links) return null;
   return (
-    <div className="flex flex-col gap-6 pt-4">
-      <p className="m-0 max-w-2xl text-lg leading-relaxed text-white md:text-xl">
+    <ul
+      aria-label={t("offering.links")}
+      className="m-0 flex list-none flex-wrap gap-x-5 gap-y-2 p-0"
+    >
+      {offering.links.map(({ id, href }) => (
+        <li key={id}>
+          <TrackedLink
+            href={href}
+            contentId={`${offering.id}_${id}`}
+            className={`group inline-flex items-center gap-1 rounded-sm text-xs text-nd-mid-em-text no-underline transition-colors hover:text-white md:text-sm ${focusRing}`}
+          >
+            {t(`offerings.${offering.id}.links.${id}`)}
+            <LinkIcon
+              href={href}
+              className="!size-3.5 shrink-0 text-nd-mid-em-text transition-colors group-hover:text-nd-highlight-green"
+            />
+          </TrackedLink>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function OfferingCell({ offering, t }: { offering: Offering; t: T }) {
+  return (
+    <article
+      id={`agents-${offering.id}`}
+      aria-labelledby={`agents-${offering.id}-title`}
+      className="flex min-w-0 scroll-mt-28 flex-col gap-4 bg-nd-bg p-6 md:p-8"
+    >
+      <h3
+        id={`agents-${offering.id}-title`}
+        className="m-0 font-brand text-xl font-medium tracking-[-0.025em] text-white md:text-2xl"
+      >
+        {t(`offerings.${offering.id}.title`)}
+      </h3>
+      <p className={`m-0 text-sm leading-relaxed md:text-base ${muted}`}>
+        {t(`offerings.${offering.id}.body`)}
+      </p>
+      <OfferingAction offering={offering} t={t} />
+      <div className="mt-auto flex flex-col gap-3 pt-2">
+        <p className="m-0 text-sm leading-relaxed text-white/85">
+          <span className="text-nd-mid-em-text">{t("offering.result")}: </span>
+          {t(`offerings.${offering.id}.result`)}
+        </p>
+        <OfferingLinks offering={offering} t={t} />
+      </div>
+    </article>
+  );
+}
+
+function PathPanel({ path, t }: { path: AgentPath; t: T }) {
+  const isPayPath = path.id === "pay";
+  const featured = isPayPath ? path.offerings[0] : null;
+  const gridOfferings = isPayPath ? path.offerings.slice(1) : path.offerings;
+
+  return (
+    <div className="flex flex-col gap-4">
+      <p className="m-0 max-w-2xl text-base leading-relaxed text-white/90 md:text-lg">
         {t(`paths.${path.id}.summary`)}
       </p>
-      <div className="grid gap-4 md:grid-cols-2">
-        {path.offerings.map((offering, index) => (
-          <article
-            key={offering.id}
-            id={`agents-${offering.id}`}
-            aria-labelledby={`agents-${offering.id}-title`}
-            className={`${card} flex min-w-0 scroll-mt-28 flex-col gap-4 p-5 md:p-6 ${index === 0 ? "md:col-span-2" : ""}`}
-          >
+
+      {featured && (
+        <article
+          id={`agents-${featured.id}`}
+          aria-labelledby={`agents-${featured.id}-title`}
+          className="grid min-w-0 scroll-mt-28 gap-8 rounded-2xl border border-nd-border-light bg-white/[0.02] p-6 md:p-8 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] lg:gap-12 xl:p-10"
+        >
+          <div className="flex min-w-0 flex-col gap-4">
             <h3
-              id={`agents-${offering.id}-title`}
-              className="m-0 font-brand text-2xl font-medium tracking-[-0.03em] text-white"
+              id={`agents-${featured.id}-title`}
+              className="m-0 font-brand text-2xl font-medium tracking-[-0.03em] text-white md:text-3xl"
             >
-              {t(`offerings.${offering.id}.title`)}
+              {t(`offerings.${featured.id}.title`)}
             </h3>
             <p className={`m-0 text-base leading-relaxed ${muted}`}>
-              {t(`offerings.${offering.id}.body`)}
+              {t(`offerings.${featured.id}.body`)}
             </p>
-            <OfferingAction offering={offering} t={t} />
-            <p className="m-0 mt-auto border-t border-nd-border-light pt-4 text-sm leading-relaxed text-white md:text-base">
-              <span className="mb-1 block font-brand-mono text-[11px] uppercase tracking-[0.12em] text-nd-highlight-green md:text-xs">
-                {t("offering.result")}
-              </span>
-              {t(`offerings.${offering.id}.result`)}
-            </p>
-            {offering.links && (
-              <ul
-                aria-label={t("offering.links")}
-                className="m-0 flex list-none flex-wrap gap-x-5 gap-y-2 p-0"
-              >
-                {offering.links.map(({ id, href }) => (
-                  <li key={id}>
-                    <TrackedLink
-                      href={href}
-                      contentId={`${offering.id}_${id}`}
-                      className={`group inline-flex items-center gap-1 rounded-sm text-sm text-white no-underline transition-colors hover:text-nd-highlight-green ${focusRing}`}
-                    >
-                      {t(`offerings.${offering.id}.links.${id}`)}
-                      <LinkIcon
-                        href={href}
-                        className="!size-4 shrink-0 text-nd-highlight-green"
-                      />
-                    </TrackedLink>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </article>
-        ))}
-      </div>
+            <div className="mt-auto flex flex-col gap-3 pt-4">
+              <p className="m-0 text-sm leading-relaxed text-white/85 md:text-base">
+                <span className="text-nd-mid-em-text">
+                  {t("offering.result")}:{" "}
+                </span>
+                {t(`offerings.${featured.id}.result`)}
+              </p>
+              <OfferingLinks offering={featured} t={t} />
+            </div>
+          </div>
+          <div className="min-w-0">
+            <OfferingAction offering={featured} t={t} />
+          </div>
+        </article>
+      )}
+
+      {gridOfferings.length > 0 && (
+        <div
+          className={`grid gap-px overflow-hidden rounded-2xl border border-nd-border-light bg-nd-border-light ${
+            gridOfferings.length === 2
+              ? "md:grid-cols-2"
+              : "md:grid-cols-2 xl:grid-cols-3"
+          }`}
+        >
+          {gridOfferings.map((offering) => (
+            <OfferingCell key={offering.id} offering={offering} t={t} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -207,57 +267,54 @@ export async function AgentsPage({
     <main className="overflow-x-clip bg-nd-bg font-brand text-white">
       <PageSelectionColor />
       <AgentsStateProvider>
-        {/* Hero, paths, and prompts share one sticky scene on desktop. */}
+        {/* Hero + interactive path workspace */}
         <section
           aria-labelledby="agents-hero"
-          className={`${container} grid gap-10 pb-16 pt-16 md:pb-24 md:pt-24 xl:grid-cols-[minmax(0,1fr)_minmax(0,0.8fr)] xl:gap-x-16 xl:gap-y-12 xl:pb-32 xl:pt-32`}
+          className={`${container} pb-14 pt-12 md:pb-20 md:pt-16 xl:pb-24 xl:pt-20`}
         >
-          <header className="order-1 min-w-0 xl:order-none xl:col-start-1 xl:row-start-1">
-            <p className={`${eyebrow} mb-6`}>{t("hero.eyebrow")}</p>
-            <h1
-              id="agents-hero"
-              className="m-0 max-w-4xl font-brand text-5xl font-medium leading-[1.05] tracking-[-0.05em] text-white md:text-7xl"
-            >
-              {t("hero.headline")}
-            </h1>
-            <p
-              className={`mb-0 mt-6 max-w-2xl text-lg leading-relaxed md:mt-8 md:text-xl ${muted}`}
-            >
-              {t("hero.body")}
-            </p>
-          </header>
+          <div className="grid gap-10 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] xl:items-center xl:gap-16">
+            <header className="min-w-0">
+              <div className="mb-5">
+                <Badge className={eyebrow} title={t("hero.eyebrow")} />
+              </div>
+              <h1
+                id="agents-hero"
+                className="m-0 max-w-2xl font-brand text-4xl font-medium leading-[1.05] tracking-[-0.045em] text-white sm:text-5xl xl:text-[64px]"
+              >
+                {t("hero.headline")}
+              </h1>
+              <p
+                className={`mb-0 mt-5 max-w-xl text-base leading-relaxed md:text-lg ${muted}`}
+              >
+                {t("hero.body")}
+              </p>
+              <div className="mt-8">
+                <PathTablist />
+              </div>
+            </header>
 
-          <div className="order-3 min-w-0 xl:order-none xl:col-start-2 xl:row-span-3 xl:row-start-1">
-            <div className="xl:sticky xl:top-28 xl:h-[min(720px,calc(100vh-9rem))]">
+            <div className="min-w-0">
               <FlowVisual />
             </div>
           </div>
 
-          <div className="order-2 min-w-0 xl:order-none xl:col-start-1 xl:row-start-2">
-            <PathTabs panels={panels} />
-          </div>
-
-          <div
-            className="order-4 min-w-0 pt-6 xl:order-none xl:col-start-1 xl:row-start-3 xl:pt-10"
-            aria-labelledby="agents-prompts"
-            role="region"
-          >
-            <p className={`${eyebrow} mb-4`}>{t("prompts.eyebrow")}</p>
-            <h2
-              id="agents-prompts"
-              className="m-0 font-brand text-[32px] font-medium leading-[1.15] tracking-[-0.04em] text-white md:text-5xl"
-            >
-              {t("prompts.headline")}
-            </h2>
-            <p
-              className={`mb-8 mt-5 max-w-2xl text-base leading-relaxed md:text-xl ${muted}`}
-            >
-              {t("prompts.body")}
-            </p>
-            <PromptCards />
+          <div className="mt-10 md:mt-12">
+            <PathPanels panels={panels} />
           </div>
         </section>
 
+        {/* Example prompts */}
+        <Section id="agents-prompts">
+          <SectionHeader
+            id="agents-prompts"
+            eyebrowText={t("prompts.eyebrow")}
+            headline={t("prompts.headline")}
+            body={t("prompts.body")}
+          />
+          <PromptCards />
+        </Section>
+
+        {/* Control & trust rules */}
         <Section id="agents-trust">
           <SectionHeader
             id="agents-trust"
@@ -265,16 +322,21 @@ export async function AgentsPage({
             headline={t("trust.headline")}
             body={t("trust.body")}
           />
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-            {TRUST_ITEMS.map((id) => (
+          <div className="grid gap-8 md:grid-cols-2 xl:grid-cols-4">
+            {TRUST_ITEMS.map((id, index) => (
               <article
                 key={id}
-                className={`${card} flex flex-col gap-4 p-6 md:p-8`}
+                className="flex flex-col gap-3 border-t border-nd-border-light pt-5"
               >
-                <h3 className="m-0 font-brand text-xl font-medium tracking-[-0.02em] text-white md:text-2xl">
+                <span className="font-brand-mono text-xs text-nd-mid-em-text">
+                  {String(index + 1).padStart(2, "0")}
+                </span>
+                <h3 className="m-0 font-brand text-lg font-medium tracking-[-0.02em] text-white md:text-xl">
                   {t(`trust.items.${id}.title`)}
                 </h3>
-                <p className={`m-0 text-base leading-relaxed ${muted}`}>
+                <p
+                  className={`m-0 text-sm leading-relaxed md:text-base ${muted}`}
+                >
                   {t(`trust.items.${id}.body`)}
                 </p>
               </article>
@@ -282,26 +344,56 @@ export async function AgentsPage({
           </div>
         </Section>
 
+        {/* FAQ */}
         <Divider />
-        <LandingAccordion
-          headline={t("faq.headline")}
-          accordions={faq.map(({ question, answer }) => ({
-            title: question,
-            body: answer,
-          }))}
-        />
+        <div className="mx-auto w-full max-w-[1440px] px-5 md:px-8 xl:px-10 [&>div>section]:max-w-none [&>div>section]:px-0 [&>div>section]:py-14 md:[&>div>section]:py-20 xl:[&>div>section]:py-24 [&>div>section]:sm:px-0 [&>div>section]:lg:px-0">
+          <LandingAccordion
+            headline={t("faq.headline")}
+            accordions={faq.map(({ question, answer }) => ({
+              title: question,
+              body: answer,
+            }))}
+          />
+        </div>
 
+        {/* News */}
         {news.length > 0 && <Divider />}
         <LatestNews title={t("news.title")} items={news} layout="compact" />
 
+        {/* Closing */}
         <Section id="agents-closing">
-          <div className="rounded-3xl border border-nd-border-light bg-[radial-gradient(ellipse_80%_120%_at_100%_0%,rgba(85,233,171,0.14),transparent_60%)] p-6 md:p-10 xl:p-16">
-            <SectionHeader
-              id="agents-closing"
-              headline={t("closing.headline")}
-              body={t("closing.body")}
-            />
-            <div className="flex flex-wrap gap-3">
+          <div className="flex flex-col gap-8 rounded-2xl border border-nd-border-light bg-white/[0.02] p-6 md:p-10 lg:flex-row lg:items-end lg:justify-between xl:p-12">
+            <div className="max-w-2xl">
+              <h2
+                id="agents-closing"
+                className="m-0 font-brand text-[30px] font-medium leading-[1.15] tracking-[-0.035em] text-white md:text-4xl"
+              >
+                {t("closing.headline")}
+              </h2>
+              <p
+                className={`mb-0 mt-4 text-base leading-relaxed md:text-lg ${muted}`}
+              >
+                {t("closing.body")}
+              </p>
+              <ul className="m-0 mt-6 flex list-none flex-wrap gap-x-6 gap-y-2 p-0">
+                {MORE_LINKS.map(({ id, href }) => (
+                  <li key={id}>
+                    <TrackedLink
+                      href={href}
+                      contentId={`more_${id}`}
+                      className={`group inline-flex items-center gap-1 rounded-sm text-sm text-nd-mid-em-text no-underline transition-colors hover:text-white ${focusRing}`}
+                    >
+                      {t(`closing.more.${id}`)}
+                      <LinkIcon
+                        href={href}
+                        className="!size-3.5 shrink-0 text-nd-mid-em-text transition-colors group-hover:text-nd-highlight-green"
+                      />
+                    </TrackedLink>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-3">
               {CLOSING_LINKS.map(({ id, href, variant }) => (
                 <TrackedLink
                   key={id}
@@ -310,27 +402,10 @@ export async function AgentsPage({
                   className={buttonVariants[variant]}
                 >
                   {t(`closing.links.${id}`)}
-                  <LinkIcon href={href} className="!size-5" />
+                  <LinkIcon href={href} className="!size-4" />
                 </TrackedLink>
               ))}
             </div>
-            <ul className="m-0 mt-8 flex list-none flex-wrap gap-x-6 gap-y-3 p-0">
-              {MORE_LINKS.map(({ id, href }) => (
-                <li key={id}>
-                  <TrackedLink
-                    href={href}
-                    contentId={`more_${id}`}
-                    className={`group inline-flex items-center gap-1 rounded-sm text-sm text-white no-underline transition-colors hover:text-nd-highlight-green md:text-base ${focusRing}`}
-                  >
-                    {t(`closing.more.${id}`)}
-                    <LinkIcon
-                      href={href}
-                      className="!size-4 shrink-0 text-nd-highlight-green"
-                    />
-                  </TrackedLink>
-                </li>
-              ))}
-            </ul>
           </div>
         </Section>
       </AgentsStateProvider>
