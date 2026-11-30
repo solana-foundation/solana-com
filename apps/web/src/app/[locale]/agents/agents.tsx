@@ -3,7 +3,6 @@ import { getTranslations } from "@workspace/i18n/server";
 import { Accordion as LandingAccordion } from "@workspace/ui/landing";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
-import { Badge } from "@/component-library/badge";
 import { Divider } from "@/components/solutions/divider.v2";
 import type { NewsItem } from "@/components/solutions/latest-news.v2";
 import {
@@ -31,7 +30,10 @@ import {
 
 const container = "mx-auto w-full max-w-[1440px] px-5 md:px-8 xl:px-10";
 const sectionSpacing = "py-14 md:py-20 xl:py-24";
-/** Eyebrow pills are colour coded, one design-system highlight per section. */
+/**
+ * Eyebrow pills are colour coded, one design-system highlight per section.
+ * They match the design-system badge in height and weight.
+ */
 const eyebrowTones = {
   green: "bg-nd-highlight-green/10 text-nd-highlight-green",
   lavendar: "bg-nd-highlight-lavendar/10 text-nd-highlight-lavendar",
@@ -41,15 +43,12 @@ type EyebrowTone = keyof typeof eyebrowTones;
 
 function Eyebrow({ tone, children }: { tone: EyebrowTone; children: string }) {
   return (
-    <Badge
-      className={`rounded-full px-2.5 ${eyebrowTones[tone]}`}
-      title={
-        <span className="inline-flex items-center gap-2">
-          <span aria-hidden className="size-1.5 bg-current" />
-          {children}
-        </span>
-      }
-    />
+    <p
+      className={`m-0 inline-flex h-7 items-center gap-2 rounded-full px-3 text-sm font-medium leading-none md:h-8 md:px-3.5 ${eyebrowTones[tone]}`}
+    >
+      <span aria-hidden className="size-1.5 shrink-0 bg-current" />
+      {children}
+    </p>
   );
 }
 const muted = "text-nd-mid-em-text";
