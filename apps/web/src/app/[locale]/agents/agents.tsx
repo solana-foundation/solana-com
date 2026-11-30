@@ -31,8 +31,27 @@ import {
 
 const container = "mx-auto w-full max-w-[1440px] px-5 md:px-8 xl:px-10";
 const sectionSpacing = "py-14 md:py-20 xl:py-24";
-/** Eyebrows use the design-system badge as a full pill. */
-const eyebrow = "rounded-full px-2.5";
+/** Eyebrow pills are colour coded, one design-system highlight per section. */
+const eyebrowTones = {
+  green: "bg-nd-highlight-green/10 text-nd-highlight-green",
+  lavendar: "bg-nd-highlight-lavendar/10 text-nd-highlight-lavendar",
+  gold: "bg-nd-highlight-gold/10 text-nd-highlight-gold",
+} as const;
+type EyebrowTone = keyof typeof eyebrowTones;
+
+function Eyebrow({ tone, children }: { tone: EyebrowTone; children: string }) {
+  return (
+    <Badge
+      className={`rounded-full px-2.5 ${eyebrowTones[tone]}`}
+      title={
+        <span className="inline-flex items-center gap-2">
+          <span aria-hidden className="size-1.5 bg-current" />
+          {children}
+        </span>
+      }
+    />
+  );
+}
 const muted = "text-nd-mid-em-text";
 const focusRing =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-nd-highlight-green";
@@ -52,11 +71,13 @@ function LinkIcon({ href, className }: { href: string; className: string }) {
 function SectionHeader({
   id,
   eyebrowText,
+  eyebrowTone = "green",
   headline,
   body,
 }: {
   id: string;
   eyebrowText?: string;
+  eyebrowTone?: EyebrowTone;
   headline: string;
   body?: string;
 }) {
@@ -64,7 +85,7 @@ function SectionHeader({
     <header className="mb-8 max-w-2xl md:mb-10">
       {eyebrowText && (
         <div className="mb-4">
-          <Badge className={eyebrow} title={eyebrowText} />
+          <Eyebrow tone={eyebrowTone}>{eyebrowText}</Eyebrow>
         </div>
       )}
       <h2
@@ -275,7 +296,7 @@ export async function AgentsPage({
           <div className="grid gap-10 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] xl:items-center xl:gap-16">
             <header className="min-w-0">
               <div className="mb-5">
-                <Badge className={eyebrow} title={t("hero.eyebrow")} />
+                <Eyebrow tone="green">{t("hero.eyebrow")}</Eyebrow>
               </div>
               <h1
                 id="agents-hero"
@@ -308,6 +329,7 @@ export async function AgentsPage({
           <SectionHeader
             id="agents-prompts"
             eyebrowText={t("prompts.eyebrow")}
+            eyebrowTone="lavendar"
             headline={t("prompts.headline")}
             body={t("prompts.body")}
           />
@@ -319,6 +341,7 @@ export async function AgentsPage({
           <SectionHeader
             id="agents-trust"
             eyebrowText={t("trust.eyebrow")}
+            eyebrowTone="gold"
             headline={t("trust.headline")}
             body={t("trust.body")}
           />
