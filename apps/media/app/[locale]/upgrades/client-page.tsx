@@ -45,7 +45,7 @@ function FilterPillButton({
       aria-pressed={active}
       onClick={onClick}
       className={cn(
-        "rounded-lg border font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
+        "cursor-pointer rounded-lg border font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
         size === "md" ? "px-4 py-2.5 text-sm" : "px-3 py-1.5 text-[13px]",
         active
           ? "border-[#14F195] bg-[#14F195] text-black"
@@ -91,50 +91,45 @@ function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
   );
 }
 
+/**
+ * Compact grid card. Each release already carries its own overview and client
+ * panels above the grid, so a card stays a short scannable summary: stage,
+ * title, two lines of description, and the key metric on one line.
+ */
 function UpgradeCard({ upgrade }: { upgrade: UpgradeListItem }) {
-  const t = useTranslations("upgrades.listing");
+  const metric = upgrade.metrics[0];
+  const summary = upgrade.subtitle || upgrade.description;
 
   return (
     <Link
       href={`/upgrades/${upgrade.slug}`}
-      className="group flex min-h-[320px] flex-col justify-between border border-white/10 bg-white/[0.03] p-6 transition-colors hover:border-white/25 hover:bg-white/[0.06] md:p-7"
+      className="group flex flex-col border border-white/10 bg-white/[0.03] p-4 transition-colors hover:border-white/25 hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
     >
-      <div>
-        <div className="mb-5 flex flex-wrap items-center gap-2">
-          <StageBadge stage={upgrade.stage} />
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <StageBadge stage={upgrade.stage} />
+        <ArrowUpRight
+          aria-hidden
+          className="size-4 flex-shrink-0 text-white/40 transition-[color,transform] group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-white"
+        />
+      </div>
+      <h3 className="m-0 text-[15px] font-semibold leading-snug group-hover:underline">
+        {upgrade.title}
+      </h3>
+      {summary && (
+        <p className="m-0 mt-1 line-clamp-2 text-[13px] leading-5 text-[#ABABBA]">
+          {summary}
+        </p>
+      )}
+      {metric && (
+        <div className="mt-auto flex items-baseline gap-2 pt-3">
+          <span className="flex-shrink-0 whitespace-nowrap text-sm font-semibold tabular-nums text-white">
+            {metric.value}
+          </span>
+          <span className="min-w-0 truncate text-xs text-white/50">
+            {metric.label}
+          </span>
         </div>
-        <h3 className="text-2xl font-semibold tracking-[-0.48px] md:text-3xl">
-          {upgrade.title}
-        </h3>
-        {(upgrade.subtitle || upgrade.description) && (
-          <p className="mt-4 line-clamp-3 text-base leading-7 text-[#ABABBA]">
-            {upgrade.subtitle || upgrade.description}
-          </p>
-        )}
-        {upgrade.metrics.length > 0 && (
-          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {upgrade.metrics.slice(0, 2).map((metric) => (
-              <div
-                key={`${upgrade.slug}-${metric.value}-${metric.label}`}
-                className="border border-white/10 bg-black/30 p-4"
-              >
-                <div className="text-2xl font-semibold text-white">
-                  {metric.value}
-                </div>
-                <div className="mt-1 text-xs leading-5 text-white/55">
-                  {metric.label}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-      <div className="mt-8 flex items-center justify-end gap-4 border-t border-white/10 pt-5">
-        <span className="inline-flex items-center gap-2 text-sm font-medium text-white">
-          {t("viewDetails")}
-          <ArrowUpRight className="size-4 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
-        </span>
-      </div>
+      )}
     </Link>
   );
 }
@@ -473,7 +468,7 @@ function CardsView({
           selectedClientVersion={selectedClientVersion}
         >
           {group.upgrades.length > 0 && (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 md:gap-6 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {group.upgrades.map((upgrade) => (
                 <UpgradeCard key={upgrade.slug} upgrade={upgrade} />
               ))}
@@ -506,7 +501,7 @@ function CompletedSection({
           type="button"
           aria-pressed={expandCompleted}
           onClick={onToggleExpand}
-          className="rounded-lg border border-white/15 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-white/70 transition-colors hover:border-white/40 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+          className="cursor-pointer rounded-lg border border-white/15 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-white/70 transition-colors hover:border-white/40 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
         >
           {expandCompleted ? t("collapseCompleted") : t("expandCompleted")}
         </button>
@@ -731,7 +726,7 @@ export default function UpgradesClientPage({
               aria-pressed={view === "table"}
               onClick={() => setView("table")}
               className={cn(
-                "rounded-md px-4 py-1.5 text-[13.5px] font-medium focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
+                "cursor-pointer rounded-md px-4 py-1.5 text-[13.5px] font-medium focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
                 view === "table" ? "bg-white text-black" : "text-white/70",
               )}
             >
@@ -742,7 +737,7 @@ export default function UpgradesClientPage({
               aria-pressed={view === "cards"}
               onClick={() => setView("cards")}
               className={cn(
-                "rounded-md px-4 py-1.5 text-[13.5px] font-medium focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
+                "cursor-pointer rounded-md px-4 py-1.5 text-[13.5px] font-medium focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
                 view === "cards" ? "bg-white text-black" : "text-white/70",
               )}
             >
@@ -825,7 +820,7 @@ export default function UpgradesClientPage({
                     const value = event.target.value;
                     setSelectedStage(isUpgradeStage(value) ? value : "all");
                   }}
-                  className="rounded-lg border border-white/15 bg-black px-3 py-1.5 text-[13px] font-medium text-white transition-colors hover:border-white/40 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+                  className="cursor-pointer rounded-lg border border-white/15 bg-black px-3 py-1.5 text-[13px] font-medium text-white transition-colors hover:border-white/40 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
                 >
                   <option value="all">{t("allStages")}</option>
                   {availableStages.map((stage) => (
@@ -850,7 +845,7 @@ export default function UpgradesClientPage({
             <button
               type="button"
               onClick={resetAllFilters}
-              className="rounded-md border border-white/15 px-3 py-1 text-xs font-medium text-white/80 transition-colors hover:border-[#14F195] hover:text-[#14F195] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+              className="cursor-pointer rounded-md border border-white/15 px-3 py-1 text-xs font-medium text-white/80 transition-colors hover:border-[#14F195] hover:text-[#14F195] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
             >
               {t("resetFilters")}
             </button>
@@ -864,7 +859,7 @@ export default function UpgradesClientPage({
           <button
             type="button"
             onClick={resetAllFilters}
-            className="mt-4 rounded-lg border border-[#14F195] bg-[#14F195]/10 px-4 py-2 text-sm font-medium text-[#14F195] transition-colors hover:bg-[#14F195] hover:text-black focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+            className="mt-4 cursor-pointer rounded-lg border border-[#14F195] bg-[#14F195]/10 px-4 py-2 text-sm font-medium text-[#14F195] transition-colors hover:bg-[#14F195] hover:text-black focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
           >
             {t("resetFilters")}
           </button>
