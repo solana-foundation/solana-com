@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useFormatter, useTranslations } from "next-intl";
 import { Link } from "@workspace/i18n/routing";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
+import { ChevronDown } from "@boxicons/react/ChevronDown";
 import { cn } from "@/lib/utils";
 import { isUpgradeStage, STAGE_BADGE_CLASSES } from "@/lib/upgrades/stage";
 import { SupportedClients } from "@/components/upgrades/supported-clients";
@@ -813,22 +814,28 @@ export default function UpgradesClientPage({
                 >
                   {t("upgradeStage")}
                 </label>
-                <select
-                  id="upgrades-stage-filter"
-                  value={selectedStage}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setSelectedStage(isUpgradeStage(value) ? value : "all");
-                  }}
-                  className="cursor-pointer rounded-lg border border-white/15 bg-black px-3 py-1.5 text-[13px] font-medium text-white transition-colors hover:border-white/40 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
-                >
-                  <option value="all">{t("allStages")}</option>
-                  {availableStages.map((stage) => (
-                    <option key={stage} value={stage}>
-                      {tStage(stage)}
-                    </option>
-                  ))}
-                </select>
+                <div className="relative">
+                  <select
+                    id="upgrades-stage-filter"
+                    value={selectedStage}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      setSelectedStage(isUpgradeStage(value) ? value : "all");
+                    }}
+                    className="w-full cursor-pointer appearance-none rounded-lg border border-white/15 bg-black py-1.5 ps-3 pe-9 text-[13px] font-medium text-white transition-colors hover:border-white/40 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+                  >
+                    <option value="all">{t("allStages")}</option>
+                    {availableStages.map((stage) => (
+                      <option key={stage} value={stage}>
+                        {tStage(stage)}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    aria-hidden="true"
+                    className="pointer-events-none absolute end-3 top-1/2 size-4 -translate-y-1/2 text-white/70"
+                  />
+                </div>
               </div>
             )}
           </div>
