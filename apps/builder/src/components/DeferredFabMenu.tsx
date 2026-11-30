@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
-import { INTRO_DONE_EVENT } from "./HeroIntro";
+import { INTRO_DONE_EVENT } from "./introEvents";
 
 // The Solana menu is the largest piece of script on the page and is not part
 // of the first screen, so it loads in its own chunk.
