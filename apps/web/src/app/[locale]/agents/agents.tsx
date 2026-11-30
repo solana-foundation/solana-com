@@ -3,8 +3,12 @@ import { getTranslations } from "@workspace/i18n/server";
 import { Accordion as LandingAccordion } from "@workspace/ui/landing";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
+import { Coins } from "@boxicons/react/Coins";
+import { Fingerprint } from "@boxicons/react/Fingerprint";
+import { Key } from "@boxicons/react/Key";
 import { Robot } from "@boxicons/react/Robot";
 import { Shield } from "@boxicons/react/Shield";
+import { Slider } from "@boxicons/react/Slider";
 import { Terminal } from "@boxicons/react/Terminal";
 import { Divider } from "@/components/solutions/divider.v2";
 import type { NewsItem } from "@/components/solutions/latest-news.v2";
@@ -64,6 +68,18 @@ function Eyebrow({ tone, children }: { tone: EyebrowTone; children: string }) {
     </p>
   );
 }
+const trustIcons = {
+  keys: Key,
+  approval: Fingerprint,
+  limits: Slider,
+  cost: Coins,
+} as const;
+
+function TrustIcon({ id }: { id: keyof typeof trustIcons }) {
+  const Icon = trustIcons[id];
+  return <Icon aria-hidden className="!size-6 text-nd-highlight-gold" />;
+}
+
 const muted = "text-nd-mid-em-text";
 const focusRing =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-nd-highlight-green";
@@ -358,14 +374,12 @@ export async function AgentsPage({
             body={t("trust.body")}
           />
           <div className="grid gap-8 md:grid-cols-2 xl:grid-cols-4">
-            {TRUST_ITEMS.map((id, index) => (
+            {TRUST_ITEMS.map((id) => (
               <article
                 key={id}
                 className="flex flex-col gap-3 border-t border-nd-border-light pt-5"
               >
-                <span className="font-brand-mono text-xs text-nd-mid-em-text">
-                  {String(index + 1).padStart(2, "0")}
-                </span>
+                <TrustIcon id={id} />
                 <h3 className="m-0 font-brand text-lg font-medium tracking-[-0.02em] text-white md:text-xl">
                   {t(`trust.items.${id}.title`)}
                 </h3>
