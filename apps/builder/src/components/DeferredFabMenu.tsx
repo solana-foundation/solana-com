@@ -10,8 +10,8 @@ const FabMenu = dynamic(() => import("./FabMenu").then((m) => m.FabMenu), {
   ssr: false,
 });
 
-/** Longest the menu waits for the intro before loading anyway. */
-const MAX_WAIT_MS = 6000;
+/** Allow the intro's 12s budget plus loading time before the fallback. */
+const MAX_WAIT_MS = 15000;
 
 /**
  * Mounts the Solana menu once the hero intro has played, so its script is not
