@@ -3,7 +3,7 @@
  *
  * - the script's own extraction (run in a VM) on hand-written inputs: page
  *   URL matching, cURL body, the method/slug rule, u64-safe re-indenting;
- * - corpus: every English RPC method page with a request example (53 HTTP
+ * - corpus: every English RPC method page with a request example (54 HTTP
  *   methods + 9 subscriptions) gets the panel, unsubscribe pages do not;
  *   translated pages are reported only.
  */
@@ -138,13 +138,16 @@ describe("RPC Try it corpus", () => {
     expect(scan.failures).toEqual([]);
   });
 
-  it("English has 62 panels: 53 HTTP + 9 subscriptions", () => {
-    expect(scan.counts.get("en http")).toBe(53);
+  it("English has 63 panels: 54 HTTP + 9 subscriptions", () => {
+    expect(scan.counts.get("en http")).toBe(54);
     expect(scan.counts.get("en ws")).toBe(9);
     const en = scan.pages.filter((p) =>
       p.startsWith("apps/docs/content/docs/en/"),
     );
     expect(en).toContain("apps/docs/content/docs/en/rpc/http/getbalance.mdx");
+    expect(en).toContain(
+      "apps/docs/content/docs/en/rpc/http/getvatactivesetrankmap.mdx",
+    );
     expect(en).toContain(
       "apps/docs/content/docs/en/rpc/http/sendtransaction.mdx",
     );
