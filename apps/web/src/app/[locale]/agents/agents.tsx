@@ -3,6 +3,9 @@ import { getTranslations } from "@workspace/i18n/server";
 import { Accordion as LandingAccordion } from "@workspace/ui/landing";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
+import { Robot } from "@boxicons/react/Robot";
+import { Shield } from "@boxicons/react/Shield";
+import { Terminal } from "@boxicons/react/Terminal";
 import { Divider } from "@/components/solutions/divider.v2";
 import type { NewsItem } from "@/components/solutions/latest-news.v2";
 import {
@@ -31,22 +34,32 @@ import {
 const container = "mx-auto w-full max-w-[1440px] px-5 md:px-8 xl:px-10";
 const sectionSpacing = "py-14 md:py-20 xl:py-24";
 /**
- * Eyebrow pills are colour coded, one design-system highlight per section.
- * They match the design-system badge in height and weight.
+ * Eyebrow pills are colour coded, one design-system highlight and icon per
+ * section. They match the design-system badge in height and weight.
  */
 const eyebrowTones = {
-  green: "bg-nd-highlight-green/10 text-nd-highlight-green",
-  lavendar: "bg-nd-highlight-lavendar/10 text-nd-highlight-lavendar",
-  gold: "bg-nd-highlight-gold/10 text-nd-highlight-gold",
+  agents: {
+    Icon: Robot,
+    className: "bg-nd-highlight-green/10 text-nd-highlight-green",
+  },
+  prompts: {
+    Icon: Terminal,
+    className: "bg-nd-highlight-lavendar/10 text-nd-highlight-lavendar",
+  },
+  control: {
+    Icon: Shield,
+    className: "bg-nd-highlight-gold/10 text-nd-highlight-gold",
+  },
 } as const;
 type EyebrowTone = keyof typeof eyebrowTones;
 
 function Eyebrow({ tone, children }: { tone: EyebrowTone; children: string }) {
+  const { Icon, className } = eyebrowTones[tone];
   return (
     <p
-      className={`m-0 inline-flex h-7 items-center gap-2 rounded-full px-3 text-sm font-medium leading-none md:h-8 md:px-3.5 ${eyebrowTones[tone]}`}
+      className={`m-0 inline-flex h-7 items-center gap-1.5 rounded-full pl-2.5 pr-3 text-sm font-medium leading-none md:h-8 md:pl-3 md:pr-3.5 ${className}`}
     >
-      <span aria-hidden className="size-1.5 shrink-0 bg-current" />
+      <Icon aria-hidden className="!size-4 shrink-0" />
       {children}
     </p>
   );
@@ -70,7 +83,7 @@ function LinkIcon({ href, className }: { href: string; className: string }) {
 function SectionHeader({
   id,
   eyebrowText,
-  eyebrowTone = "green",
+  eyebrowTone = "agents",
   headline,
   body,
 }: {
@@ -295,7 +308,7 @@ export async function AgentsPage({
           <div className="grid gap-10 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] xl:items-center xl:gap-16">
             <header className="min-w-0">
               <div className="mb-5">
-                <Eyebrow tone="green">{t("hero.eyebrow")}</Eyebrow>
+                <Eyebrow tone="agents">{t("hero.eyebrow")}</Eyebrow>
               </div>
               <h1
                 id="agents-hero"
@@ -328,7 +341,7 @@ export async function AgentsPage({
           <SectionHeader
             id="agents-prompts"
             eyebrowText={t("prompts.eyebrow")}
-            eyebrowTone="lavendar"
+            eyebrowTone="prompts"
             headline={t("prompts.headline")}
             body={t("prompts.body")}
           />
@@ -340,7 +353,7 @@ export async function AgentsPage({
           <SectionHeader
             id="agents-trust"
             eyebrowText={t("trust.eyebrow")}
-            eyebrowTone="gold"
+            eyebrowTone="control"
             headline={t("trust.headline")}
             body={t("trust.body")}
           />
