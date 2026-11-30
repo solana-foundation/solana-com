@@ -160,10 +160,12 @@ export function buildRobot() {
     jets.push(jet);
   }
 
-  // Where the torch arm comes out: his left hand (the viewer's left).
-  const hand = new THREE.Object3D();
-  hand.position.copy(local(78.7, 405, 20));
-  body.add(hand);
+  // Where his laser leaves: the middle of the visor's face.
+  const emitter = new THREE.Object3D();
+  emitter.position
+    .copy(local(247.6, 124.35, 38))
+    .sub(head.userData.pivot as THREE.Vector3);
+  head.add(emitter);
 
   let visorUp = 0;
 
@@ -176,7 +178,7 @@ export function buildRobot() {
     hips,
     legs,
     shoulders,
-    hand,
+    emitter,
     solids,
     /** 0 = mask down (welding), 1 = lifted onto the brow. */
     setVisor(up: number) {

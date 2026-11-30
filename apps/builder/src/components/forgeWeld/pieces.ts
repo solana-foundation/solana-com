@@ -121,5 +121,6 @@ export const WELDS: WeldSpec[] = [
 /** The pieces of the finished lock-up, in drawing order. */
 export const FINAL_PIECES = WELDS.filter((w) => w.final);
 
-/** Forge's spot once the lock-up is built: the empty cell above the H. */
-export const PERCH = { x: 1234.3, y: 266.69 };
+/** Forge's spot once the lock-up is built: the empty cell above the H, up and
+ * right a little so he clears the R and the H. */
+export const PERCH = { x: 1252, y: 250 };

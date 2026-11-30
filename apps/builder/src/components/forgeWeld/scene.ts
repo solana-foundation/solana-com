@@ -184,24 +184,24 @@ export function createForgeWeld(
     };
   });
 
-  /* --- Forge, his torch arm and the arc ---------------------------------- */
+  /* --- Forge, his laser and the arc -------------------------------------- */
 
   const robot = buildRobot();
   scene.add(robot.root);
 
-  const armMaterial = new THREE.MeshBasicMaterial({ color: 0x3a3a48 });
-  const armGeometry = new THREE.CylinderGeometry(3.4, 4.6, 1, 6);
-  armGeometry.translate(0, 0.5, 0);
-  const arm = new THREE.Mesh(armGeometry, armMaterial);
-  const nozzleGeometry = new THREE.ConeGeometry(6, 16, 6);
-  nozzleGeometry.translate(0, -8, 0);
-  const nozzle = new THREE.Mesh(nozzleGeometry, armMaterial);
-  const collarGeometry = new THREE.CylinderGeometry(6.5, 6.5, 10, 6);
-  const collar = new THREE.Mesh(
-    collarGeometry,
-    new THREE.MeshBasicMaterial({ color: 0x7745ff }),
-  );
-  scene.add(arm, nozzle, collar);
+  // The laser: a flat cyan beam with a white core, from his visor to the tip.
+  const beamGeometry = new THREE.CylinderGeometry(1, 1, 1, 4, 1, true);
+  beamGeometry.translate(0, 0.5, 0);
+  const beamMaterial = new THREE.MeshBasicMaterial({ color: 0x2ec6f5 });
+  // The core is inside the beam, so it is drawn over it, not depth tested.
+  const coreMaterial = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    depthTest: false,
+  });
+  const beam = new THREE.Mesh(beamGeometry, beamMaterial);
+  const core = new THREE.Mesh(beamGeometry, coreMaterial);
+  core.renderOrder = 2;
+  scene.add(beam, core);
 
   const arcStar = createArc();
   scene.add(arcStar.group);
@@ -318,7 +318,7 @@ export function createForgeWeld(
   };
   const hoverFor = (piece: Piece, at: THREE.Vector3) => {
     const [hx, hy, hz] = piece.spec.hover;
-    // He follows the tip loosely; the arm reaches the rest of the way.
+    // He follows the tip loosely; the laser reaches the rest of the way.
     return robotTarget.set(
       piece.centre.x + (at.x - piece.centre.x) * 0.35 + hx,
       piece.centre.y + (at.y - piece.centre.y) * 0.25 + hy,
@@ -461,7 +461,7 @@ export function createForgeWeld(
     await sleep(1.25);
     await visor(false);
     await flyIn;
-    // The arm telescopes out.
+    // The laser shoots out.
     await tween(0.22, (k) => (wandOut = easeOut(k)));
 
     for (let i = 0; i < pieces.length; i++) {
@@ -478,7 +478,7 @@ export function createForgeWeld(
     shake = 1;
     arcFlash = 1.6;
 
-    // Cool down, come back straight on, retract the arm.
+    // Cool down, come back straight on, laser off.
     void tween(0.25, (k) => (wandOut = 1 - easeInOut(k)));
     await tween(0.85, (k) => {
       const e = easeInOut(k);
@@ -603,9 +603,10 @@ export function createForgeWeld(
   let arcFlash = 0;
   const q = new THREE.Quaternion();
   const euler = new THREE.Euler();
-  const handAt = new THREE.Vector3();
+  const eyeAt = new THREE.Vector3();
   const reach = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
+  const spring = new THREE.Vector3();
   const eyesRest = robot.eyes.position.clone();
   const look = new THREE.Vector2();
 
@@ -650,14 +651,20 @@ export function createForgeWeld(
     }
 
     // Forge: a damped spring towards his mark, banking into the turns.
+    // Stepped in small slices: one long step (fast forward, a slow frame)
+    // would overshoot and throw him out of the scene.
     const k = stiffness;
-    const acc = robotTarget
-      .clone()
-      .sub(robot.root.position)
-      .multiplyScalar(k)
-      .addScaledVector(robotVel, -2 * Math.sqrt(k));
-    robotVel.addScaledVector(acc, dt);
-    robot.root.position.addScaledVector(robotVel, dt);
+    const slices = Math.max(1, Math.ceil(dt / 0.006));
+    const h = dt / slices;
+    for (let i = 0; i < slices; i++) {
+      spring
+        .copy(robotTarget)
+        .sub(robot.root.position)
+        .multiplyScalar(k)
+        .addScaledVector(robotVel, -2 * Math.sqrt(k));
+      robotVel.addScaledVector(spring, h);
+      robot.root.position.addScaledVector(robotVel, h);
+    }
     const bank = THREE.MathUtils.clamp(-robotVel.x * 0.0006, -0.55, 0.55);
     robot.root.rotation.z +=
       (bank - robot.root.rotation.z) * Math.min(1, dt * 10);
@@ -693,6 +700,12 @@ export function createForgeWeld(
         blinkAt = clock + rand(1.8, 4.8);
       }
     }
+    if (mode !== "idle" && wandOut > 0.01) {
+      // Working: he keeps his visor on the weld.
+      const head = robot.root.position;
+      turnY = THREE.MathUtils.clamp((tip.x - head.x) * 0.0016, -0.5, 0.5);
+      turnX = THREE.MathUtils.clamp(-(tip.y - head.y) * 0.0012, -0.35, 0.35);
+    }
     const ease = Math.min(1, dt * 10);
     look.x += (lookX - look.x) * ease;
     look.y += (lookY - look.y) * ease;
@@ -706,21 +719,19 @@ export function createForgeWeld(
     robot.eyes.scale.y = clock < blinkUntil ? 0.08 : 1;
     robot.root.updateMatrixWorld(true);
 
-    // The torch arm: from his hand to the tip, telescoping.
-    robot.hand.getWorldPosition(handAt);
-    reach.copy(tip).sub(handAt);
+    // The laser: from his visor to the tip. Its width flickers in steps.
+    robot.emitter.getWorldPosition(eyeAt);
+    reach.copy(tip).sub(eyeAt);
     const length = reach.length() * wandOut;
-    const showArm = wandOut > 0.01;
-    arm.visible = nozzle.visible = collar.visible = showArm;
-    if (showArm) {
-      reach.normalize();
-      arm.position.copy(handAt);
-      arm.quaternion.setFromUnitVectors(up, reach);
-      arm.scale.set(1, Math.max(1, length - 14), 1);
-      nozzle.position.copy(handAt).addScaledVector(reach, length);
-      nozzle.quaternion.copy(arm.quaternion);
-      collar.position.copy(handAt).addScaledVector(reach, 6);
-      collar.quaternion.copy(arm.quaternion);
+    beam.visible = core.visible = wandOut > 0.01;
+    if (beam.visible) {
+      const wide = Math.floor(clock / 0.045) % 2 ? 4.6 : 3.2;
+      beam.position.copy(eyeAt);
+      beam.quaternion.setFromUnitVectors(up, reach.normalize());
+      beam.scale.set(wide, length, wide);
+      core.position.copy(eyeAt);
+      core.quaternion.copy(beam.quaternion);
+      core.scale.set(wide * 0.38, length, wide * 0.38);
     }
 
     // The arc: only while the tip is on metal, as a real arc would be.
@@ -789,11 +800,9 @@ export function createForgeWeld(
       blueprintLine.dispose();
       tickLine.dispose();
       robot.dispose();
-      armGeometry.dispose();
-      armMaterial.dispose();
-      nozzleGeometry.dispose();
-      collarGeometry.dispose();
-      (collar.material as THREE.Material).dispose();
+      beamGeometry.dispose();
+      beamMaterial.dispose();
+      coreMaterial.dispose();
       arcStar.dispose();
       sparks.dispose();
       renderer.dispose();
