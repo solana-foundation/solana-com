@@ -27,6 +27,9 @@ Use this app for the Accelerate event microsite.
 - Agenda and speaker loaders in `src/lib/` use `AIRTABLE_PAT` and the shared
   `@workspace/airtable` pacing/backoff helper. See `turbo.json` for the Miami
   table/view overrides passed through to builds.
+- Icons: `@boxicons/react` icons default to the `basic` outline pack. Prefer the
+  filled style: pass `pack="filled"`, as in
+  `<Robot pack="filled" aria-hidden />`.
 
 ## Commands
 
