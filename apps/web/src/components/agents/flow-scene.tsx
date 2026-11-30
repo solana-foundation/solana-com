@@ -592,14 +592,21 @@ export default function FlowScene({
           const source = outbound ? 0 : 1;
           pulse[source] = Math.max(pulse[source]!, 0.5);
         }
-        if (!travelling && arrived < index) {
-          arrived = index;
-          onArrival(stage, paid, now);
-        }
         if (index !== lastStage) {
           lastStage = index;
           onStageRef.current(index);
         }
+      }
+
+      // Arrivals are caught up, not only fired in their own pause, so a loop
+      // that was paused while hidden still settles and opens the paywall.
+      const reached = Math.min(
+        travelling ? index - 1 : index,
+        current.length - 1,
+      );
+      while (arrived < reached) {
+        arrived += 1;
+        onArrival(current[arrived]!, paid, now);
       }
 
       // Endpoints churn faster while they pulse.
