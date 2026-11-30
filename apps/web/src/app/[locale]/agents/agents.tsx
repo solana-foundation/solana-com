@@ -63,7 +63,7 @@ function Eyebrow({ tone, children }: { tone: EyebrowTone; children: string }) {
     <p
       className={`m-0 inline-flex h-7 items-center gap-1.5 rounded-full pl-2.5 pr-3 text-sm font-medium leading-none md:h-8 md:pl-3 md:pr-3.5 ${className}`}
     >
-      <Icon aria-hidden className="!size-4 shrink-0" />
+      <Icon pack="filled" aria-hidden className="!size-4 shrink-0" />
       {children}
     </p>
   );
@@ -78,7 +78,11 @@ const trustIcons = {
 function TrustIcon({ id }: { id: keyof typeof trustIcons }) {
   const Icon = trustIcons[id];
   return (
-    <Icon aria-hidden className="!size-6 shrink-0 text-nd-highlight-gold" />
+    <Icon
+      pack="filled"
+      aria-hidden
+      className="!size-6 shrink-0 text-nd-highlight-gold"
+    />
   );
 }
 
@@ -95,7 +99,7 @@ const isExternal = (href: string) => /^https?:\/\//.test(href);
 
 function LinkIcon({ href, className }: { href: string; className: string }) {
   const Icon = isExternal(href) ? ArrowUpRight : ArrowRight;
-  return <Icon aria-hidden className={className} />;
+  return <Icon pack="filled" aria-hidden className={className} />;
 }
 
 function SectionHeader({

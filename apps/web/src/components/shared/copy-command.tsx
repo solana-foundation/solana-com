@@ -77,11 +77,16 @@ export function CopyCommand({
           >
             {copied ? (
               <Check
+                pack="filled"
                 aria-hidden
                 className="!size-3.5 text-nd-highlight-green"
               />
             ) : (
-              <Copy aria-hidden className="!size-3.5 text-nd-mid-em-text" />
+              <Copy
+                pack="filled"
+                aria-hidden
+                className="!size-3.5 text-nd-mid-em-text"
+              />
             )}
             <span aria-live="polite">{copied ? copiedLabel : copyLabel}</span>
           </button>

@@ -382,9 +382,17 @@ function PromptRow({
           className="inline-flex items-center gap-1.5 rounded-lg border border-nd-border-light !bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:border-nd-border-hovered hover:!bg-white/[0.08] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nd-highlight-green"
         >
           {copied ? (
-            <Check aria-hidden className="!size-3.5 text-nd-highlight-green" />
+            <Check
+              pack="filled"
+              aria-hidden
+              className="!size-3.5 text-nd-highlight-green"
+            />
           ) : (
-            <Copy aria-hidden className="!size-3.5 text-nd-mid-em-text" />
+            <Copy
+              pack="filled"
+              aria-hidden
+              className="!size-3.5 text-nd-mid-em-text"
+            />
           )}
           <span aria-live="polite">
             {copied ? t("offering.copied") : t("offering.copy")}
