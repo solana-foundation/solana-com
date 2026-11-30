@@ -23,9 +23,9 @@ export function SupportedClients({
 
   return (
     <div className={className}>
-      <div className="mb-2.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
+      <h3 className="m-0 mb-2.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
         {t("title")}
-      </div>
+      </h3>
       <ul className="m-0 flex list-none flex-wrap gap-2 p-0">
         {clients.map((client) => {
           const content = (
@@ -48,10 +48,13 @@ export function SupportedClients({
             </>
           );
           const itemClassName =
-            "group inline-flex items-center gap-2 rounded-lg border border-white/10 bg-black/30 px-3 py-1.5 text-[13.5px]";
+            "group inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-black/30 px-3 py-1.5 text-[13.5px]";
 
           return (
-            <li key={`${client.name}-${client.version}`}>
+            <li
+              className="min-w-0 max-w-full break-words"
+              key={`${client.name}-${client.version}`}
+            >
               {client.url ? (
                 <a
                   href={client.url}
@@ -67,7 +70,7 @@ export function SupportedClients({
                   })}
                   className={cn(
                     itemClassName,
-                    "transition-colors hover:border-white/25 hover:bg-white/[0.06]",
+                    "transition-colors hover:border-white/25 hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
                   )}
                 >
                   {content}
