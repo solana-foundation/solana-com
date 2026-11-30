@@ -1,6 +1,40 @@
 import { expect, test, type Page } from "@playwright/test";
 import path from "node:path";
 
+for (const width of [1280, 390]) {
+  test(`translated stage badges stay inside grid cards at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await page.goto("/fr/upgrades");
+    if (width === 1280) {
+      await page.getByRole("button", { name: "Grille", exact: true }).click();
+    }
+
+    const badges = page
+      .getByText("Activation de la fonctionnalité en attente", { exact: true })
+      .filter({ visible: true });
+    await expect(badges.first()).toBeVisible();
+    for (const badge of await badges.all()) {
+      const fits = await badge.evaluate((element) => {
+        const card = element.closest("a")!;
+        const arrow = element.parentElement!.querySelector("svg")!;
+        const cardBounds = card.getBoundingClientRect();
+        const badgeBounds = element.getBoundingClientRect();
+        const arrowBounds = arrow.getBoundingClientRect();
+        return (
+          element.scrollWidth <= element.clientWidth &&
+          badgeBounds.left >= cardBounds.left &&
+          badgeBounds.right <= arrowBounds.left &&
+          arrowBounds.right <= cardBounds.right
+        );
+      });
+      expect(fits).toBe(true);
+    }
+    await expectNoOverflow(page);
+  });
+}
+
 async function expectNoOverflow(page: Page) {
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),

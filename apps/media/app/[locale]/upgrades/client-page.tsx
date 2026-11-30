@@ -77,7 +77,13 @@ function useReleaseDateLabel(group: ReleaseGroup): string | null {
     : formatted;
 }
 
-function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
+function StageBadge({
+  stage,
+  className,
+}: {
+  stage: UpgradeListItem["stage"];
+  className?: string;
+}) {
   const t = useTranslations("upgrades.stage");
 
   return (
@@ -85,6 +91,7 @@ function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
       className={cn(
         "whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium",
         STAGE_BADGE_CLASSES[stage],
+        className,
       )}
     >
       {t(stage)}
@@ -107,7 +114,10 @@ function UpgradeCard({ upgrade }: { upgrade: UpgradeListItem }) {
       className="group flex flex-col border border-white/10 bg-white/[0.03] p-4 transition-colors hover:border-white/25 hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
     >
       <div className="mb-3 flex items-center justify-between gap-3">
-        <StageBadge stage={upgrade.stage} />
+        <StageBadge
+          stage={upgrade.stage}
+          className="min-w-0 whitespace-normal break-words"
+        />
         <ArrowUpRight
           aria-hidden
           className="size-4 flex-shrink-0 text-white/40 transition-[color,transform] group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-white"
