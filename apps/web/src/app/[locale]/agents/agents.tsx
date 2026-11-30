@@ -77,7 +77,9 @@ const trustIcons = {
 
 function TrustIcon({ id }: { id: keyof typeof trustIcons }) {
   const Icon = trustIcons[id];
-  return <Icon aria-hidden className="!size-6 text-nd-highlight-gold" />;
+  return (
+    <Icon aria-hidden className="!size-6 shrink-0 text-nd-highlight-gold" />
+  );
 }
 
 const muted = "text-nd-mid-em-text";
@@ -379,8 +381,8 @@ export async function AgentsPage({
                 key={id}
                 className="flex flex-col gap-3 border-t border-nd-border-light pt-5"
               >
-                <TrustIcon id={id} />
-                <h3 className="m-0 font-brand text-lg font-medium tracking-[-0.02em] text-white md:text-xl">
+                <h3 className="m-0 flex items-center gap-2.5 font-brand text-lg font-medium tracking-[-0.02em] text-white md:text-xl">
+                  <TrustIcon id={id} />
                   {t(`trust.items.${id}.title`)}
                 </h3>
                 <p
