@@ -81,6 +81,21 @@ export type AgentPath = {
 
 export type PathId = AgentPath["id"];
 
+/** One end of the hero scene. The same `id` draws the same avatar. */
+export type SceneEnd = { id: string; kind: "agent" | "service" };
+export type SceneEnds = readonly [from: SceneEnd, to: SceneEnd];
+
+const YOUR_AGENT: SceneEnd = { id: "your-agent", kind: "agent" };
+const OTHER_AGENT: SceneEnd = { id: "other-agent", kind: "agent" };
+
+/** Who sends and who answers on each path, matching `scene.paths` labels. */
+export const SCENE_ENDS: Record<PathId, SceneEnds> = {
+  pay: [YOUR_AGENT, { id: "paid-api", kind: "service" }],
+  build: [YOUR_AGENT, { id: "solana-mcp", kind: "service" }],
+  earn: [OTHER_AGENT, YOUR_AGENT],
+  sell: [OTHER_AGENT, { id: "your-api", kind: "service" }],
+};
+
 export const PATHS: readonly AgentPath[] = [
   {
     id: "pay",

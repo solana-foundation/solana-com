@@ -1,15 +1,20 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { STAGE_COLORS, type FlowStage } from "@/data/agents";
+import {
+  STAGE_COLORS,
+  type FlowStage,
+  type SceneEnd,
+  type SceneEnds,
+} from "@/data/agents";
 
-/** Requests travel left to right over the top arc; responses return below. */
-const OUTBOUND: Record<FlowStage, boolean> = {
-  request: true,
-  challenge: false,
-  payment: true,
-  success: false,
-};
+/**
+ * What the scene shows, left to right and top to bottom:
+ * - two endpoints on a wire: agents are discs, services are tiles, and each
+ *   is generated from its id so the same party looks the same on every path
+ * - a paywall in front of the right endpoint on paid flows
+ * - a strip of Solana blocks below, where the payment settles
+ */
 
 /** The short code each packet carries, drawn in the 3x5 pixel font below. */
 const STAGE_TAGS: Record<FlowStage, string> = {
@@ -20,11 +25,15 @@ const STAGE_TAGS: Record<FlowStage, string> = {
 };
 
 const GLYPHS: Record<string, readonly string[]> = {
-  G: ["111", "100", "101", "101", "111"],
-  E: ["111", "100", "110", "100", "111"],
-  T: ["111", "010", "010", "010", "010"],
-  P: ["111", "101", "111", "100", "100"],
   A: ["111", "101", "111", "101", "101"],
+  E: ["111", "100", "110", "100", "111"],
+  G: ["111", "100", "101", "101", "111"],
+  L: ["100", "100", "100", "100", "111"],
+  N: ["111", "101", "101", "101", "101"],
+  O: ["111", "101", "101", "101", "111"],
+  P: ["111", "101", "111", "100", "100"],
+  S: ["111", "100", "111", "001", "111"],
+  T: ["111", "010", "010", "010", "010"],
   Y: ["101", "101", "010", "010", "010"],
   "0": ["111", "101", "101", "101", "111"],
   "2": ["111", "001", "111", "100", "111"],
@@ -37,15 +46,24 @@ const HOLD_MS = 1800;
 const STAGE_MS = TRAVEL_MS + PAUSE_MS;
 /** The scene redraws on a fixed tick so motion steps like a sprite. */
 const TICK_MS = 50;
-/** Avatars repaint their shapes on a slower beat than the packet moves. */
+/** Endpoints sway on a slower beat than packets move; they keep their look. */
 const AVATAR_BEAT_MS = 170;
-/** Avatar diameter in cells. Even, so the avatar centres on a cell edge. */
+/** Endpoint width in cells. Even, so it centres on a cell edge. */
 const AVATAR = 16;
 const RADIUS = AVATAR / 2;
-const TRAIL = 5;
 const TAG_WIDTH = 13;
 const TAG_HEIGHT = 7;
-const STAR_COUNT = 70;
+const GATE_HALF = 4;
+const BLOCK = 5;
+const BLOCK_PITCH = 7;
+/** The block strip advances one cell per step. */
+const LEDGER_STEP_MS = 220;
+const LEDGER_LABEL = "SOLANA";
+const STAR_COUNT = 40;
+/** The paid request waits at the paywall, then crosses once it opens. */
+const CROSSING = 0.25;
+/** The payment travels the wire, then drops to the block strip. */
+const DROP_AT = 0.55;
 
 const PALETTE = [
   "#9945ff",
@@ -65,7 +83,7 @@ type Shape = {
   spin: number;
   orbit: number;
 };
-type Avatar = { colors: string[]; shapes: Shape[] };
+type Avatar = { colors: string[]; shapes: Shape[]; kind: SceneEnd["kind"] };
 type Point = { x: number; y: number };
 type Particle = Point & {
   vx: number;
@@ -73,7 +91,6 @@ type Particle = Point & {
   life: number;
   color: string;
 };
-type Ripple = { node: number; life: number; color: string };
 
 function seededRandom(seed: string) {
   let state = 2166136261;
@@ -89,8 +106,8 @@ function seededRandom(seed: string) {
 }
 
 /** A jazzicon-style identity: a base colour under four offset squares. */
-function makeAvatar(seed: string): Avatar {
-  const random = seededRandom(seed);
+function makeAvatar({ id, kind }: SceneEnd): Avatar {
+  const random = seededRandom(id);
   const colors = [...PALETTE];
   for (let i = colors.length - 1; i > 0; i -= 1) {
     const j = Math.floor(random() * (i + 1));
@@ -103,34 +120,47 @@ function makeAvatar(seed: string): Avatar {
     spin: (random() < 0.5 ? -1 : 1) * (0.05 + random() * 0.08),
     orbit: (random() < 0.5 ? -1 : 1) * (0.02 + random() * 0.04),
   }));
-  return { colors: colors.slice(0, 5), shapes };
+  return { colors: colors.slice(0, 5), shapes, kind };
+}
+
+/** Distance in cells from the endpoint's edge; negative inside it. */
+function edgeDistance(kind: SceneEnd["kind"], px: number, py: number) {
+  if (kind === "agent") return Math.hypot(px, py) - RADIUS;
+  const corner = 3;
+  const qx = Math.abs(px) - (RADIUS - corner);
+  const qy = Math.abs(py) - (RADIUS - corner);
+  return (
+    Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) +
+    Math.min(Math.max(qx, qy), 0) -
+    corner
+  );
 }
 
 const easeInOut = (t: number) =>
   t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 
 /**
- * Draws the request/payment loop between two pixel avatars and reports the
- * active stage through `onStage`. Each avatar is generated from `seed`, so a
- * path keeps its own pair. Changing `stages`, `seed`, or `replayKey` restarts
- * the loop. With `still`, it draws one finished frame and never animates.
+ * Draws the request/payment loop between two endpoints and reports the
+ * active stage through `onStage`. Changing `stages`, `ends`, or `replayKey`
+ * restarts the loop. With `still`, it draws one finished frame and never
+ * animates.
  */
 export default function FlowScene({
   stages,
-  seed,
+  ends,
   replayKey,
   still,
   onStage,
 }: {
   stages: readonly FlowStage[];
-  seed: string;
+  ends: SceneEnds;
   replayKey: number;
   still: boolean;
   onStage: (index: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stagesRef = useRef(stages);
-  const seedRef = useRef(seed);
+  const endsRef = useRef(ends);
   const startRef = useRef(0);
   const onStageRef = useRef(onStage);
   const restartRef = useRef<() => void>(() => {});
@@ -138,10 +168,10 @@ export default function FlowScene({
 
   useEffect(() => {
     stagesRef.current = stages;
-    seedRef.current = seed;
+    endsRef.current = ends;
     startRef.current = performance.now();
     restartRef.current();
-  }, [stages, seed, replayKey]);
+  }, [stages, ends, replayKey]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -150,60 +180,30 @@ export default function FlowScene({
 
     let cols = 0;
     let rows = 0;
-    let nodes: [Point, Point] = [
-      { x: 0, y: 0 },
-      { x: 0, y: 0 },
-    ];
-    let peak = 0;
-    let arcs: { out: Point[]; back: Point[] } = { out: [], back: [] };
+    let wireY = 0;
+    let nodeX: [number, number] = [0, 0];
+    let gateX = 0;
+    let ledgerTop = 0;
+    let ledgerLeft = 0;
+    let ledgerRight = 0;
     let stars: (Point & { phase: number; color: string })[] = [];
-    let avatars: [Avatar, Avatar] = [makeAvatar("a"), makeAvatar("b")];
+    let avatars: [Avatar, Avatar] = [
+      makeAvatar(endsRef.current[0]),
+      makeAvatar(endsRef.current[1]),
+    ];
     let particles: Particle[] = [];
-    let ripples: Ripple[] = [];
+    /** Blocks that hold a settled payment, by block number. */
+    let settled = new Map<number, number>();
     const pulse = [0, 0];
     const beat = [0, 0];
+    let gateOpen = false;
+    let gateFlash = 0;
     let lastStage = -2;
     let lastCycle = -1;
     let started = -1;
     let arrived = -1;
-    let celebrated = false;
     let lastTick = -1;
     let lastNow = 0;
-
-    function curvePoint(outbound: boolean, t: number): Point {
-      const [from, to] = outbound ? nodes : [nodes[1], nodes[0]];
-      const controlY = from.y + (outbound ? -2 : 2) * peak;
-      const u = 1 - t;
-      return {
-        x: Math.round(
-          u * u * from.x + 2 * u * t * (cols / 2) + t * t * to.x - 0.5,
-        ),
-        y: Math.round(
-          u * u * from.y + 2 * u * t * controlY + t * t * to.y - 0.5,
-        ),
-      };
-    }
-
-    const insideAvatar = (point: Point) =>
-      nodes.some(
-        (node) =>
-          Math.hypot(point.x + 0.5 - node.x, point.y + 0.5 - node.y) <
-          RADIUS + 2.5,
-      );
-
-    function arcCells(outbound: boolean) {
-      const cells: Point[] = [];
-      const steps = cols * 3;
-      for (let i = 0; i <= steps; i += 1) {
-        const point = curvePoint(outbound, i / steps);
-        const previous = cells[cells.length - 1];
-        if (previous && previous.x === point.x && previous.y === point.y) {
-          continue;
-        }
-        if (!insideAvatar(point)) cells.push(point);
-      }
-      return cells;
-    }
 
     function layout() {
       const width = canvas!.clientWidth;
@@ -215,85 +215,182 @@ export default function FlowScene({
       rows = Math.floor(height / cell);
       canvas!.width = cols;
       canvas!.height = rows;
-      // Avatars sit at 20% and 80% of the width, under the HTML labels.
-      const y = Math.round(rows / 2);
-      nodes = [
-        { x: Math.round(cols * 0.2), y },
-        { x: Math.round(cols * 0.8), y },
-      ];
-      peak = Math.max(4, Math.min(Math.round(cols * 0.14), y - 12));
-      arcs = { out: arcCells(true), back: arcCells(false) };
+      // Endpoints sit at 20% and 80% of the width and 40% of the height,
+      // under the HTML labels.
+      wireY = Math.round(rows * 0.4);
+      nodeX = [Math.round(cols * 0.2), Math.round(cols * 0.8)];
+      gateX = nodeX[1] - RADIUS - 6;
+      ledgerTop = rows - BLOCK - 3;
+      ledgerLeft = Math.round(cols * 0.06);
+      ledgerRight = Math.round(cols * 0.94);
       const random = seededRandom(`stars:${cols}x${rows}`);
-      stars = Array.from({ length: STAR_COUNT }, () => {
-        const tint = random();
-        return {
-          x: Math.floor(random() * cols),
-          y: Math.floor(random() * rows),
-          phase: Math.floor(random() * 16),
-          color: tint < 0.12 ? "#9945ff" : tint < 0.24 ? "#14f195" : "#ffffff",
-        };
-      });
+      stars = Array.from({ length: STAR_COUNT }, () => ({
+        x: Math.floor(random() * cols),
+        y: Math.floor(random() * (ledgerTop - 2)),
+        phase: Math.floor(random() * 16),
+        color: "#ffffff",
+      }));
       return true;
+    }
+
+    function resetCycle() {
+      started = -1;
+      arrived = -1;
+      gateOpen = false;
+      gateFlash = 0;
     }
 
     function reset() {
       avatars = [
-        makeAvatar(`${seedRef.current}:from`),
-        makeAvatar(`${seedRef.current}:to`),
+        makeAvatar(endsRef.current[0]),
+        makeAvatar(endsRef.current[1]),
       ];
       particles = [];
-      ripples = [];
+      settled = new Map();
       pulse[0] = pulse[1] = 0;
       lastStage = -2;
       lastCycle = -1;
-      started = -1;
-      arrived = -1;
-      celebrated = false;
       lastTick = -1;
+      resetCycle();
     }
 
-    function fill(x: number, y: number, color: string, alpha = 1, size = 1) {
+    function fill(
+      x: number,
+      y: number,
+      color: string,
+      alpha = 1,
+      width = 1,
+      height = width,
+    ) {
       ctx!.globalAlpha = alpha;
       ctx!.fillStyle = color;
-      ctx!.fillRect(x, y, size, size);
+      ctx!.fillRect(x, y, width, height);
+    }
+
+    function drawText(
+      text: string,
+      x: number,
+      y: number,
+      color: string,
+      a = 1,
+    ) {
+      [...text].forEach((char, index) => {
+        GLYPHS[char]?.forEach((row, j) => {
+          [...row].forEach((bit, i) => {
+            if (bit === "1") fill(x + index * 4 + i, y + j, color, a);
+          });
+        });
+      });
     }
 
     function drawStars(tick: number) {
       for (const star of stars) {
         const lit = (Math.floor(tick / 4) + star.phase) % 16 < 11;
-        fill(star.x, star.y, star.color, lit ? 0.3 : 0.08);
+        fill(star.x, star.y, star.color, lit ? 0.2 : 0.06);
       }
     }
 
-    /** Dashes march along the arc in the direction the packet travels. */
-    function drawArc(
-      cells: Point[],
-      color: string,
-      alpha: number,
-      march: number,
-    ) {
-      cells.forEach((cell, i) => {
-        if ((((i - march) % 4) + 4) % 4 < 2) fill(cell.x, cell.y, color, alpha);
-      });
+    const insideAvatar = (x: number, y: number) =>
+      avatars.some(
+        (avatar, index) =>
+          edgeDistance(avatar.kind, x + 0.5 - nodeX[index]!, y + 0.5 - wireY) <
+          2.5,
+      );
+
+    /** The wire's dashes march the way the current packet travels. */
+    function drawWire(direction: number, march: number, paid: boolean) {
+      for (let x = nodeX[0] + RADIUS + 3; x < nodeX[1] - RADIUS - 2; x += 1) {
+        if ((((x - direction * march) % 4) + 4) % 4 >= 2) continue;
+        const blocked = paid && !gateOpen && x > gateX;
+        fill(x, wireY, "#ffffff", blocked ? 0.1 : 0.32);
+      }
     }
 
-    function drawAvatar(index: number, color: string, bob: number) {
+    /** The paywall: shut and amber until the payment settles, then open. */
+    function drawGate() {
+      const color = gateOpen ? STAGE_COLORS.success : STAGE_COLORS.challenge;
+      const alpha = gateOpen ? 0.55 : 0.6 + 0.4 * gateFlash;
+      const gap = gateOpen ? 3 : 0;
+      const shake = gateFlash > 0.5 ? 1 : 0;
+      fill(gateX - 1 + shake, wireY - GATE_HALF - gap, color, alpha, 2, 4);
+      fill(gateX - 1 + shake, wireY + 1 + gap, color, alpha, 2, 4);
+      if (!gateOpen) fill(gateX - 1 + shake, wireY, color, alpha, 2, 1);
+      // The line the payment follows down to the block it settles in.
+      for (let y = wireY + GATE_HALF + gap + 3; y < ledgerTop - 1; y += 2) {
+        fill(gateX, y, "#ffffff", 0.14);
+      }
+    }
+
+    const ledgerStep = (now: number) => Math.floor(now / LEDGER_STEP_MS);
+    const blockX = (block: number, step: number) =>
+      ledgerRight -
+      BLOCK -
+      (Math.floor(step / BLOCK_PITCH) - block) * BLOCK_PITCH -
+      (step % BLOCK_PITCH);
+    /** The block passing under the paywall right now. */
+    const blockAtGate = (step: number) =>
+      Math.floor(step / BLOCK_PITCH) -
+      Math.round(
+        (ledgerRight - BLOCK - (step % BLOCK_PITCH) - (gateX - 2)) /
+          BLOCK_PITCH,
+      );
+
+    function drawLedger(now: number, tick: number) {
+      const step = ledgerStep(now);
+      const head = Math.floor(step / BLOCK_PITCH);
+      const firstX = ledgerLeft + LEDGER_LABEL.length * 4 + 2;
+      drawText(LEDGER_LABEL, ledgerLeft, ledgerTop, "#ffffff", 0.45);
+      for (let block = head; ; block -= 1) {
+        const x = blockX(block, step);
+        if (x < firstX) break;
+        const settledAt = settled.get(block);
+        if (settledAt !== undefined) {
+          const confirmed = now - settledAt > 300;
+          fill(
+            x,
+            ledgerTop,
+            confirmed ? STAGE_COLORS.success : STAGE_COLORS.payment,
+            1,
+            BLOCK,
+          );
+          if (confirmed) {
+            // A tick marks the confirmed payment.
+            fill(x + 1, ledgerTop + 2, "#000000", 0.8);
+            fill(x + 2, ledgerTop + 3, "#000000", 0.8);
+            fill(x + 3, ledgerTop + 2, "#000000", 0.8);
+            fill(x + 3, ledgerTop + 1, "#000000", 0.8);
+          }
+          continue;
+        }
+        // The newest block blinks while it is being produced.
+        const forming = block === head && tick % 8 < 4;
+        const alpha = forming ? 0.5 : 0.2;
+        fill(x, ledgerTop, "#ffffff", alpha, BLOCK, 1);
+        fill(x, ledgerTop + BLOCK - 1, "#ffffff", alpha, BLOCK, 1);
+        fill(x, ledgerTop + 1, "#ffffff", alpha, 1, BLOCK - 2);
+        fill(x + BLOCK - 1, ledgerTop + 1, "#ffffff", alpha, 1, BLOCK - 2);
+      }
+      for (const block of settled.keys()) {
+        if (blockX(block, step) < firstX) settled.delete(block);
+      }
+    }
+
+    function drawAvatar(index: number, color: string) {
       const avatar = avatars[index]!;
-      const node = nodes[index]!;
       const step = Math.floor(beat[index]! / AVATAR_BEAT_MS);
-      const left = node.x - RADIUS;
-      const top = node.y - RADIUS + bob;
+      const left = nodeX[index]! - RADIUS;
+      const top = wireY - RADIUS;
       const glow = pulse[index]!;
 
       for (let j = -3; j < AVATAR + 3; j += 1) {
         for (let i = -3; i < AVATAR + 3; i += 1) {
           const px = i + 0.5 - RADIUS;
           const py = j + 0.5 - RADIUS;
-          const distance = Math.hypot(px, py);
+          const edge = edgeDistance(avatar.kind, px, py);
 
-          if (distance >= RADIUS) {
+          if (edge >= 0) {
             // One-cell outline, lit in the stage colour while it pulses.
-            if (distance >= RADIUS + 1 && distance < RADIUS + 2) {
+            if (edge >= 1 && edge < 2) {
               fill(
                 left + i,
                 top + j,
@@ -307,10 +404,13 @@ export default function FlowScene({
           let cellColor = avatar.colors[0]!;
           for (let s = avatar.shapes.length - 1; s >= 0; s -= 1) {
             const shape = avatar.shapes[s]!;
-            const angle = shape.angle + step * shape.orbit;
+            const angle = shape.angle + Math.sin(step * shape.orbit * 5) * 0.14;
             const dx = px - Math.cos(angle) * shape.distance;
             const dy = py - Math.sin(angle) * shape.distance;
-            const rotation = -(shape.rotation + step * shape.spin);
+            const rotation = -(
+              shape.rotation +
+              Math.sin(step * shape.spin * 3) * 0.2
+            );
             const qx = dx * Math.cos(rotation) - dy * Math.sin(rotation);
             const qy = dx * Math.sin(rotation) + dy * Math.cos(rotation);
             if (Math.abs(qx) <= RADIUS && Math.abs(qy) <= RADIUS) {
@@ -320,7 +420,7 @@ export default function FlowScene({
           }
           fill(left + i, top + j, cellColor);
 
-          // Dithered shadow on the lower right gives the disc some volume.
+          // Dithered shadow on the lower right gives the shape some volume.
           const shade = Math.hypot(px + RADIUS * 0.35, py + RADIUS * 0.35);
           if (
             shade > RADIUS * 1.12 ||
@@ -332,89 +432,123 @@ export default function FlowScene({
       }
     }
 
-    function drawRipples() {
-      for (const ripple of ripples) {
-        const node = nodes[ripple.node]!;
-        const radius = RADIUS + 3 + (1 - ripple.life) * 9;
-        const steps = 40;
-        for (let i = 0; i < steps; i += 2) {
-          const angle = (i / steps) * Math.PI * 2;
-          fill(
-            Math.round(node.x + Math.cos(angle) * radius - 0.5),
-            Math.round(node.y + Math.sin(angle) * radius - 0.5),
-            ripple.color,
-            ripple.life * 0.7,
-          );
+    function drawTag(stage: FlowStage, x: number) {
+      const left = Math.max(
+        1,
+        Math.min(cols - TAG_WIDTH - 1, x - Math.floor(TAG_WIDTH / 2)),
+      );
+      const top = Math.max(0, wireY - 4 - TAG_HEIGHT);
+      fill(left, top, STAGE_COLORS[stage], 1, TAG_WIDTH, TAG_HEIGHT);
+      drawText(STAGE_TAGS[stage], left + 1, top + 1, "#000000");
+    }
+
+    /** A message on the wire: a head, a short trail, and its code. */
+    function drawMessage(
+      stage: FlowStage,
+      from: number,
+      to: number,
+      t: number,
+    ) {
+      const color = STAGE_COLORS[stage];
+      const direction = Math.sign(to - from);
+      const x = Math.round(from + (to - from) * t);
+      for (let i = 4; i >= 1; i -= 1) {
+        const trailX = x - direction * (i * 2 + 1);
+        if ((trailX - from) * direction < 0) continue;
+        if (!insideAvatar(trailX, wireY)) {
+          fill(trailX, wireY, color, 0.7 * (1 - i / 5));
         }
       }
+      if (insideAvatar(x, wireY)) return;
+      fill(x - 1, wireY - 1, color, 1, 3);
+      fill(x, wireY, "#000000", 0.55);
+      drawTag(stage, x);
     }
 
-    function drawTag(stage: FlowStage, packet: Point) {
-      const x = Math.max(
-        1,
-        Math.min(cols - TAG_WIDTH - 1, packet.x - Math.floor(TAG_WIDTH / 2)),
-      );
-      const y = Math.max(
-        0,
-        Math.min(
-          rows - TAG_HEIGHT,
-          OUTBOUND[stage] ? packet.y - 4 - TAG_HEIGHT : packet.y + 6,
-        ),
-      );
-      ctx!.globalAlpha = 1;
-      ctx!.fillStyle = STAGE_COLORS[stage];
-      ctx!.fillRect(x, y, TAG_WIDTH, TAG_HEIGHT);
-      [...STAGE_TAGS[stage]].forEach((char, index) => {
-        GLYPHS[char]?.forEach((row, j) => {
-          [...row].forEach((bit, i) => {
-            if (bit === "1") fill(x + 1 + index * 4 + i, y + 1 + j, "#000000");
-          });
-        });
-      });
-    }
-
-    function drawPacket(stage: FlowStage, t: number) {
-      const color = STAGE_COLORS[stage];
-      const outbound = OUTBOUND[stage];
-      for (let i = TRAIL; i >= 1; i -= 1) {
-        const point = curvePoint(outbound, Math.max(0, t - i * 0.035));
-        if (insideAvatar(point)) continue;
-        fill(point.x, point.y, color, 0.7 * (1 - i / (TRAIL + 1)));
+    /** The response body: a run of data blocks behind the status code. */
+    function drawStream(from: number, to: number, t: number) {
+      const color = STAGE_COLORS.success;
+      const direction = Math.sign(to - from);
+      const span = Math.abs(to - from);
+      for (let i = 0; i < 6; i += 1) {
+        const x = Math.round(from + direction * (span * t * 1.25 - i * 4));
+        if ((x - from) * direction < 0 || (to - x) * direction < 0) continue;
+        if (insideAvatar(x, wireY)) continue;
+        fill(x - 1, wireY - 1, color, i === 0 ? 1 : 0.85 - i * 0.1, 2, 3);
+        if (i === 0) drawTag("success", x);
       }
-      const head = curvePoint(outbound, t);
-      if (insideAvatar(head)) return;
-      fill(head.x - 1, head.y - 1, color, 1, 3);
-      fill(head.x, head.y, "#000000", 0.55);
-      drawTag(stage, head);
     }
 
-    function burst(node: number, color: string, count: number) {
-      const origin = nodes[node]!;
+    /** A coin that spins as it moves, like a sprite sheet would. */
+    function drawCoin(x: number, y: number, tick: number, tagged: boolean) {
+      const halfWidth = [2, 1, 0, 1][Math.floor(tick / 2) % 4]!;
+      [1, 2, 2, 2, 1].forEach((rowHalf, j) => {
+        const half = Math.min(rowHalf, halfWidth);
+        fill(x - half, y - 2 + j, STAGE_COLORS.payment, 1, half * 2 + 1, 1);
+      });
+      if (halfWidth > 0) fill(x - 1, y - 1, "#ffffff", 0.8, 1, 2);
+      if (tagged) drawTag("payment", x);
+    }
+
+    function burst(x: number, y: number, radius: number, color: string) {
+      const count = 12;
       for (let i = 0; i < count; i += 1) {
         const angle = (i / count) * Math.PI * 2 + Math.random() * 0.5;
-        const speed = 0.7 + Math.random() * 0.9;
+        const speed = 0.6 + Math.random() * 0.8;
         particles.push({
-          x: origin.x + Math.cos(angle) * (RADIUS + 2),
-          y: origin.y + Math.sin(angle) * (RADIUS + 2),
+          x: x + Math.cos(angle) * radius,
+          y: y + Math.sin(angle) * radius,
           vx: Math.cos(angle) * speed,
           vy: Math.sin(angle) * speed,
           life: 1,
           color,
         });
       }
-      ripples.push({ node, life: 1, color });
-      pulse[node] = 1;
+    }
+
+    function settle(now: number) {
+      const step = ledgerStep(now);
+      const block = blockAtGate(step);
+      settled.set(block, now);
+      gateOpen = true;
+      burst(
+        blockX(block, step) + 2,
+        ledgerTop + 2,
+        BLOCK,
+        STAGE_COLORS.success,
+      );
+    }
+
+    function onArrival(stage: FlowStage, paid: boolean, now: number) {
+      if (stage === "request") {
+        if (paid) gateFlash = 1;
+        else pulse[1] = 1;
+      } else if (stage === "challenge") {
+        pulse[0] = 1;
+      } else if (stage === "payment") {
+        settle(now);
+        pulse[1] = 1;
+      } else {
+        pulse[0] = 1;
+        burst(nodeX[0], wireY, RADIUS + 2, STAGE_COLORS.success);
+      }
     }
 
     function drawStill() {
       const current = stagesRef.current;
-      const last = current[current.length - 1] ?? "success";
+      const paid = current.includes("challenge");
+      if (paid && settled.size === 0) {
+        settled.set(blockAtGate(0), -1000);
+      }
+      gateOpen = true;
       ctx!.clearRect(0, 0, cols, rows);
       drawStars(0);
-      drawArc(arcs.out, STAGE_COLORS.request, 0.7, 0);
-      drawArc(arcs.back, STAGE_COLORS[last], 0.7, 0);
-      drawAvatar(0, "#ffffff", 0);
-      drawAvatar(1, "#ffffff", 0);
+      drawWire(1, 0, paid);
+      if (paid) drawGate();
+      // A fixed clock keeps the strip, and the settled block, in place.
+      drawLedger(0, 4);
+      drawAvatar(0, "#ffffff");
+      drawAvatar(1, "#ffffff");
       ctx!.globalAlpha = 1;
       if (lastStage !== current.length - 1) {
         lastStage = current.length - 1;
@@ -436,14 +570,13 @@ export default function FlowScene({
       lastNow = now;
 
       const current = stagesRef.current;
+      const paid = current.includes("challenge");
       const elapsed = Math.max(0, now - startRef.current);
       const cycle = current.length * STAGE_MS + HOLD_MS;
       const cycleNumber = Math.floor(elapsed / cycle);
       if (cycleNumber !== lastCycle) {
         lastCycle = cycleNumber;
-        started = -1;
-        arrived = -1;
-        celebrated = false;
+        resetCycle();
       }
       const local = elapsed % cycle;
       const index = Math.floor(local / STAGE_MS);
@@ -451,66 +584,42 @@ export default function FlowScene({
       const last = current[current.length - 1] ?? "success";
       const within = local - index * STAGE_MS;
       const travelling = stage !== undefined && within < TRAVEL_MS;
+      const outbound = stage === "request" || stage === "payment";
 
       if (stage) {
-        const outbound = OUTBOUND[stage];
         if (started < index) {
           started = index;
-          pulse[outbound ? 0 : 1] = Math.max(pulse[outbound ? 0 : 1]!, 0.6);
+          const source = outbound ? 0 : 1;
+          pulse[source] = Math.max(pulse[source]!, 0.5);
         }
         if (!travelling && arrived < index) {
           arrived = index;
-          burst(outbound ? 1 : 0, STAGE_COLORS[stage], 12);
+          onArrival(stage, paid, now);
         }
         if (index !== lastStage) {
           lastStage = index;
           onStageRef.current(index);
         }
-      } else if (!celebrated) {
-        // The loop closed: both ends light up before it starts over.
-        celebrated = true;
-        burst(0, STAGE_COLORS[last], 16);
-        burst(1, STAGE_COLORS[last], 16);
       }
 
-      // Avatars churn faster while they pulse.
+      // Endpoints churn faster while they pulse.
       for (const node of [0, 1]) {
         beat[node] = beat[node]! + delta * (1 + 4 * pulse[node]!);
         pulse[node] = Math.max(0, pulse[node]! - delta / 700);
       }
+      gateFlash = Math.max(0, gateFlash - delta / 500);
       particles = particles.filter((particle) => {
         particle.x += particle.vx;
         particle.y += particle.vy;
         particle.life -= 0.09;
         return particle.life > 0;
       });
-      ripples = ripples.filter((ripple) => {
-        ripple.life -= 0.07;
-        return ripple.life > 0;
-      });
 
       ctx!.clearRect(0, 0, cols, rows);
       drawStars(tick);
-
-      const march = Math.floor(now / 90);
-      const stageColor = STAGE_COLORS[stage ?? last];
-      const outActive = stage ? OUTBOUND[stage] : true;
-      const backActive = stage ? !OUTBOUND[stage] : true;
-      const activeAlpha = travelling || !stage ? 0.8 : 0.5;
-      drawArc(
-        arcs.out,
-        outActive ? stageColor : "#ffffff",
-        outActive ? activeAlpha : 0.16,
-        outActive ? march : 0,
-      );
-      drawArc(
-        arcs.back,
-        backActive ? stageColor : "#ffffff",
-        backActive ? activeAlpha : 0.16,
-        backActive ? march : 0,
-      );
-
-      drawRipples();
+      drawWire(stage && !outbound ? -1 : 1, Math.floor(now / 90), paid);
+      if (paid) drawGate();
+      drawLedger(now, tick);
       for (const particle of particles) {
         fill(
           Math.round(particle.x),
@@ -519,10 +628,35 @@ export default function FlowScene({
           particle.life,
         );
       }
-      drawAvatar(0, stageColor, Math.round(Math.sin(now / 650)));
-      drawAvatar(1, stageColor, Math.round(Math.sin(now / 650 + Math.PI)));
+      const stageColor = STAGE_COLORS[stage ?? last];
+      drawAvatar(0, stageColor);
+      drawAvatar(1, stageColor);
+
       if (stage && travelling) {
-        drawPacket(stage, easeInOut(within / TRAVEL_MS));
+        const t = easeInOut(within / TRAVEL_MS);
+        const stop = paid ? gateX - 3 : nodeX[1];
+        if (stage === "request") {
+          drawMessage(stage, nodeX[0], stop, t);
+        } else if (stage === "challenge") {
+          drawMessage(stage, stop, nodeX[0], t);
+        } else if (stage === "payment") {
+          if (t < DROP_AT) {
+            const x = Math.round(nodeX[0] + (gateX - nodeX[0]) * (t / DROP_AT));
+            if (!insideAvatar(x, wireY)) drawCoin(x, wireY, tick, true);
+          } else {
+            const top = wireY + GATE_HALF + 4;
+            const y = Math.round(
+              top + (ledgerTop - 3 - top) * ((t - DROP_AT) / (1 - DROP_AT)),
+            );
+            drawCoin(gateX, y, tick, false);
+          }
+        } else if (paid && t < CROSSING) {
+          // The request that waited at the paywall goes through.
+          drawMessage("request", stop, nodeX[1], t / CROSSING);
+        } else {
+          const u = paid ? (t - CROSSING) / (1 - CROSSING) : t;
+          drawStream(nodeX[1], nodeX[0], u);
+        }
       }
       ctx!.globalAlpha = 1;
     }

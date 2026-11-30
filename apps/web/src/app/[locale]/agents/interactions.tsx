@@ -27,6 +27,7 @@ import {
   PATH_IDS,
   PAY_INSTALL_COMMAND,
   PROMPTS,
+  SCENE_ENDS,
   STAGE_COLORS,
   getPath,
   type PathId,
@@ -440,7 +441,7 @@ function useReducedMotion() {
   return reduced;
 }
 
-/** Avatars sit at 20% and 80% of the width, matching the scene layout. */
+/** Endpoints sit at 20% and 80% of the width, matching the scene layout. */
 const NODE_LEFT = ["20%", "80%"] as const;
 
 export function FlowVisual() {
@@ -472,7 +473,7 @@ export function FlowVisual() {
         )}
         <FlowScene
           stages={stages}
-          seed={path}
+          ends={SCENE_ENDS[path]}
           replayKey={replay}
           still={reducedMotion}
           onStage={setActive}
@@ -481,7 +482,7 @@ export function FlowVisual() {
           <span
             key={index}
             style={{ left: NODE_LEFT[index] }}
-            className="pointer-events-none absolute top-1/2 mt-12 max-w-[38%] -translate-x-1/2 text-center font-brand-mono text-[11px] uppercase leading-snug tracking-[0.12em] text-white/75 md:mt-[60px]"
+            className="pointer-events-none absolute top-[40%] mt-12 max-w-[38%] -translate-x-1/2 text-center font-brand-mono text-[11px] uppercase leading-snug tracking-[0.12em] text-white/75 md:mt-[60px]"
           >
             {label}
           </span>
