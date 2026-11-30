@@ -82,6 +82,7 @@ export function ForgeWeldHero({
       });
       root.style.opacity = "1";
       if (poster.current) poster.current.style.display = "none";
+      root.setAttribute("data-bldr-intro-done", "");
       setReady(true);
       window.dispatchEvent(new Event(INTRO_DONE_EVENT));
     };
@@ -103,10 +104,14 @@ export function ForgeWeldHero({
               if (poster.current) poster.current.style.display = "none";
             },
             onBuildStart: () => {
+              root.removeAttribute("data-bldr-intro-done");
               setReady(false);
               root.style.opacity = "1";
             },
-            onBuilt: () => setReady(true),
+            onBuilt: () => {
+              root.setAttribute("data-bldr-intro-done", "");
+              setReady(true);
+            },
           },
           { speed: speedFromQuery() },
         );

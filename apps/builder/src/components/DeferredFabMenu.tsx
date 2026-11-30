@@ -24,7 +24,8 @@ export function DeferredFabMenu({ bundled }: { bundled: boolean }) {
   useEffect(() => {
     const start = () => setShow(true);
 
-    if (document.querySelector("[data-bldr-intro]")) {
+    const intro = document.querySelector("[data-bldr-intro]");
+    if (intro && !intro.hasAttribute("data-bldr-intro-done")) {
       const timer = window.setTimeout(start, MAX_WAIT_MS);
       window.addEventListener(INTRO_DONE_EVENT, start, { once: true });
       return () => {
