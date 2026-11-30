@@ -2,6 +2,7 @@ import { useTranslations } from "next-intl";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { cn } from "@/lib/utils";
 import type { SupportedClient } from "@/lib/upgrades/group-by-release";
+import { toClientVersionKey } from "@/lib/upgrades/filter-groups";
 
 /**
  * Lists the client releases that support a protocol version. Clients are
@@ -10,9 +11,13 @@ import type { SupportedClient } from "@/lib/upgrades/group-by-release";
  */
 export function SupportedClients({
   clients,
+  selectedClient = "all",
+  selectedClientVersion = "all",
   className,
 }: {
   clients: SupportedClient[];
+  selectedClient?: string;
+  selectedClientVersion?: string;
   className?: string;
 }) {
   const t = useTranslations("upgrades.clients");
@@ -21,6 +26,8 @@ export function SupportedClients({
     return null;
   }
 
+  const hasFilter = selectedClient !== "all" || selectedClientVersion !== "all";
+
   return (
     <div className={className}>
       <h3 className="m-0 mb-2.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
@@ -28,6 +35,13 @@ export function SupportedClients({
       </h3>
       <ul className="m-0 flex list-none flex-wrap gap-2 p-0">
         {clients.map((client) => {
+          const isMatched =
+            selectedClientVersion !== "all"
+              ? Boolean(client.version) &&
+                toClientVersionKey(client.name, client.version) ===
+                  selectedClientVersion
+              : selectedClient !== "all" && client.name === selectedClient;
+
           const content = (
             <>
               <span className="font-semibold text-white">{client.name}</span>
@@ -47,13 +61,19 @@ export function SupportedClients({
               )}
             </>
           );
-          const itemClassName =
-            "group inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-black/30 px-3 py-1.5 text-[13.5px]";
+          const itemClassName = cn(
+            "group inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg border px-3 py-1.5 text-[13.5px] transition-colors",
+            isMatched
+              ? "border-[#14F195] bg-[#14F195]/10"
+              : "border-white/10 bg-black/30",
+            hasFilter && !isMatched && "opacity-55",
+          );
 
           return (
             <li
               className="min-w-0 max-w-full break-words"
               key={`${client.name}-${client.version}`}
+              data-highlighted={isMatched ? "true" : undefined}
             >
               {client.url ? (
                 <a

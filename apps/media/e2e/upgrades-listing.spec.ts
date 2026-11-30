@@ -123,6 +123,75 @@ for (const width of [1440, 390]) {
     await expect(
       page.getByRole("link", { name: "Agave v4.5 release notes" }),
     ).toBeVisible();
+
+    // Child client and client-version filters narrow protocol versions and highlight matches.
+    const firedancerClient = page.getByRole("button", {
+      name: "Firedancer",
+      exact: true,
+    });
+    await firedancerClient.click();
+    await expect(firedancerClient).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      page.getByRole("heading", { name: "Solana 2.0", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Solana 1.0", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Unscheduled", exact: true }),
+    ).toHaveCount(0);
+
+    const fdVersion = page.getByRole("button", {
+      name: "Firedancer v26.10.8",
+      exact: true,
+    });
+    await fdVersion.click();
+    await expect(fdVersion).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      page.getByRole("heading", { name: "Solana 1.0", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Solana 2.0", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page
+        .locator('li[data-highlighted="true"]')
+        .filter({ hasText: "Firedancer" })
+        .filter({ visible: true }),
+    ).toHaveCount(1);
+    await expectNoOverflow(page);
+
+    await page
+      .getByRole("button", { name: "Reset filters", exact: true })
+      .click();
+    await expect(all).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      page.getByRole("heading", { name: "Unscheduled", exact: true }),
+    ).toBeVisible();
+
+    // Parent legacy toggle and stage filter isolate legacy and stage-specific work.
+    await page
+      .getByRole("button", { name: "Legacy client releases", exact: true })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Agave 4.2", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Solana 1.0", exact: true }),
+    ).toHaveCount(0);
+
+    await page.getByLabel("Upgrade stage").selectOption("partially_active");
+    await expect(
+      page.getByRole("link", { name: "Reduced Rent" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Reduced Slot Times" }),
+    ).toHaveCount(0);
+
+    await page
+      .getByRole("button", { name: "Reset filters", exact: true })
+      .click();
+
     const legacy = page
       .locator("details")
       .filter({
@@ -134,6 +203,24 @@ for (const width of [1440, 390]) {
       legacy.getByText("Legacy client release", { exact: true }),
     ).toBeVisible();
     await expect(legacy.locator('a[href="/upgrades/p-token"]')).toBeVisible();
+
+    // Completed section toggle expands and collapses completed releases.
+    const expandCompleted = page
+      .getByRole("button", { name: "Expand all", exact: true })
+      .filter({ visible: true });
+    await expandCompleted.click();
+    await expect(
+      page
+        .getByRole("button", { name: "Collapse all", exact: true })
+        .filter({ visible: true }),
+    ).toBeVisible();
+    await expect(
+      page.locator('a[href="/upgrades/alpenglow"]').filter({ visible: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "Collapse all", exact: true })
+      .filter({ visible: true })
+      .click();
 
     // Both the preserved legacy overview and an individual upgrade still resolve.
     await page.goto("/upgrades/agave-4-2-release-overview");

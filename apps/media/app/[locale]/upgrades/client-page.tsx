@@ -5,18 +5,56 @@ import { useFormatter, useTranslations } from "next-intl";
 import { Link } from "@workspace/i18n/routing";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { cn } from "@/lib/utils";
-import { STAGE_BADGE_CLASSES } from "@/lib/upgrades/stage";
+import { isUpgradeStage, STAGE_BADGE_CLASSES } from "@/lib/upgrades/stage";
 import { SupportedClients } from "@/components/upgrades/supported-clients";
-import {
-  isReleaseFullyLive,
-  type ReleaseGroup,
-  type UpgradeListItem,
+import type {
+  ReleaseGroup,
+  UpgradeListItem,
+  UpgradeStage,
 } from "@/lib/upgrades/group-by-release";
+import {
+  deriveFilterOptions,
+  filterReleaseGroups,
+  LEGACY_PARENT_KEY,
+  matchesParentFilter,
+  toClientVersionKey,
+  UNSCHEDULED_PARENT_KEY,
+  type FilteredReleaseGroup,
+} from "@/lib/upgrades/filter-groups";
 
 type View = "table" | "cards";
 
 interface UpgradesClientPageProps {
   groups: ReleaseGroup[];
+}
+
+function FilterPillButton({
+  active,
+  onClick,
+  children,
+  size = "md",
+}: {
+  active: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+  size?: "md" | "sm";
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={cn(
+        "rounded-lg border font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
+        size === "md" ? "px-4 py-2.5 text-sm" : "px-3 py-1.5 text-[13px]",
+        active
+          ? "border-[#14F195] bg-[#14F195] text-black"
+          : "border-white/15 bg-white/[0.03] text-white/70 hover:border-white/40 hover:text-white",
+      )}
+    >
+      {children}
+    </button>
+  );
 }
 
 function useReleaseDateLabel(group: ReleaseGroup): string | null {
@@ -219,19 +257,29 @@ function ReleaseHeader({
 function ReleaseSection({
   group,
   forceOpen,
+  selectedClient,
+  selectedClientVersion,
   children,
 }: {
-  group: ReleaseGroup;
+  group: FilteredReleaseGroup;
   forceOpen: boolean;
+  selectedClient: string;
+  selectedClientVersion: string;
   children: React.ReactNode;
 }) {
   const t = useTranslations("upgrades.listing");
 
-  if (!isReleaseFullyLive(group)) {
+  if (!group.isCompleted) {
     return (
       <section className="mb-12 last:mb-0">
         <ReleaseHeader group={group} className="mb-4" />
-        <ReleaseContents group={group}>{children}</ReleaseContents>
+        <ReleaseContents
+          group={group}
+          selectedClient={selectedClient}
+          selectedClientVersion={selectedClientVersion}
+        >
+          {children}
+        </ReleaseContents>
       </section>
     );
   }
@@ -254,7 +302,13 @@ function ReleaseSection({
         </span>
       </summary>
       <div className="border-t border-white/10 p-5">
-        <ReleaseContents group={group}>{children}</ReleaseContents>
+        <ReleaseContents
+          group={group}
+          selectedClient={selectedClient}
+          selectedClientVersion={selectedClientVersion}
+        >
+          {children}
+        </ReleaseContents>
       </div>
     </details>
   );
@@ -262,9 +316,13 @@ function ReleaseSection({
 
 function ReleaseContents({
   group,
+  selectedClient,
+  selectedClientVersion,
   children,
 }: {
   group: ReleaseGroup;
+  selectedClient: string;
+  selectedClientVersion: string;
   children: React.ReactNode;
 }) {
   const t = useTranslations("upgrades.listing");
@@ -274,7 +332,11 @@ function ReleaseContents({
       <VersionOverview group={group} />
       {group.kind === "protocol" && (
         <section className="mb-6 border border-white/10 p-5 md:p-6">
-          <SupportedClients clients={group.clients} />
+          <SupportedClients
+            clients={group.clients}
+            selectedClient={selectedClient}
+            selectedClientVersion={selectedClientVersion}
+          />
           {group.clients.length === 0 && (
             <>
               <h3 className="m-0 mb-2 text-sm font-semibold">
@@ -301,10 +363,16 @@ function ReleaseContents({
 
 function TableView({
   groups,
-  selectedRelease,
+  selectedParent,
+  selectedClient,
+  selectedClientVersion,
+  expandCompleted,
 }: {
-  groups: ReleaseGroup[];
-  selectedRelease: string;
+  groups: FilteredReleaseGroup[];
+  selectedParent: string;
+  selectedClient: string;
+  selectedClientVersion: string;
+  expandCompleted: boolean;
 }) {
   const t = useTranslations("upgrades.listing");
 
@@ -314,7 +382,9 @@ function TableView({
         <ReleaseSection
           key={group.key}
           group={group}
-          forceOpen={selectedRelease === group.key}
+          forceOpen={selectedParent === group.key || expandCompleted}
+          selectedClient={selectedClient}
+          selectedClientVersion={selectedClientVersion}
         >
           {group.upgrades.length > 0 && (
             <div className="overflow-x-auto border border-white/10">
@@ -381,10 +451,16 @@ function TableView({
 
 function CardsView({
   groups,
-  selectedRelease,
+  selectedParent,
+  selectedClient,
+  selectedClientVersion,
+  expandCompleted,
 }: {
-  groups: ReleaseGroup[];
-  selectedRelease: string;
+  groups: FilteredReleaseGroup[];
+  selectedParent: string;
+  selectedClient: string;
+  selectedClientVersion: string;
+  expandCompleted: boolean;
 }) {
   return (
     <>
@@ -392,7 +468,9 @@ function CardsView({
         <ReleaseSection
           key={group.key}
           group={group}
-          forceOpen={selectedRelease === group.key}
+          forceOpen={selectedParent === group.key || expandCompleted}
+          selectedClient={selectedClient}
+          selectedClientVersion={selectedClientVersion}
         >
           {group.upgrades.length > 0 && (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 md:gap-6 xl:grid-cols-3">
@@ -407,14 +485,32 @@ function CardsView({
   );
 }
 
-function CompletedSection({ children }: { children: React.ReactNode }) {
+function CompletedSection({
+  expandCompleted,
+  onToggleExpand,
+  children,
+}: {
+  expandCompleted: boolean;
+  onToggleExpand: () => void;
+  children: React.ReactNode;
+}) {
   const t = useTranslations("upgrades.listing");
 
   return (
     <section className="mt-12">
-      <h2 className="m-0 mb-4 text-[22px] font-semibold tracking-[-0.3px]">
-        {t("completed")}
-      </h2>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <h2 className="m-0 text-[22px] font-semibold tracking-[-0.3px]">
+          {t("completed")}
+        </h2>
+        <button
+          type="button"
+          aria-pressed={expandCompleted}
+          onClick={onToggleExpand}
+          className="rounded-lg border border-white/15 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-white/70 transition-colors hover:border-white/40 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+        >
+          {expandCompleted ? t("collapseCompleted") : t("expandCompleted")}
+        </button>
+      </div>
       {children}
     </section>
   );
@@ -424,24 +520,142 @@ export default function UpgradesClientPage({
   groups,
 }: UpgradesClientPageProps) {
   const t = useTranslations("upgrades.listing");
+  const tStage = useTranslations("upgrades.stage");
   const [view, setView] = useState<View>("table");
-  const [selectedRelease, setSelectedRelease] = useState("all");
+  const [selectedParent, setSelectedParent] = useState("all");
+  const [selectedClient, setSelectedClient] = useState("all");
+  const [selectedClientVersion, setSelectedClientVersion] = useState("all");
+  const [selectedStage, setSelectedStage] = useState<UpgradeStage | "all">(
+    "all",
+  );
+  const [expandCompleted, setExpandCompleted] = useState(false);
 
-  const protocolGroups = groups.filter((group) => group.kind === "protocol");
-  const visibleGroups =
-    selectedRelease === "all"
-      ? [
-          ...protocolGroups,
-          ...groups.filter((group) => group.kind !== "protocol"),
-        ]
-      : protocolGroups.filter((group) => group.key === selectedRelease);
+  const {
+    protocolGroups,
+    hasLegacy,
+    hasUnscheduled,
+    clientNames,
+    clientVersions,
+    availableStages,
+  } = deriveFilterOptions(groups, selectedParent, selectedClient);
+
+  const visibleGroups = filterReleaseGroups(groups, {
+    selectedParent,
+    selectedClient,
+    selectedClientVersion,
+    selectedStage,
+  });
 
   // Releases with nothing left to track sit in their own section at the very
   // end, after Unscheduled, so current and upcoming work stays at the top.
-  const activeGroups = visibleGroups.filter(
-    (group) => !isReleaseFullyLive(group),
-  );
-  const completedGroups = visibleGroups.filter(isReleaseFullyLive);
+  const activeGroups = visibleGroups.filter((group) => !group.isCompleted);
+  const completedGroups = visibleGroups.filter((group) => group.isCompleted);
+
+  const hasActiveFilters =
+    selectedParent !== "all" ||
+    selectedClient !== "all" ||
+    selectedClientVersion !== "all" ||
+    selectedStage !== "all";
+
+  function handleSelectParent(nextParent: string) {
+    const resolvedParent =
+      nextParent !== "all" && selectedParent === nextParent
+        ? "all"
+        : nextParent;
+    setSelectedParent(resolvedParent);
+
+    if (
+      resolvedParent === LEGACY_PARENT_KEY ||
+      resolvedParent === UNSCHEDULED_PARENT_KEY
+    ) {
+      setSelectedClient("all");
+      setSelectedClientVersion("all");
+      return;
+    }
+
+    const matchingGroups = groups.filter((group) =>
+      matchesParentFilter(group, resolvedParent),
+    );
+    const nextClient =
+      selectedClient !== "all" &&
+      matchingGroups.some((group) =>
+        group.clients.some((client) => client.name === selectedClient),
+      )
+        ? selectedClient
+        : "all";
+    if (nextClient !== selectedClient) {
+      setSelectedClient(nextClient);
+    }
+
+    if (selectedClientVersion !== "all") {
+      const stillValid = matchingGroups.some((group) =>
+        group.clients.some(
+          (client) =>
+            Boolean(client.version) &&
+            (nextClient === "all" || client.name === nextClient) &&
+            toClientVersionKey(client.name, client.version) ===
+              selectedClientVersion,
+        ),
+      );
+      if (!stillValid) {
+        setSelectedClientVersion("all");
+      }
+    }
+  }
+
+  function handleSelectClient(nextClient: string) {
+    const resolvedClient =
+      nextClient !== "all" && selectedClient === nextClient
+        ? "all"
+        : nextClient;
+    setSelectedClient(resolvedClient);
+
+    if (
+      resolvedClient !== "all" &&
+      (selectedParent === LEGACY_PARENT_KEY ||
+        selectedParent === UNSCHEDULED_PARENT_KEY)
+    ) {
+      setSelectedParent("all");
+    }
+
+    if (selectedClientVersion !== "all" && resolvedClient !== "all") {
+      const matchesClient = groups.some((group) =>
+        group.clients.some(
+          (client) =>
+            client.name === resolvedClient &&
+            Boolean(client.version) &&
+            toClientVersionKey(client.name, client.version) ===
+              selectedClientVersion,
+        ),
+      );
+      if (!matchesClient) {
+        setSelectedClientVersion("all");
+      }
+    }
+  }
+
+  function handleSelectClientVersion(nextVersionKey: string) {
+    const resolvedKey =
+      nextVersionKey !== "all" && selectedClientVersion === nextVersionKey
+        ? "all"
+        : nextVersionKey;
+    setSelectedClientVersion(resolvedKey);
+
+    if (
+      resolvedKey !== "all" &&
+      (selectedParent === LEGACY_PARENT_KEY ||
+        selectedParent === UNSCHEDULED_PARENT_KEY)
+    ) {
+      setSelectedParent("all");
+    }
+  }
+
+  function resetAllFilters() {
+    setSelectedParent("all");
+    setSelectedClient("all");
+    setSelectedClientVersion("all");
+    setSelectedStage("all");
+  }
 
   if (groups.length === 0) {
     return (
@@ -456,92 +670,276 @@ export default function UpgradesClientPage({
       <p className="mb-6 max-w-3xl text-sm leading-6 text-[#ABABBA]">
         {t("versionExplanation")}
       </p>
-      <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
-        <fieldset className="m-0 min-w-0 border-0 p-0">
-          <legend className="mb-3 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
-            {t("protocolVersion")}
-          </legend>
-          <div className="flex flex-wrap gap-2">
-            {[{ key: "all", name: t("allReleases") }, ...protocolGroups].map(
-              (option) => (
-                <button
-                  key={option.key}
-                  type="button"
-                  aria-pressed={selectedRelease === option.key}
-                  onClick={() => setSelectedRelease(option.key)}
-                  className={cn(
-                    "rounded-lg border px-4 py-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
-                    selectedRelease === option.key
-                      ? "border-[#14F195] bg-[#14F195] text-black"
-                      : "border-white/15 bg-white/[0.03] text-white/70 hover:border-white/40 hover:text-white",
-                  )}
+
+      <div className="mb-8 space-y-5 border-b border-white/10 pb-6">
+        {/* Parent version toggles + list/grid view switcher */}
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="flex min-w-0 flex-wrap items-end gap-x-6 gap-y-4">
+            <fieldset className="m-0 min-w-0 border-0 p-0">
+              <legend className="mb-2.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
+                {t("protocolVersion")}
+              </legend>
+              <div className="flex flex-wrap gap-2">
+                <FilterPillButton
+                  active={selectedParent === "all"}
+                  onClick={() => handleSelectParent("all")}
                 >
-                  {option.name}
-                </button>
-              ),
+                  {t("allReleases")}
+                </FilterPillButton>
+                {protocolGroups.map((option) => (
+                  <FilterPillButton
+                    key={option.key}
+                    active={selectedParent === option.key}
+                    onClick={() => handleSelectParent(option.key)}
+                  >
+                    {option.name}
+                  </FilterPillButton>
+                ))}
+              </div>
+            </fieldset>
+
+            {(hasLegacy || hasUnscheduled) && (
+              <fieldset className="m-0 min-w-0 border-0 p-0">
+                <legend className="mb-2.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
+                  {t("otherReleases")}
+                </legend>
+                <div className="flex flex-wrap gap-2">
+                  {hasLegacy && (
+                    <FilterPillButton
+                      active={selectedParent === LEGACY_PARENT_KEY}
+                      onClick={() => handleSelectParent(LEGACY_PARENT_KEY)}
+                    >
+                      {t("legacyClientReleases")}
+                    </FilterPillButton>
+                  )}
+                  {hasUnscheduled && (
+                    <FilterPillButton
+                      active={selectedParent === UNSCHEDULED_PARENT_KEY}
+                      onClick={() => handleSelectParent(UNSCHEDULED_PARENT_KEY)}
+                    >
+                      {t("unscheduledReleases")}
+                    </FilterPillButton>
+                  )}
+                </div>
+              </fieldset>
             )}
           </div>
-        </fieldset>
-        <div className="hidden flex-shrink-0 gap-0.5 rounded-lg border border-white/10 p-[3px] md:inline-flex">
-          <button
-            type="button"
-            aria-pressed={view === "table"}
-            onClick={() => setView("table")}
-            className={cn(
-              "rounded-md px-4 py-1.5 text-[13.5px] font-medium focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
-              view === "table" ? "bg-white text-black" : "text-white/70",
-            )}
-          >
-            {t("viewList")}
-          </button>
-          <button
-            type="button"
-            aria-pressed={view === "cards"}
-            onClick={() => setView("cards")}
-            className={cn(
-              "rounded-md px-4 py-1.5 text-[13.5px] font-medium focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
-              view === "cards" ? "bg-white text-black" : "text-white/70",
-            )}
-          >
-            {t("viewGrid")}
-          </button>
+
+          <div className="hidden flex-shrink-0 gap-0.5 rounded-lg border border-white/10 p-[3px] md:inline-flex">
+            <button
+              type="button"
+              aria-pressed={view === "table"}
+              onClick={() => setView("table")}
+              className={cn(
+                "rounded-md px-4 py-1.5 text-[13.5px] font-medium focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
+                view === "table" ? "bg-white text-black" : "text-white/70",
+              )}
+            >
+              {t("viewList")}
+            </button>
+            <button
+              type="button"
+              aria-pressed={view === "cards"}
+              onClick={() => setView("cards")}
+              className={cn(
+                "rounded-md px-4 py-1.5 text-[13.5px] font-medium focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
+                view === "cards" ? "bg-white text-black" : "text-white/70",
+              )}
+            >
+              {t("viewGrid")}
+            </button>
+          </div>
         </div>
+
+        {/* Child version filters/toggles (validator clients, client versions, upgrade stage) */}
+        {(clientNames.length > 0 ||
+          clientVersions.length > 0 ||
+          availableStages.length > 0) && (
+          <div className="flex flex-wrap items-end gap-x-6 gap-y-4 pt-1">
+            {clientNames.length > 0 && (
+              <fieldset className="m-0 min-w-0 border-0 p-0">
+                <legend className="mb-2 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
+                  {t("validatorClient")}
+                </legend>
+                <div className="flex flex-wrap gap-2">
+                  <FilterPillButton
+                    size="sm"
+                    active={selectedClient === "all"}
+                    onClick={() => handleSelectClient("all")}
+                  >
+                    {t("allClients")}
+                  </FilterPillButton>
+                  {clientNames.map((clientName) => (
+                    <FilterPillButton
+                      key={clientName}
+                      size="sm"
+                      active={selectedClient === clientName}
+                      onClick={() => handleSelectClient(clientName)}
+                    >
+                      {clientName}
+                    </FilterPillButton>
+                  ))}
+                </div>
+              </fieldset>
+            )}
+
+            {clientVersions.length > 0 && (
+              <fieldset className="m-0 min-w-0 border-0 p-0">
+                <legend className="mb-2 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
+                  {t("clientVersion")}
+                </legend>
+                <div className="flex flex-wrap gap-2">
+                  <FilterPillButton
+                    size="sm"
+                    active={selectedClientVersion === "all"}
+                    onClick={() => handleSelectClientVersion("all")}
+                  >
+                    {t("allClientVersions")}
+                  </FilterPillButton>
+                  {clientVersions.map((option) => (
+                    <FilterPillButton
+                      key={option.key}
+                      size="sm"
+                      active={selectedClientVersion === option.key}
+                      onClick={() => handleSelectClientVersion(option.key)}
+                    >
+                      {option.label}
+                    </FilterPillButton>
+                  ))}
+                </div>
+              </fieldset>
+            )}
+
+            {availableStages.length > 0 && (
+              <div className="flex min-w-0 flex-col">
+                <label
+                  htmlFor="upgrades-stage-filter"
+                  className="mb-2 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50"
+                >
+                  {t("upgradeStage")}
+                </label>
+                <select
+                  id="upgrades-stage-filter"
+                  value={selectedStage}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setSelectedStage(isUpgradeStage(value) ? value : "all");
+                  }}
+                  className="rounded-lg border border-white/15 bg-black px-3 py-1.5 text-[13px] font-medium text-white transition-colors hover:border-white/40 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+                >
+                  <option value="all">{t("allStages")}</option>
+                  {availableStages.map((stage) => (
+                    <option key={stage} value={stage}>
+                      {tStage(stage)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+        )}
+
+        {hasActiveFilters && (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs text-white/60">
+            <span>
+              {t("filterSummary", {
+                shown: visibleGroups.length,
+                total: groups.length,
+              })}
+            </span>
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="rounded-md border border-white/15 px-3 py-1 text-xs font-medium text-white/80 transition-colors hover:border-[#14F195] hover:text-[#14F195] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+            >
+              {t("resetFilters")}
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Mobile always gets Grid — the table's horizontal scroll doesn't work well at that width. */}
-      <div className="md:hidden">
-        <CardsView groups={activeGroups} selectedRelease={selectedRelease} />
-        {completedGroups.length > 0 && (
-          <CompletedSection>
+      {visibleGroups.length === 0 ? (
+        <div className="border border-white/10 bg-white/[0.02] px-6 py-12 text-center">
+          <p className="m-0 text-sm text-[#ABABBA]">{t("filteredEmpty")}</p>
+          <button
+            type="button"
+            onClick={resetAllFilters}
+            className="mt-4 rounded-lg border border-[#14F195] bg-[#14F195]/10 px-4 py-2 text-sm font-medium text-[#14F195] transition-colors hover:bg-[#14F195] hover:text-black focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]"
+          >
+            {t("resetFilters")}
+          </button>
+        </div>
+      ) : (
+        <>
+          {/* Mobile always gets Grid — the table's horizontal scroll doesn't work well at that width. */}
+          <div className="md:hidden">
             <CardsView
-              groups={completedGroups}
-              selectedRelease={selectedRelease}
+              groups={activeGroups}
+              selectedParent={selectedParent}
+              selectedClient={selectedClient}
+              selectedClientVersion={selectedClientVersion}
+              expandCompleted={expandCompleted}
             />
-          </CompletedSection>
-        )}
-      </div>
-      <div className="hidden md:block">
-        {view === "table" ? (
-          <TableView groups={activeGroups} selectedRelease={selectedRelease} />
-        ) : (
-          <CardsView groups={activeGroups} selectedRelease={selectedRelease} />
-        )}
-        {completedGroups.length > 0 && (
-          <CompletedSection>
+            {completedGroups.length > 0 && (
+              <CompletedSection
+                expandCompleted={expandCompleted}
+                onToggleExpand={() => setExpandCompleted((prev) => !prev)}
+              >
+                <CardsView
+                  groups={completedGroups}
+                  selectedParent={selectedParent}
+                  selectedClient={selectedClient}
+                  selectedClientVersion={selectedClientVersion}
+                  expandCompleted={expandCompleted}
+                />
+              </CompletedSection>
+            )}
+          </div>
+          <div className="hidden md:block">
             {view === "table" ? (
               <TableView
-                groups={completedGroups}
-                selectedRelease={selectedRelease}
+                groups={activeGroups}
+                selectedParent={selectedParent}
+                selectedClient={selectedClient}
+                selectedClientVersion={selectedClientVersion}
+                expandCompleted={expandCompleted}
               />
             ) : (
               <CardsView
-                groups={completedGroups}
-                selectedRelease={selectedRelease}
+                groups={activeGroups}
+                selectedParent={selectedParent}
+                selectedClient={selectedClient}
+                selectedClientVersion={selectedClientVersion}
+                expandCompleted={expandCompleted}
               />
             )}
-          </CompletedSection>
-        )}
-      </div>
+            {completedGroups.length > 0 && (
+              <CompletedSection
+                expandCompleted={expandCompleted}
+                onToggleExpand={() => setExpandCompleted((prev) => !prev)}
+              >
+                {view === "table" ? (
+                  <TableView
+                    groups={completedGroups}
+                    selectedParent={selectedParent}
+                    selectedClient={selectedClient}
+                    selectedClientVersion={selectedClientVersion}
+                    expandCompleted={expandCompleted}
+                  />
+                ) : (
+                  <CardsView
+                    groups={completedGroups}
+                    selectedParent={selectedParent}
+                    selectedClient={selectedClient}
+                    selectedClientVersion={selectedClientVersion}
+                    expandCompleted={expandCompleted}
+                  />
+                )}
+              </CompletedSection>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }
