@@ -369,13 +369,11 @@ function ReleaseContents({
 
 function TableView({
   groups,
-  selectedParent,
   selectedClient,
   selectedClientVersion,
   expandCompleted,
 }: {
   groups: FilteredReleaseGroup[];
-  selectedParent: string;
   selectedClient: string;
   selectedClientVersion: string;
   expandCompleted: boolean;
@@ -388,7 +386,7 @@ function TableView({
         <ReleaseSection
           key={group.key}
           group={group}
-          forceOpen={selectedParent === group.key || expandCompleted}
+          forceOpen={expandCompleted}
           selectedClient={selectedClient}
           selectedClientVersion={selectedClientVersion}
         >
@@ -457,13 +455,11 @@ function TableView({
 
 function CardsView({
   groups,
-  selectedParent,
   selectedClient,
   selectedClientVersion,
   expandCompleted,
 }: {
   groups: FilteredReleaseGroup[];
-  selectedParent: string;
   selectedClient: string;
   selectedClientVersion: string;
   expandCompleted: boolean;
@@ -474,7 +470,7 @@ function CardsView({
         <ReleaseSection
           key={group.key}
           group={group}
-          forceOpen={selectedParent === group.key || expandCompleted}
+          forceOpen={expandCompleted}
           selectedClient={selectedClient}
           selectedClientVersion={selectedClientVersion}
         >
@@ -569,6 +565,7 @@ export default function UpgradesClientPage({
         ? "all"
         : nextParent;
     setSelectedParent(resolvedParent);
+    setExpandCompleted(groups.some((group) => group.key === resolvedParent));
 
     if (
       resolvedParent === LEGACY_PARENT_KEY ||
@@ -887,7 +884,6 @@ export default function UpgradesClientPage({
           <div className="md:hidden">
             <CardsView
               groups={activeGroups}
-              selectedParent={selectedParent}
               selectedClient={selectedClient}
               selectedClientVersion={selectedClientVersion}
               expandCompleted={expandCompleted}
@@ -899,7 +895,6 @@ export default function UpgradesClientPage({
               >
                 <CardsView
                   groups={completedGroups}
-                  selectedParent={selectedParent}
                   selectedClient={selectedClient}
                   selectedClientVersion={selectedClientVersion}
                   expandCompleted={expandCompleted}
@@ -911,7 +906,6 @@ export default function UpgradesClientPage({
             {view === "table" ? (
               <TableView
                 groups={activeGroups}
-                selectedParent={selectedParent}
                 selectedClient={selectedClient}
                 selectedClientVersion={selectedClientVersion}
                 expandCompleted={expandCompleted}
@@ -919,7 +913,6 @@ export default function UpgradesClientPage({
             ) : (
               <CardsView
                 groups={activeGroups}
-                selectedParent={selectedParent}
                 selectedClient={selectedClient}
                 selectedClientVersion={selectedClientVersion}
                 expandCompleted={expandCompleted}
@@ -933,7 +926,6 @@ export default function UpgradesClientPage({
                 {view === "table" ? (
                   <TableView
                     groups={completedGroups}
-                    selectedParent={selectedParent}
                     selectedClient={selectedClient}
                     selectedClientVersion={selectedClientVersion}
                     expandCompleted={expandCompleted}
@@ -941,7 +933,6 @@ export default function UpgradesClientPage({
                 ) : (
                   <CardsView
                     groups={completedGroups}
-                    selectedParent={selectedParent}
                     selectedClient={selectedClient}
                     selectedClientVersion={selectedClientVersion}
                     expandCompleted={expandCompleted}

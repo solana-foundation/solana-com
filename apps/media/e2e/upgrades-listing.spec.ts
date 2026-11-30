@@ -255,6 +255,12 @@ for (const width of [1440, 390]) {
       .getByRole("button", { name: "Collapse all", exact: true })
       .filter({ visible: true })
       .click();
+    await expect(legacy).not.toHaveAttribute("open", "");
+    await expect(
+      page
+        .getByRole("button", { name: "Expand all", exact: true })
+        .filter({ visible: true }),
+    ).toBeVisible();
 
     // Both the preserved legacy overview and an individual upgrade still resolve.
     await page.goto("/upgrades/agave-4-2-release-overview");
