@@ -1,5 +1,6 @@
 "use client";
 
+import { Link as ChromeLink } from "@solana-com/ui-chrome/link";
 import Link from "next/link";
 import { useEffect, useState, type ReactNode } from "react";
 import {
@@ -212,6 +213,18 @@ function Bars({
 
 // ---- the fund ticket ------------------------------------------------------------------
 
+// Each extension on the share mint, with its page in the developer docs.
+const EXTENSION_DOCS = "/developers/docs/tokens/extensions";
+const EXTENSIONS = [
+  { label: "Transfer hook", slug: "transfer-hook" },
+  { label: "Permanent delegate", slug: "permanent-delegate" },
+  { label: "Frozen by default", slug: "default-state" },
+  { label: "Pausable", slug: "pausable" },
+  { label: "Permissioned burn", slug: "permissioned-burn" },
+];
+const extensionLinkClass =
+  "rounded-sm underline decoration-black/25 underline-offset-[3px] transition-colors hover:text-black hover:decoration-black focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black";
+
 function SharesCard({
   fund,
   stages,
@@ -283,16 +296,23 @@ function SharesCard({
         </div>
       </div>
       <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-black/[0.12] pt-3 text-[11px] text-black/55">
-        {[
-          "Transfer hook",
-          "Permanent delegate",
-          "Frozen by default",
-          "Pausable",
-          "Permissioned burn",
-        ].map((x) => (
-          <span key={x}>{x}</span>
+        {EXTENSIONS.map((x) => (
+          <ChromeLink
+            key={x.slug}
+            href={`${EXTENSION_DOCS}/${x.slug}`}
+            hrefLang="en"
+            className={extensionLinkClass}
+          >
+            {x.label}
+          </ChromeLink>
         ))}
-        <span className="ml-auto text-[10px]">Token-2022 extensions</span>
+        <ChromeLink
+          href={EXTENSION_DOCS}
+          hrefLang="en"
+          className={`ml-auto text-[10px] ${extensionLinkClass}`}
+        >
+          Token-2022 extensions
+        </ChromeLink>
       </div>
     </section>
   );
@@ -441,7 +461,11 @@ function CapCard({
 function Guardrails({ stages }: { stages: Record<StageKey, StageState> }) {
   const held = GUARDRAILS.map((g) => {
     const e = stages[g.stage].events.find((x) => x.kind === "refused");
-    return { ...g, error: e && e.kind === "refused" ? e.error : null };
+    return {
+      ...g,
+      step: STAGES.findIndex((s) => s.key === g.stage) + 1,
+      error: e && e.kind === "refused" ? e.error : null,
+    };
   });
   const count = held.filter((g) => g.error).length;
   return (
@@ -472,8 +496,13 @@ function Guardrails({ stages }: { stages: Record<StageKey, StageState> }) {
             key={g.expected}
             className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2.5 text-xs"
           >
-            <span className={g.error ? "text-white" : "text-nd-mid-em-text"}>
-              {g.rule}
+            <span className="flex min-w-0 items-baseline gap-2.5">
+              <span className="shrink-0 rounded-full border border-nd-border-light px-1.5 py-0.5 font-brand-mono text-[10px] leading-none text-nd-mid-em-text">
+                Step {String(g.step).padStart(2, "0")}
+              </span>
+              <span className={g.error ? "text-white" : "text-nd-mid-em-text"}>
+                {g.rule}
+              </span>
             </span>
             <span
               className={`flex items-center gap-1.5 font-brand-mono text-[10px] ${g.error ? "text-nd-highlight-green" : "text-nd-mid-em-text/70"}`}
