@@ -1,4 +1,4 @@
-import { DevelopersEvmToSvmClientDifferencesPage } from "./developers-evm-to-svm-client-differences";
+import { DevelopersEvmToSvmErc1155Page } from "./developers-evm-to-svm-erc1155";
 import { getAlternates } from "@workspace/i18n/routing";
 import { getTranslations } from "next-intl/server";
 
@@ -7,18 +7,15 @@ type Props = { params: Promise<{ locale: string }> };
 export const revalidate = 60;
 
 export default async function Page(_props: Props) {
-  return <DevelopersEvmToSvmClientDifferencesPage />;
+  return <DevelopersEvmToSvmErc1155Page />;
 }
 
 export async function generateMetadata({ params }: Props) {
   const { locale } = await params;
-  const t = await getTranslations("developers-evm-to-svm-client-differences");
+  const t = await getTranslations("developers-evm-to-svm-erc1155");
   return {
     title: t("meta.seoTitle"),
     description: t("meta.seoDescription"),
-    alternates: getAlternates(
-      "/developers/migrate-to-solana/client-differences",
-      locale,
-    ),
+    alternates: getAlternates("/developers/migrate-to-solana/erc1155", locale),
   };
 }

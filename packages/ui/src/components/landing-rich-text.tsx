@@ -55,6 +55,41 @@ export function headingId(text: string): string {
     .toLowerCase();
 }
 
+/**
+ * Inline counterpart of HtmlParser: the same sanitizer, rendered in a span so
+ * it can sit inside a sentence, a card, or a table cell.
+ */
+export function InlineHtml({
+  rawHtml,
+  className,
+}: {
+  rawHtml?: string;
+  className?: string;
+}) {
+  if (typeof rawHtml !== "string" || !rawHtml) return null;
+
+  const cleanHtml = sanitizeHtml(rawHtml, SANITIZE_OPTIONS);
+
+  const options: HTMLReactParserOptions = {
+    replace(node) {
+      if (!(node instanceof Element)) return;
+      if (node.name === "script") return <></>;
+      if (node.name === "a") {
+        const href = node.attribs.href;
+        const safeHref =
+          href && !/^\s*(?:javascript|data):/i.test(href) ? href : undefined;
+        return (
+          <a {...attributesToProps(node.attribs)} href={safeHref}>
+            {domToReact(node.children as DOMNode[], options)}
+          </a>
+        );
+      }
+    },
+  };
+
+  return <span className={className}>{parse(cleanHtml, options)}</span>;
+}
+
 export function HtmlParser({
   rawHtml,
   classes,

@@ -414,6 +414,29 @@ const chainMigrationRedirects: RedirectInput[] = [
     destination: "/developers/migrate-to-solana/cosmos/cosmwasm",
     permanent: true,
   },
+  // Four EVM primers were merged into the Complete Guide. Each old URL lands
+  // on the section that replaced it.
+  {
+    source: "/developers/migrate-to-solana/consensus",
+    destination: "/developers/migrate-to-solana/complete-guide#consensus",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/accounts",
+    destination: "/developers/migrate-to-solana/complete-guide#accounts",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/smart-contracts",
+    destination: "/developers/migrate-to-solana/complete-guide#programs",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/client-differences",
+    destination:
+      "/developers/migrate-to-solana/complete-guide#clients-and-nodes",
+    permanent: true,
+  },
 ];
 
 export default {
