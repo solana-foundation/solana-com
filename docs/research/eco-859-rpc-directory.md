@@ -71,8 +71,11 @@ Concept C desktop:
 `interactive request path + region controls → benchmark map → providers`;
 mobile: `stepper → metric cards → providers`. The provider discovery flow in B
 is: choose production path → read provider list caveat → search a name → open
-its human-facing page → consult evaluation guide. Alphabetical ordering is
-deterministic and neutral.
+its human-facing page → consult evaluation guide. The initial concept used
+alphabetical ordering. Following Tim’s review on 1 December 2026, provider
+listings are shuffled on each page load so each operator has the same chance of
+appearing first. The order stays stable during search, filtering, and view
+changes.
 
 ## Task-based heuristic review and revision
 
@@ -196,13 +199,13 @@ The render approach follows Three.js guidance on
 and
 [disposing GPU resources](https://threejs.org/manual/pages/how-to-dispose-of-objects.html).
 
-Official endpoints remain separate from the neutral, alphabetical 15-provider
-grid. Search and path changes preserve each other's URL parameters. The
-delegation program section has been removed at the requester’s direction. Copy
-controls report success or failure. At 1440px and 320px the route strip, CTA,
-and diagrams were checked in Chromium; the desktop test confirmed a WebGL canvas
-and mobile confirmed SVG without horizontal overflow. This visual revision does
-not alter provider sources or the held-entry decisions above.
+Official endpoints remain separate from the neutral, shuffled 15-provider grid.
+Search and path changes preserve each other's URL parameters. The delegation
+program section has been removed at the requester’s direction. Copy controls
+report success or failure. At 1440px and 320px the route strip, CTA, and
+diagrams were checked in Chromium; the desktop test confirmed a WebGL canvas and
+mobile confirmed SVG without horizontal overflow. This visual revision does not
+alter provider sources or the held-entry decisions above.
 
 ## Feature evidence for directory filters
 
