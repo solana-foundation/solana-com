@@ -30,6 +30,7 @@ export function isProxiedPath(normalizedPathname: string) {
     normalizedPathname.startsWith("/developers/templates") ||
     normalizedPathname.startsWith("/developers/cookbook") ||
     normalizedPathname.startsWith("/developers/bootcamp") ||
+    normalizedPathname.startsWith("/developers/docs") ||
     normalizedPathname.startsWith("/docs") ||
     (normalizedPathname.startsWith("/news") &&
       !normalizedPathname.startsWith("/newsletter")) ||
@@ -106,6 +107,13 @@ export default async function middleware(req: NextRequest) {
   // extension or through content negotiation.
   const acceptHeader = req.headers.get("accept") || "";
   const wantsMarkdown = acceptHeader.includes("text/markdown");
+
+  // /agents has a Markdown twin at /agents.md (English only).
+  if (wantsMarkdown && normalizedPath === "/agents") {
+    const url = req.nextUrl.clone();
+    url.pathname = "/agents.md";
+    return NextResponse.rewrite(url);
+  }
 
   if (
     wantsMarkdown &&
