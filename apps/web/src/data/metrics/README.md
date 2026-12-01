@@ -24,6 +24,7 @@ key prefix:
 | `dao.json`          | `dao.*`          | DAO counts and treasuries                                                            |
 | `research.json`     | `research.*`     | Network Health Report snapshots                                                      |
 | `agents.json`       | `agents.*`       | Agent Registry action costs                                                          |
+| `security.json`     | `security.*`     | STRIDE, AI vulnerability detection, and SIRN program figures                         |
 
 `claims/prose.json` covers numbers written inside sentences (see
 [Numbers in prose](#numbers-in-prose)).

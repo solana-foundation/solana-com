@@ -15,6 +15,7 @@ import privacy from "@/data/metrics/privacy.json";
 import pyusd from "@/data/metrics/pyusd.json";
 import research from "@/data/metrics/research.json";
 import rwa from "@/data/metrics/rwa.json";
+import security from "@/data/metrics/security.json";
 import stablecoins from "@/data/metrics/stablecoins.json";
 import tokenization from "@/data/metrics/tokenization.json";
 import x402 from "@/data/metrics/x402.json";
@@ -41,6 +42,7 @@ const registryFiles = {
   pyusd,
   research,
   rwa,
+  security,
   stablecoins,
   tokenization,
   x402,
