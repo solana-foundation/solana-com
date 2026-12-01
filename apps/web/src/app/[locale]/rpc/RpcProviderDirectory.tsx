@@ -29,7 +29,10 @@ import {
   type RpcView,
 } from "./directory-state";
 import type { RpcCopy } from "./rpc";
-import { typeScale } from "./typography";
+import { Input } from "@workspace/ui/input";
+import { Container } from "@/component-library/container";
+import { Button } from "@/component-library/button";
+import { IconButton } from "@/component-library/icon-button";
 
 const focus =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white";
@@ -54,7 +57,6 @@ function LatencyLink({
     </Link>
   );
 }
-const shell = "mx-auto w-full max-w-[1440px] px-5 md:px-8 xl:px-10";
 const listingUrl =
   "https://github.com/solana-foundation/solana-com/blob/main/apps/web/CONTRIBUTING.md#rpc-providers";
 const popularFeatures: RpcFeatureId[] = [
@@ -188,6 +190,19 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
       `${provider.name} ${pins.includes(provider.id) ? copy.removedFromCompare : copy.addedToCompare}. ${next.length} ${copy.selectedForCompare}.`,
     );
   };
+  const removeComparedProvider = (provider: RpcProvider) => {
+    const index = selected.findIndex((item) => item.id === provider.id);
+    togglePin(provider);
+    window.requestAnimationFrame(() => {
+      const remaining = document.querySelectorAll<HTMLButtonElement>(
+        "#rpc-compare [data-remove-provider]",
+      );
+      (
+        remaining[Math.min(index, remaining.length - 1)] ??
+        document.getElementById("rpc-results")
+      )?.focus();
+    });
+  };
   const removeEmptyStateFilter = (id: RpcFeatureId) => {
     toggleFeature(id);
     window.requestAnimationFrame(() => {
@@ -207,25 +222,40 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
     url.searchParams.delete("f");
     window.history.pushState(window.history.state, "", url);
     setAnnouncement("");
+    document.getElementById("rpc-search")?.focus();
   };
   const pinButton = (provider: RpcProvider, compact = false) => {
     const pinned = pins.includes(provider.id);
+    const icon = pinned ? (
+      <Check className="size-4" aria-hidden="true" />
+    ) : (
+      <Plus className="size-4" aria-hidden="true" />
+    );
+    if (compact) {
+      return (
+        <IconButton
+          type="button"
+          variant="vibrant"
+          aria-pressed={pinned}
+          aria-label={`${copy.shortlist}: ${provider.name}`}
+          onClick={() => togglePin(provider)}
+          icon={icon}
+          className={`shrink-0 ${pinned ? "!bg-white !text-black" : ""} ${focus}`}
+        />
+      );
+    }
     return (
-      <button
-        type="button"
+      <Button
+        variant={pinned ? "primary" : "tertiary"}
         aria-pressed={pinned}
-        aria-label={compact ? `${copy.shortlist}: ${provider.name}` : undefined}
         onClick={() => togglePin(provider)}
-        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border text-sm ${compact ? "size-8 justify-center" : "min-h-9 px-3 py-1.5 text-[13px]"} ${pinned ? "border-white !bg-white text-black" : "border-nd-border-prominent text-white hover:border-white"} ${focus}`}
+        className={`shrink-0 ${focus}`}
+        showLeftIcon
+        leftIcon={icon}
       >
-        {pinned ? (
-          <Check className="size-4" aria-hidden="true" />
-        ) : (
-          <Plus className="size-4" aria-hidden="true" />
-        )}
-        {!compact && (pinned ? copy.shortlisted : copy.shortlist)}
-        {!compact && <span className="sr-only">: {provider.name}</span>}
-      </button>
+        {pinned ? copy.shortlisted : copy.shortlist}
+        <span className="sr-only">: {provider.name}</span>
+      </Button>
     );
   };
 
@@ -246,7 +276,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
           type="button"
           aria-pressed={view === id}
           onClick={() => changeView(id)}
-          className={`inline-flex items-center gap-2 px-3 text-sm first:border-r first:border-nd-border-prominent ${view === id ? "!bg-white/10 text-white" : "text-nd-mid-em-text hover:text-white"} ${focus}`}
+          className={`inline-flex items-center gap-2 px-3 text-sm first:border-e first:border-nd-border-prominent ${view === id ? "!bg-white/10 text-white" : "text-nd-mid-em-text hover:text-white"} ${focus}`}
         >
           <Icon className="size-4" aria-hidden="true" />
           <span className="sr-only sm:not-sr-only">{viewName}</span>
@@ -265,17 +295,17 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
   return (
     <section
       id="providers"
-      className="border-b border-nd-border-light"
+      className="scroll-mt-24 border-b border-nd-border-light"
       aria-labelledby="providers-heading"
     >
-      <div className={`${shell} py-14 md:py-20 xl:py-24`}>
+      <Container className="py-14 md:py-20 xl:py-24">
         <div className="grid border-y border-nd-border-light lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)]">
-          <div className="py-8 lg:py-10 lg:pr-10">
-            <h2 id="providers-heading" className={typeScale.headingL}>
+          <div className="py-8 lg:py-10 lg:pe-10">
+            <h2 id="providers-heading" className="nd-heading-l">
               {copy.directoryTitle}
             </h2>
           </div>
-          <div className="border-t border-nd-border-light py-8 lg:border-l lg:border-t-0 lg:py-10 lg:pl-10">
+          <div className="border-t border-nd-border-light py-8 lg:border-s lg:border-t-0 lg:py-10 lg:ps-10">
             <h3 className="text-sm font-medium text-white">
               {copy.policyLabel}
             </h3>
@@ -337,24 +367,27 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
               {copy.searchLabel}
             </label>
             <Search
-              className="pointer-events-none absolute left-3.5 top-3.5 size-5 text-nd-mid-em-text"
+              className="pointer-events-none absolute start-3.5 top-3.5 size-5 text-nd-mid-em-text"
               aria-hidden="true"
             />
-            <input
+            <Input
               id="rpc-search"
               type="search"
               maxLength={100}
               value={query}
               onChange={(event) => updateQuery(event.target.value)}
               placeholder={copy.searchPlaceholder}
-              className={`h-12 w-full border border-nd-border-prominent bg-transparent pl-11 pr-9 text-base text-white placeholder:text-nd-mid-em-text focus:border-white focus:outline-none ${focus}`}
+              className={`h-12 rounded-none border-nd-border-prominent bg-transparent ps-11 pe-12 text-base text-white shadow-none placeholder:text-nd-mid-em-text focus-visible:border-white focus-visible:ring-0 md:text-base ${focus}`}
             />
             {query && (
               <button
                 type="button"
-                onClick={() => updateQuery("")}
+                onClick={() => {
+                  updateQuery("");
+                  document.getElementById("rpc-search")?.focus();
+                }}
                 aria-label={copy.clear}
-                className={`absolute right-2 top-3 inline-flex size-6 items-center justify-center text-nd-mid-em-text hover:text-white ${focus}`}
+                className={`absolute end-1 top-1 inline-flex size-10 items-center justify-center text-nd-mid-em-text hover:text-white ${focus}`}
               >
                 <X className="size-4" aria-hidden="true" />
               </button>
@@ -462,7 +495,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                 className={`inline-flex cursor-pointer list-none items-center gap-2 text-sm text-white [&::-webkit-details-marker]:hidden ${focus}`}
               >
                 <Plus
-                  className="size-4 transition-transform group-open/defs:rotate-45"
+                  className="size-4 transition-transform motion-reduce:transition-none group-open/defs:rotate-45"
                   aria-hidden="true"
                 />
                 {copy.definitionsToggle}
@@ -528,7 +561,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                   </button>
                 )}
               </p>
-              {viewSwitch("flex h-9 sm:hidden")}
+              {viewSwitch("flex h-10 sm:hidden")}
               {pins.length > 0 && (
                 <a
                   href="#rpc-compare"
@@ -549,14 +582,12 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
 
             {results.length === 0 ? (
               <div className="mt-5 border border-nd-border-light p-8">
-                <p className={`${typeScale.headingXs}`}>
+                <p className="nd-heading-xs">
                   {features.length ? copy.emptyFiltered : copy.noResults}
                 </p>
                 {features.length > 0 && (
                   <>
-                    <p
-                      className={`${typeScale.bodyS} mt-3 max-w-xl text-nd-mid-em-text`}
-                    >
+                    <p className="nd-body-s !mt-3 max-w-xl text-nd-mid-em-text">
                       {copy.emptyEvidence}
                     </p>
                     <ul
@@ -596,9 +627,14 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                 </button>
               </div>
             ) : view === "table" ? (
-              <div className="relative mt-5 overflow-x-auto border border-nd-border-light">
-                <table className="w-full min-w-[900px] border-collapse text-left text-sm">
-                  <caption className="caption-top border-b border-nd-border-light px-4 py-3 text-left text-xs text-nd-mid-em-text">
+              <div
+                role="region"
+                aria-label={copy.tableCaption}
+                tabIndex={0}
+                className={`relative mt-5 overflow-x-auto border border-nd-border-light ${focus}`}
+              >
+                <table className="w-full min-w-[900px] border-collapse text-start text-sm">
+                  <caption className="caption-top border-b border-nd-border-light px-4 py-3 text-start text-xs text-nd-mid-em-text">
                     {copy.tableCaption}
                   </caption>
                   <thead>
@@ -606,7 +642,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                       <th
                         scope="col"
                         rowSpan={2}
-                        className="sticky left-0 z-10 border-b border-r border-nd-border-light bg-nd-bg p-4 align-bottom font-brand-mono text-xs font-normal text-nd-mid-em-text"
+                        className="text-start sticky start-0 z-10 border-b border-e border-nd-border-light bg-nd-bg p-4 align-bottom font-brand-mono text-xs font-normal text-nd-mid-em-text"
                       >
                         {copy.providerColumn}
                       </th>
@@ -617,7 +653,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                           colSpan={
                             RPC_FEATURES.filter((f) => f.group === group).length
                           }
-                          className="border-b border-r border-nd-border-light px-3 py-2 text-xs font-normal text-nd-mid-em-text last:border-r-0"
+                          className="text-start border-b border-e border-nd-border-light px-3 py-2 text-xs font-normal text-nd-mid-em-text last:border-e-0"
                         >
                           {copy.featureGroups[group]}
                         </th>
@@ -628,7 +664,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                         <th
                           key={id}
                           scope="col"
-                          className={`border-b border-r border-nd-border-light px-3 py-3 align-bottom text-xs font-medium last:border-r-0 ${features.includes(id) ? "text-nd-highlight-green" : "text-white"}`}
+                          className={`text-start border-b border-e border-nd-border-light px-3 py-3 align-bottom text-xs font-medium last:border-e-0 ${features.includes(id) ? "text-nd-highlight-green" : "text-white"}`}
                         >
                           {copy.featureLabels[id]}
                         </th>
@@ -640,7 +676,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                       <tr key={provider.id} className="hover:bg-white/[0.03]">
                         <th
                           scope="row"
-                          className="sticky left-0 z-10 min-w-[150px] border-b border-r border-nd-border-light bg-nd-bg p-3 font-medium md:min-w-[200px] md:p-4"
+                          className="text-start sticky start-0 z-10 min-w-[150px] border-b border-e border-nd-border-light bg-nd-bg p-3 font-medium md:min-w-[200px] md:p-4"
                         >
                           <div className="flex items-center justify-between gap-3">
                             <a
@@ -669,7 +705,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                           return (
                             <td
                               key={id}
-                              className="border-b border-r border-nd-border-light p-0 text-center last:border-r-0"
+                              className="border-b border-e border-nd-border-light p-0 text-center last:border-e-0"
                             >
                               {evidence ? (
                                 <a
@@ -705,7 +741,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                 </table>
               </div>
             ) : (
-              <ul className="mt-5 grid border-l border-t border-nd-border-light sm:grid-cols-2 xl:grid-cols-3">
+              <ul className="mt-5 grid border-s border-t border-nd-border-light sm:grid-cols-2 xl:grid-cols-3">
                 {results.map((provider) => {
                   const cited = RPC_FEATURES.filter(
                     ({ id }) => provider.features[id],
@@ -713,7 +749,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                   return (
                     <li
                       key={provider.id}
-                      className="flex border-b border-r border-nd-border-light"
+                      className="flex border-b border-e border-nd-border-light"
                     >
                       <article
                         aria-labelledby={`rpc-provider-${provider.id}`}
@@ -721,7 +757,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                       >
                         <h3
                           id={`rpc-provider-${provider.id}`}
-                          className={typeScale.headingXs}
+                          className="nd-heading-xs"
                         >
                           <a
                             href={provider.url}
@@ -809,12 +845,12 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                 <ul
                   id="rpc-unsourced"
                   hidden={!showUnsourced}
-                  className={`${showUnsourced ? "grid" : "hidden"} mt-6 border-l border-t border-nd-border-light md:grid-cols-2 xl:grid-cols-3`}
+                  className={`${showUnsourced ? "grid" : "hidden"} mt-6 border-s border-t border-nd-border-light md:grid-cols-2 xl:grid-cols-3`}
                 >
                   {unsourced.map((provider) => (
                     <li
                       key={provider.id}
-                      className="flex items-start justify-between gap-4 border-b border-r border-nd-border-light p-5"
+                      className="flex items-start justify-between gap-4 border-b border-e border-nd-border-light p-5"
                     >
                       <div className="min-w-0">
                         <a
@@ -855,12 +891,10 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
           >
             <div className="flex flex-wrap items-end justify-between gap-6">
               <div>
-                <h3 id="rpc-compare-title" className={`${typeScale.headingM}`}>
+                <h3 id="rpc-compare-title" className="nd-heading-m">
                   {copy.compareSelected}
                 </h3>
-                <p
-                  className={`${typeScale.bodyS} mt-3 max-w-2xl text-nd-mid-em-text`}
-                >
+                <p className="nd-body-s !mt-3 max-w-2xl text-nd-mid-em-text">
                   {copy.compareNote}
                 </p>
               </div>
@@ -886,16 +920,21 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                 {copy.scrollCompare}
               </p>
             )}
-            <div className="relative mt-5 overflow-x-auto border border-nd-border-light">
+            <div
+              role="region"
+              aria-label={copy.compareCaption}
+              tabIndex={0}
+              className={`relative mt-5 overflow-x-auto border border-nd-border-light ${focus}`}
+            >
               <table
-                className={`w-full border-collapse text-left ${selected.length > 1 ? "min-w-[680px]" : "min-w-0"}`}
+                className={`w-full border-collapse text-start ${selected.length > 1 ? "min-w-[680px]" : "min-w-0"}`}
               >
                 <caption className="sr-only">{copy.compareCaption}</caption>
                 <thead>
                   <tr>
                     <th
                       scope="col"
-                      className="sticky left-0 z-10 w-[120px] border-b border-r border-nd-border-light bg-nd-bg p-4 font-brand-mono text-xs font-normal text-nd-mid-em-text md:w-[260px]"
+                      className="text-start sticky start-0 z-10 w-[120px] border-b border-e border-nd-border-light bg-nd-bg p-4 font-brand-mono text-xs font-normal text-nd-mid-em-text md:w-[260px]"
                     >
                       {copy.featureColumn}
                     </th>
@@ -903,7 +942,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                       <th
                         key={provider.id}
                         scope="col"
-                        className="min-w-[150px] border-b border-r border-nd-border-light p-4 align-top last:border-r-0 md:min-w-[220px]"
+                        className="text-start min-w-[150px] border-b border-e border-nd-border-light p-4 align-top last:border-e-0 md:min-w-[220px]"
                       >
                         <span className="block text-lg font-medium">
                           {provider.name}
@@ -914,7 +953,8 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                         <span className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
                           <button
                             type="button"
-                            onClick={() => togglePin(provider)}
+                            data-remove-provider
+                            onClick={() => removeComparedProvider(provider)}
                             className={`text-xs font-normal text-nd-mid-em-text underline underline-offset-4 hover:text-white ${focus}`}
                           >
                             {copy.remove}
@@ -939,9 +979,9 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                     <tbody key={group}>
                       <tr>
                         <th
-                          scope="colgroup"
+                          scope="rowgroup"
                           colSpan={selected.length + 1}
-                          className="border-b border-nd-border-light bg-white/[0.03] px-4 py-2 text-xs font-normal text-nd-mid-em-text"
+                          className="text-start border-b border-nd-border-light bg-white/[0.03] px-4 py-2 text-xs font-normal text-nd-mid-em-text"
                         >
                           {copy.featureGroups[group]}
                         </th>
@@ -950,7 +990,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                         <tr key={id}>
                           <th
                             scope="row"
-                            className="sticky left-0 z-10 border-b border-r border-nd-border-light bg-nd-bg p-4 align-top text-sm font-medium"
+                            className="text-start sticky start-0 z-10 border-b border-e border-nd-border-light bg-nd-bg p-4 align-top text-sm font-medium"
                           >
                             {copy.featureLabels[id]}
                             <span className="mt-1.5 hidden text-xs font-normal leading-relaxed text-nd-mid-em-text md:block">
@@ -962,7 +1002,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                             return (
                               <td
                                 key={provider.id}
-                                className="border-b border-r border-nd-border-light p-4 align-top text-sm last:border-r-0"
+                                className="border-b border-e border-nd-border-light p-4 align-top text-sm last:border-e-0"
                               >
                                 {evidence ? (
                                   <>
@@ -1019,10 +1059,10 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
             </div>
           </div>
         )}
-        <p className={`${typeScale.bodyS} mt-6 max-w-3xl text-nd-mid-em-text`}>
+        <p className="nd-body-s !mt-6 max-w-3xl text-nd-mid-em-text">
           {copy.sourceCaveat}
         </p>
-      </div>
+      </Container>
     </section>
   );
 }

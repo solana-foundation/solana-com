@@ -102,7 +102,7 @@ function curve([ax, ay]: Point, [bx, by]: Point) {
 }
 
 const callout =
-  "font-brand-mono text-[10px] uppercase tracking-wide text-[#E7DFD0]/80 xl:text-xs";
+  "font-brand-mono text-[10px] uppercase tracking-wide text-nd-mid-em-text xl:text-xs";
 
 /**
  * The /200ms block map in the RPC hero: staked validators by city, with one
@@ -214,7 +214,7 @@ export const RpcNetworkMap = memo(function RpcNetworkMap({
                 y={scene.frame.at[1] - scene.frame.h / 2}
                 width={scene.frame.w}
                 height={scene.frame.h}
-                stroke="rgba(231,223,208,0.35)"
+                className="stroke-nd-border-prominent"
                 strokeDasharray="4 4"
                 vectorEffect="non-scaling-stroke"
               />
@@ -246,7 +246,7 @@ export const RpcNetworkMap = memo(function RpcNetworkMap({
           {scene.nodes.map(({ key, at }) => (
             <span
               key={`${path}-${key}`}
-              className={`${callout} absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap ${key === "machine" ? "" : "border border-[#E7DFD0]/30 bg-nd-bg px-2 py-1"}`}
+              className={`${callout} absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap ${key === "machine" ? "" : "border border-nd-border-prominent bg-nd-bg px-2 py-1"}`}
               style={{
                 left: pct(at[0], VIEW.x, VIEW.w),
                 top: pct(at[1], VIEW.y, VIEW.h),
