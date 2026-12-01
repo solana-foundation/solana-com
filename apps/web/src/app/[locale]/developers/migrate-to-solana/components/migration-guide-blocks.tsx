@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import { ChevronRight } from "@boxicons/react/ChevronRight";
+import { InlineHtml } from "@workspace/ui/landing";
 import { cn } from "@/app/components/utils";
 import { DocsCode, DocsHtml } from "./migration-docs-layout";
 
@@ -44,11 +45,12 @@ const LABEL =
   "text-[0.7rem] font-semibold uppercase tracking-[0.1em] text-white/40";
 const CHAIN_DOT = ["bg-[#8b9cf7]", "bg-[#14f195]"];
 
-/** Catalog strings may carry inline markup such as <code> or <a>. */
+/**
+ * Catalog strings may carry inline markup such as <code> or <a>. They go
+ * through the same sanitizer as DocsHtml before they reach the page.
+ */
 function Inline({ html, className }: { html: string; className?: string }) {
-  return (
-    <span className={className} dangerouslySetInnerHTML={{ __html: html }} />
-  );
+  return <InlineHtml rawHtml={html} className={className} />;
 }
 
 function Caption({ children }: { children?: string }) {
