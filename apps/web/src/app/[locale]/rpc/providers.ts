@@ -9,8 +9,30 @@ export type RpcProvider = {
   id: string;
   name: string;
   url: string;
+  /** The provider's name on the /data RPC tab, when it's one of the benchmarked endpoints. */
+  dataProvider?: string;
   features: Partial<Record<RpcFeatureId, RpcFeatureEvidence>>;
 };
+
+/**
+ * Directory ids mapped to the provider names the /data RPC tab accepts in
+ * `?providers=`. Keep in step with `rpcLatencyProviders` in lib/rpc/server.ts
+ * and the display aliases in data/data-config.ts.
+ */
+const RPC_DATA_PROVIDERS: Partial<Record<string, string>> = {
+  alchemy: "Alchemy",
+  chainstack: "Chainstack",
+  fluxrpc: "FluxRPC",
+  helius: "Helius",
+  quicknode: "Quicknode",
+  "solana-vibe-station": "solanavibestation",
+  "triton-rpc-pool": "Triton",
+};
+
+export function rpcDataHref(dataProvider: string) {
+  const params = new URLSearchParams({ tab: "rpc", providers: dataProvider });
+  return `/data?${params.toString()}`;
+}
 
 export const RPC_PROVIDERS: readonly RpcProvider[] = [
   { id: "alchemy", name: "Alchemy", url: "https://www.alchemy.com/solana" },
@@ -62,6 +84,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
   },
 ]
   .map((provider) => ({
+    dataProvider: RPC_DATA_PROVIDERS[provider.id],
     ...provider,
     features: RPC_PROVIDER_FEATURES[provider.id] ?? {},
   }))

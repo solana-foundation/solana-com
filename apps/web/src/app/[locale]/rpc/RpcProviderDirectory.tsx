@@ -10,12 +10,13 @@ import { Plus } from "@boxicons/react/Plus";
 import { Search } from "@boxicons/react/Search";
 import { Table } from "@boxicons/react/Table";
 import { X } from "@boxicons/react/X";
+import { Link } from "@workspace/i18n/routing";
 import {
   RPC_FEATURES,
   type RpcFeatureGroup,
   type RpcFeatureId,
 } from "./provider-features";
-import { RPC_PROVIDERS, type RpcProvider } from "./providers";
+import { RPC_PROVIDERS, rpcDataHref, type RpcProvider } from "./providers";
 import {
   filterRpcProviders,
   parseRpcFeatures,
@@ -33,6 +34,27 @@ import { typeScale } from "./typography";
 
 const focus =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white";
+
+function LatencyLink({
+  provider,
+  label,
+  className = "",
+}: {
+  provider: RpcProvider;
+  label: string;
+  className?: string;
+}) {
+  if (!provider.dataProvider) return null;
+  return (
+    <Link
+      href={rpcDataHref(provider.dataProvider)}
+      aria-label={`${label}: ${provider.name}`}
+      className={`inline-flex items-center gap-1 font-brand-mono text-xs text-nd-mid-em-text underline underline-offset-4 hover:text-nd-highlight-green ${focus} ${className}`}
+    >
+      {label}
+    </Link>
+  );
+}
 const shell = "mx-auto w-full max-w-[1440px] px-5 md:px-8 xl:px-10";
 const listingUrl =
   "https://github.com/solana-foundation/solana-com/blob/main/apps/web/CONTRIBUTING.md#rpc-providers";
@@ -624,6 +646,11 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                             </a>
                             {pinButton(provider, true)}
                           </div>
+                          <LatencyLink
+                            provider={provider}
+                            label={copy.latencyData}
+                            className="mt-1 font-normal"
+                          />
                         </th>
                         {RPC_FEATURES.map(({ id }) => {
                           const evidence = provider.features[id];
@@ -732,6 +759,11 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                             {copy.noFeaturesSourced}
                           </p>
                         )}
+                        <LatencyLink
+                          provider={provider}
+                          label={copy.latencyData}
+                          className="mt-auto self-start pt-5"
+                        />
                       </article>
                     </li>
                   );
@@ -869,6 +901,11 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                           {copy.remove}
                           <span className="sr-only"> {provider.name}</span>
                         </button>
+                        <LatencyLink
+                          provider={provider}
+                          label={copy.latencyData}
+                          className="mt-2 block w-fit"
+                        />
                       </th>
                     ))}
                   </tr>

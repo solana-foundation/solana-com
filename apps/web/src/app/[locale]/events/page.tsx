@@ -23,8 +23,31 @@ type Props = { params: Promise<{ locale: string }> };
 // Luma responses remain cached to avoid refetching every request.
 export const revalidate = 0;
 
-// Private Luma events are not included in the calendar API response.
+// Events not included in the supported Luma calendar feeds.
 const staticEvents: CalendarEvent[] = [
+  {
+    key: "https://luma.com/solana-breakpoint-2027",
+    title: "Solana Breakpoint 2027",
+    description: "Solana Breakpoint 2027",
+    rsvp: "https://luma.com/solana-breakpoint-2027",
+    schedule: {
+      from: "2027-09-08T23:00:00.000Z",
+      to: "2027-09-11T02:00:00.000Z",
+      timezone: "America/Los_Angeles",
+    },
+    img: {
+      primary:
+        "https://images.lumacdn.com/uploads/iq/f5ec240b-939f-490c-918c-fb1ca85ce3de.png",
+      alt: "Solana Breakpoint 2027",
+    },
+    venue: {
+      city: "San Francisco",
+      region: "California",
+      city_state: "San Francisco, CA",
+      country: "United States",
+      address: "Pier 48",
+    },
+  },
   {
     key: "sol-suits",
     title: "Solana & Suits",

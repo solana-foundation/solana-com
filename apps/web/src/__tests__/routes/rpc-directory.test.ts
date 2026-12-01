@@ -11,7 +11,9 @@ import {
   rpcProviderHost,
   searchRpcProviders,
 } from "@/app/[locale]/rpc/directory-state";
-import { RPC_PROVIDERS } from "@/app/[locale]/rpc/providers";
+import { normalizeProviderName } from "@/app/[locale]/data/data-config";
+import { RPC_PROVIDERS, rpcDataHref } from "@/app/[locale]/rpc/providers";
+import { rpcLatencyProviders } from "@/lib/rpc/server";
 
 describe("RPC directory", () => {
   it("accepts only known connection paths from the URL", () => {
@@ -116,5 +118,20 @@ describe("RPC directory", () => {
     expect(rpcProviderHost("https://www.helius.dev/solana-rpc-nodes")).toBe(
       "helius.dev",
     );
+  });
+
+  it("links every benchmarked provider to its /data RPC view", () => {
+    const linked = RPC_PROVIDERS.flatMap((provider) =>
+      provider.dataProvider ? [provider.dataProvider] : [],
+    );
+    const keys = linked.map((name) => name.toLowerCase().replace(/\s+/g, ""));
+
+    expect([...keys].sort()).toEqual([...rpcLatencyProviders].sort());
+    // The /data tab labels rows with normalizeProviderName, and ?providers=
+    // must match that label to select the provider.
+    for (const [index, key] of keys.entries()) {
+      expect(normalizeProviderName(key)).toBe(linked[index]);
+    }
+    expect(rpcDataHref("Helius")).toBe("/data?tab=rpc&providers=Helius");
   });
 });

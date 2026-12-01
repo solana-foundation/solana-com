@@ -59,6 +59,7 @@ export type RpcCopy = {
   clear: string;
   visit: string;
   newTab: string;
+  latencyData: string;
   featureGroups: Record<RpcFeatureGroup, string>;
   featureLabels: Record<RpcFeatureId, string>;
   featureDefinitions: Record<RpcFeatureId, string>;
