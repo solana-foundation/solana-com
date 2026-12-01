@@ -59,7 +59,9 @@ describe("Migrate to Solana hub", () => {
       expect(screen.getByRole("heading", { name: heading })).toBeTruthy();
     }
     expect(screen.getAllByText(/case by case/).length).toBeGreaterThan(0);
-    expect(screen.queryByText(/TVL|monthly active users/)).toBeNull();
+    expect(screen.queryByText(/\$1M/)).toBeNull();
+    expect(screen.getByText("How do you measure TVL and users?")).toBeTruthy();
+    expect(screen.getByText(/We check TVL, monthly active users/)).toBeTruthy();
   });
 
   it("lists confirmed partners outside local development, without badges", () => {

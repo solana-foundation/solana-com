@@ -430,6 +430,9 @@ export function DevelopersChainMigrationPage() {
             </li>
           ))}
         </ul>
+        <p className="nd-body-s mt-6 mb-0 text-white/50">
+          {t("howItWorks.thresholdNote")}
+        </p>
       </section>
 
       <SectionDivider />
