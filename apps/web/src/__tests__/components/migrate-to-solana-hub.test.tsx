@@ -9,6 +9,7 @@ import {
   INTAKE_FORM_URL,
   PARTNERS,
   buildIntakeUrl,
+  getVisiblePartners,
   sanitizeReferral,
 } from "@/app/[locale]/developers/migrate-to-solana/migration-program";
 import {
@@ -60,13 +61,23 @@ describe("Migrate to Solana hub", () => {
     expect(screen.getAllByText(/\$1M TVL/).length).toBeGreaterThan(0);
   });
 
-  it("lists every partner once", () => {
+  it("lists confirmed partners outside local development, without badges", () => {
     renderPage();
     for (const partner of PARTNERS) {
-      expect(
-        screen.getByRole("link", { name: `Visit ${partner.name}` }),
-      ).toBeTruthy();
+      const link = screen.queryByRole("link", {
+        name: `Visit ${partner.name}`,
+      });
+      if (partner.status === "live") expect(link).toBeTruthy();
+      else expect(link).toBeNull();
     }
+    expect(screen.queryByText("Pending")).toBeNull();
+  });
+
+  it("shows pending partners only when asked to", () => {
+    expect(getVisiblePartners(false).every((p) => p.status === "live")).toBe(
+      true,
+    );
+    expect(getVisiblePartners(true)).toHaveLength(PARTNERS.length);
     expect(new Set(PARTNERS.map((p) => p.id)).size).toBe(PARTNERS.length);
   });
 
@@ -136,7 +147,9 @@ describe("Migrate to Solana hub", () => {
       .closest("tr")!;
     expect(helius.textContent).toContain("RPC and data");
     expect(helius.textContent).toContain("Privacy");
-    expect(within(table).getAllByRole("row")).toHaveLength(PARTNERS.length + 1);
+    expect(within(table).getAllByRole("row")).toHaveLength(
+      PARTNERS.filter((p) => p.status === "live").length + 1,
+    );
   });
 
   it("links Helius's guides and privacy docs", () => {

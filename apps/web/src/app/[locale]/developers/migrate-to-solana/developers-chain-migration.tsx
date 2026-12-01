@@ -22,7 +22,7 @@ import {
   SUPPORTED_THRESHOLD,
   buildIntakeUrl,
   getPartnerLogoSrc,
-  PARTNERS,
+  getVisiblePartners,
   sanitizeReferral,
   type MigrationPartner,
 } from "./migration-program";
@@ -33,6 +33,9 @@ import {
   type MigrationResource,
 } from "./migration-resources";
 
+// Local development also shows pending partners, so the full table can be
+// reviewed before every partner has confirmed.
+const IS_DEV = process.env.NODE_ENV === "development";
 const REFERRAL_STORAGE_KEY = "migrate-to-solana:ref";
 
 /**
@@ -319,7 +322,7 @@ export function DevelopersChainMigrationPage() {
   const referral = useReferral();
   const intakeHref = buildIntakeUrl(INTAKE_FORM_URL, referral);
 
-  const partners = PARTNERS;
+  const partners = getVisiblePartners(IS_DEV);
 
   const paths: {
     key: "diy" | "partner" | "launch";
