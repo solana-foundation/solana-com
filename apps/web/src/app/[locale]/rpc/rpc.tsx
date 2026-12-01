@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
-import { RPC_PROVIDERS } from "./providers";
 import type { RpcFeatureGroup, RpcFeatureId } from "./provider-features";
 import { RpcNetworkMap } from "./RpcNetworkMap";
 import { Jack } from "./Jack";
@@ -23,8 +22,6 @@ export type RpcCopy = {
   guide: string;
   pathsTitle: string;
   copyCommand: string;
-  localCommand: string;
-  providerCountNote: string;
   clustersAction: string;
   pathLocal: string;
   pathPublic: string;
@@ -181,13 +178,11 @@ console.log(await rpc.getHealth().send());`,
 const focus =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white";
 const shell = "mx-auto w-full max-w-[1440px] px-5 md:px-8 xl:px-10";
-const quickFeatures: RpcFeatureId[] = [
-  "websocket",
-  "grpc",
-  "history",
-  "free",
-  "dedicated",
-];
+const section =
+  "grid grid-cols-[minmax(0,1fr)] gap-10 py-14 md:py-20 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:py-24";
+const copyButton = `rounded-full border border-nd-border-prominent px-4 py-2 text-sm hover:border-white ${focus}`;
+/** How long a copy button keeps its "Copied" label. */
+const COPIED_MS = 2000;
 const primary = `inline-flex items-center gap-3 rounded-full bg-white py-2 pl-5 pr-2 font-medium text-black hover:bg-white/90 ${focus}`;
 
 export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
@@ -196,6 +191,15 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
   const [copyError, setCopyError] = useState<EndpointId | null>(null);
   const [copyAnnouncement, setCopyAnnouncement] = useState("");
   const [commandCopied, setCommandCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied && !commandCopied) return;
+    const timer = setTimeout(() => {
+      setCopied(null);
+      setCommandCopied(false);
+    }, COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [copied, commandCopied]);
 
   useEffect(() => {
     const sync = () => {
@@ -227,32 +231,6 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
         `${copy.copyFailed}: ${copy[id]}. ${copy.copyManually}`,
       );
     }
-  };
-  const openFiltered = (
-    event: React.MouseEvent<HTMLAnchorElement>,
-    feature: RpcFeatureId,
-  ) => {
-    // Let modified clicks open the filtered directory in a new tab or window.
-    if (
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    )
-      return;
-    event.preventDefault();
-    const url = new URL(window.location.href);
-    url.searchParams.set("f", feature);
-    url.hash = "providers";
-    window.history.pushState(window.history.state, "", url);
-    // The directory re-reads its filters from the URL on popstate.
-    window.dispatchEvent(new PopStateEvent("popstate"));
-    document.getElementById("providers")?.scrollIntoView({
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
-    });
   };
   const pathDetails = {
     local: {
@@ -304,15 +282,13 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
         className="relative overflow-hidden border-b border-nd-border-light"
         aria-labelledby="rpc-title"
       >
-        <div
-          className={`${shell} pb-12 pt-16 md:pb-16 md:pt-24 xl:pb-20 xl:pt-32`}
-        >
+        <div className={`${shell} pt-14 md:pt-20 xl:pt-24`}>
           <h1 id="rpc-title" className={typeScale.heading2xl}>
             {copy.title}
             <br />
             <span className="font-light">{copy.titleLight}</span>
           </h1>
-          <div className="mt-10 grid gap-y-10 md:mt-14 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:gap-x-16">
+          <div className="mt-8 grid gap-y-8 md:mt-12 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:gap-x-16">
             <div>
               <p
                 className={`${typeScale.bodyXl} max-w-[520px] text-nd-mid-em-text`}
@@ -383,7 +359,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
               </p>
             </div>
           </div>
-          <div className="mt-12 md:mt-16">
+          <div className="mt-8 md:mt-10">
             <RpcNetworkMap
               path={path}
               note={copy.mapNote}
@@ -401,26 +377,81 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
               }}
             />
           </div>
-        </div>
-      </section>
-
-      <section
-        id="rpc-path-panel"
-        role="tabpanel"
-        aria-labelledby={`rpc-path-${path}`}
-        className="border-b border-nd-border-light"
-      >
-        <div className={`${shell} grid gap-10 py-16 xl:grid-cols-2 xl:py-24`}>
-          <div>
-            <h2 className={`${typeScale.headingM} max-w-[700px]`}>
-              {selected.title}
-            </h2>
-            <p
-              className={`${typeScale.bodyL} mt-5 max-w-[640px] text-nd-mid-em-text`}
-            >
-              {selected.body}
-            </p>
-            <div className="mt-10 grid gap-8 sm:grid-cols-2">
+          <div
+            id="rpc-path-panel"
+            role="tabpanel"
+            aria-labelledby={`rpc-path-${path}`}
+            className="mt-8 grid gap-8 border-t border-nd-border-light py-10 md:mt-10 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:gap-x-16 xl:py-14"
+          >
+            <div>
+              <h2 className={typeScale.headingM}>{selected.title}</h2>
+              <p
+                className={`${typeScale.bodyM} mt-3 max-w-[560px] text-nd-mid-em-text`}
+              >
+                {selected.body}
+              </p>
+              {path !== "production" && (
+                <div className="mt-6 flex max-w-[560px] flex-wrap items-center justify-between gap-3 border-y border-nd-border-light py-3">
+                  {path === "local" ? (
+                    <>
+                      <code
+                        dir="ltr"
+                        className="font-brand-mono text-sm md:text-base"
+                      >
+                        $ surfpool start
+                      </code>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(
+                              "surfpool start",
+                            );
+                            setCommandCopied(true);
+                            setCopyAnnouncement(copy.copied);
+                          } catch {
+                            setCopyAnnouncement(copy.copyFailed);
+                          }
+                        }}
+                        className={copyButton}
+                      >
+                        {commandCopied ? copy.copied : copy.copyCommand}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <code
+                        dir="ltr"
+                        className="break-all font-brand-mono text-sm md:text-base"
+                      >
+                        https://api.devnet.solana.com
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyEndpoint(
+                            "devnet",
+                            "https://api.devnet.solana.com",
+                          )
+                        }
+                        aria-label={`${copied === "devnet" ? copy.copied : copy.copy} ${copy.devnet}`}
+                        className={copyButton}
+                      >
+                        {copied === "devnet" ? copy.copied : copy.copy}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+              <a
+                href={selected.href}
+                className={`mt-6 inline-flex items-center gap-2 text-base font-medium text-white underline decoration-white/40 underline-offset-[6px] hover:decoration-white ${focus}`}
+              >
+                {selected.action}
+                <ArrowRight className="size-4" aria-hidden="true" />
+              </a>
+            </div>
+            <div className="grid content-start gap-8 sm:grid-cols-2">
               {(
                 [
                   [copy.useFor, copy.pathUse[path], "bg-nd-highlight-green"],
@@ -428,7 +459,9 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                 ] as const
               ).map(([label, items, marker]) => (
                 <div key={label}>
-                  <h3 className="text-sm font-medium text-white">{label}</h3>
+                  <h3 className="border-b border-nd-border-light pb-3 text-sm font-medium text-white">
+                    {label}
+                  </h3>
                   <ul className="mt-4 space-y-3">
                     {items.map((item) => (
                       <li key={item} className="flex gap-3 text-base">
@@ -444,91 +477,6 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
               ))}
             </div>
           </div>
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-3 border-y border-nd-border-light py-5">
-              {path === "local" ? (
-                <>
-                  <code
-                    dir="ltr"
-                    className="font-brand-mono text-sm md:text-base"
-                  >
-                    $ surfpool start
-                  </code>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText("surfpool start");
-                        setCommandCopied(true);
-                        setCopyAnnouncement(copy.copied);
-                      } catch {
-                        setCopyAnnouncement(copy.copyFailed);
-                      }
-                    }}
-                    className={`rounded-full border border-nd-border-prominent px-4 py-2 text-sm hover:border-white ${focus}`}
-                  >
-                    {commandCopied ? copy.copied : copy.copyCommand}
-                  </button>
-                </>
-              ) : path === "public" ? (
-                <>
-                  <span className="font-medium">{copy.devnet}</span>
-                  <code
-                    dir="ltr"
-                    className="break-all font-brand-mono text-sm md:text-base"
-                  >
-                    https://api.devnet.solana.com
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      copyEndpoint("devnet", "https://api.devnet.solana.com")
-                    }
-                    className={`rounded-full border border-nd-border-prominent px-4 py-2 text-sm hover:border-white ${focus}`}
-                  >
-                    {copied === "devnet" ? copy.copied : copy.copy}
-                  </button>
-                </>
-              ) : (
-                <div className="w-full">
-                  <p className={typeScale.bodyM}>
-                    {RPC_PROVIDERS.length} {copy.providerCountNote}
-                  </p>
-                  <ul className="mt-4 border-t border-nd-border-light">
-                    {quickFeatures.map((id) => {
-                      const count = RPC_PROVIDERS.filter(
-                        (provider) => provider.features[id],
-                      ).length;
-                      return (
-                        <li key={id}>
-                          <a
-                            href={`?f=${id}#providers`}
-                            onClick={(event) => openFiltered(event, id)}
-                            className={`flex items-center gap-3 border-b border-nd-border-light py-3 text-sm text-nd-mid-em-text hover:text-white ${focus}`}
-                          >
-                            <Jack plugged={false} small />
-                            <span className="flex-1 text-white">
-                              {copy.featureLabels[id]}
-                            </span>
-                            <span className="font-brand-mono text-xs">
-                              {count}{" "}
-                              {count === 1 ? copy.resultOne : copy.resultMany}
-                            </span>
-                          </a>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
-            </div>
-            <a
-              href={selected.href}
-              className={`mt-6 text-base font-medium text-white underline decoration-white/40 underline-offset-[6px] hover:decoration-white ${focus}`}
-            >
-              {selected.action}
-            </a>
-          </div>
         </div>
       </section>
 
@@ -537,9 +485,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
         className="border-b border-nd-border-light"
         aria-labelledby="endpoints-heading"
       >
-        <div
-          className={`${shell} grid grid-cols-[minmax(0,1fr)] gap-10 py-16 md:py-28 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:py-40`}
-        >
+        <div className={`${shell} ${section}`}>
           <div>
             <h2
               id="endpoints-heading"
@@ -597,7 +543,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                 <button
                   type="button"
                   onClick={() => copyEndpoint(id, url)}
-                  className={`w-fit rounded-full border border-nd-border-prominent px-4 py-2 text-sm hover:border-white ${focus}`}
+                  className={`w-fit ${copyButton}`}
                   aria-label={`${copied === id ? copy.copied : copy.copy} ${copy[id]}`}
                 >
                   {copied === id ? copy.copied : copy.copy}
@@ -629,9 +575,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
         className="border-b border-nd-border-light"
         aria-labelledby="evaluate-heading"
       >
-        <div
-          className={`${shell} grid grid-cols-[minmax(0,1fr)] gap-10 py-16 md:py-28 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:py-40`}
-        >
+        <div className={`${shell} ${section}`}>
           <div>
             <h2
               id="evaluate-heading"
@@ -646,22 +590,28 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
             </p>
           </div>
           <div>
-            <ul className="grid border-l border-t border-nd-border-light md:grid-cols-2">
+            <ol className="grid border-l border-t border-nd-border-light md:grid-cols-2">
               {[
                 copy.methods,
                 copy.regions,
                 copy.reliability,
                 copy.credentials,
-              ].map((item) => (
+              ].map((item, index) => (
                 <li
                   key={item}
-                  className="flex gap-4 border-b border-r border-nd-border-light p-6 md:min-h-36"
+                  className="flex gap-4 border-b border-r border-nd-border-light p-6"
                 >
-                  <Jack plugged={false} className="mt-1" />
+                  <span
+                    dir="ltr"
+                    aria-hidden="true"
+                    className="mt-1 font-brand-mono text-xs text-nd-mid-em-text"
+                  >
+                    {String(index + 1).padStart(2, "0")}
+                  </span>
                   <p className={typeScale.bodyM}>{item}</p>
                 </li>
               ))}
-            </ul>
+            </ol>
             <div className="mt-8 flex flex-wrap items-center gap-x-8 gap-y-4">
               {[
                 [copy.guide, "/docs/rpc/providers"],
@@ -688,6 +638,11 @@ function TryIt({ copy }: { copy: RpcCopy }) {
   const [active, setActive] = useState(0);
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
   const snippet = snippets[active];
+  useEffect(() => {
+    if (status === "idle") return;
+    const timer = setTimeout(() => setStatus("idle"), COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [status]);
   const select = (index: number) => {
     setActive(index);
     setStatus("idle");
@@ -709,7 +664,7 @@ function TryIt({ copy }: { copy: RpcCopy }) {
   };
 
   return (
-    <div className="mt-14 border border-nd-border-light">
+    <div className="mt-10 border border-nd-border-light">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-nd-border-light px-5 py-4">
         <div>
           <h3 className="text-base font-medium">{copy.tryTitle}</h3>
