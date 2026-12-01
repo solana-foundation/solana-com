@@ -331,3 +331,18 @@ shows live mainnet data. The local path dims the map, stops the pulses, and
 frames your app and the local validator inside your machine, since a local
 validator is its own cluster. Below `md` the callouts collapse to a three-label
 row under the map. Reduced motion keeps the live caption and drops the pulses.
+
+## December delivery review
+
+Comparison removal now moves keyboard focus to the next remaining removal
+control, or back to the results summary when the final provider is removed.
+Interaction tests cover both cases.
+
+Provider evidence URLs and audit dates remain in `provider-features.ts`.
+Reader-facing evidence notes now live under
+`rpc.directory.featureNotes.<provider-id>.<feature-id>` in the web message
+catalogs, including the card and table tooltips. English retains the complete
+source qualifications; Spanish translates all 65 notes, including plan-specific
+restrictions. Other locales use the established English message fallback until
+the Lingo translation workflow supplies those keys. Future source edits need
+corresponding catalog updates; the notes must retain plan and network limits.
