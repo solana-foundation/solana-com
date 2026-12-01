@@ -147,3 +147,17 @@ export const MIGRATION_EXAMPLES: {
     ],
   },
 ];
+
+/** Published migration case studies, shown as examples under launch support. */
+export const CASE_STUDY_EXAMPLES: MigrationResource[] = [
+  {
+    title: "Case Study: Helium brings real-world 5G networks on Solana",
+    publisher: "Solana",
+    url: "/news/case-study-helium",
+  },
+  {
+    title: "Case Study: A Technical Deep Dive on Helium",
+    publisher: "Solana",
+    url: "/news/case-study-helium-technical-guide",
+  },
+];

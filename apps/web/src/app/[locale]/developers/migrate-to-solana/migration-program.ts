@@ -51,12 +51,6 @@ export const SUPPORTED_THRESHOLD = {
   monthlyActiveUsers: "10,000",
 } as const;
 
-/**
- * Pending partners render only in local development, with a "pending" badge,
- * so the public page never lists a company that hasn't agreed to take part.
- */
-export type PartnerStatus = "live" | "pending";
-
 /** What a partner helps with; labels live in partners.supports.<key>. */
 export type PartnerSupport =
   | "rpc"
@@ -72,7 +66,6 @@ export type MigrationPartner = {
   id: string;
   name: string;
   url: string;
-  status: PartnerStatus;
   supports: PartnerSupport[];
   /** Omit when the company has no ecosystem-data record yet; the name renders as text. */
   companyId?: CompanyId;
@@ -80,13 +73,12 @@ export type MigrationPartner = {
   resources?: { key: string; url: string }[];
 };
 
-/** Listed in this order; live partners first so the public table leads with them. */
+/** Confirmed migration partners, listed in this order. Add a partner only once they've agreed. */
 export const PARTNERS: MigrationPartner[] = [
   {
     id: "helius",
     name: "Helius",
     url: "https://www.helius.dev",
-    status: "live",
     supports: ["rpc", "privacy"],
     resources: [
       {
@@ -107,7 +99,6 @@ export const PARTNERS: MigrationPartner[] = [
     id: "quicknode",
     name: "QuickNode",
     url: "https://www.quicknode.com",
-    status: "live",
     supports: ["rpc"],
     companyId: "quicknode",
   },
@@ -115,7 +106,6 @@ export const PARTNERS: MigrationPartner[] = [
     id: "harmonic",
     name: "Harmonic Aristotle",
     url: "https://www.harmonic.fun/aristotle/",
-    status: "live",
     supports: ["security"],
     resources: [
       {
@@ -128,95 +118,8 @@ export const PARTNERS: MigrationPartner[] = [
     id: "squads",
     name: "Squads",
     url: "https://squads.xyz/multisig",
-    status: "live",
     supports: ["multisig"],
     companyId: "squads",
-  },
-  {
-    id: "triton",
-    name: "Triton One",
-    url: "https://triton.one",
-    status: "pending",
-    supports: ["rpc"],
-    companyId: "triton",
-  },
-  {
-    id: "ottersec",
-    name: "OtterSec",
-    url: "https://osec.io",
-    status: "pending",
-    supports: ["security"],
-  },
-  {
-    id: "cantina",
-    name: "Cantina",
-    url: "https://cantina.xyz",
-    status: "pending",
-    supports: ["security"],
-  },
-  {
-    // Native Solana tokens: issue a new token and move holders over with a
-    // claim or airdrop, rather than bridging the old one.
-    id: "metaplex",
-    name: "Metaplex",
-    url: "https://www.metaplex.com",
-    status: "pending",
-    supports: ["tokens"],
-    companyId: "metaplex",
-  },
-  {
-    id: "streamflow",
-    name: "Streamflow",
-    url: "https://streamflow.finance",
-    status: "pending",
-    supports: ["tokens"],
-    companyId: "streamflow",
-  },
-  {
-    id: "jupiter",
-    name: "Jupiter",
-    url: "https://jup.ag",
-    status: "pending",
-    supports: ["liquidity"],
-    companyId: "jupiter",
-  },
-  {
-    id: "raydium",
-    name: "Raydium",
-    url: "https://raydium.io",
-    status: "pending",
-    supports: ["liquidity"],
-    companyId: "raydium",
-  },
-  {
-    id: "meteora",
-    name: "Meteora",
-    url: "https://www.meteora.ag",
-    status: "pending",
-    supports: ["liquidity"],
-  },
-  {
-    id: "solflare",
-    name: "Solflare",
-    url: "https://www.solflare.com",
-    status: "pending",
-    supports: ["wallets"],
-    companyId: "solflare",
-  },
-  {
-    id: "backpack",
-    name: "Backpack",
-    url: "https://backpack.app",
-    status: "pending",
-    supports: ["wallets"],
-  },
-  {
-    id: "phantom",
-    name: "Phantom",
-    url: "https://phantom.com",
-    status: "pending",
-    supports: ["wallets"],
-    companyId: "phantom",
   },
 ];
 
@@ -225,8 +128,4 @@ export function getPartnerLogoSrc(partner: MigrationPartner) {
   // Prefer the white monotone mark made for dark surfaces; fall back to the
   // default logo, which the card renders white with a CSS filter.
   return getCompanyLogoSrc(partner.companyId, { id: "breakpoint-2026-white" });
-}
-
-export function getVisiblePartners(showPending: boolean) {
-  return PARTNERS.filter((partner) => partner.status === "live" || showPending);
 }

@@ -1,19 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import dynamic from "next/dynamic";
-import { Container } from "@/component-library/container";
 import { useTranslations } from "next-intl";
-import { SECONDARY_CARD_DECK } from "@/data/developers/evm-to-svm";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { Check } from "@boxicons/react/Check";
 import { ChevronRight } from "@boxicons/react/ChevronRight";
-import { Code } from "@boxicons/react/Code";
-import { FileDetail as FileText } from "@boxicons/react/FileDetail";
 import { Plus } from "@boxicons/react/Plus";
 import { X } from "@boxicons/react/X";
-import { Youtube } from "@boxicons/react/Youtube";
-import { Spanner as Tools } from "@boxicons/react/Spanner";
 import {
   AnimatedHeroSection,
   SectionDivider,
@@ -29,32 +22,17 @@ import {
   SUPPORTED_THRESHOLD,
   buildIntakeUrl,
   getPartnerLogoSrc,
-  getVisiblePartners,
+  PARTNERS,
   sanitizeReferral,
   type MigrationPartner,
 } from "./migration-program";
 import {
+  CASE_STUDY_EXAMPLES,
   MIGRATION_EXAMPLES,
   RESOURCE_GROUPS,
   type MigrationResource,
 } from "./migration-resources";
 
-const UnicornScene = dynamic(
-  () => import("unicornstudio-react").then((mod) => mod.default),
-  { ssr: false },
-);
-
-const EarthAnimation = dynamic(
-  () =>
-    import("@/components/index/earth-animation").then(
-      (mod) => mod.EarthAnimation,
-    ),
-  { ssr: false },
-);
-
-// Local development shows pending partners so the full layout can be
-// reviewed before every partner has confirmed.
-const IS_DEV = process.env.NODE_ENV === "development";
 const REFERRAL_STORAGE_KEY = "migrate-to-solana:ref";
 
 /**
@@ -93,8 +71,6 @@ const THRESHOLD_VALUES = {
 
 const MCP_URL = "https://mcp.solana.com/";
 const SKILLS_URL = "/skills";
-
-const RESOURCE_ICONS = [Code, FileText, Youtube, Tools];
 
 const SECTION = "max-w-[1440px] mx-auto px-5 md:px-8 xl:px-10";
 const H2 =
@@ -208,33 +184,6 @@ function ChainCard({
   );
 }
 
-function ResourceCard({
-  heading,
-  body,
-  url,
-  Icon,
-}: {
-  heading: string;
-  body: string;
-  url: string;
-  Icon: React.ComponentType<{ className?: string }>;
-}) {
-  return (
-    <a
-      href={url}
-      className="flex flex-col items-start gap-12 px-6 py-8 rounded-xl bg-nd-border-light hover:bg-nd-mid-em-text-alpha/20 backdrop-blur-[8px] text-inherit no-underline"
-    >
-      <div className="shrink-0 grow-0 brightness-0 invert">
-        <Icon className="block w-10 h-10" />
-      </div>
-      <div>
-        <h3 className="font-medium nd-body-xl text-white mb-0">{heading}</h3>
-        <p className="nd-body-m text-nd-mid-em-text mt-1 mb-0">{body}</p>
-      </div>
-    </a>
-  );
-}
-
 const CELL = "block md:table-cell md:border-t md:border-white/10 md:py-5";
 
 function PartnerRow({ partner }: { partner: MigrationPartner }) {
@@ -275,11 +224,6 @@ function PartnerRow({ partner }: { partner: MigrationPartner }) {
           />
         </a>
         {logoSrc ? <span className="sr-only">{partner.name}</span> : null}
-        {partner.status === "pending" ? (
-          <span className="mt-2 block w-fit rounded-full border border-amber-300/40 px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider text-amber-200">
-            {t("pending")}
-          </span>
-        ) : null}
       </th>
       <td className={`${CELL} pb-4 align-top md:w-[28%] md:pr-6`}>
         <span className="mb-2 block text-xs font-medium uppercase tracking-widest text-white/40 md:hidden">
@@ -372,17 +316,10 @@ export function DevelopersChainMigrationPage() {
       })),
   }));
 
-  const secondaryCards = SECONDARY_CARD_DECK.cards.map((card, index) => ({
-    heading: tGuides(`secondaryCardDeck.cards.${index}.heading`),
-    body: tGuides(`secondaryCardDeck.cards.${index}.body`),
-    url: card.callToAction.url,
-    Icon: RESOURCE_ICONS[index],
-  }));
-
   const referral = useReferral();
   const intakeHref = buildIntakeUrl(INTAKE_FORM_URL, referral);
 
-  const partners = getVisiblePartners(IS_DEV);
+  const partners = PARTNERS;
 
   const paths: {
     key: "diy" | "partner" | "launch";
@@ -706,44 +643,17 @@ export function DevelopersChainMigrationPage() {
               <p className="nd-body-m text-[#ABABBA] mb-0">
                 {t(`launch.items.${index}.body`)}
               </p>
+              {index === 1 ? (
+                <div className="mt-6">
+                  <p className="mb-3 text-xs font-medium uppercase tracking-widest text-white/40">
+                    {t("launch.examplesLabel")}
+                  </p>
+                  <ResourceList items={CASE_STUDY_EXAMPLES} />
+                </div>
+              ) : null}
             </li>
           ))}
         </ul>
-      </section>
-
-      {/* Developer resources */}
-      <section
-        id="resources"
-        className="relative overflow-hidden bg-nd-inverse text-nd-high-em-text text-left m-0 px-2 scroll-mt-24"
-      >
-        <div className="max-w-[1828px] mx-auto rounded-xl overflow-hidden relative">
-          <UnicornScene
-            projectId="migration-resources"
-            className="!absolute inset-0 z-0"
-            jsonFilePath="/src/img/index/community-bg.json"
-            width="100%"
-            height="101%"
-            scale={0.8}
-            dpi={typeof window !== "undefined" ? window.devicePixelRatio : 2}
-            fps={30}
-            lazyLoad={true}
-            production={true}
-          />
-          <Container className="pt-[120px] pb-[120px] flex flex-col justify-between">
-            <EarthAnimation className="absolute bottom-0 left-[-20%] md:left-[-10%] xl:left-0 w-[140%] md:w-[120%] xl:w-full mix-blend-overlay" />
-            <div className="absolute top-0 left-0 right-0 h-[80%] bg-gradient-to-b from-[#0B0A10] via-[#0B0A10] via-19% to-transparent pointer-events-none" />
-            <div className="relative">
-              <h2 className="nd-heading-l">
-                {tGuides("chainMigrationResources.headline")}
-              </h2>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-1 mt-10 relative">
-              {secondaryCards.map((card) => (
-                <ResourceCard key={card.url} {...card} />
-              ))}
-            </div>
-          </Container>
-        </div>
       </section>
 
       {/* FAQ */}

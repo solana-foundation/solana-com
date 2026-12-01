@@ -9,10 +9,10 @@ import {
   INTAKE_FORM_URL,
   PARTNERS,
   buildIntakeUrl,
-  getVisiblePartners,
   sanitizeReferral,
 } from "@/app/[locale]/developers/migrate-to-solana/migration-program";
 import {
+  CASE_STUDY_EXAMPLES,
   MIGRATION_EXAMPLES,
   RESOURCE_GROUPS,
 } from "@/app/[locale]/developers/migrate-to-solana/migration-resources";
@@ -60,23 +60,14 @@ describe("Migrate to Solana hub", () => {
     expect(screen.getAllByText(/\$1M TVL/).length).toBeGreaterThan(0);
   });
 
-  it("only lists confirmed partners outside local development", () => {
+  it("lists every partner once", () => {
     renderPage();
-
-    const live = PARTNERS.filter((p) => p.status === "live");
-    const pending = PARTNERS.filter((p) => p.status === "pending");
-
-    for (const partner of live) {
+    for (const partner of PARTNERS) {
       expect(
         screen.getByRole("link", { name: `Visit ${partner.name}` }),
       ).toBeTruthy();
     }
-    for (const partner of pending) {
-      expect(
-        screen.queryByRole("link", { name: `Visit ${partner.name}` }),
-      ).toBeNull();
-    }
-    expect(screen.queryByText("Pending")).toBeNull();
+    expect(new Set(PARTNERS.map((p) => p.id)).size).toBe(PARTNERS.length);
   });
 
   it("opens the intake form from the partner CTAs", () => {
@@ -145,9 +136,7 @@ describe("Migrate to Solana hub", () => {
       .closest("tr")!;
     expect(helius.textContent).toContain("RPC and data");
     expect(helius.textContent).toContain("Privacy");
-    expect(within(table).getAllByRole("row")).toHaveLength(
-      PARTNERS.filter((p) => p.status === "live").length + 1,
-    );
+    expect(within(table).getAllByRole("row")).toHaveLength(PARTNERS.length + 1);
   });
 
   it("links Helius's guides and privacy docs", () => {
@@ -219,12 +208,25 @@ describe("Migrate to Solana hub", () => {
     }
   });
 
-  it("shows pending partners only when asked to", () => {
-    expect(getVisiblePartners(false).every((p) => p.status === "live")).toBe(
-      true,
-    );
-    expect(getVisiblePartners(true)).toHaveLength(PARTNERS.length);
-    expect(new Set(PARTNERS.map((p) => p.id)).size).toBe(PARTNERS.length);
+  it("links real case studies under launch support", () => {
+    renderPage();
+    for (const study of CASE_STUDY_EXAMPLES) {
+      expect(
+        screen
+          .getByRole("link", { name: new RegExp(study.title) })
+          .getAttribute("href"),
+      ).toBe(study.url);
+    }
+    expect(screen.queryByText(/@solana_devs/)).toBeNull();
+  });
+
+  it("drops the generic developer resources band", () => {
+    renderPage();
+    expect(
+      screen.queryByRole("heading", {
+        name: /Next steps for Solana developers/,
+      }),
+    ).toBeNull();
   });
 
   it("adds the referral code to the intake form URL", () => {
