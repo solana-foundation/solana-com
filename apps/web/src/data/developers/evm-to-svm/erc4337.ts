@@ -1,77 +1,65 @@
-export const META = {
-  seoImage:
-    "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fd5a3ad9e19b949a4b307e8bfc851080c.png",
-} as const;
+import type { GuideSection } from "@/app/[locale]/developers/migrate-to-solana/components/migration-guide-blocks";
 
-export const NAV_BUTTONS = [
-  {
-    label: "",
-    hierarchy: "outline",
-    size: "md",
-    iconSize: "md",
-    startIcon: "none",
-    endIcon: "none",
-    url: "/developers/migrate-to-solana/ethereum",
-  },
+const MIGRATE = "/developers/migrate-to-solana";
+const DOCS = "/developers/docs";
+
+export const RESOURCE_CARD_URLS = [
+  `${DOCS}/core/fees/fee-sponsorship`,
+  `${DOCS}/tools/kora`,
+  `${DOCS}/core/pda`,
+  "/developers",
 ] as const;
 
-export const RESOURCE_CARD_DECK = {
-  numCols: 3,
-  featured: true,
-  cards: [
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
-      },
-      callToAction: {
-        url: "/developers/docs/quickstart",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
-      },
-      callToAction: {
-        url: "https://solana.com/developers/courses",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
-      },
-      callToAction: {
-        url: "https://youtu.be/0P8JeL3TURU?feature=shared",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
-      },
-      callToAction: {
-        url: "/developers",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-  ],
-} as const;
-
-export const CONTENT_EDITOR_CTA = {
-  button: {
-    url: "/developers/migrate-to-solana/erc20",
+// Copy lives in the i18n catalog under
+// `developers-evm-to-svm-erc4337.sections.<id>.<key>`.
+export const ERC4337_SECTIONS: readonly GuideSection[] = [
+  {
+    id: "what-erc4337-adds",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "flow", key: "flow" },
+    ],
   },
-} as const;
+  {
+    id: "solana-equivalents",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "patterns", key: "map" },
+    ],
+  },
+  {
+    id: "sponsor-fees",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "flow", key: "flow" },
+      { type: "callout", key: "checks", tone: "warning" },
+    ],
+  },
+  {
+    id: "smart-wallets",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "fanout", key: "wallet" },
+      { type: "prose", key: "rules" },
+      { type: "callout", key: "limit" },
+    ],
+  },
+  {
+    id: "comparison",
+    blocks: [{ type: "table", key: "table" }],
+  },
+  {
+    id: "next-steps",
+    blocks: [
+      {
+        type: "cards",
+        key: "cards",
+        urls: [
+          `${MIGRATE}/complete-guide#accounts`,
+          `${DOCS}/core/fees/fee-sponsorship`,
+          `${MIGRATE}/eip2612`,
+        ],
+      },
+    ],
+  },
+];

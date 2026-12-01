@@ -83,4 +83,30 @@ describe("Chain migration redirects", () => {
       ]),
     );
   });
+
+  it("permanently redirects the merged EVM primers to their Complete Guide sections", () => {
+    const merged = {
+      consensus: "consensus",
+      accounts: "accounts",
+      "smart-contracts": "programs",
+      "client-differences": "clients-and-nodes",
+    };
+
+    expect(redirects).toEqual(
+      expect.arrayContaining(
+        Object.entries(merged).flatMap(([slug, section]) => [
+          expect.objectContaining({
+            source: `/developers/migrate-to-solana/${slug}`,
+            destination: `/developers/migrate-to-solana/complete-guide#${section}`,
+            permanent: true,
+          }),
+          expect.objectContaining({
+            source: `/:locale(${LOCALE_REGEX})/developers/migrate-to-solana/${slug}`,
+            destination: `/:locale/developers/migrate-to-solana/complete-guide#${section}`,
+            permanent: true,
+          }),
+        ]),
+      ),
+    );
+  });
 });
