@@ -78,6 +78,7 @@ function documentedCount(provider: RpcProvider) {
 }
 
 export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
+  const [providers, setProviders] = useState(RPC_PROVIDERS);
   const [query, setQuery] = useState("");
   const [features, setFeatures] = useState<RpcFeatureId[]>([]);
   const [pins, setPins] = useState<string[]>([]);
@@ -87,6 +88,16 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
   const [diffOnly, setDiffOnly] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [resultAnnouncement, setResultAnnouncement] = useState("");
+
+  useEffect(() => {
+    // Shuffle once after hydration so each visit gets a fresh, stable order.
+    const shuffled = [...RPC_PROVIDERS];
+    for (let index = shuffled.length - 1; index > 0; index--) {
+      const other = Math.floor(Math.random() * (index + 1));
+      [shuffled[index], shuffled[other]] = [shuffled[other], shuffled[index]];
+    }
+    setProviders(shuffled);
+  }, []);
 
   useEffect(() => {
     const sync = () => {
@@ -101,14 +112,14 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
     return () => window.removeEventListener("popstate", sync);
   }, []);
 
-  const results = filterRpcProviders(RPC_PROVIDERS, query, features);
+  const results = filterRpcProviders(providers, query, features);
   const resultSummary = `${results.length} ${query || features.length ? `${copy.resultsOf} ${RPC_PROVIDERS.length} ` : ""}${copy.resultMany}`;
   useEffect(() => {
     const timer = setTimeout(() => setResultAnnouncement(resultSummary), 300);
     return () => clearTimeout(timer);
   }, [resultSummary]);
   const unsourced = features.length
-    ? searchRpcProviders(RPC_PROVIDERS, query).filter((provider) =>
+    ? searchRpcProviders(providers, query).filter((provider) =>
         features.some((feature) => !provider.features[feature]?.sourceUrl),
       )
     : [];
