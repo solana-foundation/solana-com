@@ -46,11 +46,6 @@ export const OFFICE_HOURS_URL = "";
 
 export const GRANTS_URL = "https://solana.org/grants-funding";
 
-export const SUPPORTED_THRESHOLD = {
-  tvlUsd: "$1M",
-  monthlyActiveUsers: "10,000",
-} as const;
-
 /**
  * Pending partners render only in local development, so the public page never
  * lists a company that hasn't agreed to take part. Set a partner to "live"

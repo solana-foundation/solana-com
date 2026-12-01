@@ -19,7 +19,6 @@ import {
   OFFICE_HOURS_URL,
   PARTNER_APPLICATION_URL,
   REFERRAL_PARAM,
-  SUPPORTED_THRESHOLD,
   buildIntakeUrl,
   getPartnerLogoSrc,
   getVisiblePartners,
@@ -66,11 +65,6 @@ function useReferral() {
 
   return referral;
 }
-
-const THRESHOLD_VALUES = {
-  tvl: SUPPORTED_THRESHOLD.tvlUsd,
-  users: SUPPORTED_THRESHOLD.monthlyActiveUsers,
-};
 
 const MCP_URL = "https://mcp.solana.com/";
 const SKILLS_URL = "/skills";
@@ -365,7 +359,7 @@ export function DevelopersChainMigrationPage() {
     t.raw("faq.items") as { question: string; answer: string }[]
   ).map((_, index) => ({
     question: t(`faq.items.${index}.question`),
-    answer: t(`faq.items.${index}.answer`, THRESHOLD_VALUES),
+    answer: t(`faq.items.${index}.answer`),
   }));
 
   const heroButtons: HeroButton[] = [
@@ -392,7 +386,6 @@ export function DevelopersChainMigrationPage() {
         eyebrow={t("hero.eyebrow")}
         headline={t("hero.headline")}
         body={t.markup("hero.body", {
-          ...THRESHOLD_VALUES,
           p: (chunks) => `<p>${chunks}</p>`,
         })}
         buttons={heroButtons}
@@ -420,7 +413,7 @@ export function DevelopersChainMigrationPage() {
                   {t(`howItWorks.${path.key}.title`)}
                 </h3>
                 <p className="nd-body-m text-[#ABABBA] mb-0">
-                  {t(`howItWorks.${path.key}.body`, THRESHOLD_VALUES)}
+                  {t(`howItWorks.${path.key}.body`)}
                 </p>
               </div>
               {path.links.length > 0 ? (
@@ -437,9 +430,6 @@ export function DevelopersChainMigrationPage() {
             </li>
           ))}
         </ul>
-        <p className="nd-body-s mt-6 mb-0 text-white/50">
-          {t("howItWorks.thresholdNote")}
-        </p>
       </section>
 
       <SectionDivider />
@@ -576,7 +566,7 @@ export function DevelopersChainMigrationPage() {
             <SectionHeading
               eyebrow={t("grant.eyebrow")}
               headline={t("grant.headline")}
-              body={t("grant.body", THRESHOLD_VALUES)}
+              body={t("grant.body")}
             />
             <p className="nd-body-s text-white/50 mb-0">{t("grant.note")}</p>
             <div>
