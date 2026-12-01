@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { render } from "@testing-library/react";
+import { NextIntlClientProvider } from "next-intl";
+import type { AnchorHTMLAttributes } from "react";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { defaultLocale } from "@workspace/i18n/config";
 import { loadAppMessages } from "@workspace/i18n/messages";
 import {
@@ -10,8 +13,35 @@ import {
   PROGRAMS,
   SECTIONS,
   SOURCE_NOTES,
+  SECURITY_METRICS,
   STRIDE_STEPS,
+  type SecurityMetricKey,
 } from "@/data/security";
+import { SecurityPage } from "@/app/[locale]/security/security";
+import type { DisplayMetric } from "@/lib/metrics/present";
+
+// The shared Link reads the router; the page only needs its anchor.
+vi.mock("@/utils/Link", () => {
+  const Link = ({
+    to,
+    href,
+    ...props
+  }: AnchorHTMLAttributes<HTMLAnchorElement> & { to?: string }) => (
+    <a href={to ?? href} {...props} />
+  );
+  return { default: Link, Link };
+});
+
+beforeAll(() => {
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+});
 
 type Copy = Record<string, any>;
 
@@ -24,8 +54,34 @@ const strings = (value: unknown): string[] =>
     : Object.values(value as object).flatMap(strings);
 
 describe("/security destinations", () => {
-  it("links programs only to sections that exist on the page", () => {
-    for (const { section } of PROGRAMS) expect(SECTIONS).toContain(section);
+  it("renders every section and points in-page links at rendered ids", async () => {
+    const messages = await loadAppMessages("web", defaultLocale);
+    const metrics = Object.fromEntries(
+      SECURITY_METRICS.map((key) => [
+        key,
+        { key, value: "1", status: "snapshot" },
+      ]),
+    ) as Record<SecurityMetricKey, DisplayMetric>;
+    const { container } = render(
+      <NextIntlClientProvider locale={defaultLocale} messages={messages}>
+        <SecurityPage metrics={metrics} />
+      </NextIntlClientProvider>,
+    );
+
+    for (const id of SECTIONS)
+      expect(container.querySelector(`section#${id}`)).not.toBeNull();
+
+    const fragments = [...container.querySelectorAll('a[href^="#"]')].map(
+      (link) => link.getAttribute("href")!,
+    );
+    expect(fragments).toEqual(
+      expect.arrayContaining(PROGRAMS.map(({ section }) => `#${section}`)),
+    );
+    for (const fragment of fragments) {
+      expect(fragment.length).toBeGreaterThan(1);
+      expect(container.querySelector(fragment)).not.toBeNull();
+    }
+    expect(container.querySelector('a[href=""], a:not([href])')).toBeNull();
   });
 
   it("has no placeholder or insecure outbound link", () => {
