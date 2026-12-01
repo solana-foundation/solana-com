@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import type { AbstractIntlMessages } from "next-intl";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { NextIntlClientProvider } from "@workspace/i18n/client";
@@ -7,9 +7,9 @@ import { loadMergedMessages } from "@workspace/i18n/messages";
 import { DevelopersChainMigrationPage } from "@/app/[locale]/developers/migrate-to-solana/developers-chain-migration";
 import {
   INTAKE_FORM_URL,
-  PARTNER_CATEGORIES,
+  PARTNERS,
   buildIntakeUrl,
-  getVisiblePartnerCategories,
+  getVisiblePartners,
   sanitizeReferral,
 } from "@/app/[locale]/developers/migrate-to-solana/migration-program";
 import {
@@ -45,8 +45,10 @@ describe("Migrate to Solana hub", () => {
     renderPage();
 
     for (const heading of [
-      "Bring your project to Solana",
-      "Migration support for every project",
+      "Move to Solana. We'll help you launch.",
+      "Migrate on your own or with a partner",
+      "Do it yourself",
+      "Work with a migration partner",
       "Get hands-on help from ecosystem partners",
       "Funding for the engineering work",
       "Announce your launch on Solana",
@@ -61,17 +63,13 @@ describe("Migrate to Solana hub", () => {
   it("only lists confirmed partners outside local development", () => {
     renderPage();
 
-    const live = PARTNER_CATEGORIES.flatMap((c) => c.partners).filter(
-      (p) => p.status === "live",
-    );
-    const pending = PARTNER_CATEGORIES.flatMap((c) => c.partners).filter(
-      (p) => p.status === "pending",
-    );
+    const live = PARTNERS.filter((p) => p.status === "live");
+    const pending = PARTNERS.filter((p) => p.status === "pending");
 
     for (const partner of live) {
       expect(
-        screen.getAllByRole("link", { name: `Visit ${partner.name}` }).length,
-      ).toBeGreaterThan(0);
+        screen.getByRole("link", { name: `Visit ${partner.name}` }),
+      ).toBeTruthy();
     }
     for (const partner of pending) {
       expect(
@@ -93,14 +91,25 @@ describe("Migrate to Solana hub", () => {
     }
   });
 
-  it("offers the guides and the support tracks from the hero", () => {
+  it("offers self-serve and the launch form from the hero", () => {
     renderPage();
     expect(
       screen
-        .getByRole("link", { name: "See migration support" })
+        .getByRole("link", { name: "Start migrating" })
         .getAttribute("href"),
-    ).toBe("#how-it-works");
-    expect(document.getElementById("how-it-works")).not.toBeNull();
+    ).toBe("#choose-your-chain");
+    expect(document.getElementById("choose-your-chain")).not.toBeNull();
+  });
+
+  it("links the AI tools from the do-it-yourself path", () => {
+    renderPage();
+    const hrefs = screen
+      .getAllByRole("link", {
+        name: /Solana Developer MCP|Solana AI Agent Skills/,
+      })
+      .map((link) => link.getAttribute("href"));
+    expect(hrefs).toContain("https://mcp.solana.com/");
+    expect(hrefs).toContain("/skills");
   });
 
   it("points the launch step at the launch support section", () => {
@@ -123,15 +132,32 @@ describe("Migrate to Solana hub", () => {
     expect(document.getElementById("partners")).not.toBeNull();
   });
 
-  it("lists Helius under RPC and privacy with its resource links", () => {
+  it("lists partners in a table with what they support", () => {
     renderPage();
-    const hrefs = screen
-      .getAllByRole("link", { name: "Visit Helius" })
-      .map((link) => link.getAttribute("href"));
-    expect(hrefs).toEqual([
-      "https://www.helius.dev",
-      "https://www.helius.dev/docs/privacy",
-    ]);
+    const table = screen.getByRole("table");
+    for (const column of ["Partner", "Supports with", "Offer and resources"]) {
+      expect(
+        within(table).getByRole("columnheader", { name: column }),
+      ).toBeTruthy();
+    }
+    const helius = within(table)
+      .getByRole("link", { name: "Visit Helius" })
+      .closest("tr")!;
+    expect(helius.textContent).toContain("RPC and data");
+    expect(helius.textContent).toContain("Privacy");
+    expect(within(table).getAllByRole("row")).toHaveLength(
+      PARTNERS.filter((p) => p.status === "live").length + 1,
+    );
+  });
+
+  it("links Helius's guides and privacy docs", () => {
+    renderPage();
+    expect(
+      screen.getByRole("link", { name: "Visit Helius" }).getAttribute("href"),
+    ).toBe("https://www.helius.dev");
+    expect(
+      screen.getByRole("link", { name: "Privacy docs" }).getAttribute("href"),
+    ).toBe("https://www.helius.dev/docs/privacy");
     expect(
       screen
         .getByRole("link", { name: "Solana vs Ethereum guide" })
@@ -142,7 +168,6 @@ describe("Migrate to Solana hub", () => {
         .getByRole("link", { name: "Wallet integration guide" })
         .getAttribute("href"),
     ).toBe("https://www.helius.dev/docs/privacy/integration/wallet");
-    expect(screen.getByRole("heading", { name: "Privacy" })).toBeTruthy();
   });
 
   it("shows the Harmonic Aristotle credits offer and claim form", () => {
@@ -183,20 +208,23 @@ describe("Migrate to Solana hub", () => {
     );
     for (const item of items) {
       expect(item.url).toMatch(/^(\/[a-z0-9]|https:\/\/)/);
-      const link = screen.getByRole("link", { name: new RegExp(item.title) });
-      expect(link.getAttribute("href")).toBe(item.url);
+      // Some tools (MCP, skills) are also linked elsewhere on the page.
+      const link = screen
+        .getAllByRole("link", { name: new RegExp(item.title) })
+        .find((el) => el.getAttribute("href") === item.url);
+      expect(link, item.title).toBeTruthy();
       if (item.url.startsWith("https://")) {
-        expect(link.getAttribute("target")).toBe("_blank");
+        expect(link!.getAttribute("target")).toBe("_blank");
       }
     }
   });
 
-  it("drops categories that have no visible partners", () => {
-    const visible = getVisiblePartnerCategories(false);
-    expect(visible.every((c) => c.partners.length > 0)).toBe(true);
-    expect(getVisiblePartnerCategories(true)).toHaveLength(
-      PARTNER_CATEGORIES.length,
+  it("shows pending partners only when asked to", () => {
+    expect(getVisiblePartners(false).every((p) => p.status === "live")).toBe(
+      true,
     );
+    expect(getVisiblePartners(true)).toHaveLength(PARTNERS.length);
+    expect(new Set(PARTNERS.map((p) => p.id)).size).toBe(PARTNERS.length);
   });
 
   it("adds the referral code to the intake form URL", () => {

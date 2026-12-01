@@ -7,17 +7,10 @@ import { useTranslations } from "next-intl";
 import { SECONDARY_CARD_DECK } from "@/data/developers/evm-to-svm";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { Check } from "@boxicons/react/Check";
-import { CheckShield } from "@boxicons/react/CheckShield";
 import { ChevronRight } from "@boxicons/react/ChevronRight";
 import { Code } from "@boxicons/react/Code";
-import { ArrowLeftRight } from "@boxicons/react/ArrowLeftRight";
-import { Coins } from "@boxicons/react/Coins";
-import { EyeSlash } from "@boxicons/react/EyeSlash";
 import { FileDetail as FileText } from "@boxicons/react/FileDetail";
-import { Lock } from "@boxicons/react/Lock";
 import { Plus } from "@boxicons/react/Plus";
-import { Server } from "@boxicons/react/Server";
-import { Wallet } from "@boxicons/react/Wallet";
 import { X } from "@boxicons/react/X";
 import { Youtube } from "@boxicons/react/Youtube";
 import { Spanner as Tools } from "@boxicons/react/Spanner";
@@ -36,10 +29,9 @@ import {
   SUPPORTED_THRESHOLD,
   buildIntakeUrl,
   getPartnerLogoSrc,
-  getVisiblePartnerCategories,
+  getVisiblePartners,
   sanitizeReferral,
   type MigrationPartner,
-  type PartnerCategory,
 } from "./migration-program";
 import {
   MIGRATION_EXAMPLES,
@@ -99,18 +91,8 @@ const THRESHOLD_VALUES = {
   users: SUPPORTED_THRESHOLD.monthlyActiveUsers,
 };
 
-const CATEGORY_ICONS: Record<
-  PartnerCategory["key"],
-  React.ComponentType<{ className?: string }>
-> = {
-  rpc: Server,
-  wallets: Wallet,
-  tokens: Coins,
-  liquidity: ArrowLeftRight,
-  security: CheckShield,
-  multisig: Lock,
-  privacy: EyeSlash,
-};
+const MCP_URL = "https://mcp.solana.com/";
+const SKILLS_URL = "/skills";
 
 const RESOURCE_ICONS = [Code, FileText, Youtube, Tools];
 
@@ -253,66 +235,93 @@ function ResourceCard({
   );
 }
 
-function PartnerTile({ partner }: { partner: MigrationPartner }) {
+const CELL = "block md:table-cell md:border-t md:border-white/10 md:py-5";
+
+function PartnerRow({ partner }: { partner: MigrationPartner }) {
   const t = useTranslations("developers-migrate-hub.partners");
   const logoSrc = getPartnerLogoSrc(partner);
   const offerKey = `offers.${partner.id}`;
 
   return (
-    <li className="m-0 flex h-full flex-col gap-3 rounded-lg border border-white/10 bg-black/30 p-4 transition-colors hover:border-white/30">
-      <a
-        href={partner.url}
-        target="_blank"
-        rel="noopener noreferrer"
-        aria-label={t("visit", { name: partner.name })}
-        className="group flex items-center justify-between gap-3 text-inherit no-underline"
+    <tr
+      className={`mb-3 block p-5 md:mb-0 md:table-row md:p-0 ${CARD} md:rounded-none md:border-0 md:bg-transparent md:backdrop-blur-none`}
+    >
+      <th
+        scope="row"
+        className={`${CELL} pb-4 text-left font-normal align-top md:w-[24%] md:pr-6`}
       >
-        {logoSrc ? (
-          // eslint-disable-next-line @next/next/no-img-element -- static SVG asset from ecosystem-data
-          <img
-            src={logoSrc}
-            alt=""
-            className="h-6 w-auto max-w-[140px] object-contain object-left brightness-0 invert"
+        <a
+          href={partner.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={t("visit", { name: partner.name })}
+          className="group inline-flex items-center gap-3 text-inherit no-underline"
+        >
+          {logoSrc ? (
+            // eslint-disable-next-line @next/next/no-img-element -- static SVG asset from ecosystem-data
+            <img
+              src={logoSrc}
+              alt=""
+              className="h-6 w-auto max-w-[140px] object-contain object-left brightness-0 invert"
+            />
+          ) : (
+            <span className="font-brand text-lg font-medium text-white">
+              {partner.name}
+            </span>
+          )}
+          <ArrowUpRight
+            className="size-4 shrink-0 text-white/40 transition-colors group-hover:text-white"
+            aria-hidden
           />
-        ) : (
-          <span className="font-brand text-lg font-medium text-white">
-            {partner.name}
+        </a>
+        {logoSrc ? <span className="sr-only">{partner.name}</span> : null}
+        {partner.status === "pending" ? (
+          <span className="mt-2 block w-fit rounded-full border border-amber-300/40 px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider text-amber-200">
+            {t("pending")}
           </span>
-        )}
-        <ArrowUpRight
-          className="size-4 shrink-0 text-white/40 transition-colors group-hover:text-white"
-          aria-hidden
-        />
-      </a>
-      {t.has(offerKey) ? (
-        <p className="nd-body-s text-[#ABABBA] mb-0">{t(offerKey)}</p>
-      ) : null}
-      {partner.resources?.length ? (
-        <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-          {partner.resources.map((resource) => (
-            <li key={resource.key} className="m-0">
-              <a
-                href={resource.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="group inline-flex items-center gap-1 text-sm text-white/70 no-underline transition-colors hover:text-white"
-              >
-                {t(`resources.${resource.key}`)}
-                <ArrowUpRight
-                  className="size-3.5 shrink-0 text-white/40 transition-colors group-hover:text-white"
-                  aria-hidden
-                />
-              </a>
+        ) : null}
+      </th>
+      <td className={`${CELL} pb-4 align-top md:w-[28%] md:pr-6`}>
+        <span className="mb-2 block text-xs font-medium uppercase tracking-widest text-white/40 md:hidden">
+          {t("columns.supports")}
+        </span>
+        <ul className="m-0 flex list-none flex-wrap gap-2 p-0">
+          {partner.supports.map((support) => (
+            <li
+              key={support}
+              className="m-0 rounded-full border border-white/10 px-3 py-1 text-xs font-medium text-white/70"
+            >
+              {t(`supports.${support}`)}
             </li>
           ))}
         </ul>
-      ) : null}
-      {partner.status === "pending" ? (
-        <span className="self-start rounded-full border border-amber-300/40 px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider text-amber-200">
-          {t("pending")}
-        </span>
-      ) : null}
-    </li>
+      </td>
+      <td className={`${CELL} align-top`}>
+        {t.has(offerKey) ? (
+          <p className="nd-body-m text-white mb-2">{t(offerKey)}</p>
+        ) : null}
+        {partner.resources?.length ? (
+          <ul className="m-0 flex list-none flex-wrap gap-x-5 gap-y-1.5 p-0">
+            {partner.resources.map((resource) => (
+              <li key={resource.key} className="m-0">
+                <a
+                  href={resource.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="group inline-flex items-center gap-1 text-sm text-white/70 no-underline transition-colors hover:text-white"
+                >
+                  {t(`resources.${resource.key}`)}
+                  <ArrowUpRight
+                    className="size-3.5 shrink-0 text-white/40 transition-colors group-hover:text-white"
+                    aria-hidden
+                  />
+                </a>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </td>
+    </tr>
   );
 }
 
@@ -373,27 +382,39 @@ export function DevelopersChainMigrationPage() {
   const referral = useReferral();
   const intakeHref = buildIntakeUrl(INTAKE_FORM_URL, referral);
 
-  const partnerCategories = getVisiblePartnerCategories(IS_DEV);
+  const partners = getVisiblePartners(IS_DEV);
 
-  const steps = [
-    { href: "#choose-your-chain", highlighted: false },
+  const paths: {
+    key: "diy" | "partner" | "launch";
+    highlighted?: boolean;
+    links: { href: string; label: string }[];
+  }[] = [
     {
-      href: intakeHref,
-      highlighted: false,
-      // The partners section only renders when at least one partner is visible.
-      secondaryHref: partnerCategories.length > 0 ? "#partners" : "",
+      key: "diy",
+      links: [
+        { href: "#choose-your-chain", label: t("howItWorks.diy.guides") },
+        { href: MCP_URL, label: t("howItWorks.diy.mcp") },
+        { href: SKILLS_URL, label: t("howItWorks.diy.skills") },
+      ],
     },
-    { href: "#launch", highlighted: true },
-  ].map((step, index) => ({
-    ...step,
-    label: t(`howItWorks.steps.${index}.label`, THRESHOLD_VALUES),
-    title: t(`howItWorks.steps.${index}.title`),
-    body: t(`howItWorks.steps.${index}.body`),
-    cta: t(`howItWorks.steps.${index}.cta`),
-    secondaryCta: t.has(`howItWorks.steps.${index}.secondaryCta`)
-      ? t(`howItWorks.steps.${index}.secondaryCta`)
-      : "",
-  }));
+    {
+      key: "partner",
+      links: [
+        // The partners section only renders when at least one partner is visible.
+        ...(partners.length > 0
+          ? [{ href: "#partners", label: t("howItWorks.partner.partners") }]
+          : []),
+        ...(intakeHref
+          ? [{ href: intakeHref, label: t("howItWorks.partner.intake") }]
+          : []),
+      ],
+    },
+    {
+      key: "launch",
+      highlighted: true,
+      links: [{ href: "#launch", label: t("howItWorks.launch.cta") }],
+    },
+  ];
   const grantCovers = t.raw("grant.covers") as string[];
   const grantExcludes = t.raw("grant.excludes") as string[];
   const launchItems = t.raw("launch.items") as {
@@ -409,17 +430,20 @@ export function DevelopersChainMigrationPage() {
 
   const heroButtons: HeroButton[] = [
     {
-      label: t("hero.readGuides"),
+      label: t("hero.startMigrating"),
       url: "#choose-your-chain",
       hierarchy: "primary",
     },
-    // The intake form CTA lives in the how-it-works, partners, and final
-    // sections; the hero keeps two choices: self-serve or supported.
-    {
-      label: t("hero.seeSupport"),
-      url: "#how-it-works",
-      hierarchy: "outline",
-    },
+    ...(intakeHref
+      ? [
+          {
+            label: t("hero.getMatched"),
+            url: intakeHref,
+            hierarchy: "outline" as const,
+            newTab: true,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -434,60 +458,45 @@ export function DevelopersChainMigrationPage() {
         buttons={heroButtons}
       />
 
-      {/* How it works: the self-serve and supported tracks */}
+      {/* How it works: do it yourself, work with a partner, announce */}
       <section id="how-it-works" className={`${SECTION} scroll-mt-24 py-24`}>
         <SectionHeading
           eyebrow={t("howItWorks.eyebrow")}
           headline={t("howItWorks.headline")}
           body={t("howItWorks.body")}
         />
-        <ol className="m-0 mt-12 grid list-none gap-4 p-0 md:grid-cols-3">
-          {steps.map((step, index) => (
+        <ul className="m-0 mt-12 grid list-none gap-4 p-0 md:grid-cols-3">
+          {paths.map((path) => (
             <li
-              key={step.title}
+              key={path.key}
               className={[
                 "flex flex-col gap-6 p-8",
                 CARD,
-                step.highlighted ? "border-sky-300/40 bg-sky-300/[0.06]" : "",
+                path.highlighted ? "border-sky-300/40 bg-sky-300/[0.06]" : "",
               ].join(" ")}
             >
-              <div className="flex items-center justify-between gap-4">
-                <span className="font-brand text-sm text-white/40">
-                  {String(index + 1).padStart(2, "0")}
-                </span>
-                <span
-                  className={[
-                    "rounded-full border px-3 py-1 text-xs font-medium",
-                    step.highlighted
-                      ? "border-sky-300/40 text-sky-200"
-                      : "border-white/10 text-white/60",
-                  ].join(" ")}
-                >
-                  {step.label}
-                </span>
-              </div>
               <div>
                 <h3 className="font-brand text-2xl font-medium leading-[1.2] text-white mb-3">
-                  {step.title}
+                  {t(`howItWorks.${path.key}.title`)}
                 </h3>
-                <p className="nd-body-m text-[#ABABBA] mb-0">{step.body}</p>
+                <p className="nd-body-m text-[#ABABBA] mb-0">
+                  {t(`howItWorks.${path.key}.body`, THRESHOLD_VALUES)}
+                </p>
               </div>
-              {step.href || step.secondaryHref ? (
-                <div className="mt-auto flex flex-wrap gap-x-6 gap-y-3">
-                  {step.href ? (
-                    <TextLink href={step.href} label={step.cta} />
-                  ) : null}
-                  {step.secondaryHref && step.secondaryCta ? (
+              {path.links.length > 0 ? (
+                <div className="mt-auto flex flex-col gap-3">
+                  {path.links.map((link) => (
                     <TextLink
-                      href={step.secondaryHref}
-                      label={step.secondaryCta}
+                      key={link.href}
+                      href={link.href}
+                      label={link.label}
                     />
-                  ) : null}
+                  ))}
                 </div>
               ) : null}
             </li>
           ))}
-        </ol>
+        </ul>
         <p className="nd-body-s mt-6 mb-0 text-white/50">
           {t("howItWorks.thresholdNote")}
         </p>
@@ -516,7 +525,7 @@ export function DevelopersChainMigrationPage() {
       </section>
 
       {/* Migration partners */}
-      {partnerCategories.length > 0 ? (
+      {partners.length > 0 ? (
         <>
           <SectionDivider />
           <section id="partners" className={`${SECTION} scroll-mt-24 py-24`}>
@@ -536,37 +545,26 @@ export function DevelopersChainMigrationPage() {
                 </div>
               ) : null}
             </div>
-            <div className="mt-12 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {partnerCategories.map((category) => {
-                const Icon = CATEGORY_ICONS[category.key];
-                return (
-                  <div
-                    key={category.key}
-                    className={`flex flex-col gap-6 p-6 ${CARD}`}
-                  >
-                    <div className="flex items-start gap-4">
-                      <Icon
-                        className="size-6 shrink-0 text-sky-300"
-                        aria-hidden
-                      />
-                      <div>
-                        <h3 className="font-brand text-xl font-medium text-white mb-2">
-                          {t(`partners.categories.${category.key}.title`)}
-                        </h3>
-                        <p className="nd-body-s text-[#ABABBA] mb-0">
-                          {t(`partners.categories.${category.key}.body`)}
-                        </p>
-                      </div>
-                    </div>
-                    <ul className="m-0 grid list-none grid-cols-1 gap-2 p-0 sm:grid-cols-2">
-                      {category.partners.map((partner) => (
-                        <PartnerTile key={partner.id} partner={partner} />
-                      ))}
-                    </ul>
-                  </div>
-                );
-              })}
-            </div>
+            <table className="mt-12 block w-full border-collapse md:table">
+              <thead className="hidden md:table-header-group">
+                <tr>
+                  {(["partner", "supports", "offer"] as const).map((col) => (
+                    <th
+                      key={col}
+                      scope="col"
+                      className="pb-4 text-left text-xs font-medium uppercase tracking-widest text-white/40"
+                    >
+                      {t(`partners.columns.${col}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="block md:table-row-group">
+                {partners.map((partner) => (
+                  <PartnerRow key={partner.id} partner={partner} />
+                ))}
+              </tbody>
+            </table>
             {PARTNER_APPLICATION_URL ? (
               <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
                 <Plus
@@ -598,7 +596,7 @@ export function DevelopersChainMigrationPage() {
           headline={t("resources.headline")}
           body={t("resources.body")}
         />
-        <div className="mt-12 grid gap-4 md:grid-cols-2">
+        <div className="mt-12 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {RESOURCE_GROUPS.map((group) => (
             <div key={group.key} className={`p-8 ${CARD}`}>
               <h3 className="font-brand text-xl font-medium text-white mb-6">

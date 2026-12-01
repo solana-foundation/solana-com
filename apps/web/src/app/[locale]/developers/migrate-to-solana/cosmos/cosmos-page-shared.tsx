@@ -11,6 +11,8 @@ export type HeroButton = {
   label: string;
   url: string;
   hierarchy: "primary" | "outline";
+  /** Open in a new tab, for external destinations such as forms. */
+  newTab?: boolean;
 };
 
 export function AnimatedHeroSection({
@@ -89,6 +91,9 @@ export function AnimatedHeroSection({
                 <a
                   key={index}
                   href={btn.url}
+                  {...(btn.newTab
+                    ? { target: "_blank", rel: "noopener noreferrer" }
+                    : {})}
                   className={[
                     "inline-flex items-center px-6 py-3 rounded-full text-sm font-brand font-semibold no-underline transition-opacity hover:opacity-90",
                     btn.hierarchy === "primary"

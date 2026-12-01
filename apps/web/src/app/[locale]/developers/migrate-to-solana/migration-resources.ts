@@ -16,7 +16,7 @@ export type MigrationResource = {
 };
 
 export const RESOURCE_GROUPS: {
-  key: "guides" | "tokens";
+  key: "guides" | "ai" | "tokens";
   items: MigrationResource[];
 }[] = [
   {
@@ -46,6 +46,26 @@ export const RESOURCE_GROUPS: {
         title: "DePIN Quickstart Guide",
         publisher: "Solana",
         url: "/developers/cookbook/depin",
+      },
+    ],
+  },
+  {
+    key: "ai",
+    items: [
+      {
+        title: "Solana Developer MCP",
+        publisher: "Solana",
+        url: "https://mcp.solana.com/",
+      },
+      {
+        title: "Solana AI Agent Skills",
+        publisher: "Solana",
+        url: "/skills",
+      },
+      {
+        title: "Coding with agents",
+        publisher: "Solana",
+        url: "/docs/intro/coding-with-agents",
       },
     ],
   },

@@ -57,191 +57,166 @@ export const SUPPORTED_THRESHOLD = {
  */
 export type PartnerStatus = "live" | "pending";
 
+/** What a partner helps with; labels live in partners.supports.<key>. */
+export type PartnerSupport =
+  | "rpc"
+  | "privacy"
+  | "security"
+  | "multisig"
+  | "tokens"
+  | "liquidity"
+  | "wallets";
+
 export type MigrationPartner = {
   /** Also the i18n key for an optional offer: partners.offers.<id> */
   id: string;
   name: string;
   url: string;
   status: PartnerStatus;
+  supports: PartnerSupport[];
   /** Omit when the company has no ecosystem-data record yet; the name renders as text. */
   companyId?: CompanyId;
-  /** Extra links shown on the card; labels live in partners.resources.<key>. */
+  /** Extra links shown in the partner's row; labels live in partners.resources.<key>. */
   resources?: { key: string; url: string }[];
 };
 
-export type PartnerCategory = {
-  /** i18n key under partners.categories.<key> */
-  key:
-    | "rpc"
-    | "wallets"
-    | "tokens"
-    | "liquidity"
-    | "security"
-    | "multisig"
-    | "privacy";
-  partners: MigrationPartner[];
-};
-
-export const PARTNER_CATEGORIES: PartnerCategory[] = [
+/** Listed in this order; live partners first so the public table leads with them. */
+export const PARTNERS: MigrationPartner[] = [
   {
-    key: "rpc",
-    partners: [
+    id: "helius",
+    name: "Helius",
+    url: "https://www.helius.dev",
+    status: "live",
+    supports: ["rpc", "privacy"],
+    resources: [
       {
-        id: "quicknode",
-        name: "QuickNode",
-        url: "https://www.quicknode.com",
-        status: "live",
-        companyId: "quicknode",
+        key: "heliusSolanaVsEthereum",
+        url: "https://www.helius.dev/solana-vs-ethereum",
       },
       {
-        id: "helius",
-        name: "Helius",
-        url: "https://www.helius.dev",
-        status: "live",
-        resources: [
-          {
-            key: "heliusSolanaVsEthereum",
-            url: "https://www.helius.dev/solana-vs-ethereum",
-          },
-        ],
+        key: "heliusPrivacyDocs",
+        url: "https://www.helius.dev/docs/privacy",
       },
       {
-        id: "triton",
-        name: "Triton One",
-        url: "https://triton.one",
-        status: "pending",
-        companyId: "triton",
+        key: "heliusWalletIntegration",
+        url: "https://www.helius.dev/docs/privacy/integration/wallet",
       },
     ],
   },
   {
-    key: "wallets",
-    partners: [
+    id: "quicknode",
+    name: "QuickNode",
+    url: "https://www.quicknode.com",
+    status: "live",
+    supports: ["rpc"],
+    companyId: "quicknode",
+  },
+  {
+    id: "harmonic",
+    name: "Harmonic Aristotle",
+    url: "https://www.harmonic.fun/aristotle/",
+    status: "live",
+    supports: ["security"],
+    resources: [
       {
-        id: "solflare",
-        name: "Solflare",
-        url: "https://www.solflare.com",
-        status: "pending",
-        companyId: "solflare",
-      },
-      {
-        id: "backpack",
-        name: "Backpack",
-        url: "https://backpack.app",
-        status: "pending",
-      },
-      {
-        id: "phantom",
-        name: "Phantom",
-        url: "https://phantom.com",
-        status: "pending",
-        companyId: "phantom",
+        key: "harmonicAristotleCredits",
+        url: "https://form.typeform.com/to/kXEFtTiu",
       },
     ],
+  },
+  {
+    id: "squads",
+    name: "Squads",
+    url: "https://squads.xyz/multisig",
+    status: "live",
+    supports: ["multisig"],
+    companyId: "squads",
+  },
+  {
+    id: "triton",
+    name: "Triton One",
+    url: "https://triton.one",
+    status: "pending",
+    supports: ["rpc"],
+    companyId: "triton",
+  },
+  {
+    id: "ottersec",
+    name: "OtterSec",
+    url: "https://osec.io",
+    status: "pending",
+    supports: ["security"],
+  },
+  {
+    id: "cantina",
+    name: "Cantina",
+    url: "https://cantina.xyz",
+    status: "pending",
+    supports: ["security"],
   },
   {
     // Native Solana tokens: issue a new token and move holders over with a
     // claim or airdrop, rather than bridging the old one.
-    key: "tokens",
-    partners: [
-      {
-        id: "metaplex",
-        name: "Metaplex",
-        url: "https://www.metaplex.com",
-        status: "pending",
-        companyId: "metaplex",
-      },
-      {
-        id: "streamflow",
-        name: "Streamflow",
-        url: "https://streamflow.finance",
-        status: "pending",
-        companyId: "streamflow",
-      },
-    ],
+    id: "metaplex",
+    name: "Metaplex",
+    url: "https://www.metaplex.com",
+    status: "pending",
+    supports: ["tokens"],
+    companyId: "metaplex",
   },
   {
-    key: "liquidity",
-    partners: [
-      {
-        id: "jupiter",
-        name: "Jupiter",
-        url: "https://jup.ag",
-        status: "pending",
-        companyId: "jupiter",
-      },
-      {
-        id: "raydium",
-        name: "Raydium",
-        url: "https://raydium.io",
-        status: "pending",
-        companyId: "raydium",
-      },
-      {
-        id: "meteora",
-        name: "Meteora",
-        url: "https://www.meteora.ag",
-        status: "pending",
-      },
-    ],
+    id: "streamflow",
+    name: "Streamflow",
+    url: "https://streamflow.finance",
+    status: "pending",
+    supports: ["tokens"],
+    companyId: "streamflow",
   },
   {
-    key: "security",
-    partners: [
-      {
-        id: "ottersec",
-        name: "OtterSec",
-        url: "https://osec.io",
-        status: "pending",
-      },
-      {
-        id: "harmonic",
-        name: "Harmonic Aristotle",
-        url: "https://www.harmonic.fun/aristotle/",
-        status: "live",
-        resources: [
-          {
-            key: "harmonicAristotleCredits",
-            url: "https://form.typeform.com/to/kXEFtTiu",
-          },
-        ],
-      },
-      {
-        id: "cantina",
-        name: "Cantina",
-        url: "https://cantina.xyz",
-        status: "pending",
-      },
-    ],
+    id: "jupiter",
+    name: "Jupiter",
+    url: "https://jup.ag",
+    status: "pending",
+    supports: ["liquidity"],
+    companyId: "jupiter",
   },
   {
-    key: "multisig",
-    partners: [
-      {
-        id: "squads",
-        name: "Squads",
-        url: "https://squads.xyz/multisig",
-        status: "live",
-        companyId: "squads",
-      },
-    ],
+    id: "raydium",
+    name: "Raydium",
+    url: "https://raydium.io",
+    status: "pending",
+    supports: ["liquidity"],
+    companyId: "raydium",
   },
   {
-    key: "privacy",
-    partners: [
-      {
-        id: "helius",
-        name: "Helius",
-        url: "https://www.helius.dev/docs/privacy",
-        status: "live",
-        resources: [
-          {
-            key: "heliusWalletIntegration",
-            url: "https://www.helius.dev/docs/privacy/integration/wallet",
-          },
-        ],
-      },
-    ],
+    id: "meteora",
+    name: "Meteora",
+    url: "https://www.meteora.ag",
+    status: "pending",
+    supports: ["liquidity"],
+  },
+  {
+    id: "solflare",
+    name: "Solflare",
+    url: "https://www.solflare.com",
+    status: "pending",
+    supports: ["wallets"],
+    companyId: "solflare",
+  },
+  {
+    id: "backpack",
+    name: "Backpack",
+    url: "https://backpack.app",
+    status: "pending",
+    supports: ["wallets"],
+  },
+  {
+    id: "phantom",
+    name: "Phantom",
+    url: "https://phantom.com",
+    status: "pending",
+    supports: ["wallets"],
+    companyId: "phantom",
   },
 ];
 
@@ -252,11 +227,6 @@ export function getPartnerLogoSrc(partner: MigrationPartner) {
   return getCompanyLogoSrc(partner.companyId, { id: "breakpoint-2026-white" });
 }
 
-export function getVisiblePartnerCategories(showPending: boolean) {
-  return PARTNER_CATEGORIES.map((category) => ({
-    ...category,
-    partners: category.partners.filter(
-      (partner) => partner.status === "live" || showPending,
-    ),
-  })).filter((category) => category.partners.length > 0);
+export function getVisiblePartners(showPending: boolean) {
+  return PARTNERS.filter((partner) => partner.status === "live" || showPending);
 }
