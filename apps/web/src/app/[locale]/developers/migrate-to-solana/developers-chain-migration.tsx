@@ -625,11 +625,22 @@ export function DevelopersChainMigrationPage() {
 
       {/* Launch support */}
       <section id="launch" className={`${SECTION} scroll-mt-24 py-24`}>
-        <SectionHeading
-          eyebrow={t("launch.eyebrow")}
-          headline={t("launch.headline")}
-          body={t("launch.body")}
-        />
+        <div className="flex flex-col gap-6 md:flex-row md:items-end md:justify-between">
+          <SectionHeading
+            eyebrow={t("launch.eyebrow")}
+            headline={t("launch.headline")}
+            body={t("launch.body")}
+          />
+          {intakeHref ? (
+            <div className="shrink-0">
+              <PillButton
+                href={intakeHref}
+                label={t("hero.getMatched")}
+                hierarchy="primary"
+              />
+            </div>
+          ) : null}
+        </div>
         <ul className="m-0 mt-12 grid list-none gap-4 p-0 md:grid-cols-3">
           {launchItems.map((_, index) => (
             <li key={index} className={`p-8 ${CARD}`}>

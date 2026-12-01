@@ -124,7 +124,13 @@ describe("Migrate to Solana hub", () => {
         .getByRole("link", { name: "See launch support" })
         .getAttribute("href"),
     ).toBe("#launch");
-    expect(document.getElementById("launch")).not.toBeNull();
+    const launch = document.getElementById("launch")!;
+    expect(launch).not.toBeNull();
+    expect(
+      within(launch)
+        .getByRole("link", { name: "Tell us about your launch" })
+        .getAttribute("href"),
+    ).toBe(`${INTAKE_FORM_URL}?ref=website`);
     expect(
       screen.getByText(/help coordinate the announcement/, { selector: "p" }),
     ).toBeTruthy();
