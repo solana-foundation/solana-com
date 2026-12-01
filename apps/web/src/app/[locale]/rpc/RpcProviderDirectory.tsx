@@ -188,6 +188,19 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
       `${provider.name} ${pins.includes(provider.id) ? copy.removedFromCompare : copy.addedToCompare}. ${next.length} ${copy.selectedForCompare}.`,
     );
   };
+  const removeComparedProvider = (provider: RpcProvider) => {
+    const index = selected.findIndex((item) => item.id === provider.id);
+    togglePin(provider);
+    window.requestAnimationFrame(() => {
+      const remaining = document.querySelectorAll<HTMLButtonElement>(
+        "#rpc-compare [data-rpc-remove]",
+      );
+      (
+        remaining[Math.min(index, remaining.length - 1)] ??
+        document.getElementById("rpc-results")
+      )?.focus();
+    });
+  };
   const removeEmptyStateFilter = (id: RpcFeatureId) => {
     toggleFeature(id);
     window.requestAnimationFrame(() => {
@@ -676,7 +689,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                                   href={evidence.sourceUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  title={evidence.note}
+                                  title={copy.featureNotes[provider.id]?.[id]}
                                   aria-label={`${copy.documented}: ${copy.sourceFor} ${copy.featureLabels[id]}, ${provider.name} (${copy.newTab})`}
                                   className={`flex min-h-12 items-center justify-center text-nd-highlight-green hover:!bg-nd-highlight-green/10 ${focus}`}
                                 >
@@ -756,7 +769,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                                     href={provider.features[id]?.sourceUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    title={provider.features[id]?.note}
+                                    title={copy.featureNotes[provider.id]?.[id]}
                                     aria-label={`${copy.sourceFor} ${copy.featureLabels[id]}, ${provider.name} (${copy.newTab})`}
                                     className={`inline-flex items-center gap-1.5 text-[13px] underline decoration-transparent underline-offset-4 hover:text-white hover:decoration-white/60 ${selected ? "text-white" : "text-nd-mid-em-text"} ${focus}`}
                                   >
@@ -914,7 +927,8 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                         <span className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
                           <button
                             type="button"
-                            onClick={() => togglePin(provider)}
+                            data-rpc-remove={provider.id}
+                            onClick={() => removeComparedProvider(provider)}
                             className={`text-xs font-normal text-nd-mid-em-text underline underline-offset-4 hover:text-white ${focus}`}
                           >
                             {copy.remove}
@@ -987,7 +1001,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                                       </span>
                                     </a>
                                     <p className="mt-2 text-xs text-nd-mid-em-text">
-                                      {evidence.note}
+                                      {copy.featureNotes[provider.id]?.[id]}
                                     </p>
                                     <span className="mt-2 block font-brand-mono text-[11px] text-nd-mid-em-text">
                                       {copy.checkedOn} {evidence.checkedOn}

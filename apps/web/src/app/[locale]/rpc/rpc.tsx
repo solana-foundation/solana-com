@@ -60,6 +60,7 @@ export type RpcCopy = {
   featureGroups: Record<RpcFeatureGroup, string>;
   featureLabels: Record<RpcFeatureId, string>;
   featureDefinitions: Record<RpcFeatureId, string>;
+  featureNotes: Record<string, Partial<Record<RpcFeatureId, string>>>;
   definitionsToggle: string;
   filterTitle: string;
   filterRule: string;
