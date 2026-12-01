@@ -1,0 +1,157 @@
+--- a/src/cpi.rs
++++ b/src/cpi.rs
+@@ -102,6 +102,29 @@
+     pub executable: bool,
+ }
+ 
++/// The VM layout of a Rust `AccountInfo` (which is `repr(C)`), with every
++/// pointer as a `u64`. Reading through this instead of the host's
++/// `AccountInfo` keeps the translation correct on hosts whose pointers are
++/// not 64 bits wide, such as wasm32.
++#[derive(Debug)]
++#[repr(C)]
++pub struct VmAccountInfo {
++    pub key_addr: u64,
++    /// `Rc<RefCell<&mut u64>>`: address of the Rc allocation.
++    pub lamports_rc_addr: u64,
++    /// `Rc<RefCell<&mut [u8]>>`: address of the Rc allocation.
++    pub data_rc_addr: u64,
++    pub owner_addr: u64,
++    pub rent_epoch: u64,
++    pub is_signer: u8,
++    pub is_writable: u8,
++    pub executable: u8,
++}
++
++/// Offset of the value inside a VM `Rc<RefCell<T>>`: `RcInner` starts with
++/// the strong and weak counts and `RefCell` with its borrow flag, 8 bytes each.
++const VM_RC_REFCELL_VALUE_OFFSET: u64 = 24;
++
+ /// Maximum number of account info structs that can be used in a single CPI invocation
+ const MAX_CPI_ACCOUNT_INFOS: usize = 255;
+ 
+@@ -274,10 +297,16 @@
+         memory_mapping: &MemoryMapping,
+         check_aligned: bool,
+         _vm_addr: u64,
+-        account_info: &solana_account_info::AccountInfo,
++        account_info: &VmAccountInfo,
+         account_metadata: &crate::memory_context::SerializedAccountMetadata,
+     ) -> Result<CallerAccount<'a>, Error> {
+         use crate::memory::{translate_type, translate_type_mut_for_cpi};
++        let lamports_value_addr = account_info
++            .lamports_rc_addr
++            .saturating_add(VM_RC_REFCELL_VALUE_OFFSET);
++        let data_value_addr = account_info
++            .data_rc_addr
++            .saturating_add(VM_RC_REFCELL_VALUE_OFFSET);
+ 
+         let syscall_parameter_address_restrictions = invoke_context
+             .get_feature_set()
+@@ -291,13 +320,13 @@
+         if syscall_parameter_address_restrictions {
+             check_account_info_pointer(
+                 invoke_context,
+-                account_info.key as *const _ as u64,
++                account_info.key_addr,
+                 account_metadata.vm_key_addr,
+                 "key",
+             )?;
+             check_account_info_pointer(
+                 invoke_context,
+-                account_info.owner as *const _ as u64,
++                account_info.owner_addr,
+                 account_metadata.vm_owner_addr,
+                 "owner",
+             )?;
+@@ -309,11 +338,11 @@
+             // Double translate lamports out of RefCell
+             let ptr = translate_type::<u64>(
+                 memory_mapping,
+-                account_info.lamports.as_ptr() as u64,
++                lamports_value_addr,
+                 check_aligned,
+             )?;
+             if syscall_parameter_address_restrictions {
+-                if account_info.lamports.as_ptr() as u64 >= solana_sbpf::ebpf::MM_INPUT_START {
++                if lamports_value_addr >= solana_sbpf::ebpf::MM_INPUT_START {
+                     return Err(Box::new(CpiError::InvalidPointer));
+                 }
+ 
+@@ -329,41 +358,41 @@
+ 
+         let owner = translate_type_mut_for_cpi::<Pubkey>(
+             memory_mapping,
+-            account_info.owner as *const _ as u64,
++            account_info.owner_addr,
+             check_aligned,
+         )?;
+ 
+         let (serialized_data, vm_data_addr, ref_to_len_in_vm) = {
+             if syscall_parameter_address_restrictions
+-                && account_info.data.as_ptr() as u64 >= solana_sbpf::ebpf::MM_INPUT_START
++                && data_value_addr >= solana_sbpf::ebpf::MM_INPUT_START
+             {
+                 return Err(Box::new(CpiError::InvalidPointer));
+             }
+ 
+             // Double translate data out of RefCell
+-            let data = *translate_type::<&[u8]>(
++            let data_slice = translate_type::<[u64; 2]>(
+                 memory_mapping,
+-                account_info.data.as_ptr() as *const _ as u64,
++                data_value_addr,
+                 check_aligned,
+             )?;
++            let (data_addr, data_len) = (data_slice[0], data_slice[1] as usize);
+             if syscall_parameter_address_restrictions {
+                 check_account_info_pointer(
+                     invoke_context,
+-                    data.as_ptr() as u64,
++                    data_addr,
+                     account_metadata.vm_data_addr,
+                     "data",
+                 )?;
+             } else {
+                 // Moved to translate_accounts_common() via feature gate.
+                 invoke_context.compute_meter.consume_checked(
+-                    (data.len() as u64)
++                    (data_len as u64)
+                         .checked_div(invoke_context.get_execution_cost().cpi_bytes_per_unit)
+                         .unwrap_or(u64::MAX),
+                 )?;
+             }
+ 
+-            let vm_len_addr = (account_info.data.as_ptr() as *const u64 as u64)
+-                .saturating_add(std::mem::size_of::<u64>() as u64);
++            let vm_len_addr = data_value_addr.saturating_add(std::mem::size_of::<u64>() as u64);
+             if syscall_parameter_address_restrictions {
+                 // In the same vein as the other check_account_info_pointer() checks, we don't lock
+                 // this pointer to a specific address but we don't want it to be inside accounts, or
+@@ -374,7 +403,7 @@
+             }
+             let ref_to_len_in_vm =
+                 translate_type_mut_for_cpi::<u64>(memory_mapping, vm_len_addr, false)?;
+-            let vm_data_addr = data.as_ptr() as u64;
++            let vm_data_addr = data_addr;
+             let serialized_data = unsafe {
+                 CallerAccount::get_serialized_data(
+                     memory_mapping,
+@@ -384,7 +413,7 @@
+                     if syscall_parameter_address_restrictions {
+                         *ref_to_len_in_vm as usize
+                     } else {
+-                        data.len()
++                        data_len
+                     },
+                     syscall_parameter_address_restrictions,
+                     virtual_address_space_adjustments,
+@@ -610,7 +639,7 @@
+     translate_account_infos(
+         account_infos_addr,
+         account_infos_len,
+-        |account_info: &AccountInfo| account_info.key as *const _ as u64,
++        |account_info: &VmAccountInfo| account_info.key_addr,
+         invoke_context,
+         memory_mapping,
+         check_aligned,
