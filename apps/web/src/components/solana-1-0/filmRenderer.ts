@@ -37,6 +37,7 @@ const PARTICLES_NARROW = 26_000;
 const CAMERA_Z = 6.2;
 const FOV = 40;
 const GAIN_EASE_MS = 250;
+const GLITCH_FADE_MS = 450;
 /**
  * Seconds between ripples per client. Slots are 200ms, so ringing on every
  * block strobes; one ripple per gap keeps the link to block production calm.
@@ -184,6 +185,7 @@ export function createFilmRenderer(canvas: HTMLCanvasElement): FilmRenderer {
   let lastFrame = 0;
   let time = 0;
   let sceneValue = 0;
+  let sceneChangedAt = -Infinity;
   let shown = 0;
   let pair = 0;
   let pointerX = 0;
@@ -263,10 +265,13 @@ export function createFilmRenderer(canvas: HTMLCanvasElement): FilmRenderer {
     pointUniforms.uSpinB.value.set(time * b.spin[0], time * b.spin[1]);
     pointUniforms.uPulse.value.set(time - pulseAt[0], time - pulseAt[1]);
 
-    // a cut glitches hardest mid-morph, in bursts rather than a steady smear
+    // A cut glitches hardest mid-morph, then fades when scrolling stops,
+    // even if the cloud remains between two scenes.
     const arc = Math.sin(mix * Math.PI);
     const burst = Math.sin(time * 23) * Math.sin(time * 7.3) > 0.1 ? 1 : 0.2;
-    postUniforms.uGlitch.value = arc * arc * burst;
+    const activity =
+      1 - Math.min(1, Math.max(0, (now - sceneChangedAt) / GLITCH_FADE_MS));
+    postUniforms.uGlitch.value = arc * arc * burst * smooth(activity);
     postUniforms.uTime.value = time;
     postUniforms.uHaze.value.set(0.5 + x / halfW / 2, 0.5 + y / halfH / 2);
 
@@ -311,7 +316,9 @@ export function createFilmRenderer(canvas: HTMLCanvasElement): FilmRenderer {
       targets[1] = next.firedancer > 0 ? 1 : 0;
     },
     setScene(value) {
-      sceneValue = Math.min(SCENE_KEYS.length - 1, Math.max(0, value));
+      const next = Math.min(SCENE_KEYS.length - 1, Math.max(0, value));
+      if (next !== sceneValue) sceneChangedAt = performance.now();
+      sceneValue = next;
     },
     setRunning(next) {
       if (disposed || next === running) return;
