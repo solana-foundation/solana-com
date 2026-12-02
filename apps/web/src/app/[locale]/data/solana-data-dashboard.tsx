@@ -55,10 +55,12 @@ import {
 import {
   getAvailableProviders,
   getFooterProvidersLabel,
+  getGrpcAvailableProviders,
   getRpcInfraLabel,
   getRpcRegionLabel,
   getSelectedProviderList,
   hasInvalidProviderParam,
+  isGrpcProviderListReady,
   parseProviders,
 } from "./dashboard-providers";
 import { getDashboardDataUrl } from "./dashboard-query";
@@ -200,7 +202,7 @@ export function SolanaDataDashboard() {
   const availableProviders = useMemo(
     () =>
       isGrpcTab && grpcFilters
-        ? grpcFilters.providers
+        ? getGrpcAvailableProviders(grpcFilters.providers, rows)
         : getAvailableProviders(rows),
     [rows, isGrpcTab, grpcFilters],
   );
@@ -267,9 +269,20 @@ export function SolanaDataDashboard() {
     updateQuery,
   ]);
 
+  // On gRPC, the provider list fills in from two requests; judging a saved
+  // selection before both finish could drop providers that are about to appear.
+  const isProviderListReady =
+    !isGrpcTab ||
+    isGrpcProviderListReady({
+      hasData: data !== undefined && !isLoading,
+      hasFilters: grpcFilters !== undefined,
+      filtersFailed: grpcFiltersError !== undefined,
+    });
+
   useEffect(() => {
     if (
       !providerParam ||
+      !isProviderListReady ||
       availableProviders.length === 0 ||
       !hasInvalidProviderParam(providerParam, availableProviders)
     ) {
@@ -277,7 +290,7 @@ export function SolanaDataDashboard() {
     }
 
     updateQuery({ providers: new Set(availableProviders) });
-  }, [availableProviders, providerParam, updateQuery]);
+  }, [availableProviders, isProviderListReady, providerParam, updateQuery]);
 
   useEffect(() => {
     if (
