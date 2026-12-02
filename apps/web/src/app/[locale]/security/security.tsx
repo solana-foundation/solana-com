@@ -338,9 +338,6 @@ export function SecurityPage({
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_70%_60%_at_90%_0%,rgba(202,159,245,0.22),transparent_60%),radial-gradient(ellipse_60%_50%_at_0%_100%,rgba(85,233,171,0.12),transparent_60%)]"
         />
         <Container className="relative pb-12 pt-12 md:pb-20 md:pt-24 xl:pt-[140px]">
-          <p className={`nd-body-m m-0 mb-6 font-medium ${muted}`}>
-            {t("hero.eyebrow")}
-          </p>
           <h1 id="security-hero" className="nd-heading-2xl max-w-5xl">
             {t.rich("hero.title", { light })}
           </h1>
