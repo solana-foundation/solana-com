@@ -43,6 +43,7 @@ import {
   fetchData,
   fetchRpcFilters,
   fetchStablecoinCoverage,
+  fetchValidatorStats,
 } from "./dashboard-fetch";
 import {
   filterRowsForCharts,
@@ -76,6 +77,8 @@ import type {
   StablecoinCoverageResponse,
   StablecoinCoverageRow,
 } from "./stablecoin-coverage-data";
+import { ValidatorDiversitySection } from "./validator-diversity";
+import type { ValidatorStatsResponse } from "./validator-stats-data";
 
 export { getSenderEconomicsItems } from "./sender-provider-experience";
 export { applyQueryUpdates } from "./dashboard-query";
@@ -110,6 +113,7 @@ export function SolanaDataDashboard() {
   const isRpcTab = activeTab === "rpc";
   const isSendersTab = activeTab === "senders";
   const isStablecoinsTab = activeTab === "stablecoins";
+  const isNetworkTab = activeTab === "network";
   const isLiveInfrastructureTab = isRpcTab || isSendersTab;
   const { data: rpcFilters } = useSWR<RpcLatencyFiltersResponse>(
     isRpcTab ? "/api/rpc/filters" : null,
@@ -159,6 +163,16 @@ export function SolanaDataDashboard() {
     fetchCoverage,
     dataSWRConfig,
   );
+  const fetchValidatorStatsData = useCallback(
+    (url: string) => fetchValidatorStats(url, errorMessages),
+    [errorMessages],
+  );
+  const { data: validatorStats, isLoading: isValidatorStatsLoading } =
+    useSWR<ValidatorStatsResponse>(
+      isNetworkTab ? "/api/databricks/validator-stats" : null,
+      fetchValidatorStatsData,
+      dataSWRConfig,
+    );
   const rows = useMemo(
     () =>
       filterRowsForCharts(
@@ -227,8 +241,8 @@ export function SolanaDataDashboard() {
     [activeCharts, rows],
   );
   const kpiCharts = useMemo(
-    () => getKpiCharts(visibleCharts, isRpcTab),
-    [isRpcTab, visibleCharts],
+    () => getKpiCharts(visibleCharts, isRpcTab, activeTab),
+    [activeTab, isRpcTab, visibleCharts],
   );
   const kpiAggregation = isRpcTab ? "minimum" : "median";
   const kpis = useMemo(
@@ -387,10 +401,17 @@ export function SolanaDataDashboard() {
                 />
               ) : null}
 
+              {isNetworkTab ? (
+                <ValidatorDiversitySection
+                  epochs={validatorStats?.epochs ?? []}
+                  isLoading={isValidatorStatsLoading}
+                />
+              ) : null}
+
               <ChartGrid
                 activeCharts={activeCharts}
                 activeTab={activeTab}
-                isConnectedToPrevious={hasKpiGrid}
+                isConnectedToPrevious={hasKpiGrid || isNetworkTab}
                 isLoading={isInitialLoading}
                 isRefreshing={isRefreshing}
                 range={range}

@@ -4,6 +4,7 @@ import {
 } from "./data-config";
 import type { DataFetchErrorMessages } from "./dashboard-types";
 import { isStablecoinCoverageResponse } from "./stablecoin-coverage-data";
+import { isValidatorStatsResponse } from "./validator-stats-data";
 
 type DataErrorPayload = {
   detail?: string;
@@ -19,6 +20,13 @@ export function fetchStablecoinCoverage(
   errorMessages: DataFetchErrorMessages,
 ) {
   return fetchValidated(url, errorMessages, isStablecoinCoverageResponse);
+}
+
+export function fetchValidatorStats(
+  url: string,
+  errorMessages: DataFetchErrorMessages,
+) {
+  return fetchValidated(url, errorMessages, isValidatorStatsResponse);
 }
 
 async function fetchValidated<T>(
