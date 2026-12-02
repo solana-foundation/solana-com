@@ -416,7 +416,10 @@ export function SecurityPage({
             <p className={`nd-body-m !mt-1 ${muted}`}>{t("hero.open.body")}</p>
           </div>
         </Container>
-        <AttackScene className="relative h-[200px] cursor-crosshair w-full overflow-hidden border-y border-nd-border-light md:h-[300px] xl:h-[360px]" />
+        {/* The wrapper holds the band's height while the scene's script loads. */}
+        <div className="relative h-[200px] w-full overflow-hidden border-y border-nd-border-light md:h-[300px] xl:h-[360px]">
+          <AttackScene className="h-full w-full cursor-crosshair" />
+        </div>
         <Container className="relative pb-12 md:pb-20">
           <Stats
             className="mt-10 md:mt-14 xl:mt-20"
