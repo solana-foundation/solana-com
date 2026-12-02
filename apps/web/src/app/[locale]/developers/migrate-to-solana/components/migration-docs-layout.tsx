@@ -128,6 +128,19 @@ export const MIGRATION_NAV = [
       },
     ],
   },
+  {
+    key: "starknet",
+    // No Starknet overview page: the group lands on its complete guide.
+    url: `${MIGRATE}/starknet`,
+    guides: [
+      { key: "starknet", url: `${MIGRATE}/starknet` },
+      { key: "starknet-privacy", url: `${MIGRATE}/starknet/privacy` },
+      {
+        key: "starknet-cryptography",
+        url: `${MIGRATE}/starknet/cryptography`,
+      },
+    ],
+  },
 ] as const;
 
 export type MigrationGuideUrl =
@@ -203,6 +216,7 @@ export function DocsHtml({
 
 const SUPPORTED_CODE_LANGUAGES = new Set<string>([
   "bash",
+  "cairo",
   "javascript",
   "json",
   "jsx",
