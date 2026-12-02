@@ -153,16 +153,18 @@ HTML arrive before the hero can start. Keep these in place:
   for a first-time visitor, so deferring it delays LCP.
 
 Not built from the prototype: its two alternative intros (Lock-up and Block,
-review options only) and the Program and Speakers sections.
+review options only), the Program section's timed sessions and category filters,
+and the Speakers section.
 
 ## Launch scope
 
-Homepage only, with the sections the copy doc covers: hero, overview, Get
-involved (a sponsor card), FAQ and the closing call to action. Program and
-Speakers exist in the design but are not built until that content is announced.
-`components/Campus.tsx` (the three venues) is built but not rendered: the copy
-doc has no venue copy and its figures differ. "Get involved" is not in Figma; it
-is composed from the design's existing card styles.
+Homepage only, with the sections the copy doc covers: hero, overview, Program
+(each day's theme), Get involved (a sponsor card), FAQ and the closing call to
+action. The timed schedule and Speakers exist in the design but are not built
+until that content is announced. `components/Campus.tsx` (the three venues) is
+built but not rendered: the copy doc has no venue copy and its figures differ.
+"Get involved" is not in Figma; it is composed from the design's existing card
+styles.
 
 Before launch:
 
