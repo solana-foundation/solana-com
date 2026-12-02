@@ -241,8 +241,8 @@ export function SolanaDataDashboard() {
     [activeCharts, rows],
   );
   const kpiCharts = useMemo(
-    () => getKpiCharts(visibleCharts, isRpcTab, activeTab),
-    [activeTab, isRpcTab, visibleCharts],
+    () => getKpiCharts(visibleCharts, isRpcTab),
+    [isRpcTab, visibleCharts],
   );
   const kpiAggregation = isRpcTab ? "minimum" : "median";
   const kpis = useMemo(
