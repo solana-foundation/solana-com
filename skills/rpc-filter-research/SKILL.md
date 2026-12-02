@@ -18,6 +18,16 @@ rather than adding runtime enrichment. Creating or invoking this skill does not
 authorize provider account creation, purchases, outbound messages, or production
 endpoint changes.
 
+## Full runs require the deep research protocol
+
+A “full run,” “full refresh,” or complete directory/all-provider audit uses
+[references/full-run-quality.md](references/full-run-quality.md). Read it before
+research and apply its evidence, adversarial review, reconciliation, and
+completion gates. This is the default depth for a full run, even when the user
+does not repeat that the information is mission critical. Do not silently
+substitute a homepage sweep, sampled review, or time-boxed discovery. A narrower
+user-requested audit keeps its stated scope and uses the same claim standards.
+
 ## Start from the local directory
 
 Read the root and web app `AGENTS.md` and the ecosystem-data package README,
@@ -103,11 +113,11 @@ Keep a dated evidence matrix in working notes:
 
 Review `id`, `name`, `url`, optional `companyId`, the app-owned `dataProvider`
 mapping, and each published feature with its `sourceUrl`, `checkedOn`, and
-reader-facing note. For a full refresh or an “all filters” audit, cover all nine
-feature IDs for every provider, including currently absent tags. Assign
-`supported`, `unsupported`, or `uncertain` to each claim and track coverage as
-`verified_current`, `corrected`, `carried_forward`, or `unresolved`. Explain
-carry-forwards and access gaps.
+reader-facing note. For a full refresh or an “all filters” audit, cover every
+current taxonomy feature ID for every provider, including currently absent tags.
+Assign `supported`, `unsupported`, or `uncertain` to each claim and track
+coverage as `verified_current`, `corrected`, `carried_forward`, or `unresolved`.
+Explain carry-forwards and access gaps.
 
 Apply this attribution gate before publishing any feature:
 
@@ -239,10 +249,11 @@ i18n checks when catalogs change. Report unavailable commands or unrelated
 baseline failures accurately. Skill-only edits need skill validation, not app
 tests.
 
-Before calling a full refresh complete, reconcile every baseline provider and
-discovery candidate against the matrix, trust check, and publication decision.
-Report records added, removed, held, renamed, or merged; links and filters
-changed; plan and network qualifications; benchmark dependencies; security
-findings; decisive sources; unresolved fields; and validation results. Report
-freshly verified coverage separately from records processed. Do not describe
-unchanged snapshots or unresolved carry-forwards as full re-verification.
+Apply the full-run protocol's completion gates before calling a full refresh
+complete. Reconcile every baseline provider and discovery candidate against the
+matrix, trust check, and publication decision. Report records added, removed,
+held, renamed, or merged; links and filters changed; plan and network
+qualifications; benchmark dependencies; security findings; decisive sources;
+unresolved fields; and validation results. Report freshly verified coverage
+separately from records processed. Do not describe unchanged snapshots or
+unresolved carry-forwards as full re-verification.
