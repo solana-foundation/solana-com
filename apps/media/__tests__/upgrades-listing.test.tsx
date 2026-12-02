@@ -88,6 +88,26 @@ describe("upgrade listing", () => {
     expect(markup).toContain("Client One");
   });
 
+  it("bundles client releases under Solana Beta after protocol versions", () => {
+    const markup = render([
+      { ...protocol, upgrades: [upgrade("feat-1", "live")] },
+      {
+        ...protocol,
+        key: "agave-4-1",
+        name: "Agave 4.1",
+        kind: "client",
+        clients: [],
+        upgrades: [upgrade("feat-2", "live")],
+      },
+    ]);
+
+    const betaIndex = markup.indexOf("Solana Beta");
+    expect(betaIndex).toBeGreaterThan(markup.indexOf("Future protocol"));
+    expect(markup.indexOf("Agave 4.1")).toBeGreaterThan(betaIndex);
+    expect(markup).toContain("1 release");
+    expect(markup).toContain('<h4 class="m-0');
+  });
+
   it("hides the stage filter when every upgrade is in the same stage", () => {
     const markup = render([
       { ...protocol, upgrades: [upgrade("feat-1", "live")] },
