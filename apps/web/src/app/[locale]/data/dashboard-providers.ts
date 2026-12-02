@@ -88,6 +88,36 @@ export function getAvailableProviders(rows: readonly MetricRow[]) {
   return getOrderedProviderNames(rows.map((row) => row.providerName));
 }
 
+/**
+ * The gRPC filters list only providers that delivered updates, but the data
+ * also has providers seen only in connection events, so combine both.
+ */
+export function getGrpcAvailableProviders(
+  filterProviders: readonly string[],
+  rows: readonly MetricRow[],
+) {
+  return getOrderedProviderNames([
+    ...filterProviders,
+    ...rows.map((row) => row.providerName),
+  ]);
+}
+
+/**
+ * Whether the gRPC provider list is complete enough to judge a saved
+ * selection: the data has loaded, and so have the filters unless they failed.
+ */
+export function isGrpcProviderListReady({
+  hasData,
+  hasFilters,
+  filtersFailed,
+}: {
+  hasData: boolean;
+  hasFilters: boolean;
+  filtersFailed: boolean;
+}) {
+  return hasData && (hasFilters || filtersFailed);
+}
+
 export function getRowProviderName(row: MetricRow) {
   return normalizeProviderName(row.providerName).trim();
 }
