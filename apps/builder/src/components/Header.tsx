@@ -7,6 +7,7 @@ import { HeaderBar } from "./motion";
 
 const NAV = [
   { id: "about", key: "about" },
+  { id: "program", key: "program" },
   { id: "get-involved", key: "getInvolved" },
   { id: "faq", key: "faq" },
 ] as const;

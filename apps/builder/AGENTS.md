@@ -103,6 +103,12 @@ uses the Web Animations API, and the hero is stepped by hand.
   loads; the intro hides it as it starts. On phones it adds Apply, "Rebuild the
   logo" (replays the intro) and the date row, whose cells light as they are
   dealt and under the pointer.
+- `Program` / `ProgramTabs`: the Figma schedule's block system carrying each
+  day's theme (large violet block) and what happens that day (smaller blocks).
+  Both days are in the HTML; the day tabs hide the other, and a day's blocks are
+  built the first time it is shown. Without script the tabs are hidden and the
+  days stack. The design's timed sessions and category filters are not built
+  until the schedule is announced.
 - `SlashField`: the pattern is generated on a canvas, scrubbed in by scroll; a
   click deals a new one. It is generated only once it is within a screen of the
   viewport.
