@@ -76,11 +76,14 @@ export function ProgramTabs({
         <div
           key={day.id}
           role="tabpanel"
+          // The panels hold text only, so the panel itself takes focus after
+          // the tabs.
+          tabIndex={0}
           id={`program-day-${day.id}`}
           aria-labelledby={`program-tab-${day.id}`}
           data-bldr-day
           hidden={day.id !== active}
-          className="mt-10 md:mt-16 xl:mt-[72px]"
+          className="mt-10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-bldr-purple md:mt-16 xl:mt-[72px]"
         >
           {day.panel}
         </div>
