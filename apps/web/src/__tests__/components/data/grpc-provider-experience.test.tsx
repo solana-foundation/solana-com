@@ -245,6 +245,22 @@ describe("gRPC provider experience", () => {
     );
   });
 
+  it("switches the comparison to average lag", () => {
+    renderExperience();
+    const group = screen.getByRole("group", { name: "Chart metric" });
+    fireEvent.click(within(group).getByRole("button", { name: "Avg" }));
+    expect(
+      screen.getByRole("heading", { name: "Avg lag vs. ideal provider" }),
+    ).toBeInTheDocument();
+    expect(within(group).getByRole("button", { name: "Avg" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(
+      screen.getByRole("img", { name: /Avg streaming lag/ }),
+    ).toBeInTheDocument();
+  });
+
   it("shows miss rates and switches the comparison to miss rate over time", () => {
     renderExperience();
     const table = screen.getByRole("table");
@@ -277,7 +293,7 @@ describe("gRPC provider experience", () => {
   it("shows provider status bands and reconnect markers under Uptime", () => {
     renderExperience();
     const controls = screen.getByRole("group", { name: "Chart metric" });
-    expect(within(controls).getAllByRole("button")).toHaveLength(6);
+    expect(within(controls).getAllByRole("button")).toHaveLength(7);
     fireEvent.click(within(controls).getByRole("button", { name: "Uptime" }));
     expect(
       screen.getByRole("heading", { name: "Uptime timeline" }),

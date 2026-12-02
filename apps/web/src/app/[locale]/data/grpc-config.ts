@@ -33,6 +33,7 @@ export type GrpcFiltersResponse = {
 export const grpcPercentiles = ["P50", "P95", "P99", "P99.9"] as const;
 export type GrpcPercentile = (typeof grpcPercentiles)[number];
 export const grpcChartMetrics = [
+  "Avg",
   ...grpcPercentiles,
   "Miss Rate",
   "Uptime",
