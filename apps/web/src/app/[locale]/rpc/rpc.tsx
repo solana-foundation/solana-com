@@ -192,6 +192,8 @@ console.log(await rpc.getHealth().send());`,
     response: `ok`,
   },
 ] as const;
+/** The page's two-column split; every section shares these column edges. */
+const split = "xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:gap-x-10";
 const section =
   "grid grid-cols-[minmax(0,1fr)] gap-10 py-14 md:py-20 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:py-24";
 /** How long a copy button keeps its "Copied" label. */
@@ -493,41 +495,21 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
         className="scroll-mt-24 border-b border-nd-border-light"
         aria-labelledby="endpoints-heading"
       >
-        <Container className={section}>
-          <div>
-            <h2 id="endpoints-heading" className="nd-heading-l max-w-[760px]">
+        <Container className="py-14 md:py-20 xl:py-24">
+          <div className={`grid gap-y-6 ${split}`}>
+            <h2 id="endpoints-heading" className="nd-heading-l">
               {copy.endpointsTitle}
             </h2>
-            <p className="nd-body-l !mt-6 max-w-xl text-nd-mid-em-text">
+            <p className="nd-body-l max-w-xl text-nd-mid-em-text xl:pt-3">
               {copy.endpointsBody}
             </p>
-            <h3 className="mt-10 text-sm font-medium text-white">
-              {copy.limitsTitle}
-            </h3>
-            <dl className="mt-4 grid max-w-xl grid-cols-2 border-l border-t border-nd-border-light">
-              {limits.map(({ id, value }) => (
-                <div
-                  key={id}
-                  className="flex flex-col-reverse justify-end border-b border-r border-nd-border-light p-4 md:p-5"
-                >
-                  <dt className="mt-1 text-sm text-nd-mid-em-text">
-                    {copy.limits[id]}
-                  </dt>
-                  <dd className="text-2xl font-medium tracking-tight md:text-[28px]">
-                    <span dir="ltr">{value}</span>
-                  </dd>
-                </div>
-              ))}
-            </dl>
-            <p className="mt-4 max-w-xl text-sm text-nd-mid-em-text">
-              {copy.limitsNote}
-            </p>
           </div>
-          <div className="border-t border-nd-border-prominent">
+
+          <ul className="mt-10 border-t border-nd-border-prominent md:mt-14">
             {endpoints.map(({ id, url, Icon }) => (
-              <div
+              <li
                 key={id}
-                className="grid grid-cols-[1fr_auto] gap-2 border-b border-nd-border-light py-5 md:grid-cols-[210px_minmax(0,1fr)_auto] md:items-center md:gap-4"
+                className={`grid gap-y-3 border-b border-nd-border-light py-5 md:grid-cols-[200px_minmax(0,1fr)] md:items-center md:gap-x-10 ${split}`}
               >
                 <div className="flex gap-3">
                   <Icon
@@ -544,55 +526,83 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                     </span>
                   </div>
                 </div>
-                <code
-                  dir="ltr"
-                  className="order-3 col-span-2 break-all font-brand-mono text-sm text-white md:order-none md:col-span-1 md:text-base"
-                >
-                  {url}
-                </code>
-                <SharedButton
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => copyEndpoint(id, url)}
-                  className={`w-fit gap-2 ${rpcButton.outline}`}
-                  aria-label={`${copied === id ? copy.copied : copy.copy} ${copy[id]}`}
-                >
-                  {copied === id ? (
-                    <Check
-                      pack="filled"
-                      aria-hidden="true"
-                      className="size-4 shrink-0"
-                    />
-                  ) : (
-                    <Copy
-                      pack="filled"
-                      aria-hidden="true"
-                      className="size-4 shrink-0"
-                    />
-                  )}
-                  {copied === id ? copy.copied : copy.copy}
-                </SharedButton>
-              </div>
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-3">
+                  <code
+                    dir="ltr"
+                    className="w-full min-w-0 break-all font-brand-mono text-sm text-white sm:w-auto md:text-base"
+                  >
+                    {url}
+                  </code>
+                  <SharedButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => copyEndpoint(id, url)}
+                    className={`gap-2 ${rpcButton.outline}`}
+                    aria-label={`${copied === id ? copy.copied : copy.copy} ${copy[id]}`}
+                  >
+                    {copied === id ? (
+                      <Check
+                        pack="filled"
+                        aria-hidden="true"
+                        className="size-4 shrink-0"
+                      />
+                    ) : (
+                      <Copy
+                        pack="filled"
+                        aria-hidden="true"
+                        className="size-4 shrink-0"
+                      />
+                    )}
+                    {copied === id ? copy.copied : copy.copy}
+                  </SharedButton>
+                </div>
+              </li>
             ))}
-            <p className="sr-only" role="status" aria-live="polite">
-              {copyAnnouncement}
+          </ul>
+          <p className="sr-only" role="status" aria-live="polite">
+            {copyAnnouncement}
+          </p>
+          {copyError && (
+            <p className="mt-4 text-sm text-nd-mid-em-text">
+              {copy.copyFailed}: {copy[copyError]}. {copy.copyManually}
             </p>
-            {copyError && (
-              <p className="mt-4 text-sm text-nd-mid-em-text">
-                {copy.copyFailed}: {copy[copyError]}. {copy.copyManually}
-              </p>
-            )}
-            <a
-              href={localizeRpcHref("/docs/references/clusters", locale)}
-              className={`mt-5 inline-flex items-center gap-2 text-sm text-white underline decoration-white/40 underline-offset-4 hover:decoration-white ${focus}`}
-            >
-              {copy.clustersAction}
-              <ArrowRight
-                className="size-4 rtl:rotate-180"
-                aria-hidden="true"
-              />
-            </a>
+          )}
+
+          <div className={`mt-10 grid gap-y-10 md:mt-14 ${split}`}>
+            <div className="flex flex-col border border-nd-border-light">
+              <h3 className="border-b border-nd-border-light px-5 py-4 text-base font-medium">
+                {copy.limitsTitle}
+              </h3>
+              <dl className="grid flex-1 grid-cols-2 gap-px border-b border-nd-border-light bg-nd-border-light md:grid-cols-4 xl:grid-cols-2">
+                {limits.map(({ id, value }) => (
+                  <div
+                    key={id}
+                    className="flex flex-col-reverse justify-end bg-nd-bg p-5"
+                  >
+                    <dt className="mt-1 text-sm leading-snug text-nd-mid-em-text">
+                      {copy.limits[id]}
+                    </dt>
+                    <dd className="text-2xl font-medium tracking-tight md:text-[28px]">
+                      <span dir="ltr">{value}</span>
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+              <div className="px-5 py-4">
+                <p className="text-sm text-nd-mid-em-text">{copy.limitsNote}</p>
+                <a
+                  href={localizeRpcHref("/docs/references/clusters", locale)}
+                  className={`mt-3 inline-flex items-center gap-2 text-sm text-white underline decoration-white/40 underline-offset-4 hover:decoration-white ${focus}`}
+                >
+                  {copy.clustersAction}
+                  <ArrowRight
+                    className="size-4 rtl:rotate-180"
+                    aria-hidden="true"
+                  />
+                </a>
+              </div>
+            </div>
             <TryIt copy={copy} />
           </div>
         </Container>
@@ -688,7 +698,7 @@ function TryIt({ copy }: { copy: RpcCopy }) {
       onValueChange={(id) =>
         select(snippets.findIndex((item) => item.id === id))
       }
-      className="mt-10 min-w-0 border border-nd-border-light"
+      className="flex min-w-0 flex-col border border-nd-border-light"
     >
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-nd-border-light px-5 py-4">
         <div>
