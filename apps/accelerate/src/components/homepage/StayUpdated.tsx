@@ -72,7 +72,10 @@ export function StayUpdated() {
   }, []);
 
   return (
-    <section className="relative overflow-hidden bg-black py-16 lg:py-24">
+    <section
+      id="stay-updated"
+      className="relative overflow-hidden bg-black py-16 lg:py-24"
+    >
       <div className="pointer-events-none absolute inset-0 opacity-25">
         <Image
           src={getImagePath("/images/homepage/acc-hero-bg.webp")}

@@ -8,9 +8,38 @@ import { useHorizontalCarousel } from "./useHorizontalCarousel";
 import { getImagePath } from "@/config";
 import { useTranslations } from "@workspace/i18n/client";
 
-export function EventLineup() {
+type EventLineupProps = {
+  /** "upcoming" lists the announced 2027 events; "past" lists 2026 recaps. */
+  edition?: "upcoming" | "past";
+};
+
+export function EventLineup({ edition = "upcoming" }: EventLineupProps) {
   const t = useTranslations("accelerate.homepage");
-  const events = [
+  const carouselId = `accelerate-lineup-carousel-${edition}`;
+  const upcomingEvents = [
+    {
+      image: getImagePath("/images/homepage/hk-card-photo.jpg"),
+      city: t("eventLineup.events.hongKong2027.city"),
+      subtitle: t("eventLineup.events.hongKong2027.subtitle"),
+      dateLocation: t("eventLineup.events.hongKong2027.dateLocation"),
+      // No 2027 event pages yet: send visitors to the email signup.
+      href: "#stay-updated",
+      external: false,
+      active: true,
+      ctaLabel: t("eventCard.getUpdates"),
+    },
+    {
+      image: getImagePath("/images/homepage/miami-card-photo.jpg"),
+      city: t("eventLineup.events.miami2027.city"),
+      subtitle: t("eventLineup.events.miami2027.subtitle"),
+      dateLocation: t("eventLineup.events.miami2027.dateLocation"),
+      href: "#stay-updated",
+      external: false,
+      active: true,
+      ctaLabel: t("eventCard.getUpdates"),
+    },
+  ];
+  const pastEvents = [
     {
       image: getImagePath("/images/homepage/miami-card-photo.jpg"),
       city: t("eventLineup.events.miami.city"),
@@ -39,6 +68,11 @@ export function EventLineup() {
       active: false,
     },
   ];
+  const events = edition === "upcoming" ? upcomingEvents : pastEvents;
+  const heading =
+    edition === "upcoming"
+      ? t("eventLineup.upcomingHeading")
+      : t("eventLineup.heading");
   const { scrollRef, canScrollLeft, canScrollRight, scroll } =
     useHorizontalCarousel();
 
@@ -62,7 +96,7 @@ export function EventLineup() {
           viewport={{ once: true }}
           className="mb-12 text-center text-[40px] font-light uppercase leading-[1.2] tracking-[4px] text-accelerate-gray-100 md:text-[60px] lg:mb-16 lg:text-[80px]"
         >
-          {t("eventLineup.heading")}
+          {heading}
         </motion.h2>
 
         {/* Cards with scroll arrows */}
@@ -73,7 +107,7 @@ export function EventLineup() {
               direction="left"
               disabled={!canScrollLeft}
               onClick={() => scroll("left")}
-              ariaControls="accelerate-lineup-carousel"
+              ariaControls={carouselId}
             />
           </div>
           <div className="absolute -right-2 top-1/2 z-10 hidden -translate-y-1/2 md:block lg:-right-4">
@@ -81,14 +115,14 @@ export function EventLineup() {
               direction="right"
               disabled={!canScrollRight}
               onClick={() => scroll("right")}
-              ariaControls="accelerate-lineup-carousel"
+              ariaControls={carouselId}
             />
           </div>
 
           {/* Scrollable cards */}
           <div
             ref={scrollRef}
-            id="accelerate-lineup-carousel"
+            id={carouselId}
             className="scrollbar-hide flex snap-x snap-mandatory gap-6 overflow-x-auto pb-4"
           >
             {events.map((event) => (
@@ -98,7 +132,7 @@ export function EventLineup() {
                 whileInView={{ opacity: 1, y: 0 }}
                 viewport={{ once: true }}
                 transition={{ duration: 0.5 }}
-                className="w-[242px] max-w-[529px] flex-shrink-0 snap-center md:w-[calc(100vw-48px)]"
+                className="w-[242px] max-w-[529px] flex-shrink-0 snap-center first:ml-auto last:mr-auto md:w-[calc(100vw-48px)]"
               >
                 <EventCard {...event} />
               </motion.div>
