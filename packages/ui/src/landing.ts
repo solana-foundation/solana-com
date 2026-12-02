@@ -28,7 +28,11 @@ export type {
   TrustbarProps,
   QuoteProps,
 } from "./components/landing-content";
-export { HtmlParser, headingId } from "./components/landing-rich-text";
+export {
+  HtmlParser,
+  InlineHtml,
+  headingId,
+} from "./components/landing-rich-text";
 export { CodeBlock } from "./components/landing-code-block";
 export type { CodeBlockProps } from "./components/landing-code-block";
 export { ContentEditor } from "./components/landing-content-editor";

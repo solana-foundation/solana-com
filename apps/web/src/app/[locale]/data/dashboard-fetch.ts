@@ -7,6 +7,7 @@ import {
   isSendLandingFiltersResponse,
   isSendLandingResponse,
 } from "./send-landing-config";
+import { isStablecoinCoverageResponse } from "./stablecoin-coverage-data";
 
 /** 503 when the deployment has no send benchmark credentials. */
 export class SendLandingUnavailableError extends Error {
@@ -39,18 +40,35 @@ type DataErrorPayload = {
   error?: string;
 };
 
-export async function fetchData(
+export function fetchData(url: string, errorMessages: DataFetchErrorMessages) {
+  return fetchValidated(url, errorMessages, isDataApiResponse);
+}
+
+export function fetchStablecoinCoverage(
   url: string,
   errorMessages: DataFetchErrorMessages,
 ) {
+  return fetchValidated(url, errorMessages, isStablecoinCoverageResponse);
+}
+
+async function fetchValidated<T>(
+  url: string,
+  errorMessages: DataFetchErrorMessages,
+  isValid: (value: unknown) => value is T,
+) {
   const response = await fetch(url);
-  const payload = await readDataPayload(response, errorMessages);
+  const payload: unknown = await readDataPayload(response, errorMessages);
 
   if (!response.ok) {
-    throw new Error(getDataFetchErrorMessage(payload, errorMessages));
+    throw new Error(
+      getDataFetchErrorMessage(
+        payload as DataErrorPayload | DataApiResponse | null,
+        errorMessages,
+      ),
+    );
   }
 
-  if (!isDataApiResponse(payload)) {
+  if (!isValid(payload)) {
     throw new Error(errorMessages.invalidResponse);
   }
 

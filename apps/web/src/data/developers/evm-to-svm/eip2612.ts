@@ -1,132 +1,98 @@
-export const META = {
-  seoImage:
-    "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fb9c4b6c6ccaf45b5a3f9c03db4708ecc.png",
-} as const;
+import type { GuideSection } from "@/app/[locale]/developers/migrate-to-solana/components/migration-guide-blocks";
 
-export const NAV_BUTTONS = [
-  {
-    label: "",
-    hierarchy: "outline",
-    size: "md",
-    iconSize: "md",
-    startIcon: "none",
-    endIcon: "none",
-    url: "/developers/migrate-to-solana/ethereum",
-  },
+const MIGRATE = "/developers/migrate-to-solana";
+const DOCS = "/developers/docs";
+
+export const RESOURCE_CARD_URLS = [
+  `${DOCS}/tokens/basics/approve-delegate`,
+  `${DOCS}/core/fees/fee-sponsorship`,
+  `${DOCS}/core/transactions/partial-signing`,
+  "/developers",
 ] as const;
 
-export const RESOURCE_CARD_DECK = {
-  numCols: 3,
-  featured: true,
-  cards: [
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
-      },
-      callToAction: {
-        url: "/docs/intro/quick-start",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
-      },
-      callToAction: {
-        url: "https://solana.com/developers/courses",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
-      },
-      callToAction: {
-        url: "https://youtu.be/0P8JeL3TURU?feature=shared",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
-      },
-      callToAction: {
-        url: "/developers",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-  ],
-} as const;
+const APPROVE_AND_ACT = `const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];`;
 
-export const CODE_BLOCKS = [
+const SPONSORED = `const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);`;
+
+// Copy lives in the i18n catalog under
+// `developers-evm-to-svm-eip2612.sections.<id>.<key>`.
+export const EIP2612_SECTIONS: readonly GuideSection[] = [
   {
-    code: `import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
-import {
-  createApproveInstruction,
-  createTransferInstruction,
-  getAssociatedTokenAddressSync
-} from "@solana/spl-token";
-
-const connection = new Connection("https://api.devnet.solana.com");
-const owner = Keypair.generate();
-const delegate = owner.publicKey;
-const recipient = new PublicKey("DESTINATION_WALLET");
-const mint = new PublicKey("TOKEN_MINT");
-const amount = 1_000_000;
-
-const ownerATA = getAssociatedTokenAddressSync(mint, owner.publicKey);
-const recipientATA = getAssociatedTokenAddressSync(mint, recipient);
-
-const ixApprove = createApproveInstruction(ownerATA, delegate, owner.publicKey, amount);
-const ixTransfer = createTransferInstruction(ownerATA, recipientATA, owner.publicKey, amount);
-
-const tx = new Transaction().add(ixApprove, ixTransfer);
-tx.feePayer = owner.publicKey;
-tx.recentBlockhash = (await connection.getLatestBlockhash()).blockhash;
-
-tx.sign(owner);
-const sig = await connection.sendRawTransaction(tx.serialize());
-console.log("Sent (self-sponsored):", sig);`,
-    language: "javascript",
+    id: "what-permit-solves",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "compare", key: "flows" },
+    ],
   },
   {
-    code: `import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
-import { createTransferInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
-
-const connection = new Connection("https://api.devnet.solana.com");
-const owner     = Keypair.generate();          // replace with real keypair
-const feePayer  = Keypair.generate();          // replace with real keypair
-const recipient = new PublicKey("DESTINATION_WALLET");
-const mint      = new PublicKey("TOKEN_MINT");
-const amount    = 500_000;
-
-const ownerATA     = getAssociatedTokenAddressSync(mint, owner.publicKey);
-const recipientATA = getAssociatedTokenAddressSync(mint, recipient);
-
-const ix = createTransferInstruction(ownerATA, recipientATA, owner.publicKey, amount);
-
-const tx = new Transaction().add(ix);
-tx.feePayer        = feePayer.publicKey;
-tx.recentBlockhash = (await connection.getLatestBlockhash()).blockhash;
-
-tx.partialSign(owner);
-tx.sign(feePayer);
-
-const sig = await connection.sendRawTransaction(tx.serialize());
-console.log("Sent (relayer-sponsored):", sig);
-`,
-    language: "javascript",
+    id: "solana-equivalents",
+    blocks: [
+      { type: "prose", key: "intro" },
+      {
+        type: "cards",
+        key: "cards",
+        urls: [
+          `${DOCS}/core/transactions`,
+          `${DOCS}/core/fees/fee-sponsorship`,
+          `${DOCS}/tokens/basics/approve-delegate`,
+        ],
+      },
+      { type: "table", key: "table" },
+    ],
   },
-] as const;
+  {
+    id: "approve-and-act",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "code", language: "typescript", code: APPROVE_AND_ACT },
+      { type: "callout", key: "skipApproval" },
+    ],
+  },
+  {
+    id: "sponsored-transactions",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "flow", key: "flow" },
+      { type: "code", language: "typescript", code: SPONSORED },
+    ],
+  },
+  {
+    id: "offchain-signatures",
+    blocks: [{ type: "prose", key: "intro" }],
+  },
+  {
+    id: "next-steps",
+    blocks: [
+      {
+        type: "cards",
+        key: "cards",
+        urls: [
+          `${MIGRATE}/erc20#approvals`,
+          `${MIGRATE}/erc4337`,
+          `${DOCS}/core/fees/fee-sponsorship`,
+        ],
+      },
+    ],
+  },
+];
