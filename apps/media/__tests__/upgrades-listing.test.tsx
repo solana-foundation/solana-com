@@ -94,6 +94,11 @@ describe("upgrade listing fallbacks", () => {
     expect(markup).toContain("Client version");
     expect(markup).toContain("Client One v1.2");
     expect(markup).toContain("Upgrade stage");
+    // Every filter is a dropdown, with one button to clear them all.
+    expect(markup.match(/<select/g)).toHaveLength(4);
+    expect(markup).toContain('<optgroup label="Other releases">');
+    expect(markup).toContain("Clear filters");
+    expect(markup).not.toContain("aria-pressed");
   });
 
   it("highlights the matching child client version in SupportedClients", () => {
