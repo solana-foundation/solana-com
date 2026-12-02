@@ -882,7 +882,7 @@ export const chartDefinitions = [
   },
   {
     id: "average-tps",
-    tab: "network",
+    tab: "overview",
     title: "Average TPS",
     valueLabel: "TPS",
     metrics: ["Average TPS"],
