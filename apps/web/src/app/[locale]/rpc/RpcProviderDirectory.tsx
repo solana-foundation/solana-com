@@ -539,7 +539,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
           <aside
             id="rpc-feature-filters"
             aria-labelledby="rpc-filter-heading"
-            className={`${filtersOpen ? "block" : "hidden"} border-b border-nd-border-light py-6 lg:block lg:border-b-0 lg:py-8`}
+            className={`${filtersOpen ? "block" : "hidden"} border-b border-nd-border-light py-6 lg:sticky lg:top-16 lg:block lg:max-h-[calc(100dvh-88px)] lg:self-start lg:overflow-y-auto lg:overscroll-contain lg:border-b-0 lg:py-8 lg:pe-3 lg:[scrollbar-color:rgba(242,240,234,0.2)_transparent] lg:[scrollbar-width:thin]`}
           >
             <h3 id="rpc-filter-heading" className="text-base font-medium">
               {copy.filterTitle}
