@@ -20,6 +20,7 @@ STARTUP_GUIDE_DESCRIPTION = "Explore video-based startup requests with speaker b
 
 # AI agent resources section (English only, static URLs)
 AI_AGENT_RESOURCES = [
+    ("AI Agents on Solana", "agents.md", "Pay for APIs, build on Solana, register an agent, or sell API access to agents; includes commands and documentation"),
     ("SKILL.md", "SKILL.md", "Comprehensive guide for AI agents to understand and build on Solana"),
     ("Full Documentation", "llms-full.txt", "Complete inline documentation with code examples and API reference"),
     ("Coding with Agents", "docs/intro/coding-with-agents", "Use Solana MCP and Agent Skills in AI-assisted development workflows"),
