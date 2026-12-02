@@ -32,6 +32,9 @@ docs-specific UI. General `/learn` content is owned by `apps/web`.
 - Uses asset prefix `/docs-assets`
 - Shared header/footer and cross-app link behavior come from
   `@solana-com/ui-chrome`
+- Icons: `@boxicons/react` icons default to the `basic` outline pack. Prefer the
+  filled style: pass `pack="filled"`, as in
+  `<Robot pack="filled" aria-hidden />`.
 
 ## Content Ownership
 

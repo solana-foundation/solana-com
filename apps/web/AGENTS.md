@@ -33,6 +33,9 @@ Use this app for the main `solana.com` experience.
 - All styling changes on this branch must use Tailwind utility classes. CSS
   Modules (`*.module.css`) are not an option; migrate existing module styles
   when modifying a surface.
+- Icons: `@boxicons/react` icons default to the `basic` outline pack. Prefer the
+  filled style: pass `pack="filled"`, as in
+  `<Robot pack="filled" aria-hidden />`.
 
 ## Commands
 

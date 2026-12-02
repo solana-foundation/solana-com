@@ -40,7 +40,18 @@ const nextConfig: NextConfig = {
       },
       {
         protocol: "https",
+        hostname: "d3t3ozftmdmh3i.cloudfront.net",
+        pathname: "/staging/**",
+        port: "",
+      },
+      {
+        protocol: "https",
         hostname: "www.buzzsprout.com",
+        port: "",
+      },
+      {
+        protocol: "https",
+        hostname: "storage.buzzsprout.com",
         port: "",
       },
       {
@@ -56,6 +67,12 @@ const nextConfig: NextConfig = {
       {
         protocol: "https",
         hostname: "media.rss.com",
+        port: "",
+      },
+      {
+        protocol: "https",
+        hostname: "image.simplecastcdn.com",
+        pathname: "/images/**",
         port: "",
       },
     ],

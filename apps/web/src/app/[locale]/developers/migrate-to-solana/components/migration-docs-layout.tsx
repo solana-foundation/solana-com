@@ -23,16 +23,81 @@ export const MIGRATION_NAV = [
     guides: [
       { key: "ethereum", url: `${MIGRATE}/ethereum`, isOverview: true },
       { key: "complete-guide", url: `${MIGRATE}/complete-guide` },
-      { key: "erc20", url: `${MIGRATE}/erc20` },
-      { key: "erc721", url: `${MIGRATE}/erc721` },
-      { key: "erc4337", url: `${MIGRATE}/erc4337` },
-      { key: "erc3643", url: `${MIGRATE}/erc3643` },
-      { key: "erc4626", url: `${MIGRATE}/erc4626` },
-      { key: "eip2612", url: `${MIGRATE}/eip2612` },
-      { key: "consensus", url: `${MIGRATE}/consensus` },
-      { key: "accounts", url: `${MIGRATE}/accounts` },
-      { key: "smart-contracts", url: `${MIGRATE}/smart-contracts` },
-      { key: "client-differences", url: `${MIGRATE}/client-differences` },
+      // The comparison page is the parent of one guide per standard. Each
+      // child shows what its standard defines (`guideSubtitles`) under its name.
+      { key: "erc-standards", url: `${MIGRATE}/erc-standards` },
+      {
+        key: "erc20",
+        url: `${MIGRATE}/erc20`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "erc721",
+        url: `${MIGRATE}/erc721`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "erc1155",
+        url: `${MIGRATE}/erc1155`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "erc2981",
+        url: `${MIGRATE}/erc2981`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "erc4337",
+        url: `${MIGRATE}/erc4337`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "erc3643",
+        url: `${MIGRATE}/erc3643`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "erc4626",
+        url: `${MIGRATE}/erc4626`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "eip2612",
+        url: `${MIGRATE}/eip2612`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "erc5192",
+        url: `${MIGRATE}/erc5192`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "erc6551",
+        url: `${MIGRATE}/erc6551`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "eip712",
+        url: `${MIGRATE}/eip712`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
+      {
+        key: "eip1967",
+        url: `${MIGRATE}/eip1967`,
+        parent: "erc-standards",
+        hasSubtitle: true,
+      },
     ],
   },
   {
@@ -244,6 +309,11 @@ function LeftSidebar({ activeUrl }: { activeUrl: MigrationGuideUrl }) {
                   {"hasDescription" in guide ? (
                     <span className="block text-xs font-normal text-white/35">
                       {t(`guideDescriptions.${guide.key}`)}
+                    </span>
+                  ) : null}
+                  {"hasSubtitle" in guide ? (
+                    <span className="block text-xs font-normal text-white/35">
+                      {t(`guideSubtitles.${guide.key}`)}
                     </span>
                   ) : null}
                 </>
