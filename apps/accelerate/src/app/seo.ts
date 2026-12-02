@@ -8,6 +8,7 @@ export type EventConfig = {
   location: {
     name: string;
     address: string;
+    city?: string;
   };
   url?: string;
 };
@@ -43,7 +44,7 @@ export function buildEventStructuredData(event: EventConfig, path: string) {
       address: {
         "@type": "PostalAddress",
         streetAddress: event.location.address,
-        addressLocality: event.location.name,
+        addressLocality: event.location.city ?? event.location.name,
       },
     },
   };

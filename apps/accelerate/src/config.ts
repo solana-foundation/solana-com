@@ -79,6 +79,7 @@ export const config = {
       name: "Solana Accelerate Hong Kong",
       location: {
         name: "Hong Kong Convention & Exhibition Centre",
+        city: "Hong Kong",
         address: "Hong Kong",
       },
       startDate: "2027-02-01",
@@ -90,6 +91,7 @@ export const config = {
       name: "Solana Accelerate Miami",
       location: {
         name: "Miami Beach Convention Center",
+        city: "Miami Beach",
         address: "Miami Beach, FL",
       },
       startDate: "2027-05-04",
