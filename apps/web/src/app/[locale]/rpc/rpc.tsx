@@ -4,6 +4,15 @@ import { useEffect, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { useLocale } from "next-intl";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
+import { Broadcast } from "@boxicons/react/Broadcast";
+import { Check } from "@boxicons/react/Check";
+import { Copy } from "@boxicons/react/Copy";
+import { Terminal } from "@boxicons/react/Terminal";
+import { TestTube } from "@boxicons/react/TestTube";
+import { CodeAlt } from "@boxicons/react/CodeAlt";
+import { Globe } from "@boxicons/react/Globe";
+import { Key } from "@boxicons/react/Key";
+import { Shield } from "@boxicons/react/Shield";
 import type { RpcFeatureGroup, RpcFeatureId } from "./provider-features";
 import { RpcNetworkMap } from "./RpcNetworkMap";
 import { Jack } from "./Jack";
@@ -152,9 +161,9 @@ export type RpcCopy = {
 };
 
 const endpoints = [
-  { id: "mainnet", url: "https://api.mainnet.solana.com" },
-  { id: "devnet", url: "https://api.devnet.solana.com" },
-  { id: "testnet", url: "https://api.testnet.solana.com" },
+  { id: "mainnet", url: "https://api.mainnet.solana.com", Icon: Broadcast },
+  { id: "devnet", url: "https://api.devnet.solana.com", Icon: Terminal },
+  { id: "testnet", url: "https://api.testnet.solana.com", Icon: TestTube },
 ] as const;
 type EndpointId = (typeof endpoints)[number]["id"];
 /** Source: docs/references/clusters (identical for Mainnet, Devnet, Testnet). */
@@ -515,18 +524,25 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
             </p>
           </div>
           <div className="border-t border-nd-border-prominent">
-            {endpoints.map(({ id, url }) => (
+            {endpoints.map(({ id, url, Icon }) => (
               <div
                 key={id}
-                className="grid grid-cols-[1fr_auto] gap-2 border-b border-nd-border-light py-5 md:grid-cols-[180px_minmax(0,1fr)_auto] md:items-center md:gap-4"
+                className="grid grid-cols-[1fr_auto] gap-2 border-b border-nd-border-light py-5 md:grid-cols-[210px_minmax(0,1fr)_auto] md:items-center md:gap-4"
               >
-                <div>
-                  <strong className="nd-body-m block font-medium">
-                    {copy[id]}
-                  </strong>
-                  <span className="block text-sm leading-snug text-nd-mid-em-text">
-                    {copy.purposes[id]}
-                  </span>
+                <div className="flex gap-3">
+                  <Icon
+                    pack="filled"
+                    aria-hidden="true"
+                    className="mt-0.5 size-5 shrink-0 text-nd-highlight-green"
+                  />
+                  <div>
+                    <strong className="nd-body-m block font-medium">
+                      {copy[id]}
+                    </strong>
+                    <span className="block text-sm leading-snug text-nd-mid-em-text">
+                      {copy.purposes[id]}
+                    </span>
+                  </div>
                 </div>
                 <code
                   dir="ltr"
@@ -539,9 +555,22 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                   variant="ghost"
                   size="sm"
                   onClick={() => copyEndpoint(id, url)}
-                  className={`w-fit ${rpcButton.outline}`}
+                  className={`w-fit gap-2 ${rpcButton.outline}`}
                   aria-label={`${copied === id ? copy.copied : copy.copy} ${copy[id]}`}
                 >
+                  {copied === id ? (
+                    <Check
+                      pack="filled"
+                      aria-hidden="true"
+                      className="size-4 shrink-0"
+                    />
+                  ) : (
+                    <Copy
+                      pack="filled"
+                      aria-hidden="true"
+                      className="size-4 shrink-0"
+                    />
+                  )}
                   {copied === id ? copy.copied : copy.copy}
                 </SharedButton>
               </div>
@@ -586,23 +615,23 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
           </div>
           <div>
             <ol className="grid border-l border-t border-nd-border-light md:grid-cols-2">
-              {[
-                copy.methods,
-                copy.regions,
-                copy.reliability,
-                copy.credentials,
-              ].map((item, index) => (
+              {(
+                [
+                  [copy.methods, CodeAlt],
+                  [copy.regions, Globe],
+                  [copy.reliability, Shield],
+                  [copy.credentials, Key],
+                ] as const
+              ).map(([item, Icon]) => (
                 <li
                   key={item}
                   className="flex gap-4 border-b border-r border-nd-border-light p-6"
                 >
-                  <span
-                    dir="ltr"
+                  <Icon
+                    pack="filled"
                     aria-hidden="true"
-                    className="mt-1 font-brand-mono text-xs text-nd-mid-em-text"
-                  >
-                    {String(index + 1).padStart(2, "0")}
-                  </span>
+                    className="mt-0.5 size-5 shrink-0 text-nd-highlight-green"
+                  />
                   <p className="nd-body-m">{item}</p>
                 </li>
               ))}

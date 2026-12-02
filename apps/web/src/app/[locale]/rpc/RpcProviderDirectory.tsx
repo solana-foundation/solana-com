@@ -56,6 +56,7 @@ function LatencyLink({
   label,
   medianLabel,
   latency,
+  stacked = false,
   className = "",
 }: {
   provider: RpcProvider;
@@ -63,6 +64,8 @@ function LatencyLink({
   medianLabel: string;
   /** Latest p50 latency in ms; the link falls back to its label without it. */
   latency?: number;
+  /** Card footer layout: the value sits above its label as a small stat. */
+  stacked?: boolean;
   className?: string;
 }) {
   if (!provider.dataProvider) return null;
@@ -75,14 +78,32 @@ function LatencyLink({
           ? `${medianLabel}: ${Math.round(latency)} ms, ${provider.name}`
           : `${label}: ${provider.name}`
       }
-      className={`group/latency inline-flex items-baseline gap-1.5 font-brand-mono text-xs text-nd-mid-em-text hover:text-nd-highlight-green ${focus} ${className}`}
+      className={`group/latency inline-flex text-xs text-nd-mid-em-text hover:text-nd-highlight-green ${stacked ? "flex-col items-start gap-1.5 font-brand" : "items-baseline gap-1.5 font-brand-mono"} ${focus} ${className}`}
     >
       {measured && (
-        <bdi dir="ltr" className="text-sm text-white">
-          {Math.round(latency)} ms
+        <bdi
+          dir="ltr"
+          className={
+            stacked
+              ? "text-lg font-medium leading-none tracking-[-0.36px] text-white tabular-nums"
+              : "text-sm text-white"
+          }
+        >
+          {Math.round(latency)}
+          <span
+            className={
+              stacked
+                ? "ms-1 text-xs font-normal tracking-normal text-nd-mid-em-text"
+                : "ms-1"
+            }
+          >
+            ms
+          </span>
         </bdi>
       )}
-      <span className="underline decoration-white/30 underline-offset-4 group-hover/latency:decoration-current">
+      <span
+        className={`underline decoration-white/30 underline-offset-4 group-hover/latency:decoration-current ${stacked ? "block leading-none first-letter:uppercase" : ""}`}
+      >
         {measured ? medianLabel : label}
       </span>
     </Link>
@@ -124,8 +145,13 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
     revalidateOnFocus: false,
     shouldRetryOnError: false,
   });
-  const latencyLink = (provider: RpcProvider, className?: string) => (
+  const latencyLink = (
+    provider: RpcProvider,
+    className?: string,
+    stacked = false,
+  ) => (
     <LatencyLink
+      stacked={stacked}
       provider={provider}
       label={copy.latencyData}
       medianLabel={copy.latencyMedian}
@@ -880,9 +906,13 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                             {copy.noFeaturesSourced}
                           </p>
                         )}
-                        <div className="mt-auto flex flex-col items-start gap-4 pt-6">
-                          {latencyLink(provider)}
-                          {pinButton(provider)}
+                        <div className="mt-auto pt-6">
+                          <div className="flex min-h-[52px] flex-wrap items-center justify-between gap-x-4 gap-y-3 border-t border-nd-border-light pt-4">
+                            {latencyLink(provider, "", true)}
+                            <span className="ms-auto">
+                              {pinButton(provider)}
+                            </span>
+                          </div>
                         </div>
                       </article>
                     </li>
