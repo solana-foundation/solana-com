@@ -112,8 +112,14 @@ for (const width of [1440, 390]) {
       page.getByRole("heading", { name: "Solana 2.0", exact: true }),
     ).toBeVisible();
 
-    // Fully live versions collapse to their header row.
-    const legacy = page.locator("details").filter({
+    // Pre-1.0 Agave releases are bundled under Solana Beta, and fully live
+    // releases collapse to their header row.
+    const beta = page.locator("details").filter({
+      has: page.getByRole("heading", { name: "Solana Beta", exact: true }),
+    });
+    await expect(beta).not.toHaveAttribute("open", "");
+    await beta.locator("summary").first().click();
+    const legacy = beta.locator("details").filter({
       has: page.getByRole("heading", { name: "Agave 4.1", exact: true }),
     });
     await expect(legacy).not.toHaveAttribute("open", "");
