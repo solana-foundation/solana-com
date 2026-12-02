@@ -34,6 +34,34 @@ export function rpcDataHref(dataProvider: string) {
   return `/data?${params.toString()}`;
 }
 
+/** Default /data RPC view: getLatestBlockhash from Frankfurt. */
+export const RPC_LATENCY_URL = "/api/rpc/data?timeframe=30m";
+const RPC_LATENCY_METRIC = "RPC P50 Latency";
+
+const latencyKey = (name: string) =>
+  name.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+type RpcLatencyRow = {
+  date: string;
+  metricName: string;
+  providerName: string;
+  value: number;
+};
+
+/** Most recent p50 latency in ms for each benchmarked provider. */
+export function latestRpcLatency(rows: readonly RpcLatencyRow[]) {
+  const latest = new Map<string, RpcLatencyRow>();
+  for (const row of rows) {
+    if (row.metricName !== RPC_LATENCY_METRIC) continue;
+    if (!Number.isFinite(row.value) || row.value <= 0) continue;
+    const key = latencyKey(row.providerName);
+    const current = latest.get(key);
+    if (!current || row.date > current.date) latest.set(key, row);
+  }
+  return (dataProvider: string | undefined) =>
+    dataProvider ? latest.get(latencyKey(dataProvider))?.value : undefined;
+}
+
 export const RPC_PROVIDERS: readonly RpcProvider[] = [
   { id: "alchemy", name: "Alchemy", url: "https://www.alchemy.com/solana" },
   { id: "ankr", name: "Ankr", url: "https://www.ankr.com/rpc/solana/" },
@@ -76,7 +104,6 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     name: "Solana Vibe Station",
     url: "https://solanavibestation.com/",
   },
-  { id: "syndica", name: "Syndica", url: "https://syndica.io/" },
   {
     id: "triton-rpc-pool",
     name: "Triton / RPC Pool",

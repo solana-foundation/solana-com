@@ -16,7 +16,13 @@ import {
   type RpcFeatureGroup,
   type RpcFeatureId,
 } from "./provider-features";
-import { RPC_PROVIDERS, rpcDataHref, type RpcProvider } from "./providers";
+import {
+  latestRpcLatency,
+  RPC_LATENCY_URL,
+  RPC_PROVIDERS,
+  rpcDataHref,
+  type RpcProvider,
+} from "./providers";
 import {
   filterRpcProviders,
   parseRpcFeatures,
@@ -29,31 +35,56 @@ import {
   type RpcView,
 } from "./directory-state";
 import type { RpcCopy } from "./rpc";
+import useSWR from "swr";
+import { Button } from "@workspace/ui/button";
 import { Input } from "@workspace/ui/input";
 import { Container } from "@/component-library/container";
-import { Button } from "@/component-library/button";
-import { IconButton } from "@/component-library/icon-button";
+import { rpcButton, rpcFocus as focus } from "./ui";
 
-const focus =
-  "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white";
+type RpcLatencyResponse = { rows: Parameters<typeof latestRpcLatency>[0] };
+
+async function fetchRpcLatency(url: string) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("RPC latency data is unavailable");
+  const payload = (await response.json()) as Partial<RpcLatencyResponse>;
+  if (!Array.isArray(payload.rows)) throw new Error("Invalid RPC latency data");
+  return latestRpcLatency(payload.rows);
+}
 
 function LatencyLink({
   provider,
   label,
+  medianLabel,
+  latency,
   className = "",
 }: {
   provider: RpcProvider;
   label: string;
+  medianLabel: string;
+  /** Latest p50 latency in ms; the link falls back to its label without it. */
+  latency?: number;
   className?: string;
 }) {
   if (!provider.dataProvider) return null;
+  const measured = latency !== undefined;
   return (
     <Link
       href={rpcDataHref(provider.dataProvider)}
-      aria-label={`${label}: ${provider.name}`}
-      className={`inline-flex items-center gap-1 font-brand-mono text-xs text-nd-mid-em-text underline underline-offset-4 hover:text-nd-highlight-green ${focus} ${className}`}
+      aria-label={
+        measured
+          ? `${medianLabel}: ${Math.round(latency)} ms, ${provider.name}`
+          : `${label}: ${provider.name}`
+      }
+      className={`group/latency inline-flex items-baseline gap-1.5 font-brand-mono text-xs text-nd-mid-em-text hover:text-nd-highlight-green ${focus} ${className}`}
     >
-      {label}
+      {measured && (
+        <bdi dir="ltr" className="text-sm text-white">
+          {Math.round(latency)} ms
+        </bdi>
+      )}
+      <span className="underline decoration-white/30 underline-offset-4 group-hover/latency:decoration-current">
+        {measured ? medianLabel : label}
+      </span>
     </Link>
   );
 }
@@ -88,6 +119,20 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
   const [diffOnly, setDiffOnly] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [resultAnnouncement, setResultAnnouncement] = useState("");
+  // One request covers every card; without it the links simply stay unlabelled.
+  const { data: latencyFor } = useSWR(RPC_LATENCY_URL, fetchRpcLatency, {
+    revalidateOnFocus: false,
+    shouldRetryOnError: false,
+  });
+  const latencyLink = (provider: RpcProvider, className?: string) => (
+    <LatencyLink
+      provider={provider}
+      label={copy.latencyData}
+      medianLabel={copy.latencyMedian}
+      latency={latencyFor?.(provider.dataProvider)}
+      className={className}
+    />
+  );
 
   useEffect(() => {
     // Shuffle once after hydration so each visit gets a fresh, stable order.
@@ -242,28 +287,32 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
     ) : (
       <Plus className="size-4" aria-hidden="true" />
     );
+    const skin = pinned ? rpcButton.solid : rpcButton.outline;
     if (compact) {
       return (
-        <IconButton
+        <Button
           type="button"
-          variant="vibrant"
+          variant="ghost"
+          size="icon"
           aria-pressed={pinned}
           aria-label={`${copy.shortlist}: ${provider.name}`}
           onClick={() => togglePin(provider)}
-          icon={icon}
-          className={`shrink-0 ${pinned ? "!bg-white !text-black" : ""} ${focus}`}
-        />
+          className={`size-8 ${skin}`}
+        >
+          {icon}
+        </Button>
       );
     }
     return (
       <Button
-        variant={pinned ? "primary" : "tertiary"}
+        type="button"
+        variant="ghost"
+        size="sm"
         aria-pressed={pinned}
         onClick={() => togglePin(provider)}
-        className={`shrink-0 ${focus}`}
-        showLeftIcon
-        leftIcon={icon}
+        className={`text-[13px] ${skin}`}
       >
+        {icon}
         {pinned ? copy.shortlisted : copy.shortlist}
         <span className="sr-only">: {provider.name}</span>
       </Button>
@@ -282,16 +331,17 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
           ["table", copy.viewTable, Table],
         ] as const
       ).map(([id, viewName, Icon]) => (
-        <button
+        <Button
           key={id}
           type="button"
+          variant="ghost"
           aria-pressed={view === id}
           onClick={() => changeView(id)}
-          className={`inline-flex items-center gap-2 px-3 text-sm first:border-e first:border-nd-border-prominent ${view === id ? "!bg-white/10 text-white" : "text-nd-mid-em-text hover:text-white"} ${focus}`}
+          className={`h-full rounded-none px-3 font-normal first:border-e first:border-nd-border-prominent ${view === id ? "!bg-white/10 text-white" : "!bg-transparent text-nd-mid-em-text hover:text-white"} ${focus}`}
         >
           <Icon className="size-4" aria-hidden="true" />
           <span className="sr-only sm:not-sr-only">{viewName}</span>
-        </button>
+        </Button>
       ))}
     </div>
   );
@@ -349,13 +399,15 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
               const checked = features.includes(id);
               const count = featureCount(id);
               return (
-                <button
+                <Button
                   key={id}
                   type="button"
+                  variant="ghost"
+                  size="sm"
                   aria-pressed={checked}
                   disabled={count === 0 && !checked}
                   onClick={() => toggleFeature(id)}
-                  className={`inline-flex min-h-9 items-center gap-2 rounded-full border px-3 py-1.5 text-[13px] disabled:cursor-not-allowed disabled:opacity-40 ${checked ? "border-white !bg-white text-black" : "border-nd-border-prominent text-white hover:border-white"} ${focus}`}
+                  className={`text-[13px] ${checked ? rpcButton.solid : rpcButton.outline}`}
                 >
                   {checked && <Check className="size-3.5" aria-hidden="true" />}
                   {copy.featureLabels[id]}
@@ -366,7 +418,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                       {count === 1 ? copy.resultOne : copy.resultMany}
                     </span>
                   </span>
-                </button>
+                </Button>
               );
             })}
           </div>
@@ -391,26 +443,29 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
               className={`h-12 rounded-none border-nd-border-prominent bg-transparent ps-11 pe-12 text-base text-white shadow-none placeholder:text-nd-mid-em-text focus-visible:border-white focus-visible:ring-0 md:text-base ${focus}`}
             />
             {query && (
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon"
                 onClick={() => {
                   updateQuery("");
                   document.getElementById("rpc-search")?.focus();
                 }}
                 aria-label={copy.clear}
-                className={`absolute end-1 top-1 inline-flex size-10 items-center justify-center text-nd-mid-em-text hover:text-white ${focus}`}
+                className={`absolute end-1.5 top-1.5 rounded-full !bg-transparent text-nd-mid-em-text hover:text-white ${focus}`}
               >
                 <X className="size-4" aria-hidden="true" />
-              </button>
+              </Button>
             )}
           </div>
-          <button
+          <Button
             id="rpc-filter-toggle"
             type="button"
+            variant="ghost"
             aria-expanded={filtersOpen}
             aria-controls="rpc-feature-filters"
             onClick={() => setFiltersOpen(!filtersOpen)}
-            className={`inline-flex h-12 shrink-0 items-center gap-2 border border-nd-border-prominent px-4 text-sm text-white lg:hidden ${focus}`}
+            className={`h-12 rounded-none border border-nd-border-prominent !bg-transparent px-4 font-normal text-white lg:hidden ${focus}`}
           >
             <Filter className="size-4" aria-hidden="true" />
             <span className="sr-only sm:not-sr-only">{copy.filterToggle}</span>
@@ -419,7 +474,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                 {features.length}
               </span>
             )}
-          </button>
+          </Button>
           {viewSwitch("hidden h-12 sm:flex")}
         </div>
 
@@ -430,24 +485,27 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
           >
             <span className={`mr-1 ${label}`}>{copy.filterToggle}</span>
             {features.map((id) => (
-              <button
+              <Button
                 key={id}
                 type="button"
+                variant="ghost"
+                size="sm"
                 onClick={() => removeFeatureChip(id)}
                 aria-label={`${copy.remove} ${copy.featureLabels[id]}`}
-                className={`inline-flex min-h-9 items-center gap-1.5 rounded-full border border-white py-1.5 pl-3 pr-2 text-[13px] text-white hover:!bg-white/10 ${focus}`}
+                className={`text-[13px] ${rpcButton.outline}`}
               >
                 {copy.featureLabels[id]}
                 <X className="size-4" aria-hidden="true" />
-              </button>
+              </Button>
             ))}
-            <button
+            <Button
               type="button"
+              variant="link"
               onClick={clearFilters}
-              className={`ml-auto text-sm text-white underline underline-offset-4 ${focus}`}
+              className={`ml-auto ${rpcButton.link}`}
             >
               {copy.clearFilters}
-            </button>
+            </Button>
           </div>
         )}
 
@@ -527,8 +585,9 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                 ))}
               </dl>
             </details>
-            <button
+            <Button
               type="button"
+              size="lg"
               onClick={() => {
                 setFiltersOpen(false);
                 window.requestAnimationFrame(() => {
@@ -544,10 +603,10 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                   });
                 });
               }}
-              className={`sticky bottom-4 z-10 mt-6 w-full rounded-full bg-white px-5 py-3 text-sm font-medium text-black shadow-[0_0_0_6px_#000] lg:hidden ${focus}`}
+              className={`sticky bottom-4 z-10 mt-6 w-full rounded-full !bg-white font-medium text-black shadow-[0_0_0_6px_#000] lg:hidden ${focus}`}
             >
               {copy.showResults} · {results.length}
-            </button>
+            </Button>
           </aside>
 
           <div className="min-w-0 py-6 lg:py-8">
@@ -563,13 +622,14 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                   : ""}
                 {copy.resultMany}
                 {features.length > 0 && (
-                  <button
+                  <Button
                     type="button"
+                    variant="link"
                     onClick={clearFilters}
-                    className={`ml-4 hidden text-sm text-white underline underline-offset-4 lg:inline ${focus}`}
+                    className={`ml-4 hidden lg:inline-flex ${rpcButton.link}`}
                   >
                     {copy.clearFilters}
-                  </button>
+                  </Button>
                 )}
               </p>
               {viewSwitch("flex h-10 sm:hidden")}
@@ -613,29 +673,31 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                         ).length;
                         return (
                           <li key={id}>
-                            <button
+                            <Button
                               type="button"
+                              variant="ghost"
                               onClick={() => removeEmptyStateFilter(id)}
-                              className={`inline-flex items-center gap-2 rounded-full border border-nd-border-prominent px-4 py-2 text-sm hover:border-white ${focus}`}
+                              className={rpcButton.outline}
                             >
                               {copy.removeFilter} {copy.featureLabels[id]}
                               <span className="font-brand-mono text-xs text-nd-mid-em-text">
                                 {count} {copy.matchesWithout}
                               </span>
-                            </button>
+                            </Button>
                           </li>
                         );
                       })}
                     </ul>
                   </>
                 )}
-                <button
+                <Button
                   type="button"
+                  variant="link"
                   onClick={clearAll}
-                  className={`mt-6 text-sm text-white underline underline-offset-4 ${focus}`}
+                  className={`mt-6 ${rpcButton.link}`}
                 >
                   {copy.clearAll}
-                </button>
+                </Button>
               </div>
             ) : view === "table" ? (
               <div
@@ -705,11 +767,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                             </a>
                             {pinButton(provider, true)}
                           </div>
-                          <LatencyLink
-                            provider={provider}
-                            label={copy.latencyData}
-                            className="mt-1 font-normal"
-                          />
+                          {latencyLink(provider, "mt-1.5 font-normal")}
                         </th>
                         {RPC_FEATURES.map(({ id }) => {
                           const evidence = provider.features[id];
@@ -768,7 +826,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                       >
                         <h3
                           id={`rpc-provider-${provider.id}`}
-                          className="nd-heading-xs"
+                          className="text-[26px] font-medium leading-[1.15] tracking-[-0.52px] xl:text-[30px] xl:tracking-[-0.6px]"
                         >
                           <a
                             href={provider.url}
@@ -776,20 +834,20 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                             rel="noopener noreferrer"
                             className={`group/visit inline-flex max-w-full flex-col items-start ${focus}`}
                           >
-                            <span className="inline-flex items-center gap-1.5 text-white group-hover/visit:underline">
+                            <span className="inline-flex items-center gap-2 text-white decoration-1 underline-offset-[6px] group-hover/visit:underline">
                               {provider.name}
                               <ArrowUpRight
-                                className="size-4 text-nd-mid-em-text group-hover/visit:text-white"
+                                className="size-[18px] shrink-0 text-nd-mid-em-text group-hover/visit:text-white"
                                 aria-hidden="true"
                               />
                             </span>
-                            <span className="mt-1 max-w-full truncate font-brand-mono text-xs font-normal text-nd-mid-em-text">
+                            <span className="mt-2 max-w-full truncate font-brand-mono text-xs font-normal tracking-normal text-nd-mid-em-text">
                               {rpcProviderHost(provider.url)}
                             </span>
                             <span className="sr-only">({copy.newTab})</span>
                           </a>
                         </h3>
-                        <p className="mt-5 text-sm text-nd-mid-em-text">
+                        <p className="mt-6 border-t border-nd-border-light pt-4 text-[13px] text-nd-mid-em-text">
                           <span className="text-white">{cited.length}</span>{" "}
                           {copy.featuresDocumented}
                         </p>
@@ -822,12 +880,9 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                             {copy.noFeaturesSourced}
                           </p>
                         )}
-                        <div className="mt-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-3 pt-6">
+                        <div className="mt-auto flex flex-col items-start gap-4 pt-6">
+                          {latencyLink(provider)}
                           {pinButton(provider)}
-                          <LatencyLink
-                            provider={provider}
-                            label={copy.latencyData}
-                          />
                         </div>
                       </article>
                     </li>
@@ -844,15 +899,16 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                     ? copy.unsourcedSummaryOne
                     : copy.unsourcedSummaryMany}
                 </p>
-                <button
+                <Button
                   type="button"
+                  variant="link"
                   aria-expanded={showUnsourced}
                   aria-controls="rpc-unsourced"
                   onClick={() => setShowUnsourced((value) => !value)}
-                  className={`mt-3 text-sm text-white underline underline-offset-4 ${focus}`}
+                  className={`mt-3 ${rpcButton.link}`}
                 >
                   {showUnsourced ? copy.hideUnsourced : copy.showUnsourced}
-                </button>
+                </Button>
                 <ul
                   id="rpc-unsourced"
                   hidden={!showUnsourced}
@@ -962,20 +1018,17 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                           {documentedCount(provider)} {copy.featuresDocumented}
                         </span>
                         <span className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
-                          <button
+                          <Button
                             type="button"
+                            variant="link"
                             data-rpc-remove={provider.id}
                             onClick={() => removeComparedProvider(provider)}
-                            className={`text-xs font-normal text-nd-mid-em-text underline underline-offset-4 hover:text-white ${focus}`}
+                            className={`${rpcButton.link} text-xs text-nd-mid-em-text hover:text-white`}
                           >
                             {copy.remove}
                             <span className="sr-only"> {provider.name}</span>
-                          </button>
-                          <LatencyLink
-                            provider={provider}
-                            label={copy.latencyData}
-                            className="font-normal"
-                          />
+                          </Button>
+                          {latencyLink(provider, "font-normal")}
                         </span>
                       </th>
                     ))}
@@ -1072,6 +1125,7 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
         )}
         <p className="nd-body-s !mt-6 max-w-3xl text-nd-mid-em-text">
           {copy.sourceCaveat}
+          {latencyFor && <> {copy.latencyNote}</>}
         </p>
       </Container>
     </section>

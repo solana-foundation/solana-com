@@ -12,7 +12,11 @@ import {
   searchRpcProviders,
 } from "@/app/[locale]/rpc/directory-state";
 import { normalizeProviderName } from "@/app/[locale]/data/data-config";
-import { RPC_PROVIDERS, rpcDataHref } from "@/app/[locale]/rpc/providers";
+import {
+  latestRpcLatency,
+  RPC_PROVIDERS,
+  rpcDataHref,
+} from "@/app/[locale]/rpc/providers";
 import { rpcLatencyProviders } from "@/lib/rpc/server";
 
 describe("RPC directory", () => {
@@ -111,7 +115,7 @@ describe("RPC directory", () => {
     expect(rpcFeatureDiffers(byId("helius", "chainstack"), "websocket")).toBe(
       false,
     );
-    expect(rpcFeatureDiffers(byId("chainflow", "syndica"), "sla")).toBe(false);
+    expect(rpcFeatureDiffers(byId("chainflow", "ankr"), "sla")).toBe(false);
   });
 
   it("shows a bare host for each provider destination", () => {
@@ -133,5 +137,31 @@ describe("RPC directory", () => {
       expect(normalizeProviderName(key)).toBe(linked[index]);
     }
     expect(rpcDataHref("Helius")).toBe("/data?tab=rpc&providers=Helius");
+  });
+});
+
+describe("latestRpcLatency", () => {
+  const row = (providerName: string, date: string, value: number) => ({
+    date,
+    metricName: "RPC P50 Latency",
+    providerName,
+    value,
+  });
+
+  it("returns each provider's most recent p50 value", () => {
+    const latencyFor = latestRpcLatency([
+      row("Helius", "2026-12-02T10:00:00Z", 80),
+      row("Helius", "2026-12-02T10:01:00Z", 72),
+      row("Solana Vibe Station", "2026-12-02T10:01:00Z", 64),
+      {
+        ...row("Helius", "2026-12-02T10:02:00Z", 300),
+        metricName: "RPC P99 Latency",
+      },
+      row("Triton", "2026-12-02T10:02:00Z", Number.NaN),
+    ]);
+    expect(latencyFor("Helius")).toBe(72);
+    expect(latencyFor("solanavibestation")).toBe(64);
+    expect(latencyFor("Triton")).toBeUndefined();
+    expect(latencyFor(undefined)).toBeUndefined();
   });
 });

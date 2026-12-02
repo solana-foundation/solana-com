@@ -10,6 +10,8 @@ import { Jack } from "./Jack";
 import { RpcProviderDirectory } from "./RpcProviderDirectory";
 import { Container } from "@/component-library/container";
 import { Button } from "@/component-library/button";
+import { Button as SharedButton } from "@workspace/ui/button";
+import { rpcButton, rpcFocus as focus } from "./ui";
 import {
   localizeRpcHref,
   parseRpcPath,
@@ -60,6 +62,8 @@ export type RpcCopy = {
   visit: string;
   newTab: string;
   latencyData: string;
+  latencyMedian: string;
+  latencyNote: string;
   featureGroups: Record<RpcFeatureGroup, string>;
   featureLabels: Record<RpcFeatureId, string>;
   featureDefinitions: Record<RpcFeatureId, string>;
@@ -179,8 +183,6 @@ console.log(await rpc.getHealth().send());`,
     response: `ok`,
   },
 ] as const;
-const focus =
-  "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white";
 const section =
   "grid grid-cols-[minmax(0,1fr)] gap-10 py-14 md:py-20 xl:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] xl:py-24";
 /** How long a copy button keeps its "Copied" label. */
@@ -383,8 +385,10 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                           >
                             $ surfpool start
                           </code>
-                          <Button
-                            variant="tertiary"
+                          <SharedButton
+                            type="button"
+                            variant="ghost"
+                            size="sm"
                             onClick={async () => {
                               try {
                                 await navigator.clipboard.writeText(
@@ -396,10 +400,10 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                                 setCopyAnnouncement(copy.copyFailed);
                               }
                             }}
-                            className={focus}
+                            className={rpcButton.outline}
                           >
                             {commandCopied ? copy.copied : copy.copyCommand}
-                          </Button>
+                          </SharedButton>
                         </>
                       ) : (
                         <>
@@ -409,8 +413,10 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                           >
                             https://api.devnet.solana.com
                           </code>
-                          <Button
-                            variant="tertiary"
+                          <SharedButton
+                            type="button"
+                            variant="ghost"
+                            size="sm"
                             onClick={() =>
                               copyEndpoint(
                                 "devnet",
@@ -418,10 +424,10 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                               )
                             }
                             aria-label={`${copied === "devnet" ? copy.copied : copy.copy} ${copy.devnet}`}
-                            className={focus}
+                            className={rpcButton.outline}
                           >
                             {copied === "devnet" ? copy.copied : copy.copy}
-                          </Button>
+                          </SharedButton>
                         </>
                       )}
                     </div>
@@ -528,14 +534,16 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                 >
                   {url}
                 </code>
-                <Button
-                  variant="tertiary"
+                <SharedButton
+                  type="button"
+                  variant="ghost"
+                  size="sm"
                   onClick={() => copyEndpoint(id, url)}
-                  className={`w-fit ${focus}`}
+                  className={`w-fit ${rpcButton.outline}`}
                   aria-label={`${copied === id ? copy.copied : copy.copy} ${copy[id]}`}
                 >
                   {copied === id ? copy.copied : copy.copy}
-                </Button>
+                </SharedButton>
               </div>
             ))}
             <p className="sr-only" role="status" aria-live="polite">
@@ -548,9 +556,13 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
             )}
             <a
               href={localizeRpcHref("/docs/references/clusters", locale)}
-              className={`mt-8 font-medium text-white underline decoration-white/40 underline-offset-[6px] hover:decoration-white ${focus}`}
+              className={`mt-5 inline-flex items-center gap-2 text-sm text-white underline decoration-white/40 underline-offset-4 hover:decoration-white ${focus}`}
             >
               {copy.clustersAction}
+              <ArrowRight
+                className="size-4 rtl:rotate-180"
+                aria-hidden="true"
+              />
             </a>
             <TryIt copy={copy} />
           </div>
@@ -669,13 +681,19 @@ function TryIt({ copy }: { copy: RpcCopy }) {
               </Tabs.Trigger>
             ))}
           </Tabs.List>
-          <Button variant="tertiary" onClick={copyCode} className={focus}>
+          <SharedButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={copyCode}
+            className={rpcButton.outline}
+          >
             {status === "copied"
               ? copy.copied
               : status === "failed"
                 ? copy.copyCodeFailed
                 : copy.copyCode}
-          </Button>
+          </SharedButton>
         </div>
       </div>
       {snippets.map((item) => (
