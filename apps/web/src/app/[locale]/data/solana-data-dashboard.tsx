@@ -43,6 +43,7 @@ import {
   fetchData,
   fetchRpcFilters,
   fetchStablecoinCoverage,
+  fetchGrpcFilters,
 } from "./dashboard-fetch";
 import {
   filterRowsForCharts,
@@ -54,10 +55,12 @@ import {
 import {
   getAvailableProviders,
   getFooterProvidersLabel,
+  getGrpcAvailableProviders,
   getRpcInfraLabel,
   getRpcRegionLabel,
   getSelectedProviderList,
   hasInvalidProviderParam,
+  isGrpcProviderListReady,
   parseProviders,
 } from "./dashboard-providers";
 import { getDashboardDataUrl } from "./dashboard-query";
@@ -76,6 +79,15 @@ import type {
   StablecoinCoverageResponse,
   StablecoinCoverageRow,
 } from "./stablecoin-coverage-data";
+import {
+  type GrpcFiltersResponse,
+  grpcCommitmentOptions,
+  grpcStreamOptions,
+  getGrpcRegions,
+  grpcMetricNames,
+} from "./grpc-config";
+import type { QueryUpdates } from "./dashboard-types";
+import { GrpcProviderExperience } from "./grpc-provider-experience";
 
 export { getSenderEconomicsItems } from "./sender-provider-experience";
 export { applyQueryUpdates } from "./dashboard-query";
@@ -105,12 +117,23 @@ export function SolanaDataDashboard() {
     rpcMethod,
     rpcRegion,
     rpcTimeframe,
+    grpcRegion,
+    grpcCloudProvider,
+    grpcStream,
+    grpcCommitment,
     setQueryString,
   } = useDashboardQueryParams();
   const isRpcTab = activeTab === "rpc";
+  const isGrpcTab = activeTab === "grpc";
   const isSendersTab = activeTab === "senders";
   const isStablecoinsTab = activeTab === "stablecoins";
-  const isLiveInfrastructureTab = isRpcTab || isSendersTab;
+  const isLiveInfrastructureTab = isRpcTab || isSendersTab || isGrpcTab;
+  const { data: grpcFilters, error: grpcFiltersError } =
+    useSWR<GrpcFiltersResponse>(
+      isGrpcTab ? "/api/grpc/filters" : null,
+      fetchGrpcFilters,
+      rpcFiltersSWRConfig,
+    );
   const { data: rpcFilters } = useSWR<RpcLatencyFiltersResponse>(
     isRpcTab ? "/api/rpc/filters" : null,
     fetchRpcFilters,
@@ -129,6 +152,10 @@ export function SolanaDataDashboard() {
     rpcMethod,
     rpcRegion,
     rpcTimeframe,
+    grpcRegion,
+    grpcCloudProvider,
+    grpcStream,
+    grpcCommitment,
   });
   const errorMessages = useMemo(
     () => ({
@@ -164,11 +191,21 @@ export function SolanaDataDashboard() {
       filterRowsForCharts(
         data?.rows ?? emptyRows,
         activeCharts,
-        isSendersTab ? senderEconomicsMetricNames : [],
+        isSendersTab
+          ? senderEconomicsMetricNames
+          : isGrpcTab
+            ? grpcMetricNames
+            : [],
       ),
-    [activeCharts, data?.rows, isSendersTab],
+    [activeCharts, data?.rows, isSendersTab, isGrpcTab],
   );
-  const availableProviders = useMemo(() => getAvailableProviders(rows), [rows]);
+  const availableProviders = useMemo(
+    () =>
+      isGrpcTab && grpcFilters
+        ? getGrpcAvailableProviders(grpcFilters.providers, rows)
+        : getAvailableProviders(rows),
+    [rows, isGrpcTab, grpcFilters],
+  );
   const selectedProviders = useMemo(
     () => parseProviders(providerParam, availableProviders),
     [availableProviders, providerParam],
@@ -192,8 +229,60 @@ export function SolanaDataDashboard() {
   );
 
   useEffect(() => {
+    if (!isGrpcTab || !grpcFilters) return;
+    const updates: QueryUpdates = {};
+    if (
+      grpcCloudProvider !== "all" &&
+      !grpcFilters.cloudProviders.includes(grpcCloudProvider) &&
+      grpcFilters.cloudProviders.length
+    ) {
+      updates.grpcCloudProvider = "all";
+    }
+    if (
+      grpcRegion !== "all" &&
+      !getGrpcRegions(
+        grpcFilters,
+        updates.grpcCloudProvider ?? grpcCloudProvider,
+      ).includes(grpcRegion)
+    ) {
+      updates.grpcRegion = "all";
+    }
+    if (grpcStream !== "all" && !grpcFilters.streams.includes(grpcStream)) {
+      updates.grpcStream =
+        grpcStreamOptions.find((option) =>
+          grpcFilters.streams.includes(option.value),
+        )?.value ?? "all";
+    }
+    if (!grpcFilters.commitments.includes(grpcCommitment)) {
+      updates.grpcCommitment = grpcCommitmentOptions.find((option) =>
+        grpcFilters.commitments.includes(option.value),
+      )?.value;
+    }
+    if (Object.values(updates).some(Boolean)) updateQuery(updates);
+  }, [
+    isGrpcTab,
+    grpcFilters,
+    grpcRegion,
+    grpcCloudProvider,
+    grpcStream,
+    grpcCommitment,
+    updateQuery,
+  ]);
+
+  // On gRPC, the provider list fills in from two requests; judging a saved
+  // selection before both finish could drop providers that are about to appear.
+  const isProviderListReady =
+    !isGrpcTab ||
+    isGrpcProviderListReady({
+      hasData: data !== undefined && !isLoading,
+      hasFilters: grpcFilters !== undefined,
+      filtersFailed: grpcFiltersError !== undefined,
+    });
+
+  useEffect(() => {
     if (
       !providerParam ||
+      !isProviderListReady ||
       availableProviders.length === 0 ||
       !hasInvalidProviderParam(providerParam, availableProviders)
     ) {
@@ -201,7 +290,7 @@ export function SolanaDataDashboard() {
     }
 
     updateQuery({ providers: new Set(availableProviders) });
-  }, [availableProviders, providerParam, updateQuery]);
+  }, [availableProviders, isProviderListReady, providerParam, updateQuery]);
 
   useEffect(() => {
     if (
@@ -243,11 +332,13 @@ export function SolanaDataDashboard() {
   useScrollToLinkedChart(linkedChartId, !isInitialLoading, controlsRef);
   const footerMetaItems = [
     <span key="cadence">
-      {isRpcTab
-        ? t("footer.rpcRefreshCadence")
-        : isSendersTab
-          ? t("footer.senderRefreshCadence")
-          : t("footer.refreshCadence")}
+      {isGrpcTab
+        ? t("footer.grpcRefreshCadence")
+        : isRpcTab
+          ? t("footer.rpcRefreshCadence")
+          : isSendersTab
+            ? t("footer.senderRefreshCadence")
+            : t("footer.refreshCadence")}
     </span>,
     data?.generatedAt ? (
       <span key="refreshed">
@@ -265,7 +356,7 @@ export function SolanaDataDashboard() {
           region: getRpcRegionLabel(rpcRegion),
         })}
       </span>
-    ) : isSendersTab ? null : (
+    ) : isSendersTab || isGrpcTab ? null : (
       <span key="lag">{t("footer.lagNotice")}</span>
     ),
     isLiveInfrastructureTab ? null : (
@@ -324,7 +415,9 @@ export function SolanaDataDashboard() {
             rpcRegionsByInfra={rpcRegionsByInfra}
             rpcTimeframe={rpcTimeframe}
             selectedProviders={selectedProviders}
-            showProviderControls={showProviderControls && !isSendersTab}
+            showProviderControls={
+              showProviderControls && !isSendersTab && !isGrpcTab
+            }
             showRangeControl={!isLiveInfrastructureTab}
             showRpcFilterControls={isRpcTab}
             showTimeframeControl={isLiveInfrastructureTab}
@@ -357,6 +450,9 @@ export function SolanaDataDashboard() {
         </section>
 
         {error ? <DataError error={error} /> : null}
+        {isGrpcTab && grpcFiltersError ? (
+          <DataError error={grpcFiltersError} />
+        ) : null}
 
         {!error ? (
           isSendersTab ? (
@@ -376,6 +472,39 @@ export function SolanaDataDashboard() {
                   providers: providers ?? new Set(availableProviders),
                 })
               }
+            />
+          ) : isGrpcTab ? (
+            <GrpcProviderExperience
+              rows={rows}
+              filters={grpcFilters}
+              region={grpcRegion}
+              cloudProvider={grpcCloudProvider}
+              stream={grpcStream}
+              commitment={grpcCommitment}
+              timeframe={rpcTimeframe}
+              generatedAt={data?.generatedAt}
+              selectedProviders={selectedProviders}
+              isLoading={isInitialLoading}
+              isRefreshing={isRefreshing}
+              onRegionChange={(region) => updateQuery({ grpcRegion: region })}
+              onCloudProviderChange={(cloudProvider) =>
+                updateQuery({
+                  grpcCloudProvider: cloudProvider,
+                  // Drop a region the newly selected cloud provider doesn't run in.
+                  ...(grpcRegion !== "all" &&
+                  grpcFilters &&
+                  !getGrpcRegions(grpcFilters, cloudProvider).includes(
+                    grpcRegion,
+                  )
+                    ? { grpcRegion: "all" }
+                    : {}),
+                })
+              }
+              onStreamChange={(stream) => updateQuery({ grpcStream: stream })}
+              onCommitmentChange={(commitment) =>
+                updateQuery({ grpcCommitment: commitment })
+              }
+              onProvidersChange={(providers) => updateQuery({ providers })}
             />
           ) : (
             <>
@@ -454,7 +583,7 @@ export function SolanaDataDashboard() {
                     <ExternalLink aria-hidden="true" className="h-3 w-3" />
                   </a>
                 </>
-              ) : isSendersTab ? null : (
+              ) : isSendersTab || isGrpcTab ? null : (
                 <>
                   <a
                     className="inline-flex items-center gap-1.5 text-nd-high-em-text transition-colors hover:text-nd-primary"
