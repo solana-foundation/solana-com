@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useFormatter, useTranslations } from "next-intl";
 import type { ComponentType, ElementType, ReactNode } from "react";
 import { ArrowDown as ArrowDownOutline } from "@boxicons/react/ArrowDown";
@@ -326,6 +327,15 @@ function Steps({
   );
 }
 
+// three.js loads after the hero text, and only in the browser.
+const AttackScene = dynamic(
+  () =>
+    import("@/components/security/attack-scene").then(
+      (module) => module.AttackScene,
+    ),
+  { ssr: false },
+);
+
 function Note({ children }: { children: ReactNode }) {
   return <p className={`nd-body-xs m-0 max-w-3xl ${muted}`}>{children}</p>;
 }
@@ -373,7 +383,7 @@ export function SecurityPage({
           aria-hidden
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_70%_60%_at_90%_0%,rgba(202,159,245,0.22),transparent_60%),radial-gradient(ellipse_60%_50%_at_0%_100%,rgba(85,233,171,0.12),transparent_60%)]"
         />
-        <Container className="relative pb-12 pt-12 md:pb-20 md:pt-24 xl:pt-[140px]">
+        <Container className="relative pb-10 pt-12 md:pb-14 md:pt-24 xl:pt-[140px]">
           <h1 id="security-hero" className="nd-heading-2xl max-w-5xl">
             {t.rich("hero.title", { light })}
           </h1>
@@ -405,8 +415,11 @@ export function SecurityPage({
             </p>
             <p className={`nd-body-m !mt-1 ${muted}`}>{t("hero.open.body")}</p>
           </div>
+        </Container>
+        <AttackScene className="relative h-[200px] cursor-crosshair w-full overflow-hidden border-y border-nd-border-light md:h-[300px] xl:h-[360px]" />
+        <Container className="relative pb-12 md:pb-20">
           <Stats
-            className="mt-14 md:mt-20 xl:mt-28"
+            className="mt-10 md:mt-14 xl:mt-20"
             items={[
               stat("security.stride-defi-tvl-share", t("hero.stats.tvlShare")),
               stat("security.stride-top-11-assessed", t("hero.stats.top11")),
