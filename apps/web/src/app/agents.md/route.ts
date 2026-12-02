@@ -19,6 +19,9 @@ export async function GET() {
   return new NextResponse(markdown, {
     headers: {
       "Content-Type": "text/markdown; charset=utf-8",
+      "Content-Language": "en",
+      Vary: "Accept",
+      Link: '<https://solana.com/agents>; rel="canonical"',
       "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
     },
   });
