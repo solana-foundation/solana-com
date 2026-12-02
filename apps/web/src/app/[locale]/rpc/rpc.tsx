@@ -20,6 +20,7 @@ import type {
 import { RpcNetworkMap } from "./RpcNetworkMap";
 import { Jack } from "./Jack";
 import { RpcProviderDirectory } from "./RpcProviderDirectory";
+import type { RpcProviderLogos } from "./provider-logos";
 import { Container } from "@/component-library/container";
 import { Button } from "@/component-library/button";
 import { Button as SharedButton } from "@workspace/ui/button";
@@ -202,7 +203,15 @@ const section =
 /** How long a copy button keeps its "Copied" label. */
 const COPIED_MS = 2000;
 
-export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
+export function RpcPage({
+  copy,
+  locale,
+  logos,
+}: {
+  copy: RpcCopy;
+  locale: string;
+  logos: RpcProviderLogos;
+}) {
   const [path, setPath] = useState<RpcPath>("production");
   const [copied, setCopied] = useState<EndpointId | null>(null);
   const [copyError, setCopyError] = useState<EndpointId | null>(null);
@@ -611,7 +620,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
         </Container>
       </section>
 
-      <RpcProviderDirectory copy={copy} />
+      <RpcProviderDirectory copy={copy} logos={logos} />
 
       <section
         className="border-b border-nd-border-light"

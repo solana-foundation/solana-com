@@ -8,6 +8,7 @@ import { altitude } from "./records/altitude";
 import { allnodes } from "./records/allnodes";
 import { ampPay } from "./records/amp-pay";
 import { anchorage } from "./records/anchorage";
+import { ankr } from "./records/ankr";
 import { anoma } from "./records/anoma";
 import { apollo } from "./records/apollo";
 import { banxa } from "./records/banxa";
@@ -20,6 +21,7 @@ import { birdeye } from "./records/birdeye";
 import { bitgetWallet } from "./records/bitget-wallet";
 import { bitwise } from "./records/bitwise";
 import { blackrock } from "./records/blackrock";
+import { blockdaemon } from "./records/blockdaemon";
 import { blockzero } from "./records/blockzero";
 import { bloombergMedia } from "./records/bloomberg-media";
 import { bonk } from "./records/bonk";
@@ -28,6 +30,8 @@ import { brave } from "./records/brave";
 import { bridge } from "./records/bridge";
 import { bydfi } from "./records/bydfi";
 import { byreal } from "./records/byreal";
+import { chainflow } from "./records/chainflow";
+import { chainstack } from "./records/chainstack";
 import { checkout } from "./records/checkout";
 import { cherryServers } from "./records/cherry-servers";
 import { circle } from "./records/circle";
@@ -46,6 +50,7 @@ import { delorean } from "./records/delorean";
 import { darkresearch } from "./records/darkresearch";
 import { dawn } from "./records/dawn";
 import { dfdv } from "./records/dfdv";
+import { digitalEnergy } from "./records/digital-energy";
 import { dmcc } from "./records/dmcc";
 import { doublezero } from "./records/doublezero";
 import { drpc } from "./records/drpc";
@@ -54,15 +59,18 @@ import { fenwick } from "./records/fenwick";
 import { fidelity } from "./records/fidelity";
 import { fireblocks } from "./records/fireblocks";
 import { flashTrade } from "./records/flash-trade";
+import { fluxrpc } from "./records/fluxrpc";
 import { franklinTempleton } from "./records/franklin-templeton";
 import { frodobots } from "./records/frodobots";
 import { galaxy } from "./records/galaxy";
+import { getblock } from "./records/getblock";
 import { gmgn } from "./records/gmgn";
 import { gradient } from "./records/gradient";
 import { grayscale } from "./records/grayscale";
 import { greedAcademy } from "./records/greed-academy";
 import { hackhack } from "./records/hackhack";
 import { hamiltonLane } from "./records/hamilton-lane";
+import { helius } from "./records/helius";
 import { humaFinance } from "./records/huma-finance";
 import { ika } from "./records/ika";
 import { jito } from "./records/jito";
@@ -89,6 +97,7 @@ import { morganStanley } from "./records/morgan-stanley";
 import { moneygram } from "./records/moneygram";
 import { nodit } from "./records/nodit";
 import { nagyWolfeAppleton } from "./records/nagy-wolfe-appleton";
+import { nownodes } from "./records/nownodes";
 import { openledger } from "./records/openledger";
 import { openmined } from "./records/openmined";
 import { openStandard } from "./records/open-standard";
@@ -124,6 +133,7 @@ import { societeGenerale } from "./records/societe-generale";
 import { sofi } from "./records/sofi";
 import { solanaIncubator } from "./records/solana-incubator";
 import { solanaSpaces } from "./records/solana-spaces";
+import { solanaVibeStation } from "./records/solana-vibe-station";
 import { solayer } from "./records/solayer";
 import { solblaze } from "./records/solblaze";
 import { solflare } from "./records/solflare";
@@ -171,6 +181,7 @@ export const companies = [
   allnodes,
   ampPay,
   anchorage,
+  ankr,
   anoma,
   apollo,
   banxa,
@@ -183,6 +194,7 @@ export const companies = [
   bitgetWallet,
   bitwise,
   blackrock,
+  blockdaemon,
   blockzero,
   bloombergMedia,
   bonk,
@@ -191,6 +203,8 @@ export const companies = [
   bridge,
   bydfi,
   byreal,
+  chainflow,
+  chainstack,
   checkout,
   cherryServers,
   circle,
@@ -209,6 +223,7 @@ export const companies = [
   darkresearch,
   dawn,
   dfdv,
+  digitalEnergy,
   dmcc,
   doublezero,
   drpc,
@@ -217,15 +232,18 @@ export const companies = [
   fidelity,
   fireblocks,
   flashTrade,
+  fluxrpc,
   franklinTempleton,
   frodobots,
   galaxy,
+  getblock,
   gmgn,
   gradient,
   grayscale,
   greedAcademy,
   hackhack,
   hamiltonLane,
+  helius,
   humaFinance,
   ika,
   jito,
@@ -252,6 +270,7 @@ export const companies = [
   moneygram,
   nodit,
   nagyWolfeAppleton,
+  nownodes,
   openledger,
   openmined,
   openStandard,
@@ -287,6 +306,7 @@ export const companies = [
   sofi,
   solanaIncubator,
   solanaSpaces,
+  solanaVibeStation,
   solayer,
   solblaze,
   solflare,

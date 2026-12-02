@@ -80,6 +80,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "ankr",
   },
   {
     id: "blockdaemon",
@@ -99,12 +100,14 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "blockdaemon",
   },
   {
     id: "chainflow",
     name: "Chainflow",
     url: "https://chainflow.io/tools/",
     features: {},
+    companyId: "chainflow",
   },
   {
     id: "chainstack",
@@ -140,6 +143,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "chainstack",
   },
   {
     id: "digital-energy",
@@ -155,6 +159,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "digital-energy",
   },
   {
     id: "fluxrpc",
@@ -178,6 +183,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "fluxrpc",
   },
   {
     id: "getblock",
@@ -213,6 +219,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "getblock",
   },
   {
     id: "helius",
@@ -244,6 +251,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "helius",
   },
   {
     id: "nownodes",
@@ -271,6 +279,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "nownodes",
   },
   {
     id: "orbitflare",
@@ -390,6 +399,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
     },
+    companyId: "solana-vibe-station",
   },
   {
     id: "triton-rpc-pool",

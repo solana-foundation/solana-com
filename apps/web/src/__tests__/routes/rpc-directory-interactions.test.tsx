@@ -26,7 +26,7 @@ afterEach(() => {
 describe("RPC comparison", () => {
   it("keeps focus on a remaining removal control, then returns it to results", async () => {
     window.history.replaceState(null, "", "/rpc?pin=alchemy,helius,quicknode");
-    render(<RpcProviderDirectory copy={english.rpc.directory} />);
+    render(<RpcProviderDirectory copy={english.rpc.directory} logos={{}} />);
     const comparison = await screen.findByRole("heading", {
       name: english.rpc.directory.compareSelected,
     });
@@ -60,6 +60,7 @@ describe("RPC comparison", () => {
     render(
       <RpcProviderDirectory
         copy={deepMergeMessages(english.rpc.directory, spanish.rpc.directory)}
+        logos={{}}
       />,
     );
     const note = spanish.rpc.directory.featureNotes.helius.grpc;

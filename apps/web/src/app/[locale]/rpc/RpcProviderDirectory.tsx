@@ -34,6 +34,7 @@ import {
   searchRpcProviders,
   type RpcView,
 } from "./directory-state";
+import type { RpcProviderLogos, RpcProviderMark } from "./provider-logos";
 import type { RpcCopy } from "./rpc";
 import useSWR from "swr";
 import { Button } from "@workspace/ui/button";
@@ -125,11 +126,55 @@ const groups: RpcFeatureGroup[] = [
   "reliability",
 ];
 
+const markSize = { 24: "size-6", 32: "size-8" } as const;
+
+/** Brand mark from the shared registry; initials keep rows aligned without one. */
+function ProviderMark({
+  mark,
+  name,
+  size,
+  className = "",
+}: {
+  mark?: RpcProviderMark;
+  name: string;
+  size: keyof typeof markSize;
+  className?: string;
+}) {
+  const box = `inline-flex shrink-0 items-center justify-center overflow-hidden rounded-md ${markSize[size]} ${className}`;
+  if (!mark) {
+    return (
+      <span
+        aria-hidden="true"
+        className={`${box} bg-white/10 font-brand-mono text-[10px] text-nd-mid-em-text`}
+      >
+        {name.slice(0, 1).toUpperCase()}
+      </span>
+    );
+  }
+  return (
+    <img
+      src={mark.src}
+      alt=""
+      width={size}
+      height={size}
+      loading="lazy"
+      decoding="async"
+      className={`${box} object-contain ${mark.plate ? "bg-white p-0.5" : ""}`}
+    />
+  );
+}
+
 function documentedCount(provider: RpcProvider) {
   return RPC_FEATURES.filter((feature) => provider.features[feature.id]).length;
 }
 
-export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
+export function RpcProviderDirectory({
+  copy,
+  logos,
+}: {
+  copy: RpcCopy;
+  logos: RpcProviderLogos;
+}) {
   const [providers, setProviders] = useState(RPC_PROVIDERS);
   const [query, setQuery] = useState("");
   const [features, setFeatures] = useState<RpcFeatureId[]>([]);
@@ -784,6 +829,12 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                               rel="noopener noreferrer"
                               className={`inline-flex items-center gap-1 text-white hover:underline ${focus}`}
                             >
+                              <ProviderMark
+                                mark={logos[provider.id]}
+                                name={provider.name}
+                                size={24}
+                                className="me-1.5"
+                              />
                               {provider.name}
                               <ArrowUpRight
                                 className="size-3.5 text-nd-mid-em-text"
@@ -861,13 +912,20 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                             className={`group/visit inline-flex max-w-full flex-col items-start ${focus}`}
                           >
                             <span className="inline-flex items-center gap-2 text-white decoration-1 underline-offset-[6px] group-hover/visit:underline">
+                              <ProviderMark
+                                mark={logos[provider.id]}
+                                name={provider.name}
+                                size={32}
+                                className="me-1"
+                              />
                               {provider.name}
                               <ArrowUpRight
                                 className="size-[18px] shrink-0 text-nd-mid-em-text group-hover/visit:text-white"
                                 aria-hidden="true"
                               />
                             </span>
-                            <span className="mt-2 max-w-full truncate font-brand-mono text-xs font-normal tracking-normal text-nd-mid-em-text">
+                            {/* Mark (32px) + its margin (4px) + row gap (8px) */}
+                            <span className="mt-2 max-w-full truncate ps-11 font-brand-mono text-xs font-normal tracking-normal text-nd-mid-em-text">
                               {rpcProviderHost(provider.url)}
                             </span>
                             <span className="sr-only">({copy.newTab})</span>
@@ -956,6 +1014,11 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                           rel="noopener noreferrer"
                           className={`inline-flex items-center gap-2 text-base text-white ${focus}`}
                         >
+                          <ProviderMark
+                            mark={logos[provider.id]}
+                            name={provider.name}
+                            size={24}
+                          />
                           {provider.name}
                           <ArrowUpRight className="size-4" aria-hidden="true" />
                           <span className="sr-only">({copy.newTab})</span>
@@ -1041,7 +1104,12 @@ export function RpcProviderDirectory({ copy }: { copy: RpcCopy }) {
                         scope="col"
                         className="text-start min-w-[150px] border-b border-e border-nd-border-light p-4 align-top last:border-e-0 md:min-w-[220px]"
                       >
-                        <span className="block text-lg font-medium">
+                        <span className="flex items-center gap-2 text-lg font-medium">
+                          <ProviderMark
+                            mark={logos[provider.id]}
+                            name={provider.name}
+                            size={24}
+                          />
                           {provider.name}
                         </span>
                         <span className="mt-1 block font-brand-mono text-xs font-normal text-nd-mid-em-text">
