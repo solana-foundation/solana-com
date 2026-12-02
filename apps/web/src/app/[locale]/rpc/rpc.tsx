@@ -13,7 +13,10 @@ import { CodeAlt } from "@boxicons/react/CodeAlt";
 import { Globe } from "@boxicons/react/Globe";
 import { Key } from "@boxicons/react/Key";
 import { Shield } from "@boxicons/react/Shield";
-import type { RpcFeatureGroup, RpcFeatureId } from "./provider-features";
+import type {
+  RpcFeatureGroup,
+  RpcFeatureId,
+} from "@workspace/ecosystem-data/rpc";
 import { RpcNetworkMap } from "./RpcNetworkMap";
 import { Jack } from "./Jack";
 import { RpcProviderDirectory } from "./RpcProviderDirectory";

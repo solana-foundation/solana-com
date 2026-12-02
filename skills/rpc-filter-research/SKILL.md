@@ -12,19 +12,23 @@ description: >-
 # RPC Filter Research
 
 Maintain `/rpc` with the same evidence discipline as the wallet research skill,
-using the RPC directory's own records and taxonomy. Research happens offline;
-publish reviewed facts in the checked-in directory rather than adding runtime
-enrichment. Creating or invoking this skill does not authorize provider account
-creation, purchases, outbound messages, or production endpoint changes.
+using the canonical records and taxonomy in `packages/ecosystem-data/src/rpc/`.
+Research happens offline; publish reviewed facts in the checked-in directory
+rather than adding runtime enrichment. Creating or invoking this skill does not
+authorize provider account creation, purchases, outbound messages, or production
+endpoint changes.
 
 ## Start from the local directory
 
-Read the root and web app `AGENTS.md`, then inspect:
+Read the root and web app `AGENTS.md` and the ecosystem-data package README,
+then inspect:
 
-- `apps/web/src/app/[locale]/rpc/providers.ts`: provider IDs, names,
-  human-facing URLs, and optional `/data` benchmark mappings.
-- `apps/web/src/app/[locale]/rpc/provider-features.ts`: nine filter IDs and the
-  per-provider `{ sourceUrl, checkedOn }` evidence ledger.
+- `packages/ecosystem-data/src/rpc/provider-data.ts`: canonical provider IDs,
+  names, human-facing URLs, optional company links, and per-feature
+  `{ sourceUrl, checkedOn }` evidence within each record.
+- `packages/ecosystem-data/src/rpc/taxonomy.ts`: stable filter IDs and groups.
+- `apps/web/src/app/[locale]/rpc/providers.ts`: app-only `/data` benchmark
+  mappings, directory composition, and latency helpers.
 - `packages/i18n/messages/web/en/common.json`: `rpc.directory.featureLabels`,
   `featureDefinitions`, and `featureNotes.<provider-id>.<feature-id>`.
 - `apps/web/CONTRIBUTING.md`, RPC providers section: listing criteria, including
@@ -34,17 +38,28 @@ Read the root and web app `AGENTS.md`, then inspect:
   removals, and conflicting claims. Treat it as historical context, not current
   proof of a capability.
 
-Build a baseline queue from every `RPC_PROVIDERS` entry, including providers
-with an empty feature map. For a full refresh, review every entry and run the
-discovery pass. For targeted work, review the requested providers and directly
-related renames, replacements, and product-family changes.
+Build a baseline queue from the canonical package, including providers with an
+empty feature map:
+
+```bash
+pnpm --filter @workspace/ecosystem-data rpc:research-queue
+pnpm --filter @workspace/ecosystem-data rpc:research-queue -- --id helius
+pnpm --filter @workspace/ecosystem-data rpc:research-queue -- --stale-before 2026-01-01
+```
+
+The stale filter includes providers with any older published claim or no
+published evidence. It does not treat the newest feature date as a provider-wide
+review date. Missing feature evidence is reported separately from staleness. For
+a full refresh, review every entry and run the discovery pass. For targeted
+work, review the requested providers and directly related renames, replacements,
+and product-family changes.
 
 Respect deliberate maintainer removals and holds documented in the repository.
 For example, the source audit records Syndica's removal after a report that it
 left the RPC business. Do not re-add a deliberately removed provider merely
 because old product pages still rank in search. Surface fresh contrary evidence
 for a maintainer decision. Do not invent an RPC exclusion file or reuse wallet
-exclusions; no RPC research-queue command currently exists.
+exclusions; maintainer decisions remain in the dated audit trail.
 
 ## Discover and qualify candidates
 
@@ -86,12 +101,13 @@ Keep a dated evidence matrix in working notes:
 | Provider ID | Field or filter | Product / network / plan | Existing value | Verdict | Source URL | Checked date | Proposed change and limits |
 | ----------- | --------------- | ------------------------ | -------------- | ------- | ---------- | ------------ | -------------------------- |
 
-Review `id`, `name`, `url`, any `dataProvider` mapping, and each published
-feature with its `sourceUrl`, `checkedOn`, and reader-facing note. For a full
-refresh or an “all filters” audit, cover all nine feature IDs for every
-provider, including currently absent tags. Assign `supported`, `unsupported`, or
-`uncertain` to each claim and track coverage as `verified_current`, `corrected`,
-`carried_forward`, or `unresolved`. Explain carry-forwards and access gaps.
+Review `id`, `name`, `url`, optional `companyId`, the app-owned `dataProvider`
+mapping, and each published feature with its `sourceUrl`, `checkedOn`, and
+reader-facing note. For a full refresh or an “all filters” audit, cover all nine
+feature IDs for every provider, including currently absent tags. Assign
+`supported`, `unsupported`, or `uncertain` to each claim and track coverage as
+`verified_current`, `corrected`, `carried_forward`, or `unresolved`. Explain
+carry-forwards and access gaps.
 
 Apply this attribution gate before publishing any feature:
 
@@ -153,11 +169,16 @@ model with no reviewed risk-disclosure field.
 
 ## Update the directory and preserve integration
 
-Edit records in `providers.ts` and affirmative evidence in
-`provider-features.ts`. Keep feature-map provider IDs aligned with the registry;
-remove orphaned evidence when removing an entry. An empty map is valid for an
-existing provider whose features remain unknown. Do not infer listing
-eligibility solely from having at least one verified filter.
+Edit the single provider record and its nested affirmative evidence in
+`packages/ecosystem-data/src/rpc/provider-data.ts`. Consumers import
+`@workspace/ecosystem-data/rpc`; do not create app-owned records or feature
+overrides. The package owns records, evidence, types, taxonomy, research queues,
+and validation; it does not own React components, query state, translations,
+latency metrics, or benchmark identity mappings. Set `companyId` only for an
+established canonical company; do not infer a company mapping from a name
+collision. An empty map is valid for an existing provider whose features remain
+unknown. Do not infer listing eligibility solely from having at least one
+verified filter.
 
 For each changed claim, synchronize its note under
 `rpc.directory.featureNotes.<provider-id>.<feature-id>` in the web message
@@ -168,8 +189,9 @@ before writing reader-facing English. Write original, concrete notes that retain
 product, plan, and network limits.
 
 Retain feature IDs used by `?f=` links unless a taxonomy change was requested.
-Labels and definitions live in the catalogs; `RPC_FEATURES` owns IDs and groups.
-Keep this skill's taxonomy reference synchronized when definitions change.
+Localized labels and definitions live in the catalogs; package-owned
+`RPC_FEATURES` owns IDs and groups. Keep this skill's taxonomy reference
+synchronized when definitions change.
 
 `RpcProviderDirectory.tsx` and `directory-state.ts` own search, filtering,
 comparison, view state, and rendering. Data refreshes should use those existing
@@ -193,7 +215,17 @@ older audit as if it were current.
 
 ## Validate and report
 
-For directory data, evidence, or integration changes, run:
+For canonical data or taxonomy changes, run:
+
+```bash
+pnpm --filter @workspace/ecosystem-data rpc:validate
+pnpm --filter @workspace/ecosystem-data rpc:research-queue -- --id helius
+pnpm --filter @workspace/ecosystem-data test
+pnpm --filter @workspace/ecosystem-data check-types
+pnpm --filter @workspace/ecosystem-data lint
+```
+
+Also verify the web consumer when package data or app integration changes:
 
 ```bash
 pnpm --filter solana-com exec vitest run src/__tests__/routes/rpc-directory.test.ts

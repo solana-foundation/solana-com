@@ -21,7 +21,7 @@ solana-com/
 │   ├── config-oxlint/       # Shared oxlint configs
 │   ├── config-typescript/   # Shared TypeScript configs
 │   ├── docs-examples/       # Tested cookbook source snippets
-│   ├── ecosystem-data/      # Shared company and wallet registry
+│   ├── ecosystem-data/      # Shared company, wallet, and RPC registry
 │   ├── fab-menu/            # Reusable Solana property menu
 │   ├── i18n/                # Shared i18n utilities (next-intl)
 │   ├── security-headers/    # Baseline HTTP headers for all apps
@@ -52,8 +52,8 @@ Shared packages worth checking early:
   `next.config.ts`
 - `packages/ui-chrome` for shared header/footer and cross-app link behavior
 - `packages/i18n` for locale config and message loading
-- `packages/ecosystem-data` for canonical company data, wallet records, and
-  logos
+- `packages/ecosystem-data` for canonical company data, wallet records, RPC
+  providers, and logos
 
 ## Setup
 

@@ -1,18 +1,10 @@
-/** Source audits: docs/research/eco-859-rpc-directory.md and skills/rpc-filter-research/references/audits/2026-12-03.md. Unknown offerings are deliberately omitted. */
 import {
-  RPC_PROVIDER_FEATURES,
-  type RpcFeatureEvidence,
-  type RpcFeatureId,
-} from "./provider-features";
+  RPC_PROVIDERS as rpcProviders,
+  type RpcProvider as RpcProviderRecord,
+} from "@workspace/ecosystem-data/rpc";
 
-export type RpcProvider = {
-  id: string;
-  name: string;
-  url: string;
-  /** The provider's name on the /data RPC tab, when it's one of the benchmarked endpoints. */
-  dataProvider?: string;
-  features: Partial<Record<RpcFeatureId, RpcFeatureEvidence>>;
-};
+/** Web directory entry with its optional /data benchmark identity. */
+export type RpcProvider = RpcProviderRecord & { dataProvider?: string };
 
 /**
  * Directory ids mapped to the provider names the /data RPC tab accepts in
@@ -62,57 +54,10 @@ export function latestRpcLatency(rows: readonly RpcLatencyRow[]) {
     dataProvider ? latest.get(latencyKey(dataProvider))?.value : undefined;
 }
 
-export const RPC_PROVIDERS: readonly RpcProvider[] = [
-  { id: "alchemy", name: "Alchemy", url: "https://www.alchemy.com/solana" },
-  { id: "ankr", name: "Ankr", url: "https://www.ankr.com/rpc/solana/" },
-  {
-    id: "blockdaemon",
-    name: "Blockdaemon",
-    url: "https://www.blockdaemon.com/networks",
-  },
-  { id: "chainflow", name: "Chainflow", url: "https://chainflow.io/tools/" },
-  {
-    id: "chainstack",
-    name: "Chainstack",
-    url: "https://chainstack.com/build-better-with-solana/",
-  },
-  {
-    id: "digital-energy",
-    name: "Digital Energy",
-    url: "https://rpc-landing.digital-energy.io/",
-  },
-  { id: "fluxrpc", name: "FluxRPC", url: "https://fluxrpc.com/" },
-  { id: "getblock", name: "GetBlock", url: "https://getblock.io/nodes/sol/" },
-  {
-    id: "helius",
-    name: "Helius",
-    url: "https://www.helius.dev/solana-rpc-nodes",
-  },
-  {
-    id: "nownodes",
-    name: "NOWNodes",
-    url: "https://nownodes.io/nodes/solana-sol",
-  },
-  { id: "orbitflare", name: "OrbitFlare", url: "https://orbitflare.com/" },
-  {
-    id: "quicknode",
-    name: "Quicknode",
-    url: "https://www.quicknode.com/chains/solana",
-  },
-  {
-    id: "solana-vibe-station",
-    name: "Solana Vibe Station",
-    url: "https://solanavibestation.com/",
-  },
-  {
-    id: "triton-rpc-pool",
-    name: "Triton / RPC Pool",
-    url: "https://triton.one/",
-  },
-]
+/** App-owned composition; provider identity and evidence come from the shared registry. */
+export const RPC_PROVIDERS: readonly RpcProvider[] = rpcProviders
   .map((provider) => ({
-    dataProvider: RPC_DATA_PROVIDERS[provider.id],
     ...provider,
-    features: RPC_PROVIDER_FEATURES[provider.id] ?? {},
+    dataProvider: RPC_DATA_PROVIDERS[provider.id],
   }))
   .sort((a, b) => a.name.localeCompare(b.name));

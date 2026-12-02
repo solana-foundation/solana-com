@@ -1,14 +1,16 @@
 # RPC Filter Taxonomy
 
-Use with `apps/web/src/app/[locale]/rpc/provider-features.ts` and
+Use with `packages/ecosystem-data/src/rpc/taxonomy.ts` and
 `rpc.directory.featureLabels` / `featureDefinitions` in
 `packages/i18n/messages/web/en/common.json`. Those files define the live keys,
 groups, and reader-facing meanings. Recheck them before using this reference;
 keep this document synchronized when the taxonomy changes.
 
-Each affirmative entry is `{ sourceUrl, checkedOn }`. Missing evidence means
-unknown; it does not mean unsupported. Record negative or uncertain research
-verdicts in the audit, not as invented boolean fields in the registry.
+Canonical records and their nested evidence live in
+`packages/ecosystem-data/src/rpc/provider-data.ts`. Each affirmative entry is
+`{ sourceUrl, checkedOn }`. Missing evidence means unknown; it does not mean
+unsupported. Record negative or uncertain research verdicts in the audit, not as
+invented boolean fields in the registry.
 
 | ID          | Group       | Meaning and qualifying evidence                                                                                                                 | Insufficient evidence                                                                                                 |
 | ----------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |

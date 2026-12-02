@@ -15,7 +15,7 @@ import {
   RPC_FEATURES,
   type RpcFeatureGroup,
   type RpcFeatureId,
-} from "./provider-features";
+} from "@workspace/ecosystem-data/rpc";
 import {
   latestRpcLatency,
   RPC_LATENCY_URL,
