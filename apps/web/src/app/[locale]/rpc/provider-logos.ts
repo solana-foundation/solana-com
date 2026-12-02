@@ -72,20 +72,26 @@ const isHttpUrl = (value: string) => {
 const sameUrl = (a: string, b: string) =>
   a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
 
-/** Resolved on the server with the logos; skips links that repeat the card's own URL. */
+/**
+ * Resolved on the server with the logos. The website icon always carries the
+ * card's own URL (cards no longer print it as text); other channels that
+ * repeat that URL are skipped.
+ */
 export function getRpcProviderLinks(): RpcProviderLinks {
   const links: Record<string, RpcProviderLink[]> = {};
   for (const provider of RPC_PROVIDERS) {
-    if (!provider.companyId) continue;
-    const profile = getCompany(provider.companyId)?.profile;
+    const profile = provider.companyId
+      ? getCompany(provider.companyId)?.profile
+      : undefined;
     const channels: Partial<Record<RpcProviderLinkKind, string>> = {
-      website: profile?.links?.website,
       docs: profile?.links?.docs,
       ...profile?.socials,
+      website: provider.url,
     };
     const list = RPC_PROVIDER_LINK_KINDS.flatMap((kind) => {
       const href = channels[kind];
-      if (!href || !isHttpUrl(href) || sameUrl(href, provider.url)) return [];
+      if (!href || !isHttpUrl(href)) return [];
+      if (kind !== "website" && sameUrl(href, provider.url)) return [];
       return [{ kind, href }];
     });
     if (list.length) links[provider.id] = list;

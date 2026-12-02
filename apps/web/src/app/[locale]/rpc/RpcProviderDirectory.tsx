@@ -39,7 +39,6 @@ import {
   parseRpcQuery,
   parseRpcView,
   rpcFeatureDiffers,
-  rpcProviderHost,
   searchRpcProviders,
   type RpcView,
 } from "./directory-state";
@@ -981,7 +980,7 @@ export function RpcProviderDirectory({
                             href={provider.url}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className={`group/visit inline-flex max-w-full flex-col items-start ${focus}`}
+                            className={`group/visit inline-flex max-w-full items-center ${focus}`}
                           >
                             <span className="inline-flex items-center gap-2 text-white decoration-1 underline-offset-[6px] group-hover/visit:underline">
                               <ProviderMark
@@ -996,14 +995,10 @@ export function RpcProviderDirectory({
                                 aria-hidden="true"
                               />
                             </span>
-                            {/* Mark (32px) + its margin (4px) + row gap (8px) */}
-                            <span className="mt-2 max-w-full truncate ps-11 font-brand-mono text-xs font-normal tracking-normal text-nd-mid-em-text">
-                              {rpcProviderHost(provider.url)}
-                            </span>
                             <span className="sr-only">({copy.newTab})</span>
                           </a>
                         </h3>
-                        {/* 36px + the icon's 7px inset puts glyphs on the 44px name/host line.
+                        {/* 36px + the icon's 7px inset puts glyphs on the 44px name line.
                             `!` beats the legacy ul padding reset. */}
                         <ProviderLinks
                           provider={provider}
