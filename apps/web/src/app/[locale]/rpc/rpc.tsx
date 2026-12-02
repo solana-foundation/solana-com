@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { useLocale } from "next-intl";
+import { ArrowDown } from "@boxicons/react/ArrowDown";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import { Broadcast } from "@boxicons/react/Broadcast";
 import { Check } from "@boxicons/react/Check";
@@ -284,6 +285,7 @@ export function RpcPage({
     production: copy.pathProduction,
   };
   const selected = pathDetails[path];
+  const SelectedArrow = selected.href.startsWith("#") ? ArrowDown : ArrowRight;
 
   return (
     <main className="bg-nd-bg font-brand text-nd-high-em-text [&_:where(h1,h2,h3,h4,p,ul,ol,dl,dd)]:mb-0 [&_:where(ul,ol)]:pl-0">
@@ -314,7 +316,7 @@ export function RpcPage({
                     variant="cta"
                     showLeftIcon
                     leftIcon={
-                      <ArrowRight className="size-4" aria-hidden="true" />
+                      <SelectedArrow className="size-4" aria-hidden="true" />
                     }
                     className={focus}
                   >
@@ -460,7 +462,7 @@ export function RpcPage({
                     className={`mt-6 inline-flex items-center gap-2 text-base font-medium text-white underline decoration-white/40 underline-offset-[6px] hover:decoration-white ${focus}`}
                   >
                     {selected.action}
-                    <ArrowRight className="size-4" aria-hidden="true" />
+                    <SelectedArrow className="size-4" aria-hidden="true" />
                   </a>
                 </div>
                 <div className="grid content-start gap-8 sm:grid-cols-2">
