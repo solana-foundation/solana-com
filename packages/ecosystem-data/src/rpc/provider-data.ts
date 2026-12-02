@@ -103,6 +103,29 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     companyId: "blockdaemon",
   },
   {
+    id: "carbium",
+    name: "Carbium",
+    url: "https://carbium.sh/",
+    features: {
+      websocket: {
+        sourceUrl: "https://carbium.sh/docs/websocket",
+        checkedOn: "2026-12-03",
+      },
+      grpc: {
+        sourceUrl: "https://carbium.sh/docs/stream",
+        checkedOn: "2026-12-03",
+      },
+      history: {
+        sourceUrl: "https://carbium.sh/docs/migrate",
+        checkedOn: "2026-12-03",
+      },
+      enhanced: {
+        sourceUrl: "https://carbium.sh/docs/das",
+        checkedOn: "2026-12-03",
+      },
+    },
+  },
+  {
     id: "chainflow",
     name: "Chainflow",
     url: "https://chainflow.io/tools/",
