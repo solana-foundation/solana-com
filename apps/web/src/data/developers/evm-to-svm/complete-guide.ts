@@ -1,137 +1,330 @@
-export const META = {
-  seoImage: "",
-} as const;
+import type { GuideSection } from "@/app/[locale]/developers/migrate-to-solana/components/migration-guide-blocks";
 
-export const IMAGE_ASSETS = {
-  toc: {
-    src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Ff1d4c0384bf94fd4bd51807305310e9e.png",
-    width: 1314,
-    height: 1500,
-    sizes: "(max-width: 998px) 47vw, 43vw",
-    fit: "contain",
-    alt: "Table of contents for EVM to Solana developer guide",
-  },
-  accountModel: {
-    src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fc213f02517a64dfbadfb56e05c51128c.png",
-    width: 1200,
-    height: 675,
-    sizes: "(max-width: 638px) 95vw, (max-width: 998px) 96vw, 87vw",
-    fit: "cover",
-    alt: "Diagram comparing EVM and Solana account model",
-  },
-  tokenProgram: {
-    src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2F67649c6ad3464fa1b07b3bdabce52c8c.png",
-    width: 1200,
-    height: 675,
-    sizes: "(max-width: 638px) 95vw, (max-width: 998px) 96vw, 87vw",
-    fit: "cover",
-    alt: "Solana Token Program architecture diagram",
-  },
-  upgradeFlow: {
-    src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2F169d65c59d4443ff9229e76bbcf69697.png",
-    width: 277,
-    height: 59,
-    sizes: "(max-width: 638px) 63vw, (max-width: 998px) 41vw, 29vw",
-    fit: "contain",
-    alt: "Solana program upgrade flow diagram",
-  },
-  playgroundInit: {
-    src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2F0ca7cec6395f41a6b6f8314fd3c3c1e9.png",
-    width: 724,
-    height: 650,
-    sizes: "(max-width: 638px) 79vw, (max-width: 998px) 51vw, 36vw",
-    fit: "contain",
-    alt: "Solana Playground initialization screenshot",
-  },
-  playgroundLogs: {
-    src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2F7f382a94721e484aa57ae08c2f4391b9.png",
-    width: 1210,
-    height: 416,
-    sizes: "(max-width: 638px) 95vw, (max-width: 998px) 71vw, 50vw",
-    fit: "contain",
-    alt: "Solana Playground console logs output",
-  },
-  playgroundVote: {
-    src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2F914ca3ebc38945be808993711af801e6.png",
-    width: 1212,
-    height: 344,
-    sizes: "(max-width: 638px) 95vw, (max-width: 998px) 71vw, 50vw",
-    fit: "contain",
-    alt: "Solana Playground vote transaction example",
-  },
-  playgroundResults: {
-    src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2F4930bf05e3e9451b93bd895750065759.png",
-    width: 610,
-    height: 824,
-    sizes: "(max-width: 638px) 79vw, (max-width: 998px) 51vw, 36vw",
-    fit: "contain",
-    alt: "Solana Playground execution results",
-  },
-} as const;
+const MIGRATE = "/developers/migrate-to-solana";
 
-export const NAV_BUTTONS = [
-  {
-    label: "",
-    hierarchy: "outline",
-    size: "md",
-    iconSize: "md",
-    startIcon: "none",
-    endIcon: "none",
-    url: "/developers/migrate-to-solana/ethereum",
-  },
+export const NEXT_GUIDE_URL = `${MIGRATE}/erc-standards`;
+
+export const RESOURCE_CARD_URLS = [
+  "/developers/docs/quickstart",
+  "/developers/docs/core",
+  "https://youtu.be/0P8JeL3TURU?feature=shared",
+  "/developers",
 ] as const;
 
-export const RESOURCE_CARD_DECK = {
-  numCols: 3,
-  featured: true,
-  cards: [
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
+const SOLIDITY_COUNTER = `contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}`;
+
+const ANCHOR_COUNTER = `#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}`;
+
+const SOLIDITY_MAPPING = `mapping(address => uint256) public balances;`;
+
+const ANCHOR_PDA = `#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,`;
+
+const SOLIDITY_VOTING = `contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}`;
+
+const VOTING_INSTRUCTIONS = `#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}`;
+
+const VOTING_ACCOUNT = `#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}`;
+
+const VOTING_PDA = `#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}`;
+
+const VOTING_OWNER_CHECK = `const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}`;
+
+// Copy lives in the i18n catalog under
+// `developers-evm-to-svm-complete-guide.sections.<id>.<key>`.
+export const COMPLETE_GUIDE_SECTIONS: readonly GuideSection[] = [
+  {
+    id: "at-a-glance",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "table", key: "map" },
+    ],
+  },
+  {
+    id: "mental-model",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "accountModel", key: "model" },
+      { type: "prose", key: "counter" },
+      {
+        type: "codeCompare",
+        key: "counterCode",
+        samples: [
+          { language: "solidity", code: SOLIDITY_COUNTER },
+          { language: "rust", code: ANCHOR_COUNTER },
+        ],
       },
-      callToAction: {
-        url: "/docs/intro/quick-start",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
+      { type: "prose", key: "reuse" },
+      { type: "fanout", key: "tokenProgram" },
+      { type: "code", language: "bash", code: "spl-token create-token" },
+    ],
+  },
+  // Section ids from here to "programs" are redirect targets for the old
+  // accounts and smart-contracts guides.
+  {
+    id: "accounts",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "compare", key: "ethereumTypes" },
+      { type: "table", key: "ethereumFields" },
+      { type: "prose", key: "solana" },
+      { type: "table", key: "solanaFields" },
+      { type: "prose", key: "rules" },
+      { type: "prose", key: "fieldMapIntro" },
+      { type: "table", key: "fieldMap" },
+      { type: "prose", key: "abstraction" },
+      {
+        type: "cards",
+        key: "abstractionCards",
+        urls: [
+          "/developers/docs/core/fees/fee-sponsorship",
+          "/developers/docs/core/transactions",
+          "/developers/docs/core/pda",
+        ],
       },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
+      { type: "callout", key: "abstractionLimit" },
+    ],
+  },
+  {
+    id: "programs",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "flow", key: "execution" },
+      { type: "prose", key: "properties" },
+      { type: "prose", key: "native" },
+      { type: "prose", key: "writing" },
+      { type: "table", key: "layout" },
+      { type: "prose", key: "deploying" },
+      { type: "table", key: "clusters" },
+      {
+        type: "code",
+        language: "bash",
+        code: "solana program deploy <PROGRAM_FILEPATH>",
       },
-      callToAction: {
-        url: "https://solana.com/developers/courses",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
+      { type: "prose", key: "upgrading" },
+      {
+        type: "code",
+        language: "bash",
+        code: "solana program set-upgrade-authority <PROGRAM_ADDRESS> --final",
       },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
+    ],
+  },
+  {
+    id: "transactions",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "transaction", key: "anatomy" },
+      { type: "compare", key: "differences" },
+      { type: "prose", key: "lifecycle" },
+      { type: "flow", key: "lifecycleFlow" },
+      { type: "callout", key: "commitment" },
+      { type: "prose", key: "cpi" },
+    ],
+  },
+  {
+    id: "fees",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "stats", key: "parts" },
+      { type: "prose", key: "localMarkets" },
+    ],
+  },
+  {
+    id: "limits",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "stats", key: "caps" },
+      { type: "prose", key: "reentrancy" },
+    ],
+  },
+  {
+    id: "tooling",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "table", key: "tools" },
+      { type: "prose", key: "languages" },
+      { type: "table", key: "sdks" },
+      { type: "prose", key: "source" },
+    ],
+  },
+  {
+    id: "patterns",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "patterns", key: "map" },
+      { type: "prose", key: "pda" },
+      {
+        type: "codeCompare",
+        key: "pdaCode",
+        samples: [
+          { language: "solidity", code: SOLIDITY_MAPPING },
+          { language: "rust", code: ANCHOR_PDA },
+        ],
       },
-      callToAction: {
-        url: "https://youtu.be/0P8JeL3TURU?feature=shared",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
+    ],
+  },
+  {
+    id: "port-a-contract",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "code", language: "solidity", code: SOLIDITY_VOTING },
+      {
+        type: "steps",
+        key: "steps",
+        code: {
+          0: { language: "rust", code: VOTING_INSTRUCTIONS },
+          1: { language: "rust", code: VOTING_ACCOUNT },
+          2: { language: "rust", code: VOTING_PDA },
+          3: { language: "rust", code: VOTING_OWNER_CHECK },
+        },
       },
-    },
-    {
-      type: "image",
-      headingAs: "h3",
-      backgroundImage: {
-        src: "/src/img/landings/assets_2Fce0c7323a97a4d91bd0baa7490ec9139_2Fdfb1773873354d118d134beca2334288.png",
+      { type: "callout", key: "viewFunctions" },
+    ],
+  },
+  {
+    id: "security",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "checklist", key: "checks" },
+    ],
+  },
+  // The old consensus and client-differences guides redirect to these two.
+  {
+    id: "consensus",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "stats", key: "finality" },
+      { type: "prose", key: "ethereum" },
+      { type: "prose", key: "solana" },
+      { type: "flow", key: "votor" },
+      { type: "prose", key: "history" },
+      { type: "callout", key: "commitment" },
+      { type: "table", key: "comparison" },
+    ],
+  },
+  {
+    id: "clients-and-nodes",
+    blocks: [
+      { type: "prose", key: "intro" },
+      { type: "compare", key: "clientModel" },
+      { type: "prose", key: "clients" },
+      { type: "table", key: "clientList" },
+      { type: "prose", key: "nodes" },
+      { type: "table", key: "nodeTypes" },
+      { type: "prose", key: "rpc" },
+    ],
+  },
+  {
+    id: "next-steps",
+    blocks: [
+      {
+        type: "cards",
+        key: "cards",
+        urls: [
+          `${MIGRATE}/erc-standards`,
+          `${MIGRATE}/erc20`,
+          "/developers/docs/quickstart",
+        ],
       },
-      callToAction: {
-        url: "/developers",
-        endIcon: "arrow-right",
-        hierarchy: "outline",
-      },
-    },
-  ],
-} as const;
+    ],
+  },
+];

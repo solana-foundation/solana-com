@@ -3,13 +3,15 @@
 import { useTranslations } from "next-intl";
 import { ArrowOutUpRightSquare as ExternalLink } from "@boxicons/react/ArrowOutUpRightSquare";
 import { ChevronRight } from "@boxicons/react/ChevronRight";
-import { PRIMARY_CARD_DECK } from "@/data/developers/evm-to-svm";
-import { MigrationDocsLayout } from "../components/migration-docs-layout";
+import {
+  MIGRATION_NAV,
+  MigrationDocsLayout,
+} from "../components/migration-docs-layout";
 
 const COURSE_URL = "https://rareskills.io/solana-tutorial";
 
 const RESOURCE_CARD_URLS = [
-  "https://solana.com/docs",
+  "https://solana.com/developers/docs",
   "https://solana.com/skills",
   "https://solana.com/developers/bootcamp",
   "/developers",
@@ -25,11 +27,13 @@ export function DevelopersChainMigrationEthereumPage() {
     url,
   }));
 
-  const guides = PRIMARY_CARD_DECK.cards.map((card, index) => ({
-    heading: t(`primaryCardDeck.cards.${index}.heading`),
-    body: t(`primaryCardDeck.cards.${index}.body`),
-    url: card.callToAction.url,
-  }));
+  const guides = MIGRATION_NAV[0].guides
+    .filter((guide) => !("isOverview" in guide))
+    .map((guide) => ({
+      heading: t(`docsLayout.guides.${guide.key}`),
+      body: t(`docsLayout.guideDescriptions.${guide.key}`),
+      url: guide.url,
+    }));
 
   return (
     <MigrationDocsLayout
