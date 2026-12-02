@@ -39,10 +39,9 @@ export async function About({ locale }: { locale: string }) {
             fill="bg-bldr-purple"
             className="chamfer flex min-h-[180px] p-6 text-black [--chamfer:48px] md:min-h-[230px] md:p-8 md:[--chamfer:72px]"
           >
-            <div className="max-w-[540px] space-y-[1em] text-[20px] leading-[1.05] tracking-[-0.03em] md:text-[24px]">
-              <p>{t("body.one")}</p>
-              <p>{t("body.two")}</p>
-            </div>
+            <p className="max-w-[540px] text-[20px] leading-[1.05] tracking-[-0.03em] md:text-[24px]">
+              {t("body.one")}
+            </p>
           </Build>
         </div>
 

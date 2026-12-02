@@ -34,6 +34,7 @@ const config: Config = {
         ink: "rgb(var(--bldr-fg) / <alpha-value>)",
         bldr: {
           purple: "#7745FF",
+          lilac: "#C9B5FF",
           orange: "#FF6A2B",
         },
       },
