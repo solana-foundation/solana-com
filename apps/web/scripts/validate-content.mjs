@@ -433,6 +433,7 @@ const metricUnits = new Set([
   "usd",
   "count",
   "ms",
+  "min",
   "percent",
   "sol",
   "bytes",

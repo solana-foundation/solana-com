@@ -54,13 +54,14 @@ const registryFiles = {
 };
 
 /**
- * usd ($1.5B), count (2.9M), ms (200ms), percent (value 37 → 37%), sol
+ * usd ($1.5B), count (2.9M), ms (200ms), min (1 min), percent (value 37 → 37%), sol
  * (0.009 SOL), bytes (4,096 bytes), wh (0.0083 Wh), kwh (7.3 GWh).
  */
 export type MetricUnit =
   | "usd"
   | "count"
   | "ms"
+  | "min"
   | "percent"
   | "sol"
   | "bytes"

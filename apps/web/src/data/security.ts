@@ -42,7 +42,7 @@ export const PROGRAMS: readonly { id: string; section: SectionId }[] = [
   { id: "sirn", section: "sirn" },
 ];
 
-/** Hero stats, in display order. "1 min" is copy (`sirn.stats.ack`). */
+/** Hero stats, in display order. */
 export const HERO_METRICS = [
   "security.stride-defi-tvl-share",
   "security.stride-top-11-assessed",
@@ -64,7 +64,10 @@ export const DETECTION_METRICS = [
   "security.ai-programs",
 ] as const;
 
-export const SIRN_METRICS = ["security.sirn-major-incidents"] as const;
+export const SIRN_METRICS = [
+  "security.sirn-minutes-to-acknowledge",
+  "security.sirn-major-incidents",
+] as const;
 
 export const SECURITY_METRICS = [
   ...HERO_METRICS,

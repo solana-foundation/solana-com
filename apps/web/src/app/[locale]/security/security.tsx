@@ -357,7 +357,7 @@ export function SecurityPage({
     t("detection.stats.fundsProtected"),
   );
   const acknowledge = {
-    value: t("sirn.stats.ack.value"),
+    value: metrics["security.sirn-minutes-to-acknowledge"].value,
     label: t("sirn.stats.ack.label"),
   };
 
