@@ -39,7 +39,10 @@ const EXPLORE_MENU = {
       { title: "RPC API", href: "/developers/docs/rpc" },
       { title: "Templates", href: "/developers/templates" },
       { title: "Developer Hub", href: "/developers" },
-      { title: "EVM to SVM", href: "/developers/migrate-to-solana/ethereum" },
+      {
+        title: "EVM to SVM",
+        href: "/developers/docs/migrate-to-solana/ethereum",
+      },
       { title: "Hackathons & Events", href: "/events" },
     ],
     business: [

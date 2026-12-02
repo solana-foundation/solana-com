@@ -3,6 +3,7 @@ import { Home as StartIcon } from "@boxicons/react/Home";
 import { CreditCard as PaymentsIcon } from "@boxicons/react/CreditCard";
 import { Layers as AssetsIcon } from "@boxicons/react/Layers";
 import { TrendingUp as MarketsIcon } from "@boxicons/react/TrendingUp";
+import { ArrowLeftRight as ChainMigrationIcon } from "@boxicons/react/ArrowLeftRight";
 import { Cube as ConceptsIcon } from "@boxicons/react/Cube";
 import { Grid as ResourcesIcon } from "@boxicons/react/Grid";
 import { Code as ApiIcon } from "@boxicons/react/Code";
@@ -53,8 +54,9 @@ type DocsTab = {
 
 /**
  * The docs tabs, in the order of the docs tab bar (apps/docs
- * content/navigation/en.json): Start here · Payments · Assets · Markets | How Solana
- * works · Resources · API · Video tutorials ↗ (right-aligned).
+ * content/navigation/en.json): Start here · Payments · Assets · Markets · Chain
+ * migration | How Solana works · Resources · API · Video tutorials ↗
+ * (right-aligned).
  */
 const DOCS_TABS: DocsTab[] = [
   {
@@ -72,6 +74,7 @@ const DOCS_TABS: DocsTab[] = [
       "/developers/docs/tokens",
       "/developers/docs/tokenization",
       "/developers/docs/defi",
+      "/developers/docs/migrate-to-solana",
       "/developers/docs/core",
       "/developers/docs/references",
       "/developers/docs/tools",
@@ -98,6 +101,11 @@ const DOCS_TABS: DocsTab[] = [
     label: "markets",
     to: "/developers/docs/defi",
     Icon: MarketsIcon,
+  },
+  {
+    label: "chainMigration",
+    to: "/developers/docs/migrate-to-solana",
+    Icon: ChainMigrationIcon,
     dividerAfter: true,
   },
   {
@@ -112,7 +120,6 @@ const DOCS_TABS: DocsTab[] = [
     Icon: ResourcesIcon,
     // Every developers/docs/tools page is under Resources > Tools.
     match: [
-      "/developers/docs/from-evm",
       "/developers/docs/quickstart",
       "/developers/docs/programs",
       "/developers/docs/frontend",

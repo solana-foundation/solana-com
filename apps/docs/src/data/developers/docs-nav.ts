@@ -22,6 +22,7 @@ export type DocsTabIcon =
   | "credit-card"
   | "layers"
   | "chart-line"
+  | "arrow-left-right"
   | "box"
   | "wrench"
   | "book"
@@ -90,9 +91,9 @@ const EN_TABS = (enNav.tabs as NavNode[])
 
 /**
  * Tabs after which the docs header draws a hairline divider (apps/docs
- * styles/theme.css section 5: after the 4th tab, Markets).
+ * styles/theme.css section 5: after the 5th tab, Migrate to Solana).
  */
-export const DOCS_TAB_DIVIDER_AFTER = 3;
+export const DOCS_TAB_DIVIDER_AFTER = 4;
 
 export function getDocsTabs(locale: string): DocsTab[] {
   return EN_TABS.map(({ english, ...tab }) => ({
