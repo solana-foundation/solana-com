@@ -1,7 +1,8 @@
 /**
  * Links, section ids, and registry keys for /security. Copy lives in the
  * `security` namespace of packages/i18n/messages/web/en/common.json, keyed by
- * the ids below. Figures come from src/data/metrics/security.json.
+ * the ids below. Program figures come from src/data/security-figures.json,
+ * which the program owner updates; src/data/metrics/security.json defines them.
  *
  * STRIDE participants are not announced yet: do not add names or logos here.
  * Vendor names and logos for the benefits are left out until they are approved.

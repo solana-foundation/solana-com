@@ -1,6 +1,6 @@
 "use client";
 
-import { useTranslations } from "next-intl";
+import { useFormatter, useTranslations } from "next-intl";
 import type { ElementType, ReactNode } from "react";
 import { ArrowDown } from "@boxicons/react/ArrowDown";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
@@ -296,10 +296,20 @@ function Note({ children }: { children: ReactNode }) {
 
 export function SecurityPage({
   metrics,
+  figuresAsOf,
 }: {
   metrics: Record<SecurityMetricKey, DisplayMetric>;
+  /** The day the program figures describe (YYYY-MM-DD). */
+  figuresAsOf: string;
 }) {
   const t = useTranslations("security");
+  const format = useFormatter();
+  // Month and year the program figures describe, e.g. "November 2026".
+  const date = format.dateTime(new Date(`${figuresAsOf}T00:00:00Z`), {
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
 
   const stat = (key: SecurityMetricKey, label: string) => ({
     value: metrics[key].value,
@@ -645,7 +655,7 @@ export function SecurityPage({
           />
 
           <div className="mt-6">
-            <Note>{t("detection.note")}</Note>
+            <Note>{t("detection.note", { date })}</Note>
           </div>
 
           <Steps
@@ -689,7 +699,7 @@ export function SecurityPage({
             ]}
           />
           <div className="mt-6">
-            <Note>{t("sirn.note")}</Note>
+            <Note>{t("sirn.note", { date })}</Note>
           </div>
 
           <h3 className="nd-heading-s !mt-12 md:!mt-20">
@@ -873,6 +883,7 @@ export function SecurityPage({
             {SOURCE_NOTES.map((id) => (
               <li key={id} className={`nd-body-xs ${muted}`}>
                 {t.rich(`sources.items.${id}`, {
+                  date,
                   announcement: (chunks) => (
                     <Link
                       href={LINKS.announcement}

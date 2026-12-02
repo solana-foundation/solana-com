@@ -132,6 +132,29 @@ review:
 It has no `source` and is left out of the Sources popover. Replace it with a
 sourced entry, or remove it from the page, when the note is resolved.
 
+## Figures the program owner updates
+
+The /security program figures change on the program's schedule, so their values
+live in `src/data/security-figures.json`, a values-only file the program owner
+edits:
+
+```json
+{
+  "asOf": "2026-11-30",
+  "stride": { "assessments": 56 }
+}
+```
+
+To update the page, change the numbers, set `asOf` to the day they describe, and
+open a pull request. Nothing else needs editing: the dates in the page's notes
+come from `asOf`.
+
+In `security.json` these entries have `"figure": "stride.assessments"` in place
+of `snapshot`, `verifiedAt`, and `reviewBy`. The value comes from that path, and
+the review deadline is 90 days after `asOf`, so validation fails when the
+figures have gone a quarter without an update. A new figure needs a value in the
+figures file and an entry that points at it.
+
 ## Numbers in prose
 
 `claims/prose.json` records numbers inside copy (for example "fees under a

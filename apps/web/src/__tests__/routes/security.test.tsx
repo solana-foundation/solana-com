@@ -64,12 +64,16 @@ describe("/security destinations", () => {
     ) as Record<SecurityMetricKey, DisplayMetric>;
     const { container } = render(
       <NextIntlClientProvider locale={defaultLocale} messages={messages}>
-        <SecurityPage metrics={metrics} />
+        <SecurityPage metrics={metrics} figuresAsOf="2026-11-30" />
       </NextIntlClientProvider>,
     );
 
     for (const id of SECTIONS)
       expect(container.querySelector(`section#${id}`)).not.toBeNull();
+
+    // Dated notes take their month from the figures file, not from copy.
+    expect(container.textContent).toContain("program data, November 2026");
+    expect(container.textContent).not.toContain("{date}");
 
     const fragments = [...container.querySelectorAll('a[href^="#"]')].map(
       (link) => link.getAttribute("href")!,
