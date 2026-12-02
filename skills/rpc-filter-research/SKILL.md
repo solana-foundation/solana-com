@@ -196,13 +196,13 @@ older audit as if it were current.
 For directory data, evidence, or integration changes, run:
 
 ```bash
-pnpm --filter solana-com test -- src/__tests__/routes/rpc-directory.test.ts
+pnpm --filter solana-com exec vitest run src/__tests__/routes/rpc-directory.test.ts
 pnpm --filter solana-com check-types
 pnpm --filter solana-com lint
 ```
 
 Run `src/__tests__/routes/rpc-directory-interactions.test.tsx` with the same
-test command when filtering, comparison, or rendering changes. Select relevant
+Vitest command when filtering, comparison, or rendering changes. Select relevant
 i18n checks when catalogs change. Report unavailable commands or unrelated
 baseline failures accurately. Skill-only edits need skill validation, not app
 tests.

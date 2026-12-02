@@ -1,4 +1,4 @@
-/** Source audit: docs/research/eco-859-rpc-directory.md. Unknown offerings are deliberately omitted. */
+/** Source audits: docs/research/eco-859-rpc-directory.md and skills/rpc-filter-research/references/audits/2026-12-03.md. Unknown offerings are deliberately omitted. */
 import {
   RPC_PROVIDER_FEATURES,
   type RpcFeatureEvidence,
@@ -70,7 +70,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     name: "Blockdaemon",
     url: "https://www.blockdaemon.com/networks",
   },
-  { id: "chainflow", name: "Chainflow", url: "https://chainflow.io/contact/" },
+  { id: "chainflow", name: "Chainflow", url: "https://chainflow.io/tools/" },
   {
     id: "chainstack",
     name: "Chainstack",

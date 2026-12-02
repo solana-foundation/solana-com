@@ -109,13 +109,27 @@ describe("RPC directory", () => {
   });
 
   it("flags comparison rows only where evidence differs", () => {
-    const byId = (...ids: string[]) =>
-      RPC_PROVIDERS.filter((provider) => ids.includes(provider.id));
-    expect(rpcFeatureDiffers(byId("helius", "chainflow"), "grpc")).toBe(true);
-    expect(rpcFeatureDiffers(byId("helius", "chainstack"), "websocket")).toBe(
-      false,
-    );
-    expect(rpcFeatureDiffers(byId("chainflow", "ankr"), "sla")).toBe(false);
+    const evidence = {
+      sourceUrl: "https://example.com/solana",
+      checkedOn: "2026-12-03",
+    };
+    const providers = [
+      {
+        id: "streaming",
+        name: "Streaming provider",
+        url: "https://example.com/streaming",
+        features: { websocket: evidence, grpc: evidence },
+      },
+      {
+        id: "pubsub",
+        name: "PubSub provider",
+        url: "https://example.com/pubsub",
+        features: { websocket: evidence },
+      },
+    ];
+    expect(rpcFeatureDiffers(providers, "grpc")).toBe(true);
+    expect(rpcFeatureDiffers(providers, "websocket")).toBe(false);
+    expect(rpcFeatureDiffers(providers, "sla")).toBe(false);
   });
 
   it("shows a bare host for each provider destination", () => {
