@@ -361,3 +361,42 @@ describe("protocol version clients", () => {
     });
   });
 });
+
+describe("protocol associations without overview articles", () => {
+  it("preserves client-only metadata and moves upgrades when content associations change", () => {
+    const releases = [
+      release({
+        slug: "first",
+        clients: [{ name: "Client A", version: "1", url: null }],
+      }),
+      release({
+        slug: "next",
+        clients: [{ name: "Client A", version: "", url: null }],
+      }),
+    ];
+    const before = groupUpgradesByRelease(
+      [upgrade({ release: "first" })],
+      releases,
+    );
+    expect(
+      before.find((group) => group.key === "first")?.upgrades,
+    ).toHaveLength(1);
+    expect(before.find((group) => group.key === "next")).toMatchObject({
+      overview: null,
+      upgrades: [],
+      clients: [{ name: "Client A", version: "", url: null }],
+    });
+
+    const after = groupUpgradesByRelease(
+      [upgrade({ release: "next" })],
+      releases,
+    );
+    expect(after.find((group) => group.key === "first")?.upgrades).toEqual([]);
+    expect(after.find((group) => group.key === "next")?.upgrades).toHaveLength(
+      1,
+    );
+    expect(
+      after.find((group) => group.key === "next")?.clients[0]?.version,
+    ).toBe("");
+  });
+});
