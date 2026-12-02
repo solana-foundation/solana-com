@@ -30,6 +30,7 @@ import { brave } from "./records/brave";
 import { bridge } from "./records/bridge";
 import { bydfi } from "./records/bydfi";
 import { byreal } from "./records/byreal";
+import { carbium } from "./records/carbium";
 import { chainflow } from "./records/chainflow";
 import { chainstack } from "./records/chainstack";
 import { checkout } from "./records/checkout";
@@ -203,6 +204,7 @@ export const companies = [
   bridge,
   bydfi,
   byreal,
+  carbium,
   chainflow,
   chainstack,
   checkout,

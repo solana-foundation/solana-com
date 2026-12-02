@@ -106,6 +106,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     id: "carbium",
     name: "Carbium",
     url: "https://carbium.sh/",
+    companyId: "carbium",
     features: {
       websocket: {
         sourceUrl: "https://carbium.sh/docs/websocket",
