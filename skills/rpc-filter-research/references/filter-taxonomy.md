@@ -1,5 +1,9 @@
 # RPC Filter Taxonomy
 
+For shareable definitions, evidence requirements, and correction requests, see
+[RPC directory claim criteria](../../../docs/rpc-directory-criteria.md). Keep
+that document aligned with this reference when definitions change.
+
 Use with `packages/ecosystem-data/src/rpc/taxonomy.ts` and
 `rpc.directory.featureLabels` / `featureDefinitions` in
 `packages/i18n/messages/web/en/common.json`. Those files define the live keys,

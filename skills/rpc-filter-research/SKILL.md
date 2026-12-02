@@ -100,6 +100,12 @@ not infer inactivity from missing search results or a blocked fetch.
 
 ## Verify fields and filter claims
 
+The contributor-facing
+[RPC directory claim criteria](../../docs/rpc-directory-criteria.md) explain the
+evidence requirements, all nine filters, and how to dispute a finding. Use that
+document when communicating criteria to providers and contributors; keep it
+aligned with this workflow and the taxonomy reference.
+
 Read [references/filter-taxonomy.md](references/filter-taxonomy.md) before
 mapping capabilities. Inspect current product pages, Solana-specific docs,
 supported-method and chain tables, pricing, plan details, service terms,
