@@ -1,5 +1,5 @@
 import { RpcPage, type RpcCopy } from "./rpc";
-import { getRpcProviderLogos } from "./provider-logos";
+import { getRpcProviderLinks, getRpcProviderLogos } from "./provider-logos";
 import { getIndexMetadata } from "@/app/metadata";
 import { getTranslations } from "next-intl/server";
 
@@ -15,6 +15,7 @@ export default async function Page({ params }: Props) {
       copy={t.raw("directory") as RpcCopy}
       locale={locale}
       logos={getRpcProviderLogos()}
+      links={getRpcProviderLinks()}
     />
   );
 }

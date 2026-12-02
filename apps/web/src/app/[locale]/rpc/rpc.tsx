@@ -21,7 +21,11 @@ import type {
 import { RpcNetworkMap } from "./RpcNetworkMap";
 import { Jack } from "./Jack";
 import { RpcProviderDirectory } from "./RpcProviderDirectory";
-import type { RpcProviderLogos } from "./provider-logos";
+import type {
+  RpcProviderLinkKind,
+  RpcProviderLinks,
+  RpcProviderLogos,
+} from "./provider-logos";
 import { Container } from "@/component-library/container";
 import { Button } from "@/component-library/button";
 import { Button as SharedButton } from "@workspace/ui/button";
@@ -156,6 +160,8 @@ export type RpcCopy = {
   tableCaption: string;
   providerColumn: string;
   featuresDocumented: string;
+  companyLinks: string;
+  linkLabels: Record<RpcProviderLinkKind, string>;
   removeFilter: string;
   matchesWithout: string;
   diffOnly: string;
@@ -208,10 +214,12 @@ export function RpcPage({
   copy,
   locale,
   logos,
+  links,
 }: {
   copy: RpcCopy;
   locale: string;
   logos: RpcProviderLogos;
+  links: RpcProviderLinks;
 }) {
   const [path, setPath] = useState<RpcPath>("production");
   const [copied, setCopied] = useState<EndpointId | null>(null);
@@ -622,7 +630,7 @@ export function RpcPage({
         </Container>
       </section>
 
-      <RpcProviderDirectory copy={copy} logos={logos} />
+      <RpcProviderDirectory copy={copy} logos={logos} links={links} />
 
       <section
         className="border-b border-nd-border-light"

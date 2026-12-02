@@ -1,4 +1,5 @@
 import {
+  getCompany,
   getCompanyLogos,
   resolveImportedAssetSrc,
   type CompanyLogoAsset,
@@ -35,4 +36,59 @@ export function getRpcProviderLogos(): RpcProviderLogos {
     };
   }
   return logos;
+}
+
+/** Company channels shown as icons on each provider card, in display order. */
+export const RPC_PROVIDER_LINK_KINDS = [
+  "website",
+  "docs",
+  "x",
+  "github",
+  "discord",
+  "telegram",
+  "linkedin",
+  "youtube",
+  "medium",
+] as const;
+
+export type RpcProviderLinkKind = (typeof RPC_PROVIDER_LINK_KINDS)[number];
+
+export type RpcProviderLink = { kind: RpcProviderLinkKind; href: string };
+
+/** Provider id → company links and socials from the shared registry. */
+export type RpcProviderLinks = Readonly<
+  Partial<Record<string, readonly RpcProviderLink[]>>
+>;
+
+const isHttpUrl = (value: string) => {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
+};
+
+const sameUrl = (a: string, b: string) =>
+  a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
+
+/** Resolved on the server with the logos; skips links that repeat the card's own URL. */
+export function getRpcProviderLinks(): RpcProviderLinks {
+  const links: Record<string, RpcProviderLink[]> = {};
+  for (const provider of RPC_PROVIDERS) {
+    if (!provider.companyId) continue;
+    const profile = getCompany(provider.companyId)?.profile;
+    const channels: Partial<Record<RpcProviderLinkKind, string>> = {
+      website: profile?.links?.website,
+      docs: profile?.links?.docs,
+      ...profile?.socials,
+    };
+    const list = RPC_PROVIDER_LINK_KINDS.flatMap((kind) => {
+      const href = channels[kind];
+      if (!href || !isHttpUrl(href) || sameUrl(href, provider.url)) return [];
+      return [{ kind, href }];
+    });
+    if (list.length) links[provider.id] = list;
+  }
+  return links;
 }

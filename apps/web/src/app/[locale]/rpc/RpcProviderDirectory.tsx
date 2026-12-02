@@ -1,7 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ComponentType } from "react";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
+import { BookOpen } from "@boxicons/react/BookOpen";
+import { Discord } from "@boxicons/react/Discord";
+import { Github } from "@boxicons/react/Github";
+import { Globe } from "@boxicons/react/Globe";
+import { Linkedin } from "@boxicons/react/Linkedin";
+import { Medium } from "@boxicons/react/Medium";
+import { Telegram } from "@boxicons/react/Telegram";
+import { TwitterX } from "@boxicons/react/TwitterX";
+import { Youtube } from "@boxicons/react/Youtube";
 import { Check } from "@boxicons/react/Check";
 import { Filter } from "@boxicons/react/Filter";
 import { Grid } from "@boxicons/react/Grid";
@@ -34,7 +43,13 @@ import {
   searchRpcProviders,
   type RpcView,
 } from "./directory-state";
-import type { RpcProviderLogos, RpcProviderMark } from "./provider-logos";
+import type {
+  RpcProviderLink,
+  RpcProviderLinkKind,
+  RpcProviderLinks,
+  RpcProviderLogos,
+  RpcProviderMark,
+} from "./provider-logos";
 import type { RpcCopy } from "./rpc";
 import useSWR from "swr";
 import { Button } from "@workspace/ui/button";
@@ -164,6 +179,61 @@ function ProviderMark({
   );
 }
 
+const linkIcons: Record<
+  RpcProviderLinkKind,
+  ComponentType<{ className?: string; "aria-hidden"?: boolean | "true" }>
+> = {
+  website: Globe,
+  docs: BookOpen,
+  x: TwitterX,
+  github: Github,
+  discord: Discord,
+  telegram: Telegram,
+  linkedin: Linkedin,
+  youtube: Youtube,
+  medium: Medium,
+};
+
+/** Company website and socials from the shared registry, as a quiet icon row. */
+function ProviderLinks({
+  provider,
+  links,
+  copy,
+  className = "",
+}: {
+  provider: RpcProvider;
+  links?: readonly RpcProviderLink[];
+  copy: RpcCopy;
+  className?: string;
+}) {
+  if (!links?.length) return null;
+  return (
+    <ul
+      aria-label={`${copy.companyLinks} ${provider.name}`}
+      className={`flex flex-wrap items-center gap-0.5 ${className}`}
+    >
+      {links.map(({ kind, href }) => {
+        const Icon = linkIcons[kind];
+        const label = copy.linkLabels[kind];
+        return (
+          <li key={kind}>
+            <a
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={label}
+              aria-label={`${label}, ${provider.name} (${copy.newTab})`}
+              className={`flex size-8 items-center justify-center rounded-md text-nd-mid-em-text transition-colors hover:bg-white/[0.06] hover:text-white ${focus}`}
+            >
+              <Icon className="size-[18px]" aria-hidden="true" />
+            </a>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function documentedCount(provider: RpcProvider) {
   return RPC_FEATURES.filter((feature) => provider.features[feature.id]).length;
 }
@@ -171,9 +241,11 @@ function documentedCount(provider: RpcProvider) {
 export function RpcProviderDirectory({
   copy,
   logos,
+  links = {},
 }: {
   copy: RpcCopy;
   logos: RpcProviderLogos;
+  links?: RpcProviderLinks;
 }) {
   const [providers, setProviders] = useState(RPC_PROVIDERS);
   const [query, setQuery] = useState("");
@@ -931,6 +1003,14 @@ export function RpcProviderDirectory({
                             <span className="sr-only">({copy.newTab})</span>
                           </a>
                         </h3>
+                        {/* 36px + the icon's 7px inset puts glyphs on the 44px name/host line.
+                            `!` beats the legacy ul padding reset. */}
+                        <ProviderLinks
+                          provider={provider}
+                          links={links[provider.id]}
+                          copy={copy}
+                          className="mt-2 !ps-9"
+                        />
                         <p className="mt-6 border-t border-nd-border-light pt-4 text-[13px] text-nd-mid-em-text">
                           <span className="text-white">{cited.length}</span>{" "}
                           {copy.featuresDocumented}
