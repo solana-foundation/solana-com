@@ -1,14 +1,41 @@
 "use client";
 
-import type { ReactNode } from "react";
 import { useTranslations } from "next-intl";
+import type { ElementType, ReactNode } from "react";
+import { ArrowDown } from "@boxicons/react/ArrowDown";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
+import { BadgeCheck } from "@boxicons/react/BadgeCheck";
+import { BarChart } from "@boxicons/react/BarChart";
+import { BookOpen } from "@boxicons/react/BookOpen";
+import { Bug } from "@boxicons/react/Bug";
+import { Building } from "@boxicons/react/Building";
+import { ChartTrend } from "@boxicons/react/ChartTrend";
+import { Checklist } from "@boxicons/react/Checklist";
+import { CheckShield } from "@boxicons/react/CheckShield";
+import { ClipboardCheck } from "@boxicons/react/ClipboardCheck";
+import { ClipboardDetail } from "@boxicons/react/ClipboardDetail";
+import { Code } from "@boxicons/react/Code";
+import { FileCode } from "@boxicons/react/FileCode";
+import { Group } from "@boxicons/react/Group";
+import { Layers } from "@boxicons/react/Layers";
+import { LockKeyhole } from "@boxicons/react/LockKeyhole";
+import { Radar } from "@boxicons/react/Radar";
+import { ScanSearch } from "@boxicons/react/ScanSearch";
+import { Server } from "@boxicons/react/Server";
+import { Sigma } from "@boxicons/react/Sigma";
+import { Siren } from "@boxicons/react/Siren";
+import { Spanner } from "@boxicons/react/Spanner";
+import { Sparkles } from "@boxicons/react/Sparkles";
+import { Badge } from "@/component-library/badge";
 import { Button } from "@/component-library/button";
 import { Container } from "@/component-library/container";
 import { Divider } from "@/component-library/divider";
 import { SelectionColor } from "@/component-library/selection-color";
-import { StatsGrid } from "@/component-library/stats-grid";
+import {
+  MetricSourcesFootnote,
+  type MetricSourceNoteProps,
+} from "@/component-library/metric-source-note";
 import { cn } from "@/app/components/utils";
 import Link from "@/utils/Link";
 import {
@@ -21,19 +48,64 @@ import {
   SECTIONS,
   SOURCE_NOTES,
   STRIDE_STEPS,
+  type SectionId,
   type SecurityMetricKey,
 } from "@/data/security";
 import type { DisplayMetric } from "@/lib/metrics/present";
 
+type Icon = ElementType<{ className?: string; "aria-hidden"?: boolean }>;
+
+const PROGRAM_ICONS: Record<SectionId, Icon> = {
+  programs: Layers,
+  stride: BarChart,
+  bedrock: Layers,
+  detection: ScanSearch,
+  sirn: Siren,
+  network: Group,
+  benefits: BadgeCheck,
+};
+const STRIDE_STEP_ICONS: Record<(typeof STRIDE_STEPS)[number], Icon> = {
+  selfAssess: ClipboardDetail,
+  verify: ClipboardCheck,
+  baseline: ChartTrend,
+  support: BadgeCheck,
+};
+const DETECTION_STEP_ICONS: Record<(typeof DETECTION_STEPS)[number], Icon> = {
+  find: ScanSearch,
+  disclose: LockKeyhole,
+  fix: Spanner,
+  verify: CheckShield,
+};
+const BEDROCK_ICONS: Record<(typeof BEDROCK_ITEMS)[number], Icon> = {
+  guidance: Checklist,
+  tools: Code,
+  guides: BookOpen,
+};
+const INCIDENT_ICONS: Record<(typeof INCIDENT_TYPES)[number], Icon> = {
+  smartContract: FileCode,
+  infrastructure: Server,
+  physical: Building,
+};
+const BENEFIT_ICONS: Record<(typeof BENEFITS)[number], Icon> = {
+  formalVerification: Sigma,
+  threatMonitoring: Radar,
+  fuzzing: Bug,
+  aiScanning: Sparkles,
+};
+
 const sectionSpacing = "py-16 md:py-24 xl:py-32";
 const anchorOffset = "scroll-mt-24";
-const eyebrow =
-  "m-0 font-brand-mono text-xs uppercase tracking-[0.2em] text-nd-highlight-lavendar";
 const muted = "text-nd-mid-em-text";
-const card = "rounded-2xl border border-nd-border-light bg-white/[0.03]";
+// Filled tiles in a tight grid, as on the homepage community section.
+const tile = "rounded-xl bg-nd-border-light";
+const tileGrid = "m-0 grid list-none gap-1 p-0";
+const tileIcon = "block !size-6 text-nd-highlight-green md:!size-8";
+// The homepage's lavender-to-green hairline.
+const rule =
+  "relative before:absolute before:left-0 before:top-0 before:h-full before:w-px before:bg-gradient-to-b before:from-[#D884F0] before:to-[#44EBA6]";
 const focusRing =
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white";
-const textLink = `group inline-flex items-center gap-1 rounded-sm !text-white no-underline transition-colors hover:!text-nd-highlight-green motion-reduce:transition-none ${focusRing}`;
+const textLink = `group inline-flex items-center gap-1.5 rounded-sm font-medium !text-white no-underline transition-colors hover:!text-nd-highlight-green motion-reduce:transition-none ${focusRing}`;
 // The shared Button keeps its label on one line; long labels wrap on phones.
 const button = `max-w-full max-md:!h-auto max-md:min-h-12 max-md:py-2 max-md:[&>span:first-child]:whitespace-normal ${focusRing}`;
 
@@ -51,7 +123,7 @@ function TextLink({
   className?: string;
 }) {
   const external = /^https?:\/\//.test(href);
-  const Icon = external ? ArrowUpRight : ArrowRight;
+  const Arrow = external ? ArrowUpRight : ArrowRight;
   return (
     <a
       href={href}
@@ -59,35 +131,69 @@ function TextLink({
       {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
     >
       {children}
-      <Icon aria-hidden className="!size-4 shrink-0 text-nd-highlight-green" />
+      <Arrow aria-hidden className="!size-5 shrink-0 text-nd-highlight-green" />
     </a>
+  );
+}
+
+/** A full-width link row: label on the left, arrow on the right. */
+function LinkRows({ links }: { links: { href: string; label: string }[] }) {
+  return (
+    <ul className="m-0 w-full list-none border-t border-nd-border-light p-0">
+      {links.map(({ href, label }) => (
+        <li key={href} className="border-b border-nd-border-light">
+          <TextLink
+            href={href}
+            className="nd-body-l flex min-h-14 w-full justify-between gap-4 py-3 focus-visible:outline-offset-0"
+          >
+            {label}
+          </TextLink>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Pill({ Icon, children }: { Icon: Icon; children: ReactNode }) {
+  return (
+    <Badge
+      LeftIcon={Icon}
+      title={children}
+      className="rounded-full pl-2.5 pr-1.5 [&>svg]:!size-4 [&>svg]:shrink-0 [&>svg]:text-nd-highlight-green"
+    />
+  );
+}
+
+function NewLabel({ children }: { children: ReactNode }) {
+  return (
+    <span className="nd-body-s font-medium text-nd-highlight-green">
+      {children}
+    </span>
   );
 }
 
 function SectionHeader({
   id,
-  eyebrowText,
-  badge,
+  label,
+  Icon,
+  newLabel,
   title,
   body,
 }: {
   id: string;
-  eyebrowText?: string;
-  badge?: string;
+  label?: string;
+  Icon?: Icon;
+  newLabel?: string;
   title: ReactNode;
   body?: ReactNode;
 }) {
   return (
     <header className="max-w-3xl">
-      {eyebrowText && (
-        <p className={`${eyebrow} mb-4 flex items-center gap-3`}>
-          {eyebrowText}
-          {badge && (
-            <span className="rounded-full bg-nd-highlight-green px-2.5 py-0.5 tracking-[0.12em] text-black">
-              {badge}
-            </span>
-          )}
-        </p>
+      {label && Icon && (
+        <div className="mb-5 flex items-center gap-3 md:mb-6">
+          <Pill Icon={Icon}>{label}</Pill>
+          {newLabel && <NewLabel>{newLabel}</NewLabel>}
+        </div>
       )}
       <h2 id={id} className="nd-heading-l">
         {title}
@@ -97,35 +203,86 @@ function SectionHeader({
   );
 }
 
-/** A numbered list of short steps: "01 Title. Body". */
+type Stat = {
+  value: ReactNode;
+  label: string;
+  source?: MetricSourceNoteProps;
+};
+
+/** Large light figures over quiet labels, each under a hairline. */
+function Stats({ items, className }: { items: Stat[]; className?: string }) {
+  const sources = items.flatMap(({ label, source }) =>
+    source ? [{ label, source }] : [],
+  );
+  return (
+    <div className={className}>
+      <ul
+        className={cn(
+          "m-0 grid list-none grid-cols-2 gap-x-5 gap-y-10 p-0 md:gap-x-8 xl:gap-x-10",
+          items.length === 3 ? "xl:grid-cols-3" : "xl:grid-cols-4",
+        )}
+      >
+        {items.map((item) => (
+          <li
+            key={item.label}
+            className="border-t border-nd-border-light pt-5 md:pt-7"
+          >
+            <p className="m-0 text-[40px] font-light leading-none tracking-[-0.04em] text-white md:text-[56px] xl:text-[72px]">
+              {item.value}
+            </p>
+            <p className={`nd-body-m !mt-3 max-w-[26ch] md:!mt-5 ${muted}`}>
+              {item.label}
+            </p>
+          </li>
+        ))}
+      </ul>
+      {sources.length > 0 && (
+        <MetricSourcesFootnote items={sources} className="mt-6" />
+      )}
+    </div>
+  );
+}
+
+/** Ordered steps, each led by an icon. */
 function Steps({
   title,
   items,
+  row,
   className,
 }: {
   title: string;
-  items: { title: string; body: string }[];
+  items: { title: string; body: string; Icon: Icon }[];
+  /** Lay the steps out side by side on wide screens. */
+  row?: boolean;
   className?: string;
 }) {
   return (
     <div className={className}>
       <h3 className="nd-heading-s">{title}</h3>
-      <ol className="m-0 mt-5 flex list-none flex-col p-0">
-        {items.map((item, index) => (
+      <ol
+        className={cn(
+          "m-0 mt-6 flex list-none flex-col p-0 md:mt-8",
+          row && "xl:grid xl:grid-cols-4 xl:gap-x-10",
+        )}
+      >
+        {items.map(({ title: stepTitle, body, Icon }) => (
           <li
-            key={item.title}
-            className="flex gap-4 border-t border-nd-border-light py-4 md:gap-6 md:py-5"
+            key={stepTitle}
+            className={cn(
+              "flex gap-4 border-t border-nd-border-light py-5 md:gap-6 md:py-6",
+              row && "xl:flex-col xl:gap-8 xl:pb-0 xl:pt-7",
+            )}
           >
-            <span
+            <Icon
               aria-hidden
-              className="pt-0.5 font-brand-mono text-xs text-nd-highlight-lavendar md:text-sm"
-            >
-              {String(index + 1).padStart(2, "0")}
-            </span>
-            <p className="nd-body-m m-0">
-              <strong className="font-medium text-white">{item.title}.</strong>{" "}
-              <span className={muted}>{item.body}</span>
-            </p>
+              className="mt-0.5 block !size-6 shrink-0 text-nd-highlight-green"
+            />
+            <div>
+              <p className="nd-body-l m-0 font-medium text-white">
+                {stepTitle}
+              </p>
+              <p className={`nd-body-m !mt-1 ${muted}`}>{body}</p>
+            </div>
           </li>
         ))}
       </ol>
@@ -170,8 +327,10 @@ export function SecurityPage({
           aria-hidden
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_70%_60%_at_90%_0%,rgba(202,159,245,0.22),transparent_60%),radial-gradient(ellipse_60%_50%_at_0%_100%,rgba(85,233,171,0.12),transparent_60%)]"
         />
-        <Container className="relative pb-0 pt-12 md:pt-24 xl:pt-[140px]">
-          <p className={`${eyebrow} mb-6`}>{t("hero.eyebrow")}</p>
+        <Container className="relative pb-12 pt-12 md:pb-20 md:pt-24 xl:pt-[140px]">
+          <p className={`nd-body-m m-0 mb-6 font-medium ${muted}`}>
+            {t("hero.eyebrow")}
+          </p>
           <h1 id="security-hero" className="nd-heading-2xl max-w-5xl">
             {t.rich("hero.title", { light })}
           </h1>
@@ -197,26 +356,21 @@ export function SecurityPage({
               {t("hero.secondaryCta")}
             </Button>
           </div>
-          <div className="!mt-10 max-w-2xl border-l-2 border-nd-highlight-green pl-4 md:!mt-14 md:pl-5">
+          <div className={`${rule} !mt-10 max-w-2xl pl-5 md:!mt-14 md:pl-6`}>
             <p className="nd-body-l m-0 font-medium text-white">
               {t("hero.open.title")}
             </p>
             <p className={`nd-body-m !mt-1 ${muted}`}>{t("hero.open.body")}</p>
           </div>
-          <div className="-mx-5 mt-12 md:-mx-8 md:mt-20 xl:mx-0 xl:mt-28">
-            <StatsGrid
-              className="xl:pb-10"
-              items={[
-                stat(
-                  "security.stride-defi-tvl-share",
-                  t("hero.stats.tvlShare"),
-                ),
-                stat("security.stride-top-11-assessed", t("hero.stats.top11")),
-                acknowledge,
-                fundsProtected,
-              ]}
-            />
-          </div>
+          <Stats
+            className="mt-14 md:mt-20 xl:mt-28"
+            items={[
+              stat("security.stride-defi-tvl-share", t("hero.stats.tvlShare")),
+              stat("security.stride-top-11-assessed", t("hero.stats.top11")),
+              acknowledge,
+              fundsProtected,
+            ]}
+          />
         </Container>
       </section>
 
@@ -224,16 +378,31 @@ export function SecurityPage({
         aria-label={t("nav.label")}
         className="border-b border-nd-border-light"
       >
-        <Container>
-          <ul className="m-0 flex list-none gap-x-6 gap-y-1 overflow-x-auto p-0 py-2 md:flex-wrap md:gap-x-8">
+        <Container className="flex items-center gap-4 py-3 md:gap-6 md:py-4">
+          <p
+            aria-hidden
+            className="nd-body-s m-0 shrink-0 font-medium text-white max-md:hidden"
+          >
+            {t("nav.title")}
+          </p>
+          <ul className="-mx-1 m-0 flex list-none gap-1 overflow-x-auto p-1 md:flex-wrap">
             {SECTIONS.map((id) => (
               <li key={id} className="shrink-0">
-                <a
-                  href={`#${id}`}
-                  className={`nd-body-s inline-flex min-h-11 items-center rounded-sm !text-nd-mid-em-text no-underline transition-colors hover:!text-white motion-reduce:transition-none ${focusRing}`}
+                <Button
+                  variant="secondary"
+                  size="m"
+                  to={`#${id}`}
+                  showRightIcon
+                  rightIcon={
+                    <ArrowDown
+                      aria-hidden
+                      className="block !size-4 opacity-60"
+                    />
+                  }
+                  className="max-md:!h-11 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
                 >
                   {t(`nav.${id}`)}
-                </a>
+                </Button>
               </li>
             ))}
           </ul>
@@ -251,29 +420,37 @@ export function SecurityPage({
             title={t.rich("programs.title", { light })}
             body={t("programs.subtitle")}
           />
-          <ol className="m-0 mt-10 grid list-none gap-4 p-0 md:mt-14 md:grid-cols-2 xl:grid-cols-4">
-            {PROGRAMS.map(({ id, section }, index) => (
-              <li key={id} className={`${card} flex flex-col gap-4 p-6 md:p-8`}>
-                <p className="m-0 flex items-center justify-between gap-3 font-brand-mono text-xs uppercase tracking-[0.14em] text-nd-highlight-green">
-                  <span>
-                    {String(index + 1).padStart(2, "0")} ·{" "}
-                    {t(`programs.items.${id}.step`)}
+          <ol
+            className={`${tileGrid} mt-10 md:mt-14 md:grid-cols-2 xl:grid-cols-4`}
+          >
+            {PROGRAMS.map(({ id, section }) => (
+              <li key={id}>
+                <a
+                  href={`#${section}`}
+                  className={`${tile} group flex h-full flex-col px-5 py-6 !text-inherit no-underline transition-colors hover:bg-nd-mid-em-text-alpha/20 motion-reduce:transition-none md:px-6 md:py-8 ${focusRing} focus-visible:outline-offset-2`}
+                >
+                  <div className="flex items-center gap-3">
+                    <Pill Icon={PROGRAM_ICONS[section]}>
+                      {t(`programs.items.${id}.step`)}
+                    </Pill>
+                    {id === "bedrock" && (
+                      <NewLabel>{t("programs.new")}</NewLabel>
+                    )}
+                  </div>
+                  <h3 className="nd-body-xl !mt-8 font-medium text-white md:!mt-12">
+                    {t(`programs.items.${id}.title`)}
+                  </h3>
+                  <p className={`nd-body-m !mt-2 grow ${muted}`}>
+                    {t(`programs.items.${id}.body`)}
+                  </p>
+                  <span className="nd-body-m !mt-8 inline-flex items-center gap-1.5 font-medium text-white group-hover:text-nd-highlight-green">
+                    {t(`programs.items.${id}.link`)}
+                    <ArrowRight
+                      aria-hidden
+                      className="!size-5 shrink-0 text-nd-highlight-green"
+                    />
                   </span>
-                  {id === "bedrock" && (
-                    <span className="rounded-full bg-nd-highlight-green px-2.5 py-0.5 tracking-[0.12em] text-black">
-                      {t("programs.new")}
-                    </span>
-                  )}
-                </p>
-                <h3 className="nd-heading-s">
-                  {t(`programs.items.${id}.title`)}
-                </h3>
-                <p className={`nd-body-s m-0 grow ${muted}`}>
-                  {t(`programs.items.${id}.body`)}
-                </p>
-                <TextLink href={`#${section}`} className="nd-body-s min-h-11">
-                  {t(`programs.items.${id}.link`)}
-                </TextLink>
+                </a>
               </li>
             ))}
           </ol>
@@ -291,50 +468,49 @@ export function SecurityPage({
           <div className="grid gap-10 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)] xl:items-end xl:gap-16">
             <SectionHeader
               id="security-stride"
-              eyebrowText={t("stride.eyebrow")}
+              label={t("stride.eyebrow")}
+              Icon={PROGRAM_ICONS.stride}
               title={t("stride.title")}
               body={t("stride.body")}
             />
-            <div className="rounded-2xl border border-nd-highlight-green/60 bg-nd-highlight-green/[0.06] p-6 md:p-8">
-              <h3 className="nd-heading-s">{t("stride.open.title")}</h3>
-              <p className={`nd-body-m !mt-3 ${muted}`}>
+            <div className={`${rule} pl-5 md:pl-6 xl:py-2`}>
+              <h3 className="nd-body-xl m-0 font-medium text-white">
+                {t("stride.open.title")}
+              </h3>
+              <p className={`nd-body-m !mt-2 ${muted}`}>
                 {t("stride.open.body")}
               </p>
             </div>
           </div>
 
-          <div className="-mx-5 mt-10 md:-mx-8 md:mt-16 xl:mx-0">
-            <StatsGrid
-              items={[
-                stat(
-                  "security.stride-assessments",
-                  t("stride.stats.assessments"),
-                ),
-                stat(
-                  "security.stride-organizations",
-                  t("stride.stats.organizations"),
-                ),
-                stat(
-                  "security.stride-top-50-assessed",
-                  t("stride.stats.top50"),
-                ),
-                stat("security.stride-controls", t("stride.stats.controls")),
-              ]}
-            />
-          </div>
+          <Stats
+            className="mt-12 md:mt-20"
+            items={[
+              stat(
+                "security.stride-assessments",
+                t("stride.stats.assessments"),
+              ),
+              stat(
+                "security.stride-organizations",
+                t("stride.stats.organizations"),
+              ),
+              stat("security.stride-top-50-assessed", t("stride.stats.top50")),
+              stat("security.stride-controls", t("stride.stats.controls")),
+            ]}
+          />
 
           <div className="mt-12 grid gap-10 md:mt-20 xl:grid-cols-2 xl:gap-16">
             <Steps
               title={t("stride.stepsTitle")}
               items={STRIDE_STEPS.map((id) => ({
+                Icon: STRIDE_STEP_ICONS[id],
                 title: t(`stride.steps.${id}.title`),
                 body: t(`stride.steps.${id}.body`),
               }))}
             />
-            <div className="flex flex-col items-start gap-6 xl:pt-12">
-              <p className={`nd-body-m m-0 ${muted}`}>
-                {t("stride.disclaimer")}
-              </p>
+            <div
+              className={`${tile} flex flex-col items-start self-start p-6 md:p-8`}
+            >
               <Button
                 variant="cta"
                 size="l"
@@ -344,14 +520,17 @@ export function SecurityPage({
               >
                 {t("stride.cta")}
               </Button>
-              <div className="flex flex-col gap-1">
-                <TextLink href={LINKS.framework} className="nd-body-m min-h-11">
-                  {t("stride.framework")}
-                </TextLink>
-                <TextLink href={LINKS.findings} className="nd-body-m min-h-11">
-                  {t("stride.findings")}
-                </TextLink>
+              <div className="mt-8 w-full md:mt-10">
+                <LinkRows
+                  links={[
+                    { href: LINKS.framework, label: t("stride.framework") },
+                    { href: LINKS.findings, label: t("stride.findings") },
+                  ]}
+                />
               </div>
+              <p className={`nd-body-s !mt-6 ${muted}`}>
+                {t("stride.disclaimer")}
+              </p>
             </div>
           </div>
         </Container>
@@ -370,8 +549,9 @@ export function SecurityPage({
           <div className="flex flex-col items-start gap-6">
             <SectionHeader
               id="security-bedrock"
-              eyebrowText={t("bedrock.eyebrow")}
-              badge={t("programs.new")}
+              label={t("bedrock.eyebrow")}
+              Icon={PROGRAM_ICONS.bedrock}
+              newLabel={t("programs.new")}
               title={t("bedrock.title")}
               body={t("bedrock.body")}
             />
@@ -393,7 +573,7 @@ export function SecurityPage({
               {t("bedrock.next")}
             </p>
             <Button
-              variant="secondary"
+              variant="primary"
               size="l"
               to={LINKS.assessment}
               className={button}
@@ -401,17 +581,26 @@ export function SecurityPage({
               {t("bedrock.cta")}
             </Button>
           </div>
-          <ul className="m-0 flex list-none flex-col gap-4 p-0">
-            {BEDROCK_ITEMS.map((id) => (
-              <li key={id} className={`${card} p-6 md:p-8`}>
-                <h3 className="nd-heading-s">
-                  {t(`bedrock.items.${id}.title`)}
-                </h3>
-                <p className={`nd-body-m !mt-2 ${muted}`}>
-                  {t(`bedrock.items.${id}.body`)}
-                </p>
-              </li>
-            ))}
+          <ul className={`${tileGrid} content-start`}>
+            {BEDROCK_ITEMS.map((id) => {
+              const ItemIcon = BEDROCK_ICONS[id];
+              return (
+                <li
+                  key={id}
+                  className={`${tile} flex gap-4 px-5 py-6 md:gap-6 md:px-6 md:py-8`}
+                >
+                  <ItemIcon aria-hidden className={`${tileIcon} shrink-0`} />
+                  <div>
+                    <h3 className="nd-body-xl m-0 font-medium text-white">
+                      {t(`bedrock.items.${id}.title`)}
+                    </h3>
+                    <p className={`nd-body-m !mt-1 ${muted}`}>
+                      {t(`bedrock.items.${id}.body`)}
+                    </p>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         </Container>
       </section>
@@ -427,48 +616,48 @@ export function SecurityPage({
           <div className="grid gap-10 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)] xl:gap-16">
             <SectionHeader
               id="security-detection"
-              eyebrowText={t("detection.eyebrow")}
+              label={t("detection.eyebrow")}
+              Icon={PROGRAM_ICONS.detection}
               title={t("detection.title")}
               body={t("detection.body")}
             />
-            <div
-              className={`${card} flex flex-col justify-end gap-3 self-end p-6 md:p-8`}
-            >
-              <p className="m-0 font-brand text-[56px] font-light leading-none tracking-[-0.04em] text-nd-highlight-green md:text-[80px]">
+            <div className={`${rule} self-end pl-5 md:pl-8 xl:py-2`}>
+              <p className="m-0 text-[56px] font-light leading-none tracking-[-0.04em] text-white md:text-[80px] xl:text-[96px]">
                 {fundsProtected.value}
               </p>
-              <p className="nd-body-l m-0 font-medium">
+              <p className="nd-body-xl !mt-3 font-medium text-white md:!mt-4">
                 {fundsProtected.label}
               </p>
             </div>
           </div>
 
-          <div className="-mx-5 mt-10 md:-mx-8 md:mt-16 xl:mx-0">
-            <StatsGrid
-              items={[
-                stat(
-                  "security.ai-critical-fixed",
-                  t("detection.stats.criticalFixed"),
-                ),
-                stat("security.ai-bugs-found", t("detection.stats.bugsFound")),
-                stat("security.ai-projects", t("detection.stats.projects")),
-                stat("security.ai-programs", t("detection.stats.programs")),
-              ]}
-            />
+          <Stats
+            className="mt-12 md:mt-20"
+            items={[
+              stat(
+                "security.ai-critical-fixed",
+                t("detection.stats.criticalFixed"),
+              ),
+              stat("security.ai-bugs-found", t("detection.stats.bugsFound")),
+              stat("security.ai-projects", t("detection.stats.projects")),
+              stat("security.ai-programs", t("detection.stats.programs")),
+            ]}
+          />
+
+          <div className="mt-6">
+            <Note>{t("detection.note")}</Note>
           </div>
 
-          <div className="mt-12 grid gap-10 md:mt-20 xl:grid-cols-2 xl:gap-16">
-            <Steps
-              title={t("detection.stepsTitle")}
-              items={DETECTION_STEPS.map((id) => ({
-                title: t(`detection.steps.${id}.title`),
-                body: t(`detection.steps.${id}.body`),
-              }))}
-            />
-            <div className="xl:pt-12">
-              <Note>{t("detection.note")}</Note>
-            </div>
-          </div>
+          <Steps
+            row
+            className="mt-12 md:mt-20"
+            title={t("detection.stepsTitle")}
+            items={DETECTION_STEPS.map((id) => ({
+              Icon: DETECTION_STEP_ICONS[id],
+              title: t(`detection.steps.${id}.title`),
+              body: t(`detection.steps.${id}.body`),
+            }))}
+          />
         </Container>
       </section>
 
@@ -482,26 +671,23 @@ export function SecurityPage({
         <Container className={sectionSpacing}>
           <SectionHeader
             id="security-sirn"
-            eyebrowText={t("sirn.eyebrow")}
+            label={t("sirn.eyebrow")}
+            Icon={PROGRAM_ICONS.sirn}
             title={t("sirn.title")}
             body={t("sirn.body")}
           />
 
-          <div className="-mx-5 mt-10 md:-mx-8 md:mt-16 xl:mx-0">
-            <StatsGrid
-              items={[
-                acknowledge,
-                stat(
-                  "security.sirn-major-incidents",
-                  t("sirn.stats.incidents"),
-                ),
-                {
-                  value: t("sirn.stats.coverage.value"),
-                  label: t("sirn.stats.coverage.label"),
-                },
-              ]}
-            />
-          </div>
+          <Stats
+            className="mt-12 md:mt-20"
+            items={[
+              acknowledge,
+              stat("security.sirn-major-incidents", t("sirn.stats.incidents")),
+              {
+                value: t("sirn.stats.coverage.value"),
+                label: t("sirn.stats.coverage.label"),
+              },
+            ]}
+          />
           <div className="mt-6">
             <Note>{t("sirn.note")}</Note>
           </div>
@@ -509,29 +695,40 @@ export function SecurityPage({
           <h3 className="nd-heading-s !mt-12 md:!mt-20">
             {t("sirn.typesTitle")}
           </h3>
-          <ul className="m-0 mt-5 grid list-none gap-4 p-0 md:grid-cols-3">
-            {INCIDENT_TYPES.map((id) => (
-              <li key={id} className={`${card} p-6 md:p-8`}>
-                <h4 className="m-0 font-brand text-lg font-medium tracking-[-0.02em] text-white md:text-xl">
-                  {t(`sirn.types.${id}.title`)}
-                </h4>
-                <p className={`nd-body-s !mt-2 ${muted}`}>
-                  {t(`sirn.types.${id}.body`)}
-                </p>
-              </li>
-            ))}
+          <ul className={`${tileGrid} mt-6 md:mt-8 md:grid-cols-3`}>
+            {INCIDENT_TYPES.map((id) => {
+              const ItemIcon = INCIDENT_ICONS[id];
+              return (
+                <li
+                  key={id}
+                  className={`${tile} flex items-start gap-4 px-5 py-6 md:flex-col md:gap-12 md:px-6 md:py-8`}
+                >
+                  <ItemIcon aria-hidden className={`${tileIcon} shrink-0`} />
+                  <div>
+                    <h4 className="nd-body-xl m-0 font-medium text-white">
+                      {t(`sirn.types.${id}.title`)}
+                    </h4>
+                    <p className={`nd-body-m !mt-1 ${muted}`}>
+                      {t(`sirn.types.${id}.body`)}
+                    </p>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
 
           <div
-            className={`${card} mt-4 flex flex-col gap-6 p-6 md:p-8 xl:flex-row xl:items-center xl:justify-between xl:gap-12`}
+            className={`${tile} mt-1 flex flex-col gap-8 p-6 md:p-8 xl:flex-row xl:items-center xl:justify-between xl:gap-12`}
           >
             <div className="max-w-2xl">
-              <h3 className="nd-heading-s">{t("sirn.prepare.title")}</h3>
+              <h3 className="nd-body-xl m-0 font-medium text-white">
+                {t("sirn.prepare.title")}
+              </h3>
               <p className={`nd-body-m !mt-2 ${muted}`}>
                 {t("sirn.prepare.body")}
               </p>
             </div>
-            <div className="flex shrink-0 flex-col items-start gap-2">
+            <div className="flex shrink-0 flex-col items-start gap-3">
               <Button
                 variant="primary"
                 size="l"
@@ -540,7 +737,7 @@ export function SecurityPage({
               >
                 {t("sirn.cta")}
               </Button>
-              <TextLink href={LINKS.sirn} className="nd-body-s min-h-11">
+              <TextLink href={LINKS.sirn} className="nd-body-m min-h-11">
                 {t("sirn.link")}
               </TextLink>
             </div>
@@ -559,12 +756,13 @@ export function SecurityPage({
           <div className="flex flex-col gap-8 xl:flex-row xl:items-end xl:justify-between xl:gap-16">
             <SectionHeader
               id="security-network"
-              eyebrowText={t("network.eyebrow")}
+              label={t("network.eyebrow")}
+              Icon={PROGRAM_ICONS.network}
               title={t("network.title")}
               body={t("network.body")}
             />
             <Button
-              variant="secondary"
+              variant="primary"
               size="l"
               to={LINKS.assessment}
               className={`${button} shrink-0 self-start xl:self-end`}
@@ -585,27 +783,39 @@ export function SecurityPage({
         <Container className={sectionSpacing}>
           <SectionHeader
             id="security-benefits"
-            eyebrowText={t("benefits.eyebrow")}
+            label={t("benefits.eyebrow")}
+            Icon={PROGRAM_ICONS.benefits}
             title={t("benefits.title")}
             body={t("benefits.body")}
           />
-          <ul className="m-0 mt-10 grid list-none gap-4 p-0 md:mt-14 md:grid-cols-2 xl:grid-cols-4">
-            {BENEFITS.map((id) => (
-              <li key={id} className={`${card} flex flex-col gap-4 p-6 md:p-8`}>
-                <h3 className="nd-heading-s">
-                  {t(`benefits.items.${id}.title`)}
-                </h3>
-                <p className={`nd-body-s m-0 grow ${muted}`}>
-                  {t(`benefits.items.${id}.body`)}
-                </p>
-                <p className="nd-body-s m-0 border-t border-nd-border-light pt-4 text-white">
-                  <span className="mb-1 block font-brand-mono text-xs uppercase tracking-[0.12em] text-nd-highlight-green">
-                    {t("benefits.eligibility")}
-                  </span>
-                  {t(`benefits.items.${id}.eligibility`)}
-                </p>
-              </li>
-            ))}
+          <ul
+            className={`${tileGrid} mt-10 md:mt-14 md:grid-cols-2 xl:grid-cols-4`}
+          >
+            {BENEFITS.map((id) => {
+              const ItemIcon = BENEFIT_ICONS[id];
+              return (
+                <li
+                  key={id}
+                  className={`${tile} flex flex-col px-5 py-6 md:px-6 md:py-8`}
+                >
+                  <ItemIcon aria-hidden className={tileIcon} />
+                  <h3 className="nd-body-xl !mt-8 font-medium text-white md:!mt-12">
+                    {t(`benefits.items.${id}.title`)}
+                  </h3>
+                  <p className={`nd-body-m !mt-2 grow ${muted}`}>
+                    {t(`benefits.items.${id}.body`)}
+                  </p>
+                  <p className="nd-body-m !mt-8 border-t border-nd-border-light pt-4 font-medium text-white">
+                    <span
+                      className={`nd-body-s mb-1 block font-normal ${muted}`}
+                    >
+                      {t("benefits.eligibility")}
+                    </span>
+                    {t(`benefits.items.${id}.eligibility`)}
+                  </p>
+                </li>
+              );
+            })}
           </ul>
         </Container>
       </section>
