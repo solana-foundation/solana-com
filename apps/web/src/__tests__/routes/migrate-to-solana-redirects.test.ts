@@ -80,6 +80,38 @@ describe("Chain migration redirects", () => {
     );
   });
 
+  it("keeps every guide reachable under the older /developers/evm-to-svm prefix", () => {
+    const standards = [
+      "erc20",
+      "erc721",
+      "erc1155",
+      "erc2981",
+      "erc4337",
+      "erc3643",
+      "erc4626",
+      "eip2612",
+      "erc5192",
+      "erc6551",
+      "eip712",
+      "eip1967",
+    ];
+
+    expect(redirects).toEqual(
+      expect.arrayContaining([
+        ...moved(
+          "/developers/evm-to-svm/erc-standards",
+          `${DOCS}/ethereum/standards`,
+        ),
+        ...standards.flatMap((slug) =>
+          moved(
+            `/developers/evm-to-svm/${slug}`,
+            `${DOCS}/ethereum/standards/${slug}`,
+          ),
+        ),
+      ]),
+    );
+  });
+
   it("sends the older landing pages and aliases straight to the docs", () => {
     expect(redirects).toEqual(
       expect.arrayContaining([

@@ -581,6 +581,46 @@ const chainMigrationRedirects: RedirectInput[] = [
     permanent: true,
   },
   {
+    source: "/developers/evm-to-svm/erc-standards",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc1155",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc1155",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc2981",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc2981",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc5192",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc5192",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc6551",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc6551",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/eip712",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards/eip712",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/eip1967",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/eip1967",
+    permanent: true,
+  },
+  {
     source: "/developers/evm-to-svm/consensus",
     destination:
       "/developers/docs/migrate-to-solana/ethereum/complete-guide#consensus",
