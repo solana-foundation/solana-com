@@ -1,32 +1,32 @@
 "use client";
 
 import { useFormatter, useTranslations } from "next-intl";
-import type { ElementType, ReactNode } from "react";
-import { ArrowDown } from "@boxicons/react/ArrowDown";
-import { ArrowRight } from "@boxicons/react/ArrowRight";
-import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
-import { BadgeCheck } from "@boxicons/react/BadgeCheck";
-import { BarChart } from "@boxicons/react/BarChart";
-import { BookOpen } from "@boxicons/react/BookOpen";
-import { Bug } from "@boxicons/react/Bug";
-import { Building } from "@boxicons/react/Building";
-import { ChartTrend } from "@boxicons/react/ChartTrend";
-import { Checklist } from "@boxicons/react/Checklist";
-import { CheckShield } from "@boxicons/react/CheckShield";
-import { ClipboardCheck } from "@boxicons/react/ClipboardCheck";
-import { ClipboardDetail } from "@boxicons/react/ClipboardDetail";
-import { Code } from "@boxicons/react/Code";
-import { FileCode } from "@boxicons/react/FileCode";
-import { Group } from "@boxicons/react/Group";
-import { Layers } from "@boxicons/react/Layers";
-import { LockKeyhole } from "@boxicons/react/LockKeyhole";
-import { Radar } from "@boxicons/react/Radar";
-import { ScanSearch } from "@boxicons/react/ScanSearch";
-import { Server } from "@boxicons/react/Server";
-import { Sigma } from "@boxicons/react/Sigma";
-import { Siren } from "@boxicons/react/Siren";
-import { Spanner } from "@boxicons/react/Spanner";
-import { Sparkles } from "@boxicons/react/Sparkles";
+import type { ComponentType, ElementType, ReactNode } from "react";
+import { ArrowDown as ArrowDownOutline } from "@boxicons/react/ArrowDown";
+import { ArrowRight as ArrowRightOutline } from "@boxicons/react/ArrowRight";
+import { ArrowUpRight as ArrowUpRightOutline } from "@boxicons/react/ArrowUpRight";
+import { BadgeCheck as BadgeCheckOutline } from "@boxicons/react/BadgeCheck";
+import { BarChart as BarChartOutline } from "@boxicons/react/BarChart";
+import { BookOpen as BookOpenOutline } from "@boxicons/react/BookOpen";
+import { Bug as BugOutline } from "@boxicons/react/Bug";
+import { Building as BuildingOutline } from "@boxicons/react/Building";
+import { ChartTrend as ChartTrendOutline } from "@boxicons/react/ChartTrend";
+import { Checklist as ChecklistOutline } from "@boxicons/react/Checklist";
+import { CheckShield as CheckShieldOutline } from "@boxicons/react/CheckShield";
+import { ClipboardCheck as ClipboardCheckOutline } from "@boxicons/react/ClipboardCheck";
+import { ClipboardDetail as ClipboardDetailOutline } from "@boxicons/react/ClipboardDetail";
+import { Code as CodeOutline } from "@boxicons/react/Code";
+import { FileCode as FileCodeOutline } from "@boxicons/react/FileCode";
+import { Group as GroupOutline } from "@boxicons/react/Group";
+import { Layers as LayersOutline } from "@boxicons/react/Layers";
+import { LockKeyhole as LockKeyholeOutline } from "@boxicons/react/LockKeyhole";
+import { Radar as RadarOutline } from "@boxicons/react/Radar";
+import { ScanSearch as ScanSearchOutline } from "@boxicons/react/ScanSearch";
+import { Server as ServerOutline } from "@boxicons/react/Server";
+import { Sigma as SigmaOutline } from "@boxicons/react/Sigma";
+import { Siren as SirenOutline } from "@boxicons/react/Siren";
+import { Spanner as SpannerOutline } from "@boxicons/react/Spanner";
+import { Sparkles as SparklesOutline } from "@boxicons/react/Sparkles";
 import { Badge } from "@/component-library/badge";
 import { Button } from "@/component-library/button";
 import { Container } from "@/component-library/container";
@@ -53,7 +53,43 @@ import {
 } from "@/data/security";
 import type { DisplayMetric } from "@/lib/metrics/present";
 
-type Icon = ElementType<{ className?: string; "aria-hidden"?: boolean }>;
+type IconProps = { className?: string; "aria-hidden"?: boolean };
+type Icon = ElementType<IconProps>;
+
+/** Every Boxicon on this page uses the filled pack. */
+function filled(
+  BoxIcon: ComponentType<IconProps & { pack?: "basic" | "filled" }>,
+): ComponentType<IconProps> {
+  const Filled = (props: IconProps) => <BoxIcon pack="filled" {...props} />;
+  Filled.displayName = `Filled(${BoxIcon.displayName ?? "Icon"})`;
+  return Filled;
+}
+
+const ArrowDown = filled(ArrowDownOutline);
+const ArrowRight = filled(ArrowRightOutline);
+const ArrowUpRight = filled(ArrowUpRightOutline);
+const BadgeCheck = filled(BadgeCheckOutline);
+const BarChart = filled(BarChartOutline);
+const BookOpen = filled(BookOpenOutline);
+const Bug = filled(BugOutline);
+const Building = filled(BuildingOutline);
+const ChartTrend = filled(ChartTrendOutline);
+const Checklist = filled(ChecklistOutline);
+const CheckShield = filled(CheckShieldOutline);
+const ClipboardCheck = filled(ClipboardCheckOutline);
+const ClipboardDetail = filled(ClipboardDetailOutline);
+const Code = filled(CodeOutline);
+const FileCode = filled(FileCodeOutline);
+const Group = filled(GroupOutline);
+const Layers = filled(LayersOutline);
+const LockKeyhole = filled(LockKeyholeOutline);
+const Radar = filled(RadarOutline);
+const ScanSearch = filled(ScanSearchOutline);
+const Server = filled(ServerOutline);
+const Sigma = filled(SigmaOutline);
+const Siren = filled(SirenOutline);
+const Spanner = filled(SpannerOutline);
+const Sparkles = filled(SparklesOutline);
 
 const PROGRAM_ICONS: Record<SectionId, Icon> = {
   programs: Layers,
