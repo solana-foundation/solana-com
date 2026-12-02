@@ -76,6 +76,24 @@ export const RPC_PROVIDER_FEATURES: Record<
     },
   },
   chainflow: {},
+  carbium: {
+    free: {
+      sourceUrl: "https://carbium.sh/pricing.md",
+      checkedOn: "2026-12-02",
+    },
+    websocket: {
+      sourceUrl: "https://carbium.sh/docs/websocket",
+      checkedOn: "2026-12-02",
+    },
+    grpc: {
+      sourceUrl: "https://carbium.sh/docs/stream",
+      checkedOn: "2026-12-02",
+    },
+    enhanced: {
+      sourceUrl: "https://carbium.sh/docs/das",
+      checkedOn: "2026-12-02",
+    },
+  },
   chainstack: {
     free: {
       sourceUrl: "https://chainstack.com/build-better-with-solana/",

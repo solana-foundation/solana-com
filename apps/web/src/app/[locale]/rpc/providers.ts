@@ -70,6 +70,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     name: "Blockdaemon",
     url: "https://www.blockdaemon.com/networks",
   },
+  { id: "carbium", name: "Carbium", url: "https://carbium.sh/" },
   { id: "chainflow", name: "Chainflow", url: "https://chainflow.io/contact/" },
   {
     id: "chainstack",
