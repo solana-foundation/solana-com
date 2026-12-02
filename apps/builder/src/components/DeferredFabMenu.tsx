@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
-import { INTRO_DONE_EVENT } from "./HeroIntro";
+import { INTRO_DONE_EVENT } from "./introEvents";
 
 // The Solana menu is the largest piece of script on the page and is not part
 // of the first screen, so it loads in its own chunk.
@@ -10,8 +10,8 @@ const FabMenu = dynamic(() => import("./FabMenu").then((m) => m.FabMenu), {
   ssr: false,
 });
 
-/** Longest the menu waits for the intro before loading anyway. */
-const MAX_WAIT_MS = 6000;
+/** Allow the intro's 12s budget plus loading time before the fallback. */
+const MAX_WAIT_MS = 15000;
 
 /**
  * Mounts the Solana menu once the hero intro has played, so its script is not
@@ -24,7 +24,8 @@ export function DeferredFabMenu({ bundled }: { bundled: boolean }) {
   useEffect(() => {
     const start = () => setShow(true);
 
-    if (document.querySelector("[data-bldr-intro]")) {
+    const intro = document.querySelector("[data-bldr-intro]");
+    if (intro && !intro.hasAttribute("data-bldr-intro-done")) {
       const timer = window.setTimeout(start, MAX_WAIT_MS);
       window.addEventListener(INTRO_DONE_EVENT, start, { once: true });
       return () => {

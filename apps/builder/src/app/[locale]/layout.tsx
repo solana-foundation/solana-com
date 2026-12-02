@@ -42,7 +42,7 @@ const displayFont = localFont({
 
 // Motion starts from hidden states; without script, show everything.
 const NO_SCRIPT_CSS =
-  ".bldr-anim{transform:none!important;opacity:1!important;clip-path:none!important}.bldr-anim::after{content:none!important}[data-bldr-poster]{display:none}";
+  ".bldr-anim{transform:none!important;opacity:1!important;clip-path:none!important}.bldr-anim::after{content:none!important}[data-bldr-poster]{display:none}[data-bldr-tabs]{display:none}[data-bldr-day]{display:block!important}";
 
 /**
  * The messages client components read. The provider's messages are written

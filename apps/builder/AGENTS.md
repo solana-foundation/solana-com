@@ -83,26 +83,36 @@ Motion follows the design studio's prototype ("Buildr Landing Page" artifact).
 The rule is steps, not fades: the page is built, not faded in. There is no
 animation library: sections use CSS transitions that start when a `data-on`
 attribute is set on first view (`useSeen` in `components/motion.tsx`), the FAQ
-uses the Web Animations API, and the hero is stepped by hand.
+uses the Web Animations API, and the hero is a Three.js scene.
 
 - `TurnHeading` (`components/motion.tsx`): each letter turns a quarter into
   place on a tile, 45ms apart (70ms in the call to action).
 - `Build`: a block's outline is drawn in six steps, its fill comes in from the
   left in four, then its content appears. Give each block the delay the
   prototype gives it.
-- `HeroIntro`: the prototype's cube intro (its default, "Intro A"), ported from
-  the studio's motion file onto the Figma lock-up (`components/heroLockup.ts`
-  holds the pieces). The symbol block shrinks onto the line and turns face by
-  face, pushing R, D, L, B out of its edge; the tiles drop, the row moves to the
-  lock-up's place, EPOCH comes in under one 45° slash and //00 turns to //01.
-  Afterwards a letter under the pointer turns to the next letter and back. It is
-  CSS 3D transforms driven by `requestAnimationFrame` and the Web Animations
-  API, as in the prototype: no WebGL. Geometry is in lock-up units (`--u`), so
-  it scales without script. The server draws the intro's first frame (the symbol
-  block, `data-bldr-poster`), so the first screen is not empty while the script
-  loads; the intro hides it as it starts. On phones it adds Apply, "Rebuild the
-  logo" (replays the intro) and the date row, whose cells light as they are
-  dealt and under the pointer.
+- `ForgeWeldHero` (`components/forgeWeld/`): Forge flies in and welds the
+  lock-up into being, piece by piece, in a Three.js scene behind it (`scene.ts`,
+  loaded in its own chunk). The look is flat vector: nothing is lit, every slab
+  is a face colour and a darker side, heat is hard bands of colour and sparks
+  are flat diamonds (`fx.ts`). The camera puts the plane z = 0 exactly on the
+  SVG lock-up (one world unit is one lock-up unit), so when the build ends
+  straight on, the canvas and the SVG are the same picture and the page swaps to
+  the SVG. `pieces.ts` holds the weld order and timings; the build takes about
+  9s and must stay under 12s. `robot.ts` builds Forge from the footer robot's
+  SVG parts. Afterwards he stands in the empty cell above the H, watches the
+  pointer, re-welds a letter when clicked, and flies off while the page is
+  scrolled away. A click during the build fast forwards it; `?speed=2` (or
+  `0.5`) changes its speed. The server draws the blueprint (dashed outlines,
+  `data-bldr-poster`) so the first screen is not empty while the scene loads.
+  Without WebGL 2, without script or under reduced motion the finished SVG shows
+  at once. On phones it adds Apply, "Rebuild the logo" (replays the build) and
+  the date row. Verify it in a headed browser: headless Chromium has no WebGL 2.
+- `Program` / `ProgramTabs`: the Figma schedule's block system carrying each
+  day's theme (large violet block) and what happens that day (smaller blocks).
+  Both days are in the HTML; the day tabs hide the other, and a day's blocks are
+  built the first time it is shown. Without script the tabs are hidden and the
+  days stack. The design's timed sessions and category filters are not built
+  until the schedule is announced.
 - `SlashField`: the pattern is generated on a canvas, scrubbed in by scroll; a
   click deals a new one. It is generated only once it is within a screen of the
   viewport.
@@ -147,16 +157,18 @@ HTML arrive before the hero can start. Keep these in place:
   for a first-time visitor, so deferring it delays LCP.
 
 Not built from the prototype: its two alternative intros (Lock-up and Block,
-review options only) and the Program and Speakers sections.
+review options only), the Program section's timed sessions and category filters,
+and the Speakers section.
 
 ## Launch scope
 
-Homepage only, with the sections the copy doc covers: hero, overview, Get
-involved (a sponsor card), FAQ and the closing call to action. Program and
-Speakers exist in the design but are not built until that content is announced.
-`components/Campus.tsx` (the three venues) is built but not rendered: the copy
-doc has no venue copy and its figures differ. "Get involved" is not in Figma; it
-is composed from the design's existing card styles.
+Homepage only, with the sections the copy doc covers: hero, overview, Program
+(each day's theme), Get involved (a sponsor card), FAQ and the closing call to
+action. The timed schedule and Speakers exist in the design but are not built
+until that content is announced. `components/Campus.tsx` (the three venues) is
+built but not rendered: the copy doc has no venue copy and its figures differ.
+"Get involved" is not in Figma; it is composed from the design's existing card
+styles.
 
 Before launch:
 

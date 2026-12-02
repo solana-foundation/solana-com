@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { INTRO_DONE_EVENT } from "./HeroIntro";
+import { INTRO_DONE_EVENT } from "./introEvents";
 import { useReducedMotion } from "./useReducedMotion";
 
 /** How long the page rests at its bottom before Forge looks in. */
