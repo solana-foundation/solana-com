@@ -223,7 +223,7 @@ const EXTENSIONS = [
   { label: "Permissioned burn", slug: "permissioned-burn" },
 ];
 const extensionLinkClass =
-  "rounded-sm underline decoration-black/25 underline-offset-[3px] transition-colors hover:text-black hover:decoration-black focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black";
+  "rounded-sm text-black/70 underline decoration-black/30 underline-offset-[3px] transition-colors hover:text-black hover:decoration-black focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black";
 
 function SharesCard({
   fund,
