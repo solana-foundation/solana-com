@@ -79,6 +79,7 @@ export default async function HongKongPage({ params }: PageProps) {
         showCta={registrationOpen}
         lumaId={lumaId}
         currentEvent={navKey}
+        globeCity="hongKong"
       />
       <EventDetails
         translationPrefix={`${translations}.eventDetails`}

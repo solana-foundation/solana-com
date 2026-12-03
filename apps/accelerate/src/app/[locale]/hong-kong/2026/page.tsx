@@ -70,7 +70,7 @@ export default async function HongKong2026Page({ params }: PageProps) {
         )}
       />
       <HashScroll />
-      <Hero />
+      <Hero globeCity="hongKong" />
       <EventDetails />
       <AgendaBanner showSpeakersCount={false} />
       <Sponsors sponsors={sponsors as Sponsor[]} />

@@ -1,5 +1,7 @@
 "use client";
 
+import { useState } from "react";
+import dynamic from "next/dynamic";
 import { motion } from "motion/react";
 import Image from "next/image";
 import { useTranslations } from "@workspace/i18n/client";
@@ -9,6 +11,13 @@ import { EventHeader } from "./EventHeader";
 import { getImagePath } from "@/config";
 import { fadeInUp, stagger } from "@/lib/animations";
 import type { AccelerateNavEventKey } from "@/data/events";
+import type { GlobeCity } from "./globe/GlobeScene";
+
+// three.js stays out of the initial bundle and never runs on the server.
+const GlobeScene = dynamic(
+  () => import("./globe/GlobeScene").then((module) => module.GlobeScene),
+  { ssr: false },
+);
 
 interface HeroProps {
   translationPrefix?: string;
@@ -24,6 +33,8 @@ interface HeroProps {
   lumaId?: string;
   backgroundContent?: React.ReactNode;
   currentEvent?: AccelerateNavEventKey;
+  /** Host city shown on the globe horizon behind the hero art. */
+  globeCity?: GlobeCity;
 }
 
 export function Hero({
@@ -40,8 +51,10 @@ export function Hero({
   lumaId,
   backgroundContent,
   currentEvent,
+  globeCity,
 }: HeroProps = {}) {
   const t = useTranslations(translationPrefix);
+  const [globeReady, setGlobeReady] = useState(false);
 
   return (
     <section className="relative h-[600px] md:h-[750px] lg:h-[932px] w-full overflow-hidden bg-black">
@@ -56,6 +69,18 @@ export function Hero({
           }}
         />
       </div>
+
+      {/* Globe horizon with the host city's beacon, behind the city art */}
+      {globeCity && (
+        <GlobeScene
+          variant="horizon"
+          focus={globeCity}
+          className={`pointer-events-none absolute inset-0 z-0 transition-opacity duration-1000 ${
+            globeReady ? "opacity-60" : "opacity-0"
+          }`}
+          onReady={() => setGlobeReady(true)}
+        />
+      )}
 
       {/* Background content (Miami symbols) or default skyline */}
       {backgroundContent ? (

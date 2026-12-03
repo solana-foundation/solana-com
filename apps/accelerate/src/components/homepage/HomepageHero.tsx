@@ -1,6 +1,7 @@
 "use client";
 
-import { useRef, useEffect, useLayoutEffect } from "react";
+import { useRef, useEffect, useLayoutEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import { Link } from "@workspace/i18n/routing";
 import { useTranslations } from "@workspace/i18n/client";
@@ -14,10 +15,32 @@ import {
   useScroll,
 } from "motion/react";
 import { getImagePath } from "@/config";
+import type { GlobeCity } from "../globe/GlobeScene";
+
+// three.js stays out of the initial bundle and never runs on the server.
+const GlobeScene = dynamic(
+  () => import("../globe/GlobeScene").then((module) => module.GlobeScene),
+  { ssr: false },
+);
+
+/** The 2027 events the hero lists; hovering or focusing one turns the globe. */
+const HERO_EVENTS: Array<{
+  city: GlobeCity;
+  messages: "hongKong2027" | "miami2027";
+  href: string;
+}> = [
+  { city: "hongKong", messages: "hongKong2027", href: "/accelerate/hong-kong" },
+  // Miami 2027 has no event page yet, so it leads to the email signup.
+  { city: "miami", messages: "miami2027", href: "#stay-updated" },
+];
 
 export function HomepageHero() {
   const t = useTranslations("accelerate.homepage");
   const sectionRef = useRef<HTMLElement>(null);
+  const [focusedCity, setFocusedCity] = useState<GlobeCity | null>(null);
+  const [globeState, setGlobeState] = useState<
+    "loading" | "ready" | "unavailable"
+  >("loading");
   const { scrollY } = useScroll();
 
   // Responsive breakpoint values for the logo animation path.
@@ -90,33 +113,43 @@ export function HomepageHero() {
       ref={sectionRef}
       className="relative z-[1] h-[450px] w-full bg-black md:h-[650px] lg:h-[850px]"
     >
-      {/* Globe video background */}
+      {/* Globe background */}
       <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden">
-        <div className="absolute left-[-40%] top-[15%] h-[85%] w-[230%] md:left-[400px] md:top-1/2 md:h-[80%] md:w-[80%] md:-translate-y-1/2">
-          {/* Placeholder image shown while video loads */}
-          <Image
-            src={getImagePath("/images/globe-bg.webp")}
-            alt=""
-            fill
-            className="object-cover object-top"
-            priority
-          />
-          {/* Globe video */}
-          <video
-            autoPlay
-            loop
-            muted
-            playsInline
-            className="absolute inset-0 h-full w-full object-cover"
-            controlsList="nodownload"
-            poster={getImagePath("/images/globe-bg.webp")}
-          >
-            <source
-              src={getImagePath("/video/globe-export.mp4")}
-              type="video/mp4"
+        {globeState === "unavailable" ? (
+          // Without WebGL, fall back to the recorded globe.
+          <div className="absolute left-[-40%] top-[15%] h-[85%] w-[230%] md:left-[400px] md:top-1/2 md:h-[80%] md:w-[80%] md:-translate-y-1/2">
+            <Image
+              src={getImagePath("/images/globe-bg.webp")}
+              alt=""
+              fill
+              className="object-cover object-top"
+              priority
             />
-          </video>
-        </div>
+            <video
+              autoPlay
+              loop
+              muted
+              playsInline
+              className="absolute inset-0 h-full w-full object-cover"
+              controlsList="nodownload"
+              poster={getImagePath("/images/globe-bg.webp")}
+            >
+              <source
+                src={getImagePath("/video/globe-export.mp4")}
+                type="video/mp4"
+              />
+            </video>
+          </div>
+        ) : (
+          <GlobeScene
+            focus={focusedCity}
+            className={`absolute inset-0 transition-opacity duration-1000 ${
+              globeState === "ready" ? "opacity-100" : "opacity-0"
+            }`}
+            onReady={() => setGlobeState("ready")}
+            onUnavailable={() => setGlobeState("unavailable")}
+          />
+        )}
       </div>
 
       {/* Left edge fade */}
@@ -162,6 +195,44 @@ export function HomepageHero() {
           />
         </Link>
       </motion.div>
+
+      {/* 2027 events: each row links to its event and turns the globe to it */}
+      <ul className="absolute bottom-5 left-6 right-6 z-10 md:bottom-10 md:left-12 md:right-auto md:w-[460px] lg:bottom-14 lg:left-[260px] lg:w-[520px] 2xl:left-[395px]">
+        {HERO_EVENTS.map((event) => {
+          const className =
+            "group flex items-baseline justify-between gap-4 border-t border-white/15 py-3 text-white transition-colors hover:border-accelerate-green focus-visible:border-accelerate-green focus-visible:outline-none md:py-4";
+          const content = (
+            <>
+              <span className="text-[26px] font-light uppercase leading-none tracking-[1px] transition-transform duration-300 group-hover:translate-x-2 group-focus-visible:translate-x-2 md:text-[40px] lg:text-[48px]">
+                {t(`eventLineup.events.${event.messages}.city`)}
+              </span>
+              <span className="text-right text-[13px] leading-[1.2] text-accelerate-green md:text-[18px]">
+                {t(`eventLineup.events.${event.messages}.dateLocation`)}
+              </span>
+            </>
+          );
+          const handlers = {
+            onPointerEnter: () => setFocusedCity(event.city),
+            onPointerLeave: () => setFocusedCity(null),
+            onFocus: () => setFocusedCity(event.city),
+            onBlur: () => setFocusedCity(null),
+          };
+
+          return (
+            <li key={event.city}>
+              {event.href.startsWith("#") ? (
+                <a href={event.href} className={className} {...handlers}>
+                  {content}
+                </a>
+              ) : (
+                <Link href={event.href} className={className} {...handlers}>
+                  {content}
+                </Link>
+              )}
+            </li>
+          );
+        })}
+      </ul>
 
       {/* Main content */}
       <div className="relative z-10 mx-auto max-w-[1920px] px-6 lg:px-[60px]">
