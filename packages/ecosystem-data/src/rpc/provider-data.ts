@@ -203,7 +203,15 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
       enhanced: {
-        sourceUrl: "https://fluxrpc.com/docs/webhooks",
+        sourceUrl: "https://fluxrpc.com/docs/rpc/getTokenAccountsCount",
+        checkedOn: "2026-12-03",
+      },
+      regions: {
+        sourceUrl: "https://fluxrpc.com/docs/getting-started",
+        checkedOn: "2026-12-03",
+      },
+      sla: {
+        sourceUrl: "https://fluxrpc.com/docs/customer-support",
         checkedOn: "2026-12-03",
       },
     },
