@@ -23,6 +23,7 @@ type EventHeaderProps = {
   logoAlt: string;
   logoHomePath?: string;
   showSpeakersNav?: boolean;
+  showSponsorsNav?: boolean;
   showCta?: boolean;
   ctaLabel?: string;
   lumaId?: string;
@@ -90,6 +91,7 @@ export function EventHeader({
   logoAlt,
   logoHomePath = "/accelerate",
   showSpeakersNav = true,
+  showSponsorsNav = true,
   // Accelerate events that have concluded should remain navigational archives,
   // rather than presenting an unavailable ticket flow.
   showCta = false,
@@ -117,7 +119,9 @@ export function EventHeader({
     ...(agendaPath
       ? [{ href: agendaPath, label: t("nav.agenda"), id: "agenda" as const }]
       : []),
-    { href: hashPath("sponsors"), label: t("nav.sponsors") },
+    ...(showSponsorsNav
+      ? [{ href: hashPath("sponsors"), label: t("nav.sponsors") }]
+      : []),
     { href: hashPath("faq"), label: t("nav.faq") },
   ];
 

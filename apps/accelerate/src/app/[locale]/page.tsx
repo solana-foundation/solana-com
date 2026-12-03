@@ -70,7 +70,7 @@ export default async function HomePage({ params }: PageProps) {
                 name: t("hongKong2027.eventName"),
                 description: t("hongKong2027.eventDescription"),
               },
-              path: "/",
+              path: "/hong-kong",
             },
             {
               event: {
@@ -86,7 +86,7 @@ export default async function HomePage({ params }: PageProps) {
                 name: t("hongKong.eventName"),
                 description: t("hongKong.eventDescription"),
               },
-              path: "/hong-kong",
+              path: "/hong-kong/2026",
             },
             {
               event: {

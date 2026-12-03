@@ -17,7 +17,8 @@ export type AccelerateEvent = {
 
 export const accelerateEvents = {
   hongKong: {
-    homePath: "/accelerate/hong-kong",
+    // The 2026 recap; /accelerate/hong-kong now hosts the 2027 event.
+    homePath: "/accelerate/hong-kong/2026",
     agendaPath: "/accelerate/hong-kong/agenda",
     logoImage: "/images/accelerate-logo.svg",
     logoAlt: "Accelerate APAC",
@@ -35,3 +36,16 @@ export const accelerateEvents = {
     agendaShowSpeakersNav: true,
   },
 } as const satisfies Record<string, AccelerateEvent>;
+
+/**
+ * Hong Kong 2027 event page settings. Dates, venue, and copy live in the
+ * `accelerate.hongKong2027` messages.
+ */
+export const hongKong2027 = {
+  homePath: "/accelerate/hong-kong",
+  translations: "accelerate.hongKong2027",
+  lumaId: "evt-MHCefm6LjyZvvEe",
+  // The Luma event (luma.com/acc-hk) is still a private draft. Set to true once
+  // it is public to show the "Request to Join" buttons.
+  registrationOpen: false,
+} as const;

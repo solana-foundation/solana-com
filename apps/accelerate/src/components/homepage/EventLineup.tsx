@@ -22,11 +22,9 @@ export function EventLineup({ edition = "upcoming" }: EventLineupProps) {
       city: t("eventLineup.events.hongKong2027.city"),
       subtitle: t("eventLineup.events.hongKong2027.subtitle"),
       dateLocation: t("eventLineup.events.hongKong2027.dateLocation"),
-      // No 2027 event pages yet: send visitors to the email signup.
-      href: "#stay-updated",
+      href: "/accelerate/hong-kong",
       external: false,
       active: true,
-      ctaLabel: t("eventCard.getUpdates"),
     },
     {
       image: getImagePath("/images/homepage/miami-card-photo.jpg"),
@@ -63,7 +61,7 @@ export function EventLineup({ edition = "upcoming" }: EventLineupProps) {
       city: t("eventLineup.events.hongKong.city"),
       subtitle: t("eventLineup.events.hongKong.subtitle"),
       dateLocation: t("eventLineup.events.hongKong.dateLocation"),
-      href: "/accelerate/hong-kong",
+      href: "/accelerate/hong-kong/2026",
       external: false,
       active: false,
     },

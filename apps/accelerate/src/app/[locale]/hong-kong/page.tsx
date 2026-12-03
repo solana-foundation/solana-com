@@ -2,21 +2,16 @@ import type { Metadata } from "next";
 import {
   Hero,
   EventDetails,
-  AgendaBanner,
-  Sponsors,
   FAQ,
   GettingThere,
   FooterCTA,
   HashScroll,
 } from "@/components";
-import sponsorsData from "@/data/hong-kong/sponsors.json";
-import { composeSponsors, type SponsorAugmentation } from "@/lib/sponsor-data";
-import type { Sponsor } from "@/types/sponsors";
 import { config } from "@/config";
 import { SeoJsonLd } from "@/components/SeoJsonLd";
 import { getPageMetadata } from "../../metadata";
 import { buildEventStructuredData } from "../../seo";
-import { accelerateEvents } from "@/data/events";
+import { hongKong2027 } from "@/data/events";
 import { getTranslations } from "@workspace/i18n/server";
 
 type PageProps = {
@@ -35,52 +30,66 @@ export async function generateMetadata({
   return getPageMetadata({
     locale,
     path: "/hong-kong",
-    title: t("hongKong.title"),
-    description: t("hongKong.description"),
+    title: t("hongKong2027.title"),
+    description: t("hongKong2027.description"),
     siteTitle: t("site.title"),
     siteDescription: t("site.description"),
     keywords: [
       "Solana Accelerate APAC",
-      "Solana Hong Kong 2026",
+      "Solana Hong Kong 2027",
       "Hong Kong blockchain conference",
       "Solana APAC event",
     ],
   });
 }
 
+/**
+ * Hong Kong 2027 in its pre-event state: dates and venue are set, while the
+ * speakers, agenda, and sponsors sections return as that information is
+ * confirmed. The 2026 recap lives at /hong-kong/2026.
+ */
 export default async function HongKongPage({ params }: PageProps) {
   const { locale } = await params;
   const t = await getTranslations({
     locale,
     namespace: "accelerate.metadata",
   });
-  const sponsors = composeSponsors(
-    sponsorsData.sponsors as SponsorAugmentation[],
-  );
+  const { homePath, translations, lumaId, registrationOpen } = hongKong2027;
 
   return (
     <>
       <SeoJsonLd
         data={buildEventStructuredData(
           {
-            ...config.events.hongKong,
-            name: t("hongKong.eventName"),
-            description: t("hongKong.eventDescription"),
+            ...config.events.hongKong2027,
+            name: t("hongKong2027.eventName"),
+            description: t("hongKong2027.eventDescription"),
           },
           "/hong-kong",
         )}
       />
       <HashScroll />
       <Hero
-        homePath={accelerateEvents.hongKong.homePath}
+        translationPrefix={translations}
+        homePath={homePath}
+        agendaPath={null}
         showSpeakersNav={false}
+        showSponsorsNav={false}
+        showVideo={false}
+        showCta={registrationOpen}
+        lumaId={lumaId}
       />
-      <EventDetails />
-      <AgendaBanner showSpeakersCount={false} />
-      <Sponsors sponsors={sponsors as Sponsor[]} />
-      <FAQ />
-      <GettingThere />
-      <FooterCTA showCta={false} />
+      <EventDetails
+        translationPrefix={`${translations}.eventDetails`}
+        showFocusTopics={false}
+      />
+      <FAQ translationPrefix={`${translations}.faq`} />
+      <GettingThere translationPrefix={`${translations}.gettingThere`} />
+      <FooterCTA
+        translationPrefix={`${translations}.footerCta`}
+        lumaId={lumaId}
+        showCta={registrationOpen}
+      />
     </>
   );
 }
