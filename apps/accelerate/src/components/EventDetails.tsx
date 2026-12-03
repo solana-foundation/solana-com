@@ -14,7 +14,7 @@ function EventDetailRow({ label, value, subValue }: EventDetailRowProps) {
   return (
     <motion.div
       variants={fadeInUp}
-      className="grid grid-cols-1 gap-4 border-b border-white/10 py-6 last:border-b-0 sm:grid-cols-[160px_1fr] md:grid-cols-[240px_1fr] lg:grid-cols-[360px_1fr]"
+      className="grid grid-cols-1 gap-4 border-b border-white/10 py-6 last:border-b-0 sm:grid-cols-[160px_1fr] md:grid-cols-[110px_1fr] lg:grid-cols-[180px_1fr]"
     >
       <p className="gradient-text text-h2 font-space-grotesk">{label}</p>
       <div>

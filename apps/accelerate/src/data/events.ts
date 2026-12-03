@@ -45,7 +45,7 @@ export const hongKong2027 = {
   homePath: "/accelerate/hong-kong",
   translations: "accelerate.hongKong2027",
   lumaId: "evt-MHCefm6LjyZvvEe",
-  // The Luma event (luma.com/acc-hk) is still a private draft. Set to true once
-  // it is public to show the "Request to Join" buttons.
-  registrationOpen: false,
+  // Shows the "Apply to Attend" buttons, which open the Luma event
+  // (luma.com/acc-hk) in a modal. Set to false to hide them.
+  registrationOpen: true,
 } as const;
