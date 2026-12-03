@@ -18,6 +18,7 @@ import { useState } from "react";
 
 const LANGUAGE_LABELS: Record<string, string> = {
   bash: "Bash",
+  cairo: "Cairo",
   go: "Go",
   javascript: "JavaScript",
   json: "JSON",
@@ -36,6 +37,7 @@ export type DocsCodeSnippetProps = {
   code: string;
   language:
     | "bash"
+    | "cairo"
     | "go"
     | "javascript"
     | "json"
@@ -71,6 +73,8 @@ function getPrismLanguage(language: DocsCodeSnippetProps["language"]) {
   if (language === "text" || language === "toml" || language === "python") {
     return null;
   }
+  // Prism has no Cairo grammar. Cairo's syntax is close enough to Rust's.
+  if (language === "cairo") return Prism.languages.rust;
   return Prism.languages[language];
 }
 
