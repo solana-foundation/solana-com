@@ -33,7 +33,7 @@ export function VelocityMarquee({
     damping: 50,
     stiffness: 400,
   });
-  const skew = useTransform(velocity, [-2600, 2600], [14, -14], {
+  const skew = useTransform(velocity, [-2600, 2600], [6, -6], {
     clamp: true,
   });
   // Position within one half of the track, in percent of the track's width.
@@ -47,7 +47,7 @@ export function VelocityMarquee({
     if (speed < -40) direction.current = -1;
     else if (speed > 40) direction.current = 1;
     const step =
-      direction.current * (delta / 1000) * (2.4 + Math.abs(speed) / 180);
+      direction.current * (delta / 1000) * (0.9 + Math.abs(speed) / 700);
     offset.set((((offset.get() + step) % 50) + 50) % 50);
   });
 
@@ -55,7 +55,7 @@ export function VelocityMarquee({
 
   return (
     <div
-      className={`relative overflow-hidden bg-black py-6 md:py-10 ${className}`}
+      className={`relative overflow-hidden bg-black py-5 md:py-7 ${className}`}
     >
       <p className="sr-only">{text}</p>
       <motion.div
@@ -66,7 +66,7 @@ export function VelocityMarquee({
         {phrases.map((index) => (
           <span
             key={index}
-            className="px-6 text-[56px] font-light uppercase leading-none tracking-[2px] text-transparent [-webkit-text-stroke:1px_rgba(255,255,255,0.55)] md:px-10 md:text-[96px] lg:text-[128px]"
+            className="px-4 text-[30px] font-light uppercase leading-none tracking-[1.5px] text-transparent [-webkit-text-stroke:1px_rgba(255,255,255,0.55)] md:px-8 md:text-[44px] lg:text-[60px]"
           >
             {text}
           </span>
