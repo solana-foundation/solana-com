@@ -65,12 +65,12 @@ export const FAQ_TOPICS: FaqTopicMeta[] = [
           {
             typeKey: "guide",
             labelKey: "evm-to-svm-account-model",
-            href: "/developers/migrate-to-solana/complete-guide#accounts",
+            href: "/developers/docs/migrate-to-solana/ethereum/complete-guide#accounts",
           },
           {
             typeKey: "guide",
             labelKey: "evm-to-svm-smart-contracts",
-            href: "/developers/migrate-to-solana/complete-guide#programs",
+            href: "/developers/docs/migrate-to-solana/ethereum/complete-guide#programs",
           },
         ],
       },
@@ -85,12 +85,12 @@ export const FAQ_TOPICS: FaqTopicMeta[] = [
           {
             typeKey: "guide",
             labelKey: "chain-migration-hub",
-            href: "/developers/migrate-to-solana",
+            href: "/developers/docs/migrate-to-solana",
           },
           {
             typeKey: "guide",
             labelKey: "ethereum-to-solana-migration",
-            href: "/developers/migrate-to-solana/ethereum",
+            href: "/developers/docs/migrate-to-solana/ethereum",
           },
         ],
       },
@@ -126,7 +126,7 @@ export const FAQ_TOPICS: FaqTopicMeta[] = [
           {
             typeKey: "guide",
             labelKey: "evm-to-svm-client-differences",
-            href: "/developers/migrate-to-solana/complete-guide#clients-and-nodes",
+            href: "/developers/docs/migrate-to-solana/ethereum/complete-guide#clients-and-nodes",
           },
         ],
         terms: { t0: "rpc-providers", t1: "token-extensions" },
@@ -142,7 +142,7 @@ export const FAQ_TOPICS: FaqTopicMeta[] = [
           {
             typeKey: "guide",
             labelKey: "ethereum-to-solana-migration",
-            href: "/developers/migrate-to-solana/ethereum",
+            href: "/developers/docs/migrate-to-solana/ethereum",
           },
         ],
       },

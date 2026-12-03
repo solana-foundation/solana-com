@@ -38,7 +38,7 @@ export const DEFAULT_MENU_DATA: MenuData = {
       { title: "Cookbook", href: "/developers/cookbook" },
       { title: "Templates", href: "/developers/templates" },
       { title: "Developer hub", href: "/developers" },
-      { title: "Chain migration", href: "/developers/migrate-to-solana" },
+      { title: "Chain migration", href: "/developers/docs/migrate-to-solana" },
       { title: "RPC docs", href: "/docs/rpc" },
     ],
     business: [
