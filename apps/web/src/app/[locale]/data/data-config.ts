@@ -511,7 +511,10 @@ export function getRpcErrorKindOption(value: string) {
   return rpcErrorKindOptions.find((option) => option.value === value);
 }
 
+export type DefaultOffProviders = Partial<Record<DashboardTab, ProviderName[]>>;
+
 export type DataApiResponse = {
+  defaultOff?: DefaultOffProviders;
   generatedAt: string;
   rangeDays: number;
   truncated: boolean;

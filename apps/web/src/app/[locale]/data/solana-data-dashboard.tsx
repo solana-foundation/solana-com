@@ -54,6 +54,8 @@ import {
 } from "./dashboard-metrics";
 import {
   getAvailableProviders,
+  getDefaultOffProviders,
+  getDefaultProviders,
   getFooterProvidersLabel,
   getRpcInfraLabel,
   getRpcRegionLabel,
@@ -183,9 +185,18 @@ export function SolanaDataDashboard() {
     [activeCharts, data?.rows, isSendersTab],
   );
   const availableProviders = useMemo(() => getAvailableProviders(rows), [rows]);
+  const tabDefaultOff = data?.defaultOff?.[activeTab];
+  const defaultOffProviders = useMemo(
+    () => getDefaultOffProviders(availableProviders, tabDefaultOff),
+    [availableProviders, tabDefaultOff],
+  );
+  const defaultProviders = useMemo(
+    () => getDefaultProviders(availableProviders, defaultOffProviders),
+    [availableProviders, defaultOffProviders],
+  );
   const selectedProviders = useMemo(
-    () => parseProviders(providerParam, availableProviders),
-    [availableProviders, providerParam],
+    () => parseProviders(providerParam, availableProviders, defaultProviders),
+    [availableProviders, defaultProviders, providerParam],
   );
   const selectedProviderList = useMemo(
     () => getSelectedProviderList(selectedProviders, availableProviders),
@@ -197,6 +208,7 @@ export function SolanaDataDashboard() {
   );
   const updateQuery = useDashboardQueryUpdater(
     availableProviders,
+    defaultProviders,
     queryString,
     setQueryString,
   );
@@ -214,8 +226,8 @@ export function SolanaDataDashboard() {
       return;
     }
 
-    updateQuery({ providers: new Set(availableProviders) });
-  }, [availableProviders, providerParam, updateQuery]);
+    updateQuery({ providers: new Set(defaultProviders) });
+  }, [availableProviders, defaultProviders, providerParam, updateQuery]);
 
   useEffect(() => {
     if (
@@ -330,6 +342,7 @@ export function SolanaDataDashboard() {
           <DashboardControls
             activeTab={activeTab}
             availableProviders={availableProviders}
+            defaultOffProviders={defaultOffProviders}
             isRefreshing={isRefreshing}
             range={range}
             rpcInfra={rpcInfra}
