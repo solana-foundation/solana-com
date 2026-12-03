@@ -8,6 +8,7 @@ import { YoutubeEmbed } from "./YoutubeEmbed";
 import { EventHeader } from "./EventHeader";
 import { getImagePath } from "@/config";
 import { fadeInUp, stagger } from "@/lib/animations";
+import type { AccelerateNavEventKey } from "@/data/events";
 
 interface HeroProps {
   translationPrefix?: string;
@@ -26,6 +27,7 @@ interface HeroProps {
   ctaLabel?: string;
   lumaId?: string;
   backgroundContent?: React.ReactNode;
+  currentEvent?: AccelerateNavEventKey;
 }
 
 export function Hero({
@@ -45,6 +47,7 @@ export function Hero({
   ctaLabel,
   lumaId,
   backgroundContent,
+  currentEvent,
 }: HeroProps = {}) {
   const t = useTranslations(translationPrefix);
 
@@ -146,6 +149,7 @@ export function Hero({
         showCta={showCta}
         ctaLabel={ctaLabel}
         lumaId={lumaId}
+        currentEvent={currentEvent}
       />
 
       {/* Main Content */}

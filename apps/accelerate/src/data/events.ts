@@ -1,5 +1,16 @@
 /** Shared routing, branding, and translation settings for event-specific pages. */
+/** Event pages listed, in this order, in every Accelerate header. */
+export const accelerateNavEvents = [
+  { key: "hongKong", href: "/accelerate/hong-kong" },
+  { key: "miami", href: "/accelerate/miami" },
+  { key: "hongKongRecap", href: "/accelerate/hong-kong/2026" },
+] as const;
+
+export type AccelerateNavEventKey = (typeof accelerateNavEvents)[number]["key"];
+
 export type AccelerateEvent = {
+  /** This event's entry in `accelerateNavEvents`. */
+  navKey: AccelerateNavEventKey;
   homePath: string;
   agendaPath: string;
   logoImage: string;
@@ -17,6 +28,7 @@ export type AccelerateEvent = {
 
 export const accelerateEvents = {
   hongKong: {
+    navKey: "hongKongRecap",
     // The 2026 recap; /accelerate/hong-kong now hosts the 2027 event.
     homePath: "/accelerate/hong-kong/2026",
     agendaPath: "/accelerate/hong-kong/agenda",
@@ -27,6 +39,7 @@ export const accelerateEvents = {
     agendaShowSpeakersNav: false,
   },
   miami: {
+    navKey: "miami",
     homePath: "/accelerate/miami",
     agendaPath: "/accelerate/miami/agenda",
     logoImage: "/images/accelerate-usa-logo.svg",
@@ -42,6 +55,7 @@ export const accelerateEvents = {
  * `accelerate.hongKong2027` messages.
  */
 export const hongKong2027 = {
+  navKey: "hongKong",
   homePath: "/accelerate/hong-kong",
   translations: "accelerate.hongKong2027",
   lumaId: "evt-MHCefm6LjyZvvEe",

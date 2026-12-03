@@ -79,6 +79,7 @@ export function EventAgendaPage({
           showSpeakersNav={event.agendaShowSpeakersNav}
           activeNav="agenda"
           lumaId={event.lumaId}
+          currentEvent={event.navKey}
         />
       )}
 

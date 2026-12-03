@@ -74,6 +74,7 @@ export default async function HongKong2026Page({ params }: PageProps) {
       <Hero
         homePath={accelerateEvents.hongKong.homePath}
         showSpeakersNav={false}
+        currentEvent={accelerateEvents.hongKong.navKey}
       />
       <EventDetails />
       <AgendaBanner showSpeakersCount={false} />
