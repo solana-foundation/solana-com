@@ -208,10 +208,17 @@ export function EventHeader({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setMobileMenuOpen(false);
     };
+    // The drawer is hidden from xl up, so close it there to release the lock.
+    const desktop = window.matchMedia("(min-width: 1280px)");
+    const onDesktopChange = (event: MediaQueryListEvent) => {
+      if (event.matches) setMobileMenuOpen(false);
+    };
     document.addEventListener("keydown", onKeyDown);
+    desktop.addEventListener("change", onDesktopChange);
     return () => {
       document.body.style.overflow = previousOverflow;
       document.removeEventListener("keydown", onKeyDown);
+      desktop.removeEventListener("change", onDesktopChange);
     };
   }, [mobileMenuOpen]);
 
@@ -350,7 +357,9 @@ export function EventHeader({
 
       <AnimatePresence>
         {mobileMenuOpen && (
-          <div key="mobile-menu" className="fixed inset-0 z-[60] xl:hidden">
+          // Stays below the shared dialog layer (z-50) so the Luma form opened
+          // from the drawer's CTA appears on top of it.
+          <div key="mobile-menu" className="fixed inset-0 z-40 xl:hidden">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
