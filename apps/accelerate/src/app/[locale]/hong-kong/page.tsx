@@ -2,11 +2,14 @@ import type { Metadata } from "next";
 import {
   Hero,
   EventDetails,
+  AgendaBanner,
+  SpeakersComingSoon,
   FAQ,
   GettingThere,
   FooterCTA,
   HashScroll,
 } from "@/components";
+import { VideoCarousel, StayUpdated } from "@/components/homepage";
 import { config } from "@/config";
 import { SeoJsonLd } from "@/components/SeoJsonLd";
 import { getPageMetadata } from "../../metadata";
@@ -44,9 +47,10 @@ export async function generateMetadata({
 }
 
 /**
- * Hong Kong 2027 in its pre-event state: dates and venue are set, while the
- * speakers, agenda, and sponsors sections return as that information is
- * confirmed. The 2026 recap lives at /hong-kong/2026.
+ * Hong Kong 2027 in its pre-event state: dates and venue are set, the agenda
+ * and speakers sections say they are coming, and the 2026 session recordings
+ * and email signup fill in until the program is confirmed. Sponsors return
+ * when they are announced. The 2026 recap lives at /hong-kong/2026.
  */
 export default async function HongKongPage({ params }: PageProps) {
   const { locale } = await params;
@@ -72,8 +76,7 @@ export default async function HongKongPage({ params }: PageProps) {
       <Hero
         translationPrefix={translations}
         homePath={homePath}
-        agendaPath={null}
-        showSpeakersNav={false}
+        agendaPath="#agenda"
         showSponsorsNav={false}
         showVideo={false}
         showCta={registrationOpen}
@@ -82,7 +85,21 @@ export default async function HongKongPage({ params }: PageProps) {
       <EventDetails
         translationPrefix={`${translations}.eventDetails`}
         showFocusTopics={false}
+        showIntro
       />
+      <AgendaBanner
+        id="agenda"
+        translationPrefix={`${translations}.agendaBanner`}
+        agendaPath="#stay-updated"
+        showSessionsCount={false}
+        showSpeakersCount={false}
+      />
+      <SpeakersComingSoon translationPrefix={`${translations}.speakers`} />
+      {/* Homepage sections assume white text from their page wrapper. */}
+      <div className="text-white">
+        <VideoCarousel />
+        <StayUpdated placement="hong_kong_2027_stay_updated" />
+      </div>
       <FAQ translationPrefix={`${translations}.faq`} />
       <GettingThere translationPrefix={`${translations}.gettingThere`} />
       <FooterCTA
