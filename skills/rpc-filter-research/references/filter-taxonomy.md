@@ -33,6 +33,13 @@ Do not assume all features are included in a provider's free plan because both
 tags are present. Separate add-ons and adjacent products must explicitly apply
 to that provider's Solana offering, with the distinction preserved in the note.
 
+For `sla`, official pricing or plan terms explicitly listing uptime or support
+SLAs for an identified Solana plan establish availability. A private order form
+need not be public. Retain any order-form or incorporated-SLA conditions in the
+note; only publish specific service levels or remedies when directly evidenced.
+Generic reliability claims and sales invitations without an identified SLA
+offering do not qualify.
+
 Historical data does not promise full history from genesis, historical account
 state, or identical Mainnet/Devnet/Testnet retention. Yellowstone gRPC does not
 imply archive access. Multiple regions do not prove user-selectable endpoints,

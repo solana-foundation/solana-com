@@ -271,7 +271,12 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-03",
       },
       regions: {
-        sourceUrl: "https://www.helius.dev/docs/dedicated-nodes",
+        sourceUrl:
+          "https://www.helius.dev/docs/faqs/rpc#can-i-get-a-specific-region-for-my-rpc-endpoint",
+        checkedOn: "2026-12-03",
+      },
+      sla: {
+        sourceUrl: "https://www.helius.dev/pricing",
         checkedOn: "2026-12-03",
       },
     },

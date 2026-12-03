@@ -46,17 +46,17 @@ identify that product.
 
 ## The nine filters
 
-| Filter (stable ID)                        | What qualifies                                                                                                                                                    | What does not establish the claim                                                                                                  |
-| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| **WebSocket subscriptions** (`websocket`) | Standard Solana PubSub subscriptions for account, program, slot, or signature updates over WebSocket.                                                             | HTTP RPC alone, proprietary streams alone, or WebSockets documented only for another chain.                                        |
-| **Yellowstone gRPC** (`grpc`)             | A hosted service delivering Solana validator Geyser account, transaction, slot, or block streams over gRPC, including documented Yellowstone-compatible services. | WebSocket subscriptions, generic gRPC support, or a validator plugin repository without a hosted offering.                         |
-| **Historical data** (`history`)           | Transactions, blocks, or signatures older than a node's recent window. Record the documented retention range and network.                                         | Recent RPC reads, historical token prices alone, or multi-chain archive marketing without Solana support.                          |
-| **Extended APIs** (`enhanced`)            | Solana methods beyond standard JSON-RPC, such as Digital Asset Standard (DAS), token APIs, parsed events, or documented extended data APIs.                       | Standard RPC methods, SDK wrappers alone, or claims of enhanced performance without additional methods.                            |
-| **Free plan** (`free`)                    | An ongoing no-cost Solana RPC plan, usually capped by requests or credits. Record sign-in requirements and network limits.                                        | Expiring credits, a time-limited trial, or a generic “start free” slogan contradicted by plan terms.                               |
-| **Trial** (`trial`)                       | Time-limited free access to paid service features. Record the product, duration, and eligibility when documented.                                                 | An ongoing free plan alone, a demo, or a sales consultation without evidence of actual trial access.                               |
-| **Dedicated nodes** (`dedicated`)         | A Solana node reserved for the customer's traffic. Identify Enterprise, separately quoted, or product-specific restrictions.                                      | A private API key, shared paid infrastructure, dedicated support, or hardware reserved for the provider's own operation.           |
-| **Multiple regions** (`regions`)          | Solana endpoints offered in more than one geographic region, including documented regional routing.                                                               | A global company, CDN presence alone, or multiple chains or clusters presented as regions.                                         |
-| **Published SLA** (`sla`)                 | Published service terms with uptime or support commitments applicable to the Solana offering. Record eligible plans and contractual conditions.                   | Status-page uptime, marketing reliability claims, targets without service terms, or an invitation to negotiate an unpublished SLA. |
+| Filter (stable ID)                        | What qualifies                                                                                                                                                    | What does not establish the claim                                                                                        |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| **WebSocket subscriptions** (`websocket`) | Standard Solana PubSub subscriptions for account, program, slot, or signature updates over WebSocket.                                                             | HTTP RPC alone, proprietary streams alone, or WebSockets documented only for another chain.                              |
+| **Yellowstone gRPC** (`grpc`)             | A hosted service delivering Solana validator Geyser account, transaction, slot, or block streams over gRPC, including documented Yellowstone-compatible services. | WebSocket subscriptions, generic gRPC support, or a validator plugin repository without a hosted offering.               |
+| **Historical data** (`history`)           | Transactions, blocks, or signatures older than a node's recent window. Record the documented retention range and network.                                         | Recent RPC reads, historical token prices alone, or multi-chain archive marketing without Solana support.                |
+| **Extended APIs** (`enhanced`)            | Solana methods beyond standard JSON-RPC, such as Digital Asset Standard (DAS), token APIs, parsed events, or documented extended data APIs.                       | Standard RPC methods, SDK wrappers alone, or claims of enhanced performance without additional methods.                  |
+| **Free plan** (`free`)                    | An ongoing no-cost Solana RPC plan, usually capped by requests or credits. Record sign-in requirements and network limits.                                        | Expiring credits, a time-limited trial, or a generic “start free” slogan contradicted by plan terms.                     |
+| **Trial** (`trial`)                       | Time-limited free access to paid service features. Record the product, duration, and eligibility when documented.                                                 | An ongoing free plan alone, a demo, or a sales consultation without evidence of actual trial access.                     |
+| **Dedicated nodes** (`dedicated`)         | A Solana node reserved for the customer's traffic. Identify Enterprise, separately quoted, or product-specific restrictions.                                      | A private API key, shared paid infrastructure, dedicated support, or hardware reserved for the provider's own operation. |
+| **Multiple regions** (`regions`)          | Solana endpoints offered in more than one geographic region, including documented regional routing.                                                               | A global company, CDN presence alone, or multiple chains or clusters presented as regions.                               |
+| **Published SLA** (`sla`)                 | Published service or plan terms explicitly offering uptime or support SLAs for Solana. Record eligible plans and contractual conditions.                          | Status-page uptime, generic reliability claims, or sales invitations without an identified SLA offering.                 |
 
 ## Common interpretation questions
 
@@ -74,11 +74,16 @@ identify that product.
   access.
 - **Regional coverage:** multiple regions do not establish user-selectable
   endpoints, automatic failover, or a particular latency.
-- **Service commitments:** a published support-response commitment can qualify;
-  an uptime percentage is not required. When general terms defer commitments to
-  an order form or incorporated SLA, reviewers need public applicable terms
-  establishing the commitment. Advertising that custom SLAs are available is
-  insufficient by itself.
+- **Service commitments:** official pricing or plan terms that explicitly list
+  uptime or support SLAs for an identified Solana plan can establish
+  availability. A published support-response commitment can qualify; an uptime
+  percentage is not required. A private order form is not required as public
+  evidence of availability. When general terms defer commitments and remedies to
+  an order form or incorporated SLA, retain that qualification in the note.
+  Publish specific percentages, response times, exclusions, or remedies only
+  when the supporting source establishes them. Generic reliability claims or
+  sales invitations that identify no applicable SLA offering remain
+  insufficient.
 
 ## Conflicting or incomplete sources
 
