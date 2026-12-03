@@ -3,6 +3,7 @@ import type { DashboardTab } from "./data-config";
 /** Providers shown in the per-tab link table, in display order. */
 export const providerLinkNames = [
   "Allium",
+  "Birdeye",
   "Blockworks",
   "DeFiLlama",
   "Dune",
@@ -47,6 +48,7 @@ export const providerLinks: Record<
   },
   stablecoins: {
     Allium: `${alliumSolanaDocs}/stablecoins`,
+    Birdeye: "https://birdeyeterminal.com/solana/insights/stablecoins",
     Blockworks: `${blockworksSolana}/solana-stablecoins-new`,
     DeFiLlama: "https://defillama.com/stablecoins/solana",
     Dune: `${duneDocs}/curated/stablecoins/activity-enriched/stablecoins-solana-activity-enriched`,
