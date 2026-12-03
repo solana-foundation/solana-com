@@ -47,7 +47,7 @@ export function VelocityMarquee({
     if (speed < -40) direction.current = -1;
     else if (speed > 40) direction.current = 1;
     const step =
-      direction.current * (delta / 1000) * (0.9 + Math.abs(speed) / 700);
+      direction.current * (delta / 1000) * (0.3 + Math.abs(speed) / 900);
     offset.set((((offset.get() + step) % 50) + 50) % 50);
   });
 
