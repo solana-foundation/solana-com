@@ -38,6 +38,7 @@ import { NewsletterForm } from "./newsletter-form.client";
 
 /** Links open in the same tab; only off-site ones open a new tab, with the arrow. */
 const HACKATHONS_URL = "https://hackathons.solana.com";
+const MIGRATE_PATH = "/developers/docs/migrate-to-solana";
 const PAYMENTS_ORG_URL = "https://payments.org";
 
 type Translate = (key: string, values?: Record<string, string>) => string;
@@ -518,6 +519,16 @@ export async function DevelopersHub({
               ))}
             </ul>
           </div>
+          <p className="m-0 mt-5 text-sm text-[var(--dl-muted)]">
+            {t("why.migrate.body")}{" "}
+            <a
+              href={href(MIGRATE_PATH)}
+              data-testid="migrate"
+              className={inlineLink}
+            >
+              {t("why.migrate.link")}
+            </a>
+          </p>
         </div>
       </section>
 
