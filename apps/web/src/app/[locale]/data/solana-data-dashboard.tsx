@@ -69,6 +69,7 @@ import {
 import { DataResourceCarousel } from "./dashboard-resources";
 import { ProviderLinkTable } from "./provider-link-table";
 import { SenderProviderExperience } from "./sender-provider-experience";
+import { SenderLandingPerformance } from "./sender-landing-performance";
 import {
   getVisibleCoverageProviders,
   StablecoinCoverageTable,
@@ -108,6 +109,7 @@ export function SolanaDataDashboard() {
     rpcMethod,
     rpcRegion,
     rpcTimeframe,
+    landingRegion,
     setQueryString,
   } = useDashboardQueryParams();
   const isRpcTab = activeTab === "rpc";
@@ -431,6 +433,14 @@ export function SolanaDataDashboard() {
               ) : null}
             </>
           )
+        ) : null}
+
+        {isSendersTab ? (
+          <SenderLandingPerformance
+            region={landingRegion}
+            pageTimeframe={rpcTimeframe}
+            onRegionChange={(region) => updateQuery({ landingRegion: region })}
+          />
         ) : null}
 
         <DataResourceCarousel />
