@@ -22,6 +22,23 @@ function render(groups: ReleaseGroup[]) {
   );
 }
 
+function upgrade(
+  slug: string,
+  stage: ReleaseGroup["upgrades"][number]["stage"],
+): ReleaseGroup["upgrades"][number] {
+  return {
+    slug,
+    title: slug,
+    description: "",
+    subtitle: "",
+    publishedAt: null,
+    stage,
+    metrics: [],
+    release: null,
+    order: null,
+  };
+}
+
 const protocol: ReleaseGroup = {
   key: "future-protocol",
   name: "Future protocol",
@@ -33,88 +50,82 @@ const protocol: ReleaseGroup = {
   upgrades: [],
 };
 
-describe("upgrade listing fallbacks", () => {
-  it("shows unknown client versions without a fabricated release link or client shipping state", () => {
+describe("upgrade listing", () => {
+  it("shows unknown client versions without a fabricated release link", () => {
     const markup = render([protocol]);
     expect(markup).toContain("New validator");
     expect(markup).toContain("Version TBA");
-    expect(markup).toContain("Protocol: Shipped");
-    expect(markup).toContain("Future protocol overview");
+    expect(markup).toContain("Shipped");
     expect(markup).toContain("Upgrade details are TBA.");
     expect(markup).not.toContain("<a ");
     expect(markup).not.toContain("Read the overview");
   });
 
-  it("keeps a supported-clients section when no client releases are known", () => {
+  it("says supporting clients are TBA when none are known", () => {
     const markup = render([{ ...protocol, clients: [] }]);
-    expect(markup).toContain("Supported validator clients");
     expect(markup).toContain("Supporting client versions are TBA.");
   });
 
-  it("renders dynamic parent and child filters when protocol, client, legacy, and stage data exist", () => {
+  it("offers only small stage buttons as filters", () => {
     const markup = render([
       {
         ...protocol,
         key: "p-1",
         name: "Solana X",
-        clients: [
-          { name: "Client One", version: "v1.2", url: null },
-          { name: "Client Two", version: "", url: null },
-        ],
+        clients: [{ name: "Client One", version: "v1.2", url: null }],
         upgrades: [
-          {
-            slug: "feat-1",
-            title: "Feature One",
-            description: "",
-            subtitle: "",
-            publishedAt: null,
-            stage: "pending_activation",
-            metrics: [],
-            release: "p-1",
-            order: 1,
-          },
+          upgrade("feat-1", "pending_activation"),
+          upgrade("feat-2", "in_development"),
         ],
-      },
-      {
-        key: "legacy-1",
-        name: "Legacy 1",
-        kind: "client",
-        status: "shipped",
-        expectedDate: null,
-        overview: null,
-        clients: [],
-        upgrades: [],
       },
     ]);
 
-    expect(markup).toContain("Legacy client releases");
-    expect(markup).toContain("Validator client");
+    expect(markup).not.toContain("<select");
+    expect(markup).not.toContain("Validator client");
+    expect(markup).not.toContain("Protocol version");
+    expect(markup.match(/aria-pressed/g)).toHaveLength(3);
+    expect(markup).toContain("All stages");
     expect(markup).toContain("Client One");
-    expect(markup).toContain("Client Two");
-    expect(markup).toContain("Client version");
-    expect(markup).toContain("Client One v1.2");
-    expect(markup).toContain("Upgrade stage");
-    // Every filter is a dropdown, with one button to clear them all.
-    expect(markup.match(/<select/g)).toHaveLength(4);
-    expect(markup).toContain('<optgroup label="Other releases">');
-    expect(markup).toContain("Clear filters");
+  });
+
+  it("bundles client releases under Solana Beta after protocol versions", () => {
+    const markup = render([
+      { ...protocol, upgrades: [upgrade("feat-1", "live")] },
+      {
+        ...protocol,
+        key: "agave-4-1",
+        name: "Agave 4.1",
+        kind: "client",
+        clients: [],
+        upgrades: [upgrade("feat-2", "live")],
+      },
+    ]);
+
+    const betaIndex = markup.indexOf("Solana Beta");
+    expect(betaIndex).toBeGreaterThan(markup.indexOf("Future protocol"));
+    expect(markup.indexOf("Agave 4.1")).toBeGreaterThan(betaIndex);
+    expect(markup).toContain("1 release");
+    expect(markup).toContain('<h4 class="m-0');
+  });
+
+  it("hides the stage filter when every upgrade is in the same stage", () => {
+    const markup = render([
+      { ...protocol, upgrades: [upgrade("feat-1", "live")] },
+    ]);
     expect(markup).not.toContain("aria-pressed");
   });
 
-  it("highlights the matching child client version in SupportedClients", () => {
+  it("renders supported clients inline in compact mode", () => {
     const markup = renderToStaticMarkup(
       <NextIntlClientProvider locale="en" messages={messages} timeZone="UTC">
         <SupportedClients
-          clients={[
-            { name: "Agave", version: "v4.4.1", url: null },
-            { name: "Firedancer", version: "v26.10.8", url: null },
-          ]}
-          selectedClientVersion="Agave::v4.4.1"
+          clients={[{ name: "Agave", version: "v4.4.1", url: null }]}
+          compact
         />
       </NextIntlClientProvider>,
     );
 
-    expect(markup).toContain('data-highlighted="true"');
-    expect(markup).toContain("opacity-55");
+    expect(markup).toContain("Supported clients");
+    expect(markup).not.toContain("<h3");
   });
 });

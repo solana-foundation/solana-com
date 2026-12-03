@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { useLocale } from "next-intl";
+import { ArrowDown } from "@boxicons/react/ArrowDown";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import { Broadcast } from "@boxicons/react/Broadcast";
 import { Check } from "@boxicons/react/Check";
@@ -13,10 +14,18 @@ import { CodeAlt } from "@boxicons/react/CodeAlt";
 import { Globe } from "@boxicons/react/Globe";
 import { Key } from "@boxicons/react/Key";
 import { Shield } from "@boxicons/react/Shield";
-import type { RpcFeatureGroup, RpcFeatureId } from "./provider-features";
+import type {
+  RpcFeatureGroup,
+  RpcFeatureId,
+} from "@workspace/ecosystem-data/rpc";
 import { RpcNetworkMap } from "./RpcNetworkMap";
 import { Jack } from "./Jack";
 import { RpcProviderDirectory } from "./RpcProviderDirectory";
+import type {
+  RpcProviderLinkKind,
+  RpcProviderLinks,
+  RpcProviderLogos,
+} from "./provider-logos";
 import { Container } from "@/component-library/container";
 import { Button } from "@/component-library/button";
 import { Button as SharedButton } from "@workspace/ui/button";
@@ -151,6 +160,8 @@ export type RpcCopy = {
   tableCaption: string;
   providerColumn: string;
   featuresDocumented: string;
+  companyLinks: string;
+  linkLabels: Record<RpcProviderLinkKind, string>;
   removeFilter: string;
   matchesWithout: string;
   diffOnly: string;
@@ -199,7 +210,17 @@ const section =
 /** How long a copy button keeps its "Copied" label. */
 const COPIED_MS = 2000;
 
-export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
+export function RpcPage({
+  copy,
+  locale,
+  logos,
+  links,
+}: {
+  copy: RpcCopy;
+  locale: string;
+  logos: RpcProviderLogos;
+  links: RpcProviderLinks;
+}) {
   const [path, setPath] = useState<RpcPath>("production");
   const [copied, setCopied] = useState<EndpointId | null>(null);
   const [copyError, setCopyError] = useState<EndpointId | null>(null);
@@ -272,6 +293,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
     production: copy.pathProduction,
   };
   const selected = pathDetails[path];
+  const SelectedArrow = selected.href.startsWith("#") ? ArrowDown : ArrowRight;
 
   return (
     <main className="bg-nd-bg font-brand text-nd-high-em-text [&_:where(h1,h2,h3,h4,p,ul,ol,dl,dd)]:mb-0 [&_:where(ul,ol)]:pl-0">
@@ -302,7 +324,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                     variant="cta"
                     showLeftIcon
                     leftIcon={
-                      <ArrowRight className="size-4" aria-hidden="true" />
+                      <SelectedArrow className="size-4" aria-hidden="true" />
                     }
                     className={focus}
                   >
@@ -448,7 +470,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
                     className={`mt-6 inline-flex items-center gap-2 text-base font-medium text-white underline decoration-white/40 underline-offset-[6px] hover:decoration-white ${focus}`}
                   >
                     {selected.action}
-                    <ArrowRight className="size-4" aria-hidden="true" />
+                    <SelectedArrow className="size-4" aria-hidden="true" />
                   </a>
                 </div>
                 <div className="grid content-start gap-8 sm:grid-cols-2">
@@ -608,7 +630,7 @@ export function RpcPage({ copy, locale }: { copy: RpcCopy; locale: string }) {
         </Container>
       </section>
 
-      <RpcProviderDirectory copy={copy} />
+      <RpcProviderDirectory copy={copy} logos={logos} links={links} />
 
       <section
         className="border-b border-nd-border-light"
