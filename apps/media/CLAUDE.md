@@ -247,7 +247,7 @@ Pre-commit formatting:
 
 - Local uploads: `public/uploads/`
 - Remote images allowed only from the hosts in `next.config.ts`
-  `images.remotePatterns` (podcast CDNs, one CloudFront distribution and the
+  `images.remotePatterns` (podcast CDNs, two CloudFront distributions and the
   Foundation's Cloudinary path); multi-tenant hosts such as `*.vercel.app` are
   deliberately not allowed
 

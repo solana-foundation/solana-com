@@ -55,8 +55,8 @@ describe("docs tabs on /developers", () => {
       "/developers/docs/payments",
       "/developers/docs/assets",
       "/developers/docs/defi",
-      "/developers/docs/migrate-to-solana",
       "/developers/docs/core",
+      "/developers/docs/migrate-to-solana",
       "/developers/docs/tools",
       "/developers/docs/rpc",
       "/developers/docs/video-guides",
@@ -64,8 +64,9 @@ describe("docs tabs on /developers", () => {
     expect(tabs.filter((tab) => tab.alignEnd).map((tab) => tab.key)).toEqual([
       "video-tutorials",
     ]);
-    // The divider follows the 5th tab, as in content/styles/theme.css.
-    expect(tabs[4]!.label).toBe("Migrate to Solana");
+    // The divider follows the 4th tab, as in content/styles/theme.css.
+    expect(tabs[3]!.label).toBe("Markets");
+    expect(tabs[5]!.label).toBe("Migrate to Solana");
   });
 
   it("uses English labels and locale-prefixed hrefs in every locale", () => {

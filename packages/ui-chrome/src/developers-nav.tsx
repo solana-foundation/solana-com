@@ -54,9 +54,8 @@ type DocsTab = {
 
 /**
  * The docs tabs, in the order of the docs tab bar (apps/docs
- * content/navigation/en.json): Start here · Payments · Assets · Markets · Chain
- * migration | How Solana works · Resources · API · Video tutorials ↗
- * (right-aligned).
+ * content/navigation/en.json): Start here · Payments · Assets · Markets | How Solana
+ * works · Migrate to Solana · Resources · API · Video tutorials ↗ (right-aligned).
  */
 const DOCS_TABS: DocsTab[] = [
   {
@@ -101,11 +100,6 @@ const DOCS_TABS: DocsTab[] = [
     label: "markets",
     to: "/developers/docs/defi",
     Icon: MarketsIcon,
-  },
-  {
-    label: "chainMigration",
-    to: "/developers/docs/migrate-to-solana",
-    Icon: ChainMigrationIcon,
     dividerAfter: true,
   },
   {
@@ -113,6 +107,11 @@ const DOCS_TABS: DocsTab[] = [
     to: "/developers/docs/core",
     Icon: ConceptsIcon,
     match: ["/developers/docs/references"],
+  },
+  {
+    label: "chainMigration",
+    to: "/developers/docs/migrate-to-solana",
+    Icon: ChainMigrationIcon,
   },
   {
     label: "resources",

@@ -1,5 +1,15 @@
 # ECO-859: RPC directory research and source audit
 
+For the 3 December 2026 provider/filter refresh, see the
+[RPC research audit](../../skills/rpc-filter-research/references/audits/2026-12-03.md)
+and its adjacent field-level JSON ledger. The original research and design
+decisions below remain historical context.
+
+Current ownership: `packages/ecosystem-data/src/rpc/` owns canonical provider
+records, nested feature evidence, and filter IDs/groups. The web `providers.ts`
+module composes benchmark mappings and latency helpers. File ownership described
+in the original design notes below is historical.
+
 Research checked 27 October 2026. This is an editorial working record, not an
 endorsement or a performance comparison. Reachability was checked with an HTTP
 HEAD request following redirects; a 200 response does not prove a provider's

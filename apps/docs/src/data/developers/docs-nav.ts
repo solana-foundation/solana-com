@@ -91,9 +91,9 @@ const EN_TABS = (enNav.tabs as NavNode[])
 
 /**
  * Tabs after which the docs header draws a hairline divider (apps/docs
- * styles/theme.css section 5: after the 5th tab, Migrate to Solana).
+ * styles/theme.css section 5: after the 4th tab, Markets).
  */
-export const DOCS_TAB_DIVIDER_AFTER = 4;
+export const DOCS_TAB_DIVIDER_AFTER = 3;
 
 export function getDocsTabs(locale: string): DocsTab[] {
   return EN_TABS.map(({ english, ...tab }) => ({

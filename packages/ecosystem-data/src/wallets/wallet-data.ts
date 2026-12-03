@@ -4,6 +4,7 @@ import type { WalletCategory, WalletFeature, WalletPlatform } from "./taxonomy";
 import defaultWalletIcon from "../../assets/wallets/wallet-placeholder-icon.webp";
 import arculusIcon from "../../assets/wallets/icons/arculus.webp";
 import atomicwalletIcon from "../../assets/wallets/icons/atomicwallet.webp";
+import aurusIcon from "../../assets/wallets/icons/aurus.webp";
 import aviciIcon from "../../assets/wallets/icons/avici.webp";
 import backpackIcon from "../../assets/wallets/icons/backpack.webp";
 import bcVaultIcon from "../../assets/wallets/icons/bc-vault.webp";
@@ -55,6 +56,7 @@ import fordefiIcon from "../../assets/wallets/icons/fordefi.webp";
 import foxwalletIcon from "../../assets/wallets/icons/foxwallet.webp";
 import fuseIcon from "../../assets/wallets/icons/fuse.webp";
 import fxwalletIcon from "../../assets/wallets/icons/fxwallet.webp";
+import galaxyCustodyIcon from "../../assets/wallets/icons/galaxy-custody.webp";
 import gateIcon from "../../assets/wallets/icons/gate.webp";
 import gemIcon from "../../assets/wallets/icons/gem.webp";
 import guardaIcon from "../../assets/wallets/icons/guarda.webp";
@@ -122,6 +124,7 @@ import salmonIcon from "../../assets/wallets/icons/salmon.webp";
 import sanctumIcon from "../../assets/wallets/icons/sanctum.webp";
 import secuxIcon from "../../assets/wallets/icons/secux.webp";
 import seedVaultWalletIcon from "../../assets/wallets/icons/seed-vault-wallet.webp";
+import sendwaveIcon from "../../assets/wallets/icons/sendwave.webp";
 import siidIcon from "../../assets/wallets/icons/siid.webp";
 import solflareIcon from "../../assets/wallets/icons/solflare.webp";
 import speedIcon from "../../assets/wallets/icons/speed.webp";
@@ -221,6 +224,17 @@ const walletRecords = {
     icon: arculusIcon,
     lastVerified: "2026-09-02",
   },
+  aurus: {
+    name: "Aurus",
+    category: "consumer",
+    platforms: ["ios", "android"],
+    features: ["non_custodial", "staking", "hardware", "solana_native"],
+    description:
+      "Self-custody Solana trading wallet for iOS and Android with quotes from multiple swap venues, portfolio alerts, SOL liquid staking, and Ledger signing",
+    website: "https://www.aur.us/",
+    icon: aurusIcon,
+    lastVerified: "2026-12-02",
+  },
   avici: {
     name: "Avici",
     category: "payments",
@@ -302,7 +316,7 @@ const walletRecords = {
     ],
     description:
       "Self-custody wallet spanning 130+ blockchains with MPC security, gas-free Solana transfers via GetGas, Solana Pay QR payments, native SOL staking, and card-based fiat on/off-ramps",
-    website: "https://web3.bitget.com/en/",
+    website: "https://web3.bitget.com/",
     icon: bitgetIcon,
     lastVerified: "2026-09-02",
   },
@@ -490,7 +504,6 @@ const walletRecords = {
       "non_custodial",
       "buy_crypto",
       "sell_crypto",
-      "card_spending",
       "open_source",
       "hardware",
       "multi_chain",
@@ -639,11 +652,11 @@ const walletRecords = {
     lastVerified: "2026-09-02",
   },
   coinbase: {
-    name: "Base",
+    name: "Coinbase Wallet",
     companyId: "coinbase",
-    aliases: ["base-app", "base-formerly-coinbase", "coinbase-wallet"],
+    aliases: ["base", "base-app", "base-formerly-coinbase", "coinbase-wallet"],
     category: "consumer",
-    platforms: ["ios", "android", "chrome"],
+    platforms: ["ios", "android", "chrome", "web"],
     features: [
       "non_custodial",
       "buy_crypto",
@@ -654,8 +667,8 @@ const walletRecords = {
       "multi_chain",
     ],
     description:
-      "Coinbase's self-custody everything app, formerly Coinbase Wallet, trading Bitcoin, Ethereum, and Solana with card and bank purchases, gasless USDC sends, and passkey cloud backups",
-    website: "https://base.app/",
+      "Coinbase self-custody wallet with mobile apps and a web trading terminal, supporting Bitcoin, Ethereum, and Solana, fiat funding, and passkey backups",
+    website: "https://wallet.coinbase.com/",
     icon: coinbaseIcon,
     lastVerified: "2026-09-02",
   },
@@ -757,7 +770,7 @@ const walletRecords = {
     features: ["custodial", "buy_crypto", "multi_chain"],
     description:
       "Custodial multi-chain wallet with iOS, Android, web, and Chrome extension apps, card and Apple Pay purchases, crypto-backed loans, and Solana among nine supported networks",
-    website: "https://cropty.io/",
+    website: "https://www.cropty.io/",
     icon: croptyIcon,
     lastVerified: "2026-09-02",
   },
@@ -809,9 +822,9 @@ const walletRecords = {
     name: "Cryptomus",
     category: "consumer",
     platforms: ["ios", "android", "web"],
-    features: ["custodial", "get_paid", "card_spending", "multi_chain"],
+    features: ["custodial", "get_paid", "multi_chain", "buy_crypto"],
     description:
-      "Custodial hot wallet and merchant payment platform with web and mobile apps, SOL invoices and checkout, fee-free internal transfers, conversion, and card or bank crypto purchases",
+      "Custodial wallet and merchant payment platform with web and mobile apps, Solana invoices and checkout, internal transfers, and card or bank crypto purchases",
     website: "https://cryptomus.com/",
     icon: cryptomusIcon,
     lastVerified: "2026-09-02",
@@ -860,9 +873,9 @@ const walletRecords = {
     name: "D3fenders",
     category: "consumer",
     platforms: ["chrome"],
-    features: ["non_custodial", "hold_nfts", "multi_chain", "multi_sig"],
+    features: ["non_custodial", "hold_nfts", "multi_chain"],
     description:
-      "Self-custody browser wallet for Solana and multiple EVM networks with NFT support, Wallet Standard compatibility, and optional multi-approval vault protection",
+      "Self-custody browser wallet for Solana and EVM networks with NFT transfers, Wallet Standard connectivity, and optional vault protection requiring a wallet signature and a 2FA code",
     website: "https://d3fenders.com/",
     icon: d3fendersIcon,
     lastVerified: "2026-09-02",
@@ -871,10 +884,10 @@ const walletRecords = {
     name: "D'CENT",
     aliases: ["dcent-wallet"],
     category: "hardware",
-    platforms: ["ios", "android", "hardware"],
+    platforms: ["ios", "android", "hardware", "chrome", "brave", "edge"],
     features: ["non_custodial", "hold_nfts", "hardware", "multi_chain"],
     description:
-      "Biometric hardware wallet with a mobile companion app for SOL and SPL assets, Solana dApps and NFTs, and a broad set of additional blockchain networks",
+      "Biometric hardware wallet with mobile companion apps and a hardware-backed Chromium extension, supporting SOL and SPL assets, Solana dApps and NFTs, and other blockchain networks",
     website: "https://store.dcentwallet.com/pages/solana-wallet",
     icon: dcentIcon,
     lastVerified: "2026-09-02",
@@ -935,7 +948,7 @@ const walletRecords = {
     ],
     description:
       "Non-custodial embedded wallet infrastructure with TSS-MPC signing, passkey and social login, onramp funding, and sponsored Solana transaction fees across EVM, Solana, Bitcoin, and Sui",
-    website: "https://www.dynamic.xyz/",
+    website: "https://www.fireblocks.com/dynamic",
     icon: dynamicIcon,
     lastVerified: "2026-09-02",
   },
@@ -1068,7 +1081,7 @@ const walletRecords = {
     ],
     description:
       "Non-custodial embedded wallet infrastructure with MPC key management, web, iOS, and Android SDKs, seedless cloud-backup recovery, and gas sponsorship across Solana, Bitcoin, and EVM chains",
-    website: "https://www.fireblocks.com/platforms/embedded-wallets",
+    website: "https://www.fireblocks.com/products/embedded-wallets",
     icon: fireblocksEmbeddedIcon,
     lastVerified: "2026-09-02",
   },
@@ -1093,16 +1106,17 @@ const walletRecords = {
   fordefi: {
     name: "Fordefi",
     category: "institutional",
-    platforms: ["chrome", "web", "api", "sdk"],
+    platforms: ["ios", "android", "chrome", "web", "api", "sdk"],
     features: [
       "non_custodial",
       "mpc",
       "spending_limits",
       "private_key_infrastructure",
       "multi_chain",
+      "gas_abstraction",
     ],
     description:
-      "Institutional non-custodial MPC wallet with a browser extension, web console, APIs and SDKs, configurable transaction policies, and native Solana and EVM support",
+      "Institutional MPC self-custody wallet with mobile approvals, a browser extension, a web console, and APIs, supporting configurable transaction policies and fee sponsorship for in-app transfers on Solana and other supported networks",
     website: "https://www.fordefi.com/",
     icon: fordefiIcon,
     lastVerified: "2026-09-02",
@@ -1155,6 +1169,26 @@ const walletRecords = {
     website: "https://www.fxwallet.com/",
     icon: fxwalletIcon,
     lastVerified: "2026-09-02",
+  },
+  "galaxy-custody": {
+    name: "Galaxy Custody Infrastructure",
+    companyId: "galaxy",
+    aliases: ["gk8", "gk8-by-galaxy", "galaxycustody"],
+    category: "institutional",
+    platforms: ["android"],
+    features: [
+      "non_custodial",
+      "mpc",
+      "spending_limits",
+      "private_key_infrastructure",
+      "multi_chain",
+      "multi_sig",
+    ],
+    description:
+      "Institutional self-custody infrastructure, formerly GK8, with Solana DeFi access through uMPC wallets, role-based transaction policies, and multi-step approvals",
+    website: "https://www.galaxy.com/infrastructure/custody",
+    icon: galaxyCustodyIcon,
+    lastVerified: "2026-12-02",
   },
   gate: {
     name: "Gate",
@@ -1238,7 +1272,7 @@ const walletRecords = {
     ],
     description:
       "Regulated institutional custody wallet with MPC and HSM-backed key management, approval policies, API access, and support for Solana assets and SOL staking",
-    website: "https://www.hextrust.com/services/custody/wallets",
+    website: "https://www.hextrust.com/custody",
     icon: hexTrustIcon,
     lastVerified: "2026-09-02",
   },
@@ -1321,6 +1355,7 @@ const walletRecords = {
       "spending_limits",
       "hardware",
       "solana_native",
+      "social_recovery",
     ],
     description:
       "Non-custodial Solana-only wallet from Jupiter with mobile apps and a browser extension, gasless swaps and sends, shareable payment links, fiat on- and off-ramps, and hardware-wallet support",
@@ -1382,9 +1417,16 @@ const walletRecords = {
     name: "Kraken",
     category: "consumer",
     platforms: ["ios", "android", "chrome", "web"],
-    features: ["non_custodial", "hold_nfts", "open_source", "multi_chain"],
+    features: [
+      "non_custodial",
+      "hold_nfts",
+      "open_source",
+      "multi_chain",
+      "gas_abstraction",
+      "social_recovery",
+    ],
     description:
-      "Self-custody wallet from Kraken with mobile, browser-extension, and web access, NFT management, and swaps across Solana and EVM networks",
+      "Self-custody wallet with mobile, browser, and web access for Solana and other supported networks, offering seed-phrase and embedded sign-in wallets; eligible embedded EVM transactions can have sponsored fees",
     website: "https://www.kraken.com/wallet",
     icon: krakenIcon,
     lastVerified: "2026-09-02",
@@ -1417,6 +1459,7 @@ const walletRecords = {
       "spending_limits",
       "private_key_infrastructure",
       "solana_native",
+      "open_source",
     ],
     description:
       "Passkey wallet SDK for Solana apps with user-controlled signing, sponsored transaction fees, and scoped agent permissions limited by amount and time",
@@ -1547,7 +1590,7 @@ const walletRecords = {
     ],
     description:
       "Consensys self-custody wallet with native Solana accounts across its extension and mobile apps, offering SOL and SPL swaps, SOL staking via Figment, and fiat on- and off-ramps",
-    website: "https://metamask.io/",
+    website: "https://metamask.com/",
     icon: metamaskIcon,
     lastVerified: "2026-09-02",
   },
@@ -1625,6 +1668,7 @@ const walletRecords = {
       "multi_sig",
       "sell_crypto",
       "card_spending",
+      "get_paid",
     ],
     description:
       "Non-custodial MPC wallet for Web3 teams that splits keys across three shares, with multi-approval policies by amount and destination, batch transfers, Solana support alongside Bitcoin, Ethereum, TON, and TRON, and REST/gRPC APIs",
@@ -1681,19 +1725,13 @@ const walletRecords = {
     lastVerified: "2026-09-02",
   },
   nova: {
-    name: "NOVA",
-    aliases: ["nova-solana-wallet", "nshield-nova"],
+    name: "Nova Wallet",
+    aliases: ["nova-solana-wallet", "nshield-nova", "nova-wallet"],
     category: "consumer",
-    platforms: ["ios", "web"],
-    features: [
-      "non_custodial",
-      "hold_nfts",
-      "hardware",
-      "solana_native",
-      "multi_sig",
-    ],
+    platforms: ["ios", "android", "web"],
+    features: ["non_custodial", "solana_native"],
     description:
-      "Privacy-focused self-custody Solana wallet for iOS and web with NFT management, Ledger support, and multisig vault capabilities",
+      "Self-custody Solana wallet with iOS, Android, and web access, token swaps, portfolio tracking, watch-only accounts, and onchain market data",
     website: "https://www.nshield.org/",
     icon: novaIcon,
     lastVerified: "2026-09-02",
@@ -1796,7 +1834,7 @@ const walletRecords = {
     name: "ONTO",
     aliases: ["onto-data-wallet"],
     category: "consumer",
-    platforms: ["ios", "android", "web"],
+    platforms: ["ios", "android", "chrome"],
     features: ["non_custodial", "multi_chain"],
     description:
       "Self-custodial multi-chain identity wallet with mobile and browser access, private-key import and transfer support for Solana, and integrated dApp connectivity",
@@ -1836,7 +1874,7 @@ const walletRecords = {
     ],
     description:
       "Open-source, self-hostable key management system from Openfort issuing non-custodial user keys via 2-of-3 Shamir secret sharing, with passkey and OTP recovery, for Ethereum and Solana",
-    website: "https://opensigner.dev/",
+    website: "https://www.opensigner.dev/",
     icon: opensignerIcon,
     lastVerified: "2026-09-02",
   },
@@ -1856,9 +1894,15 @@ const walletRecords = {
     name: "Ownbit",
     category: "consumer",
     platforms: ["ios", "android"],
-    features: ["non_custodial", "spending_limits", "multi_chain", "multi_sig"],
+    features: [
+      "non_custodial",
+      "spending_limits",
+      "multi_chain",
+      "multi_sig",
+      "open_source",
+    ],
     description:
-      "Self-custody mobile multisig and cold wallet supporting SOL and SPL tokens, with QR offline signing on an air-gapped spare phone and threshold approvals for family and team treasuries",
+      "Self-custody mobile multisig wallet with SOL and SPL support, offline QR signing, and threshold approvals for family and team treasuries; its iOS key-handling core and shared signing code are public",
     website: "https://ownbit.io/",
     icon: ownbitIcon,
     lastVerified: "2026-09-02",
@@ -2006,6 +2050,7 @@ const walletRecords = {
       "open_source",
       "private_key_infrastructure",
       "solana_native",
+      "social_recovery",
     ],
     description:
       "Client SDKs for Phantom wallet creation and signing in web and React Native apps, with Solana support and social login; new Portal applications and App IDs are currently paused",
@@ -2040,7 +2085,7 @@ const walletRecords = {
     ],
     description:
       "Embedded wallet infrastructure with non-custodial TSS MPC signing in AWS Nitro enclaves, Solana gas sponsorship, and passkey or cloud-drive backup across Solana, EVM chains, and Bitcoin",
-    website: "https://www.portalhq.io/platform/mpc-wallet-as-a-service",
+    website: "https://www.portalhq.io/platform/core",
     icon: portalIcon,
     lastVerified: "2026-09-02",
   },
@@ -2049,7 +2094,7 @@ const walletRecords = {
     companyId: "anchorage",
     aliases: ["porto-by-anchorage-digital"],
     category: "institutional",
-    platforms: ["web", "chrome"],
+    platforms: ["web", "chrome", "ios"],
     features: [
       "non_custodial",
       "staking",
@@ -2125,7 +2170,7 @@ const walletRecords = {
     features: ["open_source", "multi_chain"],
     description:
       "Open-source WalletConnect SDK for wallet builders, connecting wallets to 80,000+ onchain apps with Solana transaction and message signing across Web, iOS, Android, Flutter, React Native, and .NET",
-    website: "https://walletconnect.network/sdk",
+    website: "https://walletconnect.com/connectivity/wallets",
     icon: reownIcon,
     lastVerified: "2026-09-02",
   },
@@ -2148,7 +2193,7 @@ const walletRecords = {
     features: ["non_custodial", "buy_crypto", "hold_nfts", "multi_chain"],
     description:
       "Self-custody mobile wallet from Robinhood for Solana, Ethereum, Bitcoin, and other networks, with in-app swaps, NFTs, dApp connections, and card or bank crypto purchases",
-    website: "https://robinhood.com/us/en/wallet/",
+    website: "https://robinhood.com/us/en/crypto/wallet/",
     icon: robinhoodIcon,
     lastVerified: "2026-09-02",
   },
@@ -2173,7 +2218,7 @@ const walletRecords = {
   safeheron: {
     name: "Safeheron",
     category: "institutional",
-    platforms: ["ios", "android", "web", "api", "sdk"],
+    platforms: ["ios", "android", "web", "api", "sdk", "chrome"],
     features: [
       "non_custodial",
       "mpc",
@@ -2192,7 +2237,7 @@ const walletRecords = {
     name: "SafePal",
     companyId: "safepal-wallet",
     category: "hardware",
-    platforms: ["ios", "android", "chrome", "edge", "hardware"],
+    platforms: ["ios", "android", "chrome", "edge", "hardware", "firefox"],
     features: [
       "non_custodial",
       "buy_crypto",
@@ -2214,19 +2259,21 @@ const walletRecords = {
     name: "Salmon",
     aliases: ["salmon-wallet-v2"],
     category: "consumer",
-    platforms: ["android", "chrome"],
+    platforms: ["ios", "android", "chrome"],
     features: [
       "non_custodial",
       "open_source",
       "multi_chain",
       "solana_native",
       "hold_nfts",
+      "solana_pay",
+      "get_paid",
     ],
     description:
-      "Open-source self-custody wallet for Solana and Bitcoin, with a Chrome extension, Android beta, swaps, and collectibles; the standalone web wallet has been retired",
+      "Open-source self-custody wallet for Solana and Bitcoin on iOS, Android, and Chrome, with collectibles and optional Powerups for token swaps and USDC payment requests through Solana Pay",
     website: "https://www.salmonwallet.io/",
     icon: salmonIcon,
-    lastVerified: "2026-09-02",
+    lastVerified: "2026-12-02",
   },
   "samsung-wallet": {
     name: "Samsung Wallet Stablecoin Account",
@@ -2297,6 +2344,25 @@ const walletRecords = {
     icon: seedVaultWalletIcon,
     lastVerified: "2026-09-02",
   },
+  sendwave: {
+    name: "Sendwave Wallet",
+    aliases: ["sendwave-universal-wallet"],
+    category: "payments",
+    platforms: ["ios", "android"],
+    features: [
+      "non_custodial",
+      "sell_crypto",
+      "get_paid",
+      "mpc",
+      "social_recovery",
+      "solana_native",
+    ],
+    description:
+      "Self-custody USDC wallet in Sendwave for eligible users outside the US and UK, using Solana and MPC keys, with remittance receipt, passkey recovery, and local-currency withdrawals to supported bank or mobile-money accounts",
+    website: "https://www.sendwave.com/en/universal-wallet",
+    icon: sendwaveIcon,
+    lastVerified: "2026-12-02",
+  },
   siid: {
     name: "SIID",
     aliases: ["siid-wallet"],
@@ -2327,6 +2393,7 @@ const walletRecords = {
       "staking",
       "hardware",
       "solana_native",
+      "social_recovery",
     ],
     description:
       "Solana self-custody wallet with mobile, web, and browser-extension apps supporting Token Extensions, Actions and Blinks, Solana Pay, staking, NFTs, hardware-wallet integrations, and a gasless USDC Mastercard debit card",
@@ -2407,7 +2474,7 @@ const walletRecords = {
   talisman: {
     name: "Talisman",
     category: "consumer",
-    platforms: ["chrome", "firefox", "brave", "edge"],
+    platforms: ["chrome", "firefox", "brave", "edge", "ios", "android"],
     features: [
       "non_custodial",
       "buy_crypto",
@@ -2418,7 +2485,7 @@ const walletRecords = {
       "multi_chain",
     ],
     description:
-      "Open-source self-custody browser extension for the Solana, EVM, and Polkadot ecosystems with multi-chain NFT viewing, fiat on and off-ramps, and Ledger account import",
+      "Open-source self-custody wallet with mobile apps and browser extensions for Solana, EVM, and Polkadot assets, NFT viewing, fiat on- and off-ramps, and Ledger account import",
     website: "https://talisman.xyz/",
     icon: talismanIcon,
     lastVerified: "2026-09-02",
@@ -2529,7 +2596,7 @@ const walletRecords = {
     name: "Trezor",
     aliases: ["trezor-safe-5"],
     category: "hardware",
-    platforms: ["desktop", "web", "hardware"],
+    platforms: ["desktop", "web", "hardware", "ios", "android"],
     features: [
       "non_custodial",
       "buy_crypto",
@@ -2541,7 +2608,7 @@ const walletRecords = {
       "multi_chain",
     ],
     description:
-      "Open-source hardware wallets (Safe family and Model T) with the Trezor Suite desktop and web app supporting SOL and SPL tokens, Everstake-delegated SOL staking, and fiat buy and sell flows",
+      "Open-source hardware wallets with Trezor Suite on desktop, web, Android, and iOS, supporting SOL and SPL tokens, SOL staking, and fiat buy and sell flows; iOS signing support depends on the device model",
     website: "https://trezor.io/",
     icon: trezorIcon,
     lastVerified: "2026-09-02",
@@ -2670,6 +2737,7 @@ const walletRecords = {
       "staking",
       "multi_chain",
       "card_spending",
+      "gas_abstraction",
     ],
     description:
       "Self-custodial mobile wallet for 250+ assets including SOL and SPL tokens, with card and bank on and off-ramps in 110+ fiat currencies, Solana staking rewards, NFT storage, and an encrypted messenger",
@@ -2733,7 +2801,15 @@ const walletRecords = {
   vultisig: {
     name: "Vultisig",
     category: "consumer",
-    platforms: ["ios", "android", "chrome", "brave", "edge", "desktop"],
+    platforms: [
+      "ios",
+      "android",
+      "chrome",
+      "brave",
+      "edge",
+      "desktop",
+      "firefox",
+    ],
     features: [
       "non_custodial",
       "mpc",
@@ -2742,7 +2818,7 @@ const walletRecords = {
       "multi_sig",
     ],
     description:
-      "Open-source self-custody MPC wallet for Solana and 30+ chains, using threshold vault shares across multiple devices with mobile, desktop, and Chromium browser apps",
+      "Open-source self-custody MPC wallet for Solana and other chains, using threshold vault shares across multiple devices with mobile, desktop, Chromium, and Firefox apps",
     website: "https://vultisig.com/",
     icon: vultisigIcon,
     lastVerified: "2026-09-02",
@@ -2758,6 +2834,7 @@ const walletRecords = {
       "open_source",
       "private_key_infrastructure",
       "multi_chain",
+      "gas_abstraction",
     ],
     description:
       "Open-source self-hosted wallet daemon for AI agents with locally controlled keys, policy-enforced transaction limits, APIs and SDKs, and Solana and EVM support",
@@ -2772,7 +2849,6 @@ const walletRecords = {
     features: [
       "non_custodial",
       "buy_crypto",
-      "sell_crypto",
       "hold_nfts",
       "staking",
       "multi_chain",
@@ -2785,7 +2861,7 @@ const walletRecords = {
   },
   web3auth: {
     name: "Web3Auth SDK",
-    aliases: ["metamask-embedded-wallets"],
+    aliases: ["metamask-embedded-wallets", "web3auth-by-metamask"],
     category: "infrastructure",
     platforms: ["api", "sdk"],
     features: [
@@ -2809,16 +2885,9 @@ const walletRecords = {
     aliases: ["wisdomtree"],
     category: "consumer",
     platforms: ["ios", "android"],
-    features: [
-      "custodial",
-      "non_custodial",
-      "buy_crypto",
-      "card_spending",
-      "gas_abstraction",
-      "multi_chain",
-    ],
+    features: ["custodial", "buy_crypto", "card_spending", "multi_chain"],
     description:
-      "Regulated digital wallet app from asset manager WisdomTree for Bitcoin, Ether, and tokenized funds, with USDC on-ramps, self-custody, and gas-free transfers across Solana and seven other chains",
+      "Regulated digital wallet app from WisdomTree for Bitcoin, Ether, and tokenized funds, with onchain transfers across Solana and seven other supported networks after enabling transfers and verifying an external wallet",
     website: "https://www.wisdomtreeprime.com",
     icon: wisdomtreePrimeIcon,
     lastVerified: "2026-09-02",
@@ -2873,7 +2942,7 @@ const walletRecords = {
     name: "Zengo",
     aliases: ["zengo-wallet"],
     category: "consumer",
-    platforms: ["ios", "android"],
+    platforms: ["ios", "android", "web"],
     features: [
       "non_custodial",
       "buy_crypto",
@@ -2884,7 +2953,7 @@ const walletRecords = {
       "multi_chain",
     ],
     description:
-      "Seedless mobile wallet using two-share MPC threshold signing, with Solana token support, in-app buy and sell, and recovery through email and 3D FaceLock",
+      "Seedless wallet using two-share MPC signing, with mobile apps, a web interface requiring mobile transaction approval, Solana token support, in-app buy and sell, and recovery through email and 3D FaceLock",
     website: "https://zengo.com/",
     icon: zengoIcon,
     lastVerified: "2026-09-02",
@@ -2900,9 +2969,10 @@ const walletRecords = {
       "hold_nfts",
       "open_source",
       "multi_chain",
+      "hardware",
     ],
     description:
-      "Non-custodial wallet for Ethereum, Solana, and 50+ EVM networks with mobile apps, a GPL-licensed open-source Chrome and Firefox extension, card purchases, DEX swaps, and NFT tracking",
+      "Self-custody wallet for Solana and EVM networks with mobile, browser, and web apps, public extension source code, fiat purchases, NFT tracking, and Ledger integration",
     website: "https://zerion.io/",
     icon: zerionIcon,
     lastVerified: "2026-09-02",

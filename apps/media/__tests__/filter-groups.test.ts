@@ -1,10 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  deriveFilterOptions,
+  deriveAvailableStages,
   filterReleaseGroups,
-  LEGACY_PARENT_KEY,
-  toClientVersionKey,
-  UNSCHEDULED_PARENT_KEY,
 } from "@/lib/upgrades/filter-groups";
 import type {
   ReleaseGroup,
@@ -94,104 +91,32 @@ const sampleGroups: ReleaseGroup[] = [
   }),
 ];
 
-describe("deriveFilterOptions", () => {
-  it("derives parent protocol groups, legacy/unscheduled flags, clients, and known child versions", () => {
-    const options = deriveFilterOptions(sampleGroups, "all", "all");
-
-    expect(options.protocolGroups.map((g) => g.key)).toEqual([
-      "solana-2-0",
-      "solana-1-0",
-    ]);
-    expect(options.hasLegacy).toBe(true);
-    expect(options.hasUnscheduled).toBe(true);
-    expect(options.clientNames).toEqual(["Agave", "Firedancer"]);
-    expect(options.clientVersions.map((v) => v.label)).toEqual([
-      "Agave v4.5",
-      "Agave v4.4.1",
-      "Firedancer v26.10.8",
-    ]);
-    expect(options.availableStages).toEqual([
+describe("deriveAvailableStages", () => {
+  it("lists only the stages present, in rollout order", () => {
+    expect(deriveAvailableStages(sampleGroups)).toEqual([
       "in_development",
       "pending_activation",
       "partially_active",
       "live",
     ]);
   });
-
-  it("scopes child client versions to the selected parent and selected client", () => {
-    const solana1Options = deriveFilterOptions(
-      sampleGroups,
-      "solana-1-0",
-      "all",
-    );
-    expect(solana1Options.clientVersions.map((v) => v.label)).toEqual([
-      "Agave v4.4.1",
-      "Firedancer v26.10.8",
-    ]);
-
-    const agaveOnly = deriveFilterOptions(sampleGroups, "all", "Agave");
-    expect(agaveOnly.clientVersions.map((v) => v.label)).toEqual([
-      "Agave v4.5",
-      "Agave v4.4.1",
-    ]);
-
-    const solana2Firedancer = deriveFilterOptions(
-      sampleGroups,
-      "solana-2-0",
-      "Firedancer",
-    );
-    expect(solana2Firedancer.clientVersions).toEqual([]);
-  });
 });
 
 describe("filterReleaseGroups", () => {
-  it("filters by parent scope including legacy client releases and unscheduled", () => {
-    const legacy = filterReleaseGroups(sampleGroups, {
-      selectedParent: LEGACY_PARENT_KEY,
-      selectedClient: "all",
-      selectedClientVersion: "all",
-      selectedStage: "all",
-    });
-    expect(legacy.map((g) => g.key)).toEqual(["agave-4-2", "agave-4-1"]);
-
-    const unscheduled = filterReleaseGroups(sampleGroups, {
-      selectedParent: UNSCHEDULED_PARENT_KEY,
-      selectedClient: "all",
-      selectedClientVersion: "all",
-      selectedStage: "all",
-    });
-    expect(unscheduled.map((g) => g.key)).toEqual(["unscheduled"]);
-  });
-
-  it("filters by child client without treating blank TBA versions as specific versions", () => {
-    const byFiredancer = filterReleaseGroups(sampleGroups, {
-      selectedParent: "all",
-      selectedClient: "Firedancer",
-      selectedClientVersion: "all",
-      selectedStage: "all",
-    });
-    expect(byFiredancer.map((g) => g.key)).toEqual([
+  it("orders protocol versions before legacy client releases and unscheduled", () => {
+    expect(filterReleaseGroups(sampleGroups, "all").map((g) => g.key)).toEqual([
       "solana-2-0",
       "solana-1-0",
+      "agave-4-2",
+      "agave-4-1",
+      "unscheduled",
     ]);
-
-    const byFiredancerVersion = filterReleaseGroups(sampleGroups, {
-      selectedParent: "all",
-      selectedClient: "all",
-      selectedClientVersion: toClientVersionKey("Firedancer", "v26.10.8"),
-      selectedStage: "all",
-    });
-    expect(byFiredancerVersion.map((g) => g.key)).toEqual(["solana-1-0"]);
   });
 
   it("filters upgrades by stage while preserving underlying release completion status", () => {
-    const liveOnly = filterReleaseGroups(sampleGroups, {
-      selectedParent: "all",
-      selectedClient: "all",
-      selectedClientVersion: "all",
-      selectedStage: "live",
-    });
+    const liveOnly = filterReleaseGroups(sampleGroups, "live");
 
+    expect(liveOnly.map((g) => g.key)).toEqual(["agave-4-2", "agave-4-1"]);
     const agave42 = liveOnly.find((g) => g.key === "agave-4-2");
     const agave41 = liveOnly.find((g) => g.key === "agave-4-1");
     expect(agave42?.upgrades.map((u) => u.slug)).toEqual(["slot-times"]);

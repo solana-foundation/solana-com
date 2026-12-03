@@ -197,11 +197,11 @@ Theme rules:
   solana.com.
 - **Top bar.** The docs header (logo, tabs, search, theme, and language) is
   shared with the /developers landing and kept to one row at every width. Tabs
-  and labels come from `navigation/en.json`, including the divider after tab 5
-  (Migrate to Solana). Locale pages show the labels from
-  `navigation/<loc>/labels.json` (Lingo), English where a label has no
-  translation yet. Links from other solana.com pages into the docs open in a new
-  tab (`isDocsHref` in `packages/ui-chrome/src/url-config.ts`).
+  and labels come from `navigation/en.json`, including the divider after tab 4
+  (Markets). Locale pages show the labels from `navigation/<loc>/labels.json`
+  (Lingo), English where a label has no translation yet. Links from other
+  solana.com pages into the docs open in a new tab (`isDocsHref` in
+  `packages/ui-chrome/src/url-config.ts`).
 - **RTL (`ar`).** The docs app sets `<html lang="ar" dir="rtl">`. `theme.css`
   flips the text regions (content, header, sidebar, TOC, pagination) to RTL and
   keeps code LTR. An untranslated page served in English at `/ar/...` carries
