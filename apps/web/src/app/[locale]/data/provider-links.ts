@@ -49,7 +49,7 @@ export const providerLinks: Record<
   },
   stablecoins: {
     Allium: `${alliumSolanaDocs}/stablecoins`,
-    Birdeye: "https://birdeye.so/find-gems?chain=solana",
+    Birdeye: "https://birdeyeterminal.com/solana/insights/stablecoins",
     Blockworks: `${blockworksSolana}/solana-stablecoins-new`,
     DeFiLlama: "https://defillama.com/stablecoins/solana",
     Dune: `${duneDocs}/curated/stablecoins/activity-enriched/stablecoins-solana-activity-enriched`,
