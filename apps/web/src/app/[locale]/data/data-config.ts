@@ -527,6 +527,7 @@ export const providerColors: Record<string, string> = {
   BlockRazor: "#FACC15",
   Blockworks: "#E32EE9",
   bloXroute: "#86EFAC",
+  Carbium: "#22D3EE",
   Chainstack: "#7B61FF",
   DeFiLlama: "#3B8CFF",
   Dune: "#F75F47",
@@ -551,6 +552,7 @@ const providerAliases: Record<string, ProviderName> = {
   astralane: "Astralane",
   blockrazor: "BlockRazor",
   bloxroute: "bloXroute",
+  carbium: "Carbium",
   chainstack: "Chainstack",
   DefiLama: "DeFiLlama",
   DefiLlama: "DeFiLlama",
@@ -1095,6 +1097,11 @@ export const chartDefinitions = [
           "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
+      },
+      {
         provider: "Helius",
         description:
           "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
@@ -1125,6 +1132,11 @@ export const chartDefinitions = [
     methodology: [
       {
         provider: "Alchemy",
+        description:
+          "Prometheus rate over 5 minutes for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
+        provider: "Carbium",
         description:
           "Prometheus rate over 5 minutes for the selected RPC method, region, and infrastructure filter.",
       },
@@ -1162,6 +1174,11 @@ export const chartDefinitions = [
           "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
         provider: "Helius",
         description:
           "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
@@ -1195,6 +1212,11 @@ export const chartDefinitions = [
           "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
         provider: "Helius",
         description:
           "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
@@ -1224,6 +1246,11 @@ export const chartDefinitions = [
     methodology: [
       {
         provider: "Alchemy",
+        description:
+          "Prometheus histogram p99 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
+        provider: "Carbium",
         description:
           "Prometheus histogram p99 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
