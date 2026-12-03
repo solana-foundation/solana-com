@@ -13,6 +13,7 @@ import {
   HomepageFooter,
 } from "@/components/homepage";
 import { SeoJsonLd } from "@/components/SeoJsonLd";
+import { VelocityMarquee } from "@/components/VelocityMarquee";
 import { buildEventSeriesStructuredData } from "../seo";
 import { getPageMetadata } from "../metadata";
 import { getTranslations } from "@workspace/i18n/server";
@@ -55,6 +56,11 @@ export default async function HomePage({ params }: PageProps) {
   const t = await getTranslations({
     locale,
     namespace: "accelerate.metadata",
+  });
+
+  const tHome = await getTranslations({
+    locale,
+    namespace: "accelerate.homepage",
   });
 
   return (
@@ -104,6 +110,7 @@ export default async function HomePage({ params }: PageProps) {
       <HeroWaveWrapper>
         <HomepageHero />
       </HeroWaveWrapper>
+      <VelocityMarquee text={tHome("marquee")} />
       <EventLineup edition="upcoming" />
       <StayUpdated />
       <EventLineup edition="past" />

@@ -13,35 +13,89 @@ import {
   useMotionValue,
   useMotionValueEvent,
   useScroll,
+  useSpring,
+  useTransform,
+  useVelocity,
 } from "motion/react";
 import { getImagePath } from "@/config";
-import type { GlobeCity } from "../globe/GlobeScene";
 
 // three.js stays out of the initial bundle and never runs on the server.
-const GlobeScene = dynamic(
-  () => import("../globe/GlobeScene").then((module) => module.GlobeScene),
+const StreakField = dynamic(
+  () => import("../streak/StreakField").then((module) => module.StreakField),
   { ssr: false },
 );
 
-/** The 2027 events the hero lists; hovering or focusing one turns the globe. */
+type HeroCity = "hongKong" | "miami";
+
+/** The 2027 events the hero lists. */
 const HERO_EVENTS: Array<{
-  city: GlobeCity;
+  city: HeroCity;
   messages: "hongKong2027" | "miami2027";
   href: string;
+  photo: string;
+  skyline: string;
 }> = [
-  { city: "hongKong", messages: "hongKong2027", href: "/accelerate/hong-kong" },
+  {
+    city: "hongKong",
+    messages: "hongKong2027",
+    href: "/accelerate/hong-kong",
+    photo: "/images/homepage/hk-card-photo.jpg",
+    skyline: "/images/hk-skyline.svg",
+  },
   // Miami 2027 has no event page yet, so it leads to the email signup.
-  { city: "miami", messages: "miami2027", href: "#stay-updated" },
+  {
+    city: "miami",
+    messages: "miami2027",
+    href: "#stay-updated",
+    photo: "/images/homepage/miami-card-photo.jpg",
+    skyline: "/images/miami-skyline.svg",
+  },
 ];
 
 export function HomepageHero() {
   const t = useTranslations("accelerate.homepage");
   const sectionRef = useRef<HTMLElement>(null);
-  const [focusedCity, setFocusedCity] = useState<GlobeCity | null>(null);
-  const [globeState, setGlobeState] = useState<
-    "loading" | "ready" | "unavailable"
-  >("loading");
+  const logoRef = useRef<HTMLImageElement>(null);
+  const skylineRef = useRef<HTMLDivElement>(null);
+  // Without a hovered row the hero alternates between the two host cities.
+  const [cycledCity, setCycledCity] = useState<HeroCity>("hongKong");
   const { scrollY } = useScroll();
+  // The event row under the pointer; its city photo follows the cursor.
+  const [hoveredCity, setHoveredCity] = useState<HeroCity | null>(null);
+  const pointerX = useMotionValue(0);
+  const pointerY = useMotionValue(0);
+  const previewX = useSpring(pointerX, {
+    stiffness: 170,
+    damping: 22,
+    mass: 0.4,
+  });
+  const previewY = useSpring(pointerY, {
+    stiffness: 170,
+    damping: 22,
+    mass: 0.4,
+  });
+  const activeCity = hoveredCity ?? cycledCity;
+  const activeEvent =
+    HERO_EVENTS.find((event) => event.city === activeCity) ?? HERO_EVENTS[0]!;
+
+  useEffect(() => {
+    if (hoveredCity) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const timer = window.setInterval(() => {
+      setCycledCity((city) => (city === "hongKong" ? "miami" : "hongKong"));
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [hoveredCity]);
+
+  // The photo leans into its own motion, like everything else on the page.
+  const previewTilt = useTransform(
+    useVelocity(previewX),
+    [-1600, 1600],
+    [-10, 10],
+    {
+      clamp: true,
+    },
+  );
 
   // Responsive breakpoint values for the logo animation path.
   // Stored in a ref so the resize handler and scroll handler share state.
@@ -111,46 +165,54 @@ export function HomepageHero() {
   return (
     <section
       ref={sectionRef}
+      onPointerMove={(event) => {
+        const bounds = event.currentTarget.getBoundingClientRect();
+        // Offset so the photo sits beside the cursor, not under it.
+        pointerX.set(event.clientX - bounds.left + 28);
+        pointerY.set(event.clientY - bounds.top - 236);
+      }}
       className="relative z-[1] h-[450px] w-full bg-black md:h-[650px] lg:h-[850px]"
     >
-      {/* Globe background */}
-      <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden">
-        {globeState === "unavailable" ? (
-          // Without WebGL, fall back to the recorded globe.
-          <div className="absolute left-[-40%] top-[15%] h-[85%] w-[230%] md:left-[400px] md:top-1/2 md:h-[80%] md:w-[80%] md:-translate-y-1/2">
-            <Image
-              src={getImagePath("/images/globe-bg.webp")}
-              alt=""
-              fill
-              className="object-cover object-top"
-              priority
-            />
-            <video
-              autoPlay
-              loop
-              muted
-              playsInline
-              className="absolute inset-0 h-full w-full object-cover"
-              controlsList="nodownload"
-              poster={getImagePath("/images/globe-bg.webp")}
-            >
-              <source
-                src={getImagePath("/video/globe-export.mp4")}
-                type="video/mp4"
-              />
-            </video>
-          </div>
-        ) : (
-          <GlobeScene
-            focus={focusedCity}
-            className={`absolute inset-0 transition-opacity duration-1000 ${
-              globeState === "ready" ? "opacity-100" : "opacity-0"
+      {/* Host city skyline, alternating between Hong Kong and Miami */}
+      <div
+        ref={skylineRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute bottom-0 right-[-34%] z-[1] aspect-[1187/932] h-[78%] md:right-[-18%] md:h-[88%] lg:right-[-12%] lg:h-[96%]"
+      >
+        {HERO_EVENTS.map((event) => (
+          <Image
+            key={event.city}
+            src={getImagePath(event.skyline)}
+            alt=""
+            fill
+            priority={event.city === "hongKong"}
+            className={`object-contain transition-opacity duration-700 ${
+              activeCity === event.city ? "opacity-100" : "opacity-0"
             }`}
-            onReady={() => setGlobeState("ready")}
-            onUnavailable={() => setGlobeState("unavailable")}
           />
-        )}
+        ))}
       </div>
+
+      {/* Speed trails streaming off the skyline toward the wordmark */}
+      <StreakField
+        target={skylineRef}
+        maskSrc={activeEvent.skyline}
+        direction={[-1, 0.14]}
+        restLength={0.2}
+        speedLength={0.8}
+        opacity={0.6}
+        className="pointer-events-none absolute inset-0 z-0"
+      />
+
+      {/* Live trail extruded from the wordmark; it stretches with scroll speed */}
+      <StreakField
+        target={logoRef}
+        maskSrc="/images/solana-accelerate-logo.svg"
+        maskMode="white"
+        restLength={0.012}
+        speedLength={0.5}
+        className="pointer-events-none absolute inset-0 z-[3]"
+      />
 
       {/* Left edge fade */}
       <div
@@ -161,18 +223,9 @@ export function HomepageHero() {
         }}
       />
 
-      {/* Right edge fade */}
+      {/* Bottom fade into the next section */}
       <div
-        className="pointer-events-none absolute right-0 top-0 z-[2] h-full w-[100px] md:w-[250px] lg:w-[473px]"
-        style={{
-          background:
-            "linear-gradient(to left, black 15.35%, rgba(0,0,0,0) 73.26%)",
-        }}
-      />
-
-      {/* Bottom fade — tall multi-stop gradient for a smooth video blend */}
-      <div
-        className="pointer-events-none absolute bottom-0 left-0 z-[2] h-[50%] w-full"
+        className="pointer-events-none absolute bottom-0 left-0 z-[2] h-[28%] w-full"
         style={{
           background:
             "linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.15) 30%, rgba(0,0,0,0.5) 55%, rgba(0,0,0,0.85) 75%, black 100%)",
@@ -189,6 +242,7 @@ export function HomepageHero() {
       >
         <Link href="/accelerate" aria-label={t("hero.logoAlt")}>
           <motion.img
+            ref={logoRef}
             src={getImagePath("/images/solana-accelerate-logo.svg")}
             alt={t("hero.logoAlt")}
             style={{ height: logoHeight, width: "auto" }}
@@ -212,10 +266,8 @@ export function HomepageHero() {
             </>
           );
           const handlers = {
-            onPointerEnter: () => setFocusedCity(event.city),
-            onPointerLeave: () => setFocusedCity(null),
-            onFocus: () => setFocusedCity(event.city),
-            onBlur: () => setFocusedCity(null),
+            onPointerEnter: () => setHoveredCity(event.city),
+            onPointerLeave: () => setHoveredCity(null),
           };
 
           return (
@@ -233,6 +285,33 @@ export function HomepageHero() {
           );
         })}
       </ul>
+
+      {/* City photo that follows the cursor over an event row (fine pointers only) */}
+      <motion.div
+        aria-hidden="true"
+        className="pointer-events-none absolute left-0 top-0 z-[5] hidden h-[210px] w-[316px] overflow-hidden rounded-[14px] lg:block"
+        style={{ x: previewX, y: previewY, rotate: previewTilt }}
+        initial={false}
+        animate={{
+          opacity: hoveredCity ? 1 : 0,
+          scale: hoveredCity ? 1 : 0.86,
+        }}
+        transition={{ duration: 0.22, ease: "easeOut" }}
+      >
+        {HERO_EVENTS.map((event) => (
+          <Image
+            key={event.city}
+            src={getImagePath(event.photo)}
+            alt=""
+            fill
+            sizes="316px"
+            className={`object-cover transition-opacity duration-200 ${
+              hoveredCity === event.city ? "opacity-100" : "opacity-0"
+            }`}
+          />
+        ))}
+        <div className="absolute inset-0 bg-[linear-gradient(103deg,#9945FF_10.43%,#8752F3_30.85%,#5497D5_49.41%,#43B4CA_58.69%,#28E0B9_69.83%,#19FB9B_93.03%)] mix-blend-color" />
+      </motion.div>
 
       {/* Main content */}
       <div className="relative z-10 mx-auto max-w-[1920px] px-6 lg:px-[60px]">
