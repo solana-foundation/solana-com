@@ -8,6 +8,7 @@ import { YoutubeEmbed } from "./YoutubeEmbed";
 import { EventHeader } from "./EventHeader";
 import { getImagePath } from "@/config";
 import { fadeInUp, stagger } from "@/lib/animations";
+import type { AccelerateNavEventKey } from "@/data/events";
 
 interface HeroProps {
   translationPrefix?: string;
@@ -17,6 +18,7 @@ interface HeroProps {
   homePath?: string;
   agendaPath?: string | null;
   showSpeakersNav?: boolean;
+  showSponsorsNav?: boolean;
   showVideo?: boolean;
   showCta?: boolean;
   videoId?: string;
@@ -25,6 +27,7 @@ interface HeroProps {
   ctaLabel?: string;
   lumaId?: string;
   backgroundContent?: React.ReactNode;
+  currentEvent?: AccelerateNavEventKey;
 }
 
 export function Hero({
@@ -35,6 +38,7 @@ export function Hero({
   homePath = "/accelerate",
   agendaPath = "/accelerate/hong-kong/agenda",
   showSpeakersNav = true,
+  showSponsorsNav = true,
   showVideo = true,
   showCta = false,
   videoId = "LsfnC62q8oE",
@@ -43,6 +47,7 @@ export function Hero({
   ctaLabel,
   lumaId,
   backgroundContent,
+  currentEvent,
 }: HeroProps = {}) {
   const t = useTranslations(translationPrefix);
 
@@ -140,9 +145,11 @@ export function Hero({
         logoImage={logoImage}
         logoAlt={logoAlt ?? t("nav.logoAlt")}
         showSpeakersNav={showSpeakersNav}
+        showSponsorsNav={showSponsorsNav}
         showCta={showCta}
         ctaLabel={ctaLabel}
         lumaId={lumaId}
+        currentEvent={currentEvent}
       />
 
       {/* Main Content */}
@@ -197,7 +204,7 @@ export function Hero({
               {/* CTA Button */}
               {showCta && (
                 <motion.div variants={fadeInUp}>
-                  <LumaModal lumaId="accelerate-miami">
+                  <LumaModal lumaId={lumaId ?? "accelerate-miami"}>
                     <button className="btn-cta group h-[56px] w-[320px] justify-between px-[28px] py-[24px] sm:h-[66px] sm:w-[480px]">
                       <span className="text-sm uppercase tracking-[0.9px] font-semibold leading-none sm:text-lg">
                         {ctaLabel || t("nav.requestToJoin")}

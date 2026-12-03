@@ -79,6 +79,7 @@ export default async function MiamiPage({ params }: PageProps) {
         homePath={accelerateEvents.miami.homePath}
         agendaPath={accelerateEvents.miami.agendaPath}
         showSpeakersNav={false}
+        currentEvent={accelerateEvents.miami.navKey}
         showCta={false}
         videoId="T6x_TIoZWPY"
         backgroundContent={<MiamiHeroSymbols />}
