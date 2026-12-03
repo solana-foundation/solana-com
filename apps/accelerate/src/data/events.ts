@@ -1,23 +1,21 @@
 /** Shared routing, branding, and translation settings for event-specific pages. */
-/** Event pages listed, in this order, in every Accelerate header. */
+/** Event pages linked from the homepage nav and from each other's headers. */
 export const accelerateNavEvents = [
   { key: "hongKong", href: "/accelerate/hong-kong" },
   { key: "miami", href: "/accelerate/miami" },
-  { key: "hongKongRecap", href: "/accelerate/hong-kong/2026" },
 ] as const;
 
 export type AccelerateNavEventKey = (typeof accelerateNavEvents)[number]["key"];
 
 export type AccelerateEvent = {
-  /** This event's entry in `accelerateNavEvents`. */
-  navKey: AccelerateNavEventKey;
+  /** This event's entry in `accelerateNavEvents`, when it has one. */
+  navKey?: AccelerateNavEventKey;
   homePath: string;
   agendaPath: string;
   logoImage: string;
   logoAlt: string;
   navigationTranslations: string;
   pageTranslations: string;
-  agendaShowSpeakersNav: boolean;
   logoHomePath?: string;
   agendaDisplay?: {
     filterMode?: "type" | "format";
@@ -28,15 +26,13 @@ export type AccelerateEvent = {
 
 export const accelerateEvents = {
   hongKong: {
-    navKey: "hongKongRecap",
     // The 2026 recap; /accelerate/hong-kong now hosts the 2027 event.
     homePath: "/accelerate/hong-kong/2026",
     agendaPath: "/accelerate/hong-kong/agenda",
-    logoImage: "/images/accelerate-logo.svg",
+    logoImage: "/images/accelerate-apac-logo.svg",
     logoAlt: "Accelerate APAC",
     navigationTranslations: "accelerate",
     pageTranslations: "accelerate.agendaPage",
-    agendaShowSpeakersNav: false,
   },
   miami: {
     navKey: "miami",
@@ -46,7 +42,6 @@ export const accelerateEvents = {
     logoAlt: "Accelerate USA",
     navigationTranslations: "accelerate.miami",
     pageTranslations: "accelerate.miami.agendaPage",
-    agendaShowSpeakersNav: true,
   },
 } as const satisfies Record<string, AccelerateEvent>;
 

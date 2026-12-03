@@ -16,7 +16,6 @@ import { config } from "@/config";
 import { SeoJsonLd } from "@/components/SeoJsonLd";
 import { getPageMetadata } from "../../../metadata";
 import { buildEventStructuredData } from "../../../seo";
-import { accelerateEvents } from "@/data/events";
 import { getTranslations } from "@workspace/i18n/server";
 
 type PageProps = {
@@ -71,11 +70,7 @@ export default async function HongKong2026Page({ params }: PageProps) {
         )}
       />
       <HashScroll />
-      <Hero
-        homePath={accelerateEvents.hongKong.homePath}
-        showSpeakersNav={false}
-        currentEvent={accelerateEvents.hongKong.navKey}
-      />
+      <Hero />
       <EventDetails />
       <AgendaBanner showSpeakersCount={false} />
       <Sponsors sponsors={sponsors as Sponsor[]} />

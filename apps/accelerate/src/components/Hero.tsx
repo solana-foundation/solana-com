@@ -15,10 +15,6 @@ interface HeroProps {
   skylineImage?: string;
   logoImage?: string;
   logoAlt?: string;
-  homePath?: string;
-  agendaPath?: string | null;
-  showSpeakersNav?: boolean;
-  showSponsorsNav?: boolean;
   showVideo?: boolean;
   showCta?: boolean;
   videoId?: string;
@@ -33,12 +29,8 @@ interface HeroProps {
 export function Hero({
   translationPrefix = "accelerate",
   skylineImage = "/images/hk-skyline.svg",
-  logoImage = "/images/accelerate-logo.svg",
+  logoImage = "/images/accelerate-apac-logo.svg",
   logoAlt,
-  homePath = "/accelerate",
-  agendaPath = "/accelerate/hong-kong/agenda",
-  showSpeakersNav = true,
-  showSponsorsNav = true,
   showVideo = true,
   showCta = false,
   videoId = "LsfnC62q8oE",
@@ -140,12 +132,8 @@ export function Hero({
       <EventHeader
         variant="hero"
         translationPrefix={translationPrefix}
-        homePath={homePath}
-        agendaPath={agendaPath}
         logoImage={logoImage}
         logoAlt={logoAlt ?? t("nav.logoAlt")}
-        showSpeakersNav={showSpeakersNav}
-        showSponsorsNav={showSponsorsNav}
         showCta={showCta}
         ctaLabel={ctaLabel}
         lumaId={lumaId}

@@ -58,8 +58,7 @@ export default async function HongKongPage({ params }: PageProps) {
     locale,
     namespace: "accelerate.metadata",
   });
-  const { homePath, navKey, translations, lumaId, registrationOpen } =
-    hongKong2027;
+  const { navKey, translations, lumaId, registrationOpen } = hongKong2027;
 
   return (
     <>
@@ -76,9 +75,6 @@ export default async function HongKongPage({ params }: PageProps) {
       <HashScroll />
       <Hero
         translationPrefix={translations}
-        homePath={homePath}
-        agendaPath="#agenda"
-        showSponsorsNav={false}
         showVideo={false}
         showCta={registrationOpen}
         lumaId={lumaId}
