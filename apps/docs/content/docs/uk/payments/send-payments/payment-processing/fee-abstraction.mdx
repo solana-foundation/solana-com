@@ -1,0 +1,388 @@
+---
+title: Абстракція комісій
+sidebarTitle: "Абстракція комісій"
+description:
+  Дізнайтеся, як працює спонсорування комісій, і реалізуйте абстракцію комісій за допомогою Kora.
+---
+
+Кожна транзакція в Solana потребує SOL для сплати мережевих комісій. Але
+користувачі, які приходять у ваш платіжний застосунок, очікують проводити
+операції у стейблкоїнах, а не керувати другим балансом токенів. Абстракція
+комісій усуває цю незручність: комісії сплачує хтось інший.
+
+Цей посібник охоплює два рівні:
+
+1. **Як працює спонсорування комісій** — базовий примітив Solana
+2. **Абстракція комісій у великому масштабі з Kora** — готовий до продакшну
+   сервіс абстракції комісій
+
+У Cookbook є рецепти на рівні транзакцій:
+[спонсорування комісій](/developers/cookbook/transactions/fee-sponsorship) та
+[сплата комісій будь-яким токеном](/developers/cookbook/transactions/pay-fees-with-any-token).
+Для чекауту розділ [Запуск вашого чекауту в продакшн](/developers/docs/payments/checkout/go-live)
+пояснює, коли варто спонсорувати комісії для ваших клієнтів.
+
+## Як працює спонсорування комісій
+
+Транзакції Solana мають визначеного платника комісії — акаунт, який сплачує
+мережеву комісію. За замовчуванням це перший підписант. Але ви можете вказати
+інший акаунт як платника комісії, дозволивши третій стороні («спонсору»)
+покривати комісії замість відправника.
+
+І відправник, і спонсор повинні підписати транзакцію:
+
+- **Відправник** підписує, щоб авторизувати переказ своїх токенів
+- **Спонсор** підписує, щоб авторизувати сплату мережевої комісії
+
+<Note>
+  Основні поняття платежів дивіться в розділі [Як працюють платежі в Solana](/developers/docs/payments/how-payments-work).
+</Note>
+
+Кроки нижче показують основний процес. Повний робочий код дивіться в [демо](#demo).
+
+<Steps codePanel>
+  <Step title="Створення акаунта спонсора">
+    Згенеруйте окремий keypair для спонсора, який сплачуватиме комісії за
+    транзакції. Спонсору потрібен SOL для комісій, але йому не потрібно
+    володіти токенами, що переказуються.
+
+    ```ts title="Sponsor Transaction Fee"
+    const sponsor = await generateKeyPairSigner();
+    ```
+  </Step>
+
+  <Step title="Створення інструкції переказу">
+    Створіть інструкцію переказу токенів, де відправник виступає як authority.
+    Відправник володіє токенами й має підписати переказ.
+
+    ```ts title="Sponsor Transaction Fee" focus={3-10}
+    const sponsor = await generateKeyPairSigner();
+
+    const transferInstruction = getTransferCheckedInstruction({
+      source: senderAta,
+      mint: mint.address,
+      destination: recipientAta,
+      authority: sender, // Sender signs for the transfer
+      amount: 250_000n, // adjusted for the mint's decimals
+      decimals: 6
+    });
+    ```
+  </Step>
+
+  <Step title="Надсилання зі спонсором як платником комісії">
+    Створіть клієнт, у якому спонсор заданий платником комісії через
+    `payer(sponsor)`, а потім викличте `client.sendTransaction`. Спонсор
+    підписує, щоб сплатити мережеву комісію, а відправник підписує, щоб
+    авторизувати переказ — `sendTransaction` автоматично збирає підписи всіх
+    згаданих підписантів.
+
+    ```ts title="Sponsor Transaction Fee" highlight={13} focus={12-16}
+    const sponsor = await generateKeyPairSigner();
+
+    const transferInstruction = getTransferCheckedInstruction({
+      source: senderAta,
+      mint: mint.address,
+      destination: recipientAta,
+      authority: sender,
+      amount: 250_000n,
+      decimals: 6
+    });
+
+    const client = createClient()
+      .use(payer(sponsor)) // Sponsor pays the transaction fees
+      .use(solanaLocalRpc());
+
+    const { context } = await client.sendTransaction([transferInstruction]);
+    ```
+  </Step>
+</Steps>
+
+### Демо
+
+Щоб запустити це демо, створіть проєкт і встановіть його пакети. `"type": "module"`
+дозволяє демо використовувати `await` верхнього рівня:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system @solana-program/token-2022
+npm install --save-dev tsx
+```
+
+У другому терміналі запустіть локальну мережу на `127.0.0.1:8899` за допомогою
+[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) і залиште її працювати:
+
+```bash
+surfpool start
+```
+
+Збережіть демо як `demo.ts` і запустіть його командою `npx tsx demo.ts`.
+
+```ts Demo highlight={20,64} expandable
+// Click ">" icon on left to expand demo imports
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import type { KeyPairSigner } from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { payer } from "@solana/kit-plugin-signer";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeMintInstruction,
+  getMintSize,
+  TOKEN_2022_PROGRAM_ADDRESS,
+  findAssociatedTokenPda,
+  getMintToInstruction,
+  getTransferCheckedInstruction
+} from "@solana-program/token-2022";
+
+// Generate keypairs for sender, recipient, and sponsor (fee payer)
+const sender = await generateKeyPairSigner();
+const recipient = await generateKeyPairSigner();
+const sponsor = await generateKeyPairSigner();
+
+console.log("Sender Address:", sender.address);
+console.log("Recipient Address:", recipient.address);
+console.log("Sponsor Address (Fee Payer):", sponsor.address);
+
+// Demo Setup: Create client, mint account, token accounts, and fund with initial tokens
+const { client, mint } = await demoSetup(sender, recipient, sponsor);
+
+console.log("\nMint Address:", mint.address);
+
+// Derive the Associated Token Accounts addresses (ATAs) for sender and recipient
+const [senderAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: sender.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const [recipientAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipient.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+console.log("Sender Token Account:", senderAta.toString());
+console.log("Recipient Token Account:", recipientAta.toString());
+
+// =============================================================================
+// Sponsored Token Payment Demo
+// =============================================================================
+
+// Create instruction to transfer tokens from sender to recipient
+// Transferring 250,000 base units = 0.25 tokens (with 6 decimals)
+const transferInstruction = getTransferCheckedInstruction({
+  source: senderAta,
+  mint: mint.address,
+  destination: recipientAta,
+  authority: sender, // Sender signs to authorize the transfer
+  amount: 250_000n, // 0.25 tokens
+  decimals: 6
+});
+
+// Send transaction with sponsor as fee payer using @solana/kit
+// The sponsor (client.payer) pays fees; the sender signs for the transfer
+const { context } = await client.sendTransaction([transferInstruction]);
+const signature = context.signature;
+
+console.log("\n=== Sponsored Token Payment Complete ===");
+console.log("Transaction Signature:", signature.toString());
+
+// Fetch final token account balances from the RPC
+const senderBalance = await client.rpc.getTokenAccountBalance(senderAta).send();
+const recipientBalance = await client.rpc
+  .getTokenAccountBalance(recipientAta)
+  .send();
+
+console.log("\nSender Token Account Balance:", senderBalance.value.uiAmount);
+console.log(
+  "Recipient Token Account Balance:",
+  recipientBalance.value.uiAmount
+);
+
+// Fetch transaction details
+const transaction = await client.rpc
+  .getTransaction(signature, {
+    encoding: "jsonParsed",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+
+const feePayer = transaction?.transaction.message.accountKeys?.[0];
+console.log("\nNote: The first account in accountKeys is always the fee payer");
+console.log("Fee Payer Address:", feePayer?.pubkey);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up for a sponsored token transfer demo:
+ * - Creates @solana/kit client pointing to a local validator
+ * - Airdrops SOL to sponsor for transaction fees
+ * - Generates mint keypair and creates/initializes mint account
+ * - Creates associated token accounts for sender and recipient
+ * - Mints initial tokens to sender
+ *
+ * @param sender - The sender's keypair (will be used as mint authority)
+ * @param recipient - The recipient's keypair
+ * @param sponsor - The sponsor's keypair (will pay all transaction fees)
+ * @returns Returns client instance and mint address
+ */
+async function demoSetup(
+  sender: KeyPairSigner,
+  recipient: KeyPairSigner,
+  sponsor: KeyPairSigner
+) {
+  // Create @solana/kit client with the sponsor set as the fee payer
+  const client = createClient().use(payer(sponsor)).use(solanaLocalRpc());
+
+  // Fund sponsor with SOL for transaction fees
+  await client.airdrop(sponsor.address, lamports(1_000_000_000n));
+
+  // Generate keypair to use as address of mint
+  const mint = await generateKeyPairSigner();
+
+  // Get default mint account size (in bytes), no extensions enabled
+  const space = BigInt(getMintSize());
+
+  // Get minimum balance for rent exemption
+  const rent = await client.rpc.getMinimumBalanceForRentExemption(space).send();
+
+  // Instruction to create new account for mint (token program)
+  // Invokes the system program (sponsor pays the rent)
+  const createAccountInstruction = getCreateAccountInstruction({
+    payer: sponsor,
+    newAccount: mint,
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Instruction to initialize mint account data
+  // Invokes the token 2022 program
+  const initializeMintInstruction = getInitializeMintInstruction({
+    mint: mint.address,
+    decimals: 6,
+    mintAuthority: sender.address
+  });
+
+  // Create instruction for sender's ATA (sponsor pays)
+  const createSenderAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sponsor,
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction for recipient's ATA (sponsor pays)
+  const createRecipientAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sponsor,
+      mint: mint.address,
+      owner: recipient.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Derive sender's associated token account address (ATA)
+  const [senderAta] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: sender.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Create instruction to mint initial tokens to sender
+  // Sender is the mint authority and must sign
+  const mintToInstruction = getMintToInstruction({
+    mint: mint.address,
+    token: senderAta,
+    mintAuthority: sender, // Pass signer, not just address
+    amount: 1_000_000n // Mint 1.00 tokens (1,000,000 base units with 6 decimals)
+  });
+
+  // Combine all setup instructions
+  const setupInstructions = [
+    createAccountInstruction, // Create mint account
+    initializeMintInstruction, // Initialize mint
+    createSenderAtaInstruction, // Create sender's ATA
+    createRecipientAtaInstruction, // Create recipient's ATA
+    mintToInstruction // Mint tokens to sender
+  ];
+
+  // Send transaction using @solana/kit with sponsor as fee payer
+  await client.sendTransaction(setupInstructions);
+
+  return {
+    client,
+    mint
+  };
+}
+```
+
+<Danger>
+  Коли ви створюєте token account для кінцевого користувача, він може закрити
+  його й повернути SOL, використаний для rent. Розгляньте можливість стягувати
+  з користувачів плату за створення акаунта у стейблкоїнах або врахуйте ці
+  витрати в економіці вашого продукту.
+</Danger>
+
+## Абстракція комісій у великому масштабі з Kora
+
+Поле платника комісії виконує основну роботу, але продакшн-система без
+комісій для користувачів вимагає більшого: керування гаманцями спонсорів,
+обробка конвертації токенів (щоб користувачі могли «сплачувати» комісії в
+USDC), обмеження частоти запитів і засоби безпеки.
+
+[Kora](/developers/docs/tools/kora) бере на себе цю складність. Це JSON-RPC-сервер, який
+забезпечує абстракцію комісій, тож користувачам ніколи не потрібен SOL. Ви
+можете повністю спонсорувати комісії або приймати оплату комісій у будь-якому
+токені.
+
+Розгорніть Kora однією командою:
+
+```bash
+cargo install kora-cli
+kora --config path/to/kora.toml rpc start --signers-config path/to/signers.toml
+```
+
+Потім спрямуйте клієнт Kit на ваш сервер Kora і надсилайте транзакції за
+допомогою того самого API, що й вище:
+
+```bash
+npm install @solana/kora
+```
+
+```typescript
+import { address } from "@solana/kit";
+import { createKitKoraClient } from "@solana/kora";
+
+// A Kora-backed Kit client: Kora is the fee payer, and users pay
+// fees in the SPL token of your choice instead of SOL
+const kora = await createKitKoraClient({
+  endpoint: "https://your-kora-instance",
+  rpcUrl: "https://api.mainnet.solana.com",
+  feeToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), // USDC
+  feePayerWallet: sender // Signs to authorize the token fee payment
+});
+
+// Same instruction, same call—Kora sponsors the network fee
+const { context } = await kora.sendTransaction([transferInstruction]);
+console.log("Signature:", context.signature);
+```
+
+### Ресурси Kora
+
+<Columns cols={2}>
+  <Card title="Швидкий старт із Kora" href="/developers/docs/tools/kora/getting-started/quick-start" arrow>
+    Запустіть Kora локально за кілька хвилин.
+  </Card>
+  <Card title="Повне демо транзакції" href="/developers/docs/tools/kora/guides/full-demo" arrow>
+    Повний посібник із реалізації транзакції з абстракцією комісій.
+  </Card>
+  <Card title="Довідник API" href="/developers/docs/tools/kora/json-rpc-api" arrow>
+    Методи JSON-RPC та документація SDK.
+  </Card>
+  <Card title="Посібник для оператора вузла" href="/developers/docs/tools/kora/operators" arrow>
+    Розгорніть і налаштуйте власний екземпляр Kora.
+  </Card>
+</Columns>

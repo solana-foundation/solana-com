@@ -1,0 +1,98 @@
+---
+title: Üretim ortamı için en iyi uygulamalar
+description:
+  "Keychain imzalama arka uçlarını üretim ortamında güvenle işletin: görev ayrımı, anahtar rotasyonu, en az ayrıcalıklı erişim, erişilebilirlik, aktarım güvenliği, izleme ve denetim."
+related:
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
+---
+
+Keychain imzalama arka ucunu soyutlar, ancak üretim ortamında bir imzalayıcıyı
+işletmek yine operatörün sorumluluğundadır. Bu uygulamalar tüm arka uçlar için geçerlidir;
+bir arka uç seçmek için [Arka uç seçimi](/developers/docs/tools/keychain/choosing-a-backend) bölümüne bakın.
+
+## Sıcak ve soğuk imzalayıcıları ayırın
+
+Sık yapılan, otomatik işlemler için bakiyesi düşük bir operasyonel ("sıcak") imzalayıcı, hazine hareketleri için ise ayrı, yüksek değerli ("soğuk") bir imzalayıcı kullanın.
+Soğuk imzalayıcıyı MPC saklama hizmeti veya bulut HSM ile destekleyin ve imzalamadan önce onay
+politikalarını zorunlu kılın. Arayüz aynı olduğundan her rol, çağrı noktalarını
+değiştirmeden farklı bir arka uç kullanabilir.
+
+## Anahtarları bilinçli şekilde döndürün
+
+Bir keypair hesabında adres, genel anahtardır; dolayısıyla anahtarı döndürmek
+yeni bir adres üretir. Rotasyonu bir geçiş olarak planlayın: yeni bir anahtar oluşturun, ilgili
+yetkileri (veya fonları) yeni adrese devredin, ardından eskisini
+kullanımdan kaldırın. Her ortam için ayrı anahtarlar kullanın; böylece devnet anahtarları
+mainnet'te asla yeniden kullanılmaz.
+
+## En az ayrıcalıklı erişim verin
+
+Her arka ucun kimlik bilgilerini imzalamak için gereken asgari düzeyle sınırlandırın. AWS KMS için
+bu, belirli anahtar üzerinde `kms:Sign`, `kms:DescribeKey` ve `kms:GetPublicKey` izinleridir
+(erişilebilirlik kontrolü son ikisini kullanır); statik kimlik bilgileri yerine IAM rollerini tercih edin.
+Aynı ilkeyi Vault politikalarına ve yönetilen cüzdan API anahtarlarına da uygulayın.
+
+## Erişilebilirlik için plan yapın
+
+Uzak arka uçlar bir ağ hizmetine bağımlıdır. Bir imzalayıcıya güvenmeden önce erişilebilirliği
+kontrol edin (TypeScript'te `isAvailable()`, Rust ve Python'da `is_available()`,
+Go'da `IsAvailable(ctx)`), yalnızca imzalama yapan arka uçlardaki hataları geri çekilme (backoff) ile yeniden deneyin
+ve kesintiler için bir yedek yol belirleyin. Yayın yapan bir arka ucu (Crossmint, Fordefi native auto modu)
+körü körüne yeniden denemeyin: bkz.
+[Onaylanmamış yayınları yönetme](#handle-unconfirmed-broadcasts).
+
+## Onaylanmamış yayınları yönetin
+
+Crossmint ve Fordefi native auto modu sunucu tarafında imzalar ve yayınlar; bu nedenle başarısız
+bir çağrı, hiçbir şeyin ağa ulaşmadığı anlamına gelmez. Sağlayıcı işlemi kabul etmiş olabilirse
+Keychain `BROADCAST_UNCONFIRMED` hatasını bildirir
+(Rust'ta `SignerError::BroadcastUnconfirmed`). Hata, oluşturma isteği kabul edildiğinde sağlayıcının
+işlem kimliğini taşır ve her zaman, oluşturma isteğinin gönderildiği, mesajdan türetilmiş
+idempotency anahtarını taşır.
+
+- Başka bir şey yapmadan önce işlem kimliğini kullanarak sağlayıcıyla mutabakat sağlayın.
+- Bayt düzeyinde aynı işlemi yeniden göndermek güvenlidir: idempotency anahtarı
+  tekrarı önler.
+- İşlemi yeniden oluşturmak (örneğin yeni bir blockhash ile) yeni bir anahtar
+  ve dolayısıyla yeni bir transfer üretir.
+
+## Gizli bilgileri ve aktarımı koruyun
+
+- Uzak arka uçlar, yapılandırılan temel URL'lerde HTTPS'i zorunlu kılar, yönlendirmeleri reddeder ve
+  varsayılan bir istek zaman aşımı uygular. Vault da istisna değildir: her dil, loopback `vault server -dev` dahil
+  düz HTTP adresini varsayılan olarak reddeder. Yerel geliştirme için
+  `vault server -dev-tls` komutunu çalıştırın ve yazdırdığı CA sertifikasına `VAULT_CACERT` olarak güvenin. Yalnızca Rust ve Go düz HTTP'yi isteğe bağlı olarak etkinleştirebilir:
+  - Rust: imzalayıcıyı `VaultSigner::with_client_builder` ile oluşturun. Bu yöntem
+    yönlendirme yapmama politikasını korur ve TLS'i sizin verdiğiniz builder'a bırakır.
+  - Go: `vault.Config` içinde `HTTPClient` değerini ayarlayın. Sağladığınız bir istemci HTTPS
+    ve yönlendirme kontrollerini atlar; bu yüzden `CheckRedirect` içinde yönlendirmeleri reddedin.
+  - TypeScript ve Python'da düz HTTP seçeneği yoktur. `vault server -dev-tls` kullanın.
+- API anahtarlarını, token'ları ve kimlik bilgilerini bir gizli bilgi yöneticisinden veya ortam
+  değişkenlerinden sağlayın. Bunları asla koda gömmeyin veya kaynak kontrolüne göndermeyin.
+- Keychain, gizli bilgilerin günlüklere sızmasını önlemek için hata yanıtlarını temizler; kendi
+  günlüklerinizde ham kimlik bilgilerinin ve anahtar materyalinin yer almasını önleyin.
+
+## İmzalamayı izleyin ve denetleyin
+
+İmzalama başarı oranını, gecikmeyi ve hata sayılarını takip edin, ani artışlarda uyarı oluşturun.
+[Üretim hazırlığı](/developers/docs/tools/security#monitoring) bölümündeki metriklere bakın.
+Sağlayıcı tarafı denetim günlüklerini (KMS, Vault veya saklama hizmeti) etkinleştirin ve bunları
+uygulamanızın gönderdiği işlemlerle karşılaştırarak mutabakat sağlayın.
+
+## Keychain'in nelere baktığını bilin
+
+- Keychain, işleminizi değil imzalama adımını doğrular: simülasyon, işlem içeriği kontrolü
+  ve politika motoru yoktur. Bunları uygulamanızda veya sağlayıcının politika kontrollerinde uygulayın.
+- Fordefi native manual modu, işlemi imzalamadan önce yeniden yazar (blockhash, Compute Budget
+  ücret talimatları). Gönderdiğiniz işlemden değil, döndürülen işlemden devam edin
+  ve onu diğer tüm imzalayıcılardan önce çalıştırın.
+- Rust, ara anahtar tamponlarını sıfırlar; Python ve Go bunu yapamaz. Bu dillerde Memory
+  arka ucuyla tüm işlem belleğini hassas kabul edin.
+- Ledger ile, cihaz ekranı neyin imzalandığına dair güvenilir tek açıklamadır. Üretim ortamında
+  `unsafe-debug` özelliğini veya `solana_remote_wallet` için `TRACE` günlüğünü etkinleştirmeyin;
+  ikisi de cihaz ve işlem ayrıntılarını günlüğe kaydeder.
+
+Tam resim için
+[güvenlik modeline](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)
+bakın.

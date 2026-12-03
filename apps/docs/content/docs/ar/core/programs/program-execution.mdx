@@ -1,0 +1,177 @@
+---
+title: تنفيذ البرامج
+sidebarTitle: "تنفيذ البرامج"
+description:
+  كيف تقوم سولانا بتجميع البرامج وتنفيذها، بما في ذلك الآلة الافتراضية sBPF ونموذج وحدات الحوسبة وذاكرة التخزين المؤقت للبرامج واستدعاءات النظام (syscalls).
+type: conceptual
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/program-deployment
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+{/* TOC: Compilation, Write programs, Program execution model, Program cache, Syscalls */}
+
+<Info>
+  **الملخص**
+
+  تُجمَّع البرامج إلى sBPF عبر LLVM وتعمل داخل آلة افتراضية معزولة (sandbox) بميزانية قدرها 1.4M وحدة حوسبة (CU) لكل معاملة. تخزّن بيئة التشغيل مؤقتًا ما يصل إلى 512 برنامجًا مُجمَّعًا، وتوفّر syscalls للتسجيل (logging) وCPI والتشفير والذاكرة، وتؤخّر عمليات النشر الجديدة بمقدار slot واحد.
+</Info>
+
+## التجميع
+
+تستخدم سولانا [LLVM](https://llvm.org/) لتجميع البرامج إلى ملفات ثنائية بصيغة
+[ELF](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format)
+تحتوي على Solana Bytecode Format (sBPF). يُخزَّن الملف الثنائي ELF على السلسلة (onchain) في حساب قابل للتنفيذ.
+
+<Note>
+  sBPF هي النسخة المخصصة من سولانا للشيفرة البايتية [eBPF](https://en.wikipedia.org/wiki/EBPF)، وهي مصممة خصيصًا لبيئة تشغيل سولانا. وهي ليست eBPF القياسية، بل تتضمن تعديلات خاصة بسولانا.
+</Note>
+
+## كتابة البرامج
+
+تُكتب برامج سولانا في الغالب بلغة
+[Rust](https://rust-book.cs.brown.edu/title-page.html) باستخدام أحد ثلاثة
+أساليب:
+
+<Columns cols={2}>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs">
+    إطار عمل يستخدم وحدات الماكرو في Rust لتقليل الشيفرة المتكررة. يُوصى به لمعظم المطورين.
+  </Card>
+  <Card title="Pinocchio" href="/developers/docs/clients/official/rust#program-crates">
+    مكتبة Rust خفيفة الوزن وبدون نسخ (zero-copy)، مُحسَّنة لاستهلاك الحوسبة وحجم الملف الثنائي. تتضمن حزم crates خاصة ببرامج محددة لاستدعاءات CPI الشائعة.
+  </Card>
+  <Card title="Rust الأصلي" href="/developers/docs/programs/rust">
+    استخدام Rust مباشرةً دون أطر عمل. يمنحك تحكمًا كاملًا لكنه يتطلب تنفيذًا يدويًا أكثر.
+  </Card>
+</Columns>
+
+راجع [Cross-Program Invocations](/developers/docs/core/cpi) لمعرفة مفاهيم CPI وأمثلتها
+التي تنطبق على جميع هذه الأساليب.
+
+## نموذج تنفيذ البرامج
+
+عند معالجة معاملة، تنفّذ بيئة التشغيل كل تعليمة
+بالتسلسل عبر
+[`process_message()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15).
+ولكل تعليمة، تقوم بيئة التشغيل بما يلي:
+
+1. **تهيئة سياق التعليمة.** تستدعي
+   [`prepare_next_top_level_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)
+   لربط فهارس حسابات التعليمة، وتعيين أعلام الموقِّع (signer) وقابلية الكتابة (writable)، وضبط
+   [`TransactionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L467).
+
+2. **فحص البرامج المسبقة (precompiles).** إذا كان البرنامج
+   [precompile](/developers/docs/core/programs/precompiles)، تستدعي بيئة التشغيل
+   [`process_precompile()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L491)،
+   التي تُجري دفع إطار مكدس وسحبه (عبر `push()` و`pop()`)
+   لكنها تتجاوز الآلة الافتراضية sBPF والبحث في ذاكرة التخزين المؤقت للبرامج، فتنفّذ الشيفرة الأصلية
+   مباشرةً.
+
+3. **دفع إطار مكدس.** (تحدث الخطوات 3-6 داخل
+   [`InvokeContext::process_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L481)
+   و
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507)،
+   المستدعاة من `process_message()`.) تستدعي
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233)
+   على
+   [`InvokeContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L184)،
+   مما يزيد ارتفاع مكدس التعليمات ويفرض قاعدة إعادة الدخول (reentrancy):
+   لا يجوز للبرنامج إعادة الدخول إلى نفسه إلا إذا كان المستدعي **المباشر** (البرنامج
+   في أعلى مكدس التعليمات الحالي) هو البرنامج نفسه.
+   يُسمح بالاستدعاء الذاتي المتكرر العميق (A -> A -> A) ضمن حدود عمق المكدس.
+   أما أنماط إعادة الدخول الأخرى (مثل: A يستدعي B ويستدعي A) فتُرجع
+   `InstructionError::ReentrancyNotAllowed`.
+
+4. **تحديد البرنامج.** تستدعي بيئة التشغيل
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507)
+   التي تحدد المُحمِّل (loader). إذا كان مالك program account هو
+   [المُحمِّل الأصلي (native loader)](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L517)،
+   فالبرنامج مدمج (builtin) ويُبحث عن دالة نقطة الدخول الخاصة به مباشرةً
+   في
+   [`ProgramCacheForTxBatch`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L706).
+   أما إذا كان المالك أحد مُحمِّلات BPF (`bpf_loader_deprecated`،
+   `bpf_loader`، `bpf_loader_upgradeable`، أو `loader_v4`)، فيُستدعى بدلًا من ذلك
+   نقطة الدخول المدمجة الخاصة بالمُحمِّل.
+
+5. **تنفيذ برنامج BPF.** بالنسبة لبرامج BPF، تبحث
+   [نقطة دخول المُحمِّل](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L385)
+   عن الملف التنفيذي المُجمَّع في ذاكرة التخزين المؤقت للبرامج. ثم تقوم الدالة
+   [`execute()`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1449)
+   بما يلي:
+   - تسلسل بيانات الحساب (serialization) في مخزن مؤقت مسطّح للمعاملات
+   - إنشاء الآلة الافتراضية sBPF مع المكدس والكومة (heap) ومناطق الذاكرة
+   - تشغيل الشيفرة المُجمَّعة مع استهلاك وحدات الحوسبة أثناء التنفيذ. تُرجع
+     `ComputationalBudgetExceeded` إذا تم تجاوز الميزانية.
+   - إلغاء تسلسل بيانات الحساب من المخزن المؤقت وإعادتها إلى حالة الحساب
+
+6. **سحب إطار المكدس.** تستدعي
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L268)
+   التي تتحقق من أن التعليمة لم تنتهك قواعد المحاسبة في بيئة التشغيل
+   (أرصدة lamport متوازنة، ولم تُعدَّل الحسابات للقراءة فقط،
+   وأحجام بيانات الحسابات ضمن الحدود المسموحة).
+
+7. **تجميع وحدات الحوسبة.** تُضاف وحدات الحوسبة التي استهلكتها التعليمة
+   إلى إجمالي المعاملة عبر
+   [`saturating_add`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L53).
+
+## ذاكرة التخزين المؤقت للبرامج
+
+تحتفظ بيئة التشغيل بـ
+[`ProgramCache`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L677)
+عامة تخزّن البرامج التي تم التحقق منها وتجميعها. وهي تدرك رسم الفروع (fork graph) وتتولى
+قواعد ظهور عمليات النشر، والإخلاء، وإعادة التجميع عند حدود epoch.
+
+### أنواع مدخلات ذاكرة التخزين المؤقت
+
+لكل برنامج مخزَّن مؤقتًا
+[`ProgramCacheEntryType`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L132)
+يحدد سلوكه أثناء التشغيل:
+
+| النوع                                                                                                              | الوصف                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`Loaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L147)             | برنامج تم التحقق منه وتجميعه، وجاهز للتنفيذ.                                                                                                                                                                                                                                              |
+| [`Builtin`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L149)            | برنامج أصلي مُجمَّع داخل الملف الثنائي لـ validator (مثل System وVote وCompute Budget وغيرها). لا يُخزَّن على السلسلة.                                                                                                                                                                                      |
+| [`Unloaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L145)           | برنامج سبق التحقق منه أُخليت نسخته التنفيذية المُجمَّعة من الذاكرة لتحرير المساحة. ما زال يتتبع إحصاءات الاستخدام. يمكن إعادة تحميله دون إعادة التحقق.                                                                                                                             |
+| [`FailedVerification`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L134) | شاهد قبر (tombstone) للبرامج التي لم تجتز مدقق sBPF وفق مجموعة الميزات الحالية. قد يصبح `Loaded` إذا غيّر تفعيل الميزات قواعد التحقق.                                                                                                                              |
+| [`Closed`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L139)             | شاهد قبر (tombstone) للبرامج التي أُغلقت صراحةً أو لم تُنشر قط. يُستخدم أيضًا للحسابات (مثل حسابات المخزن المؤقت buffer) التي تنتمي إلى مُحمِّل لكنها لا تحتوي على شيفرة قابلة للتنفيذ.                                                                                                               |
+| [`DelayVisibility`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L141)    | شاهد قبر (tombstone) اصطناعي تُرجعه [`ProgramCacheForTxBatch::find()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L755) عندما يوجد مدخل `Loaded` لكنه لم يصبح فعّالًا بعد (أي أن `effective_slot` الخاص به في المستقبل). لا يُخزَّن مباشرةً في ذاكرة التخزين المؤقت. |
+
+### تأخير الظهور
+
+لا تصبح البرامج المنشورة حديثًا أو المحدَّثة فعّالة فورًا. الثابت
+[`DELAY_VISIBILITY_SLOT_OFFSET`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L32)
+قيمته `1`، أي أن البرنامج المنشور في slot رقم N يصبح فعّالًا في slot
+رقم N+1. وخلال slot النشر، تُرجع أي محاولة لاستدعاء النسخة الجديدة
+`DelayVisibility`، مما يجعل بيئة التشغيل تُبلغ بالرسالة "Program is not deployed."
+
+### سياسة الإخلاء
+
+تحتفظ ذاكرة التخزين المؤقت بما يصل إلى
+[`MAX_LOADED_ENTRY_COUNT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L31)
+(512) مدخلًا من البرامج المُجمَّعة. وعند بلوغ الحد، تُخلى البرامج الأقل استخدامًا
+إلى حالة `Unloaded`. ويُتتبَّع الاستخدام عبر
+[`tx_usage_counter`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L197)
+(الذي يزداد في كل مرة تشير فيها معاملة إلى البرنامج) و
+[`latest_access_slot`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L199).
+
+### إعادة التجميع عند حدود epoch
+
+إذا غيّر تفعيل إحدى الميزات
+[`ProgramRuntimeEnvironments`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L529)
+عند حدود epoch، فإن جميع البرامج المخزَّنة مؤقتًا
+[تُعاد تجميعها](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L1494)
+وفق البيئة الجديدة.
+
+## بيانات الإرجاع
+
+يمكن للبرامج تعيين بيانات الإرجاع عبر استدعاء النظام `sol_set_return_data`. تُخزَّن البيانات
+في بنية
+[`TransactionReturnData`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L499)
+على مستوى المعاملة، تحتوي على بايتات البيانات و`program_id` الخاص بالبرنامج الذي استدعت
+تعليمته استدعاء النظام. الحد الأقصى للحجم هو 1,024 بايت
+(`MAX_RETURN_DATA`).

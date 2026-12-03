@@ -1,0 +1,134 @@
+---
+title: Rewards Programı
+description:
+  SPL Token ve Token-2022 tokenlarını, alıcı başına hesaplar veya bir merkle root kullanarak, isteğe bağlı iptal ve geri alma (clawback) seçenekleriyle vesting takvimleri çerçevesinde dağıtın.
+"og:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+"twitter:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+---
+
+Rewards programı, tokenları program sahipliğindeki bir vault'tan, her biri bir
+vesting takvimine bağlı olan bir alıcı kümesine dağıtır. Bir authority vault'u
+fonlar ve kimin ne alacağını belirler. Alıcılar vesting'e hak kazanmış
+tokenlarını zaman içinde talep eder; dağıtım buna izin verdiğinde authority,
+alıcıları iptal edebilir veya artan tokenları geri alabilir. Program, Solana
+Foundation tarafından sürdürülen Pinocchio ile geliştirilmiştir ve transfer hook
+uzantısına sahip Token-2022 mint'leri hariç hem SPL Token hem de Token-2022
+mint'leriyle çalışır.
+
+Program ID (mainnet ve devnet):
+
+```text
+REWArDioXgQJ2fZKkfu9LCLjQfRwYWVVfsvcsR5hoXi
+```
+
+<Info>
+  Program OtterSec tarafından denetlendi. Denetlenen commit için
+  [AUDIT_STATUS.md](https://github.com/solana-foundation/rewards/blob/main/audits/AUDIT_STATUS.md)
+  dosyasına bakın.
+</Info>
+
+## Bir dağıtım türü seçin
+
+Program iki dağıtım türünü destekler. Her ikisi de aynı vesting takvimlerini
+ve iptal modlarını kullanır.
+
+|                  | Direct                                       | Merkle                                                                   |
+| ---------------- | -------------------------------------------- | ------------------------------------------------------------------------ |
+| **Nasıl çalışır** | Her alıcı için onchain bir hesap oluşturur     | Onchain'de tek bir merkle root saklar; alıcılar talep etmek için proof sunar  |
+| **Başlangıç maliyeti** | Ödeyen taraf her alıcı hesabının rent'ini karşılar | Biri talepte bulunana kadar alıcı başına hesap oluşturulmaz                           |
+| **Ölçek**        | Birkaç bin alıcıya kadar pratik  | Milyonlarca alıcıya ölçeklenir; depolama yalnızca alıcılar talepte bulundukça büyür |
+| **Değiştirilebilirlik**   | Alıcılar oluşturulduktan sonra eklenebilir       | Alıcı kümesi oluşturma anında sabitlenir                                       |
+| **Kullanım alanı**   | Zaman içinde değişen küçük dağıtımlar    | Airdrop gibi büyük ve sabit dağıtımlar                              |
+
+## Vesting takvimleri
+
+Her tahsis dört takvimden birini taşır. Zaman damgaları Unix saniyesi cinsindendir.
+
+| Takvim      | Davranış                                                                                                               |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `Immediate`   | Tüm tokenlar hemen talep edilebilir                                                                                    |
+| `Linear`      | Tokenlar `startTs` ile `endTs` arasında orantılı olarak açılır                                                             |
+| `Cliff`       | `cliffTs`'ye kadar hiçbir şey açılmaz, ardından her şey bir anda açılır                                                       |
+| `CliffLinear` | `startTs`'den `endTs`'ye doğrusal vesting; `cliffTs`'ye kadar hiçbir şey talep edilemez; önceki birikim cliff anında açılır |
+
+## Hesaplar
+
+| Hesap              | PDA seed'leri                                        | Sakladığı bilgi                                       |
+| -------------------- | ------------------------------------------------ | -------------------------------------------- |
+| `DirectDistribution` | `["direct_distribution", mint, authority, seed]` | Authority, mint ve tahsis toplamları       |
+| `DirectRecipient`    | `["direct_recipient", distribution, recipient]`  | Tek bir alıcının tahsisi ve vesting bilgisi       |
+| `MerkleDistribution` | `["merkle_distribution", mint, authority, seed]` | Authority, mint, toplamlar ve merkle root |
+| `MerkleClaim`        | `["merkle_claim", distribution, claimant]`       | Tek bir talep sahibinin şimdiye kadar talep ettiği miktar        |
+| `Revocation`         | `["revocation", distribution, user]`             | İptal edilmiş bir merkle talep sahibini engelleyen işaretçi |
+
+`seed`, oluşturma sırasında iletilen ek bir imzalayanın adresidir; böylece tek bir
+authority aynı mint için birden fazla dağıtım yürütebilir. Her dağıtımın
+vault'u, ilgili mint için dağıtım PDA'sının associated token account'ıdır.
+
+## Instruction'lar
+
+### Direct dağıtım
+
+1. Authority, dağıtım PDA'sını ve vault'unu oluşturmak için `CreateDirectDistribution`
+   çağırır.
+2. Authority, her alıcı için bir miktar ve bir vesting takvimiyle bir kez
+   `AddDirectRecipient` çağırır. Her çağrı, bu miktarı authority'nin
+   token account'ından vault'a aktarır.
+3. Alıcılar, vesting'e hak kazanmış tokenları çekmek için `ClaimDirect` çağırır.
+   Şu anda vesting'e hak kazanmış her şeyi talep etmek için `amount: 0` geçin.
+4. Bir alıcı her şeyi talep ettiğinde veya dağıtım kapatıldığında,
+   `CloseDirectRecipient` alıcı hesabını kapatır ve rent'i hesabı açmak için
+   ödeme yapan hesaba iade eder.
+5. Authority, vault'ta kalan bakiyeyi ve rent'i geri almak için
+   `CloseDirectDistribution` çağırır. `clawbackTs` ayarlanmışsa kapatmaya yalnızca
+   bu zamandan sonra izin verilir.
+
+### Merkle dağıtımı
+
+1. Authority, offchain'de bir merkle tree oluşturur. Her leaf; bir talep sahibini,
+   o talep sahibinin toplam miktarını ve bir vesting takvimini taahhüt eder.
+2. Authority, root, talep edilebilir toplam miktar ve bir `clawbackTs` ile
+   `CreateMerkleDistribution` çağırır ve vault'u aynı instruction içinde fonlar.
+3. Talep sahipleri, leaf verileri ve proof ile `ClaimMerkle` çağırır. İlk talep,
+   talep sahibinin `MerkleClaim` hesabını oluşturur. Şu anda vesting'e hak
+   kazanmış her şeyi talep etmek için `amount: 0` geçin.
+4. `clawbackTs`'den sonra authority, vault'ta kalan bakiyeyi ve rent'i geri almak
+   için `CloseMerkleDistribution` çağırır.
+5. Dağıtım kapatıldıktan sonra talep sahipleri, talep hesaplarının rent'ini geri
+   almak için `CloseMerkleClaim` çağırır.
+
+Program, leaf'leri Keccak-256 ile
+`keccak256(0x00 || keccak256(claimant || totalAmount || schedule))` biçiminde hash'ler;
+burada `totalAmount` little-endian bir `u64`'tür ve `schedule`, instruction'ın
+`VestingSchedule` argümanıyla aynı kodlamayı kullanır. Proof düğümleri, küçük hash
+önce gelecek şekilde sıralanmış çiftler olarak hash'lenir.
+
+### İptal (Revocation)
+
+İptal isteğe bağlıdır. Oluşturma sırasında ayarlanan `revocable` bitmask'i,
+authority'nin hangi modları kullanabileceğini belirler: bit 0 `NonVested`'ı,
+bit 1 `Full`'u etkinleştirir ve `0` iptali devre dışı bırakır.
+
+| Mod        | Instruction                                    | Sonuç                                                                           |
+| ----------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
+| `NonVested` | `RevokeDirectRecipient` veya `RevokeMerkleClaim` | Vesting'e hak kazanılmış, talep edilmemiş tokenlar kullanıcıya gider; hak kazanılmamış tokenlar authority'ye döner |
+| `Full`      | `RevokeDirectRecipient` veya `RevokeMerkleClaim` | Hak kazanılmış ve kazanılmamış, talep edilmemiş tüm tokenlar authority'ye döner               |
+
+Bir merkle talep sahibini iptal etmek, hiç talepte bulunmamış olsa bile gelecekteki
+talepleri engelleyen bir `Revocation` işaretçisi oluşturur. Bir direct alıcıyı
+iptal etmek ise `DirectRecipient` hesabını kapatır ve rent'ini iade eder.
+
+## İstemciler
+
+Depo, program IDL'inden Codama ile oluşturulan [`@solana/kit`](/developers/docs/clients/official/javascript) ve
+Rust istemcilerini [`clients/`](https://github.com/solana-foundation/rewards/tree/main/clients) içinde barındırır.
+İstemci henüz npm'de yayımlanmadı. Kaynaktan derlemek için
+`just generate-clients` komutunu kullanın.
+
+## Kaynaklar
+
+- [Kaynak kod](https://github.com/solana-foundation/rewards)
+- [OtterSec denetim raporu](https://github.com/solana-foundation/rewards/blob/main/audits/2026-ottersec-solana-foundation-rewards-audit.pdf)
+- [Sorun bildirin](https://github.com/solana-foundation/rewards/issues/new)
+- [Solana StackExchange](https://solana.stackexchange.com/), etiket
+  `rewards-program`

@@ -1,0 +1,256 @@
+---
+title: Transaktiot
+description: Suorita ja simuloi transaktioita LiteSVM:llä Go-kielellä
+---
+
+Metodit transaktioiden lähettämiseen, simulointiin ja hallintaan. Sekä legacy- että v0+
+-versioidut transaktiot ovat tuettuja.
+
+`litesvm-go` hyväksyy bincode-koodatut transaktiotavut, jotka
+`(*solana.Transaction).MarshalBinary` tuottaa
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go)-kirjastossa.
+
+## SendLegacyTransaction
+
+```go
+func (s *LiteSVM) SendLegacyTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Lähetä bincode-koodattu legacy-`Transaction`. Onnistuessaan transaktio
+kirjataan muistinvaraiseen pääkirjaan.
+
+```go
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !out.IsOk() {
+    t.Fatalf("tx failed: %s\nlogs: %v", out.Error(), out.Logs())
+}
+
+t.Logf("signature: %s", out.Signature())
+t.Logf("compute:   %d CU", out.ComputeUnits())
+t.Logf("fee:       %d lamports", out.Fee())
+```
+
+<Warning>
+  Palautettu virhe on arvoltaan muu kuin nil vain, kun tavuja ei voitu purkaa tai
+  tapahtui sisäinen virhe. Transaktio, joka *suoritetaan mutta epäonnistuu*, palauttaa
+  silti arvon `*TxOutcome`, joka ei ole nil; tarkista aina `IsOk()` ennen kuin käytät
+  vain onnistumiseen liittyvää tilaa.
+</Warning>
+
+## SendVersionedTransaction
+
+```go
+func (s *LiteSVM) SendVersionedTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Sama rakenne kuin `SendLegacyTransaction`, mutta v0+-viesteille. Kirjaston `solana-go`
+`MarshalBinary` tuottaa oikeat tavut kumpaankin tapaukseen.
+
+## SimulateLegacyTransaction / SimulateVersionedTransaction
+
+```go
+func (s *LiteSVM) SimulateLegacyTransaction(txBytes []byte) (*TxOutcome, error)
+func (s *LiteSVM) SimulateVersionedTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Suorita transaktio tallentamatta tilaa. Palautuu sama `*TxOutcome`-rakenne, ja lisäksi
+`PostAccounts()` täytetään kirjoitettavien tilien oletetulla
+suorituksen jälkeisellä tilalla.
+
+```go
+sim, err := svm.SimulateLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !sim.IsOk() {
+    t.Fatalf("sim failed: %s", sim.Error())
+}
+
+t.Logf("would use %d compute units", sim.ComputeUnits())
+t.Logf("logs: %v", sim.Logs())
+
+posts, err := sim.PostAccounts()
+if err != nil {
+    t.Fatal(err)
+}
+for _, p := range posts {
+    t.Logf("%s: %d lamports", p.Address, p.Account.Lamports)
+}
+```
+
+<Info>
+  Simulointi ei muuta tilaa. Käytä sitä laskentabudjettien mitoitukseen tai lokien
+  tarkistamiseen sotkematta pääkirjaasi.
+</Info>
+
+## TxOutcome
+
+Jokainen lähetys- ja simulointikutsu palauttaa `*TxOutcome`-arvon, joka sisältää samat metatiedot
+onnistumisesta tai epäonnistumisesta riippumatta. Kaikki accessor-metodit sietävät `nil`-vastaanottajan ja
+palauttavat nolla-arvoja.
+
+| Metodi                | Palauttaa                            | Kuvaus                                               |
+| --------------------- | ---------------------------------- | --------------------------------------------------------- |
+| `IsOk()`              | `bool`                             | Transaktio onnistui                                     |
+| `Error()`             | `string`                           | Agaven wire-format-JSON-muotoinen virhe, esimerkiksi `"BlockhashNotFound"` (tyhjä onnistuessa) |
+| `Signature()`         | `solana.Signature`                 | Transaktion allekirjoitus                                     |
+| `ComputeUnits()`      | `uint64`                           | Kulutetut laskentayksiköt                                    |
+| `Fee()`               | `uint64`                           | Veloitettu maksu                                               |
+| `Logs()`              | `[]string`                         | Ohjelman lokit                                              |
+| `ReturnData()`        | `(solana.PublicKey, []byte, bool)` | `set_return_data`-kutsulla asetettu paluudata; `ok=false`, jos ei ole |
+| `InnerInstructions()` | `InnerInstructionsList`            | CPI-kutsut ryhmiteltynä ylätason instruktion mukaan                     |
+| `PostAccounts()`      | `([]PostAccount, error)`           | Suorituksen jälkeinen tila - vain simuloinnissa                      |
+
+### InnerInstruction
+
+```go
+type InnerInstruction struct {
+    Instruction solana.CompiledInstruction // indices point into the transaction's account table
+    StackHeight uint16                     // 1 for top-level, higher for deeper CPIs
+}
+
+type InnerInstructionsList [][]InnerInstruction
+```
+
+`InnerInstructions()` palauttaa slicen, jonka indeksi vastaa ylätason instruktiota,
+joka laukaisi kunkin CPI-kutsujen erän.
+
+### PostAccount
+
+```go
+type PostAccount struct {
+    Address solana.PublicKey
+    Account *solana.Account
+}
+```
+
+`PostAccounts()` palauttaa tämän simuloinneissa.
+
+## Blockhashin hallinta
+
+### LatestBlockhash
+
+```go
+func (s *LiteSVM) LatestBlockhash() (solana.Hash, error)
+```
+
+Lue nykyinen blockhash. Välitä se `solana.NewTransaction(...)`-kutsulle, kun
+rakennat transaktioita.
+
+```go
+blockhash, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+
+tx, _ := solana.NewTransaction(
+    []solana.Instruction{ix},
+    blockhash,
+    solana.TransactionPayer(payer),
+)
+_ = tx // sign, marshal and send it
+```
+
+### ExpireBlockhash
+
+```go
+func (s *LiteSVM) ExpireBlockhash() error
+```
+
+Siirry nykyisen blockhashin ohi, jotta seuraava `LatestBlockhash` palauttaa uuden
+arvon. Vanhemmalla blockhashilla allekirjoitetut transaktiot epäonnistuvat tällöin virheeseen
+`"BlockhashNotFound"`, mikä on hyödyllistä blockhashin vanhenemisen rajatapausten testauksessa.
+
+```go
+bh1, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+if err := svm.ExpireBlockhash(); err != nil {
+    t.Fatal(err)
+}
+bh2, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+// bh1 != bh2
+_, _ = bh1, bh2
+```
+
+## Transaktiohistoria
+
+Transaktiohistoria on oletuksena käytössä, ja sen avulla tunnistetaan uudelleentoistot: saman
+allekirjoitetun transaktion lähettäminen kahdesti palauttaa tuloksen, jossa on virhe
+`AlreadyProcessed`. Säädä kapasiteettia (tai poista kaksoiskappaleiden tunnistus käytöstä)
+`SetTransactionHistory`-metodilla:
+
+```go
+// Cap history at 100 entries.
+if err := svm.SetTransactionHistory(100); err != nil {
+    t.Fatal(err)
+}
+
+// Disable dedup entirely (allows replaying identical transactions).
+if err := svm.SetTransactionHistory(0); err != nil {
+    t.Fatal(err)
+}
+```
+
+Hae aiempi transaktio allekirjoituksen perusteella (historia säilyttää oletuksena 32 viimeisintä transaktiota, mukaan lukien suoritetut mutta epäonnistuneet):
+
+```go
+prior := svm.GetTransaction(sig) // nil if unknown
+if prior != nil {
+    t.Logf("found: %s, fee=%d", prior.Signature(), prior.Fee())
+}
+```
+
+## BuildTransferTx (testiapuri)
+
+```go
+func BuildTransferTx(
+    payerSeed [32]byte,
+    to solana.PublicKey,
+    lamports uint64,
+    blockhash solana.Hash,
+) ([]byte, error)
+```
+
+Tuottaa bincode-koodatun, allekirjoitetun legacy-`Transaction`-transaktion, joka siirtää `lamports`-määrän
+osoitteeseen `to` käyttäen `blockhash`-arvoa. Maksajana on `payerSeed`-siemenarvosta johdettu keypair.
+Palautetut tavut voi antaa suoraan `SendLegacyTransaction`-metodille. Koska maksaja on
+siemenarvosta johdettu keypair, rahoita sen osoite ensin (esimerkiksi
+`Airdrop`-metodilla); muuten tulos epäonnistuu virheeseen `"InsufficientFundsForFee"`.
+
+```go
+var seed [32]byte
+copy(seed[:], somePayerSeedBytes)
+
+bh, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+txBytes, err := litesvm.BuildTransferTx(seed, recipient, 1_000_000_000, bh)
+if err != nil {
+    t.Fatal(err)
+}
+
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+if !out.IsOk() {
+    t.Fatalf("tx failed: %s", out.Error())
+}
+```
+
+<Info>
+  Tämä on olemassa testien käynnistämistä varten. Kun rakennat oikeita transaktioita, suosi yllä esitettyä
+  `solana-go`-tapaa - se skaalautuu usean instruktion transaktioihin, v0-viesteihin
+  ja mielivaltaisiin ohjelmiin.
+</Info>

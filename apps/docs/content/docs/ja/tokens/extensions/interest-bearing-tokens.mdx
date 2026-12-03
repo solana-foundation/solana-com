@@ -1,0 +1,1215 @@
+---
+title: 利息付きトークン
+sidebarTitle: "利息付きトークン"
+description:
+  オンチェーンの金利を設定した Token Extension Program の mint を作成し、その金利を更新して、トークン数量を利息込みの UI 数量に変換します。
+type: tutorial
+prerequisites:
+  - /developers/docs/tokens/basics/create-mint
+  - /developers/docs/tokens/basics/mint-tokens
+related:
+  - /developers/docs/tokens/extensions/scaled-ui-amount
+  - /developers/docs/tokens/extensions
+---
+
+## Interest Bearing Mint とは?
+
+Token Extension Program の `InterestBearingConfig` mint extension を使うと、mint に年率の金利をオンチェーンで直接保存できます。
+
+利息付きトークンは、時間の経過とともに token account にトークンが追加される**わけではありません**。
+各 token account に保存されているトークン数量は、mint、転送、burn など、token program の instruction によって変更されるまで変わりません。
+
+時間が経過すると、トークン数量とトークン供給量が変わらなくても、利息込みで計算される UI 数量は増加することがあります。
+
+<Security title="Do math on raw amounts">
+  プログラムでは、token account 内の raw な `amount` から残高、持ち分、価格を計算してください。UI 数量は時間の経過や rate authority が設定する金利によって変化するため、UI 数量と raw な数量を混在させたロジックでは誤った値になります。UI 数量への変換は表示用途に限定してください。
+</Security>
+
+## 過去の金利変更の計算方法
+
+- [`InterestBearingConfig`](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/interest_bearing_mint/mod.rs#L40-L51)
+  は、`initialization_timestamp`、`pre_update_average_rate`、
+  `last_update_timestamp`、`current_rate` を保存します。
+- [`amount_to_ui_amount`](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/interest_bearing_mint/mod.rs#L85-L95)
+  は、2 段階で UI 数量を計算します。まず、初期化から `last_update_timestamp` までの利息を `pre_update_average_rate` で計算し、
+  次に `last_update_timestamp` から現在のタイムスタンプまでの利息を
+  `current_rate` で計算します。
+- [`UpdateRate`](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/interest_bearing_mint/instruction.rs#L40-L56)
+  が実行されると、
+  [`process_update_rate`](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/interest_bearing_mint/processor.rs#L48-L82)
+  が
+  [`time_weighted_average_rate`](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/interest_bearing_mint/mod.rs#L121-L149)
+  を呼び出し、`pre_update_average_rate` を新しい時間加重の過去平均に更新したうえで、新しい `last_update_timestamp` と `current_rate` を記録します。
+- 時間の経過とともに金利が変更された後は、過去の変更は `pre_update_average_rate` で表現され、`last_update_timestamp` から現在時刻までの期間は `current_rate` で計算されます。
+
+## 始める前に
+
+このページの例は、`http://localhost:8899`(WebSocket は `ws://localhost:8900`)のローカル validator に対して実行され、そのエアドロップでアカウントに資金を供給します。別のターミナルで、[Surfpool](https://surfpool.run)(`surfpool start`)または `solana-test-validator` 4.1.0 以降を使って起動してください。Kit の例はデフォルトでバージョン 1 のトランザクションを送信しますが、それより前の `solana-test-validator` リリースはこれを拒否します
+(`failed to deserialize solana_transaction::versioned::VersionedTransaction`)。
+
+以下の各コードセクションには、必要なパッケージまたはクレートが記載されています。TypeScript の例ではトップレベルの `await` を使用しているため、ES モジュールとして実行してください。たとえば、`package.json` で `"type": "module"` を設定したプロジェクトで `npx tsx index.ts` を実行します。
+
+## 利息付きトークンの作成と使い方
+
+利息付きトークンを作成して使うには、次の手順に従います。
+
+1. mint と `InterestBearingConfig` extension に必要な mint account のサイズと rent を計算します。
+2. `CreateAccount` で mint account を作成し、`InterestBearingConfig` を初期化したうえで、`InitializeMint` で mint を初期化します。
+3. 通常どおりトークンを mint します。
+4. `UpdateRate` を使って、mint の現在の金利を時間の経過に合わせて変更します。
+5. `AmountToUiAmount`、または mint account と clock sysvar を取得してトランザクションを送信せずに UI 数量を計算するヘルパーメソッドを使い、トークン数量を利息込みの UI 数量に変換します。
+
+<Info>
+  **オフチェーンとオンチェーンでの UI 数量の変換**
+
+  オフチェーンのヘルパーは、mint account と clock sysvar を取得し、トランザクションを送信せずにローカルで UI 数量を計算します。オンチェーンの方法では `AmountToUiAmount` を使用します。これは token program 内で実行され、UI 数量をトランザクションの戻りデータとして返します。`AmountToUiAmount` は、トランザクションとして送信することも、シミュレーションすることもできます。
+</Info>
+
+<Steps codePanel>
+  <Step title="アカウントサイズを計算する">
+    ベースとなる mint と `InterestBearingConfig` extension を合わせた mint account のサイズを計算します。このサイズは `CreateAccount` で使用します。
+
+    ```ts Example focus={14-20,22}
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const interestBearingExtension = extension("InterestBearingConfig", {
+      rateAuthority: client.payer.address,
+      initializationTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      lastUpdateTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      preUpdateAverageRate: 30000,
+      currentRate: 30000
+    });
+
+    const mintSpace = BigInt(getMintSize([interestBearingExtension]));
+    ```
+  </Step>
+
+  <Step title="rent を計算する">
+    mint と `InterestBearingConfig` extension に必要なサイズを使って rent を計算します。
+
+    ```ts Example focus={24-26}
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const interestBearingExtension = extension("InterestBearingConfig", {
+      rateAuthority: client.payer.address,
+      initializationTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      lastUpdateTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      preUpdateAverageRate: 30000,
+      currentRate: 30000
+    });
+
+    const mintSpace = BigInt(getMintSize([interestBearingExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+    ```
+  </Step>
+
+  <Step title="mint account を作成する">
+    計算した space と lamports で mint account を作成します。
+
+    ```ts Example focus={28-36}
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const interestBearingExtension = extension("InterestBearingConfig", {
+      rateAuthority: client.payer.address,
+      initializationTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      lastUpdateTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      preUpdateAverageRate: 30000,
+      currentRate: 30000
+    });
+
+    const mintSpace = BigInt(getMintSize([interestBearingExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="InterestBearingConfig を初期化する">
+    mint 上で `InterestBearingConfig` extension を初期化します。
+
+    ```ts Example focus={36-40} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const interestBearingExtension = extension("InterestBearingConfig", {
+      rateAuthority: client.payer.address,
+      initializationTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      lastUpdateTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      preUpdateAverageRate: 30000,
+      currentRate: 30000
+    });
+
+    const mintSpace = BigInt(getMintSize([interestBearingExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeInterestBearingMintInstruction({
+        mint: mint.address,
+        rateAuthority: client.payer.address,
+        rate: 30000
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="mint を初期化する">
+    同じトランザクション内で `InitializeMint` を使って mint を初期化します。
+
+    ```ts Example focus={41-46} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const interestBearingExtension = extension("InterestBearingConfig", {
+      rateAuthority: client.payer.address,
+      initializationTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      lastUpdateTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      preUpdateAverageRate: 30000,
+      currentRate: 30000
+    });
+
+    const mintSpace = BigInt(getMintSize([interestBearingExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeInterestBearingMintInstruction({
+        mint: mint.address,
+        rateAuthority: client.payer.address,
+        rate: 30000
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="token account を作成してトークンを mint する">
+    mint 用の token account を作成し、その token account にトークンを mint します。
+
+    ```ts Example focus={49-69} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const interestBearingExtension = extension("InterestBearingConfig", {
+      rateAuthority: client.payer.address,
+      initializationTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      lastUpdateTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      preUpdateAverageRate: 30000,
+      currentRate: 30000
+    });
+
+    const mintSpace = BigInt(getMintSize([interestBearingExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeInterestBearingMintInstruction({
+        mint: mint.address,
+        rateAuthority: client.payer.address,
+        rate: 30000
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const recipient = await generateKeyPairSigner();
+    const tokenAmount = 1_000_000_000_000n;
+    const [tokenAccount] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipient.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: tokenAccount,
+        mintAuthority: client.payer,
+        amount: tokenAmount,
+        decimals: 0
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="オフチェーンヘルパーで UI 数量を計算する">
+    mint account と clock sysvar を取得し、トランザクションを送信せずに UI 数量を計算します。
+
+    ```ts Example focus={73-77} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const interestBearingExtension = extension("InterestBearingConfig", {
+      rateAuthority: client.payer.address,
+      initializationTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      lastUpdateTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+      preUpdateAverageRate: 30000,
+      currentRate: 30000
+    });
+
+    const mintSpace = BigInt(getMintSize([interestBearingExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeInterestBearingMintInstruction({
+        mint: mint.address,
+        rateAuthority: client.payer.address,
+        rate: 30000
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const recipient = await generateKeyPairSigner();
+    const tokenAmount = 1_000_000_000_000n;
+    const [tokenAccount] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipient.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: tokenAccount,
+        mintAuthority: client.payer,
+        amount: tokenAmount,
+        decimals: 0
+      })
+    ]);
+
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+
+    const offchainUiAmount = await amountToUiAmountForMintWithoutSimulation(
+      client.rpc,
+      mint.address,
+      tokenAmount
+    );
+    ```
+  </Step>
+</Steps>
+
+<Info>
+  **instruction の順序**
+
+  `InterestBearingMintInstruction::Initialize` は
+`InitializeMint` より前に実行する必要があります。`CreateAccount`、
+`InterestBearingMintInstruction::Initialize`、`InitializeMint` は、
+  同じトランザクションに含める必要があります。
+</Info>
+
+### ソースリファレンス
+
+| 項目                                         | 説明                                                                                                                   | ソース                                                                                                                                              |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InterestBearingConfig`                      | 金利の authority、タイムスタンプ、現在および過去の金利を保存する mint extension。                         | [ソース](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/interest_bearing_mint/mod.rs#L40-L154)         |
+| `InterestBearingMintInstruction::Initialize` | `InitializeMint` の前に利息付き設定を初期化する instruction。                                             | [ソース](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/interest_bearing_mint/instruction.rs#L24-L39)  |
+| `InterestBearingMintInstruction::UpdateRate` | mint の現在の金利を変更する instruction。                                                                    | [ソース](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/interest_bearing_mint/instruction.rs#L40-L56) |
+| `AmountToUiAmount`                           | mint の有効な設定を使って、トークン数量に対応する現在の UI 数量の文字列を返す instruction。                      | [ソース](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/instruction.rs#L512-L534)                                |
+| `InterestBearingConfig::amount_to_ui_amount` | 指定したタイムスタンプにおけるトークン数量を、利息込みの UI 数量に変換するヘルパー。                                           | [ソース](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/interest_bearing_mint/mod.rs#L85-L95)          |
+| `process_initialize`                         | `InterestBearingConfig` を初期化し、初期のタイムスタンプと金利を記録するプロセッサロジック。                         | [ソース](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/interest_bearing_mint/processor.rs#L25-L46)      |
+| `process_update_rate`                        | 現在の金利を更新し、時間加重平均金利を再計算して、更新時のタイムスタンプを記録するプロセッサロジック。 | [ソース](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/interest_bearing_mint/processor.rs#L48-L82)      |
+| `process_amount_to_ui_amount`                | mint の有効な利息付き設定を使って、UI 数量の文字列を返すプロセッサロジック。                     | [ソース](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/processor.rs#L1431-L1457)                                  |
+
+### Kit
+
+これらの例では、生成された Token-2022 の instructions を直接使用します。
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system @solana-program/token-2022
+```
+
+```ts Instructions highlight={74-78,110-113,138-142}
+import {
+  lamports,
+  createClient,
+  appendTransactionMessageInstructions,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  getBase64EncodedWireTransaction,
+  pipe,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  signTransactionMessageWithSigners,
+  unwrapOption
+} from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  amountToUiAmountForMintWithoutSimulation,
+  extension,
+  fetchMint,
+  findAssociatedTokenPda,
+  getAmountToUiAmountInstruction,
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeInterestBearingMintInstruction,
+  getInitializeMintInstruction,
+  getMintSize,
+  getMintToCheckedInstruction,
+  getUpdateRateInterestBearingMintInstruction,
+  isExtension,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)));
+
+const mint = await generateKeyPairSigner();
+const recipient = await generateKeyPairSigner();
+const tokenAmount = 1_000_000_000_000n;
+
+const interestBearingExtension = extension("InterestBearingConfig", {
+  rateAuthority: client.payer.address,
+  initializationTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+  lastUpdateTimestamp: BigInt(Math.floor(Date.now() / 1000)),
+  preUpdateAverageRate: 30000,
+  currentRate: 30000
+});
+const mintSpace = BigInt(getMintSize([interestBearingExtension]));
+const mintRent = await client.rpc
+  .getMinimumBalanceForRentExemption(mintSpace)
+  .send();
+
+const [tokenAccount] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipient.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+await client.sendTransaction([
+  getCreateAccountInstruction({
+    payer: client.payer, // Account funding the new mint account.
+    newAccount: mint, // New mint account to create.
+    lamports: mintRent, // Lamports funding the mint account rent.
+    space: mintSpace, // Account size in bytes for the mint plus InterestBearingConfig.
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+  }),
+  getInitializeInterestBearingMintInstruction({
+    mint: mint.address, // Mint account that stores the InterestBearingConfig extension.
+    rateAuthority: client.payer.address, // Authority allowed to update the interest rate later.
+    rate: 30000 // Interest rate in basis points.
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address, // Mint account to initialize.
+    decimals: 0, // Number of decimals for the token.
+    mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+    freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+  })
+]);
+
+await client.sendTransaction([
+  await getCreateAssociatedTokenInstructionAsync({
+    payer: client.payer, // Account funding the associated token account creation.
+    mint: mint.address, // Mint for the associated token account.
+    owner: recipient.address // Owner of the token account.
+  }),
+  getMintToCheckedInstruction({
+    mint: mint.address, // Mint account that issues the tokens.
+    token: tokenAccount, // Token account receiving the newly minted tokens.
+    mintAuthority: client.payer, // Signer authorized to mint new tokens.
+    amount: tokenAmount, // Token amount in base units.
+    decimals: 0 // Decimals defined on the mint.
+  })
+]);
+
+await new Promise((resolve) => setTimeout(resolve, 2_000));
+
+const calculatedUiAmount = await amountToUiAmountForMintWithoutSimulation(
+  client.rpc,
+  mint.address,
+  tokenAmount
+);
+
+const amountToUiInstruction = getAmountToUiAmountInstruction({
+  mint: mint.address, // Mint whose UI amount conversion is being simulated.
+  amount: tokenAmount // Token amount in base units.
+});
+
+const { value: latestBlockhash } = await client.rpc.getLatestBlockhash().send();
+const amountToUiMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(client.payer, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+  (tx) => appendTransactionMessageInstructions([amountToUiInstruction], tx)
+);
+const signedAmountToUiMessage =
+  await signTransactionMessageWithSigners(amountToUiMessage);
+const simulation = await client.rpc
+  .simulateTransaction(
+    getBase64EncodedWireTransaction(signedAmountToUiMessage),
+    {
+      encoding: "base64"
+    }
+  )
+  .send();
+
+const simulatedUiAmount = Buffer.from(
+  simulation.value.returnData?.data?.[0] ?? "",
+  "base64"
+).toString("utf8");
+
+const updateRateInstruction = getUpdateRateInterestBearingMintInstruction({
+  mint: mint.address, // Mint account that stores the InterestBearingConfig extension.
+  rateAuthority: client.payer, // Signer authorized to update the interest rate.
+  rate: 15000 // New interest rate in basis points.
+});
+
+await client.sendTransaction([updateRateInstruction]);
+
+const mintAccount = await fetchMint(client.rpc, mint.address);
+const interestBearingConfig = (
+  unwrapOption(mintAccount.data.extensions) ?? []
+).find((item) => isExtension("InterestBearingConfig", item));
+
+console.log("Mint Address:", mint.address);
+console.log("Token Account:", tokenAccount);
+console.log("Calculated UI Amount:", calculatedUiAmount);
+console.log("Simulated UI Amount:", simulatedUiAmount);
+console.log("InterestBearingConfig:", interestBearingConfig);
+```
+
+### Web3.js v3
+
+これらの例では、クラスベースの `@solana/web3.js` v3 API と `@solana-program` の instruction ビルダーを使用します。
+
+```bash Terminal
+npm install @solana/web3.js@3 @solana/kit @solana-program/token-2022
+```
+
+```ts Instructions highlight={72-77,132-135,147-151}
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction,
+  LAMPORTS_PER_SOL
+} from "@solana/web3.js";
+import { createSolanaRpc, unwrapOption } from "@solana/kit";
+import {
+  amountToUiAmountForMintWithoutSimulation,
+  findAssociatedTokenPda,
+  getAmountToUiAmountInstruction,
+  getCreateAssociatedTokenInstruction,
+  getInitializeInterestBearingMintInstruction,
+  getInitializeMint2Instruction,
+  getMintDecoder,
+  getMintSize,
+  getMintToCheckedInstruction,
+  getUpdateRateInterestBearingMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const rpc = createSolanaRpc("http://localhost:8899");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = await Keypair.generate();
+const recipient = await Keypair.generate();
+const tokenAmount = 1_000_000_000_000n;
+
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  5 * LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const mint = await Keypair.generate();
+
+const mintLength = getMintSize([
+  {
+    __kind: "InterestBearingConfig",
+    rateAuthority: feePayer.publicKey.toBase58(),
+    initializationTimestamp: 0n,
+    preUpdateAverageRate: 30000,
+    lastUpdateTimestamp: 0n,
+    currentRate: 30000
+  }
+]);
+
+const mintRent = await connection.getMinimumBalanceForRentExemption(mintLength);
+
+const [tokenAccount] = await findAssociatedTokenPda({
+  mint: mint.publicKey.toBase58(),
+  owner: recipient.publicKey.toBase58(),
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const createMintAccountInstruction = SystemProgram.createAccount({
+  fromPubkey: feePayer.publicKey, // Account funding the new mint account.
+  newAccountPubkey: mint.publicKey, // New mint account to create.
+  space: mintLength, // Account size in bytes for the mint plus InterestBearingConfig.
+  lamports: mintRent, // Lamports funding the mint account rent.
+  programId: new PublicKey(TOKEN_2022_PROGRAM_ADDRESS) // Program that owns the mint account.
+});
+
+const initializeInterestBearingInstruction =
+  getInitializeInterestBearingMintInstruction({
+    mint: mint.publicKey, // Mint account that stores the InterestBearingConfig extension.
+    rateAuthority: feePayer.publicKey.toBase58(), // Authority allowed to update the interest rate later.
+    rate: 30000 // Interest rate in basis points.
+  });
+
+const initializeMintInstruction = getInitializeMint2Instruction({
+  mint: mint.publicKey, // Mint account to initialize.
+  decimals: 0, // Number of decimals for the token.
+  mintAuthority: feePayer.publicKey.toBase58(), // Authority allowed to mint new tokens.
+  freezeAuthority: feePayer.publicKey.toBase58() // Authority allowed to freeze token accounts.
+});
+
+const createTokenAccountInstruction = getCreateAssociatedTokenInstruction({
+  payer: feePayer, // Account funding the associated token account creation.
+  ata: tokenAccount, // Associated token account address to create.
+  owner: recipient.publicKey, // Owner of the token account.
+  mint: mint.publicKey // Mint for the associated token account.
+});
+
+const mintToTokenAccountInstruction = getMintToCheckedInstruction({
+  mint: mint.publicKey, // Mint account that issues the tokens.
+  token: tokenAccount, // Token account receiving the newly minted tokens.
+  mintAuthority: feePayer, // Signer authorized to mint new tokens.
+  amount: tokenAmount, // Token amount in base units.
+  decimals: 0 // Decimals defined on the mint.
+});
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction({
+    feePayer: feePayer.publicKey,
+    blockhash: latestBlockhash.blockhash,
+    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight
+  }).add(
+    createMintAccountInstruction,
+    initializeInterestBearingInstruction,
+    initializeMintInstruction
+  ),
+  [feePayer, mint]
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createTokenAccountInstruction,
+    mintToTokenAccountInstruction
+  ),
+  [feePayer]
+);
+
+await new Promise((resolve) => setTimeout(resolve, 2_000));
+
+const calculatedUiAmount = await amountToUiAmountForMintWithoutSimulation(
+  rpc,
+  mint.publicKey.toBase58(),
+  tokenAmount
+);
+
+const amountToUiInstruction = getAmountToUiAmountInstruction({
+  mint: mint.publicKey, // Mint whose UI amount conversion is being simulated.
+  amount: tokenAmount // Token amount in base units.
+});
+
+const amountToUiSimulation = await connection.simulateTransaction(
+  new Transaction().add(amountToUiInstruction),
+  [feePayer],
+  false
+);
+const simulatedUiAmount = Buffer.from(
+  amountToUiSimulation.value.returnData?.data?.[0] ?? "",
+  "base64"
+).toString("utf8");
+
+const updateRateInstruction = getUpdateRateInterestBearingMintInstruction({
+  mint: mint.publicKey, // Mint account that stores the InterestBearingConfig extension.
+  rateAuthority: feePayer, // Signer authorized to update the interest rate.
+  rate: 15000 // New interest rate in basis points.
+});
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(updateRateInstruction),
+  [feePayer]
+);
+
+const mintAccountInfo = await connection.getAccountInfo(
+  mint.publicKey,
+  "confirmed"
+);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const interestBearingConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "InterestBearingConfig"
+);
+
+console.log("Mint Address:", mint.publicKey.toBase58());
+console.log("Token Account:", tokenAccount);
+console.log("Calculated UI Amount:", calculatedUiAmount);
+console.log("Simulated UI Amount:", simulatedUiAmount);
+console.log("InterestBearingConfig:", interestBearingConfig);
+```
+
+### Rust
+
+次の依存関係を `Cargo.toml` に追加してください(Rust 1.89、1.98、1.99 でテスト済み):
+
+```toml Cargo.toml
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+solana-client = "2"
+solana-commitment-config = "2"
+solana-sdk = "2"
+solana-system-interface = "1"
+spl-token-2022-interface = "1"
+spl-associated-token-account-interface = "1"
+base64 = "0.22"
+```
+
+```rust Rust highlight={68-73,147-151,171-176}
+use anyhow::{anyhow, Result};
+use base64::prelude::{Engine as _, BASE64_STANDARD};
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    sysvar::clock::{self, Clock},
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::create_account;
+use spl_associated_token_account_interface::{
+    address::get_associated_token_address_with_program_id,
+    instruction::create_associated_token_account,
+};
+use spl_token_2022_interface::{
+    extension::{
+        interest_bearing_mint::{
+            instruction::{
+                initialize as initialize_interest_bearing_instruction, update_rate,
+            },
+            InterestBearingConfig,
+        },
+        BaseStateWithExtensions, ExtensionType, StateWithExtensions,
+    },
+    instruction::{amount_to_ui_amount, initialize_mint, mint_to_checked},
+    state::Mint,
+    ID as TOKEN_2022_PROGRAM_ID,
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = RpcClient::new_with_commitment(
+        String::from("http://localhost:8899"),
+        CommitmentConfig::confirmed(),
+    );
+    let fee_payer = Keypair::new();
+    let recipient = Keypair::new();
+    let token_amount = 1_000_000_000_000u64;
+
+    let airdrop_signature = client
+        .request_airdrop(&fee_payer.pubkey(), 5_000_000_000)
+        .await?;
+
+    loop {
+        let confirmed = client.confirm_transaction(&airdrop_signature).await?;
+        if confirmed {
+            break;
+        }
+    }
+
+    let mint = Keypair::new();
+
+    let mint_space =
+        ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::InterestBearingConfig])?;
+
+    let mint_rent = client
+        .get_minimum_balance_for_rent_exemption(mint_space)
+        .await?;
+
+    let create_mint_account_instruction = create_account(
+        &fee_payer.pubkey(),    // Account funding the new mint account.
+        &mint.pubkey(),         // New mint account to create.
+        mint_rent,              // Lamports funding the mint account rent.
+        mint_space as u64,      // Account size in bytes for the mint plus InterestBearingConfig.
+        &TOKEN_2022_PROGRAM_ID, // Program that owns the mint account.
+    );
+
+    let initialize_interest_bearing_instruction = initialize_interest_bearing_instruction(
+        &TOKEN_2022_PROGRAM_ID, // Token program that owns the mint.
+        &mint.pubkey(), // Mint account that stores the InterestBearingConfig extension.
+        Some(fee_payer.pubkey()), // Authority allowed to update the interest rate later.
+        30000, // Interest rate in basis points.
+    )?;
+
+    let initialize_mint_instruction = initialize_mint(
+        &TOKEN_2022_PROGRAM_ID,    // Program that owns the mint account.
+        &mint.pubkey(),            // Mint account to initialize.
+        &fee_payer.pubkey(),       // Authority allowed to mint new tokens.
+        Some(&fee_payer.pubkey()), // Authority allowed to freeze token accounts.
+        0,                         // Number of decimals for the token.
+    )?;
+
+    let create_mint_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_mint_account_instruction,
+            initialize_interest_bearing_instruction,
+            initialize_mint_instruction,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer, &mint],
+        client.get_latest_blockhash().await?,
+    );
+
+    client
+        .send_and_confirm_transaction(&create_mint_transaction)
+        .await?;
+
+    let token_account = get_associated_token_address_with_program_id(
+        &recipient.pubkey(),
+        &mint.pubkey(),
+        &TOKEN_2022_PROGRAM_ID,
+    );
+
+    let create_token_account_instruction = create_associated_token_account(
+        &fee_payer.pubkey(), // Account funding the associated token account creation.
+        &recipient.pubkey(), // Owner of the token account.
+        &mint.pubkey(), // Mint for the associated token account.
+        &TOKEN_2022_PROGRAM_ID, // Token program that owns the token account.
+    );
+
+    let mint_to_token_account_instruction = mint_to_checked(
+        &TOKEN_2022_PROGRAM_ID, // Token program that owns the mint and token account.
+        &mint.pubkey(), // Mint account that issues the tokens.
+        &token_account, // Token account receiving the newly minted tokens.
+        &fee_payer.pubkey(), // Signer authorized to mint new tokens.
+        &[], // Additional multisig signers.
+        token_amount, // Token amount in base units.
+        0, // Decimals defined on the mint.
+    )?;
+
+    let create_token_account_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_token_account_instruction,
+            mint_to_token_account_instruction,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        client.get_latest_blockhash().await?,
+    );
+
+    client
+        .send_and_confirm_transaction(&create_token_account_transaction)
+        .await?;
+
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    let mint_account = client.get_account(&mint.pubkey()).await?;
+    let mint_state = StateWithExtensions::<Mint>::unpack(&mint_account.data)?;
+    let interest_bearing_config = mint_state.get_extension::<InterestBearingConfig>()?;
+
+    let clock_account = client.get_account(&clock::ID).await?;
+    let clock: Clock = clock_account.deserialize_data()?;
+    let calculated_ui_amount = interest_bearing_config
+        .amount_to_ui_amount(token_amount, mint_state.base.decimals, clock.unix_timestamp)
+        .ok_or_else(|| anyhow!("Failed to calculate UI amount"))?;
+
+    let amount_to_ui_instruction = amount_to_ui_amount(
+        &TOKEN_2022_PROGRAM_ID, // Token program that owns the mint.
+        &mint.pubkey(), // Mint whose UI amount conversion is being simulated.
+        token_amount, // Token amount in base units.
+    )?;
+    let amount_to_ui_blockhash = client.get_latest_blockhash().await?;
+    let amount_to_ui_transaction = Transaction::new_signed_with_payer(
+        &[amount_to_ui_instruction],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        amount_to_ui_blockhash,
+    );
+    let amount_to_ui_result = client.simulate_transaction(&amount_to_ui_transaction).await?;
+    let simulated_ui_amount = String::from_utf8(
+        BASE64_STANDARD.decode(
+            amount_to_ui_result
+                .value
+                .return_data
+                .ok_or_else(|| anyhow!("Expected AmountToUiAmount return data"))?
+                .data
+                .0,
+        )?,
+    )?;
+
+    let update_rate_instruction = update_rate(
+        &TOKEN_2022_PROGRAM_ID, // Token program that owns the mint.
+        &mint.pubkey(), // Mint account that stores the InterestBearingConfig extension.
+        &fee_payer.pubkey(), // Signer authorized to update the interest rate.
+        &[], // Additional multisig signers.
+        15000, // New interest rate in basis points.
+    )?;
+
+    let update_rate_transaction = Transaction::new_signed_with_payer(
+        &[update_rate_instruction],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        client.get_latest_blockhash().await?,
+    );
+
+    client
+        .send_and_confirm_transaction(&update_rate_transaction)
+        .await?;
+
+    let updated_mint_account = client.get_account(&mint.pubkey()).await?;
+    let updated_mint_state = StateWithExtensions::<Mint>::unpack(&updated_mint_account.data)?;
+    let interest_bearing_config = updated_mint_state.get_extension::<InterestBearingConfig>()?;
+
+    println!("Mint Address: {}", mint.pubkey());
+    println!("Token Account: {}", token_account);
+    println!("Calculated UI Amount: {}", calculated_ui_amount);
+    println!("Simulated UI Amount: {}", simulated_ui_amount);
+    println!("InterestBearingConfig: {:#?}", interest_bearing_config);
+
+    Ok(())
+}
+```
+
+### Web3.js(レガシー)
+
+これらの例では、レガシーの `@solana/web3.js` と `@solana/spl-token` を使用します。
+
+<LegacyWeb3jsNotice />
+
+```bash Terminal
+npm install @solana/web3.js@1 @solana/spl-token
+```
+
+```ts Instructions highlight={67-73,133-138,149-156}
+import {
+  Connection,
+  Keypair,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction,
+  LAMPORTS_PER_SOL
+} from "@solana/web3.js";
+import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  amountToUiAmountForMintWithoutSimulation,
+  createAmountToUiAmountInstruction,
+  createAssociatedTokenAccountInstruction,
+  createInitializeMintInstruction,
+  createInitializeInterestBearingMintInstruction,
+  createMintToCheckedInstruction,
+  createUpdateRateInterestBearingMintInstruction,
+  ExtensionType,
+  getAssociatedTokenAddressSync,
+  getInterestBearingMintConfigState,
+  getMint,
+  getMintLen,
+  TOKEN_2022_PROGRAM_ID
+} from "@solana/spl-token";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = Keypair.generate();
+const recipient = Keypair.generate();
+const tokenAmount = 1_000_000_000_000n;
+
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  5 * LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const extensions = [ExtensionType.InterestBearingConfig];
+
+const mint = Keypair.generate();
+
+const mintLength = getMintLen(extensions);
+
+const mintRent = await connection.getMinimumBalanceForRentExemption(mintLength);
+
+const tokenAccount = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  recipient.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+
+const createMintAccountInstruction = SystemProgram.createAccount({
+  fromPubkey: feePayer.publicKey, // Account funding the new mint account.
+  newAccountPubkey: mint.publicKey, // New mint account to create.
+  space: mintLength, // Account size in bytes for the mint plus InterestBearingConfig.
+  lamports: mintRent, // Lamports funding the mint account rent.
+  programId: TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+});
+
+const initializeInterestBearingInstruction =
+  createInitializeInterestBearingMintInstruction(
+    mint.publicKey, // Mint account that stores the InterestBearingConfig extension.
+    feePayer.publicKey, // Authority allowed to update the interest rate later.
+    30000, // Interest rate in basis points.
+    TOKEN_2022_PROGRAM_ID // Token program that owns the mint.
+  );
+
+const initializeMintInstruction = createInitializeMintInstruction(
+  mint.publicKey, // Mint account to initialize.
+  0, // Number of decimals for the token.
+  feePayer.publicKey, // Authority allowed to mint new tokens.
+  feePayer.publicKey, // Authority allowed to freeze token accounts.
+  TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+);
+
+const createTokenAccountInstruction = createAssociatedTokenAccountInstruction(
+  feePayer.publicKey, // Account funding the associated token account creation.
+  tokenAccount, // Associated token account address to create.
+  recipient.publicKey, // Owner of the token account.
+  mint.publicKey, // Mint for the associated token account.
+  TOKEN_2022_PROGRAM_ID, // Token program that owns the token account.
+  ASSOCIATED_TOKEN_PROGRAM_ID // Associated Token Program that creates the account.
+);
+
+const mintToTokenAccountInstruction = createMintToCheckedInstruction(
+  mint.publicKey, // Mint account that issues the tokens.
+  tokenAccount, // Token account receiving the newly minted tokens.
+  feePayer.publicKey, // Signer authorized to mint new tokens.
+  tokenAmount, // Token amount in base units.
+  0, // Decimals defined on the mint.
+  [], // Additional multisig signers.
+  TOKEN_2022_PROGRAM_ID // Token program that owns the mint and token account.
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction({
+    feePayer: feePayer.publicKey,
+    blockhash: latestBlockhash.blockhash,
+    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight
+  }).add(
+    createMintAccountInstruction,
+    initializeInterestBearingInstruction,
+    initializeMintInstruction
+  ),
+  [feePayer, mint]
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createTokenAccountInstruction,
+    mintToTokenAccountInstruction
+  ),
+  [feePayer]
+);
+
+await new Promise((resolve) => setTimeout(resolve, 2_000));
+
+const calculatedUiAmount = await amountToUiAmountForMintWithoutSimulation(
+  connection,
+  mint.publicKey,
+  tokenAmount
+);
+
+const amountToUiInstruction = createAmountToUiAmountInstruction(
+  mint.publicKey, // Mint whose UI amount conversion is being simulated.
+  tokenAmount, // Token amount in base units.
+  TOKEN_2022_PROGRAM_ID // Token program that owns the mint.
+);
+
+const amountToUiSimulation = await connection.simulateTransaction(
+  new Transaction().add(amountToUiInstruction),
+  [feePayer],
+  false
+);
+const simulatedUiAmount = Buffer.from(
+  amountToUiSimulation.value.returnData?.data?.[0] ?? "",
+  "base64"
+).toString("utf8");
+
+const updateRateInstruction = createUpdateRateInterestBearingMintInstruction(
+  mint.publicKey, // Mint account that stores the InterestBearingConfig extension.
+  feePayer.publicKey, // Signer authorized to update the interest rate.
+  15000, // New interest rate in basis points.
+  [], // Additional multisig signers.
+  TOKEN_2022_PROGRAM_ID // Token program that owns the mint.
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(updateRateInstruction),
+  [feePayer]
+);
+
+const mintAccount = await getMint(
+  connection,
+  mint.publicKey,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+const interestBearingConfig = getInterestBearingMintConfigState(mintAccount);
+
+console.log("Mint Address:", mint.publicKey.toBase58());
+console.log("Token Account:", tokenAccount.toBase58());
+console.log("Calculated UI Amount:", calculatedUiAmount);
+console.log("Simulated UI Amount:", simulatedUiAmount);
+console.log("InterestBearingConfig:", interestBearingConfig);
+```

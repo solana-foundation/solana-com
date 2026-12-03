@@ -1,0 +1,416 @@
+---
+title: İşlemlerin Dahil Edilmesi (Transaction Landing)
+sidebarTitle: "İşlemlerin dahil edilmesi"
+description:
+  "İşlemlerin mainnet'e nasıl dahil edileceği: RPC sağlayıcıları, gönderim ayarları, öncelik ücretleri, hesaplama limitleri, yeniden denemeler, onay seviyeleri ve hata yönetimi."
+---
+
+## RPC Altyapısı
+
+[Genel uç noktalar](/developers/docs/references/clusters#solana-public-rpc-endpoints)
+(`api.mainnet.solana.com`) istek sınırlamasına tabidir ve herhangi bir SLA sunmaz. Geliştirme
+süreci için uygundur, üretim iş yükleri için tasarlanmamıştır. Üretim ortamı için
+[özel bir RPC sağlayıcısı](https://solana.com/rpc) kullanın.
+
+Bir RPC sağlayıcısı seçerken şunları karşılaştırın:
+
+- **Güvenilirlik**: çalışma süresi taahhüdü içeren bir SLA
+- **Gecikme**: kullanıcılarınıza ve sunucularınıza coğrafi yakınlık
+- **Yöntem kapsamı**: iş yükünüzün ihtiyaç duyduğu RPC yöntemleri ve mutabakat döneminizi
+  kapsayan geçmiş veri derinliği
+- **İşlem dahil etme**: iş yükünüz buna bağlıysa stake edilmiş bağlantılar, öncelik ücreti API'leri ve bundle
+  desteği
+- **Kimlik bilgisi yönetimi**: her ortam için ayrı anahtarlar ve bunları
+  yenilemenin bir yolu
+
+RPC sağlayıcılarının tam listesi için
+[RPC Altyapı Sağlayıcıları](https://solana.com/rpc) kılavuzuna bakın.
+
+### Yedekli RPC Yapılandırması
+
+Her ağ hizmeti sağlayıcısında olduğu gibi RPC sağlayıcıları da kesinti veya
+performans düşüklüğü dönemleri yaşayabilir. Uygulamanızın dayanıklı olmasını sağlamak için
+uygulamanızı birden fazla RPC sağlayıcısını kullanacak şekilde yapılandırmanız gerekir.
+
+[Solana Kit](https://github.com/anza-xyz/kit/tree/main/packages/rpc-transport-http),
+RPC taşıma katmanlarını özelleştirmeye yarayan ve kendi yedekli RPC istemcinizi oluşturmanıza olanak tanıyan bir kütüphane
+sunar. Aşağıda, yedekli bir RPC istemcisi oluşturmak için bunu nasıl kullanabileceğinize dair
+bir örnek yer almaktadır:
+
+```ts
+import { RpcTransport } from "@solana/rpc-spec";
+import { RpcResponse } from "@solana/rpc-spec-types";
+import { createHttpTransport } from "@solana/rpc-transport-http";
+
+// Create a transport for each RPC server
+const transports = [
+  createHttpTransport({ url: "https://mainnet-beta.my-server-1.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-2.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-3.com" })
+];
+
+// Create a wrapper transport that distributes requests to them
+let nextTransport = 0;
+async function roundRobinTransport<TResponse>(
+  ...args: Parameters<RpcTransport>
+): Promise<RpcResponse<TResponse>> {
+  const transport = transports[nextTransport];
+  nextTransport = (nextTransport + 1) % transports.length;
+  return await transport(...args);
+}
+```
+
+Kendi yönlendirme araçlarınızı oluşturmak istemiyorsanız yönlendirmeyi sizin yerinize
+yapması için [Iron Forge](https://www.ironforge.sanctum.so/) gibi üçüncü taraf bir
+hizmet kullanabilirsiniz.
+
+## İşlemlerin Dahil Edilmesi (Transaction Landing)
+
+Devnet'te işlemler oldukça kolay dahil edilir. Mainnet'te ise blok alanı için rekabet edersiniz.
+İşleminizin bir bloğa dahil edilme şansını artırmak için işleminizi doğru şekilde
+oluşturduğunuzdan emin olmalısınız. Bu şu anlama gelir:
+
+- işlemi göndermeden önce güncel bir blockhash eklemek
+- işleme, rekabetçi bir öncelik ücretiyle birlikte bir öncelik ücreti talimatı
+  eklemek
+- işleme, işlem için gereken tahmini hesaplama birimlerine dayalı bir hesaplama birimi
+  limitiyle birlikte bir hesaplama birimi limiti talimatı eklemek
+
+Ayrıca, işleminizin bir bloğa dahil edilme şansını artırmak için Jito Bundles gibi diğer araçları da
+değerlendirmelisiniz. Bu araçları daha ayrıntılı inceleyelim.
+
+### İşlem Gönderim Yapılandırması
+
+Mainnet'te işlem gönderirken en iyi dahil edilme oranları için şu parametreleri
+yapılandırın:
+
+**Blockhash yönetimi:**
+
+- `confirmed` commitment ile alın
+- `getLatestBlockhash` tarafından döndürülen `lastValidBlockHeight` değerini saklayın; bu değer,
+  işleminizin ne zaman geçersiz olacağını söyler
+- Bir blockhash 150 blok boyunca geçerlidir; 200ms'lik slot'larda bu yaklaşık 30 saniyedir. Slot'ları
+  gerçek zamana dönüştürmek için
+  [kesinleşme ve finality](/developers/docs/defi/finality) bölümüne bakın
+
+**Gönderim seçenekleri:**
+
+- `maxRetries: 0` — Otomatik RPC yeniden denemelerini devre dışı bırakır. Gerektiğinde blockhash'i
+  yenileyebilmek için yeniden denemeleri kendiniz yönetin.
+- `skipPreflight: true` — Göndermeden önceki simülasyonu atlar. Yalnızca işlem
+  zaten simüle edildiğinde, örneğin hesaplama birimlerini tahmin etmek için kullanın. Aksi halde, ücret harcanmadan önce simülasyonun
+  hataları yakalaması için `false` olarak bırakın.
+
+```typescript
+import { createSolanaRpc } from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+
+// 1. Get blockhash with confirmed commitment
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// 2. Build and sign your transaction with the blockhash
+// ... (transaction building code)
+
+// 3. Send with production settings
+const signature = await rpc
+  .sendTransaction(encodedTransaction, {
+    encoding: "base64",
+    maxRetries: 0n, // Handle retries yourself
+    skipPreflight: true, // Only after the transaction has been simulated
+    preflightCommitment: "confirmed"
+  })
+  .send();
+
+// 4. Track expiration using lastValidBlockHeight
+const { lastValidBlockHeight } = latestBlockhash;
+// Stop retrying when current block height exceeds lastValidBlockHeight
+```
+
+### Öncelik Ücretlerini Kullanın
+
+Her Solana işlemi, SOL ile ödenen bir işlem ücreti gerektirir. İşlem
+ücretleri iki bölümden oluşur: temel ücret ve öncelik ücreti. Temel ücretin yarısı
+yakılır, diğer yarısı işlemi işleyen validator'a gider. Öncelik ücreti, mevcut
+lider düğümün işleminizi işleme olasılığını artıran isteğe bağlı bir ücrettir.
+
+**Ücretler nasıl işler:**
+
+```
+Total fee = Base fee (5,000 lamports per signature) + Priority fee
+Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
+Priority fee (v1 only) = Absolute total in lamports set in the message config
+```
+
+Temel ücret bir protokol sabitidir; bkz.
+[işlem ücretleri](/developers/docs/core/fees). Öncelik ücreti seviyeleri
+talebe göre değişir; bu yüzden güncel dağılımı dokümantasyondan değil,
+[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)
+yönteminden veya bir sağlayıcının ücret API'sinden okuyun.
+
+**Örnek Uygulama:**
+
+[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)
+paketi, bir işleme hesaplama birimi fiyatı (mikro-lamport cinsinden) talimatını kolayca güncellemek veya
+eklemek için bir yardımcı fonksiyon sağlar.
+
+```typescript
+import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
+
+const tx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([myInstructions], m),
+  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+);
+```
+
+**Ücret tahminlerini alma:** Çoğu RPC sağlayıcısı öncelik ücreti API'leri sunar:
+
+- [Carbium Priority Fee API](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
+- [Helius Priority Fee API](https://docs.helius.dev/solana-apis/priority-fee-api)
+- [QuickNode Priority Fee Add-on](https://marketplace.quicknode.com/add-on/solana-priority-fee)
+- [Triton Priority Fees API](https://docs.triton.one/chains/solana/improved-priority-fees-api)
+
+Ücret mekanizmasının tamamı için [İşlem Ücretleri](/developers/docs/core/fees) bölümüne ve
+kılavuzumuza bakın:
+[Bir İşleme Öncelik Ücreti Nasıl Eklenir](/developers/cookbook/transactions/add-priority-fees).
+
+### Hesaplama Birimlerini Optimize Edin
+
+Solana'da hesaplama (compute), programın yaptığı iş miktarının bir ölçüsüdür. Bir işlem en fazla 1,4 milyon hesaplama birimi kullanabilir; bu sabit bir üst sınırdır. Blok başına ve yazılabilir hesap başına
+limitler özellik anahtarlarına (feature gate) bağlıdır
+([SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md),
+[SIMD-0306](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0306-raise-account-cu-limits.md))
+ve [SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md) kapsamında slot süresiyle birlikte
+ölçeklenir.
+Mevcut 200ms hedefiyle bu değerler blok başına 50 milyon hesaplama birimi ve blok başına yazılabilir hesap başına 20
+milyondur. Güncel değerleri etkin
+özellik anahtarlarına göre doğrulayın; [hesaplama bütçesi](/developers/docs/core/fees/compute-budget)
+mekanizmayı açıklar.
+
+Bir işlem gönderdiğinizde, kullanılacak hesaplama miktarını tahmin etmeniz ve
+hesaplama birimi limitini buna göre ayarlamanız gerekir; bu, toplam kapasitenin ne kadarının
+işleminiz için ayrılması gerektiğine dair bir istektir. Pratikte bu, işleminiz için gereken
+hesaplama birimlerini doğru tahmin etmenin, işleminizin bir bloğa dahil edilmesi için
+kritik olduğu anlamına gelir (öncelik ücretlerinizi yönetmek için de önemlidir).
+
+Solana JSON RPC API'sinde, bir işlem için gereken hesaplama birimlerini tahmin etmek amacıyla
+kullanılabilecek bir
+[`simulatetransaction`](/developers/docs/rpc/http/simulatetransaction) yöntemi vardır; bu yöntem, kullanılacak hesaplama birimlerinin
+bir tahminini içerir.
+[`@solana/kit`](https://github.com/anza-xyz/kit), bir işlemin kaynak limitlerini tahmin edip
+tek adımda mesaja ayarlayan yardımcı fonksiyonlar sağlar
+(arka planda `simulatetransaction` yöntemini kullanır). Sürüm 1
+işlemlerde bu yardımcılar ayrıca yüklenen hesap verisi boyutu limitini de tahmin eder.
+
+```ts
+import {
+  estimateResourceLimitsFactory,
+  estimateAndSetResourceLimitsFactory
+} from "@solana/kit";
+
+const estimateResourceLimits = estimateResourceLimitsFactory({ rpc });
+const estimateAndSetResourceLimits = estimateAndSetResourceLimitsFactory(
+  estimateResourceLimits
+);
+const txWithResourceLimits = await estimateAndSetResourceLimits(tx);
+```
+
+<Info>
+  İşlemleri bir kit eklenti istemcisiyle oluşturup gönderiyorsanız genellikle
+  bu adıma ihtiyacınız yoktur; istemci, gönderirken (`.sendTransaction()`) hesaplama bütçesi
+  talimatlarını sizin için ekler. Yukarıdaki manuel akış, işlemleri doğrudan
+  `@solana/kit` ile oluşturduğunuz durumlar içindir.
+</Info>
+
+Üretimde aynı türden işlemi birçok kez tekrarlıyorsanız, hesaplama birimlerini her seferinde
+tahmin etmenin getireceği ek yükten kaçınmak için o işlem türünün hesaplama tahminini
+önbelleğe almayı değerlendirmelisiniz.
+
+### Jito Bundles
+
+Jito bundle'ları, birkaç işlemi gruplar; böylece Jito'ya bağlı bir lider bunları dahil ettiğinde
+işlemler atomik olarak ve sırayla yürütülür. Bundle'lar, Jito ağına bir bahşişle (tip) gönderilir;
+bu bahşiş, dahil edilmenin garantisi değil, teşvikidir.
+
+**Kaynaklar:**
+
+- [Jito dokümantasyonu](https://docs.jito.wtf/lowlatencytxnsend/)
+- [🎥 Video: Jito Bundles](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
+- [QuickNode'un Jito bundle'ları kılavuzu](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+
+### Yeniden Deneme Stratejileri
+
+İşlemler birçok nedenle başarısız olabilir. Başarı/başarısızlığı anında döndüren geleneksel
+ödeme API'lerinin aksine, bir Solana işlemi onay takibi gerektirir.
+
+**Temel kavramlar:**
+
+- **Blockhash süresinin dolması**: Bir işlem, blockhash'inden itibaren 150 blok boyunca geçerlidir;
+  200ms'lik slot'larda bu yaklaşık 30 saniyedir. Süre, blok
+  üretimine göre değişir; bu yüzden blockhash'in ne zaman geçersiz olduğunu anlamak için
+  `lastValidBlockHeight` kullanın
+- **İdempotentlik**: Aynı imzalı işlemi yeniden göndermek güvenlidir; aynı
+  imzayı taşır ve en fazla bir kez yürütülür. Yeni bir
+  blockhash ile yeniden oluşturulan işlem yeni bir işlemdir; bu yüzden yalnızca orijinalin blockhash'i
+  geçersiz olduktan sonra yeniden oluşturun
+- **Üstel geri çekilme (exponential backoff)**: Hızlı yeniden denemelerle ağı aşırı yüklemekten kaçının
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  sendAndConfirmTransactionFactory,
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED
+} from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+const rpcSubscriptions = createSolanaRpcSubscriptions(process.env.RPC_WSS_URL!);
+
+const sendAndConfirmTransaction = sendAndConfirmTransactionFactory({
+  rpc,
+  rpcSubscriptions
+});
+
+// Send with automatic confirmation tracking and block height monitoring
+try {
+  await sendAndConfirmTransaction(signedTransaction, {
+    commitment: "confirmed",
+    // Optional: abort after 45 seconds
+    abortSignal: AbortSignal.timeout(45_000)
+  });
+} catch (e) {
+  if (isSolanaError(e, SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED)) {
+    // Blockhash expired—rebuild transaction with fresh blockhash and retry
+    rebuildAndRetryTransaction(); // implement your own logic for rebuilding and retrying the transaction
+  }
+  throw e;
+}
+```
+
+`@solana/kit` içindeki `sendAndConfirmTransactionFactory`, onay yoklamasını (polling) ve blok yüksekliği takibini
+otomatik olarak yönetir. İşlemin blockhash'i geçersiz olduğunda
+`SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED` hatası fırlatır; bu, işlemi
+güncel bir blockhash ile yeniden oluşturmanız gerektiğini bildirir.
+
+### Ek Kaynaklar
+
+- [Onay & finality](/developers/docs/core/transactions/confirmation)
+- [Helius: Solana'da İşlemler Nasıl Dahil Edilir](https://www.helius.dev/blog/how-to-land-transactions-on-solana)
+- [QuickNode: Solana İşlemlerini Optimize Etme Stratejileri](https://www.quicknode.com/docs/solana/transactions)
+
+## Onay Seviyelerini Anlama
+
+Solana üç commitment seviyesi sunar:
+
+| Seviye       | Tanım                | Kullanım durumu                             |
+| ----------- | ------------------------- | ------------------------------------ |
+| `processed` | Bir blokta, henüz oylanmadı | Yalnızca anlık arayüz geri bildirimi    |
+| `confirmed` | `finalized` ile aynı       | Mevcut kod; kaldırılması planlanıyor   |
+| `finalized` | validator'lar tarafından onaylanmış   | Kullanıcıya yönelik görüntüleme ve kayıtlar      |
+
+Bir blok, üretildikten yaklaşık 150 milisaniye sonra kesinleşir ve
+`confirmed` aynı bloğu bildirir; dolayısıyla `finalized` beklemek hiçbir ek
+maliyet getirmez. Resmî kayıt defterini besleyen her şey için `finalized` kullanın. Birkaç saniyelik bir bekleme için
+boyutlandırılmış tüm zaman aşımlarını, yeniden denemeleri veya arayüz gecikmelerini kısaltın.
+[Kesinleşme ve finality](/developers/docs/defi/finality), finality'nin nasıl
+çalıştığını, blockhash ve sonuç için hangi seviyenin kullanılacağını ve
+protokol finality'sinin neden hukuki finality olmadığını ele alır.
+
+İşlem durumunu kontrol etme hakkında daha fazla bilgi için bkz.
+[Solana ile Etkileşim](/developers/docs/payments/interacting-with-solana).
+
+## Hata Yönetimi
+
+Solana Kit, `isSolanaError()` ile tipli hatalar sağlar. Metin eşleştirme yerine
+belirli hata kodlarını kullanın:
+
+```typescript
+import {
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE,
+  SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+  SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND,
+  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  type SolanaErrorCode
+} from "@solana/kit";
+
+function handlePaymentError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  // Errors arrive wrapped, sometimes several levels deep (for example
+  // "Transaction simulation failed" from client.sendTransaction), with the
+  // specific code further down the `cause` chain. Check every level.
+  const chain: unknown[] = [];
+  for (let c: unknown = error; c; c = isSolanaError(c) ? c.cause : undefined) {
+    chain.push(c);
+  }
+  const has = (code: SolanaErrorCode) =>
+    chain.some((c) => isSolanaError(c, code));
+
+  // Blockhash expired—rebuild and retry
+  if (
+    has(SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED) ||
+    has(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+  ) {
+    return { message: "Transaction expired—rebuilding", retryable: true };
+  }
+
+  // Insufficient SOL for fees
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE)) {
+    return { message: "Not enough SOL for fees", retryable: false };
+  }
+
+  // Fee payer account has never been funded ("no record of a prior credit")
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND)) {
+    return { message: "Fee payer account is not funded", retryable: false };
+  }
+
+  // Insufficient SOL or token balance: the System Program and the Token
+  // programs both return custom error 1. Other programs use code 1 for
+  // other errors, so check `context.index` if your transaction calls them.
+  if (
+    chain.some(
+      (c) =>
+        isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) &&
+        c.context.code === 1
+    )
+  ) {
+    return { message: "Insufficient balance", retryable: false };
+  }
+
+  // Unknown error
+  console.error("Payment error:", error);
+  return { message: "Payment failed—please retry", retryable: true };
+}
+```
+
+Preflight simülasyon hataları, üst düzeyde `Transaction simulation
+failed` hatasıyla reddedilir ve belirli kodu `cause` zincirinin daha aşağısında taşır;
+işleyicinin her seviyeyi kontrol etmesinin nedeni budur. `BLOCK_HEIGHT_EXCEEDED` ise
+üst düzeyde fırlatılır.
+
+**Yaygın Hata Kodları:**
+
+| Hata Kodu                   | Neden                 | Çözüm                                                                                                 |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `BLOCK_HEIGHT_EXCEEDED`      | Blockhash süresi doldu     | Güncel blockhash ile yeniden oluşturun                                                                             |
+| `BLOCKHASH_NOT_FOUND`        | Blockhash bulunamadı   | Güncel blockhash ile yeniden oluşturun                                                                             |
+| `INSUFFICIENT_FUNDS_FOR_FEE` | Yeterli SOL yok        | Ücret ödeyen hesaba bakiye yükleyin veya [ücret soyutlamasını](/developers/docs/payments/send-payments/payment-processing/fee-abstraction) kullanın |
+| `INSTRUCTION_ERROR__CUSTOM` (kod 1) | Transfer için yeterli SOL veya token yok | Kullanıcının daha fazla bakiyeye ihtiyacı var                                                          |
+| `ACCOUNT_NOT_FOUND`          | Hesap eksik veya ücret ödeyen hesap fonlanmamış | Ücret ödeyen hesaba bakiye yükleyin veya işlemde ATA'yı oluşturun |
+
+## Gassız İşlemler
+
+Kullanıcılar, ağ ücretleri için SOL edinmek yerine stablecoin ile ödeme yapmayı bekler. Gassız
+işlemler bunu çözer; tıpkı Venmo kullanıcılarının ACH ücretlerini düşünmemesi gibi.
+Tam uygulama için
+[Ücret Soyutlama](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)
+bölümüne bakın.

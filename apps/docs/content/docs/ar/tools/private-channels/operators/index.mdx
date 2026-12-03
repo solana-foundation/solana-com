@@ -1,0 +1,364 @@
+---
+title: المشغّلون
+description: انشر مثيل Private Channels وشغّله باستخدام Docker Compose
+anchorAliases:
+  set-up-the-admin-ui: set-up-instance-management-tooling
+---
+
+## ما هو مشغّل Private Channels؟
+
+المشغّل هو كيان موثوق ومخوّل على السلسلة (onchain) يربط شبكة سولانا Mainnet بشبكة القنوات الخاصة. يقوم مسؤول المثيل بتهيئة المشغّلين عبر `AddOperator`، الذي ينشئ حساب `Operator` PDA على السلسلة؛ ودون ذلك لا يستطيع أي طرف استدعاء `ReleaseFunds`. عملياً، المشغّل هو مؤسسة أو فريق يدير الخدمات التي ترصد الإيداعات، وتسك الرموز على جانب القناة، وتكتشف عمليات السحب، وتسوّي الأموال عائدةً إلى Mainnet. يمنح تشغيل مثيل مستخدميك تحويلات خاصة وعالية الحجم لا تظهر على سولانا Mainnet، وسعة معالجة فورية بلا رسوم تتجاوز TPS الأصلي لسولانا، مع وصول مضبوط عبر RBAC.
+
+<Info>
+  إذا كنت مطوّراً تدمج تطبيقك مع مثيل Private Channels قائم بدلاً من نشر مثيل جديد، فابدأ بدليل [البدء السريع](/developers/docs/tools/private-channels/quickstart/installation).
+</Info>
+
+## قبل أن تبدأ
+
+<Info>
+  يستهدف هذا الدليل الإيداع (commit) رقم `c9e2240` من solana-private-channels، وهو المصدر البرمجي لبرنامج الضمان (escrow) المنشور على devnet على العنوان `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`. أما الفرع `main` الأصلي فقد تطوّر: فهو يعيد تسمية `ESCROW_INSTANCE_ID` إلى `COMMON_ESCROW_INSTANCE_ID`، ويتطلب مفاتيح المفوّض الدائم (permanent-delegate) وأسراراً إضافية، ويضيف معاملات إلى `allow_mint`، ويستبدل شجرة Sparse Merkle Tree بخريطة بتات (bitmap) للسحب على السلسلة. وما زال برنامج devnet يشغّل شيفرة `c9e2240`، لذا اتبع هذا الدليل انطلاقاً من نسخة مسحوبة (checkout) من `c9e2240`.
+</Info>
+
+### المتطلبات الأساسية
+
+ثبّت هذه الإصدارات على المضيف لتتطابق مع صور Docker:
+
+- Docker Engine 26+ (على macOS مع Apple Silicon: فعّل "Docker VMM" في الإعدادات ->
+  Virtual Machine Options)
+- Node.js **24** وpnpm **10.15.1**، وهما الإصداران اللذان يستخدمهما ملف Dockerfile و`versions.env` في المستودع
+- Solana CLI **3.1.13** (Agave) لسولانا
+- Rust **1.91.0**
+- نقطة نهاية Yellowstone gRPC لشبكة Devnet (متاحة من Helius وTriton وQuickNode)
+
+لمعرفة متطلبات الشبكة وتعيينات المنافذ الافتراضية، راجع
+[`docs/TECHNICAL_REQUIREMENTS.md`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/TECHNICAL_REQUIREMENTS.md)
+في المستودع.
+
+استنسخ المستودع عند الإيداع الذي يستهدفه هذا الدليل، ثم ثبّت سلسلة أدوات سولانا المحددة الإصدار وسخّن ذاكرة SBF المؤقتة:
+
+```bash
+git clone https://github.com/solana-foundation/solana-private-channels.git
+cd solana-private-channels
+git checkout c9e2240
+make install-toolchain
+```
+
+### الخدمات
+
+يعني تشغيل مثيل Private Channels تحمّل خمس مسؤوليات مستمرة، تتولى كلاً منها حاويات مخصصة في حزمة Docker Compose:
+
+1. **فهرسة Mainnet بحثاً عن الإيداعات** - تراقب `indexer-solana` شبكة سولانا Mainnet بحثاً عن أحداث `Deposit` عبر Yellowstone gRPC؛ وتلتقط `operator-solana` الإيداعات المؤكدة وتسك رصيد الرموز المكافئ على شبكة القناة
+2. **فهرسة القناة بحثاً عن عمليات السحب** - تستعلم `indexer-private-channel` عن القناة كل ثانية بحثاً عن أحداث الحرق `WithdrawFunds` وتكتب سجلات السحب المعلّقة في قاعدة البيانات
+3. **تحرير الأموال على Mainnet** - تلتقط `operator-private-channel` السجلات المعلّقة وتستدعي `ReleaseFunds` في برنامج Escrow مع إثبات استبعاد (exclusion proof) من [Sparse Merkle Tree](/developers/docs/tools/private-channels/concepts/smt) لقيمة nonce الخاصة بعملية السحب
+4. **تدوير Sparse Merkle Tree** - عند استهلاك قيم nonce البالغ عددها 65,536 في شجرة ما، تستدعي `operator-private-channel` الأمر `ResetSmtRoot` لبدء شجرة جديدة؛ ويُعد التحقق من الإثبات على السلسلة، الذي يحرر كل nonce مرة واحدة على الأكثر، خط الدفاع الأخير ضد إعادة تشغيل عمليات السحب
+5. **تشغيل البوابة وخدمة المصادقة** - البوابة هي نقطة النهاية العامة الوحيدة لكل حركة العملاء؛ وتفرض خدمة المصادقة (اختيارية) JWT/RBAC عند ضبط `JWT_SECRET`
+
+للاطلاع على قائمة الخدمات الكاملة وتعيينات المنافذ، راجع
+[مرجع الإعدادات](/developers/docs/tools/private-channels/operators/configuration).
+
+> **ملاحظة أمنية:** منافذ عقد الكتابة (write-node) وعقد القراءة (read-node) مرتبطة بالواجهة المحلية
+> (`127.0.0.1`) فقط، لكن عدة خدمات أخرى (البوابة، والمصادقة، ومقاييس المشغّل،
+> وGrafana، وPrometheus، وcAdvisor) تُنشر على جميع واجهات الشبكة افتراضياً. راجع
+> [مرجع الإعدادات](/developers/docs/tools/private-channels/operators/configuration#service-port-reference)
+> للاطلاع على جدول المنافذ الكامل، واحمِ هذه المنافذ بجدار حماية قبل أي نشر موجّه للعامة. يغطي RBAC طرق JSON-RPC الخاصة بالبوابة فقط، وليس هذه الخدمات الأخرى.
+
+### التحكم في الوصول: مفتوح مقابل RBAC
+
+افتراضياً تقبل البوابة جميع الاتصالات دون الحاجة إلى رموز. لتفعيل RBAC المبني على JWT، اضبط `JWT_SECRET` وشغّل الحزمة باستخدام `--profile auth`. راجع
+**[المصادقة والأدوار](/developers/docs/tools/private-channels/concepts/auth)** للاطلاع على مرجع الإعدادات الكامل، بما في ذلك كيفية تهيئة دور `operator`
+وتسجيل محافظ المستخدمين.
+
+إذا فعّلت المصادقة، فأضف هذه المتغيرات إلى بيئتك قبل تشغيل الحزمة:
+
+```bash
+JWT_SECRET=<openssl rand -hex 32>   # must match on gateway and auth service
+AUTH_PORT=8903
+```
+
+## إعداد البيئة
+
+الملف `.env.devnet` متتبَّع بالفعل في المستودع وقد ملئت فيه القيم الافتراضية الخاصة بـ devnet؛ عدّله مباشرة بدلاً من إعادة توليده من `.env.example`، لأن ذلك سيستبدل تلك القيم الافتراضية.
+
+املأ القيم المتبقية أثناء تنفيذ خطوات النشر أدناه؛ فبعضها لا يتوفر إلا أثناء النشر. ضع الأسرار في الملف `.env` المُدرج في gitignore، وضع المتغيرات غير السرية في `.env.devnet`.
+
+**الأسرار - اضبطها فوراً:**
+
+```bash
+POSTGRES_PASSWORD=<openssl rand -hex 32>
+POSTGRES_REPLICATION_PASSWORD=<openssl rand -hex 32>
+GF_ADMIN_PASSWORD=<openssl rand -hex 16>
+```
+
+يرفض الأمر `make docker-devnet-up` البدء دون كلمتَي مرور PostgreSQL. لا يتم التحقق من `GF_ADMIN_PASSWORD`، لكن `.env.devnet` يضبطها على `admin`، لذا غيّرها هنا.
+
+**المتغيرات التي تحصل عليها أثناء النشر:**
+
+```bash
+ESCROW_INSTANCE_ID=<instance address - from Step 3>
+ADMIN_PRIVATE_KEY=<operator keypair as u8 array or base58 - from Step 4>
+DEVNET_RPC_URL=https://api.devnet.solana.com
+DEVNET_YELLOWSTONE_ENDPOINT=<your Yellowstone gRPC endpoint>
+INDEXER_YELLOWSTONE_TOKEN=<your Yellowstone auth token>
+```
+
+<Warning>
+  `ADMIN_PRIVATE_KEY` هو موقّع دافع الرسوم (fee-payer) الذي تتطلبه الخدمات خارج السلسلة، ولا علاقة له بمسؤول المثيل على السلسلة من الخطوة 3. يضع هذا الدليل keypair الخاص بـ**المشغّل** الذي أُنشئ في الخطوة 4 أدناه في `ADMIN_PRIVATE_KEY` ويترك `OPERATOR_PRIVATE_KEY` الاختياري دون ضبط، فيعود موقّع المشغّل إلى المفتاح نفسه. لا تضع أبداً keypair مسؤول المثيل على مستوى البروتوكول من الخطوة 3 في أي من المتغيرين.
+</Warning>
+
+للاطلاع على مرجع متغيرات البيئة الكامل، راجع
+**[الإعدادات](/developers/docs/tools/private-channels/operators/configuration)**.
+
+## النشر
+
+<Steps titleSize="h3">
+
+<Step title="بناء الصور">
+
+```bash
+make docker-devnet-build
+```
+
+يقوم هذا الأمر بتجميع جميع خدمات Rust في صورة Docker مشتركة. يستغرق البناء الأول من 30 دقيقة إلى ساعة.
+
+</Step>
+
+<Step title="إعداد أدوات إدارة المثيل">
+
+تنشئ مثيل الضمان (escrow) وتضبطه (`CreateInstance` و`AllowMint` و`AddOperator`) باستخدام الملفات التنفيذية لـ CLI في
+[`scripts/devnet`](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/scripts/devnet)،
+وتشغّلها من جذر المستودع. تقرأ هذه الملفات موقّعيها من ملفات keypair، لذا أنشئها أولاً:
+
+```bash
+mkdir -p keypairs
+# Escrow admin (Instance.admin): signs create_instance, allow_mint, add_operator
+solana-keygen new -o ./keypairs/escrow-admin.json -s --no-bip39-passphrase
+# User: holds the whitelisted token, signs deposit and withdraw
+solana-keygen new -o ./keypairs/user.json -s --no-bip39-passphrase
+```
+
+تُترجم هذه الملفات التنفيذية مقابل عملاء escrow وwithdraw المولَّدين بواسطة Codama، وهم غير مضمَّنين في المستودع. ثبّت اعتماديات البرنامج وولّد العملاء قبل أول تشغيل لـ `cargo run`:
+
+```bash
+make install
+make generate-clients
+```
+
+تبني السكربتات تعليماتها من شيفرة البرنامج المصدرية التي سحبتها، لذا يجب أن يتطابق برنامج الضمان الذي تستدعيه معها. عند `c9e2240` يختلف البرنامج عن مصدر نشر devnet في سطر `declare_id!` فقط (إعادة التوجيه إلى `9tgHa1`)، ولذلك فإن البرنامج المنشور مناسب لهذا الإيداع. للتأكد من أنه لم يُعَد نشره منذ 23 يونيو 2026:
+
+```bash
+solana program show 9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU --url devnet   # note "Last Deployed In Slot"
+solana block-time <LAST_DEPLOYED_SLOT> --url devnet
+```
+
+إذا أُعيد نشر البرنامج من إيداع أحدث، أو غيّرت المصدر البرمجي للبرنامج، فسيحدث عدم توافق بين السكربتات والبرنامج وقد يفشل `create_instance` (على سبيل المثال بالخطأ `NotEnoughAccountKeys`). أعد نشر البرامج من نسختك المسحوبة كما هو موضح في
+[الخطوة 0 من البدء السريع لـ devnet](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/DEVNET_QUICKSTART.md#step-0-check-the-on-chain-programs-are-current-upgrade-if-stale).
+
+</Step>
+
+<Step title="إنشاء مثيل ضمان (escrow)">
+
+تأكد من أن keypair مسؤول الضمان يحتوي على SOL من Devnet لتغطية الرسوم (استخدم
+[Faucet سولانا](https://faucet.solana.com/) عند الحاجة)، ثم شغّل سكربت CLI
+من `scripts/devnet`، الذي ينشئ المثيل ويطبع عنوانه
+(`escrow_instance_id`). اضبط هذا العنوان كقيمة `ESCROW_INSTANCE_ID` في
+`.env.devnet`.
+
+```bash
+cargo run --bin create_instance -- \
+  https://api.devnet.solana.com \
+  ./keypairs/escrow-admin.json
+```
+
+</Step>
+
+<Step title="إنشاء keypair للمشغّل">
+
+```bash
+solana-keygen new -o operator-keypair.json -s --no-bip39-passphrase
+solana-keygen pubkey operator-keypair.json
+```
+
+اضبط محتويات keypair كقيمة `ADMIN_PRIVATE_KEY` في بيئتك. المفتاح العام ليس متغير بيئة؛ ستمرره مباشرة بوصفه pubkey المشغّل في خطوة "ضبط المثيل" أدناه.
+
+</Step>
+
+<Step title="إنهاء متغيرات البيئة">
+
+حدّث `.env.devnet` بالقيم `ESCROW_INSTANCE_ID` و`DEVNET_RPC_URL` و
+`DEVNET_YELLOWSTONE_ENDPOINT` و`INDEXER_YELLOWSTONE_TOKEN`. ضع الأسرار
+(`POSTGRES_PASSWORD` و`POSTGRES_REPLICATION_PASSWORD` و`GF_ADMIN_PASSWORD` و
+`ADMIN_PRIVATE_KEY`) في الملف `.env` المُدرج في gitignore.
+
+إذا قررت تفعيل RBAC
+([التحكم في الوصول: مفتوح مقابل RBAC](#access-control-open-vs-rbac))، فأضف أيضاً
+`JWT_SECRET` و`AUTH_PORT` الآن.
+
+</Step>
+
+<Step title="تشغيل جميع الخدمات">
+
+دون مصادقة:
+
+```bash
+make docker-devnet-up
+```
+
+مع المصادقة:
+
+```bash
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+```
+
+يعطّل Compose التحميل التلقائي لملف `.env` بمجرد تمرير أي خيار `--env-file`، لذا فإن `--env-file .env` الأخير مطلوب. وبدونه تُقرأ `POSTGRES_PASSWORD` و`ADMIN_PRIVATE_KEY` و`JWT_SECRET` (التي وضعتها في
+`.env` أعلاه) فارغة، وتفشل الحزمة في العمل بشكل صحيح.
+
+> شغّل الخدمات قبل ضبط المثيل. يبث المفهرس (indexer) الأحداث في الوقت الفعلي، لذا فإن تشغيل الحزمة أولاً يضمن فهرسة `AllowMint` وأول إيداع لك بالترتيب دون الحاجة إلى ملء رجعي (backfill).
+
+</Step>
+
+<Step title="ضبط المثيل">
+
+بعد تشغيل الحزمة، أضف رمز mint إلى القائمة البيضاء وأضف المشغّل باستخدام الملفات التنفيذية لـ cargo في
+`scripts/devnet`.
+
+1. **Allow Mint**: أضف رمز mint الذي تريد دعمه إلى القائمة البيضاء (مثلاً
+   Devnet USDC، `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`):
+
+   ```bash
+   cargo run --bin allow_mint -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <MINT_ADDRESS>
+   ```
+
+2. **Add Operator**: سجّل المفتاح العام للمشغّل من خطوة "إنشاء keypair للمشغّل":
+
+   ```bash
+   cargo run --bin add_operator -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <OPERATOR_PUBKEY>
+   ```
+
+</Step>
+
+</Steps>
+
+<Warning>
+
+يستهدف هذا الدليل شبكة devnet الخاصة بسولانا. بالنسبة إلى Mainnet:
+
+- تُضمَّن معرّفات البرامج في الشيفرة عبر `declare_id!()`: تحقق من أنك تستخدم معرّفات Mainnet الصحيحة من المستودع
+- تتطلب نقاط نهاية Yellowstone gRPC خطة Mainnet؛ ولن تبث نقاط نهاية devnet أحداث Mainnet
+- تدفع محفظة المشغّل رسوم SOL عن كل استدعاء لـ `ReleaseFunds`، لذا حدّد رصيد SOL بما يناسب حجم السحب المتوقع
+- غيّر جميع بيانات الاعتماد الافتراضية (Grafana وPostgreSQL) قبل أي نشر موجّه للعامة
+
+</Warning>
+
+## العمليات
+
+### إدارة المثيل
+
+يدير keypair مسؤول الضمان المثيل بعد الإعداد. عند `c9e2240` لا يتضمن `scripts/devnet` سوى أوامر الإعداد أعلاه بالإضافة إلى أمرَي الاختبار `deposit` و`withdraw`. أما حظر mint وإلغاء مشغّل ونقل دور المسؤول فليس لها سكربت CLI؛ أرسل التعليمات
+[BlockMint](/developers/docs/tools/private-channels/instructions/block-mint) و
+[RemoveOperator](/developers/docs/tools/private-channels/instructions/remove-operator)
+و[SetNewAdmin](/developers/docs/tools/private-channels/instructions/set-new-admin)
+باستخدام
+[عملاء برنامج الضمان](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/private-channel-escrow-program/clients) المولَّدين.
+يغلق `BlockMint` حساب `AllowedMint` الخاص بالـ mint. وتفشل الإيداعات الجديدة لهذا الـ mint، وكذلك `ReleaseFunds` الذي يقرأ الحساب نفسه: ولا يمكن تسوية عمليات سحب هذا الـ mint حتى تشغّل `allow_mint` له مرة أخرى.
+
+### أوامر مفيدة
+
+```bash
+# View logs (all services)
+make docker-devnet-logs
+
+# View logs (specific service)
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana
+
+# Stop services
+make docker-devnet-down
+
+# Stop and wipe all state (volumes)
+make docker-devnet-clean
+```
+
+### المراقبة
+
+تتضمن الحزمة Prometheus وGrafana وcAdvisor لمراقبة المقاييس والحاويات. تعمل Grafana على المنفذ `37429`، وهو منشور على جميع واجهات الشبكة.
+
+<Warning>
+  يضبط `.env.devnet` كلمة مرور مسؤول Grafana (`GF_ADMIN_PASSWORD`) على
+  `admin`. غيّرها في `.env` قبل تشغيل الحزمة، واحمِ المنفذ
+  37429 بجدار حماية من الشبكات الأخرى غير localhost.
+</Warning>
+
+## استكشاف الأخطاء وإصلاحها
+
+### رصيد القناة لا يتحدث بعد الإيداع
+
+1. تأكد من وصول معاملة الإيداع على Mainnet عبر مستكشف Mainnet
+2. تحقق من أن `indexer-solana` قيد التشغيل:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana`
+3. تحقق من أن `operator-solana` قيد التشغيل:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-solana`
+4. تحقق من أن نقطة نهاية Yellowstone gRPC يمكن الوصول إليها وأن الرمز صالح
+   (`DEVNET_YELLOWSTONE_ENDPOINT` و`INDEXER_YELLOWSTONE_TOKEN`)
+5. انتظر حتى 30 ثانية بعد التأكيد على السلسلة، إذ يطبّق المفهرس
+   تأخيراً أمانياً للنهائية قبل إضافة الرصيد
+
+### عملية السحب لا تُسوّى على Mainnet
+
+1. تحقق من أن `indexer-private-channel` قيد التشغيل:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-private-channel`
+2. تحقق من أن `operator-private-channel` قيد التشغيل:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-private-channel`
+3. تأكد من أن keypair المشغّل في `ADMIN_PRIVATE_KEY` يطابق المفتاح
+   المسجَّل عبر `AddOperator` على السلسلة
+4. إذا خرجت `operator-private-channel` عند بدء التشغيل مع ظهور `SMT root mismatch` في
+   سجلاتها، فهذا يعني أن جذر SMT المعاد بناؤه من قاعدة البيانات لا يطابق
+   `withdrawal_transactions_root` على السلسلة. اتبع
+   [دليل التشغيل (runbook) الخاص بإيقاف مسار السحب](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/runbooks/withdrawal_pipeline_halt_runbook.md)
+   في المستودع قبل إعادة التشغيل
+
+### فشل مصادقة JWT (الخطأ 401 في جميع الطلبات)
+
+1. تأكد من أن `JWT_SECRET` متطابق في حاويتَي البوابة
+   وخدمة المصادقة
+2. تأكد من تشغيل الحزمة باستخدام `--profile auth`
+3. تنتهي صلاحية الرموز بعد 24 ساعة؛ أعد المصادقة للحصول على رمز جديد
+
+### البناء الأول يستغرق وقتاً طويلاً
+
+هذا متوقع. يقوم أول `make docker-devnet-build` بتجميع جميع خدمات Rust وقد يستغرق من 30 إلى 60 دقيقة على عتاد عادي. تستخدم عمليات البناء اللاحقة ذاكرة طبقات Docker المؤقتة وتكون أسرع بكثير.
+
+## الخطوات التالية
+
+<Columns cols={2}>
+  <Card
+    title="البدء السريع"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    اختبر عملية النشر: أودِع وحوّل واسحب على devnet.
+  </Card>
+  <Card
+    title="الإعدادات"
+    href="/developers/docs/tools/private-channels/operators/configuration"
+  >
+    مرجع كامل لمتغيرات البيئة لجميع الخدمات.
+  </Card>
+  <Card
+    title="المصادقة والأدوار"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    اضبط مصادقة JWT وهيّئ المستخدمين بدور المشغّل.
+  </Card>
+  <Card
+    title="التعليمات"
+    href="/developers/docs/tools/private-channels/instructions/create-instance"
+  >
+    مرجع كامل لجميع التعليمات على السلسلة.
+  </Card>
+</Columns>

@@ -1,0 +1,595 @@
+---
+title: Integrationsleitfaden für Confidential Balances
+sidebarTitle: "Integrationsleitfaden für Confidential Balances"
+description:
+  Erfahre, wie du Tokens mit Confidential Balances in Wallets, Explorer, Börsen und andere Anwendungen integrierst.
+---
+
+## Hintergrund
+
+Die Confidential-Balances-Erweiterung ermöglicht es Token-2022-Mints, Transferbeträge
+und Guthaben onchain verschlüsselt zu halten. Da Guthaben verschlüsselt sind,
+erfordert ihre Anzeige die Entschlüsselungs-Keys des Owners, und zum Senden müssen
+Zero-Knowledge-Beweise auf dem Client erzeugt werden.
+
+Dieser Leitfaden richtet sich an Teams, die Confidential-Balances-Tokens **integrieren** (Wallets,
+Explorer, Börsen, Verwahrer, Indexer), und nicht an Issuer, die einen
+Mint konfigurieren. Wenn du den zugrunde liegenden Ablauf von Grund auf selbst baust, beginne mit den
+unten verlinkten Schritt-für-Schritt-Seiten; dieser Leitfaden konzentriert sich darauf, was dein Produkt
+tun muss, um diese Tokens gut zu unterstützen.
+
+Die Adressen der Konten, der Mint und die Owner dieser Konten bleiben **öffentlich**. Nur
+Beträge und Guthaben sind verschlüsselt; alles andere, einschließlich der Frage, wer mit wem
+Transaktionen durchführt, bleibt sichtbar. Das bietet Vertraulichkeit gegenüber öffentlichen Beobachtern,
+keine Anonymität.
+
+### Ressourcen
+
+- [Übersicht zu Confidential Balances und Schritt-für-Schritt-Anleitungen](/developers/docs/tokens/extensions/confidential-transfer)
+- [Rust-Code der Erweiterung](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [`@solana-program/token-2022` JS-Client](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (Anweisungen, Parsing des Konten-Status, Key-Ableitung und High-Level-Helfer
+  für vertrauliche Transfers)
+- [`@solana/zk-sdk` WASM-SDK](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (Verschlüsselungsprimitive und Erzeugung von Beweisdaten)
+- [`@solana-program/zk-elgamal-proof` JS-Client](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (Anweisungen zur Beweisverifizierung)
+- [`spl-token-client` Rust-Crate](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (High-Level-End-to-End-Helfer in Rust)
+
+## TL;DR
+
+- Jedes vertrauliche token account hat weiterhin ein **öffentliches Guthaben** sowie ein
+  verschlüsseltes **ausstehendes** und **verfügbares** Guthaben. Ein Token kann frei
+  zwischen öffentlichem und vertraulichem Zustand wechseln.
+- Um ein vertrauliches Guthaben **anzuzeigen**, benötigst du die Keys des Owners. Empfohlen wird,
+  sie aus der Wallet des Owners abzuleiten, das verfügbare Guthaben mit dem AES-Key zu
+  entschlüsseln (schnell) und ausstehende Beträge bei Bedarf mit dem ElGamal-Key
+  zu entschlüsseln.
+- Um vertraulich zu **senden**, erzeugst du ZK-Beweise auf dem Client (Gleichheit,
+  Ciphertext-Gültigkeit, Range), die üblicherweise in temporären **Proof-Context-State-Konten**
+  abgelegt werden, und übermittelst dann den Transfer. Sowohl `@solana-program/token-2022` (JS)
+  als auch `spl-token-client` (Rust) bieten High-Level-Helfer, die die Beweise erstellen
+  und die Transaktionen für dich in die richtige Reihenfolge bringen.
+- Vertrauliche Transfers erstreckten sich bisher über mehrere voneinander abhängige Transaktionen,
+  weil die Beweise das Transaktionsgrößenlimit überschritten. Das Transaktionsformat v1
+  hebt dieses Limit an, sodass ein vertraulicher Transfer in einer
+  einzigen Onchain-Transaktion ausgeführt werden kann.
+- Eine Wallet ohne zusätzliche Unterstützung funktioniert weiterhin: Sie zeigt das öffentliche Guthaben an,
+  und Standard-Transfers funktionieren weiter. Vertrauliche Gelder bleiben für jeden
+  Confidential-fähigen Client mit den Keys des Owners zugänglich.
+
+## Begriffe
+
+- **ElGamal-keypair**: das Public-Key-keypair des Owners, mit dem Guthaben verschlüsselt
+  und ZK-Beweise erstellt werden. Der Public Key wird in allen konfigurierten Konten gespeichert.
+- **AES-Key**: der symmetrische Key des Owners, mit dem das „entschlüsselbare
+  verfügbare Guthaben“ verschlüsselt wird, damit der Owner sein verfügbares Guthaben in konstanter
+  Zeit lesen kann, ohne einen diskreten Logarithmus zu lösen.
+- **Ausstehendes Guthaben**: verschlüsseltes Guthaben aus Geldern, die über Einzahlungen oder
+  eingehende Transfers empfangen und noch nicht angewendet wurden. Kann nicht direkt ausgegeben werden.
+- **Verfügbares Guthaben**: verschlüsseltes Guthaben, das transferiert oder abgehoben werden kann.
+- **Anwenden (Apply)**: der Schritt, der ausstehendes in verfügbares Guthaben überführt.
+- **Proof-Context-State-Konten**: temporäre Onchain-Konten, die einen vorab verifizierten ZK-Beweis
+  enthalten, von einer vertraulichen Anweisung referenziert und anschließend
+  geschlossen werden, um rent zurückzufordern.
+- **Auditor**: ein optionaler globaler ElGamal-Key auf dem Mint; ist er gesetzt, wird bei jedem
+  Transfer der Betrag zusätzlich unter diesem Key verschlüsselt, sodass eine benannte Partei
+  ihn entschlüsseln kann.
+
+## Konten-Modell und Guthaben
+
+Wenn Konten für Confidential Balances konfiguriert sind, speichert die Erweiterung
+`ConfidentialTransferAccount` (unter anderem) folgende Felder:
+
+- `elgamal_pubkey`: der ElGamal-Public-Key der Konten.
+- `pending_balance_lo` / `pending_balance_hi`: ElGamal-Ciphertexts des
+  ausstehenden Guthabens, aufgeteilt in niedrige und hohe Bits (das Entschlüsseln der hohen Bits ist
+  aufwendiger, daher werden sie getrennt gehalten).
+- `available_balance`: ElGamal-Ciphertext des ausgebbaren Guthabens.
+- `decryptable_available_balance`: ein **AES**-Ciphertext desselben verfügbaren
+  Guthabens, den der Owner sofort entschlüsseln kann. Dieses Feld ist für die Anzeige zu verwenden.
+- `allow_confidential_credits` / `allow_non_confidential_credits`: ob die
+  Konten aktuell eingehende vertrauliche bzw. öffentliche Gutschriften akzeptieren.
+- `pending_balance_credit_counter` und `maximum_pending_balance_credit_counter`:
+  wie viele Gutschriften sich im ausstehenden Guthaben angesammelt haben und die Obergrenze, ab der ein Apply
+  erforderlich ist.
+
+Alle diese Felder werden im geparsten Konten-Status über Standard-RPC zurückgegeben.
+Jeder kann die Ciphertexts lesen, aber nur Key-Inhaber können die zugrunde liegenden
+Beträge wiederherstellen.
+
+## Key-Verwaltung
+
+Vertrauliche Konten verwenden jeweils zwei Keys: ein **ElGamal-keypair** für Verschlüsselung
+und Beweise sowie einen **AES-Key** für die schnelle Entschlüsselung von Guthaben. Wie du diese Keys erzeugst und
+speicherst, ist eine Integrationsentscheidung. Einige gängige Optionen:
+
+- **Aus einer Wallet-Signatur ableiten (empfohlener Standard).** Der Owner signiert eine
+  kanonische, domänenseparierte Nachricht, und die Keys werden aus dieser
+  Signatur abgeleitet; sie sind somit allein aus der Wallet reproduzierbar, und du musst sie nicht
+  speichern. Die Standardableitung bindet die Keys nur an die Haupt-Wallet
+  und verwendet überhaupt keinen seed, sodass Clients nicht versehentlich unterschiedliche
+  Keys ableiten können: Eine Wallet entspricht einem ElGamal-keypair und einem AES-Key über alle Mints
+  und token accounts hinweg.
+- **Aus unabhängigem Schlüsselmaterial ableiten.** Bei Passkeys, Secure Enclaves oder
+  MPC-Setups leitest du die Keys aus einer WebAuthn-PRF-Ausgabe oder anderem Eingabe-Schlüsselmaterial
+  ab, sodass die vertraulichen Keys nicht an den Signing-Key der Konten gebunden sind.
+  `@solana/zk-sdk` stellt dafür `ConfidentialKeys.fromIkm` und
+  `ConfidentialKeys.fromPrf` bereit.
+- **Direkt erzeugen und verwalten.** Custodial- und MPC-Anbieter bevorzugen möglicherweise,
+  die Keys selbst zu erzeugen und wie jedes andere sensible Schlüsselmaterial zu verwalten.
+
+Der Client `@solana-program/token-2022` enthält Helfer für den empfohlenen Weg:
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  Vertrauliche Keys sind Entschlüsselungs-Keys. Behandle die Aufforderung, die Ableitungsnachricht zu signieren,
+  wie das Entsperren einer privaten Ansicht der Guthaben des Nutzers. Leite sie lieber bei Bedarf ab,
+  statt sie zu speichern; wenn du sie doch speicherst (z. B. in einem Custodial-Service), schütze sie mit
+  derselben Sorgfalt wie Signing-Keys. Wallets sollten diese Signatur über einen dedizierten Ableitungs-Flow
+  bereitstellen und generische signMessage-Anfragen für Nachrichten, die mit `solana-conf-bal/v1` beginnen,
+  ablehnen, da diese Signatur das Eingabe-Schlüsselmaterial für die Entschlüsselungs-Keys des Nutzers ist.
+</Warning>
+
+Die Ableitungshelfer liefern serialisiertes Schlüsselmaterial zurück. Die High-Level-Operationshelfer
+(später gezeigt) erwarten WASM-Objekte `ElGamalKeypair` und `AeKey`, baue sie also
+bei Bedarf aus den Bytes neu auf:
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## Konten erstellen und konfigurieren
+
+Bevor Konten ein vertrauliches Guthaben halten können, benötigen sie die Erweiterung
+`ConfidentialTransferAccount`, die dem token account etwa 295 Bytes hinzufügt
+(in der Größenordnung von 0,0015 SOL zusätzlicher rent). Die Einrichtung erfolgt in zwei Schritten:
+das token account erstellen, dann die Erweiterung konfigurieren.
+
+Die Konfiguration erfordert normalerweise, dass der **Owner** signiert und einen Beweis liefert,
+dass er den ElGamal-Public-Key besitzt, der für die Konten gesetzt wird. Eine Wallet oder
+Börse kann das reine token account für einen Nutzer erstellen und finanzieren, die vertrauliche
+Erweiterung aber nicht ohne diese Signatur in dessen Namen konfigurieren.
+
+Vermeide daher, vertrauliche Konten stillschweigend für jeden Nutzer bereitzustellen: Das kostet
+zusätzliche rent und erfordert trotzdem die Mitwirkung des Owners. Konfiguriere bei der ersten
+Nutzung oder wenn der Nutzer Confidential Balances aktiviert.
+
+Die **ElGamal-Registry** macht den Owner-Schritt bei der Einrichtung der Konten überflüssig. Ein Nutzer registriert
+seinen ElGamal-Public-Key einmalig (und signiert bei der Registrierung einen Beweis), und der
+Registry-Eintrag ist für alle Mints wiederverwendbar. Danach kann ein Dritter vertrauliche Konten
+für den Nutzer mit `ConfigureAccountWithRegistry` konfigurieren, was bei der Konfiguration weder eine
+Owner-Signatur noch einen Beweis benötigt, nur einen Payer für rent. Das ist der
+Mechanismus, den du verwenden solltest, wenn du vertrauliche Konten reibungslos für Nutzer bereitstellen möchtest.
+
+Das ElGamal-Registry-Programm (`spl-elgamal-registry`) ist unter
+`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg` auf Mainnet und Devnet deployt.
+
+<Info>
+  Der Rust-Client `spl-token-client` hat einen Helfer, der ein token account anhand der
+  Registry konfiguriert (`confidential_transfer_configure_token_account_with_registry`).
+  Der JS-Client `@solana-program/token-2022` hat nur den Low-Level-Builder
+  `getConfigureConfidentialTransferAccountWithRegistryInstruction`: Er
+  hat keinen Client für das Registry-Programm und keinen Helfer, der den Registrierungsbeweis
+  erstellt. Erstelle und aktualisiere Registry-Konten aus Rust mit den Anweisungen
+  `create_registry` und `update_registry` in
+  `spl-elgamal-registry-interface`.
+</Info>
+
+## Guthaben anzeigen
+
+Eine robuste Integration zeigt das öffentliche Guthaben anhand des standardmäßigen Token-Guthabens an,
+erkennt die vertrauliche Erweiterung und entschlüsselt und zeigt das verfügbare Guthaben an,
+sobald der Nutzer seine Keys entsperrt hat.
+
+Das verfügbare Guthaben liest du am besten aus `decryptable_available_balance` mit
+dem AES-Key aus, was in konstanter Zeit geschieht. Das direkte Entschlüsseln des ElGamal-`available_balance`
+erfordert das Lösen eines diskreten Logarithmus und sollte für die routinemäßige
+Anzeige vermieden werden.
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+Hat der Nutzer seine Keys nicht entsperrt, zeige das öffentliche Guthaben an und weise darauf hin,
+dass ein vertrauliches Guthaben existiert, aber gesperrt ist, statt null anzuzeigen.
+
+## Transfers empfangen
+
+Eingehende Einzahlungen und Transfers landen im **ausstehenden** Guthaben und sind erst nach dem Apply
+ausgebbar. Jede Gutschrift erhöht `pending_balance_credit_counter`; sobald dieser
+`maximum_pending_balance_credit_counter` erreicht, können die Konten keine weiteren
+vertraulichen Gutschriften empfangen, bis der Owner das ausstehende Guthaben anwendet.
+
+Integrationen, die Gelder im Auftrag von Nutzern halten, sollten:
+
+- ausstehendes und verfügbares Guthaben getrennt darstellen, damit Nutzer verstehen, warum ein
+  gerade empfangener Betrag noch nicht ausgebbar ist.
+- das ausstehende Guthaben zu sinnvollen Zeitpunkten im Namen des Nutzers anwenden (z. B.
+  vor einem Senden), damit Guthaben nicht hängen bleiben.
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Den vollständigen Ablauf findest du auf der Seite
+[Ausstehendes Guthaben anwenden](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance).
+
+## Transfers senden
+
+Ein vertraulicher Transfer erfordert drei Zero-Knowledge-Beweise, die auf dem
+Client erzeugt werden:
+
+- **Gleichheitsbeweis**, dass der Ciphertext des neuen Guthabens des Senders denselben
+  Wert verschlüsselt wie ein frisches Commitment, das der Sender öffnen kann.
+- **Ciphertext-Gültigkeitsbeweis**, dass die Ciphertexts des Transferbetrags
+  unter den Keys von Quelle, Ziel und (falls gesetzt) Auditor wohlgeformt sind.
+- **Range-Beweis**, dass der Betrag und das verbleibende Guthaben des Senders gültige
+  nicht negative ganze Zahlen sind, was verhindert, dass Wert aus dem Nichts geschaffen wird.
+
+Diese Beweise sind größer, als es das Transaktionsgrößenlimit von Legacy und v0 inline zulässt,
+daher besteht das übliche Muster darin, **Proof-Context-State-Konten** zu erstellen,
+jeden Beweis in sie hinein zu verifizieren, sie von der Transfer-Anweisung zu referenzieren und sie dann
+zu schließen, um rent zurückzufordern. Das erstreckt sich über mehrere voneinander abhängige Transaktionen. Das
+Transaktionsformat v1 hebt dieses Limit an, sodass ein vertraulicher Transfer
+in einer einzigen Onchain-Transaktion laufen kann und dieser Ablauf einfacher wird.
+
+Du musst die Beweise nicht von Hand zusammenstellen. Beide Clients bieten einen
+High-Level-Helfer, der die Beweise erstellt und die zu übermittelnden Anweisungen erzeugt:
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Wenn du feinere Kontrolle benötigst, stehen auch die Low-Level-Bausteine zur Verfügung:
+`@solana/zk-sdk` erzeugt die Daten jedes Beweises
+(`CiphertextCommitmentEqualityProofData`,
+`BatchedGroupedCiphertext3HandlesValidityProofData`,
+`BatchedRangeProofU128Data`), `@solana-program/zk-elgamal-proof` stellt die
+Anweisungen zur Beweisverifizierung bereit, und `@solana-program/token-2022` stellt die
+Anweisungen `confidentialTransfer` und für Context-State-Konten bereit.
+
+Die detaillierte Abfolge der Anweisungen findest du auf der Seite
+[Tokens transferieren](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens).
+
+## Abheben
+
+Beim Abheben werden Gelder vom vertraulichen verfügbaren Guthaben zurück auf das
+öffentliche Guthaben verschoben, danach verhalten sie sich wie jedes normale Token-Guthaben.
+Das Abheben erfordert ebenfalls Beweise (einen Gleichheits- und einen Range-Beweis), bereitgestellt als
+`getConfidentialWithdrawInstructionPlan` im JS-Client und
+`confidential_transfer_withdraw` im Rust-Client. Wende zuerst ein ausstehendes Guthaben an,
+damit der volle Betrag verfügbar ist. Siehe
+[Tokens abheben](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens).
+
+## Verwandte vertrauliche Erweiterungen
+
+Zwei optionale Erweiterungen bauen auf Confidential Balances auf. Beide liegen hauptsächlich in der
+Verantwortung des Issuers, aber jede ändert etwas, das ein Integrator berücksichtigen sollte:
+
+- **Vertrauliche Transfer-Fee.** Kombiniert ein Mint vertrauliche Transfers mit
+  einer [Transfer-Fee](/developers/docs/tokens/extensions/transfer-fees), nutzen Sendevorgänge einen With-Fee-Transferpfad
+  (`confidential_transfer_transfer_with_fee` im Rust-Client),
+  und die einbehaltene Fee wird wie der Betrag verschlüsselt. Das Einsammeln einbehaltener Fee
+  (Harvest und Withdraw) ist Aufgabe der Fee Authority, nicht des Integrators.
+- **Vertrauliches Minten und Burnen.** Ein Mint mit dieser Erweiterung gibt
+  Supply vertraulich aus und verbrennt ihn vertraulich, wodurch der öffentliche Einzahlungs- und Abhebungspfad deaktiviert wird.
+  Tokens können auf einem solchen Mint nicht zwischen öffentlichem und vertraulichem Guthaben wechseln,
+  biete dafür also weder Einzahlen noch Abheben an.
+
+Die Details beider auf Protokollebene findest du in der
+[Dokumentation zu Confidential Balances](https://www.solana-program.com/docs/confidential-balances).
+
+## Vertrauliche Transfer-Transaktionen parsen
+
+Explorer und Indexer müssen vertrauliche Transfer-Aktivität erkennen und kennzeichnen,
+ohne die Beträge lesen zu können. Der Client
+`@solana-program/token-2022` stellt `identifyToken2022Instruction` bereit, um
+jede Token-2022-Anweisung zu klassifizieren, sowie Parser pro Anweisung (z. B.
+`parseConfidentialTransferInstruction`), um Konten und nicht geheime
+Felder zu dekodieren. Die verschlüsselten Beträge bleiben Ciphertexts: Zeige sie als vertraulich an,
+statt die Bytes als Zahl darzustellen.
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+Einschränkungen beim Indexieren, auf die du dich einstellen solltest:
+
+- **Keine Beträge bei vertraulichen Transfers.** Ein `ConfidentialTransfer` enthält
+  verschlüsselte Beträge, daher lassen sich daraus keine Analysen zu Volumen, Fluss und Transfergröße
+  berechnen. Markiere diese Transfers als vertraulich, statt eine Null oder einen rohen Ciphertext
+  zu erfassen.
+- **Keine Guthaben-Deltas.** Vertrauliche Bewegungen ändern das öffentliche Token-Guthaben nicht,
+  daher erfasst das Vergleichen der Token-Guthaben vor und nach der Transaktion, auf dem das meiste Transfer-Indexing beruht,
+  sie nicht. Das ausstehende und das verfügbare Guthaben sind Ciphertexts.
+- **Einzahlungen und Abhebungen liegen im Klartext vor.** `ConfidentialDeposit` und
+  `ConfidentialWithdraw` enthalten Beträge im Klartext, sodass du den Zufluss in den und den Abfluss aus
+  dem vertraulichen Pool weiterhin indexieren kannst, nur nicht die Transfers innerhalb davon.
+- **Ein Transfer erstreckt sich heute über mehrere Transaktionen.** Proof-Context-State-Konten
+  werden rund um den Transfer erstellt, verwendet und geschlossen, korreliere daher die
+  zusammengehörigen Transaktionen, statt jede isoliert zu betrachten. Das entfällt,
+  sobald vertrauliche Einzeltransaktions-Transfers verfügbar sind (siehe oben).
+- **Mints mit Auditor sind entschlüsselbar.** Hat ein Mint einen globalen Auditor und du besitzt
+  den Auditor-Key, kannst du die Transferbeträge dieses Mints entschlüsseln (siehe unten).
+
+## Auditoren und Compliance
+
+Ein Mint kann einen **globalen Auditor**-ElGamal-Public-Key konfigurieren. Ist er gesetzt, muss jeder
+vertrauliche Transfer den unter dem Auditor-Key verschlüsselten Betrag enthalten,
+sodass der Inhaber des geheimen Auditor-Keys alle Transferbeträge für
+diesen Mint entschlüsseln kann. Der Gültigkeitsbeweis deckt den Auditor-Ciphertext ab, daher musst du als Integrator
+auf dem Sendepfad nichts Besonderes tun, außer den Auditor-Key
+aus der Mint-Konfiguration zu übergeben (die High-Level-Helfer lesen ihn für dich aus).
+
+Ist dein Produkt der Auditor (z. B. ein regulierter Issuer oder ein Compliance-Anbieter),
+entschlüsselst du Transferbeträge mit dem geheimen Auditor-Key genauso, wie ein
+Owner sein eigenes Guthaben entschlüsselt. Owner können ihre Keys außerdem selektiv mit einer bestimmten Partei
+teilen, ohne sie öffentlich preiszugeben – allerdings decken bei der
+standardmäßigen Wallet-gebundenen Ableitung dieselben Keys alle vertraulichen Guthaben des Owners ab,
+sodass das Teilen sämtliche vertraulichen Konten offenlegt, nicht nur eines.
+
+### Transaktionsüberwachung (KYT)
+
+Für Know-your-Transaction- und AML-Anbieter ändern vertrauliche Transfers, was
+beobachtbar ist, nicht das Gesamtmodell:
+
+- **Adress- und Graphanalyse bleiben unberührt.** Sender, Empfänger, Mints und
+  Owner der Konten bleiben öffentlich, daher funktionieren Adressprüfung, Sanktionsabgleich und
+  Counterparty-Graphanalyse wie bei jedem Token.
+- **Betragsbasierte Heuristiken benötigen den Auditor-Key.** Structuring, Schwellenwert-Meldungen
+  und volumenbasiertes Risiko-Scoring können vertrauliche Transferbeträge nicht von selbst lesen.
+  Beträge von Einzahlungen und Abhebungen bleiben im Klartext, daher ist die Größe der Flüsse in den
+  und aus dem vertraulichen Pool weiterhin sichtbar.
+- **Die Abdeckung kommt vom Auditor-Modell.** Bei Mints mit globalem
+  Auditor kann ein Anbieter, der mit dem Auditor-Key arbeitet (oder eine selektive
+  Offenlegung vom Nutzer oder Issuer erhält), Transferbeträge wiederherstellen. Issuer in
+  regulierten Umfeldern sollten einplanen, einen Auditor zu konfigurieren oder selektive Offenlegung zu
+  unterstützen, damit Überwachung möglich ist.
+
+## Abwärtskompatibilität
+
+- Vertrauliche token accounts haben immer ein öffentliches Guthaben. Wallets und Apps,
+  die die Erweiterung nicht unterstützen, funktionieren weiter und zeigen das öffentliche Guthaben an.
+- Standard-Transfers funktionieren für das öffentliche Guthaben weiterhin, solange das
+  Ziel nicht vertrauliche Gutschriften zulässt.
+- Vertrauliche Guthaben sind für nicht unterstützende Tools nicht sichtbar, die Gelder
+  gehen aber nicht verloren: Jeder Confidential-fähige Client kann mit den Keys des Owners darauf zugreifen.
+- Da Beträge verschlüsselt sind, erfassen Supply- und Volumen-Analysen, die auf dem Lesen
+  von Transferbeträgen beruhen, vertrauliche Aktivität nicht. Plane Dashboards
+  und Buchhaltung entsprechend.
+
+## Empfohlene Integrationsprioritäten je Plattform
+
+### Allgemeine Anforderungen
+
+| Anforderung                   | Beschreibung                                                                                                                                                     | Priorität |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Erweiterung erkennen          | Confidential Balances auf Mints und Konten erkennen und diese Tokens ausdrücklich behandeln, statt von einem rein öffentlichen Modell auszugehen.                              | **P0**   |
+| Vertrauliche Gelder niemals verlieren | Auch ohne vollständige Unterstützung sollte angezeigt werden, dass ein vertrauliches Guthaben existiert, damit Nutzer nicht annehmen, ihre Konten seien leer.                                            | **P0**   |
+| Solides Schlüsselmanagement          | Wählen Sie eine Schlüsselstrategie für ElGamal- und AES-Schlüssel. Die Ableitung aus der Wallet des Eigentümers ist die empfohlene Standardeinstellung; wenn Sie Schlüssel speichern, schützen Sie sie wie Signaturschlüssel. | **P0**   |
+
+---
+
+### Wallets
+
+| Anforderung                          | Beschreibung                                                                                                          | Priorität |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| Öffentliches Guthaben anzeigen               | Das öffentliche Guthaben immer über standardmäßige Token-Guthabenabfragen anzeigen.                                                   | **P0**   |
+| Verfügbares Guthaben entsperren und anzeigen | Nutzer die Schlüssel per Signatur entsperren lassen und das entschlüsselte verfügbare Guthaben anzeigen (über das mit AES entschlüsselbare Guthaben). | **P0**   |
+| Ausstehend und verfügbar getrennt anzeigen            | Ausstehende Guthaben separat darstellen und beim Eingang von Geldern zur Übernahme auffordern.                                     | **P1**   |
+| Ausstehende Guthaben automatisch übernehmen          | Ausstehende Guthaben zu sinnvollen Zeitpunkten übernehmen (z. B. vor einem Senden), damit Gelder nicht hängen bleiben.                           | **P1**   |
+| Vertraulich senden                  | Einzahlungs-, Übertragungs- und Auszahlungsabläufe mit clientseitiger Proof-Generierung unterstützen.                                     | **P1**   |
+| UX im gesperrten Zustand                      | Wenn die Schlüssel nicht entsperrt sind, deutlich darauf hinweisen, dass ein vertrauliches Guthaben existiert, statt null anzuzeigen.                 | **P1**   |
+| Onboarding / Aufklärung               | Nutzern helfen zu verstehen, was privat bleibt (Beträge und Guthaben) und wie der Schritt zum Entsperren der Schlüssel funktioniert.                             | **P2**   |
+
+---
+
+### Explorer und Indexer
+
+| Anforderung                                 | Beschreibung                                                                                                     | Priorität |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| Vertrauliche Konten und Mints kennzeichnen       | Konten und Mints, die die Erweiterung verwenden, deutlich markieren und das öffentliche Guthaben anzeigen.                            | **P0**   |
+| Vertrauliche Anweisungen parsen             | Anweisungen zum Konfigurieren, Einzahlen, Übernehmen, Übertragen und Abheben dekodieren und deren Typ anzeigen (nicht die Beträge). | **P0**   |
+| Verschlüsselte Beträge nicht als Zahlen anzeigen | Chiffretext-Felder niemals so darstellen, als wären sie Klartext-Guthaben; stattdessen als vertraulich anzeigen.                   | **P0**   |
+| Öffentliche Ein- und Auszahlungsflüsse indexieren         | Die Klartextbeträge bei Ein- und Auszahlungen erfassen, um den Zu- und Abfluss des vertraulichen Pools nachzuverfolgen.         | **P1**   |
+| Transaktionsübergreifende Übertragungen korrelieren       | Die Transaktionen für Proof-Einrichtung, Übertragung und Bereinigung, die zusammen eine vertrauliche Übertragung bilden, gruppieren.               | **P1**   |
+| Auditor-Konfiguration anzeigen                  | Sichtbar machen, ob für einen Mint ein globaler Auditor konfiguriert ist.                                                         | **P1**   |
+| Lebenszyklus von Proof-Konten                     | Die Erstellung und Schließung von Proof-Context-State-Konten erkennen, damit Transaktionen sinnvoll lesbar sind.                       | **P2**   |
+
+---
+
+### Börsen und Verwahrstellen
+
+| Anforderung                         | Beschreibung                                                                                                                                                            | Priorität |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Öffentlichen und vertraulichen Zustand nachverfolgen | Beim Gutschreiben von Einzahlungen und bei der Berechnung der Bestände sowohl öffentliche als auch vertrauliche Guthaben berücksichtigen.                                                                      | **P0**   |
+| Ausstehende Guthaben bei Einzahlungen übernehmen           | Ausstehende Guthaben beim Eingang vertraulicher Einzahlungen übernehmen, damit die gutgeschriebenen Beträge korrekt sind.                                                                             | **P0**   |
+| Sicherer Umgang mit Schlüsseln                 | Wenn vertrauliche Gelder treuhänderisch verwahrt werden, ElGamal-/AES-Schlüssel mit derselben Sorgfalt verwalten wie Signaturschlüssel.                                                                | **P0**   |
+| Bereitstellung von Konten über die Registry   | Um vertrauliche Konten für Nutzer einzurichten, lassen Sie Nutzer einmalig einen ElGamal-Schlüssel registrieren und stellen Sie die Konten über den Registry-Pfad bereit, statt für jedes der Konten eine Signatur zu verlangen. | **P1**   |
+| Auszahlungen an Nutzer                | Je nach Konfiguration der Zielkonten vertrauliche oder öffentliche Auszahlungen unterstützen.                                                                         | **P1**   |
+| Compliance- / Auditor-Unterstützung        | Wo erforderlich, Auditor-Schlüssel oder selektive Offenlegung nutzen, um Berichtspflichten zu erfüllen.                                                                                | **P1**   |
+| Interne Buchhaltung auf Basis von Rohbeträgen  | Am Rand mit entschlüsselten Beträgen abgleichen und diese speichern; nicht versuchen, Chiffretexte zu aggregieren.                                                               | **P1**   |
+
+---
+
+### Compliance- und KYT-Anbieter
+
+| Anforderung                   | Beschreibung                                                                                                      | Priorität |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| Adress- und Graph-Screening   | Absender, Empfänger, Mints und Eigentümer prüfen und eine Graphanalyse der Gegenparteien durchführen; diese Informationen bleiben öffentlich.            | **P0**   |
+| Öffentliche Ein- und Auszahlungen nachverfolgen | Klartextbeträge bei Ein- und Auszahlungen als beobachtbare Ein- und Ausstiegspunkte des vertraulichen Pools überwachen. | **P0**   |
+| Betragssichtbarkeit über den Auditor-Schlüssel | Bei Mints mit aktiviertem Auditor die Übertragungsbeträge mit dem Auditor-Schlüssel entschlüsseln, um eine betragsbasierte Erkennung zu ermöglichen.     | **P1**   |
+| Entgegennahme selektiver Offenlegungen   | Von Nutzern oder Emittenten über die Schlüssel des Eigentümers geteilte Betragsoffenlegungen unterstützen.                                      | **P2**   |

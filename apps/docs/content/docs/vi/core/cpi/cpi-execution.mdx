@@ -1,0 +1,223 @@
+---
+title: Thực thi CPI và đặc quyền
+sidebarTitle: "Thực thi CPI và đặc quyền"
+description:
+  Luồng thực thi CPI gồm 11 bước trong runtime của Solana, các quy tắc mở rộng đặc quyền, các hạn chế về reentrancy và việc kiểm tra chương trình được ủy quyền.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI execution flow, Privilege rules */}
+
+<Info>
+  **Tóm tắt**
+
+  CPI đi qua 11 bước của runtime, bao gồm kiểm tra đặc quyền, chuyển đổi
+  tài khoản và đồng bộ dữ liệu. Độ sâu lời gọi tối đa: 5 (9 với
+  [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)). Các quy tắc đặc quyền ngăn callee leo thang vượt quá
+  những gì caller đã cấp.
+</Info>
+
+## Quy tắc đặc quyền
+
+CPI mở rộng đặc quyền tài khoản của caller sang callee với cơ chế thực thi
+nghiêm ngặt. Runtime kiểm tra các quy tắc này trong
+[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432):
+
+| Tình huống                                                                                               | Được phép? | Điểm thực thi                                                                                                           | Lỗi                  |
+| ------------------------------------------------------------------------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| Caller truyền tài khoản ở dạng writable, callee đánh dấu là writable                                               | Có      | --                                                                                                                          | --                     |
+| Caller truyền tài khoản ở dạng chỉ đọc, callee đánh dấu là writable                                              | Không       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L388-L390) | `PrivilegeEscalation`  |
+| Caller truyền tài khoản ở dạng writable, callee đánh dấu là chỉ đọc                                              | Có      | --                                                                                                                          | --                     |
+| Caller truyền tài khoản là signer, callee đánh dấu là signer                                                   | Có      | --                                                                                                                          | --                     |
+| Caller truyền tài khoản không phải signer, callee đánh dấu là signer, tài khoản là PDA được dẫn xuất từ các seed của caller | Có      | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | --                     |
+| Caller truyền tài khoản không phải signer, callee đánh dấu là signer, tài khoản KHÔNG phải là PDA của caller             | Không       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | `PrivilegeEscalation`  |
+| Caller truyền tài khoản là signer, callee đánh dấu là không phải signer                                               | Có      | --                                                                                                                          | --                     |
+| Chương trình A gọi trực tiếp chính nó (A -> A)                                                               | Có      | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | --                     |
+| Chương trình A gọi B, B lại gọi A (reentrancy gián tiếp)                                                  | Không       | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | `ReentrancyNotAllowed` |
+| CPI tới native loader, bpf_loader, bpf_loader_deprecated hoặc precompile                                 | Không       | [`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)            | `ProgramNotSupported`  |
+| Không tìm thấy tài khoản trong giao dịch                                                                       | Không       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L310-L321) | `MissingAccount`       |
+
+Các quy tắc đặc quyền có thể được tóm tắt như sau:
+
+1. **Đặc quyền writable không thể leo thang.** Nếu caller đánh dấu một tài khoản là
+   chỉ đọc, callee không thể đánh dấu nó là writable.
+2. **Đặc quyền signer yêu cầu sự ủy quyền.** Một tài khoản chỉ có thể là signer
+   trong callee nếu (a) nó đã là signer trong caller, HOẶC (b) nó là một PDA
+   được dẫn xuất từ các seed của chương trình gọi thông qua `invoke_signed`.
+3. **Việc giảm đặc quyền luôn được phép.** Callee có thể sử dụng ít đặc quyền hơn
+   so với những gì caller đã cấp.
+
+<Security title="These rules stop escalation, not misuse">
+  Runtime ngăn callee có được các đặc quyền mà caller không có. Trong phạm vi các
+  đặc quyền đó, callee có thể làm bất cứ điều gì. Một chương trình chuyển tiếp
+  signer của người dùng, hoặc ký bằng PDA, tới một chương trình chưa được xác
+  minh sẽ trao cho chương trình đó toàn quyền của các chữ ký ấy. Hãy xác minh
+  program ID của callee trước (xem [CPI](/developers/docs/core/cpi)).
+</Security>
+
+## Luồng thực thi CPI
+
+Một CPI đi qua nhiều lớp của runtime. Phần này mô tả toàn bộ quy trình, từ lời
+gọi SDK của chương trình, qua ranh giới syscall vào runtime và quay trở lại.
+Mỗi bước đều tham chiếu tới tệp nguồn triển khai nó.
+
+<Note>
+  Chiều cao tối đa của lời gọi instruction chương trình được gọi là
+  [`max_instruction_stack_depth`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L66)
+  và được đặt bằng hằng số
+  [`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)
+  là 5. Khi [`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10) được kích hoạt, giá trị này tăng lên 9.
+
+Stack height 1 là instruction giao dịch ban đầu. Mỗi CPI tăng chiều cao thêm 1.
+Giá trị tối đa là 5 có nghĩa là một chương trình có thể thực hiện CPI sâu tối đa
+4 cấp (8 cấp với [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)).
+
+</Note>
+
+### Bước 1: Chương trình gọi `invoke` hoặc `invoke_signed`
+
+Chương trình gọi
+[`invoke`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L26)
+hoặc
+[`invoke_signed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L51).
+`invoke` là một lớp bao mỏng gọi `invoke_signed` với mảng signer seed rỗng. Hàm
+SDK này tuần tự hóa `Instruction`, slice `AccountInfo` và các signer seed vào bộ
+nhớ VM, sau đó kích hoạt syscall.
+
+### Bước 2: Điểm vào syscall
+
+SBF VM điều phối tới trình xử lý syscall
+[`sol_invoke_signed_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/cpi.rs#L11-L33),
+trình xử lý này gọi vào điểm vào dùng chung:
+[`cpi_common`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L802-L925).
+
+### Bước 3: Tiêu thụ chi phí gọi
+
+Hành động đầu tiên bên trong `cpi_common` là
+[trừ chi phí gọi cố định](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)
+từ bộ đếm compute dùng chung:
+[`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108)
+= 946 CU (1.000 CU trước SIMD-0339).
+
+### Bước 4: Chuyển đổi instruction từ bộ nhớ VM
+
+Trình xử lý syscall chuyển đổi instruction từ không gian địa chỉ VM của chương
+trình sang các kiểu Rust phía host thông qua
+[`translate_instruction_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L529-L590),
+hàm này đọc một struct `StableInstruction`, xác thực độ dài dữ liệu so với
+[`MAX_INSTRUCTION_DATA_LEN`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L33)
+(10.240 byte), rồi trừ
+[chi phí tuần tự hóa dữ liệu](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).
+
+### Bước 5: Chuyển đổi signer seed và dẫn xuất PDA
+
+Trình xử lý gọi
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661).
+Với mỗi tập signer seed, runtime:
+
+1. Kiểm tra số lượng tập signer seed so với
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16).
+2. Kiểm tra độ dài của từng tập seed so với
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16 seed mỗi tập).
+3. Gọi
+   [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   với các seed và program ID của **caller**. Nếu các seed không tạo ra một PDA
+   hợp lệ, CPI sẽ thất bại với lỗi
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+4. Thu thập các pubkey PDA kết quả vào một vec `signers`.
+
+Các PDA được dẫn xuất này được coi là signer hợp lệ cho instruction của callee.
+
+### Bước 6: Kiểm tra chương trình được ủy quyền
+
+Trước khi tiếp tục, runtime gọi
+[`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)
+để xác minh chương trình đích được phép dùng cho CPI. Các chương trình sau bị
+chặn:
+
+- Native loader
+- `bpf_loader` và `bpf_loader_deprecated`
+- `bpf_loader_upgradeable` (ngoại trừ các instruction quản lý cụ thể: `upgrade`,
+  `set_authority`, `set_authority_checked` (có feature gate),
+  `extend_program_checked` (có feature gate), `close`)
+- Các chương trình precompile (ed25519, secp256k1, v.v.)
+
+Vi phạm sẽ trả về
+[`ProgramNotSupported`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L55).
+
+### Bước 7: Xác minh đặc quyền (`prepare_next_instruction`)
+
+Runtime gọi
+[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432),
+hàm này xây dựng danh sách `InstructionAccount` của callee và thực thi các quy
+tắc đặc quyền. Xem [Quy tắc đặc quyền](#privilege-rules) bên dưới để biết bảng quyết định
+đầy đủ.
+
+### Bước 8: Chuyển đổi account info
+
+Trình xử lý gọi `translate_accounts`, hàm này:
+
+1. [Xác thực số lượng account info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L164-L190)
+   so với `MAX_CPI_ACCOUNT_INFOS` (255; 128 trước SIMD-0339).
+2. [Trừ chi phí chuyển đổi account info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981)
+   (được thêm bởi SIMD-0339): `(num_account_infos * 80) / 250` CU.
+3. Với mỗi tài khoản không thực thi được và không trùng lặp, xây dựng một
+   [`CallerAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L228-L246)
+   bằng cách chuyển đổi các con trỏ từ bộ nhớ VM sang bộ nhớ host. Bước này bao
+   gồm [trừ chi phí tuần tự hóa dữ liệu theo từng tài khoản](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374):
+   `account_data_len / cpi_bytes_per_unit` CU.
+
+### Bước 9: Đồng bộ tài khoản trước CPI (từ caller sang callee)
+
+Trước khi thực thi callee, runtime đồng bộ các thay đổi tài khoản của caller để
+callee có thể thấy chúng. Hàm
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+được gọi cho từng tài khoản đã chuyển đổi, sao chép lamport, dữ liệu và owner.
+Xem [Đồng bộ dữ liệu tài khoản](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization)
+để biết chi tiết về ánh xạ các trường.
+
+### Bước 10: Đẩy ngữ cảnh instruction, thực thi callee và pop
+
+Runtime gọi
+[`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477-L488),
+hàm này:
+
+1. Gọi
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233-L265)
+   để thêm một frame mới vào instruction stack. `push()` thực thi
+   [quy tắc reentrancy](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259):
+   một chương trình chỉ được gọi chính nó nếu nó là caller trực tiếp (nghĩa là
+   chương trình A có thể gọi A, nhưng A không thể gọi B rồi B gọi A). Vi phạm sẽ
+   trả về `ReentrancyNotAllowed`.
+2. Gọi
+   [`process_executable_chain`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507-L602)
+   để xác định điểm vào chương trình của callee và gọi nó. Callee chạy với cùng
+   bộ đếm compute dùng chung. Mọi CU mà callee tiêu thụ đều làm giảm ngân sách
+   còn lại của caller.
+3. Gọi
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)
+   để loại bỏ frame của callee và xác minh rằng số dư lamport không thay đổi
+   (nếu không sẽ trả về `UnbalancedInstruction`).
+
+### Bước 11: Đồng bộ tài khoản sau CPI (từ callee về caller)
+
+Sau khi `process_instruction` trả về (bao gồm cả pop), runtime đồng bộ các thay
+đổi trở lại caller thông qua
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+cho từng tài khoản writable. Ngoài ra,
+[`update_caller_account_region`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1217-L1252)
+cập nhật ánh xạ vùng bộ nhớ VM cho những tài khoản có vùng dữ liệu thay đổi. Xem
+[Đồng bộ dữ liệu tài khoản](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization)
+để biết chi tiết về ánh xạ các trường.
+
+Syscall CPI trả về `0` (thành công) cho chương trình caller.

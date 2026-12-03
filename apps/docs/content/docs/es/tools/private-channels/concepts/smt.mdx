@@ -1,0 +1,117 @@
+---
+title: Árbol de Merkle disperso
+description:
+  Cómo Private Channels usa un árbol de Merkle disperso para evitar el doble gasto en los retiros
+---
+
+<Info>
+  Los usuarios y desarrolladores no interactúan directamente con el SMT; las pruebas de exclusión
+  las calcula y envía automáticamente el servicio `operator-private-channel`.
+  Esta página es material de referencia para operadores y para quienes desarrollan
+  herramientas para operadores.
+</Info>
+
+<Info>
+  Esta página documenta el diseño del árbol de Merkle disperso en el commit `c9e2240` de solana-private-channels,
+  el código fuente del programa desplegado en devnet (consulta
+  [Instalación](/developers/docs/tools/private-channels/quickstart/installation)).
+  Desde el commit `46a8e24` (2026-09-09), la rama `main` upstream usa en su lugar un bitmap
+  de retiros onchain, y los clientes generados desde `main` no incluyen
+  los parámetros del SMT ni `ResetSmtRoot`.
+</Info>
+
+## Propósito
+
+Private Channels usa un árbol de Merkle disperso (SMT) para garantizar que cada
+nonce de retiro solo pueda liquidarse una vez. Cuando un operador llama a
+`ReleaseFunds`, debe aportar dos pruebas: una prueba de exclusión de que el nonce
+NO existe aún respecto a la raíz actual, y una prueba de inclusión de que el
+nonce SÍ existe en la nueva raíz proporcionada por quien realiza la llamada. Solo después de que ambas verificaciones se superen
+el programa almacena la nueva raíz, lo que hace que cualquier intento futuro de reutilizar el
+nonce sea demostrablemente inválido.
+
+## Parámetros del árbol
+
+- Altura del árbol: `16`
+- Máximo de hojas: `65,536` (2^16)
+- Función hash: SHA-256
+- Valor de hoja vacía: `[0u8; 32]` (32 bytes en cero)
+- Valor de hoja no vacía: `SHA256([1u8; 32])`, almacenado como la constante
+  `NON_EMPTY_LEAF_HASH`
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## Estructura de las hojas
+
+Cada retiro ocupa exactamente una hoja. La posición de la hoja se determina mediante:
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+Una hoja se considera no vacía cuando su valor es igual a `NON_EMPTY_LEAF_HASH`
+(es decir, `SHA256([1u8; 32])`). Una hoja vacía está compuesta solo por ceros.
+
+## Nonce y posición de la hoja
+
+El `transaction_nonce` de `ReleaseFunds` es un `u64`. Su posición en el árbol
+es `nonce % 65536`. Su época esperada es `nonce / 65536`. El programa onchain
+valida que esta época calculada sea igual a `Instance.current_tree_index`; una
+discrepancia genera el error `InvalidTransactionNonceForCurrentTreeIndex`.
+
+## Rotación del árbol
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+El SMT tiene una capacidad fija de 65,536 hojas. El servicio del operador detecta cuándo
+es necesaria una rotación comprobando si `nonce % 65536 == 0` (para `nonce > 0`);
+este límite señala el inicio de una nueva época. En ese momento,
+`operator-private-channel` llama a `ResetSmtRoot` antes de enviar el siguiente
+`ReleaseFunds`:
+
+- `Instance.current_tree_index` se incrementa
+- La raíz de retiros se restablece al árbol vacío
+- Los nonces de la época anterior del árbol quedan invalidados
+
+El servicio del operador también verifica que su raíz SMT local coincida con
+`Instance.withdrawal_transactions_root` onchain antes de cada llamada a
+`ReleaseFunds`; una discrepancia provoca un apagado de seguridad en lugar de enviar una
+prueba potencialmente inválida.
+
+La rotación del árbol se registra mediante `Instance.current_tree_index: u64`, almacenado onchain.
+
+## Verificación en ReleaseFunds
+
+El argumento `sibling_proofs` de `ReleaseFunds` es exactamente `[u8; 512]`: 16
+hashes hermanos × 32 bytes cada uno, en consonancia con la altura del árbol de 16.
+
+El proceso de verificación onchain ejecuta dos comprobaciones independientes en secuencia:
+
+1. `verify_smt_exclusion_proof` demuestra que la hoja del nonce está actualmente vacía respecto a
+   la `Instance.withdrawal_transactions_root` actual
+2. `verify_smt_inclusion_proof` demuestra que la hoja del nonce está presente en el
+   argumento `new_withdrawal_root` proporcionado por quien realiza la llamada
+3. Solo si ambas comprobaciones se superan, el programa almacena `new_withdrawal_root` como la
+   nueva `Instance.withdrawal_transactions_root` y libera los tokens
+
+Si cualquiera de las comprobaciones falla, se genera `InvalidSmtProof`. La actualización de la raíz del paso 3 es
+atómica con cada llamada a `ReleaseFunds`.

@@ -1,0 +1,322 @@
+---
+title: Versioidut transaktiot
+sidebarTitle: "Versioidut transaktiot"
+description:
+  Solanan legacy-, v0- ja v1-transaktiomuodot, mukaan lukien osoitehakutaulut (ALT), version tunnistus, v1-transaktioasetukset ja resurssirajat.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **Yhteenveto**
+
+  Solanassa on kolme transaktiomuotoa: legacy, v0 ja v1. **v0** lisää
+  osoitehakutaulut (ALT), joiden avulla tileihin viitataan 1 tavun indekseillä.
+  **v1** nostaa kokorajan 4 096 tavuun, siirtää resurssirajat itse viestiin ja
+  poistaa ALT-taulut.
+</Info>
+
+Solana tukee kolmea transaktiomuotoa: **legacy**, **v0** ja **v1**. Kukin
+muoto kuvataan alla samojen kolmen asian kautta: miten sen tavut jäsentyvät
+siirrettäessä, miten se viittaa tileihin ja mistä sen resurssirajat tulevat.
+
+<Warning>
+  **v1:n käyttöönoton tila**
+
+  [v1-muoto](https://solana.com/upgrades/larger-transaction-sizes) on
+  käytössä mainnetissä, devnetissä ja testnetissä. Transaktioiden lukeminen on
+  yhteensopimattomuutta aiheuttava muutos: asiakkaat, jotka eivät ota v1:tä
+  käyttöön, epäonnistuvat v1-transaktioissa. Olemassa olevien sovellusten kannattaa
+  tutustua ohjeeseen [v1:een valmistautuminen](#preparing-for-v1).
+</Warning>
+
+## Muotojen vertailu
+
+| Raja                 | legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| Transaktion enimmäiskoko  | 1 232 tavua                | 1 232 tavua                | **4 096 tavua**                                                                    |
+| Tilien osoitteet     | ~32, kokorajoitettu            | 64, hakutaulujen kautta      | **64, suoraan viestissä** (96, kun käytössä [SIMD-0596](https://solana.com/upgrades/v1-account-limit)) |
+| Osoitehakutaulut | ei tuettu              | tuettu                  | **ei tuettu**                                                                  |
+| Resurssirajat       | ComputeBudget-instruktiot | ComputeBudget-instruktiot | **viestin asetukset**                                                                 |
+
+Siirry kohtaan: [Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Legacy-muoto
+
+Alkuperäinen muoto, joka on edelleen oletus useimmissa työkaluissa. Siinä ei ole
+lainkaan versioetuliitettä: transaktion ensimmäinen tavu on allekirjoitustaulukon
+compact-u16-muotoinen lukumäärä, ja viestin ensimmäinen tavu on
+`num_required_signatures`, jonka ylin bitti on aina asettamatta.
+
+### Legacy-muodon siirtorakenne
+
+| Kenttä              | Koko                          | Kuvaus                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | Allekirjoitusten määrä                             |
+| `signatures`       | `num_signatures` x 64 tavua   | Ed25519-allekirjoitukset                               |
+| `header`           | 3 tavua                       | MessageHeader – ensimmäisen tavun versiobitti on asettamatta |
+| `num_account_keys` | compact-u16                   | Tiliavainten määrä                           |
+| `account_keys`     | `num_account_keys` x 32 tavua | Julkiset avaimet, kaikki suoraan viestissä                          |
+| `recent_blockhash` | 32 tavua                      | Voimassaoloajan määrite                               |
+| `num_instructions` | compact-u16                   | Instruktioiden määrä                           |
+| `instructions`     | vaihteleva                      | Jokainen instruktio serialisoituna peräkkäin         |
+
+Jokaisen vaihtelevan pituisen taulukon edessä on compact-u16-pituus: 1 tavu
+arvoille 0–127 ja 2–3 tavua suuremmille arvoille. Instruktiokohtaisen rakenteen
+ja kokolaskuesimerkin löydät sivulta
+[transaktion binäärimuoto](/developers/docs/core/transactions/transaction-structure#transaction-binary-format).
+
+### Tilit legacy-muodossa
+
+Jokainen tili kirjoitetaan `account_keys`-taulukkoon täydellisenä 32 tavun
+julkisena avaimena, ja instruktiot viittaavat niihin 1 tavun indeksillä tähän
+taulukkoon. Tiliin, jota ei ole kirjoitettu auki transaktiossa, ei voi viitata,
+ja juuri tämä rajoittaa legacy-transaktion noin 32 tiliin, ennen kuin sen
+1 232 tavua loppuu.
+
+### Resurssirajat legacy-muodossa
+
+Laskentayksikköraja, ladattujen tilien datakokoraja, keskusmuistin (heap) koko
+ja prioriteettimaksu pyydetään sisällyttämällä transaktioon
+[ComputeBudget-ohjelman instruktioita](/developers/docs/core/fees/compute-budget). Jokainen niistä vie yhden
+instruktiopaikan ja 150 laskentayksikköä. Niiden jättäminen pois on turvallista:
+suoritusympäristö käyttää oletuksia, jotka ovat 200 000 CU instruktiota kohti
+(enintään 1,4 M), 64 MiB:n datakokoraja, 32 KiB:n heap ja nolla prioriteettimaksu.
+
+## V0-muoto
+
+v0 on legacy-viesti plus kaksi lisäystä: `0x80`-versioetuliitetavu ja
+instruktioiden jälkeen liitetty `address_table_lookups`-taulukko. Kaikki niitä
+edeltävä on tavu tavulta identtistä legacy-muodon kanssa.
+
+### V0-muodon siirtorakenne
+
+| Kenttä                   | Koko                          | Kuvaus                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | Allekirjoitusten määrä                            |
+| `signatures`            | `num_signatures` x 64 tavua   | Ed25519-allekirjoitukset                              |
+| `0x80`                  | 1 tavu                        | Versioetuliitetavu – viestin ensimmäinen tavu |
+| `header`                | 3 tavua                       | MessageHeader (sama kuin legacy-muodossa)                  |
+| `num_account_keys`      | compact-u16                   | Staattisten tiliavainten määrä                   |
+| `static_account_keys`   | `num_account_keys` x 32 tavua | Avaimet, jotka esiintyvät transaktiossa sellaisenaan   |
+| `recent_blockhash`      | 32 tavua                      | Voimassaoloajan määrite                              |
+| `num_instructions`      | compact-u16                   | Instruktioiden määrä                          |
+| `instructions`          | vaihteleva                      | Sama muoto kuin legacy-muodossa                           |
+| `address_table_lookups` | compact-u16 + vaihteleva        | ALT-viittaukset (katso alla)                      |
+
+Jokainen osoitehakutaulun hakumerkintä sisältää:
+
+| Kenttä              | Koko                     | Kuvaus                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32 tavua                 | ALT-tilin julkinen avain                |
+| `writable_indexes` | compact-u16 + N x 1 tavu | ALT-taulun indeksit kirjoitettaville tileille  |
+| `readonly_indexes` | compact-u16 + N x 1 tavu | ALT-taulun indeksit vain luettaville tileille |
+
+### Osoitehakutaulut
+
+ALT on ketjussa oleva tili, johon mahtuu enintään 256 julkista avainta. Viittaamalla
+ALT-tauluun transaktio voi sisällyttää lisätilejä 1 tavun indekseillä
+32 tavun julkisten avainten sijaan, mikä pienentää tilikohtaista kuormaa
+merkittävästi.
+
+Ajon aikana, ennen suorituksen alkamista, validator ratkaisee kaikki ALT-viittaukset
+täysiksi julkisiksi avaimiksi. Ratkaistut osoitteet liitetään staattisten tiliavainten
+perään, jolloin muodostuu täydellinen tiliavainluettelo. ALT-taulusta ratkaistut tilit
+noudattavat samaa järjestystä kuin staattiset tilit: kirjoitettavat haut tulevat
+ennen vain luettavia hakuja.
+
+<Note>
+  Osoitehakutaulut vaikuttavat vain siihen, miten tileihin viitataan siirrettävässä
+  transaktiossa. Suoritushetkellä suoritusympäristö ratkaisee kaikki indeksit
+  täysiksi tilien osoitteiksi. ALT-taulusta ratkaistut tilit voivat olla vain
+  kirjoitettavia tai vain luettavia (ei allekirjoittajia); ne eivät voi olla
+  allekirjoittajia.
+</Note>
+
+### Osoitehakutaulun luominen ja käyttäminen
+
+Tämä esimerkki luo hakutaulun, lisää siihen osoitteen ja käyttää taulua v0-transaktion
+kokoamiseen ja lähettämiseen.
+
+<VersionedTransactionAlt />
+
+Hakutaulusta voi ladata vain tilejä, jotka eivät ole allekirjoittajia. Maksun suorittava
+tili ja jokainen vaadittu allekirjoittaja pysyvät viestin staattisessa tililuettelossa.
+Osoitetta ei myöskään voi hakea samassa slot-yksikössä, jossa se lisättiin, joten esimerkki
+odottaa seuraavaa vahvistettua slot-yksikköä ennen v0-viestin kokoamista.
+
+### Resurssirajat v0-muodossa
+
+Ennallaan legacy-muotoon nähden: ComputeBudget-instruktiot, ja samat oletukset, kun
+ne jätetään pois.
+
+## V1-muoto
+
+v1 nostaa kokorajan 4 096 tavuun ja jäsentää viestin uudelleen **transaktioasetusten**
+ympärille: resurssirajat siirtyvät ComputeBudget-instruktioista viestin kiinteän
+sijainnin kenttiin. Tämän ansiosta verkko voi asettaa transaktion
+prioriteettijärjestykseen prioriteettimaksun perusteella yhdellä kiinteän
+siirtymän lukemisella sen sijaan, että instruktioluettelo pitäisi läpikäydä ja
+deserialisoida.
+
+### V1-muodon siirtorakenne
+
+| Kenttä                  | Koko         | Kuvaus                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1 tavu       | Versioetuliitetavu – transaktion ensimmäinen tavu                            |
+| `header`               | 3 tavua      | MessageHeader (sama kuin legacy-muodossa)                                                     |
+| `config_mask`          | 4 tavua      | `u32` LE -bittimaski, joka osoittaa, mitkä asetusarvot ovat mukana                           |
+| `recent_blockhash`     | 32 tavua     | Voimassaoloajan määrite                                                                 |
+| `num_instructions`     | 1 tavu       | Kiinteän levyinen lukumäärä, enintään 64                                                          |
+| `num_addresses`        | 1 tavu       | Kiinteän levyinen lukumäärä, enintään 64 (96 SIMD-0596:n kanssa)                                      |
+| `addresses`            | N x 32 tavua | Tilien osoitteet, kaikki suoraan viestissä – ei viittauksia hakutauluihin                         |
+| `config_values`        | 0–20 tavua   | Yksi arvo jokaista asetettua maskibittiä kohti, bittijärjestyksessä (katso alla)                               |
+| `instruction_headers`  | N x 4 tavua  | Instruktiokohtaisesti: `program_id_index` (u8), `num_accounts` (u8), `data_len` (u16 LE) |
+| `instruction_payloads` | vaihteleva     | Instruktiokohtaisesti: tili-indeksit, sitten instruction data                            |
+| `signatures`           | N x 64 tavua | Lopussa, ilman pituusetuliitettä – lukumäärä tulee otsakkeesta               |
+
+Dekooderia kirjoitettaessa kannattaa huomata kaksi rakenteellista eroa legacy- ja
+v0-muotoihin. Lukumäärät ovat kiinteän levyisiä `u8`-kenttiä compact-u16:n sijaan,
+ja instruktiot on jaettu kahteen jaksoon: ensin kaikki kiinteän kokoiset otsakkeet
+ja sitten kaikki vaihtelevan pituiset hyötykuormat, sen sijaan että jokainen instruktio
+olisi yhtenäinen.
+
+### Tilit v1-muodossa: ei osoitehakutauluja
+
+v1 poistaa ALT-tuen tarkoituksella. 64 raakaosoitetta on 2 048 tavua, ja
+[SIMD-0596](https://solana.com/upgrades/v1-account-limit):n jälkeen sallitut 96 osoitetta ovat 3 072 tavua. Molemmat
+mahtuvat mukavasti 4 096 tavun rajaan, joten jokainen osoite on suoraan viestissä
+kuten legacy-muodossa. Jos sovelluksesi käyttää hakutauluja, siirtyminen v1:een
+tarkoittaa näiden osoitteiden sisällyttämistä suoraan viestiin.
+
+### Resurssirajat v1-muodossa: transaktioasetukset
+
+Asetukset koostuvat `u32`-bittimaskista, jota seuraavat kiinteän levyiset arvot
+jokaiselle kentälle, jonka bitti on asetettu:
+
+| Bitit | Kenttä                           | Leveys | Huomautukset                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | Prioriteettimaksu                    | u64   | **Yhteensä lamports** – molemmat bitit asetetaan yhdessä |
+| 2      | Laskentayksikköraja              | u32   |                                             |
+| 3      | Ladattujen tilien datakokoraja | u32   |                                             |
+| 4      | Pyydetty heap-koko             | u32   |                                             |
+
+Tuntemattomat bitit hylätään. Koska viesti allekirjoitetaan, tunnistamattomia
+asetuskenttiä ei voi hiljaa jättää huomiotta.
+
+<Warning>
+  **Prioriteettimaksu on kokonaismäärä lamports-yksikköinä, ei hinta**
+
+  Legacy- ja v0-muodoissa prioriteettimaksu asetetaan `SetComputeUnitPrice`-kutsulla
+  **micro-lamports-arvona laskentayksikköä kohti**, ja se kerrotaan
+  laskentayksikkörajalla. v1:ssä se on **absoluuttinen kokonaismäärä lamports-yksikköinä**
+  – ei kertolaskua eikä pyöristystä. Älä siirrä CU-kohtaista laskentaa mukaan.
+  Kokonaismaksun kaava on muuten ennallaan:
+  `(signatures × lamports_per_signature) + priority_fee`.
+</Warning>
+
+#### ComputeBudget-instruktiot ovat v1:ssä tyhjiä operaatioita
+
+v1-transaktio ei hylkää ComputeBudget-instruktioita – se **ohittaa** ne
+asetusten osalta. Ne suoritetaan edelleen onnistuneina tyhjinä operaatioina,
+jotka kuluttavat 150 laskentayksikköä ja yhden 64 instruktiopaikasta, mutta eivät
+vaikuta budjettiin. Poista ne v1-transaktioita rakentaessasi äläkä etsi niitä
+v1-transaktioita lukiessasi: arvot ovat viestin asetuksissa.
+
+#### Asetuskentät on asetettava erikseen
+
+Tärkein lähettäjiin vaikuttava toiminnallinen muutos: toisin kuin legacy- ja
+v0-muodoissa, v1-transaktioissa laskentayksikköraja ja ladattujen tilien
+datakokoraja on asetettava erikseen, tai transaktio epäonnistuu.
+
+| Asettamaton kenttä               | legacy / v0                    | v1          | Oire, jos jätetty pois                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| Laskentayksikköraja        | 200 000 instruktiota kohti, enintään 1,4 M | **0 CU**    | Epäonnistuu heti, budjetti loppu                                |
+| Ladattujen tilien datakoko | 64 MiB                         | **0 tavua** | `MaxLoadedAccountsDataSizeExceeded` ensimmäisen ladatun tilin kohdalla |
+| Prioriteettimaksu              | 0                              | 0           | —                                                               |
+| Heap-koko                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+Suositeltu tapa on simuloida kerran molemmat rajat maksimiin asetettuina ja
+kirjoittaa sitten palautetut `unitsConsumed`- ja `loadedAccountsDataSize`-arvot
+takaisin asetuksiin pyöristäen datakoon ylöspäin seuraavaan 32 KiB:n sivuun
+varamarginaalin vuoksi (lohkon kustannusmalli veloittaa 32 KiB:n sivuissa, joten
+seuraavan sivurajan alapuolella oleva marginaali on ilmainen).
+
+### V1-transaktion rakentaminen
+
+v1-viesti koostetaan samalla putkella kuin legacy- tai v0-viesti. Ero on
+`setTransactionMessageConfig`: resurssirajat ovat viestin ominaisuus, joten
+instruktioluettelo sisältää vain ohjelmainstruktiot.
+
+<V1TransactionsBuild />
+
+Kit tarjoaa myös erillisen asetusmetodin jokaiselle asetuskentälle –
+`setTransactionMessagePriorityFeeLamports`,
+`setTransactionMessageComputeUnitLimit`,
+`setTransactionMessageLoadedAccountsDataSizeLimit` ja
+`setTransactionMessageHeapSize` – niiden asettamiseen yksi kerrallaan.
+
+### Rajojen mitoitus simuloimalla
+
+Älä arvaa kahta pakollista rajaa, vaan mittaa ne. Simulaatio ajetaan molemmat
+rajat nostettuina suoritusympäristön enimmäisarvoon, joten se ei voi epäonnistua
+mitattavien resurssien puutteeseen. Palautettu luku on yhden simuloidun ajon
+tarkka kustannus, joten lisää siihen marginaali ennen kuin luotat siihen.
+
+<V1TransactionsEstimate />
+
+## Valmistautuminen v1:een
+
+v1 muuttaa transaktioiden **lukemista**, ei vain niiden lähettämistä. Jokainen
+asiakas, joka kutsuu `getTransaction`- tai `getBlock`-metodia ilman käyttöönottoa,
+epäonnistuu v1-transaktioissa:
+
+- Anna parametri `maxSupportedTransactionVersion: 1` – JSON-**kokonaisluku** `1`,
+  ei merkkijono `"1"` – metodeille [`getTransaction`](/developers/docs/rpc/http/gettransaction) ja
+  [`getBlock`](/developers/docs/rpc/http/getblock). Arvon `0` antaminen epäonnistuu v1-transaktioissa
+  täsmälleen kuten parametrin jättäminen pois, joten v0-käyttöönoton aikana
+  päivitetyssä koodikannassa arvo on silti vaihdettava.
+- `getTransaction` epäonnistuu v1-transaktiossa virheeseen `-32015`, ja yksi
+  v1-transaktio saa **koko** `getBlock`-vastauksen epäonnistumaan samalla virheellä –
+  osittaista tulosta ei ole.
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe) lähettää `block: null` ja lakkaa etenemästä, joten
+  kuluttaja, joka tulkitsee sen tyhjäksi lohkoksi, jää hiljaa jälkeen
+  ensimmäisestä v1-slot-yksiköstä alkaen.
+- `getSignaturesForAddress` ei koskaan tarkasta transaktioiden sisältöä, joten
+  v1-allekirjoitukset listautuvat normaalisti.
+- Käyttöönotetut vastaukset sisältävät v1-transaktioiden viestissä
+  `transactionConfig`-objektin (legacy- ja v0-transaktioissa sitä ei ole lainkaan).
+  Putket, jotka johtavat prioriteettimaksut tai laskentarajat etsimällä
+  ComputeBudget-instruktioita, raportoivat hiljaa **nollan** jokaiselle
+  v1-transaktiolle.
+- Käytä `encoding: 'base64'` -asetusta, kun dekoodaat transaktioita asiakaspuolella,
+  sekä `sendTransaction`- ja `simulateTransaction`-kutsuissa, kun transaktiot ovat
+  yli 1 232 tavua – base58-koodaus on edelleen rajattu vanhaan kokoon.
+- Asiakaskirjastotuki edellyttää uusia versioita: `@solana/kit` 8.0+, Agave
+  4.2.x -sukupolven Rust-paketit tai web3.js v3. web3.js v1 lukee v1:tä versiosta
+  1.99.0 alkaen, mutta ei osaa rakentaa tai lähettää sitä.
+
+### V1-transaktion lukeminen
+
+Käyttöönotto tapahtuu JSON-kokonaisluvulla `1`. Palautettujen tavujen
+dekoodaus antaa version ja asetukset, joissa resurssirajat sijaitsevat –
+instruktioluettelon läpikäynti ComputeBudget-instruktioiden löytämiseksi ei tuota
+mitään.
+
+<V1TransactionsRead />
+
+Täydellisen siirto-oppaan – mukaan lukien asiakaskirjastojen tuki,
+version tunnistus suoratoistossa (Geyser/gRPC) ja simulaation toiminta – löydät
+sivulta [Transaktiomuoto v1 -päivityssivu](https://solana.com/upgrades/larger-transaction-sizes).
+Ajettavia esimerkkejä TypeScriptillä, Rustilla, Pythonilla ja Gollla on osoitteessa
+[solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1).

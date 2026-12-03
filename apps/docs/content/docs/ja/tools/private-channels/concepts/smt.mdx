@@ -1,0 +1,86 @@
+---
+title: Sparse Merkle Tree
+description:
+  Private Channels が Sparse Merkle Tree を使って出金時の二重支払いを防止する仕組み
+---
+
+<Info>
+  ユーザーや開発者が SMT を直接操作することはありません。除外証明は `operator-private-channel` サービスによって自動的に計算・送信されます。このページは、オペレーターおよびオペレーター向けツールを構築する方のためのリファレンス資料です。
+</Info>
+
+<Info>
+  このページでは、devnet にデプロイされているプログラムのソースである solana-private-channels のコミット `c9e2240` 時点の Sparse Merkle Tree の設計について説明します（[Installation](/developers/docs/tools/private-channels/quickstart/installation)を参照）。コミット `46a8e24`（2026-09-09）以降、アップストリームの `main` は代わりにオンチェーンの出金ビットマップを使用しており、`main` から生成されたクライアントには SMT パラメータや `ResetSmtRoot` は含まれません。
+</Info>
+
+## 目的
+
+Private Channels は Sparse Merkle Tree（SMT）を使用して、各出金ノンスが一度だけしか決済されないことを保証します。オペレーターが `ReleaseFunds` を呼び出す際には、2 つの証明を提供する必要があります。1 つは、現在のルートに対してノンスがまだ存在しないことを示す除外証明、もう 1 つは、呼び出し元が指定する新しいルートにノンスが存在することを示す包含証明です。両方のチェックに合格した場合にのみ、プログラムは新しいルートを保存します。これにより、以降そのノンスを再利用しようとする試みは、証明上すべて無効になります。
+
+## ツリーのパラメータ
+
+- ツリーの高さ：`16`
+- 最大リーフ数：`65,536`（2^16）
+- ハッシュ関数：SHA-256
+- 空のリーフの値：`[0u8; 32]`（32 バイトのゼロ）
+- 空でないリーフの値：`SHA256([1u8; 32])`。定数 `NON_EMPTY_LEAF_HASH` として保存されます
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## リーフの構造
+
+各出金は、ちょうど 1 つのリーフを占有します。リーフの位置は次のように決まります：
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+リーフの値が `NON_EMPTY_LEAF_HASH`（つまり `SHA256([1u8; 32])`）と等しい場合、そのリーフは空でないものとみなされます。空のリーフはすべてゼロです。
+
+## ノンスとリーフの位置
+
+`ReleaseFunds` の `transaction_nonce` は `u64` です。ツリー内での位置は `nonce % 65536` で、想定されるエポックは `nonce / 65536` です。オンチェーンのプログラムは、この計算されたエポックが `Instance.current_tree_index` と等しいことを検証し、一致しない場合は `InvalidTransactionNonceForCurrentTreeIndex` をスローします。
+
+## ツリーのローテーション
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+SMT の容量は 65,536 リーフで固定されています。オペレーターサービスは、`nonce % 65536 == 0`（ただし `nonce > 0`）かどうかを確認することでローテーションが必要なタイミングを検出します。この境界は新しいエポックの開始を示します。その時点で、`operator-private-channel` は次の `ReleaseFunds` を送信する前に `ResetSmtRoot` を呼び出します：
+
+- `Instance.current_tree_index` がインクリメントされます
+- 出金ルートが空のツリーにリセットされます
+- 前のツリーのエポックのノンスは無効になります
+
+オペレーターサービスは、各 `ReleaseFunds` 呼び出しの前に、ローカルの SMT ルートがオンチェーンの `Instance.withdrawal_transactions_root` と一致することも検証します。一致しない場合は、無効な可能性のある証明を送信するのではなく、安全のためシャットダウンします。
+
+ツリーのローテーションは、オンチェーンに保存される `Instance.current_tree_index: u64` によって追跡されます。
+
+## ReleaseFunds での検証
+
+`ReleaseFunds` の `sibling_proofs` 引数は、ちょうど `[u8; 512]` です。これは、ツリーの高さ 16 に対応する、32 バイトのシブリングハッシュ 16 個分です。
+
+オンチェーンの検証プロセスでは、2 つの個別のチェックが順番に実行されます：
+
+1. `verify_smt_exclusion_proof` は、現在の `Instance.withdrawal_transactions_root` に対して、ノンスのリーフが現在空であることを証明します
+2. `verify_smt_inclusion_proof` は、呼び出し元が指定した `new_withdrawal_root` 引数に、ノンスのリーフが存在することを証明します
+3. 両方のチェックに合格した場合にのみ、プログラムは `new_withdrawal_root` を新しい `Instance.withdrawal_transactions_root` として保存し、トークンを解放します
+
+いずれかのチェックに失敗すると `InvalidSmtProof` がスローされます。手順 3 のルートの更新は、各 `ReleaseFunds` 呼び出しとアトミックに行われます。

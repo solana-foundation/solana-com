@@ -1,0 +1,105 @@
+---
+title: Các phương pháp hay nhất cho môi trường production
+description:
+  Vận hành các backend ký của Keychain một cách an toàn trong môi trường production, bao gồm phân tách trách nhiệm, xoay vòng khóa, truy cập đặc quyền tối thiểu, tính khả dụng, bảo mật đường truyền, giám sát và kiểm toán.
+related:
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
+---
+
+Keychain trừu tượng hóa backend ký, nhưng việc vận hành một trình ký trong môi trường production
+vẫn là trách nhiệm của đơn vị vận hành. Các phương pháp này áp dụng cho mọi backend;
+xem [Chọn backend](/developers/docs/tools/keychain/choosing-a-backend) để
+lựa chọn backend phù hợp.
+
+## Tách biệt trình ký hot và cold
+
+Hãy dùng một trình ký vận hành ("hot") có số dư thấp cho các giao dịch tự động,
+thường xuyên, và một trình ký ("cold") riêng có giá trị cao cho các khoản chuyển tiền kho quỹ.
+Hãy dùng dịch vụ lưu ký MPC hoặc HSM trên đám mây để bảo vệ trình ký cold, và yêu cầu các
+chính sách phê duyệt trước khi nó ký. Vì giao diện hoàn toàn giống nhau, mỗi vai trò có thể dùng
+một backend khác nhau mà không cần thay đổi các vị trí gọi.
+
+## Xoay vòng khóa một cách có chủ đích
+
+Với tài khoản keypair, địa chỉ chính là khóa công khai, nên việc xoay vòng khóa
+sẽ tạo ra một địa chỉ mới. Hãy lập kế hoạch xoay vòng như một cuộc di chuyển: cấp phát khóa mới, gán lại các
+quyền hạn liên quan (hoặc chuyển tiền) sang địa chỉ mới, rồi ngừng sử dụng khóa
+cũ. Hãy dùng các khóa riêng biệt cho từng môi trường để khóa devnet không bao giờ bị dùng lại trên
+mainnet.
+
+## Cấp quyền truy cập đặc quyền tối thiểu
+
+Giới hạn thông tin xác thực của từng backend ở mức tối thiểu cần thiết để ký. Với AWS KMS,
+đó là `kms:Sign`, `kms:DescribeKey` và `kms:GetPublicKey` trên khóa cụ thể
+(bước kiểm tra tính khả dụng dùng hai quyền sau); ưu tiên vai trò IAM thay vì
+thông tin xác thực tĩnh. Áp dụng nguyên tắc tương tự cho chính sách Vault và khóa API của
+ví được quản lý.
+
+## Lập kế hoạch cho tính khả dụng
+
+Các backend từ xa phụ thuộc vào một dịch vụ mạng. Hãy kiểm tra tính khả dụng trước khi tin cậy
+vào một trình ký (`isAvailable()` trong TypeScript, `is_available()` trong Rust và
+Python, và `IsAvailable(ctx)` trong Go), thử lại các lỗi của backend chỉ ký bằng backoff,
+và xác định một phương án dự phòng khi xảy ra sự cố ngừng hoạt động. Không nên thử lại một cách mù quáng với backend
+phát sóng giao dịch (Crossmint, chế độ tự động gốc của Fordefi): xem
+[Xử lý các lần phát sóng chưa được xác nhận](#handle-unconfirmed-broadcasts).
+
+## Xử lý các lần phát sóng chưa được xác nhận
+
+Crossmint và chế độ tự động gốc của Fordefi ký và phát sóng giao dịch ở phía máy chủ, nên một
+lệnh gọi thất bại không có nghĩa là không có gì được ghi nhận. Khi nhà cung cấp có thể đã chấp nhận
+giao dịch, Keychain báo `BROADCAST_UNCONFIRMED`
+(`SignerError::BroadcastUnconfirmed` trong Rust). Lỗi này mang theo id giao dịch của nhà cung cấp
+khi yêu cầu tạo đã được chấp nhận, và luôn mang theo khóa idempotency
+mà yêu cầu tạo đã được gửi đi, được suy ra từ thông điệp.
+
+- Hãy đối soát với nhà cung cấp bằng id giao dịch trước khi làm bất kỳ việc gì
+  khác.
+- Gửi lại giao dịch giống hệt từng byte là an toàn: khóa idempotency
+  sẽ loại bỏ trùng lặp.
+- Dựng lại giao dịch (ví dụ với blockhash mới) sẽ tạo ra một khóa mới
+  và do đó là một lần chuyển mới.
+
+## Bảo vệ bí mật và đường truyền
+
+- Các backend từ xa bắt buộc dùng HTTPS cho các URL gốc đã cấu hình, từ chối chuyển hướng và
+  áp dụng thời gian chờ yêu cầu mặc định. Vault cũng không ngoại lệ: mọi ngôn ngữ đều mặc định từ chối
+  địa chỉ HTTP thuần, kể cả `vault server -dev` loopback. Để
+  phát triển cục bộ, hãy chạy `vault server -dev-tls` và tin cậy chứng chỉ CA mà nó
+  in ra dưới dạng `VAULT_CACERT`. Chỉ Rust và Go mới có thể chọn dùng HTTP thuần:
+  - Rust: dựng trình ký bằng `VaultSigner::with_client_builder`. Nó giữ
+    chính sách không chuyển hướng và để phần TLS cho builder mà bạn truyền vào.
+  - Go: đặt `HTTPClient` trong `vault.Config`. Client do bạn cung cấp sẽ bỏ qua các bước kiểm tra HTTPS
+    và chuyển hướng, vì vậy hãy từ chối chuyển hướng trong `CheckRedirect` của nó.
+  - TypeScript và Python không có tùy chọn HTTP thuần. Hãy dùng `vault server -dev-tls`.
+- Hãy cung cấp khóa API, token và thông tin xác thực từ trình quản lý bí mật hoặc biến
+  môi trường. Tuyệt đối không viết cứng chúng trong mã hay commit lên hệ thống quản lý mã nguồn.
+- Keychain làm sạch các phản hồi lỗi để tránh làm lộ bí mật vào nhật ký; hãy giữ cho
+  nhật ký của riêng bạn không chứa thông tin xác thực thô và dữ liệu khóa.
+
+## Giám sát và kiểm toán việc ký
+
+Theo dõi tỷ lệ ký thành công, độ trễ và số lần thất bại, đồng thời cảnh báo khi có đột biến.
+Xem các chỉ số trong
+[Mức độ sẵn sàng cho production](/developers/docs/tools/security#monitoring).
+Hãy bật nhật ký kiểm toán phía nhà cung cấp (KMS, Vault hoặc đơn vị lưu ký) và đối soát chúng
+với các giao dịch mà ứng dụng của bạn gửi đi.
+
+## Hiểu rõ những gì Keychain kiểm tra
+
+- Keychain xác thực chặng ký, chứ không phải giao dịch của bạn: không có
+  mô phỏng, không kiểm tra nội dung giao dịch và không có công cụ chính sách. Hãy thực thi những điều đó
+  trong ứng dụng của bạn hoặc trong các kiểm soát chính sách của nhà cung cấp.
+- Chế độ thủ công gốc của Fordefi sẽ viết lại giao dịch (blockhash, các chỉ thị phí Compute Budget)
+  trước khi ký. Hãy tiếp tục từ giao dịch mà nó trả về,
+  không phải giao dịch bạn đã gửi, và chạy nó trước mọi trình ký khác.
+- Rust xóa sạch (zeroize) các bộ đệm khóa trung gian; Python và Go thì không thể. Với backend Memory
+  trong các ngôn ngữ đó, hãy coi toàn bộ bộ nhớ của tiến trình là nhạy cảm.
+- Với Ledger, màn hình thiết bị là mô tả duy nhất đáng tin cậy về những gì đang
+  được ký. Không bật tính năng `unsafe-debug` hay ghi nhật ký `TRACE` cho
+  `solana_remote_wallet` trong môi trường production, vì cả hai đều ghi lại chi tiết thiết bị và giao dịch.
+
+Xem
+[mô hình bảo mật](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)
+để có cái nhìn đầy đủ.

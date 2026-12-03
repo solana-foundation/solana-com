@@ -1,0 +1,219 @@
+---
+title: Nạp tài sản cho các vế giao dịch
+sidebarTitle: "Nạp tài sản cho các vế"
+description:
+  Xác minh các điều khoản đã lưu của một giao dịch DvP, rồi nạp tài sản cho một vế bằng lệnh TransferChecked thông thường vào tài khoản escrow của vế đó.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/create-a-trade
+related:
+  - /developers/docs/defi/dvp-program/settle-the-trade
+  - /developers/docs/defi/dvp-program/unwind-a-trade
+"og:title": Fund a DvP Trade on Solana
+"twitter:title": Fund a DvP Trade on Solana
+---
+
+Việc nạp tài sản chỉ là một lệnh `TransferChecked` thông thường vào escrow của vế giao dịch, nên bất kỳ ví hoặc hệ thống lưu ký nào có thể gửi lệnh chuyển token đều có thể nạp cho một vế. Chỉ bước đọc hồ sơ giao dịch trước khi nạp mới cần đến client DvP. Chương trình chỉ kiểm tra số dư escrow tại thời điểm thanh toán; không có gì kiểm tra lệnh chuyển khi nó được ghi nhận, vì vậy mỗi bên cần đọc hồ sơ giao dịch trước khi chuyển.
+
+Trang này tiếp nối phần
+[tạo giao dịch](/developers/docs/defi/dvp-program/create-a-trade); client và các signer
+được giữ nguyên.
+
+## Xác minh các điều khoản
+
+Việc tạo hồ sơ không cần cấp quyền, và địa chỉ escrow chỉ được dẫn xuất từ hồ sơ và mint, không bao giờ từ các điều khoản. Do đó, một lệnh chuyển vào escrow có thể được ghi nhận theo những điều khoản mà bạn chưa từng đồng ý, bao gồm cả các đích thanh toán chuyển hướng số tiền thu được của đối tác của bạn sang một địa chỉ thứ ba. Trước khi nạp, hãy đọc tài khoản `SwapDvp` và đối chiếu với giao dịch đã thỏa thuận.
+
+`verifySwapDvp` trong TypeScript và `verify::decode_swap_dvp_account` trong Rust xác nhận rằng tài khoản thuộc sở hữu của chương trình DvP, có kích thước đúng 458 byte và nằm tại địa chỉ được dẫn xuất từ chính các trường của nó (`fetchSwapDvpChecked` chỉ thực hiện hai kiểm tra đầu). Các hàm đọc thuần `fetchSwapDvp` và `decodeSwapDvp` không thực hiện kiểm tra nào trong số này. Việc kiểm tra các bên, số lượng, thời gian và đích đến do bên gọi thực hiện, đối chiếu với giao dịch đã thỏa thuận.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { unwrapOption } from "@solana/kit";
+    import { verifySwapDvp } from "./dvp";
+
+    const trade = await verifySwapDvp(client.rpc, swapDvp);
+    const t = trade.data;
+
+    const expectedAmountA = 1_000_000_000n;
+    const expectedAmountB = 998_500_000n;
+    const expectedEarliestSettlement: bigint | null = null; // as agreed
+    const expectedExpiry = agreedExpiry; // as agreed, unix seconds
+
+    if (
+      t.userA !== userA ||
+      t.userB !== userB ||
+      t.mintA !== mintA ||
+      t.mintB !== mintB ||
+      t.settlementAuthority !== settlementAuthority ||
+      t.tokenProgramA !== tokenProgramA ||
+      t.tokenProgramB !== tokenProgramB ||
+      t.amountA !== expectedAmountA ||
+      t.amountB !== expectedAmountB ||
+      unwrapOption(t.earliestSettlementTimestamp) !== expectedEarliestSettlement ||
+      t.expiryTimestamp !== expectedExpiry ||
+      t.userASettlementDestination !== userA ||
+      t.userBSettlementDestination !== userB
+    ) {
+      throw new Error("Stored terms do not match the agreed trade; do not fund");
+    }
+
+    if (t.expiryTimestamp <= BigInt(Math.floor(Date.now() / 1000)) + 60n) {
+      throw new Error("Trade expires too soon to fund safely");
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::verify::decode_swap_dvp_account;
+    use solana_client::rpc_client::RpcClient;
+    use solana_commitment_config::CommitmentConfig;
+
+    // Read at confirmed: a record created moments ago is not visible at finalized yet.
+    let rpc = RpcClient::new_with_commitment(
+        "https://api.devnet.solana.com".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+    let account = rpc.get_account(&swap_dvp)?;
+    let trade = decode_swap_dvp_account(&swap_dvp, &account)?;
+
+    let expected_amount_a: u64 = 1_000_000_000;
+    let expected_amount_b: u64 = 998_500_000;
+    let expected_earliest_settlement: Option<i64> = None; // as agreed
+    let expected_expiry: i64 = agreed_expiry; // as agreed, unix seconds
+
+    if trade.user_a != user_a
+        || trade.user_b != user_b
+        || trade.mint_a != mint_a
+        || trade.mint_b != mint_b
+        || trade.settlement_authority != settlement_authority
+        || trade.token_program_a != token_program_a
+        || trade.token_program_b != token_program_b
+        || trade.amount_a != expected_amount_a
+        || trade.amount_b != expected_amount_b
+        || trade.earliest_settlement_timestamp != expected_earliest_settlement
+        || trade.expiry_timestamp != expected_expiry
+        || trade.user_a_settlement_destination != user_a
+        || trade.user_b_settlement_destination != user_b
+    {
+        return Err("stored terms do not match the agreed trade; do not fund".into());
+    }
+
+    let now_seconds: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    if trade.expiry_timestamp <= now_seconds + 60 {
+        return Err("trade expires too soon to fund safely".into());
+    }
+    ```
+
+  </Tab>
+</Tabs>
+
+Nếu bạn tự tạo hồ sơ, các giá trị kỳ vọng chính là những giá trị bạn đã gửi tại phần [tạo giao dịch](/developers/docs/defi/dvp-program/create-a-trade), bao gồm `agreedExpiry` (`agreed_expiry` trong Rust), và lần đọc này xác nhận hồ sơ đã được ghi nhận đúng như đã gửi. Nếu hồ sơ do đối tác hoặc bên có thẩm quyền thanh toán tạo, hãy đặt mọi giá trị kỳ vọng, bao gồm thời điểm hết hạn tính bằng giây unix, theo các điều khoản bạn đã thỏa thuận ngoài sổ cái.
+
+## Chuyển vào escrow
+
+Hãy nạp cho vế giao dịch đúng bằng số lượng đã thỏa thuận. Chương trình giới hạn việc thanh toán ở mức `amount_x` và trả phần dư về cho bên của vế đó, nên phần dư không bị mất, nhưng nó phát sinh thêm một lệnh chuyển nữa khi thanh toán và có thể thất bại với một số transfer hook (xem phần ghi chú bên dưới).
+
+Hãy dùng `TransferChecked`, không dùng `Transfer` không kiểm tra. Các mint Token-2022 có extension phụ thuộc vào mint account, chẳng hạn Pausable, sẽ từ chối lệnh chuyển không cung cấp tài khoản này, và mint có transfer hook cần các tài khoản của hook được phân giải và đính kèm giống như với bất kỳ lệnh chuyển nào khác của token đó.
+
+<Tabs>
+  <Tab title="TypeScript">
+    Bên giữ vế tài sản, ký bằng `userASigner`, nạp cho escrow A:
+
+    ```ts
+    import {
+      findAssociatedTokenPda,
+      getTransferCheckedInstruction,
+    } from "@solana-program/token-2022";
+
+    const [userAAtaA] = await findAssociatedTokenPda({
+      mint: mintA,
+      owner: userA,
+      tokenProgram: tokenProgramA,
+    });
+    const [userBAtaB] = await findAssociatedTokenPda({
+      mint: mintB,
+      owner: userB,
+      tokenProgram: tokenProgramB,
+    });
+
+    const fundAssetLeg = getTransferCheckedInstruction({
+      source: userAAtaA,
+      mint: mintA,
+      destination: escrowA,
+      authority: userASigner,
+      amount: t.amountA,
+      decimals: 6,
+    }, { programAddress: tokenProgramA });
+
+    await client.sendTransaction([fundAssetLeg]);
+    ```
+
+    Bên giữ vế tiền mặt thực hiện tương tự cho escrow B với `userBAtaB`, `mintB`,
+    `userBSigner`, `t.amountB` và `{ programAddress: tokenProgramB }`.
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use spl_associated_token_account_client::address::get_associated_token_address_with_program_id;
+    use spl_token_2022_interface::instruction::transfer_checked;
+
+    let user_a_ata_a =
+        get_associated_token_address_with_program_id(&user_a, &mint_a, &token_program_a);
+
+    let fund_asset_leg = transfer_checked(
+        &token_program_a,
+        &user_a_ata_a,
+        &mint_a,
+        &escrow_a,
+        &user_a,
+        &[],
+        trade.amount_a,
+        6,
+    )?;
+    ```
+
+    Bên giữ vế tiền mặt tạo lệnh tương tự cho escrow B với `mint_b`,
+    `user_b` và `trade.amount_b`.
+
+  </Tab>
+</Tabs>
+
+Một lệnh chuyển nạp tài sản được thấy ở mức [`processed`](/developers/docs/rpc#configuring-state-commitment)
+vẫn có thể bị loại bỏ nếu block chứa nó bị bỏ qua. Chương trình đọc số dư escrow onchain khi thanh toán, nên lệnh Settle được gửi khi lệnh chuyển nạp chưa được ghi nhận sẽ thất bại
+với lỗi `LegNotFunded` và không có gì được di chuyển; cái giá phải trả là một lệnh Settle thất bại và phải thử lại.
+Chỉ coi một vế là đã được nạp khi lệnh chuyển của nó ở mức `finalized`.
+
+## Ghi chú
+
+- **Các vế dùng wrapped SOL.** Chương trình đọc số dư của escrow native sau khi
+  đồng bộ nó, nên các lamport được gửi vào escrow wrapped-SOL bằng lệnh chuyển của system đều được
+  tính. Tuyệt đối không gửi SOL vào escrow của bất kỳ mint nào khác: chương trình không thể
+  hoàn trả, và số đó sẽ thuộc về người đóng tài khoản.
+- **Mint bị hạn chế.** Với mint có Default Account State là frozen, escrow được
+  tạo ở trạng thái bị đóng băng và lệnh chuyển sẽ thất bại cho đến khi bên phát hành mở băng hoặc chấp thuận nó.
+  [Phần tổng quan](/developers/docs/defi/dvp-program#mint-configuration-constraints) mô tả
+  sự tương tác với Token ACL.
+- **Transfer hook.** Hãy nạp cho các escrow có hook đúng bằng số lượng đã thỏa thuận. Nếu
+  phần dư buộc phải hoàn trả khi thanh toán, khoản hoàn trả sẽ dùng lại các tài khoản hook của vế đó
+  với đích đến và số lượng khác, điều mà một số hook sẽ từ chối. Cách
+  khắc phục là Reclaim, nạp lại đúng số lượng, rồi thanh toán lại.
+- **Nạp sau thời điểm hết hạn.** Không có gì ngăn một lệnh chuyển sau `expiry_timestamp`. Lệnh vẫn
+  được ghi nhận, nhưng không thể thanh toán nữa, và bên của vế đó thu hồi bằng
+  Reclaim khi giao dịch còn mở hoặc Recover sau khi giao dịch đã đóng. Xem
+  [hoàn tác giao dịch](/developers/docs/defi/dvp-program/unwind-a-trade).
+- **Ai nạp trước.** Chương trình không sắp xếp thứ tự hai vế. Thứ tự do
+  các bên tự quyết định; mỗi bên có thể thu hồi vế của mình bất cứ lúc nào
+  trước khi thanh toán, trừ khi một mint authority (đóng băng, tạm dừng hoặc transfer hook)
+  chặn escrow.
+
+## Các bước tiếp theo
+
+- [Thanh toán giao dịch](/developers/docs/defi/dvp-program/settle-the-trade): bên có thẩm quyền thanh toán
+  hoán đổi cả hai vế trong một giao dịch
+- [Hoàn tác giao dịch](/developers/docs/defi/dvp-program/unwind-a-trade): thu hồi vế đã được nạp
+  khi giao dịch không được thanh toán

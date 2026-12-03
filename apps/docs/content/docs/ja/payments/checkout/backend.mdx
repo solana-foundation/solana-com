@@ -1,0 +1,188 @@
+---
+title: "バックエンドで支払いを確認する"
+sidebarTitle: "バックエンドで確認する"
+description: "ネットワーク上で支払いをサーバーが照会し、金額、受取人、注文リファレンスを確認してから、注文を発送します。"
+---
+
+import Stepper from "/snippets/paths/en/checkout/stepper-3.mdx";
+import RpcConcept from "/snippets/concepts/en/rpc.mdx";
+import CommitmentConcept from "/snippets/concepts/en/commitment.mdx";
+import ConfigExample from "/snippets/examples/paths/payments/checkout/config.mdx";
+import PayExample from "/snippets/examples/paths/payments/checkout/pay.mdx";
+import VerifyExample from "/snippets/examples/paths/payments/checkout/verify.mdx";
+import OrdersExample from "/snippets/examples/paths/payments/checkout/orders.mdx";
+import RouteExample from "/snippets/examples/paths/payments/checkout/route.mdx";
+import RunExample from "/snippets/examples/paths/payments/checkout/run.mdx";
+
+<Stepper />
+
+ブラウザーでのチェックアウトからは署名が得られます。サーバーはそのトランザクションを取得し、この注文に対して正しい金額のUSDCが支払われていることを確認してから、注文を支払い済みにします。このステップでは、そのサーバーを構築し、ローカルのテストネットワークまたはdevnetに対して実行します。
+
+## 1. プロジェクトを作成する
+
+Node.js 20.18以降が必要です。プロジェクトフォルダー`solana-payments`を作成し、その中に`checkout`フォルダーを作成します。このチュートリアルのファイルはすべて`checkout/`に置き、コマンドはすべて`solana-payments`から実行します。(「エンドポイントにペイウォールを設ける」チュートリアルでは、その隣に`paywall-api/`フォルダーを追加します。)
+
+```bash Terminal
+mkdir -p solana-payments/checkout && cd solana-payments
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token
+npm install --save-dev tsx
+```
+
+`"type": "module"`により、スクリプトでトップレベルの`await`を使えます。`tsx`はTypeScriptファイルを直接実行します。サンプルは`@solana/kit` 8.4と`@solana-program/token` 0.17でテストされています。
+
+サーバーはRPC経由でネットワークを読み取ります:
+
+<RpcConcept />
+
+コードはネットワーク設定を環境変数から読み取り、デフォルトではdevnetを使用します。`checkout/config.ts`として保存します:
+
+<ConfigExample />
+
+前のステップの支払いコードを`checkout/pay.ts`として保存します:
+
+<PayExample />
+
+## 2. 支払いを検証する
+
+署名と注文を受け取ったら、トランザクションを取得して次の3点を確認します。成功していること、注文のリファレンスが含まれていること、そしてストアのUSDC残高が注文金額ちょうど分だけ増えていることです。残高はUSDCミントについてのみ読み取るため、他のトークンでの支払いは対象外になります。`checkout/verify-payment.ts`として保存します:
+
+<VerifyExample />
+
+このチェックでは、`confirmed`コミットメントでトランザクションを要求します:
+
+<CommitmentConcept />
+
+## 3. 確認エンドポイントを追加する
+
+エンドポイントは注文を照会するため、注文を保管する場所が必要です。このインメモリストアはデータベースの代わりです。`checkout/orders.ts`として保存します:
+
+<OrdersExample />
+
+本番環境では、`markPaidOnce`を、署名と各注文の支払い済み署名に一意制約を持たせた単一のデータベーストランザクションにして、同時に届いた2つのリクエストが両方とも成功することがないようにします。
+
+エンドポイントは注文に対する`{ "signature": "…" }`を受け取り、`verifyPayment`を実行して、注文を支払い済みにします。すでに使用された署名は拒否されるため、1回の支払いで2件の注文を支払うことはできません。Node.js版は`checkout/server.ts`として保存します。フレームワークを使わないので、このハンドラーはExpress、Fastify、Honoにそのまま移植できます。Next.jsタブは同じハンドラーをApp Routerのルートとして書いたものです。`app/api/orders/[orderId]/confirm/route.ts`に保存し、importを自分の`config`、`orders`、`verify-payment`ファイルに向けてください。
+
+<RouteExample />
+
+<Note>
+  `verifyPayment`では`reference`は任意ですが、必ず付けてください。トランザクションは公開されているため、これがないと、ストアへの支払いを見た人なら誰でも、同じ金額の自分の注文にその署名を送信できてしまいます。チェックアウト側でリファレンスを付けられない場合は、誰が支払ったかも確認してください。たとえば、署名者が顧客のウォレットであることを確認します。
+</Note>
+
+出力には、エンドポイントが処理すべき3つのケースが示されています:
+
+- 正しい金額の支払いが確認された場合は**200**。
+- 同じ署名が再送された場合は**402 `already used`**。
+- 2 USDCの注文が1 USDCで支払われた場合は**402 `amount mismatch`**。
+
+## 4. チェックアウトから呼び出す
+
+顧客の支払いは`payStore`で構築します。これにより、このエンドポイントが必要とする注文のリファレンスが付与されます。
+
+1. 顧客がチェックアウトしたら、サーバーで新しいリファレンス(`(await generateKeyPairSigner()).address`)を付けて注文を作成し、注文の`storeOwner`、`amount`、`reference`をブラウザーに送ります。
+2. ブラウザーで`payStore(customer, order)`を呼び出します。`customer`はウォレットの`TransactionSigner`です(たとえば[`@solana/react`](/developers/docs/clients/official/javascript)の`useWalletAccountTransactionSigner`から取得できます)。支払いが確認されると、トランザクション署名で解決されます。
+3. その署名を、`{ "signature": "…" }`というJSONボディで`/api/orders/<order-id>/confirm`に`POST`します。
+
+レスポンスが`200`かつ`"paid": true`の場合にのみ確認ページを表示します。それ以外のレスポンスは未払いとして扱い、顧客に再試行してもらいます。
+
+<Warning>
+  ステップ2のQRコードコンポーネントはブラウザー内で独自のリファレンスを生成するため、その支払いに対して`verifyPayment`は`reference not found`を返し、エンドポイントは`402`を返します。QRコードでの支払いを確認するには、`encodeURL`と`watchReference`にサーバー側の注文の`reference`を渡し、`watchReference`が返す署名をPOSTしてください。
+</Warning>
+
+## 5. ローカルで実行する
+
+これで`checkout/`に5つのファイルがそろいました。`config.ts`、`pay.ts`、`verify-payment.ts`、`orders.ts`、`server.ts`です。このスクリプトは両方の役割を担います。ポート3000でサーバーを起動し、ストアのウォレットとそのUSDCアカウントを作成し、1 USDCの注文`order-1001`を作成し、顧客として`payStore`で支払い、その署名を確認エンドポイントに2回POSTします。`checkout/run.ts`として保存します:
+
+<RunExample />
+
+スクリプトは、キーファイルを使って顧客として支払います。使用するのは`CUSTOMER_KEYPAIR`で指定したファイル、またはSolana CLIのデフォルトである`~/.config/solana/id.json`です。まだない場合は、これを`solana-payments`内に`keygen.ts`として保存します。同じ形式で新しいキーファイルを書き出し、そのアドレスを表示します:
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath = join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+キーファイルは秘密鍵です。バージョン管理には含めないでください。
+
+顧客には、手数料用のSOLと、コードが使用するのと同じUSDCミントのUSDCが少なくとも1 USDC必要です。ネットワークを選択してください:
+
+<Tabs>
+<Tab title="Local (Surfpool)">
+
+1. [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)をインストールし、devnetからアカウントをコピーするローカルネットワークを起動します。これにより、コードが使用するdevnetのUSDCミントがローカルにも存在するようになります。起動時に`~/.config/solana/id.json`へSOLがエアドロップされます(先にキーファイルを作成してください):
+
+   ```bash Terminal
+   surfpool start --network devnet
+   ```
+
+2. 別のターミナルで`solana-payments`内から、Surfpoolの[`surfnet_setTokenAccount`](/developers/docs/tools/surfpool/rpc/cheatcodes)チートコードを使って、顧客に10テストUSDCを付与します。`<customer address>`をキーファイルのアドレスに置き換えてください:
+
+   ```bash Terminal
+   curl http://127.0.0.1:8899 -s -X POST -H "Content-Type: application/json" -d '
+     {"jsonrpc": "2.0", "id": 1, "method": "surfnet_setTokenAccount",
+      "params": ["<customer address>", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+                 {"amount": 10000000, "state": "initialized"},
+                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"]}'
+   ```
+
+3. コードをSurfpoolに向けます:
+
+   ```bash Terminal
+   export RPC_URL=http://127.0.0.1:8899
+   export RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+   ```
+
+</Tab>
+<Tab title="Devnet">
+
+`RPC_URL`と`RPC_SUBSCRIPTIONS_URL`は未設定のままにします。顧客のアドレスを[Solana Faucet](https://faucet.solana.com/)に貼り付けてdevnet用のSOLを入手し、[CircleのFaucet](https://faucet.circle.com/)では**Solana Devnet**を選択して貼り付け、devnet用のUSDCを入手します。
+
+</Tab>
+</Tabs>
+
+次にスクリプトを実行します:
+
+```bash Terminal
+npx tsx checkout/run.ts
+```
+
+スクリプトの下に示した出力が得られるはずです(アドレスと署名はご自身のものになります)。支払いには`"paid": true`付きの`200`、同じ署名を再送した場合は`already used`付きの`402`が返ります。実行のたびに新しいストアウォレットが作成されるため、顧客のUSDCが続く限り何度でも実行できます。
+
+<Note>
+  ポート3000がすでに使用されていますか?実行時に別のポートを指定してください。例: `PORT=3001 npx tsx checkout/run.ts`。
+</Note>
+
+### 代わりにテストを実行する
+
+このページのコードとそのテストは、docsリポジトリの`packages/docs-examples/paths/payments/checkout`にあります。テストは独自のSurfpoolネットワークを起動してテスト用の顧客に資金を入れるため、Surfpool CLI、キー、SOL、USDCは不要です。また、`verifyPayment`が誤った金額、ミント、受取人、リファレンスを拒否することも確認します:
+
+```bash Terminal
+git clone https://github.com/solana-foundation/solana-com.git
+cd solana-com
+corepack enable
+pnpm install
+pnpm --filter @workspace/docs-examples exec vitest run paths/payments/checkout
+```
+
+<Note>
+  完全なサンプルは[`packages/docs-examples/paths/payments/checkout`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/payments/checkout)にあります。
+</Note>

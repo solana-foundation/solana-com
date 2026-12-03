@@ -1,0 +1,252 @@
+---
+title: إنشاء صفقة
+sidebarTitle: "إنشاء صفقة"
+description:
+  إعداد عملاء برنامج DvP، واشتقاق سجل الصفقة وحسابَي الضمان الخاصين بها، وتسجيل شروط صفقة باستخدام CreateDvp.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program
+related:
+  - /developers/docs/defi/dvp-program/fund-the-legs
+"og:title": Create a DvP Trade on Solana
+"twitter:title": Create a DvP Trade on Solana
+---
+
+يسجل `CreateDvp` شروط صفقة وينشئ حسابَي الضمان اللذين سيمولهما الطرفان. ولا ينقل أي رموز. يمكن لأي شخص إرساله، لذا قد يأتي السجل من طرف مقابل، أو من مشغّل سلطة التسوية، أو من طرف ثالث، ويتحقق كل مشارك آخر من الشروط المخزنة قبل التصرف بناءً عليها (انظر [تمويل جانبي الصفقة](/developers/docs/defi/dvp-program/fund-the-legs)).
+
+تستخدم المقتطفات العميل المُولَّد مباشرةً، مع عناوين نائبة، بحيث تكون الحسابات والموقّعون المعنيون واضحين. وهي تستهدف شبكة devnet، حيث يكون البرنامج منشورًا على العنوان نفسه كما في mainnet.
+
+## التثبيت
+
+لم تُنشر أي حزمة لعملاء DvP حتى 2 أكتوبر 2026. فكلاهما يُولَّدان من IDL الخاص بالبرنامج في المستودع ويُستخدمان من المصدر. يحتوي المستودع على ملف قفل pnpm، لذا تستخدم خطوات البناء فيه pnpm.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```bash
+    git clone https://github.com/solana-foundation/dvp.git
+    cd dvp && git checkout df9919ed02c25a93620e7f6820107c9050ce3b92
+    pnpm install && pnpm generate-clients && pnpm build
+    # The client is clients/typescript/src; copy or link it into your project as ./dvp
+    # The client uses ESM re-exports: set "type": "module" in your package.json
+    # Then, in your project:
+    npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token-2022 @solana-program/memo
+    ```
+  </Tab>
+
+  <Tab title="Rust">
+    ```bash
+    git clone https://github.com/solana-foundation/dvp.git
+    cd dvp && git checkout df9919ed02c25a93620e7f6820107c9050ce3b92
+    pnpm install && pnpm generate-clients
+    # The client is clients/rust; add it to your Cargo.toml as a path dependency
+    ```
+
+    ```toml
+    [dependencies]
+    dvp-swap-program-client = { path = "<clone>/clients/rust", features = ["fetch"] }
+    solana-pubkey = { version = "2.2", features = ["curve25519"] }
+    solana-instruction = "2.2"
+    solana-client = "2.2"
+    solana-commitment-config = "2.2"
+    spl-token-2022-interface = "1"
+    spl-associated-token-account-client = "2"
+    rand = "0.8"
+    ```
+
+  </Tab>
+</Tabs>
+
+كُتبت هذه الصفحات استنادًا إلى commit `df9919e`، باستخدام `@solana/kit` 8 في TypeScript وcrates `solana-*` بإصدار 2.x في Rust.
+
+تتواصل المقتطفات في كل صفحة خطوة من حيث انتهت الصفحات السابقة: تستخدم كل صفحة العميل والموقّعين والعناوين المحددة في الصفحات السابقة. `payerSigner`، و`userASigner`، و`userBSigner`، و`authoritySigner` هي `TransactionSigner`s لدافع rent، والطرفين، وسلطة التسوية، مثلًا من `createKeyPairSignerFromBytes`. تبني مقتطفات Rust التعليمات وتترك التوقيع والإرسال للمتصل.
+
+## اشتقاق العناوين
+
+سجل الصفقة هو Program Derived Address مشتق من سلطة التسوية، والطرفين، وعمليتَي mint، وقيمة nonce. وكل حساب ضمان هو associated token account الخاص بالسجل لإحدى عمليتَي mint. ولا يحتاج أي من الاشتقاقين إلى الوصول إلى الشبكة.
+
+استخدم قيمة nonce عشوائية بطول 64 بت لكل صفقة. وبما أن الإنشاء لا يحتاج إلى إذن، فإن قيمة nonce القابلة للتنبؤ تتيح لطرف ثالث شَغل العنوان الذي كانت الصفقة ستستخدمه. مرّر قيمة nonce والمبالغ بصيغة `bigint` في TypeScript؛ فالعميل المُولَّد يرفض `number`.
+
+استبدل كل عنصر نائب `..._HERE` بعنوان حقيقي قبل التشغيل. تتحقق `address()` من base58 وتطرح خطأ عند وجود عنصر نائب، ويفشل `pubkey!` في التجميع.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from "@solana/kit";
+    import { solanaRpc } from "@solana/kit-plugin-rpc";
+    import { signer } from "@solana/kit-plugin-signer";
+    import { TOKEN_2022_PROGRAM_ADDRESS } from "@solana-program/token-2022";
+    import { findSwapDvpEscrowAta, findSwapDvpPda } from "./dvp";
+
+    const client = createClient()
+      .use(signer(payerSigner))
+      .use(
+        solanaRpc({
+          rpcUrl: "https://api.devnet.solana.com",
+          rpcSubscriptionsUrl: "wss://api.devnet.solana.com",
+        }),
+      );
+
+    const settlementAuthority = address("SETTLEMENT_AUTHORITY_ADDRESS_HERE");
+    const userA = address("ASSET_LEG_PARTY_ADDRESS_HERE");
+    const userB = address("CASH_LEG_PARTY_ADDRESS_HERE");
+    const mintA = address("ASSET_MINT_ADDRESS_HERE");
+    const mintB = address("CASH_MINT_ADDRESS_HERE");
+    const tokenProgramA = TOKEN_2022_PROGRAM_ADDRESS;
+    const tokenProgramB = TOKEN_2022_PROGRAM_ADDRESS;
+
+    // A fresh random nonce per trade, as a bigint.
+    const nonce = new DataView(
+      crypto.getRandomValues(new Uint8Array(8)).buffer,
+    ).getBigUint64(0);
+
+    const [swapDvp] = await findSwapDvpPda({
+      settlementAuthority,
+      userA,
+      userB,
+      mintA,
+      mintB,
+      nonce,
+    });
+    const [escrowA] = await findSwapDvpEscrowAta({
+      swapDvp,
+      mint: mintA,
+      tokenProgram: tokenProgramA,
+    });
+    const [escrowB] = await findSwapDvpEscrowAta({
+      swapDvp,
+      mint: mintB,
+      tokenProgram: tokenProgramB,
+    });
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::verify::{find_swap_dvp_address, find_swap_dvp_escrow_ata};
+    use solana_pubkey::{pubkey, Pubkey};
+
+    const TOKEN_2022_PROGRAM_ID: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+
+    let settlement_authority: Pubkey = pubkey!("SETTLEMENT_AUTHORITY_ADDRESS_HERE");
+    let user_a: Pubkey = pubkey!("ASSET_LEG_PARTY_ADDRESS_HERE");
+    let user_b: Pubkey = pubkey!("CASH_LEG_PARTY_ADDRESS_HERE");
+    let mint_a: Pubkey = pubkey!("ASSET_MINT_ADDRESS_HERE");
+    let mint_b: Pubkey = pubkey!("CASH_MINT_ADDRESS_HERE");
+    let token_program_a = TOKEN_2022_PROGRAM_ID;
+    let token_program_b = TOKEN_2022_PROGRAM_ID;
+
+    // A fresh random nonce per trade.
+    let nonce: u64 = rand::random();
+
+    let (swap_dvp, _bump) = find_swap_dvp_address(
+        &settlement_authority, &user_a, &user_b, &mint_a, &mint_b, nonce,
+    );
+    let escrow_a = find_swap_dvp_escrow_ata(&swap_dvp, &mint_a, &token_program_a);
+    let escrow_b = find_swap_dvp_escrow_ata(&swap_dvp, &mint_b, &token_program_b);
+    ```
+
+  </Tab>
+</Tabs>
+
+## تسجيل الشروط
+
+يأخذ `CreateDvp` المبلغين بوحدات الأساس، ووقت انتهاء الصلاحية، وقيمة nonce، وأربعة حقول اختيارية: مرجعًا مبهمًا يصل إلى 64 بايت، ووجهة تسوية لكل جانب، وأقرب وقت للتسوية (انظر الملاحظات). الوجهة هي المكان الذي تودَع فيه عوائد ذلك الطرف عند التسوية، مثل محفظة إيداع لدى أمين حفظ؛ وتكون افتراضيًا عنوان الطرف نفسه وتصبح ثابتة بمجرد وجود السجل. تذهب عمليات الاسترداد وإعادة المطالبة دائمًا إلى token account الخاص بالطرف نفسه لعملية mint الخاصة بذلك الجانب، وليس إلى وجهة، أيًا كان من موّل حساب الضمان.
+
+يموّل الدافع rent الخاص بالسجل، وحساب tombstone الخاص بقيمة nonce، وكلا حسابَي الضمان. وعند الإغلاق، يذهب ذلك rent إلى من يوقّع تعليمة الإغلاق، وليس إلى الدافع. لا يُغلَق حساب tombstone أبدًا، لذلك تترك كل صفقة رصيدًا صغيرًا دائمًا. عند تقدير ميزانية SOL للدافع، اشتق مبالغ rent باستخدام طريقة RPC `getMinimumBalanceForRentExemption` بدلًا من ترميزها بشكل ثابت.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { getCreateDvpInstruction } from "./dvp";
+
+    const nowSeconds = BigInt(Math.floor(Date.now() / 1000));
+    // The expiry agreed with the counterparty, in unix seconds: one day from now.
+    // Fund the legs checks the stored record against it.
+    const agreedExpiry = nowSeconds + 60n * 60n * 24n;
+
+    const createInstruction = getCreateDvpInstruction({
+      payer: payerSigner,
+      swapDvp,
+      nonceTombstone: (
+        await getProgramDerivedAddress({
+          programAddress: DVP_SWAP_PROGRAM_PROGRAM_ADDRESS,
+          seeds: ["nonce", getAddressEncoder().encode(swapDvp)],
+        })
+      )[0],
+      settlementAuthority,
+      userA,
+      userB,
+      mintA,
+      mintB,
+      dvpAtaA: escrowA,
+      dvpAtaB: escrowB,
+      tokenProgramA,
+      tokenProgramB,
+      amountA: 1_000_000_000n, // 1,000 units of a 6-decimal asset
+      amountB: 998_500_000n, // 998.50 units of a 6-decimal cash token
+      expiryTimestamp: agreedExpiry,
+      nonce,
+      refString: "ORDER-2026-10-02-0001",
+      userASettlementDestination: null, // defaults to userA
+      userBSettlementDestination: null, // defaults to userB
+      earliestSettlementTimestamp: null,
+    });
+
+    const { context } = await client.sendTransaction([createInstruction]);
+    console.log("Trade record:", swapDvp, "signature:", context.signature);
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::CreateDvpBuilder;
+    use dvp_swap_program_client::DVP_SWAP_PROGRAM_ID;
+
+    let payer: Pubkey = pubkey!("PAYER_ADDRESS_HERE");
+    let (nonce_tombstone, _) =
+        Pubkey::find_program_address(&[b"nonce", swap_dvp.as_ref()], &DVP_SWAP_PROGRAM_ID);
+    let now_seconds: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    // The expiry agreed with the counterparty, in unix seconds: one day from now.
+    // Fund the legs checks the stored record against it.
+    let agreed_expiry: i64 = now_seconds + 60 * 60 * 24;
+
+    let create_ix = CreateDvpBuilder::new()
+        .payer(payer)
+        .swap_dvp(swap_dvp)
+        .nonce_tombstone(nonce_tombstone)
+        .settlement_authority(settlement_authority)
+        .user_a(user_a)
+        .user_b(user_b)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .dvp_ata_a(escrow_a)
+        .dvp_ata_b(escrow_b)
+        .token_program_a(token_program_a)
+        .token_program_b(token_program_b)
+        .amount_a(1_000_000_000) // 1,000 units of a 6-decimal asset
+        .amount_b(998_500_000) // 998.50 units of a 6-decimal cash token
+        .expiry_timestamp(agreed_expiry)
+        .nonce(nonce)
+        .ref_string("ORDER-2026-10-02-0001".to_string())
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+يحتاج مقتطف TypeScript إلى `getProgramDerivedAddress` و`getAddressEncoder` من `@solana/kit`، وإلى `DVP_SWAP_PROGRAM_PROGRAM_ADDRESS` من العميل، ضمن النطاق. يترك منشئ Rust قيم System Program وAssociated Token Program الافتراضية.
+
+## ملاحظات
+
+- **انتهاء الصلاحية.** Settle وحده هو الذي يتحقق من انتهاء الصلاحية. تعمل Reclaim وCancel وReject بعده، ويمكن لطرف ذلك الجانب استرداد أي إيداع يصل بعد انتهاء الصلاحية. يمكن أن يكون وقت انتهاء الصلاحية بعد الإنشاء بسنة واحدة كحد أقصى.
+- **الوقت هو وقت الشبكة.** يقرأ البرنامج الساعة على السلسلة، والتي قد تختلف عن وقت الساعة الفعلي، وأحيانًا بعشرات الثواني، وقد تقفز إلى الأمام. اترك هامشًا بين انتهاء الصلاحية ووقت التسوية المقصود، وتجنب التمويل أو التسوية قرب أي من الحدين، ولا تعتمد على انتهاء الصلاحية لفرض موعد نهائي بدقة الثانية. يقترح README الخاص بالبرنامج تخصيص نحو دقيقة واحدة لانحراف الوقت.
+- **أقرب وقت للتسوية.** اختياري. إذا تم تعيينه، تُرفَض Settle قبله، ويجب ألا يكون لاحقًا لانتهاء الصلاحية.
+- **فحوصات وقت الإنشاء.** يفشل Create مع `PartyNotSignerCapable` إذا لم يكن أحد الأطراف حسابًا مملوكًا لـ System Program (وهذا يستبعد توقيعًا متعددًا لـ SPL Token)، أو مع `SettlementDestinationIsSwapDvp`، أو `SelfDvp`، أو `SameMint`، أو `ZeroAmount`، أو `SettlementAuthorityIsParty`، أو `ExpiryNotInFuture`. توجد القائمة الكاملة في [جدول الأخطاء](/developers/docs/defi/dvp-program#errors).
+
+## الخطوات التالية
+
+- [تمويل جانبي الصفقة](/developers/docs/defi/dvp-program/fund-the-legs): ينقل كل طرف جانبه إلى حساب الضمان الخاص بالصفقة

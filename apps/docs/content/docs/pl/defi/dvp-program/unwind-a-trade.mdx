@@ -1,0 +1,273 @@
+---
+title: Wycofanie transakcji
+sidebarTitle: "Wycofanie transakcji"
+description:
+  Odbierz nogę za pomocą Reclaim, wycofaj transakcję przez Cancel lub Reject i odzyskaj depozyt, który wpłynął po zamknięciu transakcji, za pomocą Recover.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/fund-the-legs
+related:
+  - /developers/docs/defi/dvp-program/settle-the-trade
+  - /developers/docs/defi/dvp-program
+"og:title": Unwind a DvP Trade on Solana
+"twitter:title": Unwind a DvP Trade on Solana
+---
+
+Cztery instrukcje zwracają środki bez rozliczenia: Reclaim, Cancel i Reject,
+gdy transakcja jest otwarta, oraz Recover dla depozytu, który wpłynął po jej
+zamknięciu. Żadna z nich nie sprawdza terminu wygaśnięcia. Zamrożony escrow
+lub zmieniony mint mogą nadal blokować nogę, jak opisano w uwagach na końcu.
+
+| Instrukcja  | Podpisujący               | Zakres                         | Transakcja po wykonaniu |
+| ------------ | -------------------- | ----------------------------- | ---------------- |
+| `ReclaimDvp` | `user_a` lub `user_b` | Własna noga podpisującego          | Nadal otwarta       |
+| `CancelDvp`  | Autorytet rozliczeniowy | Obie nogi                     | Zamknięta           |
+| `RejectDvp`  | `user_a` lub `user_b` | Obie nogi                     | Zamknięta           |
+| `RecoverDvp` | `user_a` lub `user_b` | Noga podpisującego, po zamknięciu | Już zamknięta   |
+
+W każdym przypadku z escrow zwracane jest wszystko, co zawiera, na rzecz strony
+danej nogi: escrow A do token account `user_a` dla `mint_a`, escrow B do token
+account `user_b` dla `mint_b`, niezależnie od tego, kto je zasilił. Memo program
+account jest przekazywany dla kont zwrotu, które wymagają memo.
+
+Ta strona jest kontynuacją wcześniejszych kroków: klient i podpisujący z
+[utworzenia transakcji](/developers/docs/defi/dvp-program/create-a-trade), `userAAtaA` i
+`userBAtaB` z [zasilenia nóg](/developers/docs/defi/dvp-program/fund-the-legs) oraz
+`MEMO_PROGRAM_ID` i `authority` z
+[rozliczenia transakcji](/developers/docs/defi/dvp-program/settle-the-trade) są przenoszone dalej.
+
+## Odzyskanie nogi
+
+Reclaim zwraca nogę podpisującego i pozostawia transakcję otwartą, dzięki czemu
+nogę można zasilić ponownie. Użyj go, gdy problem dotyczy nogi kontrahenta;
+Cancel i Reject zamykają całą transakcję.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { MEMO_PROGRAM_ADDRESS } from "@solana-program/memo";
+    import { getReclaimDvpInstruction } from "./dvp";
+
+    // The asset-leg party takes its asset back.
+    const reclaimInstruction = getReclaimDvpInstruction({
+      signer: userASigner,
+      swapDvp,
+      mint: mintA,
+      dvpSourceAta: escrowA,
+      signerDestAta: userAAtaA,
+      tokenProgram: tokenProgramA,
+      memoProgram: MEMO_PROGRAM_ADDRESS,
+    });
+
+    await client.sendTransaction([reclaimInstruction]);
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::ReclaimDvpBuilder;
+
+    // The asset-leg party takes its asset back.
+    let reclaim_ix = ReclaimDvpBuilder::new()
+        .signer(user_a)
+        .swap_dvp(swap_dvp)
+        .mint(mint_a)
+        .dvp_source_ata(escrow_a)
+        .signer_dest_ata(user_a_ata_a)
+        .token_program(token_program_a)
+        .memo_program(MEMO_PROGRAM_ID)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Cancel lub Reject
+
+Cancel podpisuje autorytet rozliczeniowy, a Reject dowolna ze stron. Obie
+instrukcje zwracają stronie nogi wszystko, co zawiera każdy escrow, oraz
+zamykają rekord i oba escrow, a rent z zamkniętych kont trafia do podpisującego.
+Obie instrukcje przyjmują te same konta; różni się tylko podpisujący.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { getCancelDvpInstruction, getRejectDvpInstruction } from "./dvp";
+
+    const unwindAccounts = {
+      swapDvp,
+      mintA,
+      mintB,
+      dvpAtaA: escrowA,
+      dvpAtaB: escrowB,
+      userAAtaA,
+      userBAtaB,
+      tokenProgramA,
+      tokenProgramB,
+      memoProgram: MEMO_PROGRAM_ADDRESS,
+      legAExtrasCount: 0,
+    };
+
+    // Signed by the settlement authority:
+    const cancelInstruction = getCancelDvpInstruction({
+      settlementAuthority: authoritySigner,
+      ...unwindAccounts,
+    });
+
+    // Or signed by either party:
+    const rejectInstruction = getRejectDvpInstruction({
+      signer: userBSigner,
+      ...unwindAccounts,
+    });
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::{CancelDvpBuilder, RejectDvpBuilder};
+
+    // Signed by the settlement authority:
+    let cancel_ix = CancelDvpBuilder::new()
+        .settlement_authority(authority)
+        .swap_dvp(swap_dvp)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .dvp_ata_a(escrow_a)
+        .dvp_ata_b(escrow_b)
+        .user_a_ata_a(user_a_ata_a)
+        .user_b_ata_b(user_b_ata_b)
+        .token_program_a(token_program_a)
+        .token_program_b(token_program_b)
+        .memo_program(MEMO_PROGRAM_ID)
+        .leg_a_extras_count(0)
+        .instruction();
+
+    // Or signed by either party:
+    let reject_ix = RejectDvpBuilder::new()
+        .signer(user_b)
+        .swap_dvp(swap_dvp)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .dvp_ata_a(escrow_a)
+        .dvp_ata_b(escrow_b)
+        .user_a_ata_a(user_a_ata_a)
+        .user_b_ata_b(user_b_ata_b)
+        .token_program_a(token_program_a)
+        .token_program_b(token_program_b)
+        .memo_program(MEMO_PROGRAM_ID)
+        .leg_a_extras_count(0)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+Konta zwrotu (`userAAtaA`, `userBAtaB`) muszą istnieć dla każdej nogi, która ma
+saldo; niezainicjowane konto zwrotu powoduje niepowodzenie transferu tokenów
+i cofnięcie instrukcji. Noga, która nigdy nie była zasilona, nie wymaga
+transferu i toleruje brakujące konto.
+
+## Odzyskanie spóźnionego depozytu
+
+Settle, Cancel i Reject zamykają oba escrow token accounts, więc zwykły transfer
+do zamkniętego escrow kończy się niepowodzeniem. Depozyt trafia tam po
+zamknięciu tylko wtedy, gdy coś najpierw odtworzy escrow, na przykład
+transakcja zasilająca, która przed transferem zawiera instrukcję
+create-idempotent associated token account i była w trakcie przetwarzania, gdy
+kontrahent wysłał Reject. Tokeny znajdują się wtedy w escrow, którego transakcja
+już nie istnieje: rekord zniknął, więc Reclaim go nie znajdzie, a nonce
+tombstone uniemożliwia utworzenie nowej transakcji pod tym samym adresem
+i przejęcie depozytu.
+
+Aby użyć `RecoverDvp`, strona nogi podaje oryginalne dane wejściowe seed
+(autorytet rozliczeniowy, obie strony, oba mint, nonce). Program ponownie
+wyprowadza adres rekordu, wymaga jego tombstone jako dowodu, że transakcja
+istniała, opróżnia escrow na token account podpisującego i zamyka go, zwracając
+rent z escrow podpisującemu. Noga podpisującego jest wybierana według tego,
+która strona podpisuje: `mint_a` dla `user_a`, `mint_b` dla `user_b`.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+    import { DVP_SWAP_PROGRAM_PROGRAM_ADDRESS, getRecoverDvpInstruction } from "./dvp";
+
+    const [nonceTombstone] = await getProgramDerivedAddress({
+      programAddress: DVP_SWAP_PROGRAM_PROGRAM_ADDRESS,
+      seeds: ["nonce", getAddressEncoder().encode(swapDvp)],
+    });
+
+    const recoverInstruction = getRecoverDvpInstruction({
+      signer: userASigner,
+      swapDvp,
+      nonceTombstone,
+      mint: mintA,
+      dvpEscrowAta: escrowA,
+      signerDestAta: userAAtaA,
+      tokenProgram: tokenProgramA,
+      memoProgram: MEMO_PROGRAM_ADDRESS,
+      settlementAuthority,
+      userA,
+      userB,
+      mintA,
+      mintB,
+      nonce,
+    });
+
+    await client.sendTransaction([recoverInstruction]);
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::RecoverDvpBuilder;
+
+    let recover_ix = RecoverDvpBuilder::new()
+        .signer(user_a)
+        .swap_dvp(swap_dvp)
+        .nonce_tombstone(nonce_tombstone)
+        .mint(mint_a)
+        .dvp_escrow_ata(escrow_a)
+        .signer_dest_ata(user_a_ata_a)
+        .token_program(token_program_a)
+        .memo_program(MEMO_PROGRAM_ID)
+        .settlement_authority(settlement_authority)
+        .user_a(user_a)
+        .user_b(user_b)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .nonce(nonce)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+Odzyskanie zależy od tego, czy strona zachowa parametry utworzenia. System,
+który zasila transakcje, przechowuje dane wejściowe seed przy każdym zleceniu,
+dopóki transakcja nie zostanie zamknięta, a salda escrow nie zostaną
+potwierdzone jako puste.
+
+## Uwagi
+
+- **Zamrożone nogi.** Na mincie z ograniczeniami zamrożony escrow blokuje transfer
+  tokenów wykonywany przez te instrukcje, dopóki freeze authority go nie
+  odmrozi. Zobacz [przegląd](/developers/docs/defi/dvp-program#mint-configuration-constraints).
+- **Zmiany mint po utworzeniu.** Ścieżki wycofania pomijają kontrole rozszerzeń
+  i mint authority, aby własne kontrole programu nie blokowały odzyskania.
+  Reguły samego token program nadal obowiązują. Mint można zamknąć tylko przy
+  zerowej podaży, więc nie może się zmienić, gdy w escrow znajduje się saldo,
+  ale mint zamknięty i odtworzony jako NonTransferable lub z opłatą za transfer,
+  zanim wpłynie spóźniony depozyt, może sprawić, że ten depozyt nie da się
+  przenieść lub będzie obciążony opłatą. To zależność od mint authority
+  wymieniona w sekcji [obsługiwane tokeny](/developers/docs/defi/dvp-program#supported-tokens).
+
+## Kolejne kroki
+
+- [Program DvP](/developers/docs/defi/dvp-program): przegląd, obsługiwane tokeny oraz ograniczenia
+  konfiguracji mint
+- [Delivery vs Payment (DvP) z użyciem delegowania](/developers/docs/tokenization/dvp): ta sama
+  wymiana przez delegowane uprawnienia, bez programu

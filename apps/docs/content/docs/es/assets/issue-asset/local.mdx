@@ -1,0 +1,240 @@
+---
+title: "Ejecútalo desde tu máquina"
+description: "Crea el activo restringido desde tu terminal en Surfpool o devnet, aprueba a los titulares y prueba tú mismo la transferencia bloqueada, la pausa y la recuperación."
+---
+
+import Stepper from "/snippets/paths/en/issue-asset/stepper-3.mdx";
+import Config from "/snippets/examples/paths/assets/issue-asset/config.mdx";
+import Create from "/snippets/examples/paths/assets/issue-asset/create.mdx";
+import Approve from "/snippets/examples/paths/assets/issue-asset/approve.mdx";
+import Blocked from "/snippets/examples/paths/assets/issue-asset/blocked.mdx";
+import RunScript from "/snippets/examples/paths/assets/issue-asset/run.mdx";
+import Confidential from "/snippets/examples/paths/assets/issue-asset/confidential.mdx";
+import ConfidentialRun from "/snippets/examples/paths/assets/issue-asset/confidential-run.mdx";
+import Rpc from "/snippets/concepts/en/rpc.mdx";
+import Rent from "/snippets/concepts/en/rent.mdx";
+
+<Stepper />
+
+Este paso lleva el código de los dos primeros pasos a un proyecto propio,
+en cinco archivos: un helper de conexión, el activo, la aprobación de titulares,
+las transferencias que ponen a prueba las reglas y un script que las ejecuta en orden. Una
+variante confidencial opcional al final añade dos más. La salida bajo cada bloque
+proviene de una red local de Surfpool.
+
+## 1. Crea el proyecto e instala los paquetes
+
+Necesitas Node.js 20.18 o posterior. Los scripts usan `await` de nivel superior e
+`import.meta.url`, por lo que `package.json` necesita `"type": "module"`, que establece el segundo
+comando. Los ejemplos se han probado con `@solana/kit` 8.4,
+`@solana-program/token-2022` 0.19 y `@solana-program/system` 0.15.
+
+```bash Terminal
+mkdir issue-asset && cd issue-asset
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token-2022 @solana-program/system
+npm install --save-dev tsx
+```
+
+## 2. Elige una red
+
+El código lee la red de dos variables de entorno y usa devnet cuando
+no están definidas.
+
+- **Local:** instala la [CLI de Surfpool](/developers/docs/tools/surfpool/toolchain/getting-started)
+  y ejecuta `surfpool start`. Después, define `RPC_URL=http://127.0.0.1:8899` y
+  `RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900`. De aquí procede la salida que se muestra
+  en estas páginas.
+- **Devnet:** deja ambas sin definir. Financia tu billetera de emisor (el paso 7 crea su archivo
+  de clave) con SOL gratuito de devnet desde el [Solana Faucet](https://faucet.solana.com/)
+  para pagar las comisiones y los depósitos de las cuentas.
+
+<Rpc />
+
+## 3. Añade el helper de conexión
+
+`send` construye una transacción a partir de una lista de instrucciones, la firma, la envía y
+espera hasta que se confirma. Si falla, conserva la firma y el mensaje en
+el error, de modo que puedas buscar la transacción y decodificar su error de programa.
+
+<Config />
+
+## 4. Crea el activo
+
+Guárdalo como `create-asset.ts`. Es el código del paso anterior.
+
+<Create />
+
+Crear el mint cuesta la comisión de red más un depósito reembolsable por el almacenamiento de la
+mint account. La comisión fue de 10,000 lamports, por dos firmas: el emisor
+y la nueva mint account.
+
+<Rent />
+
+## 5. Aprueba a los titulares
+
+Guárdalo como `approve-holder.ts`. `openAccount` crea la cuenta de tokens
+de un titular, que empieza congelada. `approveHolder` la descongela con la autoridad de congelación
+y, cuando pasas una cantidad, acuña LSF en ella en la misma transacción. Las cantidades
+están en unidades base: con 6 decimales, `1_000_000_000n` son 1000 LSF.
+
+<Approve />
+
+Llama a `approveHolder` solo después de que se supere tu verificación KYC. Para aprobar direcciones de
+una lista de permitidos automáticamente, usa [Token ACL](/developers/docs/tokenization/token-acl). Para
+retirar una aprobación, vuelve a congelar la cuenta con la autoridad de congelación.
+
+## 6. Prueba las reglas
+
+Guárdalo como `blocked-transfer.ts`. Contiene las transferencias y los controles del
+paso 1:
+
+- `transfer` envía LSF entre titulares con `TransferChecked`.
+- `sendToUnapproved` envía a una cuenta congelada con `skipPreflight`, de modo que la
+  transacción fallida se registra y puedes leer su error, su registro y su comisión con
+  `failure`. El error contiene valores `bigint`, que `JSON.stringify` no puede
+  imprimir tal cual, por lo que primero los convierte.
+- `sendToUnapprovedWithPreflight` envía la misma transferencia de forma normal y decodifica
+  el rechazo con `isToken2022Error(…, TOKEN_2022_ERROR__ACCOUNT_FROZEN)`.
+- `pause` y `resume` desactivan y activan todas las transferencias del activo.
+- `clawBack` usa el delegado permanente para mover tokens de la cuenta de un titular
+  a la del emisor.
+
+<Blocked />
+
+## 7. Ejecútalo
+
+Guárdalo como `run.ts`. Llama a las funciones anteriores en orden: crear el activo,
+dar a un nuevo titular un poco de SOL para comisiones, aprobar a dos inversores y la
+cuenta del propio emisor (para que `clawBack` tenga adónde enviar los tokens), luego enviar a una
+cuenta aprobada y a una no aprobada (con y sin preflight), pausar, intentar una
+transferencia, reanudar, recuperar 50 LSF e imprimir todos los saldos.
+
+<RunScript />
+
+`run.ts` firma como emisor con un archivo de clave: el indicado en `ISSUER_KEYPAIR`
+o el predeterminado de la CLI de Solana, `~/.config/solana/id.json`. Si todavía no tienes
+uno, guárdalo como `keygen.ts`. Escribe un nuevo archivo de clave con el mismo formato e
+imprime la dirección del emisor:
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath =
+  process.env.ISSUER_KEYPAIR ?? join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Issuer address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+El archivo de clave es la clave privada del emisor: quien lo tenga controla el
+activo. Mantenlo fuera del control de versiones. En devnet, financia la dirección impresa desde
+el Solana Faucet. En Surfpool, `surfpool start` envía SOL por airdrop a
+`~/.config/solana/id.json` al iniciarse. Si creaste el archivo de clave después, o
+lo guardas en otro lugar, reinicia con `surfpool start --airdrop <issuer address>`.
+
+Después, ejecuta el script:
+
+```bash Terminal
+npx tsx run.ts
+```
+
+Deberías ver los estados, errores y saldos que se muestran bajo el script, con tus propias
+direcciones y firmas. El paquete de ejemplos ejecuta el mismo script en sus
+pruebas.
+
+<Note>
+  El ejemplo completo está en
+  [`packages/docs-examples/paths/assets/issue-asset`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/assets/issue-asset).
+</Note>
+
+## Habilita la confidencialidad (opcional)
+
+Usa esta variante solo si los saldos deben ocultarse al público. No
+cambia los pasos anteriores.
+
+Confidential Balances oculta los saldos de tokens y los importes de las transferencias. Las direcciones siguen siendo públicas, por lo que cualquiera puede seguir
+viendo qué cuentas poseen el activo y qué cuentas operan entre sí. Si
+estableces una clave de auditor, quien la tenga (tú o un regulador al que se la entregues)
+puede descifrar cada importe de transferencia confidencial.
+
+Lo activas con la extensión `ConfidentialTransferMint` al crear
+el mint. No puedes añadirla a un mint existente, así que decídelo antes de emitir. Establece
+`autoApproveNewAccounts: false`, de modo que apruebes a cada titular para el uso
+confidencial después de tu verificación KYC, igual que lo apruebas para poseer el activo. Establece
+también la clave pública ElGamal del auditor; el auditor la deriva de su propia billetera
+y te envía únicamente la clave pública.
+
+Los helpers confidenciales necesitan el ZK SDK, que deriva las claves de cifrado y
+genera las pruebas (el ejemplo se ha probado con `@solana/zk-sdk` 0.5):
+
+```bash Terminal
+npm install @solana/zk-sdk
+```
+
+Guárdalo como `create-confidential-asset.ts`:
+
+- `createConfidentialAsset` es `createAsset` con una extensión más.
+- `enableConfidentialAccount` es la parte del titular. Deriva las claves de
+  cifrado del titular a partir de una firma de la billetera y envía una prueba, generada en la
+  máquina del titular, de que la clave es válida.
+- `approveConfidentialHolder` es tu aprobación. Descongela la cuenta y
+  la aprueba para uso confidencial en una sola transacción.
+
+<Confidential />
+
+Guárdalo como `confidential.ts`. Al igual que `run.ts`, firma como emisor con tu
+archivo de clave. Crea una clave de auditor desechable y un nuevo titular, da al titular
+un poco de SOL para comisiones, crea el activo y luego habilita y aprueba la
+cuenta del titular.
+
+<ConfidentialRun />
+
+```bash Terminal
+npx tsx confidential.ts
+```
+
+El titular puede configurar la cuenta mientras sigue congelada, pero no puede usarla
+hasta que tú la apruebes.
+
+Cómo funciona la confidencialidad con los demás controles del activo:
+
+- **Aprobación.** Un titular necesita ambas aprobaciones: una descongelación de la autoridad de congelación
+  y una aprobación confidencial de la autoridad de transferencias confidenciales. No
+  existe una instrucción para retirar una aprobación confidencial. Para detener a un titular,
+  congela la cuenta. Una cuenta congelada no puede depositar, retirar, ni enviar o
+  recibir una transferencia confidencial.
+- **Pausa.** Pausar también detiene los depósitos, las transferencias y las
+  retiradas confidenciales.
+- **Delegado permanente.** Puede seguir moviendo o quemando el saldo público de cualquier cuenta,
+  pero no el saldo cifrado: las transferencias confidenciales, las retiradas
+  y las quemas de `ConfidentialMintBurn` requieren la firma del titular. Para recuperar
+  tokens de un saldo cifrado, el titular tiene que retirarlos primero;
+  congelar la cuenta los mantiene donde están. Planifica tu manual de recuperación
+  en torno a esto.
+- **Auditor.** La autoridad de transferencias confidenciales puede cambiar la clave del auditor
+  más adelante. Las transferencias realizadas después del cambio se cifran con la nueva clave.
+
+Los titulares también necesitan software, en su billetera o en tu app, que genere
+pruebas de conocimiento cero con sus claves: configurar la cuenta, transferir
+y retirar requieren pruebas. Depositar no necesita ninguna, y aplicar los importes
+entrantes requiere las claves del titular pero no una prueba. Las
+[guías de Confidential Balances](/developers/docs/tokens/extensions/confidential-transfer)
+muestran cada paso en Rust y TypeScript, y la
+[guía del emisor](/developers/docs/tokens/extensions/confidential-transfer/issuer-guide)
+cubre la parte del emisor.

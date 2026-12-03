@@ -1,0 +1,272 @@
+---
+title: Uwierzytelnianie
+description: Przewodnik referencyjny operatora dotyczący uwierzytelniania
+anchorAliases:
+  typescript-examples: client-implementation
+---
+
+Kora obsługuje dwie opcjonalne metody uwierzytelniania do zabezpieczenia
+endpointu RPC: uwierzytelnianie kluczem API oraz uwierzytelnianie HMAC. Ten
+przewodnik obejmuje konfigurację, implementację oraz najlepsze praktyki
+bezpieczeństwa.
+
+Uwierzytelnianie jest opcjonalne, ale **zdecydowanie zalecane** we wdrożeniach
+produkcyjnych. Bez uwierzytelniania każdy, kto odkryje Twój endpoint Kora, może
+wysyłać transakcje i zużywać Twoje saldo SOL.
+
+| Metoda      | Poziom bezpieczeństwa | Zastosowanie                                  | Złożoność |
+| ----------- | -------------- | ----------------------------------------- | ---------- |
+| **Brak**    | ⚠️ Brak        | Środowisko deweloperskie, testy, ceny z wysoką marżą | Brak       |
+| **Klucz API** | Podstawowy          | Aplikacje wewnętrzne, zaufani klienci            | Niska        |
+| **HMAC**    | Wysoki           | Publiczne API, niezaufane sieci           | Średnia     |
+| **Oba**    | Maksymalny        | Środowiska o wysokim poziomie bezpieczeństwa                | Średnia     |
+
+Uwierzytelnianie Kora konfiguruje się w pliku `kora.toml`, w sekcji
+`[kora.auth]`.
+
+W tym dokumencie:
+
+- [Uwierzytelnianie kluczem API](#api-key-authentication)
+- [Uwierzytelnianie HMAC](#hmac-authentication)
+- [Uwierzytelnianie łączone](#combined-authentication)
+- [Najlepsze praktyki bezpieczeństwa](#security-best-practices)
+- [Endpointy wyłączone z uwierzytelniania](#exempt-endpoints)
+- [Rozwiązywanie problemów](#troubleshooting)
+
+## Uwierzytelnianie kluczem API
+
+Proste uwierzytelnianie za pomocą współdzielonego sekretu przesyłanego w
+nagłówkach HTTP. Nowy klucz API możesz wygenerować w terminalu za pomocą
+polecenia `openssl` (lub podobnego):
+
+```bash
+openssl rand -hex 32
+```
+
+### Konfiguracja serwera
+
+- Dodaj `KORA_API_KEY` do pliku .env (zmienne środowiskowe) (ma pierwszeństwo) lub
+- Dodaj `api_key` do pliku `kora.toml`:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"  # Use a strong, unique key
+```
+
+Ten klucz będzie globalnie wymagany dla wszystkich żądań do endpointu RPC Kora.
+
+### Implementacja po stronie klienta
+
+Dołączaj klucz API w nagłówku `x-api-key` do każdego żądania:
+
+**Przykład cURL:**
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: kora_live_sk_1234567890abcdef" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+Przykłady JavaScript na tej stronie to moduły ES, które używają `await` na
+najwyższym poziomie. Zapisz je jako pliki `.mjs` lub ustaw `"type": "module"` w
+pliku `package.json`.
+
+**Przykład JavaScript z użyciem Kora SDK:**
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  apiKey: process.env.KORA_API_KEY
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**Przykład JavaScript z użyciem fetch:**
+
+```javascript
+async function callKora(method, params = []) {
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.KORA_API_KEY //'kora_live_sk_1234567890abcdef'
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method,
+      params,
+      id: 1
+    })
+  });
+
+  return response.json();
+}
+
+const config = await callKora("getConfig");
+console.log(config);
+```
+
+## Uwierzytelnianie HMAC
+
+Zamiast wysyłać klucz API z każdym żądaniem, HMAC tworzy unikalny podpis
+kryptograficzny, który dowodzi, że znasz sekret, bez jego ujawniania. Każdy
+podpis zawiera znacznik czasu i wygasa po 5 minutach, więc przechwycone żądania
+nie mogą zostać odtworzone. Atakujący nie mogą tworzyć nowych żądań, ponieważ
+nie mają Twojego klucza tajnego.
+
+### Konfiguracja serwera
+
+- Dodaj `KORA_HMAC_SECRET` do pliku .env (zmienne środowiskowe) (ma pierwszeństwo) lub
+- Dodaj globalny `hmac_secret` do pliku `kora.toml` (minimum 32 znaki — możesz
+  go wygenerować za pomocą `openssl rand -hex 32` lub podobnego polecenia):
+
+```toml
+[kora.auth]
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+### Jak działa HMAC
+
+1. Klient tworzy wiadomość, łącząc: `{timestamp}{request_body}`
+2. Klient podpisuje wiadomość za pomocą HMAC-SHA256 ze współdzielonym sekretem
+3. Klient wysyła żądanie z nagłówkami znacznika czasu i podpisu
+4. Serwer weryfikuje podpis i znacznik czasu (musi mieścić się w przedziale 5 minut)
+
+### Implementacja po stronie klienta
+
+Aby użyć HMAC po stronie klienta, możesz skorzystać z Kora SDK lub biblioteki
+`crypto` w JavaScript:
+
+1. Utwórz znacznik czasu
+2. Utwórz treść żądania
+3. Utwórz wiadomość, łącząc znacznik czasu i treść (np.
+   `message = timestamp + body`)
+4. Utwórz podpis, podpisując wiadomość sekretem HMAC (za pomocą metody
+   `crypto.createHmac`)
+5. Wyślij żądanie z nagłówkami znacznika czasu (`x-timestamp`) i podpisu
+   (`x-hmac-signature`)
+
+**Przykład JavaScript z użyciem Kora SDK:**
+
+Kora SDK ukrywa proces uwierzytelniania HMAC, więc wystarczy wywołać żądaną
+metodę, a SDK zajmie się uwierzytelnieniem za Ciebie.
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  hmacSecret: process.env.KORA_HMAC_SECRET
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**Przykład JavaScript z użyciem biblioteki `crypto`:**
+
+```javascript
+import crypto from "node:crypto";
+
+async function callKoraHMAC(method, params = []) {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    method,
+    params,
+    id: 1
+  });
+
+  // Create HMAC signature
+  const message = timestamp + body;
+  const signature = crypto
+    .createHmac("sha256", process.env.KORA_HMAC_SECRET) // kora_hmac_your-strong-hmac-secret-key
+    .update(message)
+    .digest("hex");
+
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-timestamp": timestamp,
+      "x-hmac-signature": signature
+    },
+    body: body
+  });
+
+  return response.json();
+}
+
+const config = await callKoraHMAC("getConfig");
+console.log(config);
+```
+
+## Uwierzytelnianie łączone
+
+Możesz włączyć obie metody uwierzytelniania jednocześnie, aby zapewnić maksymalne bezpieczeństwo:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+Gdy skonfigurowane są obie metody, klienci muszą wysyłać nagłówki `x-api-key`,
+`x-timestamp` oraz `x-hmac-signature`.
+
+## Najlepsze praktyki bezpieczeństwa
+
+- **Używaj silnych, losowych kluczy**: minimum 32 znaki o wysokiej entropii
+- **Rotuj regularnie**: zmieniaj klucze okresowo (co miesiąc/kwartał)
+- **Bezpieczne przechowywanie**: korzystaj ze zmiennych środowiskowych lub
+  zarządzania sekretami (Railway secrets, AWS Secrets Manager itp.)
+- **Nigdy nie umieszczaj w kodzie**: nie przechowuj kluczy w kodzie źródłowym ani w logach
+- **Używaj HTTPS**: w środowisku produkcyjnym zawsze stosuj TLS, aby chronić klucze podczas transmisji
+- **Monitoruj dostęp**: zwracaj uwagę na nietypowe wzorce uwierzytelniania lub
+  powtarzające się błędy
+
+## Endpointy wyłączone z uwierzytelniania
+
+Kontrole stanu (health checks) są wyłączone z uwierzytelniania. Kora udostępnia
+`liveness` jako metodę JSON-RPC, a także jako zwykłą ścieżkę HTTP `GET
+/liveness`, którą serwer przekształca w wywołanie JSON-RPC `liveness`.
+Kontrole klucza API i HMAC pomijają każde żądanie, którego metodą JSON-RPC jest
+`liveness`, dlatego obie formy działają bez nagłówków uwierzytelniających:
+
+```bash
+# Both work even with authentication enabled
+curl http://localhost:8080/liveness
+
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"liveness"}'
+```
+
+Pomyślna kontrola zwraca HTTP 200. Metoda `liveness` musi pozostać włączona w
+[`[kora.enabled_methods]`](/developers/docs/tools/kora/operators/configuration)
+(domyślnie jest włączona). Jeśli ją wyłączysz, obie formy zostaną odrzucone.
+Limity żądań nadal obowiązują dla kontroli stanu.
+
+## Rozwiązywanie problemów
+
+Odpowiedź 401 ma puste ciało, więc `response.json()` oraz Kora SDK kończą się
+błędem `SyntaxError: Unexpected end of JSON input`. Podczas wywoływania Kora za
+pomocą `fetch` sprawdź `response.status` przed parsowaniem.
+
+**401 Unauthorized przy kluczu API:**
+
+- Sprawdź, czy klucz API jest poprawny i zgadza się z konfiguracją serwera
+- Sprawdź, czy nagłówek `x-api-key` jest wysyłany
+- Upewnij się, że w kluczu nie ma dodatkowych białych znaków
+
+**401 Unauthorized przy HMAC:**
+
+- Sprawdź, czy znacznik czasu jest aktualny (w ciągu 5 minut)
+- Sprawdź, czy sposób tworzenia wiadomości jest zgodny z: `{timestamp}{body}`
+- Upewnij się, że sekret HMAC zgadza się z konfiguracją serwera
+- Sprawdź, czy podpis jest zapisany jako szesnastkowy ciąg małymi literami

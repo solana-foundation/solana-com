@@ -1,0 +1,209 @@
+---
+title: Genel Bakış
+description: Solana abonelik programına genel bakış.
+anchorAliases:
+  on-chain-events: onchain-events
+---
+
+Subscriptions Delegation Program, geliştiricilerin kullanıcıların cüzdanlarından yapılacak gelecekteki token transferlerini net limitlerle yetkilendirmesini sağlar. Düzenli ödemeler, abonelikler, satıcı faturalandırması ve kullanıcının her transferi elle imzalamak zorunda kalmaması gereken diğer akışlar için tasarlanmıştır.
+
+## Amaç
+
+Solana token account'ları, token'ları taşımak için başka bir yetkiliyi onaylayabilir; ancak her token account aynı anda yalnızca bir onaylı yetkiliye sahip olabilir. Bu durum, tek bir cüzdanın aynı token için aylık abonelik, sabit harcama limiti ve satıcı faturalandırma sözleşmesi gibi birden fazla harcama düzenini güvenle desteklemesini zorlaştırır.
+
+Bu program, her `(user, token mint)` çifti için programın kontrol ettiği bir **Subscription Authority** vererek bunu çözer. Kullanıcının token account'u bu yetkiyi bir kez onaylar. Program daha sonra talep edilen her transferi, kimin fon çekebileceğini, ne kadar çekebileceğini ve yetkilendirmenin ne zaman sona erdiğini veya sıfırlandığını tanımlayan ayrı bir kayıtla karşılaştırarak kontrol eder.
+
+Subscription Authority tek başına fon taşıyamaz. Bir transfer yalnızca kullanıcının etkin yetkilendirmelerinden biriyle eşleştiğinde başarılı olur.
+
+<Info>
+  Komut satırı ağ geçidiyle bir HTTP API'sini abonelik planının arkasına koymak için
+  [Pay.sh kılavuzuna](/developers/docs/payments/pay-sh) bakın.
+</Info>
+
+## Program ID
+
+```text
+De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44
+```
+
+Program ID'si `program/src/lib.rs` içinde tanımlanır. Yerel Surfpool iş akışları
+programı bu kanonik adrese yükler.
+
+## Yerel Ortam Kurulumu
+
+Bu bölümdeki kılavuzlar birkaç ortak değere dayanır: ödeme yapan bir kullanıcı,
+tahsilat yapan bir delegatee veya satıcı, bir token mint'i ve fonlanmış token account'lar.
+Bu kurulum bunları yerel bir ağda oluşturur; böylece her kod parçasını gerçek
+fon kullanmadan çalıştırabilirsiniz.
+
+Bir proje oluşturun ve TypeScript SDK'sını desteklediği `@solana/kit`
+sürümleriyle yükleyin. `"type": "module"` betiklerin üst düzey
+`await` kullanmasını sağlar:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+npm install --save-dev tsx
+```
+
+[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) aracını yükleyin
+ve mainnet'i fork'layan yerel bir ağ başlatın; böylece Subscriptions programı ve
+USDC mint'i ilk kullanımda mainnet'ten yüklenir. Ağı kendi terminalinde çalışır
+durumda bırakın:
+
+```bash
+surfpool start --network mainnet
+```
+
+Ardından imzalayanları oluşturun ve fonlayın. Surfpool'un `surfnet_setTokenAccount`
+RPC yöntemi herhangi bir bakiyeyle bir token account yazar; bu nedenle faucet'e
+veya mint authority'ye ihtiyacınız yoktur. Bunu `setup.ts` olarak kaydedin:
+
+```ts setup.ts
+import { address, generateKeyPairSigner } from '@solana/kit';
+import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+const RPC_URL = 'http://127.0.0.1:8899';
+
+// Mainnet USDC, which Surfpool clones on first use
+const usdcMint = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+export const userSigner = await generateKeyPairSigner(); // grants delegations and pays
+export const subscriberSigner = userSigner; // the same user, in the subscription plan guide
+export const delegateeSigner = await generateKeyPairSigner(); // pulls from fixed and recurring delegations
+export const merchantSigner = await generateKeyPairSigner(); // publishes plans and receives payments
+
+async function surfnet(method: string, params: unknown[]) {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const { error } = await response.json();
+  if (error) throw new Error(`${method}: ${error.message}`);
+}
+
+// 1 SOL each for transaction fees and rent
+for (const wallet of [userSigner, delegateeSigner, merchantSigner]) {
+  await surfnet('requestAirdrop', [wallet.address, 1_000_000_000]);
+}
+
+// 100 USDC for the user, and an empty USDC account for the merchant
+await surfnet('surfnet_setTokenAccount', [
+  userSigner.address,
+  usdcMint,
+  { amount: 100_000_000, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+await surfnet('surfnet_setTokenAccount', [
+  merchantSigner.address,
+  usdcMint,
+  { amount: 0, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+
+// The merchant's USDC account, which receives payments
+export const [merchantTokenAccount] = await findAssociatedTokenPda({
+  mint: usdcMint,
+  owner: merchantSigner.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+```
+
+Her kılavuzu `setup.ts` dosyasının yanındaki ayrı bir dosyada çalıştırın, örneğin `fixed.ts`.
+Dosyaya bu import ile başlayın. Önce `setup.ts` çalışır; böylece her çalıştırma
+yeni fonlanmış cüzdanlarla başlar:
+
+```ts
+import {
+  delegateeSigner,
+  merchantSigner,
+  merchantTokenAccount,
+  subscriberSigner,
+  userSigner,
+} from './setup';
+```
+
+Kılavuzdaki TypeScript kod parçalarını sırayla bunun altına yapıştırın. Import'larını
+dosyanın en üstüne taşıyın ve her adı yalnızca bir kez import edin. Ardından yer tutucuları doldurun:
+
+| Kılavuzda                                                                                                                     | Kullanılacak değer                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `TOKEN_MINT_ADDRESS_HERE`                                                                                                        | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (USDC) |
+| `address('DELEGATEE_WALLET_ADDRESS_HERE')`, `address('PULLER_WALLET_ADDRESS_HERE')`, `address('NEW_PULLER_WALLET_ADDRESS_HERE')` | `delegateeSigner.address`                             |
+| `address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE')`, `address('MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE')`                               | `merchantTokenAccount`                                |
+| `merchantOrPullerSigner`                                                                                                         | `merchantSigner`                                      |
+
+Dosyayı `npx tsx fixed.ts` ile çalıştırın. [Create Subscription Authority](/developers/docs/payments/subscriptions/create-subscription-authority) ile başlayın.
+[Close Subscription Authority](/developers/docs/payments/subscriptions/close-subscription-authority),
+başka bir kılavuzun oluşturduğu bir yetkiyi kapatır. Kod parçalarını o kılavuzun dosyasının
+sonuna ekleyin, dosyada zaten bulunan `client`, `tokenMint` ve
+`subscriptionAuthorityPda` tanımlarını çıkarın ve `receiver` değerini de
+dahil etmeyin, çünkü yetkiyi hiçbir sponsor fonlamadı.
+
+## Delegasyon Modelleri
+
+Program üç yetkilendirme modelini destekler:
+
+| Model                | Amaç                                                                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Sabit delegasyon     | Başka bir cüzdanın veya hizmetin, isteğe bağlı olarak bir son kullanma zamanına kadar, sabit bir toplam tutara kadar harcama yapmasına izin verir.                                      |
+| Yinelenen delegasyon | Başka bir cüzdanın veya hizmetin, günlük, haftalık veya aylık gibi her dönemde sıfırlanan bir limite kadar harcama yapmasına izin verir.                        |
+| Abonelik planı    | Bir satıcının kullanıcıların kabul edebileceği faturalandırma koşulları yayımlamasına, ardından onaylı tahsildarların her faturalandırma döneminde abonelerden ücret almasına izin verir. |
+
+## Desteklenen Token'lar
+
+Hem SPL Token hem de Token-2022'deki tüm mint'leri destekler.
+
+Yapılandırılmış `TransferHook` içeren Token-2022 mint'lerinde program, her delegasyonlu
+transferde mint'in hook hesaplarını (hook programı, `ExtraAccountMetaList` PDA'sı, ekstralar)
+`TransferChecked` CPI çağrısına iletir; böylece hook politikası
+uygulanır. SDK bunları sizin için çözümler:
+
+- Plugin client (`transferFixed`, `transferRecurring`, `transferSubscription`) —
+  otomatik olarak eklenir.
+- Manuel oluşturma — `resolveTransferHookAccounts` işlevini çağırın,
+  `transferHookAccounts` değerini iletin.
+
+## Onchain Olaylar
+
+Program, indeksleyicilerin ve uygulamaların etkinliği takip edebilmesi için self-CPI aracılığıyla
+onchain olaylar yayar. Tüm olaylar yayımlanmış IDL'de kayıtlıdır; bu sayede
+oluşturulan client'lar bunları çözümleyebilir. Yayılan olaylar şunlardır:
+
+- `FixedTransferEvent`, `RecurringTransferEvent` ve
+  `SubscriptionTransferEvent` — delegasyonlu her transfer için bir tane. Her biri
+  kredilendirilen `receiverTokenAccount` değerini taşır; `SubscriptionTransferEvent` ayrıca
+  `puller` değerini de taşır.
+- `SubscriptionCreatedEvent`, `SubscriptionCancelledEvent` ve
+  `SubscriptionResumedEvent` — abonelik yaşam döngüsü.
+  `SubscriptionCreatedEvent` `payer` değerini taşır. Çift imzalı anında
+  iptaller de `SubscriptionCancelledEvent` yayar; bu olayda `expiresAtTs`,
+  faturalandırma döneminin sonu yerine iptal zamanına ayarlanır.
+- `PlanUpdatedEvent` — bir plan güncellendiğinde yayılır.
+
+## Sürümleme
+
+Program sahipli kayıtlar bir sürüm alanı içerir. Bu, programa mevcut kullanıcıları
+bozmadan hesap verilerini zaman içinde yükseltme yolu sağlar. Geçiş
+stratejisi şunları destekler:
+
+- Yerinde tembel (lazy) güncelleme
+- Açık migrate talimatı
+- İptal edip yeniden oluşturma yedeği
+
+## Katkıda Bulunanlar
+
+Proje, [`solana-program/subscriptions` deposuna](https://github.com/solana-program/subscriptions) katkıda bulunanlar
+tarafından sürdürülür.
+
+## Denetim Durumu
+
+Program Cantina tarafından denetlenmiştir. Denetim durumu, temel commit,
+Düzeltmesi doğrulanan commit ve denetlenmemiş güncel fark, deponun
+[`audits/` dizininde](https://github.com/solana-program/subscriptions/tree/main/audits) takip edilir.
+
+## Demo Uygulaması
+
+Programı kendiniz denemek isterseniz, bu bölümde ele alınan kavramların uçtan uca
+uygulamasını görmek için [buradaki örnek uygulamaya](https://solana-subscriptions-program.vercel.app/) göz atabilirsiniz.

@@ -1,0 +1,587 @@
+---
+title: React Hooks
+description: Bangun UI pembayaran kustom dengan React hooks Solana Commerce
+---
+
+<Warning>
+  **Commerce Kit tidak lagi dipelihara**
+
+  Paket Commerce Kit tidak lagi menerima pembaruan maupun perbaikan. Untuk integrasi pembayaran
+  baru, gunakan [Solana Pay](/developers/docs/tools/solana-pay).
+</Warning>
+
+Paket `@solana-commerce/sdk` menyediakan React hooks untuk membangun pengalaman pembayaran
+Solana yang kustom. Hooks ini memberi kontrol penuh atas transfer SOL dan token SPL
+dengan manajemen state bawaan, logika retry otomatis, penanganan error,
+serta helper UI.
+
+Di balik layar, SDK menggunakan [TanStack Query](https://tanstack.com/query) untuk
+caching dan manajemen state, [@solana/kit](https://github.com/anza-xyz/kit) untuk
+primitif Solana, dan bekerja bersama `@solana-commerce/connector`
+untuk koneksi wallet.
+
+## Instalasi
+
+```bash
+npm install @solana-commerce/sdk
+```
+
+## Penyiapan Provider
+
+### `ArcProvider`
+
+`ArcProvider` adalah provider root yang menginisialisasi klien RPC Solana,
+mengelola konfigurasi jaringan, dan menyediakan konektivitas blockchain ke semua
+hooks. Provider ini harus membungkus setiap komponen yang menggunakan hooks SDK.
+
+#### Props
+
+- **`config`** (`ArcWebClientConfig`) - Objek konfigurasi untuk klien Arc
+- **`children`** (`ReactNode`) - Komponen turunan yang akan memiliki akses ke
+  hooks
+- **`queryClient`** (`QueryClient`, opsional) - Klien TanStack Query kustom. Jika
+  tidak disediakan, instance default dibuat secara internal.
+
+#### `ArcWebClientConfig`
+
+Konfigurasi untuk klien Arc yang mengatur konektivitas RPC dan tingkat
+commitment.
+
+##### Field Wajib
+
+Provider secara otomatis terintegrasi dengan `@solana-commerce/connector` melalui
+hook `useConnectorClient`, sehingga tidak diperlukan konfigurasi connector secara eksplisit
+saat digunakan di dalam `ConnectorProvider`.
+
+##### Field Opsional
+
+- **`network`** (`'mainnet' | 'devnet' | 'testnet'`) - Jaringan Solana yang akan
+  dihubungkan. Default: `'mainnet'`.
+
+- **`rpcUrl`** (`string`) - URL endpoint RPC kustom. Jika tidak disediakan, menggunakan
+  endpoint publik untuk jaringan yang dipilih.
+
+- **`commitment`** (`'processed' | 'confirmed' | 'finalized'`) - Tingkat
+  konfirmasi transaksi. Default: `'confirmed'`.
+
+- **`debug`** (`boolean`) - Mengaktifkan logging konsol yang mendetail untuk debugging.
+  Default: `false`.
+
+- **`autoConnect`** (`boolean`) - Menghubungkan ke wallet secara otomatis saat
+  komponen di-mount. Default: `true`.
+
+- **`storage`** (`Storage`) - Adapter penyimpanan kustom untuk menyimpan preferensi
+  wallet secara persisten. Harus mengimplementasikan:
+  - `getItem(key: string): string | null`
+  - `setItem(key: string, value: string): void`
+  - `removeItem(key: string): void`
+
+  Default: `window.localStorage` jika tersedia (hanya di browser). Gunakan ini untuk
+  React Native (`AsyncStorage`) atau penyimpanan kustom yang aman untuk SSR.
+
+#### Integrasi dengan `ConnectorProvider`
+
+Provider ini terintegrasi dengan `ConnectorProvider` dari
+`@solana-commerce/connector`. Selalu bungkus aplikasi Anda dengan `ConnectorProvider`
+sebelum `ArcProvider`:
+
+```tsx
+import { ConnectorProvider } from "@solana-commerce/connector";
+import { ArcProvider } from "@solana-commerce/sdk";
+
+function App() {
+  return (
+    <ConnectorProvider config={{ autoConnect: true }}>
+      <ArcProvider config={{ network: "mainnet", commitment: "confirmed" }}>
+        <YourApp />
+      </ArcProvider>
+    </ConnectorProvider>
+  );
+}
+```
+
+## Hooks Inti
+
+### `useTransferSOL`
+
+Hook untuk mentransfer SOL dengan logika retry otomatis, manajemen state, dan fungsi
+helper UI. Dibangun di atas TanStack Query untuk caching dan deduplikasi request.
+
+#### Signature
+
+```typescript
+function useTransferSOL(
+  initialToInput?: string,
+  initialAmountInput?: string
+): UseTransferSOLReturn;
+```
+
+#### Parameter
+
+- **`initialToInput`** (`string`, opsional) - Nilai awal untuk input alamat
+  penerima. Berguna untuk mengisi formulir secara otomatis.
+- **`initialAmountInput`** (`string`, opsional) - Nilai awal untuk input jumlah
+  dalam SOL. Berguna untuk mengisi formulir secara otomatis.
+
+#### Nilai Kembalian
+
+```typescript
+interface UseTransferSOLReturn {
+  // Core transfer function
+  transferSOL: (options: TransferSOLOptions) => Promise<TransferSOLResult>;
+
+  // State
+  isLoading: boolean;
+  error: Error | null;
+  data: TransferSOLResult | null;
+  reset: () => void;
+
+  // UI Helpers
+  toInput: string;
+  amountInput: string;
+  setToInput: (value: string) => void;
+  setAmountInput: (value: string) => void;
+  handleToInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleAmountInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleSubmit: (event?: {
+    preventDefault?: () => void;
+  }) => Promise<TransferSOLResult | undefined>;
+  transferFromInputs: () => Promise<TransferSOLResult | undefined>;
+}
+```
+
+##### Fungsi Inti
+
+- **`transferSOL`** - Memulai transfer SOL. Mengembalikan promise yang resolve
+  ketika transaksi telah dikonfirmasi onchain.
+
+##### Properti State
+
+- **`isLoading`** (`boolean`) - `true` selama transaksi sedang diproses
+  (penandatanganan, pengiriman, konfirmasi). Gunakan untuk indikator loading dan state
+  tombol.
+
+- **`error`** (`Error | null`) - Objek error jika transaksi gagal di tahap mana pun.
+  `null` jika tidak ada error. Error mencakup penolakan wallet, saldo tidak
+  mencukupi, kegagalan jaringan, dll.
+
+- **`data`** (`TransferSOLResult | null`) - Objek hasil ketika transaksi
+  berhasil. Berisi signature, alamat, jumlah, dan metadata blockchain.
+  `null` sebelum transfer pertama yang berhasil.
+
+- **`reset`** (`() => void`) - Mereset state mutation, menghapus `error` dan
+  `data`. Berguna untuk alur retry atau mereset formulir setelah selesai.
+
+##### Properti & Metode Helper UI
+
+Hook ini menyediakan manajemen state bawaan untuk input formulir:
+
+- **`toInput`** / **`setToInput`** - State terkontrol untuk kolom input alamat
+  penerima
+
+- **`amountInput`** / **`setAmountInput`** - State terkontrol untuk kolom input
+  jumlah (dalam SOL, bukan lamport)
+
+- **`handleToInputChange`** - Handler onChange yang sudah di-bind untuk input penerima:
+  `<input onChange={handleToInputChange} />`
+
+- **`handleAmountInputChange`** - Handler onChange yang sudah di-bind untuk input jumlah:
+  `<input onChange={handleAmountInputChange} />`
+
+- **`transferFromInputs`** - Metode praktis yang mentransfer SOL menggunakan nilai
+  `toInput` dan `amountInput` saat ini. Secara otomatis mengonversi jumlah dari
+  SOL ke lamport.
+
+- **`handleSubmit`** - Handler pengiriman formulir yang memanggil `transferFromInputs()`
+  dan mencegah perilaku default formulir. Gunakan dengan `<form onSubmit={handleSubmit}>`.
+
+#### Opsi
+
+```typescript
+interface TransferSOLOptions {
+  to: string | Address; // Recipient wallet address
+  amount: bigint; // Amount in lamports (1 SOL = 1,000,000,000 lamports)
+  from?: string | Address; // Optional sender address (defaults to connected wallet)
+}
+```
+
+- **`to`** (wajib) - Alamat Solana penerima. Dapat berupa string atau tipe `Address`
+  dari `@solana/kit`.
+
+- **`amount`** (wajib) - Jumlah transfer dalam **lamport** (bukan SOL). Harus berupa
+  `bigint`. Gunakan `BigInt()` atau notasi literal: `1_000_000_000n` = 1 SOL.
+
+- **`from`** (opsional) - Alamat pengirim. Jika tidak disediakan, menggunakan alamat dari
+  wallet yang terhubung. Hanya diperlukan untuk kasus penggunaan lanjutan (misalnya, menandatangani untuk
+  akun yang berbeda).
+
+#### Hasil
+
+Hasil mencakup metadata transaksi, termasuk detail transfer dan
+signature transaksi:
+
+```typescript
+interface TransferSOLResult {
+  signature: string; // Transaction signature (base58)
+  amount: bigint; // Amount transferred in lamports
+  from: Address; // Sender address
+  to: Address; // Recipient address
+  blockTime?: number; // Unix timestamp when transaction was processed
+  slot?: number; // Slot number where transaction was confirmed
+}
+```
+
+#### Arsitektur Internal
+
+**Transaction Builder:** Hook ini menggunakan transaction builder bersama yang:
+
+- Mengambil blockhash baru untuk setiap transaksi
+- Membangun pesan transaksi yang dioptimalkan dengan biaya minimal
+- Menandatangani transaksi menggunakan wallet yang terhubung
+- Mengirim dan mengonfirmasi transaksi dalam satu alur
+
+**Invalidasi Cache:** Setelah transfer berhasil, hook secara otomatis
+menginvalidasi cache TanStack Query untuk:
+
+- Saldo pengirim (alamat `from`)
+- Saldo penerima (alamat `to`)
+
+Ini memastikan komponen mana pun yang menampilkan saldo (misalnya, melalui `useArcClient`)
+otomatis mengambil ulang data dan diperbarui tanpa intervensi manual.
+
+**Konversi Jumlah yang Presisi:** Saat menggunakan `transferFromInputs()`, jumlah
+dikonversi dari SOL ke lamport menggunakan aritmetika berbasis string untuk menghindari
+kesalahan presisi floating-point. Konversi ini:
+
+- Memvalidasi format input (menolak angka negatif dan tidak valid)
+- Menangani hingga 9 angka desimal (1 lamport = 0.000000001 SOL)
+- Memotong atau menambahkan nilai pecahan sesuai kebutuhan
+- Melempar error deskriptif untuk input yang tidak valid
+
+---
+
+### `useTransferToken`
+
+Seperti `useTransferSOL`, hook ini digunakan untuk mentransfer token SPL. Selain
+menangani transfer, hook ini juga menangani pembuatan associated token
+account (ATA) secara otomatis bila diperlukan.
+
+#### Signature
+
+```typescript
+function useTransferToken(
+  initialMintInput?: string,
+  initialToInput?: string,
+  initialAmountInput?: string
+): UseTransferTokenReturn;
+```
+
+#### Parameter
+
+- **`initialMintInput`** (`string`, opsional) - Alamat mint token awal.
+  Berguna untuk transfer dengan token tetap.
+- **`initialToInput`** (`string`, opsional) - Alamat penerima awal.
+- **`initialAmountInput`** (`string`, opsional) - Jumlah awal dalam satuan dasar
+  token (dengan memperhitungkan desimal).
+
+#### Nilai Kembalian
+
+```typescript
+interface UseTransferTokenReturn {
+  // Core transfer function
+  transferToken: (
+    options: TransferTokenOptions
+  ) => Promise<TransferTokenResult>;
+
+  // State
+  isLoading: boolean;
+  error: Error | null;
+  data: TransferTokenResult | null;
+  reset: () => void;
+
+  // UI Helpers
+  mintInput: string;
+  toInput: string;
+  amountInput: string;
+  setMintInput: (value: string) => void;
+  setToInput: (value: string) => void;
+  setAmountInput: (value: string) => void;
+  handleMintInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleToInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleAmountInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleSubmit: (event?: {
+    preventDefault?: () => void;
+  }) => Promise<TransferTokenResult | undefined>;
+  transferFromInputs: () => Promise<TransferTokenResult | undefined>;
+}
+```
+
+Nilai kembaliannya mirip dengan `useTransferSOL` tetapi menyertakan state
+`mintInput` tambahan untuk pemilihan token.
+
+#### Opsi
+
+```typescript
+interface TransferTokenOptions {
+  mint: string | Address; // Token mint address
+  to: string | Address; // Recipient wallet address
+  amount: bigint; // Amount in token's smallest unit
+  from?: string | Address; // Optional sender (defaults to connected wallet)
+  createAccountIfNeeded?: boolean; // Auto-create recipient's ATA (default: true)
+  retryConfig?: TransferRetryConfig; // Optional retry configuration
+}
+```
+
+##### Field Wajib
+
+- **`mint`** - Alamat mint token SPL. Contohnya:
+  - USDC: `'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'`
+  - USDT: `'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'`
+
+- **`to`** - Alamat wallet penerima (bukan token account miliknya). Hook
+  secara otomatis menurunkan associated token account yang benar.
+
+- **`amount`** - Jumlah transfer dalam **satuan terkecil** token. Harus memperhitungkan
+  desimal token:
+  - USDC (6 desimal): `1_000_000n` = 1 USDC
+  - Token berbasis SOL-wrapped (9 desimal): `1_000_000_000n` = 1 token
+
+##### Field Opsional
+
+- **`from`** - Alamat wallet pengirim. Default-nya adalah wallet yang terhubung.
+
+- **`createAccountIfNeeded`** (default: `true`) - Jika penerima tidak memiliki
+  token account untuk mint ini, akun tersebut dibuat secara otomatis sebagai bagian dari
+  transaksi. Jika `false`, transfer akan gagal jika akun penerima
+  tidak ada.
+
+  _Catatan:_ Membuat token account memerlukan deposit rent yang dapat dikembalikan sekitar
+  0.0015 SOL di mainnet (per Oktober 2026). Biaya ini dibayar oleh pengirim.
+
+- **`retryConfig`** - Konfigurasi untuk retry otomatis saat blockhash kedaluwarsa.
+  Lihat [Konfigurasi Retry](#retry-configuration).
+
+#### Hasil
+
+Hasil mencakup metadata transaksi, termasuk detail transfer dan
+signature transaksi:
+
+```typescript
+interface TransferTokenResult {
+  signature: string; // Transaction signature
+  mint: Address; // Token mint address
+  amount: bigint; // Amount transferred
+  from: Address; // Sender wallet address
+  to: Address; // Recipient wallet address
+  fromTokenAccount: Address; // Sender's token account
+  toTokenAccount: Address; // Recipient's token account
+  createdAccount?: boolean; // Whether recipient's ATA was created
+  blockTime?: number; // Transaction timestamp
+  slot?: number; // Block slot number
+}
+```
+
+#### Konfigurasi Retry
+
+Hook ini menyertakan logika retry canggih untuk menangani kedaluwarsa blockhash,
+yang umum terjadi saat jaringan padat.
+
+```typescript
+interface TransferRetryConfig {
+  maxAttempts?: number; // Max retry attempts (default: 3)
+  baseDelay?: number; // Base delay in ms (default: 1000)
+  backoffMultiplier?: number; // Backoff multiplier (default: 1)
+}
+```
+
+- **`maxAttempts`** - Jumlah maksimum percobaan transaksi. Setiap percobaan
+  mengambil blockhash baru. Default: `3`.
+
+- **`baseDelay`** - Jeda dalam milidetik sebelum retry pertama. Default:
+  `1000` (1 detik).
+
+- **`backoffMultiplier`** - Pengali exponential backoff. Setiap retry menunggu
+  `baseDelay * (backoffMultiplier ^ attemptNumber)` milidetik.
+  - `1` = backoff linear (1d, 1d, 1d)
+  - `1.5` = exponential backoff (1d, 1,5d, 2,25d)
+  - `2` = exponential agresif (1d, 2d, 4d)
+
+**Cara Kerja Retry:**
+
+1. **Percobaan Pertama:** Transaksi dibangun dengan blockhash saat ini dan dikirim
+2. **Blockhash Kedaluwarsa:** Jika blockhash menjadi usang sebelum konfirmasi,
+   Solana menolak transaksi
+3. **Retry Otomatis:** Hook mendeteksi kedaluwarsa, mengambil blockhash baru,
+   membangun ulang transaksi, lalu mengirimnya kembali
+4. **Exponential Backoff:** Setiap retry menunggu lebih lama untuk menghindari kepadatan jaringan
+5. **Kegagalan Akhir:** Setelah `maxAttempts`, melempar `BlockhashExpirationError`
+   beserta konteksnya
+
+**Kapan Retry Tidak Terpicu:**
+
+- Error non-blockhash (dana tidak mencukupi, akun tidak valid, dll.) langsung dilempar
+  tanpa retry
+- Hanya error kedaluwarsa blockhash yang memicu mekanisme retry
+
+#### Arsitektur Internal
+
+**Manajemen ATA:**
+
+- Menurunkan associated token account secara deterministik menggunakan
+  `findAssociatedTokenPda` (_Catatan: saat ini hanya Token Program yang
+  didukung_)
+- Memeriksa apakah pengirim memiliki token account (langsung gagal jika pengirim tidak memegang
+  token tersebut)
+- Memeriksa apakah penerima memiliki token account (membuatnya jika diperlukan dan
+  `createAccountIfNeeded: true`)
+- Pemeriksaan akun hanya dijalankan pada percobaan pertama untuk menghindari panggilan RPC yang berlebihan
+  selama retry
+
+**Invalidasi Cache:** Jika berhasil, menginvalidasi cache TanStack Query untuk:
+
+- Saldo token pengirim untuk mint ini
+- Saldo token penerima untuk mint ini
+- Data akun terkait
+
+Ini menjaga semua komponen UI yang menampilkan saldo tetap sinkron secara otomatis.
+
+### `useArcClient`
+
+Hook untuk mengakses klien RPC Solana yang mendasarinya, state wallet, dan konfigurasi
+jaringan. Ini adalah hook tingkat rendah untuk kasus penggunaan lanjutan yang membutuhkan
+akses RPC langsung.
+
+#### Signature
+
+```typescript
+function useArcClient(): ArcClientSnapshot;
+```
+
+#### Nilai Kembalian
+
+```typescript
+interface ArcClientSnapshot {
+  // Wallet State
+  wallet: {
+    wallets: StandardWalletInfo[];
+    selectedWallet: Wallet | null;
+    connected: boolean;
+    connecting: boolean;
+    address: Address | null;
+    signer: TransactionSigner | null;
+    accounts?: Array<{ address: Address; icon?: string; raw?: unknown }>;
+    selectedAccount?: Address | null;
+    capabilities?: { walletSupportsVersioned: boolean };
+    connectors?: Array<{
+      id: string;
+      name: string;
+      icon?: string;
+      available: () => boolean;
+      connect: () => Promise<void>;
+    }>;
+  };
+
+  // Network Configuration
+  network: {
+    rpcUrl: string;
+    isMainnet: boolean;
+    isDevnet: boolean;
+    isTestnet: boolean;
+    canAirdrop: boolean;
+    clusterInfo: ClusterInfo; // { name, rpcUrl, wsUrl?, ... }
+  };
+
+  // Client Configuration
+  config: ArcWebClientConfig;
+
+  // Actions
+  select: (walletName: string) => Promise<void>;
+  disconnect: () => Promise<void>;
+  selectAccount: (accountAddress: Address) => Promise<void>;
+}
+```
+
+##### State
+
+`ArcClientSnapshot` memperluas `ArcWebClient` yang menyediakan akses ke:
+
+- state wallet (alamat, signer, wallet yang tersedia, fitur, dan status wallet)
+- konfigurasi jaringan (endpoint RPC, `isMainnet`/`isDevnet`/`isTestnet`,
+  `canAirdrop`, dan `clusterInfo.name`)
+
+#### Kasus Penggunaan
+
+**Kueri RPC Langsung:**
+
+```tsx
+import { useState, useEffect } from "react";
+import { useArcClient } from "@solana-commerce/sdk";
+import { createSolanaRpc } from "@solana/kit";
+
+function AccountBalance() {
+  const { network, wallet } = useArcClient();
+  const [balance, setBalance] = useState<bigint | null>(null);
+
+  useEffect(() => {
+    if (!wallet.address) return;
+
+    const rpc = createSolanaRpc(network.rpcUrl);
+
+    async function fetchBalance() {
+      // getBalance resolves to { context, value }
+      const { value } = await rpc.getBalance(wallet.address!).send();
+      setBalance(value);
+    }
+
+    fetchBalance();
+  }, [wallet.address, network.rpcUrl]);
+
+  if (!wallet.address) return <div>Connect wallet to see balance</div>;
+
+  if (balance === null) return <div>Loading balance...</div>;
+
+  return <div>Balance: {(Number(balance) / 1e9).toFixed(4)} SOL</div>;
+}
+```
+
+**Komponen yang Sadar Jaringan:**
+
+```tsx
+function NetworkIndicator() {
+  const { network } = useArcClient();
+
+  return (
+    <div>
+      <span>Network: {network.clusterInfo.name}</span>
+      {network.canAirdrop && <button onClick={handleAirdrop}>Airdrop</button>}
+    </div>
+  );
+}
+```
+
+**Rendering Kondisional Berdasarkan Wallet:**
+
+```tsx
+function SendButton() {
+  const { wallet } = useArcClient();
+  const { transferSOL, isLoading } = useTransferSOL();
+
+  if (!wallet.address) {
+    return <div>Connect wallet to send SOL</div>;
+  }
+
+  return (
+    <button
+      onClick={() =>
+        transferSOL({
+          to: "recipient-address",
+          amount: BigInt(1_000_000_000)
+        })
+      }
+      disabled={isLoading}
+    >
+      {isLoading ? "Sending..." : "Send 1 SOL"}
+    </button>
+  );
+}
+```

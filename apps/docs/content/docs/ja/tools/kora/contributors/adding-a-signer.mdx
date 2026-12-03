@@ -1,0 +1,448 @@
+---
+title: Kora への新しいシグナーの追加
+description:
+  このガイドは、自社の鍵管理ソリューションを Kora に統合したいウォレットサービスプロバイダー向けです。シグナーを Kora に追加すると、ノードオペレーターが御社のサービスを利用して、安全にトランザクションへ署名できるようになります。
+anchorAliases:
+  step-2-add-your-signer-to-signertypeconfig-enum: step-3-add-your-signer-to-signertypeconfig-enum
+  step-3-add-build-logic: step-4-add-build-logic
+  step-4-add-validation-logic: step-5-add-validation-logic
+  step-5-export-your-configuration: step-6-export-your-configuration
+---
+
+> **注意:** このガイドは Kora リポジトリの `main` ブランチを対象としています。以下で参照している
+> 統合テストハーネス（`harness_context`、`KoraSpec`、`[[test]]`
+> ターゲット）および `just` レシピは、`main` とベータタグにのみ存在します。
+> `v2.0.5` タグにはこれらは一切含まれていません。
+
+## アーキテクチャの概要
+
+Kora は、すべての署名処理に外部の [`solana-keychain`](https://github.com/solana-foundation/solana-keychain) クレートを使用しています。このアーキテクチャにより、Solana トランザクションに署名するための統一された署名インターフェースが提供されます。Kora に新しいシグナーを追加するには、次の作業が必要です。
+
+1. **1つ目**: `solana-keychain` クレートにシグナーの実装を追加する
+2. **2つ目**: Kora にシグナーの設定サポートを追加する
+
+## ステップバイステップの統合ガイド
+
+### 統合クイックチェックリスト
+
+**パート 1: `solana-keychain` クレートにシグナーを追加する**
+
+- [ ] [solana-keychain 統合ガイド](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md)に従ってシグナーを実装する
+- [ ] PR の承認とクレートの公開を待つ
+
+**パート 2: Kora の設定サポートを追加する**
+
+- [ ] Cargo.toml の依存関係を更新し、`solana-keychain` クレートが（お使いのシグナーを含む）最新バージョンを使用するようにする
+- [ ] シグナーの環境変数用の設定構造体を追加する
+- [ ] `crates/lib/src/signer/config.rs` の `SignerTypeConfig` 列挙型を更新する
+- [ ] シグナーの設定に対する検証ロジックを追加する
+- [ ] 設定からシグナーを構築するビルドロジックを追加する
+- [ ] `crates/lib/src/signer/mod.rs` で設定構造体をエクスポートする
+- [ ] （任意）`crates/lib/src/tests/config_mock.rs` にテスト用モックビルダーを追加する
+- [ ] 設定ファイルのサンプルを更新する
+- [ ] テストスクリプトを更新してシグナーを含める（後述）
+- [ ] ドキュメントを更新してシグナーを含める（後述）
+- [ ] Kora リポジトリに PR を送信する
+
+### Kora にシグナーのサポートを追加する
+
+まず、お使いのシグナーが `solana-keychain` クレートでサポートされていることを確認してください。サポートされていない場合は、次のガイドに従ってください:
+**[https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md)**
+
+#### ステップ 1: Cargo.toml を更新する
+
+Cargo.toml の依存関係を更新し、`solana-keychain` クレートが（お使いのシグナーを含む）最新バージョンを使用するようにします:
+
+```toml
+[dependencies]
+solana-keychain = { version = "2.0.0", default-features = false, features = [
+    "all",
+    "sdk-v4",
+] }
+```
+
+`main` では、`sdk-v4` を使用する `2.x` シリーズを採用しています。`v2.0.5` タグは、`sdk-v3` を使用する `solana-keychain` `0.1.0` に依存しています。
+
+#### ステップ 2: 設定構造体を定義する
+
+`crates/lib/src/signer/config.rs` に、必要な環境変数を定義するシグナー用の新しい設定構造体を追加します。例:
+
+```rust
+/// YourService signer configuration
+#[derive(Clone, Serialize, Deserialize)]
+pub struct YourServiceSignerConfig {
+    pub api_key_env: String,
+    pub api_secret_env: String,
+    pub wallet_id_env: String,
+}
+```
+
+#### ステップ 3: `SignerTypeConfig` 列挙型にシグナーを追加する
+
+`crates/lib/src/signer/config.rs` の `SignerTypeConfig` 列挙型に、お使いのシグナーのバリアントを追加します:
+
+```rust
+/// Signer type-specific configuration
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignerTypeConfig {
+    // Existing signer variants
+    Memory { #[serde(flatten)] config: MemorySignerConfig },
+    // ... existing variants ...
+
+    // Add your signer here
+    YourService {
+        #[serde(flatten)]
+        config: YourServiceSignerConfig,
+    },
+}
+```
+
+#### ステップ 4: ビルドロジックを追加する
+
+同じファイル（`config.rs`）の `SignerConfig` 実装内に、設定からシグナーを構築するメソッドを追加します:
+
+```rust
+impl SignerConfig {
+    pub async fn build_signer_from_config(config: &SignerConfig) -> Result<Signer, KoraError> {
+        match &config.config {
+            // ... existing cases
+
+            SignerTypeConfig::YourService { config: your_service_config } => {
+                Self::build_your_service_signer(your_service_config, &config.name).await
+            }
+        }
+    }
+
+    // Add this new method
+    async fn build_your_service_signer(
+        config: &YourServiceSignerConfig,
+        signer_name: &str,
+    ) -> Result<Signer, KoraError> {
+        // Update the environment variable names to match your signer's configuration
+        let api_key = get_env_var_for_signer(&config.api_key_env, signer_name)?;
+        let api_secret = get_env_var_for_signer(&config.api_secret_env, signer_name)?;
+        let wallet_id = get_env_var_for_signer(&config.wallet_id_env, signer_name)?;
+
+        // Call the constructor from solana-keychain crate
+        Signer::from_your_service(api_key, api_secret, wallet_id)
+            .await
+            .map_err(|e| {
+                KoraError::SigningError(format!(
+                    "Failed to create YourService signer '{signer_name}': {}",
+                    sanitize_error!(e)
+                ))
+            })
+    }
+}
+```
+
+**注意**: メソッド名 `Signer::from_your_service()` は、`solana-keychain` クレートで実装した名前と一致させてください。
+
+#### ステップ 5: 検証ロジックを追加する
+
+`validate_individual_signer_config` メソッドに、シグナーの設定に対する検証を追加します:
+
+```rust
+impl SignerConfig {
+    pub fn validate_individual_signer_config(&self, index: usize) -> Result<(), KoraError> {
+        // ... existing validation
+
+        match &self.config {
+            // ... existing cases
+
+            SignerTypeConfig::YourService { config } => {
+                Self::validate_your_service_config(config, &self.name)
+            }
+        }
+    }
+
+    // Add this new validation method
+    fn validate_your_service_config(
+        config: &YourServiceSignerConfig,
+        signer_name: &str,
+    ) -> Result<(), KoraError> {
+        // Update the environment variable names to match your signer's configuration
+        let env_vars = [
+            ("api_key_env", &config.api_key_env),
+            ("api_secret_env", &config.api_secret_env),
+            ("wallet_id_env", &config.wallet_id_env),
+        ];
+
+        for (field_name, env_var) in env_vars {
+            if env_var.is_empty() {
+                return Err(KoraError::ValidationError(format!(
+                    "YourService signer '{signer_name}' must specify non-empty {field_name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+```
+
+#### ステップ 6: 設定をエクスポートする
+
+`crates/lib/src/signer/mod.rs` のモジュールエクスポートに新しい設定構造体を追加します（公開されている場合はファイルの先頭に追加します）:
+
+```rust
+pub use config::{
+    MemorySignerConfig,
+    PrivySignerConfig,
+    SignerTypeConfig,
+    TurnkeySignerConfig,
+    VaultSignerConfig,
+    YourServiceSignerConfig,  // Add this
+    // ... other exports
+};
+```
+
+## 統合のテスト
+
+### テスト用モックビルダーを追加する
+
+テストを容易にするため、`crates/lib/src/tests/config_mock.rs` の `SignerPoolConfigBuilder` にビルダーメソッドを追加します:
+
+```rust
+impl SignerPoolConfigBuilder {
+    // ... existing methods
+
+    pub fn with_your_service_signer(
+        mut self,
+        name: String,
+        api_key_env: String,
+        api_secret_env: String,
+        wallet_id_env: String,
+        weight: Option<u32>,
+    ) -> Self {
+        let signer = SignerConfig {
+            name,
+            weight,
+            config: SignerTypeConfig::YourService {
+                config: YourServiceSignerConfig {
+                    api_key_env,
+                    api_secret_env,
+                    wallet_id_env,
+                },
+            },
+        };
+        self.config.signers.push(signer);
+        self
+    }
+}
+```
+
+これにより、他のテストでもお使いのシグナーを含むモック設定を簡単に作成できます:
+
+```rust
+use crate::tests::config_mock::SignerPoolConfigBuilder;
+
+let config = SignerPoolConfigBuilder::new()
+    .with_your_service_signer(
+        "yourservice_test".to_string(),
+        "YOUR_SERVICE_API_KEY".to_string(),
+        "YOUR_SERVICE_API_SECRET".to_string(),
+        "YOUR_SERVICE_WALLET_ID".to_string(),
+        Some(1)
+    )
+    .build();
+```
+
+### 環境変数
+
+次のファイルに環境変数のサンプルを追加します:
+
+- `.env.example`（プロジェクトのルート）
+- `.env`（プロジェクトのルート、ローカルテスト用）
+- `sdks/ts/.env`（ローカル専用。`sdks/ts` から実行する際に TypeScript SDK のテストが読み込みます）
+
+```bash
+# YourService Signer Configuration
+YOUR_SERVICE_API_KEY=your_api_key_here
+YOUR_SERVICE_API_SECRET=your_api_secret_here
+YOUR_SERVICE_WALLET_ID=your_wallet_id_here
+```
+
+### 統合テスト
+
+各統合フェーズは、`tests/Cargo.toml` 内の独立した `[[test]]` ターゲットです。すべてのターゲットは、`harness_context` を通じて組み込みの surfnet と Kora ノードを起動し、ゼロからシードされます。Kora は設定をプロセスグローバルな状態で保持するため、新しいシグナーには、既存のターゲット内に新しいモジュールを追加するのではなく、新しいターゲットが必要です。
+
+#### 1. シグナーのフィクスチャを追加する
+
+`tests/src/common/fixtures/` にシグナーの設定を作成します:
+
+```toml
+# tests/src/common/fixtures/signers-your-service.toml
+[signer_pool]
+strategy = "round_robin"
+
+[[signers]]
+name = "yourservice_main"
+type = "your_service"
+api_key_env = "YOUR_SERVICE_API_KEY"
+api_secret_env = "YOUR_SERVICE_API_SECRET"
+wallet_id_env = "YOUR_SERVICE_WALLET_ID"
+```
+
+#### 2. テストターゲットを追加する
+
+`tests/Cargo.toml` にフェーズを登録します:
+
+```toml
+[[test]]
+name = "your_service"
+path = "your_service/main.rs"
+```
+
+次に、`tests/your_service/main.rs` を作成します。このファイルはハーネスがお使いのフィクスチャを参照するように設定し、シグナーを実行する `#[tokio::test]` を少なくとも1つ含める必要があります:
+
+```rust
+#[path = "../src/common/mod.rs"]
+mod common;
+
+use common::*;
+use jsonrpsee::rpc_params;
+
+pub async fn ctx() -> TestContext {
+    harness_context(KoraSpec {
+        config: "tests/src/common/fixtures/kora-test.toml",
+        signers: "tests/src/common/fixtures/signers-your-service.toml",
+        initialize_payments_atas: false,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_your_service_signs_as_fee_payer() {
+    let ctx = ctx().await;
+
+    let response: serde_json::Value = ctx
+        .rpc_call("getPayerSigner", rpc_params![])
+        .await
+        .expect("Failed to get payer signer");
+
+    response.assert_success();
+    assert!(response["signer_address"].as_str().is_some());
+}
+```
+
+キーの検索だけでなく、シグナーの署名経路も実行されるように、`signTransaction` のテストも追加してください。`tests/multi_signer/` は、そのままコピーして使える完全な例です。
+
+#### 3. テストを実行する
+
+```bash
+just install
+
+export YOUR_SERVICE_API_KEY="your_key"
+export YOUR_SERVICE_API_SECRET="your_secret"
+export YOUR_SERVICE_WALLET_ID="your_wallet"
+
+# Run only your phase
+cargo test -p tests --test your_service
+
+# Run every integration phase
+just integration-test
+```
+
+## ドキュメントの要件
+
+PR を送信する際は、以下を含めてください:
+
+### 1. Signers ガイドを更新する
+
+[`ADDING_SIGNERS.md`](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md) ガイドに従ってシグナーのドキュメントを追加し、前提条件、セットアップ、使用方法を説明してください。
+
+````markdown
+## YourService Signer
+
+[YourService](https://yourservice.com) provides [brief description of your
+service].
+
+### Prerequisites
+
+- YourService account
+- API credentials
+- Funded wallet
+
+### Setup
+
+1. Get your API credentials from [dashboard link]
+2. Create a wallet...
+3. Configure environment variables:
+
+```bash
+YOUR_SERVICE_API_KEY="your_api_key"
+YOUR_SERVICE_API_SECRET="your_api_secret"
+YOUR_SERVICE_WALLET_ID="your_wallet_id"
+```
+
+### Configure signers.toml
+
+```toml
+[signer_pool]
+strategy = "round_robin"
+
+[[signers]]
+name = "yourservice_main"
+type = "your_service"
+api_key_env = "YOUR_SERVICE_API_KEY"
+api_secret_env = "YOUR_SERVICE_API_SECRET"
+wallet_id_env = "YOUR_SERVICE_WALLET_ID"
+weight = 1
+```
+
+### Run Kora with YourService Signer
+
+```bash
+kora --config kora.toml rpc start --signers-config signers.toml
+```
+````
+
+### 2. README を更新する
+
+メインの README にあるシグナー一覧に、お使いのサービスを追加します。
+
+## 送信前チェックリスト
+
+- [ ] シグナーが `solana-keychain` クレートでサポートされている
+- [ ] Cargo.toml の `solana-keychain` 依存関係を最新バージョンに更新した
+- [ ] シグナー用の設定構造体を追加した
+- [ ] `SignerTypeConfig` のバリアントを追加した
+- [ ] `build_signer_from_config` にビルドロジックを追加した
+- [ ] `validate_individual_signer_config` に検証ロジックを追加した
+- [ ] `mod.rs` で設定構造体をエクスポートした
+- [ ] （任意）`config_mock.rs` にテスト用モックビルダーメソッドを追加した
+- [ ] コードが警告なしでコンパイルできる
+- [ ] すべてのテストがパスする（`just test`）
+- [ ] コードがフォーマットされている（`just fmt`）
+- [ ] [`ADDING_SIGNERS.md`](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md) に従ってドキュメントを追加した
+- [ ] 設定ファイルのサンプル（`.toml` と `.env.example`）を作成した
+- [ ] ハードコードされた値やシークレットがない
+- [ ] エラーメッセージがわかりやすい
+- [ ] Rust の命名規則（snake_case）に従っている
+- [ ] フォーマットと lint のチェックがパスする（`just check`）
+- [ ] 統合テスト用の API キーについて、Kora チームに連絡する
+
+## サポートを受けるには
+
+- **シグナーの実装について**: [`solana-keychain`](https://github.com/solana-foundation/solana-keychain) リポジトリで Issue を作成してください
+- **Kora との統合について**: 設計に関する議論は、Kora リポジトリで Issue を作成してください
+- コミュニティチャンネルに参加する
+- [`crates/lib/src/signer/config.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/signer/config.rs) にある既存のシグナー設定を確認する（v2.0.5 に固定されています。最新版は [`main`](https://github.com/solana-foundation/kora/blob/main/crates/lib/src/signer/config.rs) を参照してください）
+
+## PR 構成の例
+
+**Kora リポジトリの場合:**
+
+```
+feat(signer): add YourService signer configuration support
+
+- Add YourServiceSignerConfig struct
+- Add YourService variant to SignerTypeConfig enum
+- Add build and validation logic for YourService
+- Add example configuration files
+- Add documentation to SIGNERS.md
+- Add integration tests
+```
+
+Kora エコシステムへようこそ。御社の鍵管理ソリューションをプラットフォームの一部として迎えられることを嬉しく思います。

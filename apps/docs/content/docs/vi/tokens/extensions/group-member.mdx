@@ -1,0 +1,1248 @@
+---
+title: Nhóm Token và Thành viên
+sidebarTitle: "Nhóm token và thành viên"
+description:
+  Tạo mint nhóm và mint thành viên nhóm, lưu dữ liệu nhóm trực tiếp trên mint account bằng các extension GroupPointer, GroupMemberPointer, TokenGroup và TokenGroupMember.
+type: tutorial
+prerequisites:
+  - /developers/docs/tokens/basics/create-mint
+related:
+  - /developers/docs/tokens/extensions/metadata
+  - /developers/docs/tokens/extensions
+---
+
+## Extension Group và Group Member là gì?
+
+Nhóm (group) là một mint đại diện cho một bộ sưu tập. Thành viên nhóm (group member) là một mint
+thuộc về bộ sưu tập đó.
+
+Hãy dùng các extension này khi một mint cần đại diện cho bộ sưu tập và các
+mint khác cần đại diện cho những mục thuộc bộ sưu tập đó.
+
+Token Extension Program có thể lưu dữ liệu nhóm token trực tiếp trên mint bằng
+bốn extension liên quan:
+
+- `GroupPointer` trỏ một mint tới tài khoản lưu dữ liệu của nhóm.
+- `TokenGroup` lưu chính dữ liệu của nhóm, bao gồm update authority,
+  kích thước hiện tại và kích thước tối đa.
+- `GroupMemberPointer` trỏ một mint tới tài khoản lưu dữ liệu của
+  thành viên.
+- `TokenGroupMember` lưu địa chỉ nhóm và số thứ tự thành viên của thành viên đó.
+
+`GroupPointer` và `GroupMemberPointer` có thể tham chiếu tới bất kỳ tài khoản nào do một chương trình
+triển khai [giao diện Token group](https://github.com/solana-program/token-group/tree/main/interface) sở hữu.
+
+Token Extension Program cũng triển khai trực tiếp giao diện đó thông qua các
+mint extension `TokenGroup` và `TokenGroupMember`.
+
+## Trước khi bắt đầu
+
+Các ví dụ trên trang này chạy trên một validator cục bộ tại
+`http://localhost:8899` (WebSocket `ws://localhost:8900`) và nạp tiền cho
+các tài khoản bằng airdrop từ validator đó. Hãy khởi động validator trong một terminal riêng bằng
+[Surfpool](https://surfpool.run) (`surfpool start`) hoặc
+`solana-test-validator` phiên bản 4.1.0 trở lên. Các ví dụ Kit mặc định gửi giao dịch
+phiên bản 1, còn các bản phát hành `solana-test-validator` cũ hơn sẽ từ chối
+(`failed to deserialize solana_transaction::versioned::VersionedTransaction`).
+
+Mỗi phần mã bên dưới liệt kê các gói hoặc crate cần thiết. Các ví dụ TypeScript
+dùng `await` cấp cao nhất, vì vậy hãy chạy chúng dưới dạng ES module, ví dụ bằng
+`npx tsx index.ts` trong một dự án có `package.json` đặt `"type": "module"`.
+
+## Cách tạo nhóm và thành viên được lưu trên mint account
+
+Để tạo nhóm và thành viên được lưu trên mint account:
+
+1. Tạo một mint account cho nhóm và khởi tạo `GroupPointer`.
+2. Khởi tạo mint của nhóm bằng `InitializeMint`.
+3. Khởi tạo `TokenGroup` trên chính mint đó.
+4. Tạo một mint account cho thành viên và khởi tạo `GroupMemberPointer`.
+5. Khởi tạo mint của thành viên bằng `InitializeMint`.
+6. Khởi tạo `TokenGroupMember` trên chính mint đó để nó tham chiếu tới
+   mint của nhóm.
+
+<Steps codePanel>
+  <Step title="Tính kích thước và rent của mint nhóm">
+    Tính kích thước và rent cần thiết cho mint của nhóm.
+
+    ```ts Example focus={15-30}
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const groupMint = await generateKeyPairSigner();
+    const memberMint = await generateKeyPairSigner();
+
+    const groupPointerExtension = extension("GroupPointer", {
+      authority: client.payer.address,
+      groupAddress: groupMint.address
+    });
+    const groupExtension = extension("TokenGroup", {
+      updateAuthority: client.payer.address,
+      mint: groupMint.address,
+      size: 0n,
+      maxSize: 10n
+    });
+    const groupMintSpace = BigInt(
+      getMintSize([groupPointerExtension, groupExtension])
+    );
+    const groupMintCreateSpace = BigInt(getMintSize([groupPointerExtension]));
+    const groupMintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(groupMintSpace)
+      .send();
+    ```
+  </Step>
+
+  <Step title="Tạo và khởi tạo mint nhóm">
+    Tạo mint account của nhóm, khởi tạo `GroupPointer`, khởi tạo
+    mint, và khởi tạo `TokenGroup` trong một giao dịch.
+
+    ```ts Example highlight={41-45} focus={33-59} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const groupMint = await generateKeyPairSigner();
+    const memberMint = await generateKeyPairSigner();
+
+    const groupPointerExtension = extension("GroupPointer", {
+      authority: client.payer.address,
+      groupAddress: groupMint.address
+    });
+    const groupExtension = extension("TokenGroup", {
+      updateAuthority: client.payer.address,
+      mint: groupMint.address,
+      size: 0n,
+      maxSize: 10n
+    });
+    const groupMintSpace = BigInt(
+      getMintSize([groupPointerExtension, groupExtension])
+    );
+    const groupMintCreateSpace = BigInt(getMintSize([groupPointerExtension]));
+    const groupMintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(groupMintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer, // Account funding the new mint account.
+        newAccount: groupMint, // New group mint account to create.
+        lamports: groupMintRent, // Lamports funding the mint account rent.
+        space: groupMintCreateSpace, // Account size in bytes for the mint plus GroupPointer.
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+      }),
+      getInitializeGroupPointerInstruction({
+        mint: groupMint.address, // Mint account that stores the GroupPointer extension.
+        authority: client.payer.address, // Authority allowed to update the group pointer later.
+        groupAddress: groupMint.address // Account address that stores the group data.
+      }),
+      getInitializeMintInstruction({
+        mint: groupMint.address, // Mint account to initialize.
+        decimals: 0, // Number of decimals for the token.
+        mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+        freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+      }),
+      getInitializeTokenGroupInstruction({
+        group: groupMint.address,
+        mint: groupMint.address,
+        mintAuthority: client.payer,
+        updateAuthority: client.payer.address,
+        maxSize: 10n
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="Tính kích thước và rent của mint thành viên">
+    Tính kích thước và rent cần thiết cho mint của thành viên.
+
+    ```ts Example focus={61-76} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const groupMint = await generateKeyPairSigner();
+    const memberMint = await generateKeyPairSigner();
+
+    const groupPointerExtension = extension("GroupPointer", {
+      authority: client.payer.address,
+      groupAddress: groupMint.address
+    });
+    const groupExtension = extension("TokenGroup", {
+      updateAuthority: client.payer.address,
+      mint: groupMint.address,
+      size: 0n,
+      maxSize: 10n
+    });
+    const groupMintSpace = BigInt(
+      getMintSize([groupPointerExtension, groupExtension])
+    );
+    const groupMintCreateSpace = BigInt(getMintSize([groupPointerExtension]));
+    const groupMintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(groupMintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer, // Account funding the new mint account.
+        newAccount: groupMint, // New group mint account to create.
+        lamports: groupMintRent, // Lamports funding the mint account rent.
+        space: groupMintCreateSpace, // Account size in bytes for the mint plus GroupPointer.
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+      }),
+      getInitializeGroupPointerInstruction({
+        mint: groupMint.address, // Mint account that stores the GroupPointer extension.
+        authority: client.payer.address, // Authority allowed to update the group pointer later.
+        groupAddress: groupMint.address // Account address that stores the group data.
+      }),
+      getInitializeMintInstruction({
+        mint: groupMint.address, // Mint account to initialize.
+        decimals: 0, // Number of decimals for the token.
+        mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+        freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+      }),
+      getInitializeTokenGroupInstruction({
+        group: groupMint.address,
+        mint: groupMint.address,
+        mintAuthority: client.payer,
+        updateAuthority: client.payer.address,
+        maxSize: 10n
+      })
+    ]);
+
+    const memberPointerExtension = extension("GroupMemberPointer", {
+      authority: client.payer.address,
+      memberAddress: memberMint.address
+    });
+    const memberExtension = extension("TokenGroupMember", {
+      mint: memberMint.address,
+      group: groupMint.address,
+      memberNumber: 1n
+    });
+    const memberMintSpace = BigInt(
+      getMintSize([memberPointerExtension, memberExtension])
+    );
+    const memberMintCreateSpace = BigInt(getMintSize([memberPointerExtension]));
+    const memberMintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(memberMintSpace)
+      .send();
+    ```
+  </Step>
+
+  <Step title="Tạo và khởi tạo mint thành viên">
+    Tạo mint account của thành viên, khởi tạo `GroupMemberPointer`, khởi tạo
+    mint, và khởi tạo `TokenGroupMember` trong một giao dịch.
+
+    ```ts Example highlight={86-90} focus={78-104} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const groupMint = await generateKeyPairSigner();
+    const memberMint = await generateKeyPairSigner();
+
+    const groupPointerExtension = extension("GroupPointer", {
+      authority: client.payer.address,
+      groupAddress: groupMint.address
+    });
+    const groupExtension = extension("TokenGroup", {
+      updateAuthority: client.payer.address,
+      mint: groupMint.address,
+      size: 0n,
+      maxSize: 10n
+    });
+    const groupMintSpace = BigInt(
+      getMintSize([groupPointerExtension, groupExtension])
+    );
+    const groupMintCreateSpace = BigInt(getMintSize([groupPointerExtension]));
+    const groupMintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(groupMintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer, // Account funding the new mint account.
+        newAccount: groupMint, // New group mint account to create.
+        lamports: groupMintRent, // Lamports funding the mint account rent.
+        space: groupMintCreateSpace, // Account size in bytes for the mint plus GroupPointer.
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+      }),
+      getInitializeGroupPointerInstruction({
+        mint: groupMint.address, // Mint account that stores the GroupPointer extension.
+        authority: client.payer.address, // Authority allowed to update the group pointer later.
+        groupAddress: groupMint.address // Account address that stores the group data.
+      }),
+      getInitializeMintInstruction({
+        mint: groupMint.address, // Mint account to initialize.
+        decimals: 0, // Number of decimals for the token.
+        mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+        freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+      }),
+      getInitializeTokenGroupInstruction({
+        group: groupMint.address,
+        mint: groupMint.address,
+        mintAuthority: client.payer,
+        updateAuthority: client.payer.address,
+        maxSize: 10n
+      })
+    ]);
+
+    const memberPointerExtension = extension("GroupMemberPointer", {
+      authority: client.payer.address,
+      memberAddress: memberMint.address
+    });
+    const memberExtension = extension("TokenGroupMember", {
+      mint: memberMint.address,
+      group: groupMint.address,
+      memberNumber: 1n
+    });
+    const memberMintSpace = BigInt(
+      getMintSize([memberPointerExtension, memberExtension])
+    );
+    const memberMintCreateSpace = BigInt(getMintSize([memberPointerExtension]));
+    const memberMintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(memberMintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer, // Account funding the new mint account.
+        newAccount: memberMint, // New member mint account to create.
+        lamports: memberMintRent, // Lamports funding the mint account rent.
+        space: memberMintCreateSpace, // Account size in bytes for the mint plus GroupMemberPointer.
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+      }),
+      getInitializeGroupMemberPointerInstruction({
+        mint: memberMint.address, // Mint account that stores the GroupMemberPointer extension.
+        authority: client.payer.address, // Authority allowed to update the member pointer later.
+        memberAddress: memberMint.address // Account address that stores the member data.
+      }),
+      getInitializeMintInstruction({
+        mint: memberMint.address, // Mint account to initialize.
+        decimals: 0, // Number of decimals for the token.
+        mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+        freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+      }),
+      getInitializeTokenGroupMemberInstruction({
+        member: memberMint.address,
+        memberMint: memberMint.address,
+        memberMintAuthority: client.payer,
+        group: groupMint.address,
+        groupUpdateAuthority: client.payer
+      })
+    ]);
+    ```
+  </Step>
+</Steps>
+
+<Info>
+**Pointer và thứ tự lệnh**
+
+`GroupPointer` và `GroupMemberPointer` lưu địa chỉ tài khoản
+nơi dữ liệu nhóm hoặc thành viên được lưu giữ. `TokenGroup` và
+`TokenGroupMember` lưu chính dữ liệu nhóm hoặc thành viên.
+
+`GroupPointerInstruction::Initialize` và
+`GroupMemberPointerInstruction::Initialize` phải đứng trước
+`InitializeMint`. `TokenGroupInstruction::InitializeGroup` và
+`TokenGroupInstruction::InitializeMember` phải đứng sau
+`InitializeMint`. Với mỗi mint, `CreateAccount`, lệnh khởi tạo pointer
+và `InitializeMint` phải nằm trong cùng một giao dịch.
+
+</Info>
+
+### Tham chiếu nguồn
+
+`GroupPointer` và `GroupMemberPointer` là các lệnh pointer trong
+Token Extension Program. `TokenGroup` và `TokenGroupMember` tuân theo
+giao diện Token group mà Token Extension Program triển khai.
+
+#### Group Pointer và Group Member Pointer
+
+| Mục                                        | Mô tả                                                                                       | Nguồn                                                                                                                                            |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GroupPointer`                              | Mint extension lưu authority và địa chỉ của tài khoản lưu dữ liệu của một nhóm.  | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/group_pointer/mod.rs#L12-L25)                |
+| `GroupMemberPointer`                        | Mint extension lưu authority và địa chỉ của tài khoản lưu dữ liệu của một thành viên. | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/group_member_pointer/mod.rs#L12-L25)         |
+| `GroupPointerInstruction::Initialize`       | Khởi tạo extension group pointer trước `InitializeMint`.                                  | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/group_pointer/instruction.rs#L22-L38)        |
+| `GroupPointerInstruction::Update`           | Cập nhật địa chỉ nhóm được lưu bởi extension `GroupPointer` của mint.                          | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/group_pointer/instruction.rs#L39-L55)        |
+| `GroupMemberPointerInstruction::Initialize` | Khởi tạo extension group member pointer trước `InitializeMint`.                           | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/group_member_pointer/instruction.rs#L22-L38) |
+| `GroupMemberPointerInstruction::Update`     | Cập nhật địa chỉ thành viên được lưu bởi extension `GroupMemberPointer` của mint.                   | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/group_member_pointer/instruction.rs#L39-L55) |
+| `process_initialize` (`GroupPointer`)       | Ghi authority `GroupPointer` ban đầu và địa chỉ nhóm vào mint.                      | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/group_pointer/processor.rs#L25-L50)            |
+| `process_update` (`GroupPointer`)           | Xác thực group pointer authority, sau đó ghi lại địa chỉ nhóm được lưu của mint.             | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/group_pointer/processor.rs#L52-L78)            |
+| `process_initialize` (`GroupMemberPointer`) | Ghi authority `GroupMemberPointer` ban đầu và địa chỉ thành viên vào mint.               | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/group_member_pointer/processor.rs#L25-L50)     |
+| `process_update` (`GroupMemberPointer`)     | Xác thực group member pointer authority, sau đó ghi lại địa chỉ thành viên được lưu của mint.     | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/group_member_pointer/processor.rs#L52-L78)     |
+
+#### Token Group và Token Group Member
+
+| Mục                                          | Mô tả                                                                                                                             | Nguồn                                                                                                                                 |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `TokenGroup`                                  | Trạng thái của giao diện Token group được lưu trên mint, bao gồm update authority, kích thước hiện tại và kích thước tối đa.                         | [Nguồn](https://github.com/solana-program/token-group/blob/main/interface/src/state.rs#L13-L27)                                       |
+| `TokenGroupMember`                            | Trạng thái của giao diện Token group member được lưu trên mint, bao gồm mint thành viên, địa chỉ nhóm và số thứ tự thành viên.                     | [Nguồn](https://github.com/solana-program/token-group/blob/main/interface/src/state.rs#L64-L76)                                       |
+| `TokenGroupInstruction::InitializeGroup`      | Lệnh của giao diện Token group được Token Extension Program hỗ trợ, dùng để khởi tạo một nhóm mới cho một mint đã được khởi tạo.   | [Nguồn](https://github.com/solana-program/token-group/blob/main/interface/src/instruction.rs#L52-L62)                                 |
+| `TokenGroupInstruction::UpdateGroupMaxSize`   | Lệnh của giao diện Token group được Token Extension Program hỗ trợ, dùng để cập nhật số thành viên tối đa được phép trong một nhóm.  | [Nguồn](https://github.com/solana-program/token-group/blob/main/interface/src/instruction.rs#L64-L70)                                 |
+| `TokenGroupInstruction::UpdateGroupAuthority` | Lệnh của giao diện Token group được Token Extension Program hỗ trợ, dùng để thay đổi hoặc xóa update authority của nhóm.             | [Nguồn](https://github.com/solana-program/token-group/blob/main/interface/src/instruction.rs#L72-L78)                                 |
+| `TokenGroupInstruction::InitializeMember`     | Lệnh của giao diện Token group được Token Extension Program hỗ trợ, dùng để khởi tạo một thành viên mới cho một nhóm đã được khởi tạo. | [Nguồn](https://github.com/solana-program/token-group/blob/main/interface/src/instruction.rs#L80-L92)                                 |
+| `process_initialize_group`                    | Xác thực mint, kiểm tra `GroupPointer` đã có, và cấp phát trạng thái `TokenGroup` trên mint của nhóm.                      | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/token_group/processor.rs#L43-L90)   |
+| `process_update_group_max_size`               | Xác thực update authority hiện tại, sau đó cập nhật kích thước tối đa của nhóm.                                                          | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/token_group/processor.rs#L95-L117)  |
+| `process_update_group_authority`              | Xác thực update authority hiện tại, sau đó thay đổi hoặc xóa update authority của nhóm.                                            | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/token_group/processor.rs#L119-L141) |
+| `process_initialize_member`                   | Xác thực mint thành viên và group authority, tăng kích thước nhóm, và cấp phát trạng thái `TokenGroupMember` trên mint.       | [Nguồn](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/token_group/processor.rs#L143-L202) |
+
+### Kit
+
+Các ví dụ này sử dụng trực tiếp các lệnh Token-2022 được tạo sinh.
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system @solana-program/token-2022
+```
+
+```ts Instructions highlight={73-79,107-111,118-124}
+import {
+  lamports,
+  createClient,
+  generateKeyPairSigner,
+  unwrapOption
+} from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  fetchMint,
+  getInitializeGroupMemberPointerInstruction,
+  getInitializeGroupPointerInstruction,
+  getInitializeMintInstruction,
+  getInitializeTokenGroupInstruction,
+  getInitializeTokenGroupMemberInstruction,
+  getMintSize,
+  isExtension,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)));
+
+const groupMint = await generateKeyPairSigner();
+const memberMint = await generateKeyPairSigner();
+
+const groupPointerExtension = extension("GroupPointer", {
+  authority: client.payer.address,
+  groupAddress: groupMint.address
+});
+const groupExtension = extension("TokenGroup", {
+  updateAuthority: client.payer.address,
+  mint: groupMint.address,
+  size: 0n,
+  maxSize: 10n
+});
+const groupMintSpace = BigInt(
+  getMintSize([groupPointerExtension, groupExtension])
+);
+const groupMintCreateSpace = BigInt(getMintSize([groupPointerExtension]));
+const groupMintRent = await client.rpc
+  .getMinimumBalanceForRentExemption(groupMintSpace)
+  .send();
+
+await client.sendTransaction([
+  getCreateAccountInstruction({
+    payer: client.payer, // Account funding the new mint account.
+    newAccount: groupMint, // New group mint account to create.
+    lamports: groupMintRent, // Lamports funding the mint account rent.
+    space: groupMintCreateSpace, // Account size in bytes for the mint plus GroupPointer.
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+  }),
+  getInitializeGroupPointerInstruction({
+    mint: groupMint.address, // Mint account that stores the GroupPointer extension.
+    authority: client.payer.address, // Authority allowed to update the group pointer later.
+    groupAddress: groupMint.address // Account address that stores the group data.
+  }),
+  getInitializeMintInstruction({
+    mint: groupMint.address, // Mint account to initialize.
+    decimals: 0, // Number of decimals for the token.
+    mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+    freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+  }),
+  getInitializeTokenGroupInstruction({
+    group: groupMint.address, // Mint account that stores the group data.
+    mint: groupMint.address, // Mint that the group data describes.
+    mintAuthority: client.payer, // Signer authorizing group initialization for the mint.
+    updateAuthority: client.payer.address, // Authority allowed to update the group later.
+    maxSize: 10n // Maximum number of members allowed in the group.
+  })
+]);
+
+const memberPointerExtension = extension("GroupMemberPointer", {
+  authority: client.payer.address,
+  memberAddress: memberMint.address
+});
+const memberExtension = extension("TokenGroupMember", {
+  mint: memberMint.address,
+  group: groupMint.address,
+  memberNumber: 1n
+});
+const memberMintSpace = BigInt(
+  getMintSize([memberPointerExtension, memberExtension])
+);
+const memberMintCreateSpace = BigInt(getMintSize([memberPointerExtension]));
+const memberMintRent = await client.rpc
+  .getMinimumBalanceForRentExemption(memberMintSpace)
+  .send();
+
+await client.sendTransaction([
+  getCreateAccountInstruction({
+    payer: client.payer, // Account funding the new mint account.
+    newAccount: memberMint, // New member mint account to create.
+    lamports: memberMintRent, // Lamports funding the mint account rent.
+    space: memberMintCreateSpace, // Account size in bytes for the mint plus GroupMemberPointer.
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+  }),
+  getInitializeGroupMemberPointerInstruction({
+    mint: memberMint.address, // Mint account that stores the GroupMemberPointer extension.
+    authority: client.payer.address, // Authority allowed to update the member pointer later.
+    memberAddress: memberMint.address // Account address that stores the member data.
+  }),
+  getInitializeMintInstruction({
+    mint: memberMint.address, // Mint account to initialize.
+    decimals: 0, // Number of decimals for the token.
+    mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+    freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+  }),
+  getInitializeTokenGroupMemberInstruction({
+    member: memberMint.address, // Mint account that stores the member data.
+    memberMint: memberMint.address, // Mint that the member data describes.
+    memberMintAuthority: client.payer, // Signer authorizing member initialization for the mint.
+    group: groupMint.address, // Group mint that this member belongs to.
+    groupUpdateAuthority: client.payer // Signer matching the group's update authority.
+  })
+]);
+
+const groupMintAccount = await fetchMint(client.rpc, groupMint.address);
+const memberMintAccount = await fetchMint(client.rpc, memberMint.address);
+const groupExtensions = unwrapOption(groupMintAccount.data.extensions) ?? [];
+const memberExtensions = unwrapOption(memberMintAccount.data.extensions) ?? [];
+
+console.log(
+  JSON.stringify(
+    {
+      groupMint: groupMint.address,
+      groupPointer: groupExtensions.find((item) =>
+        isExtension("GroupPointer", item)
+      ),
+      group: groupExtensions.find((item) => isExtension("TokenGroup", item)),
+      memberMint: memberMint.address,
+      memberPointer: memberExtensions.find((item) =>
+        isExtension("GroupMemberPointer", item)
+      ),
+      member: memberExtensions.find((item) =>
+        isExtension("TokenGroupMember", item)
+      )
+    },
+    (_, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+```
+
+### Web3.js v3
+
+Các ví dụ này sử dụng API `@solana/web3.js` v3 theo hướng lớp (class) cùng với
+các trình dựng lệnh `@solana-program`.
+
+```bash Terminal
+npm install @solana/web3.js@3 @solana/kit @solana-program/token-2022
+```
+
+```ts Instructions highlight={71-75,84-90,151-156,165-171}
+import {
+  Connection,
+  Keypair,
+  Transaction,
+  SystemProgram,
+  PublicKey,
+  LAMPORTS_PER_SOL,
+  sendAndConfirmTransaction
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import {
+  TOKEN_2022_PROGRAM_ADDRESS,
+  getMintSize,
+  getMintDecoder,
+  getInitializeMint2Instruction,
+  getInitializeGroupPointerInstruction,
+  getInitializeTokenGroupInstruction,
+  getInitializeGroupMemberPointerInstruction,
+  getInitializeTokenGroupMemberInstruction
+} from "@solana-program/token-2022";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+
+const authority = await Keypair.generate();
+
+const airdropSignature = await connection.requestAirdrop(
+  authority.publicKey,
+  5 * LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction(airdropSignature, "confirmed");
+
+const groupMint = await Keypair.generate();
+
+const spaceWithGroupPointerExtensions = getMintSize([
+  {
+    __kind: "GroupPointer",
+    authority: authority.publicKey.toBase58(),
+    groupAddress: groupMint.publicKey.toBase58()
+  }
+]);
+
+const spaceWithGroupAndGroupPointerExtensions = getMintSize([
+  {
+    __kind: "GroupPointer",
+    authority: authority.publicKey.toBase58(),
+    groupAddress: groupMint.publicKey.toBase58()
+  },
+  {
+    __kind: "TokenGroup",
+    updateAuthority: authority.publicKey.toBase58(),
+    mint: groupMint.publicKey.toBase58(),
+    size: 0n,
+    maxSize: 10n
+  }
+]);
+
+const groupMintRent = await connection.getMinimumBalanceForRentExemption(
+  spaceWithGroupAndGroupPointerExtensions
+);
+
+const { blockhash: latestBlockhash } = await connection.getLatestBlockhash();
+
+const createGroupMintAccountInstruction = SystemProgram.createAccount({
+  fromPubkey: authority.publicKey, // Account funding the new mint account.
+  newAccountPubkey: groupMint.publicKey, // New group mint account to create.
+  lamports: groupMintRent, // Lamports funding the mint account rent.
+  space: spaceWithGroupPointerExtensions, // Account size in bytes for the mint plus GroupPointer.
+  programId: new PublicKey(TOKEN_2022_PROGRAM_ADDRESS) // Program that owns the mint account.
+});
+
+const initializeGroupPointerInstruction = getInitializeGroupPointerInstruction({
+  mint: groupMint.publicKey, // Mint account that stores the GroupPointer extension.
+  authority: authority.publicKey.toBase58(), // Authority allowed to update the group pointer later.
+  groupAddress: groupMint.publicKey.toBase58() // Account address that stores the group data.
+});
+
+const initializeGroupMintInstruction = getInitializeMint2Instruction({
+  mint: groupMint.publicKey, // Mint account to initialize.
+  decimals: 0, // Number of decimals for the token.
+  mintAuthority: authority.publicKey.toBase58(), // Authority allowed to mint new tokens.
+  freezeAuthority: authority.publicKey.toBase58() // Authority allowed to freeze token accounts.
+});
+
+const initializeGroupInstruction = getInitializeTokenGroupInstruction({
+  group: groupMint.publicKey, // Mint account that stores the group data.
+  mint: groupMint.publicKey, // Mint that the group data describes.
+  mintAuthority: authority, // Signer authorizing group initialization for the mint.
+  updateAuthority: authority.publicKey.toBase58(), // Authority allowed to update the group later.
+  maxSize: 10n // Maximum number of members allowed in the group.
+});
+
+const groupTransaction = new Transaction({
+  feePayer: authority.publicKey,
+  recentBlockhash: latestBlockhash
+}).add(
+  createGroupMintAccountInstruction,
+  initializeGroupPointerInstruction,
+  initializeGroupMintInstruction,
+  initializeGroupInstruction
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  groupTransaction,
+  [authority, groupMint],
+  {
+    commitment: "confirmed",
+    skipPreflight: true
+  }
+);
+
+const memberMint = await Keypair.generate();
+
+const spaceWithMemberPointerExtension = getMintSize([
+  {
+    __kind: "GroupMemberPointer",
+    authority: authority.publicKey.toBase58(),
+    memberAddress: memberMint.publicKey.toBase58()
+  }
+]);
+
+const spaceWithMemberAndMemberPointerExtensions = getMintSize([
+  {
+    __kind: "GroupMemberPointer",
+    authority: authority.publicKey.toBase58(),
+    memberAddress: memberMint.publicKey.toBase58()
+  },
+  {
+    __kind: "TokenGroupMember",
+    mint: memberMint.publicKey.toBase58(),
+    group: groupMint.publicKey.toBase58(),
+    memberNumber: 1n
+  }
+]);
+
+const memberMintRent = await connection.getMinimumBalanceForRentExemption(
+  spaceWithMemberAndMemberPointerExtensions
+);
+
+const { blockhash: memberLatestBlockhash } =
+  await connection.getLatestBlockhash();
+
+const createMemberMintAccountInstruction = SystemProgram.createAccount({
+  fromPubkey: authority.publicKey, // Account funding the new mint account.
+  newAccountPubkey: memberMint.publicKey, // New member mint account to create.
+  lamports: memberMintRent, // Lamports funding the mint account rent.
+  space: spaceWithMemberPointerExtension, // Account size in bytes for the mint plus GroupMemberPointer.
+  programId: new PublicKey(TOKEN_2022_PROGRAM_ADDRESS) // Program that owns the mint account.
+});
+
+const initializeMemberPointerInstruction =
+  getInitializeGroupMemberPointerInstruction({
+    mint: memberMint.publicKey, // Mint account that stores the GroupMemberPointer extension.
+    authority: authority.publicKey.toBase58(), // Authority allowed to update the member pointer later.
+    memberAddress: memberMint.publicKey.toBase58() // Account address that stores the member data.
+  });
+
+const initializeMemberMintInstruction = getInitializeMint2Instruction({
+  mint: memberMint.publicKey, // Mint account to initialize.
+  decimals: 0, // Number of decimals for the token.
+  mintAuthority: authority.publicKey.toBase58(), // Authority allowed to mint new tokens.
+  freezeAuthority: authority.publicKey.toBase58() // Authority allowed to freeze token accounts.
+});
+
+const initializeMemberInstruction = getInitializeTokenGroupMemberInstruction({
+  member: memberMint.publicKey, // Mint account that stores the member data.
+  memberMint: memberMint.publicKey, // Mint that the member data describes.
+  memberMintAuthority: authority, // Signer authorizing member initialization for the mint.
+  group: groupMint.publicKey, // Group mint that this member belongs to.
+  groupUpdateAuthority: authority // Signer matching the group's update authority.
+});
+
+const memberTransaction = new Transaction({
+  feePayer: authority.publicKey,
+  recentBlockhash: memberLatestBlockhash
+}).add(
+  createMemberMintAccountInstruction,
+  initializeMemberPointerInstruction,
+  initializeMemberMintInstruction,
+  initializeMemberInstruction
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  memberTransaction,
+  [authority, memberMint],
+  {
+    commitment: "confirmed",
+    skipPreflight: true
+  }
+);
+
+const groupMintAccountInfo = await connection.getAccountInfo(
+  groupMint.publicKey,
+  "confirmed"
+);
+const groupMintExtensions =
+  unwrapOption(
+    getMintDecoder().decode(groupMintAccountInfo!.data).extensions
+  ) ?? [];
+const memberMintAccountInfo = await connection.getAccountInfo(
+  memberMint.publicKey,
+  "confirmed"
+);
+const memberMintExtensions =
+  unwrapOption(
+    getMintDecoder().decode(memberMintAccountInfo!.data).extensions
+  ) ?? [];
+
+console.log(
+  JSON.stringify(
+    {
+      groupMint: groupMint.publicKey,
+      groupPointer: groupMintExtensions.find(
+        (extension) => extension.__kind === "GroupPointer"
+      ),
+      group: groupMintExtensions.find(
+        (extension) => extension.__kind === "TokenGroup"
+      ),
+      memberMint: memberMint.publicKey,
+      memberPointer: memberMintExtensions.find(
+        (extension) => extension.__kind === "GroupMemberPointer"
+      ),
+      member: memberMintExtensions.find(
+        (extension) => extension.__kind === "TokenGroupMember"
+      )
+    },
+    (_, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+```
+
+### Rust
+
+Thêm các dependency này vào `Cargo.toml` (đã kiểm thử với Rust 1.89, 1.98 và 1.99):
+
+```toml Cargo.toml
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+solana-client = "2"
+solana-commitment-config = "2"
+solana-sdk = "2"
+solana-system-interface = "1"
+spl-token-2022-interface = "1"
+spl-token-group-interface = "0.6"
+```
+
+```rust Rust highlight={67-72,82-89,129-134,144-151}
+use anyhow::Result;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::create_account;
+use spl_token_2022_interface::{
+    extension::{
+        group_member_pointer::{
+            instruction::initialize as initialize_group_member_pointer, GroupMemberPointer,
+        },
+        group_pointer::{instruction::initialize as initialize_group_pointer, GroupPointer},
+        BaseStateWithExtensions, ExtensionType, StateWithExtensions,
+    },
+    instruction::initialize_mint,
+    state::Mint,
+    ID as TOKEN_2022_PROGRAM_ID,
+};
+use spl_token_group_interface::{
+    instruction::{initialize_group, initialize_member},
+    state::{TokenGroup, TokenGroupMember},
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = RpcClient::new_with_commitment(
+        String::from("http://localhost:8899"),
+        CommitmentConfig::confirmed(),
+    );
+    let authority = Keypair::new();
+
+    let airdrop_signature = client
+        .request_airdrop(&authority.pubkey(), 5_000_000_000)
+        .await?;
+
+    loop {
+        let confirmed = client.confirm_transaction(&airdrop_signature).await?;
+        if confirmed {
+            break;
+        }
+    }
+
+    let group_mint = Keypair::new();
+
+    let group_mint_space =
+        ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::GroupPointer])?;
+
+    let group_mint_space_with_data = ExtensionType::try_calculate_account_len::<Mint>(&[
+        ExtensionType::GroupPointer,
+        ExtensionType::TokenGroup,
+    ])?;
+
+    let group_mint_rent = client
+        .get_minimum_balance_for_rent_exemption(group_mint_space_with_data)
+        .await?;
+
+    let create_group_mint_account_instruction = create_account(
+        &authority.pubkey(),     // Account funding the new mint account.
+        &group_mint.pubkey(),    // New group mint account to create.
+        group_mint_rent,         // Lamports funding the mint account rent.
+        group_mint_space as u64, // Account size in bytes for the mint plus GroupPointer.
+        &TOKEN_2022_PROGRAM_ID,  // Program that owns the mint account.
+    );
+
+    let initialize_group_pointer_instruction = initialize_group_pointer(
+        &TOKEN_2022_PROGRAM_ID,
+        &group_mint.pubkey(),      // Mint account that stores the GroupPointer extension.
+        Some(authority.pubkey()),  // Authority allowed to update the group pointer later.
+        Some(group_mint.pubkey()), // Account address that stores the group data.
+    )?;
+
+    let initialize_group_mint_instruction = initialize_mint(
+        &TOKEN_2022_PROGRAM_ID,    // Program that owns the mint account.
+        &group_mint.pubkey(),      // Mint account to initialize.
+        &authority.pubkey(),       // Authority allowed to mint new tokens.
+        Some(&authority.pubkey()), // Authority allowed to freeze token accounts.
+        0,                         // Number of decimals for the token.
+    )?;
+
+    let initialize_group_instruction = initialize_group(
+        &TOKEN_2022_PROGRAM_ID,   // Program that owns the mint account.
+        &group_mint.pubkey(),     // Mint account that stores the group data.
+        &group_mint.pubkey(),     // Mint that the group data describes.
+        &authority.pubkey(),      // Signer authorizing group initialization for the mint.
+        Some(authority.pubkey()), // Authority allowed to update the group later.
+        10,                       // Maximum number of members allowed in the group.
+    );
+
+    let group_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_group_mint_account_instruction,
+            initialize_group_pointer_instruction,
+            initialize_group_mint_instruction,
+            initialize_group_instruction,
+        ],
+        Some(&authority.pubkey()),
+        &[&authority, &group_mint],
+        client.get_latest_blockhash().await?,
+    );
+
+    client
+        .send_and_confirm_transaction(&group_transaction)
+        .await?;
+
+    let member_mint = Keypair::new();
+
+    let member_mint_space =
+        ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::GroupMemberPointer])?;
+
+    let member_mint_space_with_data = ExtensionType::try_calculate_account_len::<Mint>(&[
+        ExtensionType::GroupMemberPointer,
+        ExtensionType::TokenGroupMember,
+    ])?;
+
+    let member_mint_rent = client
+        .get_minimum_balance_for_rent_exemption(member_mint_space_with_data)
+        .await?;
+
+    let create_member_mint_account_instruction = create_account(
+        &authority.pubkey(),      // Account funding the new mint account.
+        &member_mint.pubkey(),    // New member mint account to create.
+        member_mint_rent,         // Lamports funding the mint account rent.
+        member_mint_space as u64, // Account size in bytes for the mint plus GroupMemberPointer.
+        &TOKEN_2022_PROGRAM_ID,   // Program that owns the mint account.
+    );
+
+    let initialize_member_pointer_instruction = initialize_group_member_pointer(
+        &TOKEN_2022_PROGRAM_ID,
+        &member_mint.pubkey(),      // Mint account that stores the GroupMemberPointer extension.
+        Some(authority.pubkey()),   // Authority allowed to update the member pointer later.
+        Some(member_mint.pubkey()), // Account address that stores the member data.
+    )?;
+
+    let initialize_member_mint_instruction = initialize_mint(
+        &TOKEN_2022_PROGRAM_ID,    // Program that owns the mint account.
+        &member_mint.pubkey(),     // Mint account to initialize.
+        &authority.pubkey(),       // Authority allowed to mint new tokens.
+        Some(&authority.pubkey()), // Authority allowed to freeze token accounts.
+        0,                         // Number of decimals for the token.
+    )?;
+
+    let initialize_member_instruction = initialize_member(
+        &TOKEN_2022_PROGRAM_ID, // Program that owns the mint account.
+        &member_mint.pubkey(),  // Mint account that stores the member data.
+        &member_mint.pubkey(),  // Mint that the member data describes.
+        &authority.pubkey(),    // Signer authorizing member initialization for the mint.
+        &group_mint.pubkey(),   // Group mint that this member belongs to.
+        &authority.pubkey(),    // Signer matching the group's update authority.
+    );
+
+    let member_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_member_mint_account_instruction,
+            initialize_member_pointer_instruction,
+            initialize_member_mint_instruction,
+            initialize_member_instruction,
+        ],
+        Some(&authority.pubkey()),
+        &[&authority, &member_mint],
+        client.get_latest_blockhash().await?,
+    );
+
+    client
+        .send_and_confirm_transaction(&member_transaction)
+        .await?;
+
+    let group_mint_account = client.get_account(&group_mint.pubkey()).await?;
+    let group_mint_state = StateWithExtensions::<Mint>::unpack(&group_mint_account.data)?;
+
+    let group_pointer = group_mint_state.get_extension::<GroupPointer>()?;
+    let token_group = group_mint_state.get_extension::<TokenGroup>()?;
+    let member_mint_account = client.get_account(&member_mint.pubkey()).await?;
+    let member_mint_state = StateWithExtensions::<Mint>::unpack(&member_mint_account.data)?;
+
+    let member_pointer = member_mint_state.get_extension::<GroupMemberPointer>()?;
+    let token_group_member = member_mint_state.get_extension::<TokenGroupMember>()?;
+
+    println!("\nGroup Mint: {}", group_mint.pubkey());
+    println!("\nGroup Pointer: {:#?}", group_pointer);
+    println!("\nToken Group: {:#?}", token_group);
+    println!("\nMember Mint: {}", member_mint.pubkey());
+    println!("\nGroup Member Pointer: {:#?}", member_pointer);
+    println!("\nToken Group Member: {:#?}", token_group_member);
+
+    Ok(())
+}
+```
+
+### Web3.js (legacy)
+
+Các ví dụ này sử dụng `@solana/web3.js` bản legacy cùng với `@solana/spl-token`, bao gồm
+các hàm hỗ trợ token group của nó.
+
+<LegacyWeb3jsNotice />
+
+```bash Terminal
+npm install @solana/web3.js@1 @solana/spl-token
+```
+
+```ts Instructions highlight={62-68,78-85,135-141,151-158}
+import {
+  Connection,
+  Keypair,
+  Transaction,
+  SystemProgram,
+  LAMPORTS_PER_SOL,
+  sendAndConfirmTransaction
+} from "@solana/web3.js";
+import {
+  TOKEN_2022_PROGRAM_ID,
+  ExtensionType,
+  getMintLen,
+  getMint,
+  createInitializeMintInstruction,
+  createInitializeGroupPointerInstruction,
+  createInitializeGroupInstruction,
+  createInitializeGroupMemberPointerInstruction,
+  createInitializeMemberInstruction,
+  getGroupPointerState,
+  getGroupMemberPointerState,
+  getTokenGroupState,
+  getTokenGroupMemberState
+} from "@solana/spl-token";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+
+const authority = Keypair.generate();
+
+const airdropSignature = await connection.requestAirdrop(
+  authority.publicKey,
+  5 * LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction(airdropSignature, "confirmed");
+
+const groupMint = Keypair.generate();
+
+const groupPointerExtensions = [ExtensionType.GroupPointer];
+const spaceWithGroupPointerExtensions = getMintLen(groupPointerExtensions);
+
+const groupAndGroupPointerExtensions = [
+  ExtensionType.GroupPointer,
+  ExtensionType.TokenGroup
+];
+const spaceWithGroupAndGroupPointerExtensions = getMintLen(
+  groupAndGroupPointerExtensions
+);
+
+const groupMintRent = await connection.getMinimumBalanceForRentExemption(
+  spaceWithGroupAndGroupPointerExtensions
+);
+
+const { blockhash: latestBlockhash } = await connection.getLatestBlockhash();
+
+const createGroupMintAccountInstruction = SystemProgram.createAccount({
+  fromPubkey: authority.publicKey, // Account funding the new mint account.
+  newAccountPubkey: groupMint.publicKey, // New group mint account to create.
+  lamports: groupMintRent, // Lamports funding the mint account rent.
+  space: spaceWithGroupPointerExtensions, // Account size in bytes for the mint plus GroupPointer.
+  programId: TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+});
+
+const initializeGroupPointerInstruction =
+  createInitializeGroupPointerInstruction(
+    groupMint.publicKey, // Mint account that stores the GroupPointer extension.
+    authority.publicKey, // Authority allowed to update the group pointer later.
+    groupMint.publicKey, // Account address that stores the group data.
+    TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+  );
+
+const initializeGroupMintInstruction = createInitializeMintInstruction(
+  groupMint.publicKey, // Mint account to initialize.
+  0, // Number of decimals for the token.
+  authority.publicKey, // Authority allowed to mint new tokens.
+  authority.publicKey, // Authority allowed to freeze token accounts.
+  TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+);
+
+const initializeGroupInstruction = createInitializeGroupInstruction({
+  programId: TOKEN_2022_PROGRAM_ID, // Token program that owns the mint.
+  group: groupMint.publicKey, // Mint account that stores the group data.
+  mint: groupMint.publicKey, // Mint that the group data describes.
+  mintAuthority: authority.publicKey, // Signer authorizing group initialization for the mint.
+  updateAuthority: authority.publicKey, // Authority allowed to update the group later.
+  maxSize: 10n // Maximum number of members allowed in the group.
+});
+
+const groupTransaction = new Transaction({
+  feePayer: authority.publicKey,
+  recentBlockhash: latestBlockhash
+}).add(
+  createGroupMintAccountInstruction,
+  initializeGroupPointerInstruction,
+  initializeGroupMintInstruction,
+  initializeGroupInstruction
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  groupTransaction,
+  [authority, groupMint],
+  {
+    commitment: "confirmed",
+    skipPreflight: true
+  }
+);
+
+const memberMint = Keypair.generate();
+
+const memberPointerExtensions = [ExtensionType.GroupMemberPointer];
+const spaceWithMemberPointerExtension = getMintLen(memberPointerExtensions);
+
+const memberAndMemberPointerExtensions = [
+  ExtensionType.GroupMemberPointer,
+  ExtensionType.TokenGroupMember
+];
+const spaceWithMemberAndMemberPointerExtensions = getMintLen(
+  memberAndMemberPointerExtensions
+);
+
+const memberMintRent = await connection.getMinimumBalanceForRentExemption(
+  spaceWithMemberAndMemberPointerExtensions
+);
+
+const { blockhash: memberLatestBlockhash } =
+  await connection.getLatestBlockhash();
+
+const createMemberMintAccountInstruction = SystemProgram.createAccount({
+  fromPubkey: authority.publicKey, // Account funding the new mint account.
+  newAccountPubkey: memberMint.publicKey, // New member mint account to create.
+  lamports: memberMintRent, // Lamports funding the mint account rent.
+  space: spaceWithMemberPointerExtension, // Account size in bytes for the mint plus GroupMemberPointer.
+  programId: TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+});
+
+const initializeMemberPointerInstruction =
+  createInitializeGroupMemberPointerInstruction(
+    memberMint.publicKey, // Mint account that stores the GroupMemberPointer extension.
+    authority.publicKey, // Authority allowed to update the member pointer later.
+    memberMint.publicKey, // Account address that stores the member data.
+    TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+  );
+
+const initializeMemberMintInstruction = createInitializeMintInstruction(
+  memberMint.publicKey, // Mint account to initialize.
+  0, // Number of decimals for the token.
+  authority.publicKey, // Authority allowed to mint new tokens.
+  authority.publicKey, // Authority allowed to freeze token accounts.
+  TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+);
+
+const initializeMemberInstruction = createInitializeMemberInstruction({
+  programId: TOKEN_2022_PROGRAM_ID, // Token program that owns the mint.
+  member: memberMint.publicKey, // Mint account that stores the member data.
+  memberMint: memberMint.publicKey, // Mint that the member data describes.
+  memberMintAuthority: authority.publicKey, // Signer authorizing member initialization for the mint.
+  group: groupMint.publicKey, // Group mint that this member belongs to.
+  groupUpdateAuthority: authority.publicKey // Signer matching the group's update authority.
+});
+
+const memberTransaction = new Transaction({
+  feePayer: authority.publicKey,
+  recentBlockhash: memberLatestBlockhash
+}).add(
+  createMemberMintAccountInstruction,
+  initializeMemberPointerInstruction,
+  initializeMemberMintInstruction,
+  initializeMemberInstruction
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  memberTransaction,
+  [authority, memberMint],
+  {
+    commitment: "confirmed",
+    skipPreflight: true
+  }
+);
+
+const groupMintAccount = await getMint(
+  connection,
+  groupMint.publicKey,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+const memberMintAccount = await getMint(
+  connection,
+  memberMint.publicKey,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+
+console.log(
+  JSON.stringify(
+    {
+      groupMint: groupMint.publicKey,
+      groupPointer: getGroupPointerState(groupMintAccount),
+      group: getTokenGroupState(groupMintAccount),
+      memberMint: memberMint.publicKey,
+      memberPointer: getGroupMemberPointerState(memberMintAccount),
+      member: getTokenGroupMemberState(memberMintAccount)
+    },
+    (_, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+```

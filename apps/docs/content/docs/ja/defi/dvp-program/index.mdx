@@ -1,0 +1,273 @@
+---
+title: Delivery vs Payment(DvP)プログラム
+sidebarTitle: "Delivery vs Payment(DvP)プログラム"
+description:
+  Solana Foundation の DvP プログラムは、アセットレッグと現金レッグをプログラム所有のエスクローで保持し、取引で指定された決済権限者が両方を 1 つのトランザクションで決済するまで預かります。プログラム ID、ロール、アカウント構成、エラー、対応トークン、TypeScript と Rust によるステップバイステップのガイドを扱います。
+type: reference
+related:
+  - /developers/docs/defi/dvp-program/create-a-trade
+  - /developers/docs/tokenization/dvp
+  - /developers/docs/tokenization/token-acl
+"og:title": Solana DvP Program for Atomic Delivery versus Payment
+"twitter:title": Solana DvP Program for Atomic Delivery versus Payment
+---
+
+DvP プログラムは、Solana における delivery versus payment(DvP)の標準プログラムで、Solana Foundation が保守し、Cantina が監査しています。2 者が取引に合意し、それぞれが通常のトークン転送でエスクローアカウントに自分のレッグを送ると、決済権限者が両方のレッグを 1 つのトランザクションで決済します。そのため、両方が移動するか、どちらも移動しないかのいずれかになります。決済権限者は、取引を手配した取引所やエージェントなど、取引で指定された第三のアドレスです。どちらの当事者もプログラムを作成・デプロイする必要はなく、標準のトークン転送(`TransferChecked`)を送信できるウォレットやカストディアンであれば、DvP 固有の連携なしでレッグに入金できます。決済までの間は、どちらの当事者も自分のレッグを引き出したり、取引を取り消したりできます。
+
+<Warning>
+
+**操作する前にレコードを確認してください**
+
+取引レコードの作成は許可不要(permissionless)であるため、レコードが存在しても合意の証明にはなりません。各当事者は入金前に、決済権限者は決済前に、保存されている条件を確認してください([検証](#verification-before-funding-and-settlement)を参照)。
+
+</Warning>
+
+## 仕組み
+
+各取引には、プログラム所有のレコードと、レッグごとに 1 つずつ、計 2 つのエスクローアカウントが作成されます。アセットレッグの当事者(`user_a`)と現金レッグの当事者(`user_b`)は、それぞれのレッグのエスクローアカウントにトークンを転送して入金します。決済できる署名者は決済権限者のみです。決済では、各レッグの合意額が相手側に転送され、余剰分はそのレッグの所有者に返却され、レコードと両方のエスクローがクローズされます。アトミック性は Solana の[トランザクション](/developers/docs/core/transactions)によって実現されます。両方の転送が 1 つのトランザクションに含まれるため、両方が反映されるか、どちらも反映されないかのいずれかになります。
+
+返金、引き出し、余剰分の返却はすべて、当事者自身の associated token account に送られます。`user_a` の場合は `mint_a` 用、`user_b` の場合は `mint_b` 用のアカウントです。カストディアンやトレジャリーシステムは自身のアカウントからレッグに入金できますが、返却されるものはすべて当事者のアカウントに入り、カストディアンには戻りません。また、各取引には永続的なマーカーアカウントが残ります([状態](#state)を参照)。
+
+## ガイド
+
+ステップごとのページでは、1 件の取引を作成から決済まで進めます。各 instruction について TypeScript と Rust のコードを掲載しています。
+
+<Columns cols={2}>
+  <Card title="取引を作成する" href="/developers/docs/defi/dvp-program/create-a-trade">
+    クライアントをインストールし、CreateDvp で取引条件を記録します
+  </Card>
+  <Card title="レッグに入金する" href="/developers/docs/defi/dvp-program/fund-the-legs">
+    保存された条件を確認してから、通常の転送で各レッグに入金します
+  </Card>
+  <Card title="取引を決済する" href="/developers/docs/defi/dvp-program/settle-the-trade">
+    決済権限者として、両方のレッグを 1 つのトランザクションで決済します
+  </Card>
+  <Card title="取引を解消する" href="/developers/docs/defi/dvp-program/unwind-a-trade">
+    レッグの引き出し、取引のキャンセルまたは拒否、遅れて入金された資産の回収を行います
+  </Card>
+</Columns>
+
+[devnet デモ](https://solana.com/delivery-vs-payment/demo)では、取引を最初から最後まで実行します。取引を作成し、標準のトークン転送で両方のエスクローに入金し、両方のレッグを 1 つのトランザクションで決済します。
+
+## プログラムとデリゲーションの選び方
+
+[デリゲーションを使った Delivery vs Payment(DvP)](/developers/docs/tokenization/dvp)は、プログラムを使わずに同じ交換を決済します。各当事者が自分のポジションを決済エージェントにデリゲートし、エージェントが両方のレッグを 1 つのトランザクションで移動します。
+
+- **プログラム**はデリゲーションを必要としないため、token account あたりデリゲートは 1 つまでという制限が適用されず、決済権限者が受取先を変更することもできません。ただし、各取引はアップグレード可能なプログラムとそのアップグレード権限に依存します。
+- **デリゲーションパターン**はプログラムに依存せず、Scaled UI Amount を持つ mint でも動作します。プログラムはそのような mint を拒否するため、Mosaic の `tokenized-security` テンプレートから作成された mint はすべて対象外になります([mint 設定の制約](#mint-configuration-constraints)を参照)。
+
+## ロール
+
+プログラムは対称的です。インターフェースでは、2 者は `mint_a` を引き渡す `user_a` と、`mint_b` を引き渡す `user_b` です。README と生成されたクライアントでは `mint_a` をアセットレッグ、`mint_b` を現金レッグと呼んでおり、本ページもその慣例に従いますが、プログラム上、現金レッグが現金性の資産である必要はありません。2 つのアセットや 2 つのステーブルコインでも同じように決済されます。
+
+| ロール                 | 対象                               | 署名                                              | 備考                                                                                                                                                                                                     |
+| -------------------- | --------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| アセットレッグの当事者      | `user_a`。`mint_a` を引き渡す       | 自身の入金転送、Reclaim、Reject、Recover | keypair ウォレット、またはマルチシグ vault などの PDA ベースのスマートウォレット。SPL Token multisig アカウントや program account は当事者になれません。その場合、Create は `PartyNotSignerCapable` で失敗します                   |
+| 現金レッグの当事者       | `user_b`。`mint_b` を引き渡す       | 自身の入金転送、Reclaim、Reject、Recover | 同じ要件                                                                                                                                                                                          |
+| 決済権限者 | 作成時に指定される第三のアドレス | Settle、Cancel                                     | 決済できる唯一の署名者。受取先は作成時に固定されるため、変更することはできません。決済またはキャンセルの際に、クローズされたアカウントの rent を受け取ります                                         |
+| rent 支払者           | `CreateDvp` に署名した人         | Create                                             | レコード、nonce tombstone、2 つのエスクローの rent(アカウントを維持するための SOL デポジット)を負担します。rent の受取人としては記録されません。クローズされたアカウントの rent は、取引をクローズした人に渡ります |
+
+## プログラム ID
+
+```text
+dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq
+```
+
+| クラスター      | プログラム                                       | アップグレード権限                              | 最終デプロイ slot |
+| ------------ | --------------------------------------------- | ---------------------------------------------- | ------------------ |
+| mainnet      | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `DXtFpbPjcn2hxPnw79x1Pfoj35vXh5AsWBkS37YnXMVv` | 452,058,374        |
+| devnet       | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `5EX1zFeJWj4rGYZv432WnYw8CbaSUeTdxPx4r573UgYU` | 479,376,863        |
+
+プログラムは両方のクラスターでアップグレード可能です。上記の数値は、2026年10月2日に `solana program show` が報告した値です。最新の値は同じコマンドを実行して確認してください。devnet のビルドは、ステップページが基準としているコミット([インストール](/developers/docs/defi/dvp-program/create-a-trade#install)を参照)より古いものですが、instruction とエラーのセットは同じです。
+
+## ライフサイクル
+
+```mermaid
+flowchart TD
+  accTitle: DvP trade lifecycle
+  accDescr: CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open.
+  C["CreateDvp<br/>anyone; the rent payer signs"] --> FA["Fund escrow A<br/>asset-leg party, TransferChecked"]
+  C --> FB["Fund escrow B<br/>cash-leg party, TransferChecked"]
+  FA --> G{Both legs<br/>funded?}
+  FB --> G
+  G -->|settlement authority| S["SettleDvp<br/>cash to A, asset to B;<br/>surplus refunded;<br/>accounts closed"]
+  G -->|settlement authority| X["CancelDvp<br/>both legs refunded;<br/>accounts closed"]
+  G -->|either party| R["RejectDvp<br/>both legs refunded;<br/>accounts closed"]
+  FA -.->|asset-leg party, while open| L["ReclaimDvp<br/>own leg back;<br/>trade stays open"]
+  S -.->|escrow recreated after close| V["RecoverDvp<br/>drain the recreated escrow"]
+  class S focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7ac83b34b476">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+</div>
+
+取引は `CreateDvp` から、Settle、Cancel、Reject のいずれかでクローズされるまでオープンです。入金には専用の instruction はなく、エスクローアカウントが合意額以上を保持した時点でレッグが入金済みとなります。Reclaim はレッグ単位で行われ、取引はオープンのままなので、一方のレッグに問題があっても、もう一方の当事者が取引全体をキャンセルする必要はありません。
+
+## 状態
+
+各取引には、プログラムが所有する 458 バイトの `SwapDvp` アカウントが 1 つあります。そのアドレスは、決済権限者、2 者の当事者、2 つの mint、nonce から導出されます(シード `["dvp", settlement_authority, user_a, user_b, mint_a, mint_b, nonce]`)。金額と時刻はアカウント内に保存されておりアドレスには影響しないため、推測するのではなく読み取る必要があります。小さなマーカーアカウントである nonce tombstone(`["nonce", swap_dvp]`)は取引とともに作成され、クローズされることはありません。そのため、当事者、mint、権限者、nonce の各組み合わせは 1 件の取引にしか使用できません。
+
+```mermaid
+flowchart TD
+  accTitle: Accounts of one DvP trade
+  accDescr: The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed.
+  R["SwapDvp record, 458 bytes<br/>PDA of #quot;dvp#quot;, settlement_authority,<br/>user_a, user_b, mint_a, mint_b, nonce"]
+  R -->|token account owner| EA["Escrow A<br/>ATA of the record for mint_a"]
+  R -->|token account owner| EB["Escrow B<br/>ATA of the record for mint_b"]
+  R -.->|created with the trade| N["Nonce tombstone<br/>PDA of #quot;nonce#quot;, the record<br/>no data, never closed"]
+  class R focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="ca23f17b3234">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+</div>
+
+| フィールド                                  | 型          | 意味                                                                                                 |
+| -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `bump`                                 | `u8`          | PDA bump                                                                                                |
+| `user_a`, `user_b`                     | `Pubkey`      | 2 者の当事者                                                                                         |
+| `mint_a`, `mint_b`                     | `Pubkey`      | アセットレッグと現金レッグの mint                                                                        |
+| `settlement_authority`                 | `Pubkey`      | 決済またはキャンセルできる唯一の署名者                                                               |
+| `token_program_a`, `token_program_b`   | `Pubkey`      | 各 mint を所有する token program。1 つの取引で SPL Token と Token-2022 のレッグを混在させることができます                    |
+| `amount_a`, `amount_b`                 | `u64`         | 各レッグの合意額(mint の最小単位、base units)                                 |
+| `expiry_timestamp`                     | `i64`         | このネットワーク時刻(オンチェーンクロック)以降、Settle は拒否されます。Reclaim、Cancel、Reject は引き続き利用できます |
+| `nonce`                                | `u64`         | 他のシードが同じ取引を区別するための値。1 回限り有効                                             |
+| `ref_string`                           | `[u8; 64]`    | 不透明なクライアント参照。ゼロ埋めされます。プログラムはこれを読み取りません                                     |
+| `user_a_settlement_destination`        | `Pubkey`      | Settle 時に現金レッグを受け取るアドレス。デフォルトは `user_a`                                                   |
+| `user_b_settlement_destination`        | `Pubkey`      | Settle 時にアセットレッグを受け取るアドレス。デフォルトは `user_b`                                                  |
+| `mint_a_authority`, `mint_b_authority` | `Pubkey`      | 作成時に記録された mint 権限者。いずれかが変更されていると Settle は失敗します                           |
+| `earliest_settlement_timestamp`        | `Option<i64>` | 設定されている場合、このネットワーク時刻より前の Settle は拒否されます                                                     |
+
+フィールド一覧は、[取引を作成する](/developers/docs/defi/dvp-program/create-a-trade#install)に記載のコミットにおけるプログラムの IDL に基づいています。
+
+## Instructions
+
+| Instruction  | 署名者               | 効果                                                                                                                                                              |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CreateDvp`  | 任意の支払者            | `SwapDvp` レコード、その nonce tombstone、2 つのエスクローアカウントを作成します。トークンは移動しません                                                                        |
+| `ReclaimDvp` | `user_a` または `user_b` | 署名者自身のレッグをエスクローから返却します。取引はオープンのままで、レッグには再度入金できます                                                                      |
+| `SettleDvp`  | 決済権限者 | `amount_a` を `user_b` の受取先に、`amount_b` を `user_a` の受取先に転送し、余剰分をそのレッグの当事者に返却して、レコードと両方のエスクローをクローズします |
+| `CancelDvp`  | 決済権限者 | エスクロー A に保持されているものを `user_a` に、エスクロー B のものを `user_b` に返金し、レコードと両方のエスクローをクローズします                                                            |
+| `RejectDvp`  | `user_a` または `user_b` | Cancel と同じ効果で、当事者が署名します                                                                                                                            |
+| `RecoverDvp` | `user_a` または `user_b` | 取引のクローズ後に、再作成されたエスクローの中身を署名者自身の token account に移して、そのエスクローをクローズします。Settle、Cancel、Reject の後に着金した入金が対象です  |
+
+返金はすべて、エスクローに入金した人に関係なく、そのレッグの mint に対応する当事者自身の associated token account に送られます。
+
+各 instruction のアカウントと引数は、そのステップのページに記載されています。
+
+## エラー
+
+| コード | エラー                            | 発生条件                                                                                                   |
+| ---- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 0    | `SignerNotParty`                 | `user_a` でも `user_b` でもないアドレスが署名した Reclaim、Reject、Recover                      |
+| 1    | `DvpExpired`                     | `expiry_timestamp` の後の Settle                                                                        |
+| 2    | `SettlementAuthorityMismatch`    | 決済権限者以外のアドレスが署名した Settle または Cancel                              |
+| 3    | `SettlementTooEarly`             | `earliest_settlement_timestamp` より前の Settle                                                          |
+| 4    | `LegNotFunded`                   | エスクローの残高が合意額に満たない状態での Settle                                               |
+| 5    | `ExpiryNotInFuture`              | 現在のネットワーク時刻以前の有効期限を指定した Create                                            |
+| 6    | `EarliestAfterExpiry`            | 最早決済時刻が有効期限より後の Create                                               |
+| 7    | `SelfDvp`                        | `user_a` と `user_b` が同一の Create                                                                 |
+| 8    | `SameMint`                       | `mint_a` と `mint_b` が同一の Create                                                                 |
+| 9    | `ZeroAmount`                     | いずれかのレッグの金額が 0 の Create                                                                |
+| 10   | `BlockedMintExtension`           | TransferFee、InterestBearing、ScaledUiAmount、NonTransferable のいずれかを持つ mint での Create または Settle |
+| 11   | `SettlementAuthorityIsParty`     | 決済権限者が当事者のいずれかと同一の Create                                                  |
+| 12   | `SettlementAuthorityExecutable`  | 決済権限者が実行可能アカウントである Create                                                         |
+| 13   | `NonceAlreadyUsed`               | すでに tombstone がある `(seeds, nonce)` を再利用した Create                                         |
+| 14   | `ExpiryTooFarInFuture`           | 有効期限が 1 年より先の Create                                                         |
+| 15   | `RefStringTooLong`               | 64 バイトを超える参照を指定した Create                                                           |
+| 16   | `DvpStillOpen`                   | 取引がまだオープンの間の Recover。Reclaim を使用してください                                                     |
+| 17   | `DvpNeverCreated`                | tombstone のないシードでの Recover                                                              |
+| 18   | `EscrowPreloadedWithLamports`    | ネイティブ以外のエスクローが rent 免除の最小額を超える lamports を保持している場合の Create                           |
+| 19   | `SettlementDestinationIsSwapDvp` | 決済先が取引レコードと同一の Create                                         |
+| 20   | `SwapDvpPreloadedWithLamports`   | レコードのアドレスが rent 準備金を超える lamports を保持している場合の Create                                   |
+| 21   | `RecipientAtaMismatch`           | 受取先または返金先の token account が、想定されたウォレットと mint に属さなくなった場合                  |
+| 22   | `PartyNotSignerCapable`          | システム所有で非実行可能なアカウントではない当事者を指定した Create                                 |
+| 23   | `MintAuthorityChanged`           | レッグの mint 権限者が作成時に記録された値と異なる場合の Settle                         |
+
+## イベントとインデックス作成
+
+プログラムはオンチェーンイベントを発行しません。インデクサーや照合システムは、`SwapDvp` アカウントの状態と 2 つのエスクローのトークン残高を読み取り、`ref_string` を使って取引をオフチェーンの注文と対応付けます。決済時にレコードがクローズされるため、後から条件が必要なシステムは、読み取った時点で保存しておくか、取引を作成したトランザクションから復元する必要があります。
+
+## 対応トークン
+
+1 つの取引で SPL Token のレッグと Token-2022 のレッグを組み合わせることができ、各レッグはそれぞれの token program を持ちます。Wrapped SOL のレッグにも対応しています。
+
+| レッグの mint にある Token-2022 拡張                                                     | プログラムの動作                                                  |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| TransferFee, InterestBearing, ScaledUiAmount, NonTransferable                            | Create と Settle で `BlockedMintExtension` により拒否されます         |
+| PermanentDelegate, Pausable, DefaultAccountState, a freeze authority, MintCloseAuthority | 受け入れられます。各権限者はエスクロー内のトークンを操作できます           |
+| ConfidentialTransfer                                                                     | 受け入れられます。そのレッグの金額は公開されます                          |
+| TransferHook                                                                             | 対応しています。レッグごとに最大 32 の追加アカウント                        |
+| 受取先または返金先アカウントの MemoTransfer                                          | 受け入れられます。プログラムは転送の前に必要な memo を発行します |
+
+転送手数料があると、受取側は合意額に満たない額しか受け取れません。Interest Bearing と Scaled UI Amount は raw の金額を変えませんが、取引の作成から決済までの間に金利や乗数が変わる可能性があり、その場合は合意額の表示が変わります。NonTransferable では両方のレッグが動かせなくなります。
+
+受け入れられる権限者は、取引の存続期間中、エスクロー内のトークンを移動、凍結、または停止できます(下記参照)。エスクローは confidential transfer を受け取るように設定できないため、confidential なレッグのエスクロー額と決済額は公開されます。
+
+フック付きの mint の場合、クライアントがフックの追加アカウントを解決し、Settle、Cancel、Reject、Reclaim、Recover に追加します。レッグごとの上限 32 には、フックプログラムとその検証アカウントも含まれます。フック権限者がフックのアカウントリストをこの上限を超えて拡大すると、権限者が元に戻すまで、Reclaim、Cancel、Reject、Recover を含む、そのレッグのすべての転送が失敗します。両方のレッグにフックがある場合は、レッグごとの上限より先にトランザクションのアカウント上限に達することがあります。
+
+受取先または返金先アカウントが memo を必須としている場合、プログラムは転送の前に Memo プログラムを呼び出します。そのため、エスクローからトークンを移動するすべての instruction は `memo_program` アカウントを受け取ります。
+
+### mint 設定の制約
+
+**Scaled UI Amount。** Solana Foundation の発行ツールキットである [Mosaic](https://github.com/solana-foundation/mosaic) の `tokenized-security` テンプレートは常に Scaled UI Amount を追加するため、プログラムはそのテンプレートから作成された mint をレッグとして受け付けません。このプログラム向けの mint は、この拡張なしで作成できます([Token Extensions](/developers/docs/tokens/extensions)を参照)。[デリゲーションを使った DvP](/developers/docs/tokenization/dvp) はデリゲートされた権限を通じて決済するため、このチェックは適用されません。
+
+**デフォルトで凍結される mint。** 各取引のエスクローは、その取引のために新規作成された Program Derived Address が所有する associated token account です。Default Account State が frozen に設定された mint では、エスクローは凍結状態で作成され、解凍されるまで入金転送は失敗します。[Token ACL](/developers/docs/tokenization/token-acl) の下では、発行者またはその transfer agent が入金前に取引のエスクローを承認する必要があります。具体的には、取引レコードのアドレス(エスクローの所有者)を許可リストに追加し、mint の Token ACL 設定で permissionless thaw が有効な場合は誰でもエスクローを解凍できるようにするか、freeze authority が直接解凍します。凍結されたエスクローは、そのレッグの Settle、Reclaim、Cancel、Reject、Recover もブロックするため、freeze authority と、フック付き mint の場合はフック権限者が、取引の存続期間中の信頼できる当事者となります。凍結されたエスクローの経路はここで説明するのみで、devnet のスニペットでは実行していません。
+
+## 制限事項
+
+- マッチング、価格発見、板(オーダーブック)はありません。当事者が台帳外で条件に合意し、そのうちの一方が記録します。
+- ネッティングはなく、二者間のみです。1 つのレコードは 2 者間の 1 件の取引です。
+- 部分約定はありません。Settle は各レッグの合意額ちょうどを移動し、余剰分はそのレッグの当事者に返却します。
+- 台帳外のレッグはありません。両方のレッグは Solana 上の token account です。既存の決済手段による現金レッグは別途決済され、照合されます。
+- 適格性チェック、許可リスト、KYC はありません。保有者の適格性は mint 自体の制御によって強制されます。
+- 自動決済はありません。決済権限者が署名する必要があります。
+- イベントはなく、トランザクション手数料と rent を除くプロトコル手数料もありません。
+
+このプログラムは 2 者間の元本リスクを排除します。両方が動かない限り、どちらのレッグも動きません。一方で、いずれかのトークンの発行体の信用リスクや償還リスク、mint の freeze、pause、permanent delegate 権限者がエスクロー内のトークンに対して操作を行える点([対応トークン](#supported-tokens)を参照)、そして決済権限者が署名できる状態であることへの依存は排除しません。
+
+## 入金前および決済前の検証
+
+`CreateDvp` は許可不要です。署名するのは支払者のみで、当事者と決済権限者は署名しません。そのため、誰でも任意の当事者と条件を指定してレコードを作成できます。入金前、そして決済前にも再度、`SwapDvp` アカウントを読み取り、次の点を確認してください。
+
+1. アカウントが DvP プログラムの所有であり、ちょうど 458 バイトであること。プログラムが所有していないアカウントには、本物のレコードのようにデコードされるバイト列を書き込める場合があります。
+2. `user_a`、`user_b`、`mint_a`、`mint_b`、`settlement_authority` が合意した取引と一致していること。
+3. `amount_a`、`amount_b`、`expiry_timestamp`、`earliest_settlement_timestamp` が合意した条件と一致していること。
+4. 両方の決済先が合意したアドレスであること。偽造されたレコードは受取先を変更できます。
+
+[レッグに入金する](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms)では、生成されたクライアントのチェック付きリーダーを一覧し、コードでのチェック方法を示します。
+
+Settleトランザクションが[`finalized`](/developers/docs/rpc#configuring-state-commitment)に到達した時点で、取引は決済完了とみなしてください。これはネットワーク上のコミットメントレベルであり、法的な意味での決済完了性(ファイナリティ)も示すかどうかは、当事者間の合意および適用される法制度によって異なります。
+[決済とファイナリティ](/developers/docs/defi/finality)では、その両方を取り上げています。
+
+## バージョン管理
+
+`SwapDvp`アカウントにはバージョンフィールドがありません。そのレイアウトは458バイトに固定されており(`SwapDvp::LEN`)、チェック付きリーダーは、これ以外の長さのアカウントを拒否します。IDLには独自のバージョンがあり、2026年10月2日時点では`0.1.0`です。
+
+このプログラムは両方のクラスターでアップグレード可能です([プログラムID](#program-id)を参照)。取引レコードは、決済、キャンセル、または拒否されるまでの間のみ存在します。アップグレード時に未決済の取引がどのように扱われるかはリポジトリで確認し、クライアントはデプロイ済みビルドのIDLから再生成してください。
+
+## リポジトリと監査
+
+ソース、IDL、生成されたクライアント、テストは、MITライセンスの下、[`solana-foundation/dvp`](https://github.com/solana-foundation/dvp)で公開されています。このプログラムは`no_std`のPinocchioプログラムで、クライアントはCodamaを使ってIDLから生成されています。脆弱性の報告は、`SECURITY.md`の記載に従い、リポジトリのセキュリティアドバイザリーのリンクから行ってください。
+
+このプログラムは[Cantina](https://cantina.xyz/portfolio/fe870bb4-d96d-4902-8aec-9dfcfa2d6a79)による監査を受けています。
+
+## 関連情報
+
+- [キャッシュレッグの選択](/developers/docs/defi/cash-leg):アセットに対してどの現金手段で決済するか、およびそれがミントの制御とどのように相互作用するか
+- [委任を利用したDvP(Delivery vs Payment)](/developers/docs/tokenization/dvp):プログラムを使わない委任パターン
+- [Token ACL](/developers/docs/tokenization/token-acl):ゲート付きミントがエスクローアカウントとどのように相互作用するか
+- [決済とファイナリティ](/developers/docs/defi/finality):取引が決済完了となるタイミング

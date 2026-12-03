@@ -1,0 +1,212 @@
+---
+title: Snelstart
+description:
+  Leer hoe je de litesvm-token crate gebruikt om te testen met SPL-tokens
+---
+
+[Bekijk `litesvm-token` op crates.io](https://crates.io/crates/litesvm-token)
+
+## Installatie
+
+Zorg dat je alle benodigde dependencies hebt:
+
+```bash
+cargo add --dev litesvm litesvm-token solana-sdk@4 spl-token spl-associated-token-account
+cargo add --dev solana-system-interface --features bincode
+```
+
+## Basisprincipes van SPL Token
+
+In Solana is het aanmaken van een token account een proces in twee stappen.
+
+<Steps>
+<Step title="Maak een Mint Account aan">
+- Heeft geen tokensaldo 
+- Bevat alle globale informatie van de token, zoals de totale supply, decimalen, authority, enz.
+- Er is één Mint Account per token
+- De eigenaar is het Token Program (Tokenkeg of Token-2022)
+</Step>
+
+<Step title="Maak een Token Account aan">
+- Slaat het saldo van een specifieke SPL-token op 
+- Verwijst naar het Mint Account om te bepalen welke SPL-token in dit account zit 
+- Er kunnen meerdere token accounts zijn voor één Mint Account 
+- De eigenaar is degene die controle heeft over de tokens in dit account 
+</Step>
+</Steps>
+
+## Soorten token accounts
+
+### Regulier Token Account
+
+Een token account slaat jouw saldo van een specifieke SPL-token op:
+
+```rust
+// Can create token accounts at ANY address
+let token_account = Keypair::new();  // Random address
+let create_ix = system_instruction::create_account(
+    &payer.pubkey(),
+    &token_account.pubkey(),  // Any address you want
+    rent,
+    165,  // Token account size
+    &spl_token::id(),
+);
+let init_ix = spl_token::instruction::initialize_account(
+    &spl_token::id(),
+    &token_account.pubkey(),
+    &mint,
+    &owner.pubkey(),
+)?;
+```
+
+<Columns cols={2}>
+  <Card title="Voordelen" icon="check">
+    - Je kunt meerdere accounts aanmaken voor dezelfde mint/eigenaar
+    - Flexibel - je kunt elk adres gebruiken
+  </Card>
+
+  <Card title="Nadelen" icon="x">
+    - Niet deterministisch - je moet adressen handmatig bijhouden
+    - De ontvanger moet aangeven naar welk account je moet sturen
+    - Zorgt voor verwarring bij meerdere accounts
+  </Card>
+</Columns>
+
+<Info>
+  **Wanneer te gebruiken:** Tijdelijke/escrow-accounts, accounts in eigendom van een programma met aangepaste
+  logica, wanneer je meerdere accounts voor dezelfde token nodig hebt, geavanceerde DeFi-
+  strategieën.
+</Info>
+
+### Associated Token Account (ATA)
+
+Een ATA is een token account op een deterministisch PDA-adres:
+
+```rust
+// ATA address is ALWAYS the same for owner + mint
+let ata = get_associated_token_address(&owner.pubkey(), &mint);
+// Address derived from: [owner_pubkey, token_program_id, mint]
+```
+
+Hoe het ATA-adres wordt afgeleid:
+
+```rust
+// The ATA address is a PDA of the Associated Token Program;
+// the account itself is owned by the Token Program
+let (ata, bump) = Pubkey::find_program_address(
+    &[
+        owner.as_ref(),
+        spl_token::id().as_ref(),
+        mint.as_ref(),
+    ],
+    &spl_associated_token_account::id(),  // ATA program
+);
+```
+
+<Columns cols={2}>
+  <Card title="Voordelen" icon="check">
+    - Eén canoniek account per combinatie van eigenaar/mint
+    - Deterministisch - iedereen kan het adres berekenen
+    - Vereenvoudigt betalingen - je hebt alleen het walletadres + mint nodig
+    - Standaardconventie in alle Solana-apps
+  </Card>
+
+  <Card title="Nadelen" icon="x">
+    - Je kunt slechts ÉÉN ATA per eigenaar/mint hebben (door het ontwerp)
+  </Card>
+</Columns>
+
+<Info>
+  **Aanbevolen voor de meeste gevallen:** Walletapplicaties, DeFi-protocollen, NFT-
+  bezit, betalingssystemen en alle token-overdrachten die voor gebruikers zichtbaar zijn.
+</Info>
+
+## Snel voorbeeld
+
+Hier is een volledig voorbeeld van het aanmaken van een token mint en het minten van tokens:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_token::{
+    get_spl_account,
+    spl_token::{native_mint::DECIMALS, state::Account as TokenAccount},
+    CreateAccount, CreateMint, MintTo, Transfer,
+};
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL,
+    signature::{Keypair, Signer},
+};
+
+#[test]
+fn test_create_and_mint_tokens() {
+    let mut svm = LiteSVM::new();
+
+    // Create payer account and fund it
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL).unwrap();
+
+    // Create a new SPL token mint with the payer as the mint authority
+    let mint = CreateMint::new(&mut svm, &payer)
+        .authority(&payer.pubkey())
+        .decimals(DECIMALS)
+        .send()
+        .unwrap();
+
+    // Create a token account for the payer
+    let token_account = CreateAccount::new(&mut svm, &payer, &mint)
+        .owner(&payer.pubkey())
+        .send()
+        .unwrap();
+
+    // Mint tokens into the payer's token account
+    MintTo::new(&mut svm, &payer, &mint, &token_account, 1000)
+        .owner(&payer)
+        .send()
+        .unwrap();
+
+    // Verify balance
+    let token_account: TokenAccount = get_spl_account(&svm, &token_account).unwrap();
+    let account_balance = token_account.amount;
+    assert_eq!(account_balance, 1000)
+}
+```
+
+## Kernconcepten
+
+### Token-decimalen
+
+De meeste tokens gebruiken decimalen om gedeeltelijke bedragen weer te geven:
+
+```rust
+// SOL has 9 decimals
+let one_sol = 10_u64.pow(9);  // 1_000_000_000 lamports
+
+// USDC has 6 decimals
+let one_usdc = 10_u64.pow(6); // 1_000_000 micro-USDC
+
+// Always account for decimals in calculations
+let amount_tokens = 100;
+let amount_raw = amount_tokens * 10_u64.pow(decimals as u32);
+```
+
+### Relaties tussen accounts
+
+Het is cruciaal om de relaties tussen accounts te begrijpen:
+
+- **Mint Account**: Definieert de token (supply, decimalen, authorities)
+- **Token Account**: Bevat tokens voor een specifieke eigenaar
+- **Associated Token Account**: Deterministisch token account voor een combinatie van
+  eigenaar+mint
+- **Mint Authority**: Kan nieuwe tokens aanmaken
+- **Freeze Authority**: Kan token accounts bevriezen (optioneel)
+
+## Probleemoplossing
+
+### Veelvoorkomende fouten
+
+| Fout                       | Oorzaak                                               | Oplossing                                |
+| --------------------------- | --------------------------------------------------- | --------------------------------------- |
+| `AccountNotFound`           | Er wordt geprobeerd een account te gebruiken dat niet bestaat         | Zorg dat het account is aangemaakt voordat je het gebruikt    |
+| `AccountAlreadyInitialized` | Er wordt geprobeerd een al geïnitialiseerd account te initialiseren | Controleer of het account bestaat voordat je het aanmaakt |
+| `InsufficientFunds`         | Niet genoeg lamports voor rent of tokens voor de overdracht | Zorg voor voldoende funding/minting       |
+| `OwnerMismatch`             | Account is eigendom van het verkeerde programma                      | Controleer bij het aanmaken of je de juiste program-ID gebruikt |

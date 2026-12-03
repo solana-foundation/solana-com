@@ -1,0 +1,268 @@
+---
+title: 快速入门
+description:
+  通过 litesvm-go 在 Go 中使用 LiteSVM,实现快速的进程内 Solana 测试
+---
+
+如果 Solana 测试套件依赖 `solana-test-validator`,每个测试都要耗费数秒,因为你需要等待进程启动、RPC 连接和网络往返。LiteSVM 可以在几毫秒内运行相同的测试:无需外部进程,无需网络,一切都在测试运行器内的内存中完成。
+
+`litesvm-go` 是官方的 Go 绑定库。核心类型(`PublicKey`、`Hash`、`Signature`)直接来自 [`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go),因此数值可以在 `litesvm-go` 与 Go 语言 Solana 生态的其他部分之间自然流转。
+
+<Info>
+  **环境要求**:Go 1.25.7+。`litesvm-go` v0.3.0 及更高版本为纯 Go 实现,不使用 cgo,因此无需 Rust 工具链,无需 vendored 归档文件,也无需构建标签,使用普通的 `GOOS` / `GOARCH` 即可完成交叉编译。
+</Info>
+
+全新的 `LiteSVM` 句柄支持空投、交易(legacy + v0)、模拟、账户读写、sysvar、计算预算、功能开关、时间旅行、自定义程序以及交易历史。其引擎是来自 [mithril](https://github.com/Overclock-Validator/mithril) 的 SVM,以纯 Go 方式在你的测试进程内运行。
+
+## 快速开始
+
+<Steps titleSize="h3">
+
+<Step title="安装模块">
+`go get` 会将依赖解析到 Go 模块中,因此如果还没有 `go.mod`,请先初始化一个:
+
+```bash
+go mod init mytest
+```
+
+然后添加该模块:
+
+```bash
+go get github.com/LiteSVM/litesvm-go
+```
+
+同时引入 `solana-go`,用于构建 keypair、指令和交易:
+
+```bash
+go get github.com/gagliardetto/solana-go
+```
+
+<Warning>
+  `go get github.com/LiteSVM/litesvm-go` 会安装最新标签。v0.3.0 是纯 Go 重写版本,其 API 与 v0.1 / v0.2 的 cgo 绑定不同:账户是普通的 `*solana.Account` 值(没有句柄,也没有 `Close`),sysvar 使用 `github.com/gagliardetto/solana-go/sysvar` 类型。这些页面介绍的是 v0.3.0 及更高版本。
+</Warning>
+
+</Step>
+
+<Step title="创建你的 SVM">
+将此测试保存为模块中的 `setup_test.go`,然后使用 `go test ./...` 运行(添加 `-v` 可查看日志中输出的余额):
+
+```go
+package mytest
+
+import (
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+    solana "github.com/gagliardetto/solana-go"
+)
+
+func TestSetup(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    // Fund a payer
+    priv, err := solana.NewRandomPrivateKey()
+    if err != nil {
+        t.Fatal(err)
+    }
+    payer := priv.PublicKey()
+
+    if err := svm.Airdrop(payer, 5_000_000_000); err != nil {
+        t.Fatal(err)
+    }
+
+    // Check the balance
+    lamports, ok, err := svm.Balance(payer)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if !ok {
+        t.Fatal("payer account missing")
+    }
+    t.Logf("balance: %d lamports", lamports)
+}
+```
+
+<Info>
+  `litesvm.New()` 返回一个 `*LiteSVM` 和一个 `error`。`litesvm-go` 中的每个入口点都遵循相同的 `(value, error)` 形式,并且每个错误都包装了 `litesvm.ErrLiteSVM` 哨兵错误,因此你可以使用 `errors.Is` 来检测它。`svm.Close()` 是一个空操作,保留它是为了让 `defer svm.Close()` 依然有效。
+</Info>
+
+</Step>
+
+</Steps>
+
+## 了解句柄
+
+调用 `litesvm.New()` 后,返回的 `*LiteSVM` 提供以下功能组:
+
+| 分组                | 方法                                                                                                                            |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| 账户             | `Airdrop`、`Balance`、`GetAccount`、`SetAccount`、`MinimumBalanceForRentExemption`                                                 |
+| 交易         | `SendLegacyTransaction`、`SendVersionedTransaction`、`SimulateLegacyTransaction`、`SimulateVersionedTransaction`、`GetTransaction` |
+| 区块哈希            | `LatestBlockhash`、`ExpireBlockhash`                                                                                               |
+| 程序             | `AddProgram`、`AddProgramFromFile`、`AddProgramWithLoader`                                                                         |
+| 时间与 sysvar     | `WarpToSlot`、`Clock`、`SetClock`、`Rent`、`SetRent`、`EpochSchedule`、`SetEpochSchedule`、`EpochRewards`……                     |
+| 配置        | `SetSigverify`、`SetBlockhashCheck`、`SetTransactionHistory`、`SetLogBytesLimit`、`SetSysvars`、`SetBuiltins`……                 |
+| 计算与功能 | `ComputeBudget`、`SetComputeBudget`、`SetFeatureSet`                                                                               |
+
+全新的 `LiteSVM` 预加载了核心 Solana 程序(System Program、SPL Token 等),因此简单的转账开箱即用。
+
+## 发送交易
+
+使用 `solana-go` 构建指令,序列化交易,然后提交字节数据。`litesvm-go` 接受由 `(*solana.Transaction).MarshalBinary` 生成的 bincode 编码字节:
+
+```go
+package mytest
+
+import (
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+    solana "github.com/gagliardetto/solana-go"
+    "github.com/gagliardetto/solana-go/programs/system"
+)
+
+func TestTransfer(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    priv, err := solana.NewRandomPrivateKey()
+    if err != nil {
+        t.Fatal(err)
+    }
+    payer := priv.PublicKey()
+    recipient := solana.NewWallet().PublicKey()
+
+    if err := svm.Airdrop(payer, 2_000_000_000); err != nil {
+        t.Fatal(err)
+    }
+
+    blockhash, err := svm.LatestBlockhash()
+    if err != nil {
+        t.Fatal(err)
+    }
+    ix := system.NewTransferInstruction(1_000_000_000, payer, recipient).Build()
+    tx, err := solana.NewTransaction(
+        []solana.Instruction{ix},
+        blockhash,
+        solana.TransactionPayer(payer),
+    )
+    if err != nil {
+        t.Fatal(err)
+    }
+    if _, err := tx.Sign(func(k solana.PublicKey) *solana.PrivateKey {
+        if k.Equals(payer) {
+            return &priv
+        }
+        return nil
+    }); err != nil {
+        t.Fatal(err)
+    }
+    txBytes, err := tx.MarshalBinary()
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    out, err := svm.SendLegacyTransaction(txBytes)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    if !out.IsOk() {
+        t.Fatalf("tx failed: %s\nlogs: %v", out.Error(), out.Logs())
+    }
+
+    lamports, _, err := svm.Balance(recipient)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if lamports != 1_000_000_000 {
+        t.Fatalf("recipient balance = %d, want 1_000_000_000", lamports)
+    }
+}
+```
+
+<Info>
+  无论交易成功还是失败,`SendLegacyTransaction` 和 `SendVersionedTransaction` 都会返回一个 `*TxOutcome`。在读取仅成功时才有的字段之前,请先调用 `IsOk()`。
+</Info>
+
+## 使用 TxOutcome
+
+每个发送 / 模拟入口点都会返回一个 `*TxOutcome`。同一个句柄既携带成功时的元数据,也携带失败时的元数据:
+
+```go
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !out.IsOk() {
+    t.Fatalf("error: %s", out.Error())
+}
+
+_ = out.Signature()    // solana.Signature
+_ = out.ComputeUnits() // uint64
+_ = out.Fee()          // uint64
+_ = out.Logs()         // []string
+_ = out.InnerInstructions()
+
+// Programs that call set_return_data expose it here.
+if pid, data, ok := out.ReturnData(); ok {
+    _ = pid
+    _ = data
+}
+```
+
+对于 `SimulateLegacyTransaction` / `SimulateVersionedTransaction`,同一个 `*TxOutcome` 还会额外提供 `PostAccounts()`,即预期的执行后账户状态:
+
+```go
+sim, err := svm.SimulateLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+posts, err := sim.PostAccounts()
+if err != nil {
+    t.Fatal(err)
+}
+for _, p := range posts {
+    _ = p.Address
+    _ = p.Account.Lamports
+}
+```
+
+## 配置
+
+`litesvm-go` 提供与 Rust crate 相同的构建器开关,以 `Set*` 方法的形式呈现:
+
+```go
+// Each setter returns an error. In tests where the values are known good,
+// the calls are infallible and assigning to _ keeps the example readable;
+// in production code, check the error or wrap with require.NoError(t, ...).
+_ = svm.SetSigverify(false)        // accept unsigned / badly-signed txs
+_ = svm.SetBlockhashCheck(false)   // skip recent-blockhash enforcement
+_ = svm.SetTransactionHistory(0)   // 0 disables dedup; any N caps history
+_ = svm.SetLogBytesLimit(-1)       // negative = unlimited
+_ = svm.SetLamports(1 << 40)       // reset the airdrop pool balance
+_ = svm.SetSysvars()               // reset sysvars to defaults
+_ = svm.SetBuiltins()              // reload built-in programs
+_ = svm.SetDefaultPrograms()       // reload SPL Token, Memo, etc.
+_ = svm.SetPrecompiles()           // enable ed25519 / secp256k1 precompiles
+_ = svm.WithNativeMints()          // seed wrapped-SOL mint
+```
+
+## 注意事项
+
+**线程安全。**`*LiteSVM` 句柄不支持多个 goroutine 并发使用(大多数方法都会修改内部状态)。请将一个句柄限定在单个 goroutine 中使用,或使用 `sync.Mutex` 加以保护。不同的实例之间完全相互隔离。
+
+**错误字符串。**`TxOutcome.Error()` 返回失败对应的 Agave wire-format JSON,例如 `"BlockhashNotFound"`、`{"InstructionError":[0,{"Custom":1}]}`,或者在 SOL 转账余额不足时返回 `{"InstructionError":[0,"SystemProgErrResultWithNegativeLamports"]}`。
+
+## 下一步
+
+以上涵盖了核心句柄的用法:创建账户、发送指令以及读取状态。如需逐个方法的完整参考,请参阅 [API 文档](/developers/docs/tools/litesvm/go/api-reference)。如需可运行的示例(SOL 转账、账户设置、程序测试、基于时间的逻辑),请参阅 [示例](/developers/docs/tools/litesvm/go/examples)。

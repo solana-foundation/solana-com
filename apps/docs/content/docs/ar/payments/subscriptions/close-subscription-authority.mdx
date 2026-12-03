@@ -1,0 +1,158 @@
+---
+title: إغلاق Subscription Authority
+sidebarTitle: "إغلاق Subscription Authority"
+description: دليل إغلاق حساب Subscription Authority الخاص بالمستخدم.
+---
+
+الـ Subscription Authority هو PDA يستخدمه البرنامج بصفته مفوَّض SPL Token
+لـ token account الخاص بالمستخدم. أغلقه عندما لا يكون لدى المستخدم أي تفويضات
+ثابتة أو متكررة أو تفويضات اشتراك نشطة لذلك الـ mint.
+
+يعيد الإغلاق rent الحساب إلى الجهة التي موّلته (المستخدم، أو أي دافع
+موّله). أغلق أي تفويضات نشطة أولاً.
+
+الإغلاق **لا** يمسح موافقة مفوَّض SPL Token. فبمجرد زوال PDA
+تصبح الموافقة غير فعّالة، لكنها تبقى على token account إلى أن يتم إلغاؤها — راجع
+[إلغاء موافقة المفوَّض](#revoke-the-delegate-approval).
+
+لتشغيل هذه المقتطفات على شبكة محلية، [أعدّ بيئة محلية](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment)
+أولاً.
+
+## إغلاق Subscription Authority
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import {
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    await client.subscriptions.instructions
+      .closeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        // Include this only when a sponsor funded the Subscription Authority.
+        receiver: sponsorSigner.address,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use solana_instruction::AccountMeta;
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let rent_receiver: Address = address!("ACCOUNT_THAT_FUNDED_RENT_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let close_ix = CloseSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .subscription_authority(subscription_authority)
+        // Include this only when a sponsor funded the Subscription Authority.
+        .add_remaining_account(AccountMeta::new(rent_receiver, false))
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## إلغاء موافقة المفوَّض
+
+تمسح `RevokeSubscriptionAuthority` موافقة المفوَّض من token account
+الخاص بالمستخدم عبر استدعاء `Revoke` في token program، بتوقيع المستخدم. وإذا
+كان Subscription Authority لا يزال مفتوحاً، فإنها تغلقه أيضاً وتعيد rent الخاص به
+(مرّر `receiver` عندما تكون جهة راعية قد موّلته). وهذا يحدد الترتيب:
+
+- لإيقاف كل شيء، أرسل `CloseSubscriptionAuthority` أولاً ثم
+  `RevokeSubscriptionAuthority` ثانياً، في معاملتين منفصلتين أو في معاملة
+  واحدة بهذا الترتيب.
+- إرسال `RevokeSubscriptionAuthority` وحدها يغلق Subscription
+  Authority أيضاً. افعل ذلك فقط عندما لا يكون لدى المستخدم أي تفويضات أو
+  اشتراكات نشطة على الـ mint، لأنها تتوقف عن العمل بمجرد إزالته.
+- لا ترسل `CloseSubscriptionAuthority` أبداً بعد `RevokeSubscriptionAuthority`.
+  فالحساب مغلق بالفعل، ولذلك يفشل الإغلاق بخطأ مالك حساب غير صالح.
+
+مرّر token program المالك للـ mint: `TOKEN_PROGRAM_ADDRESS` لـ mints الخاصة بـ SPL Token،
+أو `TOKEN_2022_PROGRAM_ADDRESS` (من `@solana-program/token-2022`) لـ
+mints الخاصة بـ Token-2022.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+    await client.subscriptions.instructions
+      .revokeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let revoke_ix = RevokeSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .user_ata(user_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .subscription_authority(subscription_authority)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## ملاحظات
+
+- يوقّع المستخدم معاملة الإغلاق.
+- إذا كانت جهة راعية قد موّلت Subscription Authority، فمرّر حساب تلك الجهة بصفته
+  `receiver` ليعود rent إلى الدافع المسجّل.
+- أغلق PDAs الخاصة بالتفويضات الثابتة والمتكررة وتفويضات الاشتراك قبل إغلاق
+  Subscription Authority.
+- إذا أنشأ المستخدم تفويضاً جديداً لاحقاً، فهيّئ Subscription
+  Authority جديداً للـ mint نفسه.
+- الإغلاق لا يمسح موافقة مفوَّض الرمز. أرسل
+  `RevokeSubscriptionAuthority` بعد الإغلاق لإزالتها من token account
+  الخاص بالمستخدم.

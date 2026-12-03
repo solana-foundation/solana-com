@@ -1,0 +1,148 @@
+---
+title: Program Yürütme
+sidebarTitle: "Program yürütme"
+description:
+  Solana'nın programları nasıl derlediği ve yürüttüğü; sBPF VM, compute unit modeli, program önbelleği ve syscall'lar dahil.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/program-deployment
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+{/* TOC: Compilation, Write programs, Program execution model, Program cache, Syscalls */}
+
+<Info>
+  **Özet**
+
+  Programlar LLVM aracılığıyla sBPF'ye derlenir ve işlem başına 1,4 milyon CU
+  bütçesiyle korumalı (sandbox) bir VM içinde çalışır. Runtime en fazla 512 derlenmiş programı
+  önbelleğe alır; loglama, CPI, kriptografi ve bellek için syscall'lar sağlar
+  ve yeni dağıtımları 1 slot geciktirir.
+</Info>
+
+## Derleme
+
+Solana, programları Solana Bytecode Format (sBPF) içeren [ELF](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format) ikili dosyalarına derlemek için [LLVM](https://llvm.org/) kullanır. ELF ikili dosyası zincir üzerinde (onchain) çalıştırılabilir bir hesapta saklanır.
+
+<Note>
+  sBPF, [eBPF](https://en.wikipedia.org/wiki/EBPF) bytecode'unun Solana'ya özel bir varyantıdır ve Solana runtime'ına göre uyarlanmıştır. Standart eBPF değildir ve Solana'ya özgü değişiklikler içerir.
+</Note>
+
+## Program yazma
+
+Solana programları öncelikli olarak [Rust](https://rust-book.cs.brown.edu/title-page.html) ile ve üç yaklaşımdan biri kullanılarak yazılır:
+
+<Columns cols={2}>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs">
+    Tekrarlayan kodu azaltmak için Rust makroları kullanan bir framework. Çoğu geliştirici için önerilir.
+  </Card>
+  <Card title="Pinocchio" href="/developers/docs/clients/official/rust#program-crates">
+    Compute tüketimi ve ikili dosya boyutu için optimize edilmiş, hafif ve sıfır kopyalamalı (zero-copy) bir Rust kütüphanesi. Yaygın CPI'lar için programa özel crate'ler içerir.
+  </Card>
+  <Card title="Native Rust" href="/developers/docs/programs/rust">
+    Framework kullanmadan doğrudan Rust. Tam kontrol sunar ancak daha fazla manuel uygulama gerektirir.
+  </Card>
+</Columns>
+
+Bu yaklaşımların tümü için geçerli olan CPI kavramları ve örnekleri için [Cross-Program Invocations](/developers/docs/core/cpi) sayfasına bakın.
+
+## Program yürütme modeli
+
+Bir işlem işlenirken runtime, her talimatı sırayla [`process_message()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15) aracılığıyla yürütür. Her talimat için runtime şunları yapar:
+
+1. **Talimat bağlamını hazırlar.** Talimatın hesap indekslerini eşlemek, imzalayan (signer) ve yazılabilir (writable) bayraklarını ayarlamak ve [`TransactionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L467) yapısını yapılandırmak için
+   [`prepare_next_top_level_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)
+   çağrılır.
+
+2. **Precompile'ları kontrol eder.** Program bir [precompile](/developers/docs/core/programs/precompiles) ise runtime [`process_precompile()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L491) fonksiyonunu çağırır; bu fonksiyon yine de bir stack frame'i push ve pop eder (`push()` ve `pop()` aracılığıyla), ancak sBPF VM'yi ve program önbelleği aramasını atlayarak native kodu doğrudan yürütür.
+
+3. **Bir stack frame push eder.** (3-6. adımlar, `process_message()` içinden çağrılan
+   [`InvokeContext::process_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L481)
+   ve
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507)
+   içinde gerçekleşir.) [`InvokeContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L184) üzerinde
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233)
+   çağrılır; bu çağrı talimat yığın yüksekliğini artırır ve yeniden giriş (reentrancy) kuralını uygular: bir program yalnızca **doğrudan** çağıran program (talimat yığınının o anki en üstündeki program) kendisiyle aynı programsa kendine yeniden girebilir.
+   Derin öz-özyineleme (A -> A -> A) yığın derinliği sınırlarına tabi olarak izin verilir.
+   Diğer yeniden giriş kalıpları (ör. A, B'yi çağırır, B de A'yı çağırır) `InstructionError::ReentrancyNotAllowed` döndürür.
+
+4. **Programı çözümler.** Runtime, yükleyiciyi belirleyen
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507)
+   fonksiyonunu çağırır. program account'un sahibi [native loader](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L517) ise program yerleşik (builtin) bir programdır ve entrypoint fonksiyonu doğrudan
+   [`ProgramCacheForTxBatch`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L706)
+   içinden aranır.
+   Sahip BPF yükleyicilerinden biriyse (`bpf_loader_deprecated`, `bpf_loader`, `bpf_loader_upgradeable` veya `loader_v4`), bunun yerine yükleyicinin kendi yerleşik entrypoint'i çağrılır.
+
+5. **BPF programını yürütür.** BPF programları için
+   [loader entrypoint](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L385)
+   derlenmiş çalıştırılabilir dosyayı program önbelleğinden arar. Ardından
+   [`execute()`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1449)
+   fonksiyonu şunları yapar:
+   - Hesap verilerini düz bir parametre arabelleğine serileştirir
+   - Stack, heap ve bellek bölgeleriyle sBPF VM'yi oluşturur
+   - Derlenmiş kodu çalıştırır ve yürütme sırasında compute unit tüketir. Bütçe aşılırsa `ComputationalBudgetExceeded` döndürür.
+   - Hesap verilerini arabellekten tekrar hesap durumuna deserialize eder
+
+6. **Stack frame'i pop eder.** Talimatın runtime'ın muhasebe kurallarını ihlal etmediğini doğrulayan
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L268)
+   çağrılır (lamport bakiyeleri dengelidir, salt okunur hesaplar değiştirilmemiştir, hesap verisi boyutları sınırlar içindedir).
+
+7. **Compute unit'leri biriktirir.** Talimatın tükettiği compute unit'ler
+   [`saturating_add`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L53)
+   aracılığıyla işlem toplamına eklenir.
+
+## Program önbelleği
+
+Runtime, doğrulanmış ve derlenmiş programları saklayan global bir
+[`ProgramCache`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L677)
+yapısı tutar. Fork-graph farkındalığına sahiptir; dağıtım görünürlüğü kurallarını, tahliyeyi (eviction) ve epoch sınırında yeniden derlemeyi yönetir.
+
+### Önbellek girdi türleri
+
+Önbellekteki her program, runtime davranışını belirleyen bir
+[`ProgramCacheEntryType`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L132)
+değerine sahiptir:
+
+| Tür                                                                                                              | Açıklama                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`Loaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L147)             | Doğrulanmış ve derlenmiş, yürütmeye hazır program.                                                                                                                                                                                                                                              |
+| [`Builtin`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L149)            | validator ikili dosyasına derlenmiş native program (System, Vote, Compute Budget vb.). Zincir üzerinde saklanmaz.                                                                                                                                                                                      |
+| [`Unloaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L145)           | Daha önce doğrulanmış, ancak derlenmiş çalıştırılabilir dosyası yer açmak için bellekten tahliye edilmiş program. Kullanım istatistiklerini izlemeye devam eder. Yeniden doğrulama yapılmadan tekrar yüklenebilir.                                                                                                                             |
+| [`FailedVerification`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L134) | Mevcut özellik kümesi altında sBPF doğrulayıcısını geçemeyen programlar için tombstone. Özellik aktivasyonları doğrulama kurallarını değiştirirse `Loaded` durumuna geçebilir.                                                                                                                              |
+| [`Closed`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L139)             | Açıkça kapatılmış veya hiç dağıtılmamış programlar için tombstone. Ayrıca bir yükleyiciye ait olup çalıştırılabilir kod içermeyen hesaplar (ör. buffer hesapları) için de kullanılır.                                                                                                               |
+| [`DelayVisibility`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L141)    | Bir `Loaded` girdisi mevcut olduğu ancak henüz geçerli olmadığı (`effective_slot` değeri gelecekte olduğu) durumda [`ProgramCacheForTxBatch::find()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L755) tarafından döndürülen sentetik tombstone. Önbellekte doğrudan saklanmaz. |
+
+### Görünürlük gecikmesi
+
+Yeni dağıtılan veya yükseltilen programlar hemen geçerli olmaz.
+[`DELAY_VISIBILITY_SLOT_OFFSET`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L32)
+sabiti `1` değerindedir; yani N. slot'ta dağıtılan bir program N+1. slot'ta geçerli olur. Dağıtım slot'u sırasında yeni sürümü çağırma girişimleri `DelayVisibility` döndürür ve runtime'ın "Program is not deployed." hatasını bildirmesine neden olur.
+
+### Tahliye politikası
+
+Önbellek en fazla
+[`MAX_LOADED_ENTRY_COUNT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L31)
+(512) derlenmiş program girdisi tutar. Sınıra ulaşıldığında en az kullanılan programlar `Unloaded` durumuna tahliye edilir. Kullanım,
+[`tx_usage_counter`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L197)
+(bir işlem programa her başvurduğunda artırılır) ve
+[`latest_access_slot`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L199)
+ile izlenir.
+
+### Epoch sınırında yeniden derleme
+
+Bir özellik aktivasyonu bir epoch sınırında
+[`ProgramRuntimeEnvironments`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L529)
+yapısını değiştirirse, önbellekteki tüm programlar yeni ortama göre
+[yeniden derlenir](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L1494).
+
+## Dönüş verisi
+
+Programlar `sol_set_return_data` syscall'ı ile dönüş verisi ayarlayabilir. Veri, veri baytlarını ve syscall'ı çağıran talimatın ait olduğu programın `program_id` değerini tutan, işlem düzeyindeki
+[`TransactionReturnData`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L499)
+yapısında saklanır. Maksimum boyut 1.024 bayttır
+(`MAX_RETURN_DATA`).

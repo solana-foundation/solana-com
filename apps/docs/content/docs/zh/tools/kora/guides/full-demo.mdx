@@ -1,0 +1,672 @@
+---
+title: Kora 完整交易流程
+description:
+  本指南将教你如何使用 Kora RPC 实现完整的免 Gas 费交易流程，包括支付指令和交易签名。
+date: 2025-08-26
+---
+
+_最后更新：2025-10-31_
+
+## 你将构建的内容
+
+在快速入门指南中，你已经学会了如何设置 Kora RPC 并进行基本调用。现在，我们将构建一个完整的免 Gas 费交易系统，全面展示 Kora 的能力。完成本指南后，你将实现这样一个交易流程：
+
+- 创建多个转账指令（SPL 代币和 SOL）
+- 从 Kora 获取用于覆盖费用的支付指令
+- 使用用户密钥签署交易，同时由 Kora 承担 Gas 费
+- 将完整签名的交易提交到 Solana 网络
+
+最终成果将是一个可运行的免 Gas 费交易系统：
+
+```shell
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KORA GASLESS TRANSACTION DEMO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[1/6] Initializing clients
+  → Kora RPC: http://localhost:8080/
+  → Solana RPC: http://127.0.0.1:8899
+
+[2/6] Setting up keypairs
+  → Sender: BYJVBqQ2xV9GECc84FeoPQy2DpgoonZQFQu97MMWTbBc
+  → Destination: C8MC9E6nf9Am1rVqdDedDavm53uCJMiSwarEko1aXmny
+  → Kora signer address: 3Z1Ef7YaxK8oUMoi6exf7wYZjZKWJJsrzJXSt1c3qrDE
+
+[3/6] Creating demonstration instructions
+  → Payment token: 9BgeTKqmFsPVnfYscfM6NvsgmZxei7XfdciShQ6D3bxJ
+  ✓ Token transfer instruction created
+  ✓ SOL transfer instruction created
+  ✓ Memo instruction created
+  → Total: 3 instructions
+
+[4/6] Estimating Kora fee and assembling payment instruction
+  → Fee payer: 3Z1Ef7Ya...
+  → Blockhash: 7HZUaMqV...
+  ✓ Estimate transaction built
+  ✓ Payment instruction received from Kora
+
+[5/6] Creating and signing final transaction (with payment)
+  ✓ Final transaction built with payment
+  ✓ Transaction signed by user
+
+[6/6] Signing transaction with Kora and sending to Solana cluster
+  ✓ Transaction co-signed by Kora
+  ✓ Transaction submitted to network
+  ⏳ Awaiting confirmation...
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SUCCESS: Transaction confirmed on Solana
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Transaction signature:
+41hmwmkMfHR5mmhG9sNkjiakwHxpmr1H3Gi3bBL8v5PbsRrH7FhpUT8acHaf2mrPKNVD894dSYXfjp6LfAbVpcCE
+```
+
+让我们一步一步来构建它。
+
+## 前置条件
+
+在开始本教程之前，请确保你已具备以下条件：
+
+- 已完成 [Kora 快速入门指南](/developers/docs/tools/kora/getting-started/quick-start)——我们将使用与快速入门指南相同的测试环境。
+- [**Node.js**](https://nodejs.org/en/download)（LTS 或更高版本）和 [pnpm](https://pnpm.io/)（演示客户端包含 pnpm 锁文件）
+- [**Solana CLI**](/developers/docs/quickstart) v2.2.x 或更高版本
+- **熟悉** [Solana 交易](/developers/docs/core/transactions)和 [SPL 代币](/developers/docs/tokens/basics)
+- 一个正在运行且已配置签名者的 Kora RPC 服务器（具体说明请参阅[快速入门指南](/developers/docs/tools/kora/getting-started/quick-start)）
+
+## Kora 交易流程
+
+Kora 通过充当用户交易的费用支付方来实现免 Gas 费交易。免 Gas 费交易流程包含以下主要步骤：
+
+1. **创建交易** - 构建用户想要执行的交易（转账、程序调用等）
+2. **费用估算** - 创建一个估算交易以计算所需费用
+3. **支付指令** - 从 Kora 获取指定费用金额的支付指令
+4. **用户签名** - 用户对包含支付指令的交易进行签名
+5. **Kora 联合签名** - Kora 验证支付后，以费用支付方的身份联合签名
+6. **提交** - 将完整签名的交易提交到 Solana
+
+_\*注意：Kora 可以配置为不要求支付，但我们将使用支付流程来演示完整的流程。_
+
+## 项目设置
+
+### Kora 服务器注意事项
+
+- **代币允许列表** - 只有在 `kora.toml` 中配置的代币才能用于支付——请确保 `.env` 中定义的代币已包含在 [kora.toml](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/getting-started/demo/server/kora.toml) 的允许列表中。
+- **程序限制** - 交易只能与白名单中的程序交互。我们已预先设置好 [kora.toml](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/getting-started/demo/server/kora.toml)，允许与 System Program、Token Program、Compute Unit Program 和 Memo 程序交互。
+
+### 客户端设置
+
+_本指南假定你已完成[快速入门](/developers/docs/tools/kora/getting-started/quick-start)，并已设置好演示项目。如果还没有，请先完成该部分。_
+
+进入你的演示客户端目录：
+
+```shell
+cd kora/examples/getting-started/demo/client
+```
+
+> **注意**：演示文件位于
+> [GitHub 仓库](https://github.com/solana-foundation/kora/tree/v2.0.5/examples/getting-started/demo)
+> 中，因为它们需要完整的开发环境。
+
+## 实现
+
+在开始运行演示之前，让我们逐步了解[完整演示](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/getting-started/demo/client/src/full-demo.ts)的实现：
+
+### 导入与配置
+
+我们的演示从必要的导入和配置开始：
+
+```ts
+import { KoraClient } from "@solana/kora";
+import {
+  createKeyPairSignerFromBytes,
+  getBase58Encoder,
+  createNoopSigner,
+  address,
+  getBase64EncodedWireTransaction,
+  partiallySignTransactionMessageWithSigners,
+  Blockhash,
+  Base64EncodedWireTransaction,
+  partiallySignTransaction,
+  TransactionVersion,
+  Instruction,
+  KeyPairSigner,
+  Rpc,
+  SolanaRpcApi,
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  MicroLamports,
+  appendTransactionMessageInstructions
+} from "@solana/kit";
+import { getAddMemoInstruction } from "@solana-program/memo";
+import { createRecentSignatureConfirmationPromiseFactory } from "@solana/transaction-confirmation";
+import {
+  updateOrAppendSetComputeUnitLimitInstruction,
+  updateOrAppendSetComputeUnitPriceInstruction
+} from "@solana-program/compute-budget";
+import dotenv from "dotenv";
+import path from "path";
+
+dotenv.config({ path: path.join(process.cwd(), "..", ".env") });
+
+const CONFIG = {
+  computeUnitLimit: 200_000,
+  computeUnitPrice: 1_000_000n as MicroLamports,
+  solanaRpcUrl: "http://127.0.0.1:8899",
+  solanaWsUrl: "ws://127.0.0.1:8900",
+  koraRpcUrl: "http://localhost:8080/"
+};
+```
+
+我们从 [Kora SDK](https://www.npmjs.com/package/@solana/kora) 导入 Kora Client，并从 Solana Kit 库导入一些用于构建交易的类型和辅助函数。
+
+我们还创建了一个全局配置对象，用于定义：
+
+- **计算预算** - 用于交易优先级的单位和价格
+- **RPC 端点** - 本地 Solana 和 Kora RPC 服务器
+
+本指南后面的交易消息使用版本 0（`createTransactionMessage({ version: 0 })`），它支持地址查找表。
+
+目前请保留这些默认值——演示结束后，你可以尝试不同的值，看看它们如何影响交易流程。
+
+### 工具函数
+
+演示中包含一个用于从环境变量加载 keypair 的辅助函数：
+
+```ts
+async function getEnvKeyPair(envKey: string) {
+  if (!process.env[envKey]) {
+    throw new Error(`Environment variable ${envKey} is not set`);
+  }
+  const base58Encoder = getBase58Encoder();
+  const b58SecretEncoded = base58Encoder.encode(process.env[envKey]);
+  return await createKeyPairSignerFromBytes(b58SecretEncoded);
+}
+```
+
+该函数：
+
+- 从环境变量中读取 base58 编码的私钥
+- 将私钥字符串编码为 U8 字节数组
+- 将它们转换为 keypair 签名者对象
+
+### 步骤 1：初始化客户端
+
+首先，我们设置与 Kora 和 Solana 的连接：
+
+```ts
+async function initializeClients() {
+  console.log("\n[1/6] Initializing clients");
+  console.log("  → Kora RPC:", CONFIG.koraRpcUrl);
+  console.log("  → Solana RPC:", CONFIG.solanaRpcUrl);
+
+  const client = new KoraClient({
+    rpcUrl: CONFIG.koraRpcUrl
+    // apiKey: process.env.KORA_API_KEY, // Uncomment if authentication is enabled
+    // hmacSecret: process.env.KORA_HMAC_SECRET, // Uncomment if HMAC is enabled
+  });
+
+  const rpc = createSolanaRpc(CONFIG.solanaRpcUrl);
+  const rpcSubscriptions = createSolanaRpcSubscriptions(CONFIG.solanaWsUrl);
+
+  const confirmTransaction = createRecentSignatureConfirmationPromiseFactory({
+    rpc,
+    rpcSubscriptions
+  });
+
+  return { client, rpc, confirmTransaction };
+}
+```
+
+该函数：
+
+- 通过传入 Kora RPC URL 创建 Kora 客户端实例。
+- 建立支持订阅的 Solana RPC 连接（我们将用它向 Solana 集群发送并确认交易）
+- 设置交易确认工具
+
+_注意：我们的 [kora.toml](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/getting-started/demo/server/kora.toml) 文件不包含任何身份验证，因此无需传入 API 密钥或 hmac 密钥，但我们保留了注释掉的代码以供参考。_
+
+### 步骤 2：设置密钥
+
+从环境变量中加载所需的 keypair，并获取 Kora 签名者地址：
+
+```ts
+async function setupKeys(client: KoraClient) {
+  console.log("\n[2/6] Setting up keypairs");
+
+  const testSenderKeypair = await getEnvKeyPair("TEST_SENDER_KEYPAIR");
+  const destinationKeypair = await getEnvKeyPair("DESTINATION_KEYPAIR");
+  const { signer_address } = await client.getPayerSigner();
+
+  console.log("  → Sender:", testSenderKeypair.address);
+  console.log("  → Destination:", destinationKeypair.address);
+  console.log("  → Kora signer address:", signer_address);
+
+  return { testSenderKeypair, destinationKeypair, signer_address };
+}
+```
+
+这里我们使用 `getEnvKeyPair` 函数从环境变量中加载 keypair。这些 keypair 代表：
+
+- **发送方** - 发起交易的用户，负责以支付代币向 Kora 节点付款。
+- **接收方** - 转账的收款人。
+
+我们还使用 `getPayerSigner` 方法获取 Kora 签名者地址。该地址将用于附上 Kora 的签名。务必从 Kora 节点获取有效的签名者，并在整个交易流程中始终使用它。
+
+### 步骤 3：创建演示指令
+
+接下来，我们构建一组 `testSender` 想要发送到网络的指令。我们将使用 Kora Client 构建其中一些指令，并使用 @solana/programs 库构建另一些指令，以演示两种用法。
+
+```ts
+async function createInstructions(
+  client: KoraClient,
+  testSenderKeypair: KeyPairSigner,
+  destinationKeypair: KeyPairSigner
+) {
+  console.log("\n[3/6] Creating demonstration instructions");
+
+  const paymentToken = await client
+    .getConfig()
+    .then((config) => config.validation_config.allowed_spl_paid_tokens[0]);
+  console.log("  → Payment token:", paymentToken);
+
+  // Create token transfer (will initialize ATA if needed)
+  const transferTokens = await client.transferTransaction({
+    amount: 10_000_000, // 10 USDC (6 decimals)
+    token: paymentToken,
+    source: testSenderKeypair.address,
+    destination: destinationKeypair.address
+  });
+  console.log("  ✓ Token transfer instruction created");
+
+  // Create SOL transfer
+  const transferSol = await client.transferTransaction({
+    amount: 10_000_000, // 0.01 SOL (9 decimals)
+    token: "11111111111111111111111111111111", // SOL mint address
+    source: testSenderKeypair.address,
+    destination: destinationKeypair.address
+  });
+  console.log("  ✓ SOL transfer instruction created");
+
+  // Add memo instruction
+  const memoInstruction = getAddMemoInstruction({
+    memo: "Hello, Kora!"
+  });
+  console.log("  ✓ Memo instruction created");
+
+  const instructions = [
+    ...transferTokens.instructions,
+    ...transferSol.instructions,
+    memoInstruction
+  ];
+
+  console.log(`  → Total: ${instructions.length} instructions`);
+  return { instructions, paymentToken };
+}
+```
+
+这里发生的事情比较多，让我们一步一步来看：
+
+1. 我们使用 `getConfig` 从 Kora 的配置中获取支付代币。由于服务器是我们自己设置的，我们知道允许列表中只有一种代币，因此可以直接访问第 1 个位置（`config.validation_config.allowed_spl_paid_tokens[0]`）。
+2. 我们使用 Kora Client 的 `transferTransaction` 方法创建代币转账指令。这是一个辅助方法，可以轻松创建代币转账指令。
+3. 我们使用 Kora Client 的 `transferTransaction` 方法创建 SOL 转账指令。在这里加入它是为了展示如何使用 Kora Client 构建 SOL 转账——请注意，我们使用原生 SOL mint `11111111111111111111111111111111` 来表示我们要转账 SOL，而不是 SPL 代币。
+4. 我们使用 @solana/programs 库的 `getAddMemoInstruction` 函数添加一条备注指令。
+5. 我们将所有指令合并为一个数组。下一步将使用这个数组来构建估算交易。
+
+### 步骤 4：从 Kora 获取支付指令
+
+创建一笔交易，用于生成向 Kora 支付的指令，以换取执行该交易所需的费用。
+
+```ts
+async function getPaymentInstruction(
+  client: KoraClient,
+  instructions: Instruction[],
+  testSenderKeypair: KeyPairSigner,
+  paymentToken: string
+): Promise<{ paymentInstruction: Instruction }> {
+  console.log("\n[4/6] Estimating Kora fee and assembling payment instruction");
+
+  const { signer_address } = await client.getPayerSigner();
+  const noopSigner = createNoopSigner(address(signer_address));
+  const latestBlockhash = await client.getBlockhash();
+
+  console.log("  → Fee payer:", signer_address.slice(0, 8) + "...");
+  console.log("  → Blockhash:", latestBlockhash.blockhash.slice(0, 8) + "...");
+
+  // Create estimate transaction to get payment instruction
+  const estimateTransaction = pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(noopSigner, tx),
+    (tx) =>
+      setTransactionMessageLifetimeUsingBlockhash(
+        {
+          blockhash: latestBlockhash.blockhash as Blockhash,
+          lastValidBlockHeight: 0n
+        },
+        tx
+      ),
+    (tx) => appendTransactionMessageInstructions(instructions, tx),
+    (tx) =>
+      updateOrAppendSetComputeUnitPriceInstruction(CONFIG.computeUnitPrice, tx),
+    (tx) =>
+      updateOrAppendSetComputeUnitLimitInstruction(CONFIG.computeUnitLimit, tx)
+  );
+
+  const signedEstimateTransaction =
+    await partiallySignTransactionMessageWithSigners(estimateTransaction);
+  const base64EncodedWireTransaction = getBase64EncodedWireTransaction(
+    signedEstimateTransaction
+  );
+  console.log("  ✓ Estimate transaction built");
+
+  // Get payment instruction from Kora
+  const paymentInstruction = await client.getPaymentInstruction({
+    transaction: base64EncodedWireTransaction,
+    fee_token: paymentToken,
+    source_wallet: testSenderKeypair.address
+  });
+  console.log("  ✓ Payment instruction received from Kora");
+
+  return { paymentInstruction: paymentInstruction.payment_instruction };
+}
+```
+
+Kora SDK 提供了辅助方法 `getPaymentInstruction`，它会计算交易所需的确切费用并创建支付转账指令。我们的用法如下：
+
+1. 首先，我们创建一个包含所需指令的 `estimateTransaction`——该交易将在 Kora 服务器上进行模拟，以估算交易所需的费用。
+2. 然后，我们对交易进行部分签名，以获得 base64 编码的 wire 字符串。
+3. 我们将 base64 编码的 wire 交易连同支付代币和付款来源一起传给 `getPaymentInstruction` 方法。它会返回一个 `Instruction` 对象，我们可以将其添加到交易中。
+
+这里的关键概念：
+
+- **有效的 blockhash** - 我们使用 `getBlockhash` 方法为交易获取有效的 blockhash。估算交易时需要它，因为服务器会模拟该交易。
+- **Noop Signer** - 在 Kora 签名之前构建交易时使用的占位签名者。这使我们能够在获得 Kora 签名之前就在交易中指定费用支付方。有关 Noop Signer 的更多信息，请参阅 [Solana Kit 文档](https://www.solanakit.com/docs/concepts/signers#no-op-signers)。
+- **部分签名** - 为了将交易转换为 base64 编码的 wire 字符串（通过 Kora RPC 发送交易时需要），我们需要对交易进行部分签名。有关部分签名者的更多信息，请参阅 [Solana Kit 文档](https://www.solanakit.com/docs/concepts/signers#partial-signers)。
+
+### 步骤 5：创建并签署最终交易
+
+现在我们已经有了支付指令，可以创建包含原始指令和支付指令的最终交易。
+
+```ts
+async function getFinalTransaction(
+  client: KoraClient,
+  paymentInstruction: Instruction,
+  testSenderKeypair: KeyPairSigner,
+  instructions: Instruction[],
+  signer_address: string
+): Promise<Base64EncodedWireTransaction> {
+  console.log("\n[5/6] Creating and signing final transaction (with payment)");
+  const noopSigner = createNoopSigner(address(signer_address));
+
+  // Build final transaction with payment instruction
+  const newBlockhash = await client.getBlockhash();
+  const fullTransaction = pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(noopSigner, tx),
+    (tx) =>
+      setTransactionMessageLifetimeUsingBlockhash(
+        {
+          blockhash: newBlockhash.blockhash as Blockhash,
+          lastValidBlockHeight: 0n
+        },
+        tx
+      ),
+    (tx) =>
+      appendTransactionMessageInstructions(
+        [...instructions, paymentInstruction],
+        tx
+      ),
+    (tx) =>
+      updateOrAppendSetComputeUnitPriceInstruction(CONFIG.computeUnitPrice, tx),
+    (tx) =>
+      updateOrAppendSetComputeUnitLimitInstruction(CONFIG.computeUnitLimit, tx)
+  );
+  console.log("  ✓ Final transaction built with payment");
+
+  // Sign with user keypair
+  const signedFullTransaction =
+    await partiallySignTransactionMessageWithSigners(fullTransaction);
+  const userSignedTransaction = await partiallySignTransaction(
+    [testSenderKeypair.keyPair],
+    signedFullTransaction
+  );
+  const base64EncodedWireFullTransaction = getBase64EncodedWireTransaction(
+    userSignedTransaction
+  );
+  console.log("  ✓ Transaction signed by user");
+
+  return base64EncodedWireFullTransaction;
+}
+```
+
+我们使用同样的 `pipe` 函数来组装交易。我们的最终交易包括：
+
+- 我们的原始指令
+- 支付指令
+- 一个新的 blockhash
+- 与之前构建估算交易时相同的 noop 签名者
+
+然后，我们调用同样的 `partiallySignTransactionMessageWithSigners` 函数，获取交易的 base64 编码 wire 字符串。不过这次，我们还会运行 `partiallySignTransaction`，使用 `testSenderKeypair` 对交易进行签名。尽管网络费用由 Kora 节点支付，但 `testSender` 仍然需要签名，以授权代币支付以及我们创建的其他转账指令。对于不要求支付的 Kora 节点，某些指令可能不需要此签名步骤。最后，我们返回交易的 base64 编码 wire 字符串。
+
+### 步骤 6：提交交易
+
+最后，我们需要让 Kora 节点对交易签名，以便向网络发送完整签名的交易。为此，我们调用 Kora 客户端的 `signTransaction` 方法。
+
+```ts
+async function submitTransaction(
+  client: KoraClient,
+  rpc: Rpc<SolanaRpcApi>,
+  confirmTransaction: ReturnType<
+    typeof createRecentSignatureConfirmationPromiseFactory
+  >,
+  signedTransaction: Base64EncodedWireTransaction,
+  signer_address: string
+) {
+  console.log(
+    "\n[6/6] Signing transaction with Kora and sending to Solana cluster"
+  );
+
+  // Get Kora's signature
+  const { signed_transaction } = await client.signTransaction({
+    transaction: signedTransaction,
+    signer_key: signer_address
+  });
+  console.log("  ✓ Transaction co-signed by Kora");
+
+  // Submit to Solana network
+  const signature = await rpc
+    .sendTransaction(signed_transaction as Base64EncodedWireTransaction, {
+      encoding: "base64"
+    })
+    .send();
+  console.log("  ✓ Transaction submitted to network");
+
+  console.log("  ⏳ Awaiting confirmation...");
+  await confirmTransaction({
+    commitment: "confirmed",
+    signature,
+    abortSignal: new AbortController().signal
+  });
+
+  console.log("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("SUCCESS: Transaction confirmed on Solana");
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("\nTransaction signature:");
+  console.log(signature);
+
+  return signature;
+}
+```
+
+这里我们做了三件事：
+
+1. 我们调用 Kora 客户端的 `signTransaction` 方法，让 Kora 节点对交易签名。节点会检查交易，确保支付金额充足，然后对交易签名。_注意：某些 Kora 节点可能启用了不要求支付的 `signTransaction`。你可以通过运行 `getConfig()` 查看节点配置，确认是否启用了该功能。_
+2. 我们使用 Solana RPC 客户端将完整签名的交易发送到 Solana 网络。
+3. 我们等待交易在网络上得到确认。
+
+### 主编排函数
+
+主函数将所有部分串联起来，并按顺序调用我们的各个函数：
+
+```ts
+async function main() {
+  console.log("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("KORA GASLESS TRANSACTION DEMO");
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+  try {
+    // Step 1: Initialize clients
+    const { client, rpc, confirmTransaction } = await initializeClients();
+
+    // Step 2: Setup keys
+    const { testSenderKeypair, destinationKeypair, signer_address } =
+      await setupKeys(client);
+
+    // Step 3: Create demo instructions
+    const { instructions, paymentToken } = await createInstructions(
+      client,
+      testSenderKeypair,
+      destinationKeypair
+    );
+
+    // Step 4: Get payment instruction from Kora
+    const { paymentInstruction } = await getPaymentInstruction(
+      client,
+      instructions,
+      testSenderKeypair,
+      paymentToken
+    );
+
+    // Step 5: Create and partially sign final transaction
+    const finalSignedTransaction = await getFinalTransaction(
+      client,
+      paymentInstruction,
+      testSenderKeypair,
+      instructions,
+      signer_address
+    );
+
+    // Step 6: Get Kora's signature and submit to Solana cluster
+    await submitTransaction(
+      client,
+      rpc,
+      confirmTransaction,
+      finalSignedTransaction,
+      signer_address
+    );
+  } catch (error) {
+    console.error("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("ERROR: Demo failed");
+    console.error("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("\nDetails:", error);
+    process.exit(1);
+  }
+}
+
+main().catch((e) => console.error("Error:", e));
+```
+
+## 运行完整演示
+
+运行完整的免 Gas 费交易演示：
+
+### 1. 确认前置条件
+
+打开三个终端窗口：
+
+1. 启动本地测试 validator：
+
+```bash
+solana-test-validator -r
+```
+
+2. 启动你的 Kora RPC 服务器（在 examples/getting-started/demo/server 目录下）：
+
+```bash
+kora rpc start --signers-config signers.toml
+```
+
+3. 初始化你的环境（在 examples/getting-started/demo/client 目录下）：
+
+```bash
+pnpm init-env
+```
+
+### 2. 运行演示
+
+```bash
+# From the client directory
+pnpm full-demo
+```
+
+### 3. 预期输出
+
+你应该会看到逐步执行的过程，最后是一笔成功的交易。该交易将：
+
+- 将代币从发送方转给接收方
+- 将 SOL 从发送方转给接收方
+- 包含一条“Hello, Kora!”备注消息
+- 以你配置的 SPL 代币向 Kora 节点运营者支付费用
+- 由 Kora 节点运营者支付交易 Gas 费
+
+## 回顾：理解整个流程
+
+让我们回顾一下此次演示中发生了什么：
+
+1. **用户意图** - 用户组装了一笔交易，其中包含他们想要执行的各种指令。
+2. **费用估算** - Kora 以用户偏好的代币计算交易成本，并创建了支付指令。
+3. **交易组装** - 用户组装了最终交易，其中包含用户的原始指令和 Kora 支付指令。
+4. **交易签名** - 用户使用自己的 keypair 对交易进行部分签名，并发送给 Kora 节点；节点在确认支付充足后进行签名。
+5. **原子执行** - 用户将交易发送到 Solana，所有操作都在同一笔交易中完成：
+   - 执行用户想要的转账
+   - 向 Kora 转移费用付款
+   - Kora 支付 Solana 网络费用并对交易签名
+
+就这样，用户无需持有 SOL 来支付 Gas 费——他们可以直接用已持有的代币支付所有费用。
+
+## 故障排查
+
+### 常见问题
+
+**交易验证失败**
+
+- 确认所有程序都已在 `kora.toml` 中加入白名单
+- 检查代币 mint 是否在 `allowed_spl_paid_tokens` 中
+- 确保交易没有超过 `max_allowed_lamports`
+
+**生成支付指令失败**
+
+- 确认估算交易带有用于模拟的新 blockhash
+- 确认 Kora 的支付地址已初始化 ATA
+- 检查支付代币是否已正确配置
+
+**签名验证失败**
+
+- 确保包含所有必需的签名者（Kora，以及代币支付或交易中其他指令所需的任何签名者）
+- 确认交易在签名后未被修改
+- 检查 keypair 是否已正确加载
+
+## 总结
+
+你已经使用 Kora 实现了完整的免 Gas 费交易流程。
+
+有了 Kora，你的用户无需支付网络费用，也无需持有 SOL。无论你是在构建 NeoBank、游戏平台还是流动性质押平台，Kora 的免 Gas 费交易都能消除用户采用的一大障碍。
+
+> **提示**：如果想要更简单的集成方式，请查看
+> [Kit 客户端指南](/developers/docs/tools/kora/guides/kit-client)。
+> `createKitKoraClient()` API 会自动处理 blockhash 管理、费用估算、
+> 支付指令注入和交易提交——
+> 将本指南中的手动步骤简化为几行代码。
+
+## 其他资源
+
+- **需要帮助**？请在 [Solana Stack Exchange](https://solana.stackexchange.com/) 上提问，并添加 `Kora` 标签
+- [**Kora 配置指南**](/developers/docs/tools/kora/operators/configuration) - 详细的配置选项
+- [**签名者指南**](/developers/docs/tools/kora/operators/signers) - 管理不同类型的签名者
+- [**API 参考**](/developers/docs/tools/kora/json-rpc-api) - 完整的 RPC 方法文档
+- [**GitHub 仓库**](https://github.com/solana-foundation/kora) - 源代码和示例
+- [**Kora SDK**](https://www.npmjs.com/package/@solana/kora) - 用于与 Kora RPC 端点交互的 SDK

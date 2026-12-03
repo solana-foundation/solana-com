@@ -1,0 +1,132 @@
+---
+title: Token Yatırma
+description:
+  Devnet üzerindeki bir Private Channels escrow örneğine SPL token yatırın
+---
+
+## Genel Bakış
+
+`Deposit` talimatı, SPL token'ları kullanıcının associated token
+account'ından escrow'un associated token account'ına taşır. Yatırılan token'lar,
+gateway üzerinden zincir dışı (offchain) transferler için kullanılabilir hale gelir. İsteğe bağlı
+`recipient` parametresi, yatırımcının başka bir kullanıcının kanal bakiyesine kredi
+yazmasını sağlar.
+
+## Ön Koşullar
+
+- Kurulum ve istemci oluşturma işlemlerinin tamamlanmış olması
+- SOL içeren (işlem ücretleri için) bir devnet cüzdanı ve yatırmak istediğiniz SPL
+  token
+- Mint'inizin izin listesinde (allowlist) yer aldığı etkin bir Private Channels örneği
+
+## Kod
+
+<Note>
+  `payerSigner` bir `TransactionSendingSigner` olmalıdır; örneğin
+  `@solana/kit-plugin-wallet` paketinden bir cüzdan imzalayıcısı. Sıradan bir `KeyPairSigner` ile
+  `assertIsTransactionMessageWithSingleSendingSigner` `No
+  TransactionSendingSigner was identified` hatası verir ve hiçbir şey gönderilmez. keypair
+  betikleri için son iki çağrıyı `signTransactionMessageWithSigners` ve
+  `sendAndConfirmTransactionFactory` ile değiştirin ya da `client.sendTransaction([...])` kullanın.
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## Doğrulama
+
+Devnet işleminiz onaylandıktan sonra indexer, yatırma olayını
+Yellowstone gRPC aracılığıyla algılar ve operator kanalda eşdeğer bakiyeyi mint eder. Hesaba geçirmeden önce bir finality güvenlik gecikmesi uygulanır, bu nedenle kanal bakiyesinin kullanılabilir olması için **yaklaşık 15
+saniye bekleyin**.
+
+Onaylamak için bakiyenizi gateway üzerinden sorgulayın (devnet RPC üzerinden değil):
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+Sıfırdan büyük bir bakiye, yatırma işleminin indekslendiğini ve hesaba geçirildiğini doğrular. Bakiye
+30 saniye sonra hâlâ sıfırsa `indexer-solana` ve `operator-solana` servislerinin
+çalıştığını kontrol edin (`make docker-devnet-logs`).
+
+## Sonraki Adımlar
+
+**[Transfer Gönderin](/developers/docs/tools/private-channels/quickstart/transfer)** - ilk zincir dışı
+transferinizi gönderin

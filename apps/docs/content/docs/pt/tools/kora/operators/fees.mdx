@@ -1,0 +1,161 @@
+---
+title: Referência de taxas
+description: Referência completa do cálculo de taxas do Kora.
+---
+
+_Última atualização: 2025-10-31_
+
+O Kora estima as taxas de transação ao executar os métodos RPC `estimate_transaction_fee` e
+`sign_transaction`. Para estimar as taxas, o Kora calcula o custo total
+de execução das transações na Solana, incluindo taxas de rede, custos de criação
+de contas e taxas opcionais de processamento de pagamentos. Este guia detalha cada
+componente do cálculo de taxas.
+
+## Fórmula de cálculo de taxas
+
+A taxa é determinada pelo modelo de preços configurado em `kora.toml`:
+
+- `PriceModel::Free` - Patrocina todas as taxas de transação (taxa total = 0)
+- `PriceModel::Fixed` - Cobra um valor fixo em um token específico (independentemente
+  das taxas de rede)
+- `PriceModel::Margin` - Adiciona uma margem percentual ao total das taxas.
+
+O principal ponto de entrada para a estimativa da taxa total usado em `PriceModel::Margin` é
+`FeeConfigUtil::estimate_kora_fee()` em
+[`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs).
+Ele usa a seguinte fórmula generalizada:
+
+```
+Total Fee = Base Fee
+          + Account Creation Fee
+          + Kora Signature Fee
+          + Fee Payer Outflow
+          + Payment Instruction Fee
+          + Transfer Fee Amount
+          + Margin Adjustment
+```
+
+## Componentes da taxa
+
+| Componente                   | Descrição                                                                               | Método de cálculo                                                                                                                         | Quando é aplicado                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **Taxa base**                | Taxa principal de transação da Solana, que cobre a verificação de assinaturas e o processamento da transação    | `RpcClient.get_fee_for_message()` - Usa o cálculo de taxas da Solana com base em unidades de computação e taxas de prioridade                                 | Sempre                                                   |
+| **Taxa de criação de conta**    | Saldo mínimo isento de rent para criar novas Associated Token Accounts (ATAs)             | `Rent::default().minimum_balance(account_size)` - Calcula o rent com base no tamanho dos dados da conta (165-355 bytes, dependendo das token extensions) | Quando a transação cria novas ATAs                        |
+| **Taxa de assinatura do Kora**      | Taxa adicional quando o Kora assina como pagador de taxas não participante                             | Fixa: 5.000 lamports (`LAMPORTS_PER_SIGNATURE`)                                                                                           | Quando o pagador de taxas ainda não é um signatário da transação       |
+| **Saída do pagador de taxas**       | Total de SOL que o pagador de taxas envia na transação (transferências, criações de contas etc.) | Soma de: transferências do System Program a partir do pagador de taxas, CreateAccount financiado pelo pagador de taxas, retiradas de Nonce do pagador de taxas                               | Quando o pagador de taxas executa operações do System Program        |
+| **Taxa da instrução de pagamento** | Custo estimado das taxas de prioridade para adicionar uma instrução de pagamento em transações sem gas     | Estimativa fixa: 50 lamports (`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                                                 | Quando o pagamento é necessário, mas não está incluído na transação |
+| **Taxa de transferência**            | Taxas de transferência do Token2022 configuradas no mint (por exemplo, 1% do valor da transferência)              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` - Com base na configuração de taxa de transferência do mint                                         | Somente para transferências Token2022 para o endereço de pagamento do Kora     |
+| **Ajuste de margem**       | Acréscimo/ajuste do modelo de preços do Kora                                                    | Margem configurada em `validation.price` - Pode adicionar um acréscimo como % da taxa total                                                           | Quando `[validation.price]` é informado em kora.toml       |
+
+## Modelos de preços e saída do pagador de taxas
+
+O Kora oferece suporte a três modelos de preços que determinam como os usuários são cobrados
+pelas transações:
+
+### Preços com margem (padrão)
+
+- **Fórmula:** `Taxa total = (Base + Saída + Outros componentes) × (1 + margem)`
+- **Inclui a saída do pagador de taxas:** Sim
+- **Ideal para:** Implantações em produção em que as taxas devem refletir os custos reais
+  com uma margem operacional adicional
+
+### Preços fixos
+
+- **Fórmula:** `Taxa total = Valor fixo (no token especificado)`
+- **Inclui a saída do pagador de taxas:** Não
+- **Ideal para:** UX simplificada com preços previsíveis em ambientes
+  controlados
+
+### Preços gratuitos
+
+- **Fórmula:** `Taxa total = 0`
+- **Inclui a saída do pagador de taxas:** Não (o operador absorve todos os custos)
+- **Ideal para:** Campanhas promocionais, testes ou aplicações totalmente patrocinadas
+
+---
+
+## ⚠️ Aviso de segurança: modelos de preços fixos/gratuitos
+
+**CRÍTICO:** Os modelos de preços fixos/gratuitos **NÃO** incluem a saída do pagador de taxas
+no valor cobrado. Isso cria um risco de segurança significativo se não for configurado
+corretamente. Se a política do seu pagador de taxas permitir transferências ou outras operações
+de saída, invasores podem explorar isso para esvaziar a conta do seu pagador de taxas.
+
+### Controles de segurança obrigatórios
+
+Ao usar preços fixos/gratuitos, você **DEVE** configurar políticas restritivas para o pagador de taxas
+para bloquear TODAS as operações monetárias e de alteração de autoridade. O Kora 2.0.5
+exige todas as chaves de cada subseção incluída (uma subseção parcial falha ao
+carregar com um erro como `missing field allow_initialize`), portanto este bloco
+define todas elas como `false`:
+
+```toml
+[validation.fee_payer_policy.system]
+allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
+allow_create_account = false        # Block account creation with lamports
+allow_allocate = false              # Block space allocation
+
+[validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
+allow_withdraw = false              # Block nonce account withdrawals
+
+[validation.fee_payer_policy.spl_token]
+allow_transfer = false              # Block SPL transfers
+allow_burn = false                  # Block SPL token burning
+allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
+allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+```
+
+### Proteções adicionais
+
+1. **Ative a autenticação:** Exija sempre autenticação por chave de API ou HMAC com
+   preços fixos/gratuitos
+2. **Defina limites baixos:** Use valores conservadores para `max_allowed_lamports`
+3. **Monitore o uso:** Acompanhe padrões incomuns de transações com alta saída
+4. **Considere preços com margem:** Os preços com margem incluem automaticamente os custos
+   de saída nas taxas
+
+### Avisos de validação
+
+O validador de configuração do Kora avisará sobre configurações perigosas:
+
+```bash
+kora --config kora.toml config validate
+```
+
+Avisos esperados para configurações vulneráveis:
+
+```
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
+    This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
+```

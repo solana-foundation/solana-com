@@ -1,0 +1,160 @@
+---
+title: Κλείσιμο του Subscription Authority
+sidebarTitle: "Κλείσιμο του Subscription Authority"
+description: Οδηγός για το κλείσιμο του λογαριασμού Subscription Authority ενός χρήστη.
+---
+
+Το Subscription Authority είναι το PDA που χρησιμοποιεί το πρόγραμμα ως delegate του SPL Token
+για το token account ενός χρήστη. Κλείστε το όταν ο χρήστης δεν έχει πλέον ενεργές
+fixed delegations, recurring delegations ή subscription delegations για το
+συγκεκριμένο mint.
+
+Το κλείσιμο επιστρέφει το rent του λογαριασμού στον χρηματοδότη του (τον χρήστη ή όποιον payer
+τον χρηματοδότησε). Κλείστε πρώτα όλες τις ενεργές delegations.
+
+Το κλείσιμο **δεν** καθαρίζει την έγκριση delegate του SPL Token. Μόλις το PDA πάψει να υπάρχει,
+η έγκριση είναι ανενεργή, αλλά παραμένει στο token account μέχρι να ανακληθεί — δείτε
+[Ανάκληση της έγκρισης delegate](#revoke-the-delegate-approval).
+
+Για να εκτελέσετε αυτά τα αποσπάσματα κώδικα σε τοπικό δίκτυο, πρώτα
+[ρυθμίστε ένα τοπικό περιβάλλον](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
+
+## Κλείσιμο του Authority
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import {
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    await client.subscriptions.instructions
+      .closeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        // Include this only when a sponsor funded the Subscription Authority.
+        receiver: sponsorSigner.address,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use solana_instruction::AccountMeta;
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let rent_receiver: Address = address!("ACCOUNT_THAT_FUNDED_RENT_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let close_ix = CloseSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .subscription_authority(subscription_authority)
+        // Include this only when a sponsor funded the Subscription Authority.
+        .add_remaining_account(AccountMeta::new(rent_receiver, false))
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Ανάκληση της έγκρισης delegate
+
+Το `RevokeSubscriptionAuthority` αφαιρεί την έγκριση delegate από το
+token account του χρήστη καλώντας το `Revoke` του token program, με υπογραφή του χρήστη. Αν
+το Subscription Authority είναι ακόμη ανοιχτό, το κλείνει επίσης και επιστρέφει το rent του
+(περάστε το `receiver` όταν το χρηματοδότησε χορηγός). Αυτό καθορίζει τη σειρά:
+
+- Για να τα κλείσετε όλα, στείλτε πρώτα `CloseSubscriptionAuthority` και δεύτερο
+  `RevokeSubscriptionAuthority`, σε ξεχωριστές συναλλαγές ή σε μία
+  συναλλαγή με αυτή τη σειρά.
+- Η αποστολή του `RevokeSubscriptionAuthority` μόνου του κλείνει επίσης το Subscription
+  Authority. Κάντε το μόνο όταν ο χρήστης δεν έχει ενεργές delegations ή
+  subscriptions στο mint, επειδή παύουν να λειτουργούν μόλις αυτό κλείσει.
+- Μην στέλνετε ποτέ `CloseSubscriptionAuthority` μετά το `RevokeSubscriptionAuthority`.
+  Ο λογαριασμός έχει ήδη κλείσει, οπότε το κλείσιμο αποτυγχάνει με σφάλμα μη έγκυρου κατόχου
+  λογαριασμού.
+
+Περάστε το token program που κατέχει το mint: `TOKEN_PROGRAM_ADDRESS` για mints του SPL Token
+ή `TOKEN_2022_PROGRAM_ADDRESS` (από το `@solana-program/token-2022`) για
+mints του Token-2022.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+    await client.subscriptions.instructions
+      .revokeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let revoke_ix = RevokeSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .user_ata(user_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .subscription_authority(subscription_authority)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Σημειώσεις
+
+- Ο χρήστης υπογράφει τη συναλλαγή κλεισίματος.
+- Αν ένας χορηγός χρηματοδότησε το Subscription Authority, περάστε τον λογαριασμό του χορηγού ως
+  `receiver`, ώστε το rent να επιστραφεί στον καταγεγραμμένο payer.
+- Κλείστε τα PDA των fixed, recurring και subscription delegation πριν κλείσετε το
+  Subscription Authority.
+- Αν ο χρήστης δημιουργήσει νέα delegation αργότερα, αρχικοποιήστε ένα νέο Subscription
+  Authority για το ίδιο mint.
+- Το κλείσιμο δεν καθαρίζει την έγκριση του token delegate. Στείλτε
+  `RevokeSubscriptionAuthority` μετά το κλείσιμο για να την αφαιρέσετε από το
+  token account του χρήστη.

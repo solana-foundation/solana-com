@@ -1,0 +1,224 @@
+---
+title: Виконання CPI та привілеї
+sidebarTitle: "Виконання CPI та привілеї"
+description:
+  11-кроковий потік виконання CPI через середовище виконання Solana, правила розширення привілеїв, обмеження реентерабельності та перевірки авторизованих програм.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI execution flow, Privilege rules */}
+
+<Info>
+  **Підсумок**
+
+  CPI проходять 11 етапів середовища виконання, зокрема перевірку привілеїв,
+  трансляцію акаунтів і синхронізацію даних. Максимальна глибина викликів: 5 (9 з
+  [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)). Правила привілеїв
+  не дозволяють викликаній програмі отримати більше повноважень, ніж надав викликач.
+</Info>
+
+## Правила привілеїв
+
+CPI поширюють привілеї акаунтів викликача на викликану програму за суворого
+контролю. Середовище виконання перевіряє ці правила в
+[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432):
+
+| Сценарій                                                                                               | Дозволено? | Місце перевірки                                                                                                           | Помилка                  |
+| ------------------------------------------------------------------------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| Викликач передає акаунт як доступний для запису, викликана програма позначає його як доступний для запису                                               | Так      | --                                                                                                                          | --                     |
+| Викликач передає акаунт лише для читання, викликана програма позначає його як доступний для запису                                              | Ні       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L388-L390) | `PrivilegeEscalation`  |
+| Викликач передає акаунт як доступний для запису, викликана програма позначає його лише для читання                                              | Так      | --                                                                                                                          | --                     |
+| Викликач передає акаунт як signer, викликана програма позначає його як signer                                                   | Так      | --                                                                                                                          | --                     |
+| Викликач передає акаунт як не-signer, викликана програма позначає його як signer, акаунт є PDA, похідним від seeds викликача | Так      | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | --                     |
+| Викликач передає акаунт як не-signer, викликана програма позначає його як signer, акаунт НЕ є PDA викликача             | Ні       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | `PrivilegeEscalation`  |
+| Викликач передає акаунт як signer, викликана програма позначає його як не-signer                                               | Так      | --                                                                                                                          | --                     |
+| Програма A безпосередньо викликає саму себе (A -> A)                                                               | Так      | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | --                     |
+| Програма A викликає B, яка викликає A (непряма реентерабельність)                                                  | Ні       | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | `ReentrancyNotAllowed` |
+| CPI до native loader, bpf_loader, bpf_loader_deprecated або precompile                                 | Ні       | [`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)            | `ProgramNotSupported`  |
+| Акаунт не знайдено в транзакції                                                                       | Ні       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L310-L321) | `MissingAccount`       |
+
+Правила привілеїв можна підсумувати так:
+
+1. **Привілей запису не можна підвищити.** Якщо викликач позначає акаунт лише для
+   читання, викликана програма не може позначити його як доступний для запису.
+2. **Привілей signer потребує авторизації.** Акаунт може бути signer у викликаній
+   програмі, лише якщо (а) він уже був signer у викликачі, АБО (б) він є PDA,
+   похідним від seeds програми-викликача через `invoke_signed`.
+3. **Зниження привілеїв завжди дозволене.** Викликана програма може використовувати
+   менше привілеїв, ніж надав викликач.
+
+<Security title="These rules stop escalation, not misuse">
+  Середовище виконання не дозволяє викликаній програмі отримати привілеї, яких не
+  мав викликач. У межах цих привілеїв викликана програма може робити що завгодно.
+  Програма, яка передає signer користувача або підписує за допомогою PDA
+  неперевіреній програмі, надає їй повні повноваження цих підписів. Спершу
+  перевірте ID програми викликаної сторони (див. [CPI](/developers/docs/core/cpi)).
+</Security>
+
+## Потік виконання CPI
+
+CPI проходить через кілька рівнів середовища виконання. Цей розділ описує повний
+конвеєр від виклику SDK програми через межу системного виклику в середовище
+виконання і назад. Кожен крок містить посилання на вихідний файл, який його
+реалізує.
+
+<Note>
+  Максимальна висота виклику інструкцій програми називається
+  [`max_instruction_stack_depth`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L66)
+  і задається константою
+  [`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)
+  зі значенням 5. Якщо активовано [`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10), значення збільшується до 9.
+
+Висота стека 1 — це початкова інструкція транзакції. Кожен CPI збільшує висоту
+на 1. Максимум 5 означає, що програма може робити CPI на глибину до 4 рівнів (8
+рівнів з [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)).
+
+</Note>
+
+### Крок 1: програма викликає `invoke` або `invoke_signed`
+
+Програма викликає
+[`invoke`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L26)
+або
+[`invoke_signed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L51).
+`invoke` — це тонка обгортка, що викликає `invoke_signed` із порожнім масивом
+signer seeds. Функція SDK серіалізує `Instruction`, зріз `AccountInfo` і
+signer seeds у пам’ять VM, а потім ініціює системний виклик.
+
+### Крок 2: вхід у системний виклик
+
+SBF VM передає керування обробнику системного виклику
+[`sol_invoke_signed_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/cpi.rs#L11-L33),
+який звертається до спільної точки входу:
+[`cpi_common`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L802-L925).
+
+### Крок 3: списання вартості виклику
+
+Перша дія всередині `cpi_common` — це
+[списання фіксованої вартості виклику](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)
+зі спільного лічильника обчислень:
+[`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108)
+= 946 CU (1000 CU до SIMD-0339).
+
+### Крок 4: трансляція інструкції з пам’яті VM
+
+Обробник системного виклику транслює інструкцію з адресного простору VM програми
+у типи Rust на стороні хоста за допомогою
+[`translate_instruction_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L529-L590),
+який зчитує структуру `StableInstruction`, перевіряє довжину даних відносно
+[`MAX_INSTRUCTION_DATA_LEN`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L33)
+(10 240 байтів), а потім списує
+[вартість серіалізації даних](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).
+
+### Крок 5: трансляція signer seeds і виведення PDA
+
+Обробник викликає
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661).
+Для кожного набору signer seeds середовище виконання:
+
+1. Перевіряє кількість наборів signer seeds відносно
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16).
+2. Перевіряє довжину кожного набору seeds відносно
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16 seeds на набір).
+3. Викликає
+   [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   із seeds та ID програми **викликача**. Якщо seeds не утворюють коректний PDA,
+   CPI завершується з помилкою
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+4. Збирає отримані pubkey PDA у вектор `signers`.
+
+Ці виведені PDA розглядаються як коректні signer для інструкції викликаної програми.
+
+### Крок 6: перевірка авторизованої програми
+
+Перш ніж продовжити, середовище виконання викликає
+[`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222),
+щоб переконатися, що цільова програма дозволена для CPI. Заблоковані такі
+програми:
+
+- Native loader
+- `bpf_loader` і `bpf_loader_deprecated`
+- `bpf_loader_upgradeable` (окрім окремих інструкцій керування: `upgrade`,
+  `set_authority`, `set_authority_checked` (за feature gate),
+  `extend_program_checked` (за feature gate), `close`)
+- Precompile-програми (ed25519, secp256k1 тощо)
+
+Порушення повертає
+[`ProgramNotSupported`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L55).
+
+### Крок 7: перевірка привілеїв (`prepare_next_instruction`)
+
+Середовище виконання викликає
+[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432),
+що формує список `InstructionAccount` викликаної програми та застосовує правила
+привілеїв. Повну таблицю рішень дивіться в розділі [Правила привілеїв](#privilege-rules)
+нижче.
+
+### Крок 8: трансляція account infos
+
+Обробник викликає `translate_accounts`, який:
+
+1. [Перевіряє кількість account info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L164-L190)
+   відносно `MAX_CPI_ACCOUNT_INFOS` (255; 128 до SIMD-0339).
+2. [Списує вартість трансляції account info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981)
+   (додано в SIMD-0339): `(num_account_infos * 80) / 250` CU.
+3. Для кожного невиконуваного акаунта без дублікатів формує
+   [`CallerAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L228-L246)
+   шляхом трансляції вказівників із пам’яті VM у пам’ять хоста. Сюди входить
+   [списання вартості серіалізації даних для кожного акаунта](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374):
+   `account_data_len / cpi_bytes_per_unit` CU.
+
+### Крок 9: синхронізація акаунтів перед CPI (від викликача до викликаної програми)
+
+Перед виконанням викликаної програми середовище виконання синхронізує зміни
+акаунтів викликача, щоб викликана програма їх бачила. Функція
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+викликається для кожного транслйованого акаунта й копіює lamports, дані та
+власника. Докладне зіставлення полів дивіться в розділі
+[Синхронізація даних акаунтів](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization).
+
+### Крок 10: додавання контексту інструкції, виконання викликаної програми та видалення
+
+Середовище виконання викликає
+[`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477-L488),
+який:
+
+1. Викликає
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233-L265),
+   щоб додати новий фрейм до стека інструкцій. `push()` забезпечує дотримання
+   [правила реентерабельності](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259):
+   програма може викликати саму себе, лише якщо вона є безпосереднім викликачем
+   (тобто програма A може викликати A, але A не може викликати B, яка викликає A).
+   Порушення повертає `ReentrancyNotAllowed`.
+2. Викликає
+   [`process_executable_chain`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507-L602),
+   який визначає точку входу викликаної програми та запускає її. Викликана
+   програма працює з тим самим спільним лічильником обчислень. Усе споживання CU
+   викликаною програмою зменшує залишковий бюджет викликача.
+3. Викликає
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398),
+   щоб видалити фрейм викликаної програми та перевірити, що баланси lamports не
+   змінилися (інакше `UnbalancedInstruction`).
+
+### Крок 11: синхронізація акаунтів після CPI (від викликаної програми до викликача)
+
+Після повернення `process_instruction` (що включає pop) середовище виконання
+синхронізує зміни назад до викликача через
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+для кожного акаунта, доступного для запису. Крім того,
+[`update_caller_account_region`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1217-L1252)
+оновлює зіставлення регіонів пам’яті VM для акаунтів, регіони даних яких змінилися.
+Докладне зіставлення полів дивіться в розділі
+[Синхронізація даних акаунтів](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization).
+
+Системний виклик CPI повертає програмі-викликачу `0` (успіх).

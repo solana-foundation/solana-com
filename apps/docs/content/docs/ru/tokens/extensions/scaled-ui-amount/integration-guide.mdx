@@ -1,0 +1,821 @@
+---
+title: Руководство по интеграции Scaled UI Amount
+sidebarTitle: "Руководство по интеграции Scaled UI Amount"
+description:
+  Узнайте, как интегрировать в ваше приложение токен, использующий расширение Scaled UI Amount.
+---
+
+## Общие сведения
+
+Расширение Scaled UI Amount позволяет эмитентам токенов задать множитель,
+который используется при расчёте UI-суммы баланса токенов пользователя. Это даёт
+эмитентам возможность создавать ребейсинговые токены и реализовывать, например, сплиты акций. Это
+расширение, как и расширение для токенов с начислением процентов, предоставляет чисто визуальную
+UI-сумму, а значит, командам нужно выполнить дополнительную работу, чтобы обеспечить удобный
+пользовательский опыт. Все базовые вычисления и переводы в программе выполняются с использованием исходных
+сумм.
+
+### Ресурсы:
+
+- [Документация для разработчиков](https://www.solana-program.com/docs/token-2022/extensions#scaled-ui-amount)
+- [Rust-код расширения](https://github.com/solana-program/token-2022/tree/program%40v11.1.0/program/src/extension/scaled_ui_amount)
+- [Rust-код преобразования суммы в UI-сумму](https://github.com/solana-program/token-2022/blob/program%40v11.1.0/program/src/processor.rs#L1547-L1571)
+
+## Кратко
+
+- Конечные пользователи по возможности должны работать с UIAmount (исходная сумма \* множитель) для
+  цены токена, баланса токена и сумм токенов
+- dApps и поставщики сервисов должны использовать исходную сумму и немасштабированные цены
+  для всех вычислений и выполнять преобразование для пользователей на границе системы
+- Для упрощения интеграции необходимо предоставлять историческую ленту цен как для масштабированных, так и для немасштабированных
+  сумм
+- Исторические значения множителя должны быть доступны для получения точных исторических
+  данных
+
+## Определения терминов
+
+- Множитель (Multiplier): статический обновляемый множитель, используемый для расчётов UI-суммы
+- UIAmount: множитель \* исходная сумма (также: масштабированная сумма)
+- Исходная сумма (Raw Amount): сумма (также: немасштабированная сумма)
+
+## Текущий баланс
+
+### Текущая сумма для отображения
+
+- Всякий раз, когда вы показываете конечным пользователям суммы токенов, использующих расширение Scaled UI Amount,
+  следует использовать одно из следующего:
+  - UIAmount/UIAmountString (**_предпочтительно_**)
+  - Ручной расчёт: исходная сумма \* множитель
+  - Рекомендуем усекать это значение в соответствии с количеством десятичных знаков
+    токена.
+    - Пример: если у yUSD 6 десятичных знаков, а UIAmount пользователя равен 1.123456789, нужно
+      показать «1.123456»
+
+### Где получить эти данные:
+
+- Актуальную информацию об указанных выше суммах для текущего баланса пользователя можно получить,
+  вызвав getTokenAccountBalance или getAccountInfo
+- Если вам нужно узнать UI-сумму для произвольной суммы, вы можете получить этот расчёт,
+  вызвав функцию
+  [`amountToUiAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L287-L333)
+  или смоделировав транзакцию с помощью amountToUiAmount. Та же функция
+  экспортируется пакетом `@solana-program/token-2022` (принимает Kit RPC) и пакетом
+  `@solana/spl-token` (принимает устаревший `Connection` из web3.js).
+  - Примечание: amountToUiAmount требует симуляции транзакции, а значит, также
+    нужен действительный плательщик комиссии с ненулевым балансом. Поэтому этот способ не следует
+    использовать как основной для получения баланса.
+
+#### RPC-вызовы
+
+В примерах на этой странице выполняются запросы к token account в devnet (`2uuv…`) и его mint
+(`BZCd…`). Пример вывода был получен на момент написания страницы, поэтому
+суммы, множитель и slot у вас будут отличаться.
+
+- `getTokenAccountBalance`
+  - Возвращает баланс token account и информацию о mint
+
+<CodeGroup>
+
+```txt curl-getTokenAccountBalance.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getTokenAccountBalance", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381130751
+    },
+    "value": {
+      "amount": "10000000",
+      "decimals": 6,
+      "uiAmount": 20.0,
+      "uiAmountString": "20"
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+let tokenAddress = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+
+let tokenBalance = await rpc.getTokenAccountBalance(tokenAddress).send();
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711 },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+</CodeGroup>
+
+- `getAccountInfo`
+  - Возвращает информацию об аккаунте и информацию о mint
+
+<CodeGroup>
+
+```console curl-getAccountInfo.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk", {"encoding": "jsonParsed"}]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381131001
+    },
+    "value": {
+      "data": {
+        "parsed": {
+          "info": {
+            "extensions": [
+              {
+                "extension": "immutableOwner"
+              },
+              {
+                "extension": "pausableAccount"
+              }
+            ],
+            "isNative": false,
+            "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+            "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+            "state": "initialized",
+            "tokenAmount": {
+              "amount": "10000000",
+              "decimals": 6,
+              "uiAmount": 20.0,
+              "uiAmountString": "20"
+            }
+          },
+          "type": "account"
+        },
+        "program": "spl-token-2022",
+        "space": 174
+      },
+      "executable": false,
+      "lamports": 2101920,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "rentEpoch": 18446744073709551615,
+      "space": 174
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log("Account Info:", JSON.stringify(accountInfo, null, 2));
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": 511356960
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": 174
+    },
+    "executable": false,
+    "lamports": 2101920,
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": 18446744073709552000,
+    "space": 174
+  }
+} */
+```
+
+</CodeGroup>
+
+### Обновление текущей суммы
+
+Поскольку эмитенты могут обновить множитель в любой момент, можно рассмотреть
+периодический опрос, чтобы баланс аккаунта оставался актуальным. Эмитенты,
+скорее всего, не будут обновлять множитель чаще одного раза в сутки. Если множитель
+задан на будущую дату, можно автоматически выполнить опрос в момент этого обновления
+
+## Суммы токенов в транзакциях (переводы / свопы и т. д.)
+
+- Суммы, которые вводят пользователи, должны интерпретироваться как масштабированный «UIAmount». Приложение,
+  обрабатывающее ввод, должно преобразовать его в исходную сумму токенов для
+  транзакции.
+  - При проблемах с округлением округляйте в меньшую сторону и лучше оставьте крошечную сумму
+    «пыли», чем рискуйте тем, что транзакция завершится ошибкой
+  - Для такого преобразования можно использовать функцию
+    [`uiAmountToAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L415-L460)
+    (экспортируется пакетом `@solana-program/token-2022` для Kit и пакетом
+    `@solana/spl-token`) или смоделировать транзакцию с помощью amountToUiAmount. В
+    web3.js v3 также можно прочитать множитель из декодированного mint, выбрать
+    активный по временной метке системной переменной Clock кластера и выполнить преобразование локально
+    с помощью `uiAmountToAmountForScaledUiAmountMintWithoutSimulation`, как показано ниже.
+
+<Note>
+  Код на этой странице импортирует вспомогательные функции для системной переменной Clock из `@solana/sysvars`,
+  которые `@solana/kit` повторно не экспортирует. Установите пакет явно:
+  `npm i @solana/sysvars`.
+</Note>
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana-program/token-2022";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  rpc,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import {
+  getMintDecoder,
+  uiAmountToAmountForScaledUiAmountMintWithoutSimulation
+} from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+if (!scaledUiAmountConfig) {
+  throw new Error("ScaledUiAmountConfig not found");
+}
+
+const multiplier =
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig.multiplier;
+
+const rawAmount = uiAmountToAmountForScaledUiAmountMintWithoutSimulation(
+  uiAmount,
+  mintAccount.decimals,
+  multiplier
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana/spl-token";
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  connection as unknown as Connection,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+</CodeGroup>
+
+- Приложения должны использовать полную исходную сумму, когда пользователь запрашивает действие с
+  «максимумом» или «всем» своим балансом. Так не останется «пыли».
+  - Необязательно: можно рассмотреть автоматическое закрытие аккаунта при использовании «максимума»,
+    чтобы вернуть пользователю депозит за хранение данных
+
+<Security title="Keep program logic on raw amounts">
+
+Ончейн-программы должны вычислять балансы, доли и цены на основе исходного
+`amount`. Множитель меняется, когда эмитент его обновляет, поэтому значение,
+рассчитанное из UI-суммы, может оказаться неверным к моменту попадания транзакции в блок.
+Преобразуйте в UI-суммы только для отображения и округляйте в меньшую сторону при преобразовании
+пользовательского ввода в исходные суммы.
+
+</Security>
+
+## Цена токена
+
+- Цену токена по возможности всегда следует отображать как масштабированную.
+- Если вы поставщик сервиса ценовых лент, например оракул, вам следует предоставлять
+  как масштабированную, так и немасштабированную цену.
+  - По возможности предоставляйте SDK/API, которые скрывают сложности расширения
+    Scaled UI Amount.
+
+## Текущий множитель
+
+- Текущий множитель можно в любой момент прочитать из token mint, вызвав
+  `getAccountInfo`. Кроме того, если задан будущий множитель, эта
+  информация также доступна в token mint. Рекомендуем не показывать
+  этот множитель, так как он может сбить пользователей с толку.
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchSysvarClock } from "@solana/sysvars";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+const { unixTimestamp } = await fetchSysvarClock(rpc);
+
+const mintData = accountInfo.value?.data as Readonly<{
+  parsed: {
+    info?: {
+      extensions: {
+        extension: string;
+        state: object;
+      }[];
+    };
+    type: string;
+  };
+  program: string;
+  space: bigint;
+}>;
+
+const scaledUiAmountConfig = mintData.parsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000n
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import { getMintDecoder } from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+
+const currentMultiplier =
+  scaledUiAmountConfig &&
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig?.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  __kind: 'ScaledUiAmountConfig',
+  authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+  multiplier: 2,
+  newMultiplierEffectiveTimestamp: 1743000000n,
+  newMultiplier: 2
+}
+Current Multiplier: 2
+*/
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  type AccountInfo,
+  Connection,
+  type ParsedAccountData,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const accountInfo = await connection.getParsedAccountInfo(mint);
+const clockAccountInfo =
+  await connection.getParsedAccountInfo(SYSVAR_CLOCK_PUBKEY);
+const { unixTimestamp } = (clockAccountInfo.value?.data as ParsedAccountData)
+  .parsed.info as { unixTimestamp: number };
+const mintData = accountInfo?.value as AccountInfo<ParsedAccountData>;
+const mintDataParsed = mintData?.data.parsed as Readonly<{
+  info?: {
+    extensions: {
+      extension: string;
+      state: object;
+    }[];
+  };
+  type: string;
+}>;
+
+const scaledUiAmountConfig = mintDataParsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+</CodeGroup>
+
+## Исторические данные
+
+### Исторические данные для ленты цен
+
+- Сервисы, предоставляющие исторические данные, должны хранить и **отдавать как
+  масштабированные, так и немасштабированные цены для расширения Scaled UI Amount**.
+- Мы ожидаем, что чаще всего будут использоваться масштабированные суммы, так как это соответствует тому, как
+  в традиционном финансовом мире строятся графики токенов со сплитами акций.
+- Обновления множителя могут содержать временную метку из прошлого. Для исторических данных рекомендуем
+  использовать временную метку блока.
+- Обратите внимание, что активным может быть как «multiplier», так и «newMultiplier»
+  в зависимости от текущей временной метки и момента, на который запланирована активация нового множителя.
+
+### Исторические данные по суммам
+
+- Если вы хотите показать баланс, переведённый в прошлом, вам нужен доступ
+  к множителю на момент соответствующего slot. Вы также можете сохранять UiAmount для
+  переводов при обработке транзакций, чтобы не выполнять этот расчёт
+  в будущем.
+
+## Обратная совместимость
+
+- По умолчанию кошельки и приложения, которые не поддерживают расширение Scaled UI
+  Amount, будут показывать правильную итоговую стоимость операции, умножая немасштабированную цену \* исходную сумму.
+- Однако они будут отображать немасштабированную цену, что может вызвать у пользователей недоумение.
+- Мы надеемся, что это побудит команды обновить свои dApps для совместимости с
+  токенами, использующими расширение Scaled UI Amount, и будем рады оказать
+  поддержку в этом процессе.
+
+## Рекомендуемые приоритеты интеграции для каждой платформы
+
+### **Общие требования**
+
+| Требование                         | Описание                                                                                                                                                                              | Приоритет |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Поддержка пользовательских действий с использованием UiAmount | Все пользовательские действия должны вводиться в UiAmount, когда UiAmount включён во всём приложении. Если UiAmount в приложении не отображается, следует использовать исходные суммы до обновления приложения. | **P0**   |
+
+---
+
+### **Кошельки**
+
+| Требование                                    | Описание                                                                                                        | Приоритет |
+| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :------- |
+| Отображение масштабированного баланса                         | Показывайте масштабированную сумму (uiAmount) в качестве основного баланса.                                                          | **P0**   |
+| Поддержка переводов токенов                    | Конечные пользователи должны вводить суммы переводов, исходя из своих масштабированных балансов (исходная сумма \* множитель).                     | **P0**   |
+| Отображение спотовой цены                             | Показывайте пользователям масштабированную спотовую цену                                                                            | **P0**   |
+| Метаданные истории транзакций                   | По возможности показывайте масштабированную сумму (UIAmount) для каждого перевода.                                             | **P1**   |
+| Отображение обновлений множителя в истории транзакций | Когда происходит обновление множителя, показывайте это как событие в истории транзакций пользователя, включая полученную прибавку | **P2**   |
+| Отображение графика истории цен                    | Отражайте масштабированные цены на графике цен                                                                       | **P1**   |
+| Онбординг/подсказки                            | Предлагайте подсказки или онбординг, чтобы объяснить пользователям, как работают токены с расширением Scaled UI Amount                 | **P2**   |
+
+---
+
+### **Эксплореры**
+
+| Требование                                               | Описание                                                                          | Приоритет |
+| :-------------------------------------------------------- | :----------------------------------------------------------------------------------- | :------- |
+| Улучшение страницы сведений о токене                           | Показывайте метаданные, такие как общая масштабированная рыночная капитализация и текущий множитель              | **P0**   |
+| Отображение масштабированного баланса для балансов                       | Показывайте масштабированные балансы (UiAmount) для текущих балансов.                             | **P0**   |
+| Отображение масштабированного баланса для транзакций                   | Показывайте масштабированные балансы (UiAmount) для сумм переводов в исторических транзакциях. | **P0**   |
+| Отображение масштабированной цены для транзакций                     | Показывайте масштабированные цены для прошлых транзакций                                      | **P1**   |
+| Корректный разбор и отображение транзакций обновления множителя | Корректно показывайте подробности об обновлении множителя                                    | **P2**   |
+
+---
+
+### **Агрегаторы рыночных данных (например, CoinGecko, Birdeye)**
+
+| Требование                         | Описание                                                                                                                                                                                                                                                                    | Приоритет |
+| :---------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Обновления API для масштабированных данных         | Расширьте функциональность API, добавив изменения множителя во времени, а также ленту масштабированных цен.                                                                                                                                                                             | **P0**   |
+| Общее предложение с учётом масштабирования | При отображении общего предложения и общей рыночной капитализации учитывайте масштабированные балансы                                                                                                                                                                                       | **P0**   |
+| Отслеживание исторических цен           | Предоставьте исторический график цен, используя масштабированную цену во времени.                                                                                                                                                                                                         | **P1**   |
+| Отслеживание исторических значений множителя      | Предоставьте исторические отметки обновлений множителя для токенов Scaled UI Amount. Обратите внимание, что обновления множителя могут содержать временную метку из прошлого. Для исторических данных рекомендуем использовать временную метку блока, а не временную метку, указанную в обновлении множителя. | **P2**   |
+| Образовательный контент или пояснения | Добавьте краткие описания или подсказки, объясняющие, как работают масштабируемые токены.                                                                                                                                                                                                      | **P2**   |
+
+---
+
+### **Поставщики ленты цен**
+
+| Требование                     | Описание                                                                                                                                                                                                                                     | Приоритет |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Ленты масштабированных и немасштабированных цен | Предоставляйте ленты цен как для масштабированных, так и для немасштабированных цен.                                                                                                                                                                                      | **P0**   |
+| Исторические данные о множителе      | Предлагайте API с историей изменений множителя. Обратите внимание, что обновления множителя могут содержать временную метку из прошлого. Для исторических данных рекомендуем использовать временную метку блока, а не временную метку, указанную в обновлении множителя. | **P0**   |
+| Исторические данные о ценах           | Предлагайте API с историческими ценами как для масштабированных, так и для немасштабированных сумм.                                                                                                                                                                  | **P0**   |
+
+---
+
+### **DEX**
+
+| Требование                    | Описание                                                                                            | Приоритет |
+| :----------------------------- | :----------------------------------------------------------------------------------------------------- | :------- |
+| Отображение балансов токенов после ребейза | Показывайте в интерфейсе масштабированные балансы для торговли или предоставления ликвидности. (Бэкенд по-прежнему может использовать исходные суммы) | **P0**   |
+| Поддержка действий с токенами      | Конечные пользователи должны вводить суммы действий, исходя из своих балансов UiAmount (множитель \* исходная сумма).         | **P0**   |
+| Адаптация ленты цен          | Везде, где лента цен используется для отображения текущей цены, показывайте конечным пользователям масштабированную цену.         | **P1**   |
+| Отображение графика истории цен    | Отражайте масштабированные цены на графике цен                                                           | **P1**   |
+
+---
+
+### **CEX**
+
+| Требование                               | Описание                                                                                                                               | Приоритет |
+| :---------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Отслеживание обновлений множителя                  | Отслеживайте обновления множителя для токенов, использующих расширение Scaled UI Amount.                                                              | **P0**   |
+| Отображение балансов токенов после ребейза            | Показывайте в интерфейсе масштабированные балансы для торговли или предоставления ликвидности. (Бэкенд по-прежнему может использовать исходные суммы)                                    | **P0**   |
+| Поддержка действий с токенами                 | Конечные пользователи должны вводить суммы действий, исходя из своих балансов UiAmount (множитель \* исходная сумма).                                            | **P0**   |
+| Исторические действия не должны масштабироваться повторно | Исторические действия, такие как сделки, следует отображать с использованием точной масштабированной суммы и цены на момент действия.                       | **P1**   |
+| Внутренний учёт исходных балансов             | Отслеживайте исходные балансы для ончейн-транзакций вместо масштабированных. Это точнее и проще в долгосрочном управлении. | **P1**   |
+| Адаптация ленты цен                     | Везде, где лента цен используется для отображения текущей цены, показывайте конечным пользователям масштабированную цену.                                            | **P1**   |
+| Отображение графика истории цен               | Отражайте масштабированные цены на графике цен. Это включает пересчёт исторических цен по текущему множителю.                        | **P1**   |
+| Масштабирование базовой стоимости                          | Стоимость одной акции следует масштабировать по текущему множителю.                                                                                | **P1**   |

@@ -1,0 +1,264 @@
+---
+title: Lenguaje y sintaxis
+description: Usa el DSL de txtx para describir los despliegues que gestiona Surfpool.
+---
+
+Esta es la documentación del lenguaje txtx. Los archivos de Runbook que escribes
+describen qué blockchains y redes usar, qué datos obtener y qué
+transacciones transmitir. El lenguaje txtx también te permite definir dependencias
+entre recursos y crear varias construcciones similares a partir de un solo bloque.
+
+## Sintaxis
+
+Los Runbooks contienen una serie de bloques de código que se ven más o menos así:
+
+```hcl
+variable "query_path" {
+  description = "An input that can be edited in the web UI!"
+  value = "details"
+  editable = true
+}
+
+action "http_query" "std::send_http_request" {
+  description = "This action will make a GET request to the specified URL!"
+  url = "https://example.com/${variable.query_path.value}"
+}
+
+output "status_code" {
+  description = "This output will be displayed in the Outputs section of the web UI!"
+  value = action.http_query.status_code
+}
+```
+
+Cada bloque tiene un tipo de comando (en este ejemplo `variable`, `action` y
+`output`), un nombre de referencia (`"query_path"`, `"http_query"` y
+`"status_code"`) y los datos internos del bloque (todo lo que está entre
+`{ ... }`). Algunos tipos de comando también requieren que se especifique un comando
+(`"std::send_http_request"`). Los datos internos del bloque vienen determinados por el
+tipo de comando y el comando especificados.
+
+### Referencias de comandos
+
+Un comando puede hacer referencia a las salidas de otro comando para construir una cadena de
+comandos dependientes. Cuando ejecutas un Runbook, Surfpool crea un grafo con todos
+los comandos para garantizar que siempre se ejecuten en el orden correcto. Esto
+significa que, al crear un Runbook, hay que evitar los ciclos de dependencias.
+
+Se puede hacer referencia a la salida de otro comando dentro de un bloque mediante
+`command_type.ref_name.output_name`. Estos son algunos ejemplos:
+
+```hcl
+variable "my_var" {
+  description = variable.another_var.value // references the `value` output of a `variable` named `another_var`
+  value = action.my_action.data // references the `data` output of an `action` named `my_action`
+}
+```
+
+### Funciones
+
+La [biblioteca estándar](/developers/docs/tools/surfpool/iac/std/functions) proporciona algunas
+funciones que se pueden escribir en línea, en lugar de escribir bloques de comandos completos
+con argumentos con nombre. Estas funciones se pueden ampliar mediante addons.
+
+Estas funciones pueden parecer llamadas explícitas a funciones (p. ej., `add(1, 3)`),
+o pueden parecer operaciones aritméticas en línea (p. ej., `1 + 3`). Las funciones
+pueden hacer referencia a las salidas de otros comandos o almacenarse en nuevas salidas
+de comandos. Este es un ejemplo con algunas funciones:
+
+```hcl
+variable "one" {
+  value = 1
+}
+variable "two" {
+  value = 2
+}
+variable "addem_up" {
+  value = variable.one + variable.two
+}
+output "add_some_more" {
+  value = add(variable.addem_up + variable.one, variable.two)
+}
+```
+
+## Manifiesto y entradas de la CLI
+
+Se pueden proporcionar entradas al Runbook pasándolas como entrada de la CLI o
+especificándolas en un archivo de manifiesto `txtx.yml`. Si la misma entrada se proporciona
+tanto en la CLI como en un manifiesto, la entrada de la CLI tendrá prioridad. Para ver
+cómo usar la CLI, consulta la
+[documentación de la CLI](/developers/docs/tools/surfpool/toolchain/cli). En el manifiesto, estas
+entradas se pueden agrupar por una clave de entorno, lo que facilita usar el mismo
+Runbook en varios entornos.
+
+Este es un ejemplo de configuración con variables de entorno:
+
+```yaml
+---
+id: protocol-deployment
+name: protocol-deployment
+runbooks:
+  - name: Deploy Protocol
+    description: This runbook deploys the protocol.
+    location: ./deployment
+environments:
+  development:
+    network_id: localnet
+    rpc_api_url: http://localhost:8899
+  devnet:
+    network_id: devnet
+    rpc_api_url: https://api.devnet.solana.com
+  mainnet:
+    network_id: mainnet
+    rpc_api_url: https://api.mainnet.solana.com
+```
+
+En cualquiera de los archivos `.tx` que cargue este runbook, las entradas `input.network_id`
+y `input.rpc_api_url` estarán disponibles en el ámbito global. Cuando la interfaz web
+cargue este runbook, el primer elemento de acción te permitirá seleccionar qué
+entorno cargar. Al seleccionar un nuevo entorno, se volverá a cargar el runbook actual
+y se inyectarán en la ejecución las variables del nuevo entorno.
+
+### Gestión del estado
+
+Surfpool puede gestionar el estado entre ejecuciones de Runbook. Al ejecutar despliegues
+de contratos, la gestión del estado se puede usar para detectar cualquier cambio en el
+código del contrato y en las entradas del Runbook, y así determinar si el Runbook debe
+volver a ejecutarse. Surfpool evitará una nueva ejecución de un Runbook si no hay
+cambios en el código del contrato ni en las entradas del Runbook.
+
+Para habilitar la gestión del estado, proporciona el valor `state` y una `location` donde almacenar
+el archivo de estado en `txtx.yml`:
+
+```yaml
+runbooks:
+  - name: Deploy Protocol
+    location: ./deployment
+    state:
+      location: states
+```
+
+## Variables
+
+Las variables se pueden usar para almacenar valores que pueden utilizar otras construcciones y
+que los usuarios pueden editar en la interfaz web. Si el campo `editable` de la variable
+no se especifica o se establece en `false`, la variable aparecerá en la interfaz web, en la
+sección `Variables Review`, como un valor de solo lectura que se puede verificar. Si el campo
+`editable` se establece en `true`, en cambio, la variable aparecerá como un
+campo editable en la interfaz web. Se puede proporcionar el campo opcional `description`
+para añadir contexto adicional a la variable. Este es un ejemplo de variable:
+
+```hcl
+variable "my_var" {
+  description = "Enter your birthday"
+  value = "MM/DD/YYYY"
+  editable = true
+}
+```
+
+## Addons y valores predeterminados
+
+Los bloques de addon te permiten especificar qué addons usará el Runbook. Cualquier
+campo declarado dentro del bloque de addon puede ser referenciado por cualquier acción que
+forme parte de ese addon. Esto te permitirá omitir campos al usar acciones personalizadas
+de ese addon. El siguiente ejemplo declara el addon `svm` y establece los campos
+`network_id` y `rpc_api_url` como valores predeterminados:
+
+```hcl
+addon "svm" {
+  network_id = input.network_id
+  rpc_api_url = input.rpc_api_url
+}
+```
+
+Con este valor predeterminado añadido a un archivo `.tx`, cualquier acción del addon SVM puede omitir
+tanto el campo `network_id` como el campo `rpc_api_url`.
+
+## Flujos
+
+Los flujos te permiten ejecutar un Runbook varias veces con entradas distintas en
+cada ejecución. Cualquier campo especificado en el bloque de flujo puede ser referenciado por cualquier
+acción que forme parte de ese flujo mediante `flow.field_name`. Esto se puede usar junto
+con el bloque `addon` de maneras muy útiles:
+
+```hcl
+// declare some flows
+flow "solana" {
+  rpc_api_url = "https://api.mainnet.solana.com"
+}
+flow "eclipse" {
+  rpc_api_url = "https://mainnetbeta-rpc.eclipse.xyz"
+}
+// declare the evm addon with
+addon "svm" {
+  network_id = "mainnet"
+  rpc_api_url = flow.rpc_api_url
+}
+// the rest of the runbook can now use the svm addon without specifying chain_id or rpc_api_url,
+// and will be executed once for each flow
+```
+
+## Firmantes
+
+Los addons pueden definir firmantes que ofrecen distintas formas de firmar transacciones al
+usar surfpool. Estos firmantes se pueden usar para firmar transacciones mediante una frase mnemónica o
+una clave secreta, para pedir a los usuarios que conecten su billetera web y firmen en la interfaz web
+de Surfpool, para firmar transacciones de forma asíncrona mediante un enclave seguro, para definir
+billeteras multifirma, y más. Cada implementación de firmante de un addon tendrá sus propios
+casos de uso y documentación.
+
+Este es un ejemplo de un firmante en uso:
+
+```hcl
+signer "alice" "svm::web_wallet" {
+  expected_address = input.expected_address
+}
+
+action "my_tx" "svm::process_instructions" {
+  ... instruction data
+  signers = [signer.alice]
+}
+```
+
+Este ejemplo define un firmante llamado `alice`, que usa el firmante
+`svm::web_wallet`. Esta definición de firmante generará un aviso en la interfaz web para conectar una
+billetera, proporcionar una clave pública mediante la firma de un mensaje y firmar todas las transacciones
+usando esta billetera como firmante.
+
+## Acciones
+
+Las acciones son construcciones polivalentes definidas por los addons y por la
+[biblioteca estándar](/developers/docs/tools/surfpool/iac/std/actions). Cada acción define
+su propio conjunto de entradas (algunas opcionales y otras obligatorias) que se le pueden suministrar,
+qué ocurre en cada llamada a la acción y qué salidas
+crea la acción, a las que pueden hacer referencia los comandos posteriores.
+
+Algunos ejemplos de tipos de acciones son realizar solicitudes HTTP y mostrar
+el resultado, codificar datos de transacciones para que coincidan con el códec de una cadena determinada, firmar una
+transacción con una billetera y mostrar los bytes de la transacción firmada, o
+transmitir una transacción a una red.
+
+Este es un ejemplo de acción:
+
+```hcl
+action "deploy_hello_world" "svm::deploy_program" {
+    description = "Deploy the hello_world program"
+    program = svm::get_program_from_anchor_project("hello_world")
+    authority = signer.authority
+    payer = signer.payer
+}
+output "signature" {
+  value = action.deploy_hello_world.signature
+}
+```
+
+## Salidas
+
+El comando output se puede usar para mostrar datos al final de la ejecución
+del runbook. Este es un ejemplo del comando output:
+
+```hcl
+output "my_output" {
+  description = "An example output. I hope it equals 8."
+  value = 4 + 4
+}
+```

@@ -1,0 +1,346 @@
+---
+title: Cheatcodes
+description:
+  Omite las transacciones y modifica directamente el estado de Surfnet. Fondea SOL y tokens, establece datos de cuenta arbitrarios, restablece cuentas almacenadas en caché desde upstream y transmite en vivo cuentas de mainnet.
+---
+
+Los cheatcodes son mutaciones de estado que omiten el flujo normal de transacciones. Se ejecutan
+al instante, sin consumir un blockhash ni pagar comisiones, que es justo lo que
+necesitas para preparar tus pruebas.
+
+En Rust, los cheatcodes están en `Surfnet::cheatcodes()`. En JS, son métodos
+directamente en la instancia de `Surfnet`.
+
+## Fondear SOL
+
+`fundSol` / `fund_sol` establece el saldo de lamports de cualquier cuenta y crea la
+cuenta si no existe.
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::{Pubkey, Surfnet};
+
+let surfnet = Surfnet::start().await?;
+let cheats = surfnet.cheatcodes();
+let wallet = Pubkey::new_unique();
+
+cheats.fund_sol(&wallet, 1_000_000_000)?;
+
+// Fund several accounts in one call.
+let bob = Pubkey::new_unique();
+let carol = Pubkey::new_unique();
+cheats.fund_sol_many(&[(&bob, 2_000_000_000), (&carol, 3_000_000_000)])?;
+```
+
+```ts TypeScript
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+const wallet = Surfnet.newKeypair();
+
+surfnet.fundSol(wallet.publicKey, 1_000_000_000);
+
+const bob = Surfnet.newKeypair();
+const carol = Surfnet.newKeypair();
+surfnet.fundSolMany([
+  { address: bob.publicKey, lamports: 2_000_000_000 },
+  { address: carol.publicKey, lamports: 3_000_000_000 }
+]);
+```
+
+</CodeGroup>
+
+## Fondear tokens
+
+`fundToken` / `fund_token` acuña tokens en una billetera calculando el associated
+token account, creándolo si es necesario y estableciendo la cantidad.
+
+El mint debe existir en Surfnet; de lo contrario, la lectura del saldo falla con
+`Account <mint> not found`. Los ejemplos siguientes fondean mints de mainnet (USDC y
+PYUSD), por lo que inician Surfnet con `remoteRpcUrl` (`remote_rpc_url` en
+Rust) para obtener los mints bajo demanda. En un Surfnet sin conexión, crea primero
+el mint.
+
+<Info>
+  **Mints de Token-2022**
+
+  De forma predeterminada, `fundToken` usa el programa SPL Token clásico. Para los mints
+  de Token-2022, pasa el ID del programa Token-2022
+  (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`) como último argumento. El
+  programa debe coincidir con el propietario del mint.
+</Info>
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::{Pubkey, Surfnet};
+
+// Fetch mainnet accounts (here, the mints) on demand.
+let surfnet = Surfnet::builder()
+    .remote_rpc_url("https://api.mainnet.solana.com")
+    .start()
+    .await?;
+let cheats = surfnet.cheatcodes();
+
+let wallet = Pubkey::new_unique();
+let mint: Pubkey = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" // USDC
+    .parse()
+    .unwrap();
+
+// Classic SPL Token mint.
+cheats.fund_token(&wallet, &mint, 5_000_000, None)?;
+
+// Token-2022 mint (PYUSD) — pass the program id explicitly.
+let pyusd: Pubkey = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo"
+    .parse()
+    .unwrap();
+let token_2022: Pubkey = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    .parse()
+    .unwrap();
+cheats.fund_token(&wallet, &pyusd, 5_000_000, Some(&token_2022))?;
+
+// Fund many wallets with the same mint.
+let mob = vec![Pubkey::new_unique(), Pubkey::new_unique()];
+cheats.fund_token_many(&mob.iter().collect::<Vec<_>>(), &mint, 1_000_000, None)?;
+```
+
+```ts TypeScript
+import { Surfnet } from "@solana/surfpool";
+
+// Fetch mainnet accounts (here, the mints) on demand.
+const surfnet = Surfnet.startWithConfig({
+  remoteRpcUrl: "https://api.mainnet.solana.com"
+});
+const wallet = Surfnet.newKeypair();
+const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+surfnet.fundToken(wallet.publicKey, USDC, 5_000_000);
+
+// Token-2022 mint (PYUSD) — pass the program id explicitly.
+const PYUSD = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo";
+const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+surfnet.fundToken(wallet.publicKey, PYUSD, 5_000_000, TOKEN_2022);
+
+// Fund many wallets at once.
+const mob = [Surfnet.newKeypair().publicKey, Surfnet.newKeypair().publicKey];
+surfnet.fundTokenMany(mob, USDC, 1_000_000);
+```
+
+</CodeGroup>
+
+Para derivar la ATA sin fondearla, usa `getAta` / `get_ata`:
+
+<CodeGroup>
+
+```rust Rust
+let ata = cheats.get_ata(&wallet, &mint, None);
+```
+
+```ts TypeScript
+const ata = surfnet.getAta(wallet.publicKey, USDC);
+```
+
+</CodeGroup>
+
+## Establecer un estado de cuenta arbitrario
+
+El método `setAccount` escribe los lamports, el propietario y los bytes de datos sin procesar de cualquier
+cuenta en una sola llamada. El SDK de Rust expone además un builder `SetAccount`
+para campos más avanzados, como `rent_epoch` y `executable`.
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::cheatcodes::builders::SetAccount;
+use surfpool_sdk::{Pubkey, Surfnet};
+
+let surfnet = Surfnet::start().await?;
+let cheats = surfnet.cheatcodes();
+
+let address = Pubkey::new_unique();
+let owner = Pubkey::new_unique();
+
+// Direct method.
+cheats.set_account(&address, 500_000, &[1, 2, 3], &owner)?;
+
+// Builder when you need finer control.
+cheats.execute(
+    SetAccount::new(address)
+        .lamports(500_000)
+        .owner(owner)
+        .data(vec![1, 2, 3])
+        .rent_epoch(0)
+        .executable(false),
+)?;
+```
+
+```ts TypeScript
+const surfnet = Surfnet.start();
+const address = Surfnet.newKeypair();
+const owner = Surfnet.newKeypair();
+
+surfnet.setAccount(
+  address.publicKey,
+  500_000,
+  new Uint8Array([1, 2, 3]),
+  owner.publicKey
+);
+```
+
+</CodeGroup>
+
+## Modificar los campos de un token account
+
+`setTokenAccount` actualiza los campos avanzados de un token account existente:
+delegado, estado, autoridad de cierre y cantidad delegada. Úsalo cuando `fundToken`
+por sí solo no sea suficiente.
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::cheatcodes::builders::SetTokenAccount;
+use surfpool_sdk::{Pubkey, Surfnet};
+
+// USDC is a mainnet mint, so fetch it on demand.
+let surfnet = Surfnet::builder()
+    .remote_rpc_url("https://api.mainnet.solana.com")
+    .start()
+    .await?;
+let cheats = surfnet.cheatcodes();
+
+let owner = Pubkey::new_unique();
+let mint: Pubkey = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".parse()?;
+let delegate = Pubkey::new_unique();
+
+cheats.execute(
+    SetTokenAccount::new(owner, mint)
+        .amount(2_000_000)
+        .delegate(delegate)
+        .delegated_amount(500_000)
+        .state("initialized"),
+)?;
+
+// Later: clear the delegation.
+cheats.execute(SetTokenAccount::new(owner, mint).clear_delegate())?;
+```
+
+```ts TypeScript
+// USDC is a mainnet mint, so fetch it on demand.
+const surfnet = Surfnet.startWithConfig({
+  remoteRpcUrl: "https://api.mainnet.solana.com"
+});
+const owner = Surfnet.newKeypair();
+const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const delegate = Surfnet.newKeypair();
+
+surfnet.setTokenAccount(owner.publicKey, USDC, {
+  amount: 2_000_000,
+  delegate: delegate.publicKey,
+  delegatedAmount: 500_000,
+  state: "initialized"
+});
+
+// Later: clear the delegation.
+surfnet.setTokenAccount(owner.publicKey, USDC, { clearDelegate: true });
+```
+
+</CodeGroup>
+
+## Restablecer cuentas al estado de upstream
+
+`resetAccount` descarta cualquier mutación local y vuelve a obtener la cuenta desde el
+RPC de upstream. Pasa `includeOwnedAccounts: true` para restablecer también todas las cuentas
+que pertenezcan a la cuenta objetivo, lo cual es útil al restablecer un programa y todas sus PDA.
+
+<Info>
+  **Requiere \`remoteRpcUrl\` para volver a obtener los datos**
+
+  En un Surfnet sin conexión, `resetAccount` borra la copia local, pero no tiene ningún
+  upstream del que obtener los datos. Configura `remoteRpcUrl` al iniciar para que los restablecimientos
+  restauren el estado de upstream.
+</Info>
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::cheatcodes::builders::ResetAccount;
+use surfpool_sdk::{Pubkey, Surfnet};
+
+let surfnet = Surfnet::start().await?;
+let cheats = surfnet.cheatcodes();
+let token_program: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse()?;
+
+cheats.execute(
+    ResetAccount::new(token_program).include_owned_accounts(true),
+)?;
+```
+
+```ts TypeScript
+const surfnet = Surfnet.start();
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+surfnet.resetAccount(TOKEN_PROGRAM, { includeOwnedAccounts: true });
+```
+
+</CodeGroup>
+
+## Transmitir cuentas en vivo
+
+`streamAccount` registra una cuenta para su sondeo en segundo plano desde el RPC de
+upstream. La copia local de Surfnet se mantiene sincronizada con mainnet sin que la prueba
+tenga que hacer el sondeo de forma explícita. Combínalo con `includeOwnedAccounts` para transmitir todas las PDA
+que pertenezcan a un programa.
+
+<Warning>
+  **Requiere \`remoteRpcUrl\`**
+
+  `streamAccount` solo funciona en un Surfnet iniciado con `remoteRpcUrl` (o
+  `remote_rpc_url` en Rust). Sin un RPC de upstream no hay nada desde donde transmitir:
+  la llamada se completa con normalidad y no hace nada.
+</Warning>
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::cheatcodes::builders::StreamAccount;
+use surfpool_sdk::{Pubkey, Surfnet};
+
+let surfnet = Surfnet::builder()
+    .remote_rpc_url("https://api.mainnet.solana.com")
+    .start()
+    .await?;
+let cheats = surfnet.cheatcodes();
+
+let oracle: Pubkey = "H6ARHf6YXhGYeQfUzQNGk6rDNnLBQKrenN712K4AQJEG".parse()?;
+
+cheats.execute(StreamAccount::new(oracle).include_owned_accounts(false))?;
+```
+
+```ts TypeScript
+const surfnet = Surfnet.startWithConfig({
+  remoteRpcUrl: "https://api.mainnet.solana.com"
+});
+
+surfnet.streamAccount("H6ARHf6YXhGYeQfUzQNGk6rDNnLBQKrenN712K4AQJEG");
+```
+
+</CodeGroup>
+
+## Builders de cheatcodes (Rust)
+
+El SDK de Rust expone builders tipados en `surfpool_sdk::cheatcodes::builders`
+para los casos en que los métodos de conveniencia no son suficientes. Cada builder implementa
+el trait `CheatcodeBuilder` y se ejecuta mediante `cheats.execute(builder)`.
+
+| Builder           | Constructor                                          | Setters comunes                                                                                                                   |
+| ----------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `SetAccount`      | `new(address: Pubkey)`                               | `lamports`, `data`, `owner`, `rent_epoch`, `executable`                                                                          |
+| `SetTokenAccount` | `new(owner: Pubkey, mint: Pubkey)`                   | `amount`, `delegate`, `clear_delegate`, `state`, `delegated_amount`, `close_authority`, `clear_close_authority`, `token_program` |
+| `ResetAccount`    | `new(address: Pubkey)`                               | `include_owned_accounts(bool)`                                                                                                   |
+| `StreamAccount`   | `new(address: Pubkey)`                               | `include_owned_accounts(bool)`                                                                                                   |
+| `DeployProgram`   | `new(program_id: Pubkey)`, `from_keypair_path(path)` | `so_path`, `so_bytes`, `idl_path`                                                                                                |
+
+Para consultar toda la superficie de JS, consulta la
+[Referencia de JS](/developers/docs/tools/surfpool/sdk/js-reference). Para consultar toda la
+superficie de Rust, consulta la [Referencia de Rust](/developers/docs/tools/surfpool/sdk/rust-reference).

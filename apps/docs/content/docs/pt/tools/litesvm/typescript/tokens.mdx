@@ -1,0 +1,167 @@
+---
+title: Testes de tokens
+description: Teste com tokens SPL usando @solana-program/token e LiteSVM
+---
+
+Testar a lógica de tokens na Solana significa configurar mints, token accounts e
+autoridades antes de poder testar a lógica de transferência que realmente lhe
+interessa. O plugin `tokenProgram()` de `@solana-program/token` reduz essa
+configuração a algumas chamadas de método — e trata automaticamente da criação de ATAs.
+
+[Ver `@solana-program/token` no npm](https://www.npmjs.com/package/@solana-program/token)
+
+## Instalação
+
+```bash
+npm install @solana/kit @solana/kit-plugin-litesvm @solana/kit-plugin-signer @solana-program/token
+```
+
+## Criar um mint
+
+```typescript
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { litesvm } from "@solana/kit-plugin-litesvm";
+import { signer } from "@solana/kit-plugin-signer";
+import { tokenProgram } from "@solana-program/token";
+
+const mySigner = await generateKeyPairSigner();
+const client = createClient()
+  .use(signer(mySigner))
+  .use(litesvm())
+  .use(tokenProgram());
+
+client.svm.airdrop(client.payer.address, lamports(10_000_000_000n));
+
+const mintAuthority = await generateKeyPairSigner();
+const newMint = await generateKeyPairSigner();
+
+await client.token.instructions
+  .createMint({
+    newMint,
+    decimals: 9,
+    mintAuthority: mintAuthority.address
+  })
+  .sendTransaction();
+
+// Verify
+const mintAccount = await client.token.accounts.mint.fetch(newMint.address);
+console.log(mintAccount.data.supply); // 0n
+console.log(mintAccount.data.decimals); // 9
+```
+
+## Emitir tokens
+
+`mintToATA` emite tokens para a Associated Token Account de um proprietário. Se a ATA
+não existir, é criada na mesma transação.
+
+```typescript
+await client.token.instructions
+  .mintToATA({
+    mint: newMint.address,
+    owner: client.payer.address,
+    mintAuthority,
+    amount: 1_000_000_000_000n, // 1000 tokens (9 decimals)
+    decimals: 9
+  })
+  .sendTransaction();
+```
+
+O parâmetro `decimals` é uma verificação de segurança — tem de corresponder exatamente
+às casas decimais do mint, caso contrário o Token program rejeita a transação com `Custom program error: #18` (`0x12`,
+`MintDecimalsMismatch`). Isto
+evita emitir acidentalmente 1000x mais tokens do que o pretendido.
+
+## Transferir tokens
+
+`transferToATA` move tokens entre utilizadores. A ATA do destinatário é criada
+automaticamente, se necessário.
+
+```typescript
+const alice = await generateKeyPairSigner();
+const bob = await generateKeyPairSigner();
+
+// Mint to Alice
+await client.token.instructions
+  .mintToATA({
+    mint: newMint.address,
+    owner: alice.address,
+    mintAuthority,
+    amount: 1_000_000_000_000n,
+    decimals: 9
+  })
+  .sendTransaction();
+
+// Transfer 400 tokens from Alice to Bob
+await client.token.instructions
+  .transferToATA({
+    mint: newMint.address,
+    authority: alice,
+    recipient: bob.address,
+    amount: 400_000_000_000n,
+    decimals: 9
+  })
+  .sendTransaction();
+```
+
+O `authority` é o signatário que possui os tokens de origem. O plugin deriva
+as ATAs de origem e de destino a partir dos respetivos endereços + o mint.
+
+## Verificar saldos
+
+Para ler os saldos de tokens, derive o endereço da ATA com
+`findAssociatedTokenPda` e obtenha a conta descodificada:
+
+```typescript
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [aliceAta] = await findAssociatedTokenPda({
+  owner: alice.address,
+  mint: newMint.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const aliceAccount = await client.token.accounts.token.fetch(aliceAta);
+console.log(aliceAccount.data.amount); // 600_000_000_000n
+console.log(aliceAccount.data.mint); // newMint.address
+console.log(aliceAccount.data.owner); // alice.address
+```
+
+## Casas decimais
+
+Os valores de tokens estão sempre em unidades brutas. 1000 tokens com 9 casas decimais correspondem a
+`1_000_000_000_000n`, e não a `1000n`.
+
+```typescript
+// USDC has 6 decimals
+const oneUSDC = 10n ** 6n; // 1_000_000n
+
+// SOL has 9 decimals
+const oneSOL = 10n ** 9n; // 1_000_000_000n
+```
+
+<Warning>
+  Use sempre `BigInt` para valores de tokens. O `Number` do JavaScript perde precisão
+  acima de 2^53.
+</Warning>
+
+## Referência do plugin
+
+| Método                                      | Descrição                                                  |
+| ------------------------------------------- | ------------------------------------------------------------ |
+| `client.token.instructions.createMint()`    | Cria um novo mint de token SPL                                  |
+| `client.token.instructions.mintToATA()`     | Emite tokens para a ATA de um proprietário (cria a ATA, se necessário)        |
+| `client.token.instructions.transferToATA()` | Transfere tokens para a ATA de um destinatário (cria a ATA, se necessário) |
+| `client.token.accounts.mint.fetch()`        | Obtém e descodifica uma mint account                              |
+| `client.token.accounts.token.fetch()`       | Obtém e descodifica uma token account                             |
+
+## Erros comuns
+
+| Erro                                                               | Causa                             | Solução                                                    |
+| ------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------ |
+| `Custom program error: #18` (`0x12`, `MintDecimalsMismatch`)        | `decimals` não corresponde ao mint | Use o mesmo valor de decimais que passou a `createMint` |
+| `Account not found at address: ...`                                 | A conta ainda não existe         | Certifique-se de que o mint é criado antes de o obter ou de emitir tokens  |
+| `Attempt to debit an account but found no record of a prior credit` | O pagador não tem SOL para pagar as taxas  | Faça primeiro um airdrop de SOL para o pagador                         |
+| `Custom program error: #4` (`OwnerMismatch`)                       | O `authority` que assina não é o proprietário da token account de origem | Passe o proprietário real como `authority`     |

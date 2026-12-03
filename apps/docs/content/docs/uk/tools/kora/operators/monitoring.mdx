@@ -1,0 +1,248 @@
+---
+title: Моніторинг і метрики
+description: Моніторинг вашого вузла Kora за допомогою Prometheus і Grafana
+---
+
+_Останнє оновлення: 2025-08-22_
+
+[Kora Metrics Crate](https://github.com/solana-foundation/kora/tree/v2.0.5/crates/lib/src/metrics)
+забезпечує комплексний збір метрик і моніторинг для RPC-сервера
+Kora.
+
+Kora надає endpoint `/metrics`, який віддає дані про продуктивність у реальному часі у
+форматі Prometheus. Вкажіть у `port` в розділі `[metrics]` порт RPC, щоб віддавати метрики
+на RPC-сервері, або інший порт, щоб запустити окремий обробник метрик. У
+прикладах на цій сторінці використовується окремий обробник на порту `8081`, а RPC-сервер працює на
+`8080`.
+
+## Конфігурація
+
+Метрики налаштовуються в розділі `[metrics]` вашого файлу `kora.toml`. Розділ
+`[metrics]` налаштовує збір метрик і моніторинг. Цей розділ
+необов'язковий, і за замовчуванням метрики вимкнено.
+
+```toml
+[metrics]
+enabled = true
+endpoint = "/metrics"
+port = 8081  # Separate listener; use the RPC port (8080 by default) to serve metrics there
+scrape_interval = 60
+
+[metrics.fee_payer_balance]
+enabled = true
+expiry_seconds = 30
+```
+
+| Параметр            | Опис                                                            | Обов'язковий | Тип    |
+| ----------------- | ---------------------------------------------------------------------- | -------- | ------- |
+| `enabled`         | Увімкнути збір метрик                                              | ✅       | логічний |
+| `endpoint`        | Власний шлях endpoint метрик                                           | ✅       | рядок  |
+| `port`            | Порт метрик: порт RPC, щоб віддавати метрики на ньому, або окремий порт | ✅       | число  |
+| `scrape_interval` | Частота збору даних Prometheus (у секундах)                               | ✅       | число  |
+
+Якщо `port` збігається з портом RPC, Kora записує в лог
+`Metrics endpoint enabled at /metrics on RPC server` і відповідає на `/metrics` на
+порту RPC. Якщо порт окремий, на `/metrics` відповідає лише цей порт.
+
+### Відстеження балансу платника комісії
+
+Розділ `[metrics.fee_payer_balance]` налаштовує автоматичний моніторинг
+балансу SOL вашого платника комісії:
+
+Якщо не додавати цей розділ, відстеження балансу буде вимкнено. Якщо ви його додаєте, вкажіть обидва
+ключі:
+
+| Параметр           | Опис                             | Обов'язковий | Тип    |
+| ---------------- | --------------------------------------- | -------- | ------- |
+| `enabled`        | Увімкнути відстеження балансу платника комісії       | ✅       | логічний |
+| `expiry_seconds` | Інтервал фонового відстеження в секундах | ✅       | число  |
+
+Якщо цю функцію ввімкнено, Kora автоматично відстежує баланс SOL вашого платника комісії та надає
+його через gauge-метрику Prometheus `signer_balance_lamports` з мітками
+`signer_name` і `signer_pubkey`. Це допомагає в
+план[…]уванні ресурсів і сповіщеннях про низький баланс.
+
+## Швидкий старт
+
+**Доступ до метрик:**
+
+```bash
+curl http://localhost:8081/metrics
+```
+
+## Що ви побачите
+
+Метрики показують, як працює ваш RPC-сервер:
+
+```
+# Total requests by method and HTTP status
+kora_http_requests_total{method="signTransaction",status="200"} 42
+kora_http_requests_total{method="signTransaction",status="401"} 3
+
+# Request duration (in seconds) by method, as a Prometheus histogram
+kora_http_request_duration_seconds_bucket{method="signTransaction",le="0.05"} 40
+kora_http_request_duration_seconds_bucket{method="signTransaction",le="+Inf"} 45
+kora_http_request_duration_seconds_sum{method="signTransaction"} 1.9
+kora_http_request_duration_seconds_count{method="signTransaction"} 45
+
+# Signer balances (for multi-signer setups)
+signer_balance_lamports{signer_name="primary_signer",signer_pubkey="4gBe...xyz"} 500000000
+signer_balance_lamports{signer_name="backup_signer",signer_pubkey="7XyZ...abc"} 300000000
+```
+
+Якщо ви ще не звертались до RPC-сервера, метрик не буде. Ви можете
+виконати простий тест, викликавши метод `getConfig`:
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+а потім перевірте метрики:
+
+```bash
+curl http://localhost:8081/metrics
+```
+
+## Основні метрики: пояснення
+
+1. **`kora_http_requests_total`** — скільки запитів ви обробили
+   - `method`: який метод RPC було викликано
+   - `status`: HTTP-код статусу відповіді
+   - Помилки JSON-RPC, як-от відхилена транзакція або відсутній параметр,
+     повертаються з HTTP 200, тому вони враховуються в `status="200"`.
+     Запити, що не пройшли автентифікацію, враховуються в `status="401"`.
+     Невідомі або вимкнені методи отримують HTTP 405 до збору метрик,
+     тому вони не враховуються.
+   - Використовуйте це, щоб відстежувати моделі використання та збої автентифікації
+
+2. **`kora_http_request_duration_seconds`** — наскільки швидко обробляються ваші запити
+   - Гістограма Prometheus із серіями bucket, sum і count; обчислюйте час відповіді p50,
+     p95 і p99 за допомогою `histogram_quantile()`
+   - Використовуйте це, щоб виявляти повільні endpoint-и
+
+3. **`signer_balance_lamports`** — поточний баланс SOL кожного підписанта
+   - Показує баланс у lamports (1 SOL = 1 000 000 000 lamports) для кожного підписанта
+   - Мітки: `signer_name` (зрозуміла назва) і `signer_pubkey` (публічний
+     ключ)
+   - Якщо функцію ввімкнено, оновлюється автоматично у фоновому режимі
+   - Використовуйте це для планування ресурсів і сповіщень про низький баланс для всіх підписантів
+
+## Використання даних
+
+### Варіант 1: швидка перевірка стану
+
+```bash
+# See all metrics
+curl http://localhost:8081/metrics
+
+# Check specific method performance
+curl http://localhost:8081/metrics | grep signTransaction
+```
+
+### Варіант 2: Prometheus + Grafana (рекомендовано)
+
+Щоб отримати графіки й сповіщення, запустіть повний стек моніторингу:
+
+```bash
+# from kora root directory
+make run-metrics   # on main or beta tags: just run-metrics
+```
+
+Потім відкрийте:
+
+- Prometheus: http://localhost:9090 (запити до метрик)
+- Готова панель Kora в Grafana: http://localhost:3000
+  - Логін за замовчуванням: admin/admin (або використовуйте облікові дані `GF_SECURITY_ADMIN_PASSWORD` і
+    `GF_SECURITY_ADMIN_USER` зі свого файлу `.env`)
+
+### Варіант 3: власний моніторинг
+
+Спрямуйте будь-який інструмент, сумісний із Prometheus, на `http://your-server:8081/metrics`:
+
+- Datadog
+- New Relic
+- CloudWatch
+- VictoriaMetrics
+
+## Приклади запитів (Prometheus)
+
+```sh
+# Requests per second by method
+rate(kora_http_requests_total[1m])
+
+# 95th percentile response time
+histogram_quantile(0.95, sum by (le) (rate(kora_http_request_duration_seconds_bucket[5m])))
+
+# Authentication failures per second (JSON-RPC errors are counted as status 200)
+rate(kora_http_requests_total{status="401"}[5m])
+
+# Balance of specific signer by name
+signer_balance_lamports{signer_name="primary_signer"} / 1000000000
+
+# Balance of specific signer by public key
+signer_balance_lamports{signer_pubkey="4gBe...xyz"} / 1000000000
+
+# Total balance across all signers
+sum(signer_balance_lamports) / 1000000000
+
+# Minimum balance across all signers (useful for alerts)
+min(signer_balance_lamports) / 1000000000
+```
+
+## Моніторинг кількох підписантів
+
+Якщо використовується кілька підписантів, ви можете відстежувати кожного підписанта окремо або
+загальні метрики:
+
+### Метрики окремих підписантів
+
+```bash
+# Check balance of specific signer
+curl http://localhost:8081/metrics | grep 'signer_balance_lamports{signer_name="primary_signer"}'
+
+# View all signer balances
+curl http://localhost:8081/metrics | grep signer_balance_lamports
+```
+
+### Запити Prometheus для конфігурацій із кількома підписантами
+
+```sh
+# Alert if any signer has low balance (< 0.05 SOL)
+min(signer_balance_lamports) < 50000000
+
+# Monitor balance distribution across signers
+signer_balance_lamports / on() group_left() sum(signer_balance_lamports)
+
+# Track signer with lowest balance
+min_over_time(signer_balance_lamports[1h])
+
+# Count number of healthy signers (> 0.01 SOL)
+count(signer_balance_lamports > 10000000)
+
+# Average balance across all signers
+avg(signer_balance_lamports) / 1000000000
+```
+
+## Примітка щодо безпеки
+
+Endpoint `/metrics` за замовчуванням є публічним. У production варто розглянути такі варіанти:
+
+- розмістити його за брандмауером
+- використовувати окремий порт для метрик
+- додати автентифікацію через reverse proxy
+
+## Як працює збір метрик
+
+1. **HTTP Middleware Layer** — перехоплює всі запити та збирає:
+   - кількість запитів за методом JSON-RPC і статусом
+   - тривалість запитів за методом
+
+2. **Endpoint метрик** — endpoint `/metrics` автоматично стає доступним, коли функцію
+   ввімкнено
+   - Обробляється `MetricsHandlerLayer`
+   - Повертає метрики у форматі Prometheus
+
+3. **Збір даних Prometheus** — налаштовано на збір даних Kora кожні 60 секунд (див.
+   [`crates/lib/src/metrics/prometheus.yml`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/metrics/prometheus.yml))

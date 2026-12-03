@@ -1,0 +1,101 @@
+---
+title: アカウントランタイム
+sidebarTitle: "アカウントランタイム"
+description:
+  Solanaランタイムが実行前にアカウントをロードして検証する方法と、アカウントデータをプログラムに渡す際のシリアライズ形式について説明します。
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/constants-reference
+---
+
+<Info>
+  **概要**
+
+  実行前に、ランタイムはアカウントをロードし、手数料支払者を検証し、
+  rent免除を確認したうえで、プログラムがアクセスできるメモリレイアウトにアカウントデータをシリアライズします。
+</Info>
+
+<Note>
+  このページではランタイムの内部動作を扱います。プログラムを構築するうえで、ほとんどの開発者はこの情報を必要としません。開発者向けの視点については、[アカウント構造](/developers/docs/core/accounts/account-structure)を参照してください。
+</Note>
+
+## アカウントのロード
+
+トランザクションの実行前に、ランタイムは[`load_transaction_accounts()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L489-L519)を通じて、参照されているすべてのアカウントをロードします。
+この処理では、複数の検証が行われます。
+
+1. **手数料支払者の検証**: 手数料支払者(最初のアカウント)は、存在し、システムアカウントまたはnonceアカウントであり、手数料を支払うのに十分なlamportsを保有している必要があります
+   ([`validate_fee_payer()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417))。
+   手数料の支払い後、そのアカウントはrent免除の状態を維持するか、残高がちょうど0 lamportsになる必要があります。0 lamportsとrent免除の最小額の間の残高になることはできません。
+   nonceアカウントは、rent免除を維持するのに十分なlamportsを常に保持しなければなりません。
+   支払者がシステムアカウントでもnonceアカウントでもない場合、トランザクションは`TransactionError::InvalidAccountForFee`で失敗します。
+
+2. **ロードデータサイズの上限**: ロードされたすべてのアカウントの合計サイズ(アカウントごとに64バイトの
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   を含む)は、
+   [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (64 MiB)を超えてはいけません。この上限を超えると、
+   `TransactionError::MaxLoadedAccountsDataSizeExceeded`が発生します。
+
+3. **program accountの検証**: instructionによって呼び出されるすべてのプログラムは、存在し、有効なローダーが所有している必要があります。有効なローダーとは、
+   [`PROGRAM_OWNERS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account/src/lib.rs#L802)
+   (BPF Loader Upgradeable、BPF Loader、BPF Loader Deprecated、Loader V4)のいずれか、またはネイティブローダーです。program accountが存在しない場合、トランザクションは`TransactionError::ProgramAccountNotFound`で失敗します。存在していても所有者が無効な場合は、
+   `TransactionError::InvalidProgramForExecution`で失敗します。
+
+4. **存在しないアカウント**: オンチェーンに存在しないアカウントは、デフォルトアカウント(0 lamports、空のデータ、system programが所有)としてロードされ、
+   `rent_epoch`は`u64::MAX`に設定されます。
+
+## BPFシリアライズ形式
+
+プログラムが呼び出されると、ランタイムはアカウントを連続したメモリバッファにシリアライズし、BPF VMに渡します。シリアライズ形式(非推奨のloader-v1を除くすべてのローダーが使用する標準のアラインド形式)は、
+[`serialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L474-L578)
+で定義されています。
+
+バッファの先頭には、アカウント数を表す`u64`(8バイト、リトルエンディアン)が置かれます。その後に、instruction内のアカウントごとに次のデータが続きます。
+
+| オフセット        | サイズ            | フィールド                                  | 型                                                                                                      |
+| ------------- | --------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 0             | 1               | 重複マーカー                       | `u8`(`0xFF` = 一意、インデックス値 = そのアカウントの重複)                                                 |
+| 1             | 1               | is_signer                              | `u8`(0または1)                                                                                             |
+| 2             | 1               | is_writable                            | `u8`(0または1)                                                                                             |
+| 3             | 1               | executable                             | `u8`(0または1)                                                                                             |
+| 4             | 4               | original_data_len(予約済み、常に0) | `[0u8; 4]`                                                                                                |
+| 8             | 32              | key                                    | `Pubkey`                                                                                                  |
+| 40            | 32              | owner                                  | `Pubkey`                                                                                                  |
+| 72            | 8               | lamports                               | `u64`(リトルエンディアン)                                                                                     |
+| 80            | 8               | data_len                               | `u64`(リトルエンディアン)                                                                                     |
+| 88            | data_len        | data                                   | `[u8]`                                                                                                    |
+| 88 + data_len | 10240 + パディング | realloc用の領域 + アライメント              | `MAX_PERMITTED_DATA_INCREASE`(10 KiB)までゼロ埋めし、`BPF_ALIGN_OF_U128`(8バイト)に揃えるためのパディングを追加 |
+| ...           | 8               | rent_epoch                             | `u64`(リトルエンディアン)                                                                                     |
+
+すべてのアカウントの後に、次のデータが追加されます。
+
+| サイズ                 | フィールド                                       |
+| -------------------- | ------------------------------------------- |
+| 8                    | instruction_data_len(`u64`、リトルエンディアン) |
+| instruction_data_len | instruction_data                            |
+| 32                   | program_id(`Pubkey`)                       |
+
+重複したアカウントについては、1バイト(元のアカウントのインデックスを示す重複マーカー)と7バイトのパディングのみが書き込まれます。
+
+## アカウントの重複排除
+
+instructionの`accounts`配列に同じアカウントの公開鍵が複数回登場する場合、ランタイムはそれらを[重複排除](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607-L623)します。instructionのアカウントリスト内の各エントリには、それぞれ独自の[`InstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L75)構造体が割り当てられますが、同じトランザクションレベルのアカウントを参照するエントリは、同じ基盤データを指します。
+
+[`is_instruction_account_duplicate`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607)
+メソッドは、トランザクションレベルのアカウントインデックスを調べ、それに対応する最初のinstructionレベルのインデックスを特定することで、指定されたinstructionアカウントインデックスが最初の出現か重複かを判定します。
+
+- 現在のinstructionアカウントインデックスが最初に対応付けられたインデックスと等しい場合、重複では**ない**ものとして扱われます(`None`を返します)。
+- それ以外の場合は`Some(first_index)`を返します。`first_index`は最初に出現したアカウントのインデックスです。
+
+同じアカウントへのすべての参照は同じ基盤の`AccountSharedData`を共有するため、いずれかの参照を通じて行った変更は、他のすべての参照からすぐに参照できます。ただし、同時に保持できる可変借用は1つだけです。2つの異なるinstructionアカウントインデックスを通じて同じアカウントを同時に可変借用しようとすると、`InstructionError::AccountBorrowFailed`が返されます。プログラムは、同じ基盤アカウントに対して別の借用を取得する前に、一方の借用を解放する必要があります。
+
+プログラムの実行後、ランタイムはバッファをデシリアライズして元に戻し
+([`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L580-L667))、
+`lamports`、`data`(`MAX_PERMITTED_DATA_INCREASE`までの長さの変更を含む)、および`owner`への変更を適用します。

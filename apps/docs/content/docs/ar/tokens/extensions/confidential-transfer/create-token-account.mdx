@@ -1,0 +1,696 @@
+---
+title: إنشاء token account
+sidebarTitle: "إنشاء token account"
+description:
+  تعرّف على كيفية إنشاء token account مع تفعيل الأرصدة السرية (Confidential Balances).
+---
+
+## كيفية إنشاء token account مع الأرصدة السرية
+
+تتيح الأرصدة السرية إجراء تحويلات رموز خاصة عن طريق إضافة حالة إضافية إلى
+token account. يشرح هذا القسم كيفية إنشاء token account مع تفعيل
+الإضافة المطلوبة.
+
+يوضح المخطط التالي الخطوات المتبعة لإنشاء token account مع تفعيل
+الأرصدة السرية:
+
+```mermaid
+sequenceDiagram
+    participant Payer as Wallet
+    participant ATA as Associated Token Program
+    participant Token22 as Token Extensions Program
+    participant ZK as ZK ElGamal Proof Program
+    participant TokenAccount as Token Account
+
+    Payer->>ATA: create_associated_token_account()
+    activate ATA
+    ATA->>Token22: Create token account at deterministic address
+    deactivate ATA
+    activate Token22
+    Token22-->>TokenAccount: Initialize Token Account
+    deactivate Token22
+
+    Payer->>Token22: reallocate() for ConfidentialTransferAccount extension
+    activate Token22
+    Token22-->>TokenAccount: Add space for extension data
+    deactivate Token22
+
+    Payer->>Payer: Derive ElGamal keypair and AES key
+    Payer->>Payer: Generate pubkey validity proof
+    Payer->>Payer: Encrypt initial balance (0) with AES key
+
+    Payer->>ZK: VerifyPubkeyValidity into context state account
+    activate ZK
+    ZK-->>ZK: Verify proof and store result in context state account
+    deactivate ZK
+
+    Payer->>Token22: configure_account() referencing the proof context account
+    activate Token22
+    Token22-->>TokenAccount: Configure Confidential Balances
+    deactivate Token22
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="175e05fc66fb">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/175e05fc66fb-light.svg" alt="Create Token Account with Confidential Balances" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/175e05fc66fb.svg" alt="Create Token Account with Confidential Balances" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/175e05fc66fb-sm-light.svg" alt="Create Token Account with Confidential Balances" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/175e05fc66fb-sm.svg" alt="Create Token Account with Confidential Balances" />
+</div>
+
+<p className="sol-caption">إنشاء Token Account مع الأرصدة السرية</p>
+
+### حالة token account للأرصدة السرية
+
+تضيف هذه الإضافة حالة
+[ConfidentialTransferAccount](https://github.com/solana-program/token-2022/blob/efd0c957fefbd79882d77df5fb2dac88c001249c/program/src/extension/confidential_transfer/mod.rs#L75-L122)
+إلى token account:
+
+```rust title="Confidential Token Account State"
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct ConfidentialTransferAccount {
+    /// `true` if this account has been approved for use. All confidential
+    /// transfer operations for the account will fail until approval is
+    /// granted.
+    pub approved: PodBool,
+
+    /// The public key associated with ElGamal encryption
+    pub elgamal_pubkey: PodElGamalPubkey,
+
+    /// The low 16 bits of the pending balance (encrypted by `elgamal_pubkey`)
+    pub pending_balance_lo: EncryptedBalance,
+
+    /// The high 48 bits of the pending balance (encrypted by `elgamal_pubkey`)
+    pub pending_balance_hi: EncryptedBalance,
+
+    /// The available balance (encrypted by `encryption_pubkey`)
+    pub available_balance: EncryptedBalance,
+
+    /// The decryptable available balance
+    pub decryptable_available_balance: DecryptableBalance,
+
+    /// If `false`, the extended account rejects any incoming confidential
+    /// transfers
+    pub allow_confidential_credits: PodBool,
+
+    /// If `false`, the base account rejects any incoming transfers
+    pub allow_non_confidential_credits: PodBool,
+
+    /// The total number of `Deposit` and `Transfer` instructions that have
+    /// credited `pending_balance`
+    pub pending_balance_credit_counter: PodU64,
+
+    /// The maximum number of `Deposit` and `Transfer` instructions that can
+    /// credit `pending_balance` before the `ApplyPendingBalance`
+    /// instruction is executed
+    pub maximum_pending_balance_credit_counter: PodU64,
+
+    /// The `expected_pending_balance_credit_counter` value that was included in
+    /// the last `ApplyPendingBalance` instruction
+    pub expected_pending_balance_credit_counter: PodU64,
+
+    /// The actual `pending_balance_credit_counter` when the last
+    /// `ApplyPendingBalance` instruction was executed
+    pub actual_pending_balance_credit_counter: PodU64,
+}
+```
+
+تحتوي `ConfidentialTransferAccount` على عدة حقول تدير
+الأرصدة السرية:
+
+- **approved**: حالة الموافقة على حساب الأرصدة السرية. إذا تم ضبط إعداد
+  `auto_approve_new_accounts` في mint account على `true`، تتم الموافقة تلقائيًا على جميع
+  حسابات token account للأرصدة السرية.
+
+- **elgamal_pubkey**: مفتاح ElGamal العام المستخدم لتشفير الأرصدة
+  ومبالغ التحويل.
+
+- **pending_balance_lo**: الـ 16 بت الأدنى المشفّرة من الرصيد المعلّق.
+  يُقسَّم الرصيد إلى جزأين علوي وسفلي لتسهيل فك التشفير بكفاءة.
+
+- **pending_balance_hi**: الـ 48 بت الأعلى المشفّرة من الرصيد المعلّق.
+  يُقسَّم الرصيد إلى جزأين علوي وسفلي لتسهيل فك التشفير بكفاءة.
+
+- **available_balance**: الرصيد المشفّر المتاح للتحويلات.
+
+- **decryptable_available_balance**: الرصيد المتاح المشفّر بمفتاح معيار التشفير
+  المتقدم (AES) ليتمكن مالك الحساب من فك تشفيره بكفاءة.
+
+- **allow_confidential_credits**: إذا كانت القيمة true، فإنها تسمح باستقبال التحويلات
+  السرية الواردة.
+
+- **allow_non_confidential_credits**: إذا كانت القيمة true، فإنها تسمح باستقبال التحويلات
+  غير السرية الواردة.
+
+- **pending_balance_credit_counter**: يحسب عدد الإيداعات الواردة إلى الرصيد المعلّق
+  الناتجة عن تعليمات الإيداع والتحويل.
+
+- **maximum_pending_balance_credit_counter**: الحد الأقصى لعدد الإيداعات المعلّقة
+  قبل اشتراط تعليمة `ApplyPendingBalance` لتحويل
+  الرصيد المعلّق إلى الرصيد المتاح.
+
+- **expected_pending_balance_credit_counter**: قيمة
+  `pending_balance_credit_counter` التي يقدمها العميل عبر
+  instruction data في آخر مرة جرت فيها معالجة تعليمة `ApplyPendingBalance`.
+
+- **actual_pending_balance_credit_counter**: قيمة
+  `pending_balance_credit_counter` في token account وقت معالجة
+  آخر تعليمة `ApplyPendingBalance`.
+
+<Info>
+  **الرصيد المعلّق مقابل الرصيد المتاح**
+
+يُفصل الرصيد السري إلى رصيد معلّق ورصيد متاح
+لمنع هجمات حجب الخدمة (DoS). فبدون هذا الفصل، يمكن للمهاجم إرسال
+رموز إلى token account بشكل متكرر، مما يمنع مالك token account
+من تحويل الرموز. ولن يتمكن المالك من تحويل الرموز
+لأن الرصيد المشفّر سيتغير بين لحظة إرسال المعاملة
+ولحظة معالجتها، مما يؤدي إلى فشل المعاملة.
+
+تُضاف جميع الإيداعات ومبالغ التحويل في البداية إلى الرصيد المعلّق.
+ويجب على مالكي token account استخدام تعليمة `ApplyPendingBalance` لتحويل
+الرصيد المعلّق إلى الرصيد المتاح. أما التحويلات أو الإيداعات الواردة فلا تؤثر
+في الرصيد المتاح لـ token account.
+
+</Info>
+
+<Info>
+  **تقسيم الرصيد المعلّق إلى جزء علوي وجزء سفلي**
+
+يُقسَّم الرصيد المعلّق السري إلى `pending_balance_lo` و
+`pending_balance_hi` لأن فك تشفير ElGamal يتطلب قدرًا أكبر من الحوسبة
+مع الأرقام الكبيرة. يمكنك العثور على تنفيذ العمليات الحسابية للنص المشفّر
+[هنا](https://github.com/solana-program/token-2022/blob/efd0c957fefbd79882d77df5fb2dac88c001249c/confidential-transfer/ciphertext-arithmetic/src/lib.rs#L54)،
+وهو المستخدم في تعليمة `ApplyPendingBalance`
+[هنا](https://github.com/solana-program/token-2022/blob/efd0c957fefbd79882d77df5fb2dac88c001249c/program/src/extension/confidential_transfer/processor.rs#L1180-L1184).
+
+</Info>
+
+<Info>
+  **عدّادات الإيداع للرصيد المعلّق**
+
+عند استدعاء تعليمة `ApplyPendingBalance` لتحويل الرصيد
+المعلّق إلى الرصيد المتاح:
+
+1. يبحث العميل عن الرصيدين المعلّق والمتاح الحاليين، ويشفّر مجموعهما،
+   ويقدّم `decryptable_available_balance` مشفّرًا باستخدام مفتاح AES الخاص
+   بمالك token account.
+
+2. يتتبع عدّادا الإيداع المعلّق المتوقع والفعلي التغيرات في قيمة العدّاد
+   بين وقت إنشاء تعليمة `ApplyPendingBalance` ووقت
+   معالجتها:
+   - `expected_pending_balance_credit_counter`: قيمة
+     `pending_balance_credit_counter` عند إنشاء العميل لتعليمة
+     `ApplyPendingBalance`
+   - `actual_pending_balance_credit_counter`: قيمة
+     `pending_balance_credit_counter` في token account وقت
+     معالجة تعليمة `ApplyPendingBalance`
+
+يدل تطابق العدّادين المتوقع والفعلي على أن `decryptable_available_balance`
+يطابق `available_balance`.
+
+عند جلب حالة token account لقراءة
+`decryptable_available_balance`، فإن اختلاف قيمتي العدّادين المتوقع والفعلي
+يستلزم من العميل البحث عن تعليمات الإيداع/التحويل الأخيرة التي تتوافق مع
+فارق العدّاد لحساب الرصيد الصحيح.
+
+**عملية مطابقة الرصيد**
+
+عندما يختلف عدّادا الرصيد المعلّق المتوقع والفعلي، اتبع هذه الخطوات
+لمطابقة `decryptable_available_balance`:
+
+1. ابدأ بقيمة `decryptable_available_balance` من token account
+2. اجلب أحدث المعاملات التي تتضمن تعليمات الإيداع والتحويل
+   بعدد يساوي فارق العدّاد (الفعلي - المتوقع):
+   - أضف المبالغ العامة من تعليمات الإيداع
+   - فك تشفير مبالغ النص المشفّر الخاص بالوجهة من تعليمات التحويل وأضفها
+
+</Info>
+
+### التعليمات المطلوبة
+
+يستخدم إنشاء token account وإعداده للأرصدة السرية
+التعليمات التالية، وجميعها تتسع لها معاملة واحدة:
+
+1. **إنشاء token account**: استدعِ تعليمة
+   `AssociatedTokenAccountInstruction::Create` الخاصة بـ Associated Token Program
+   لإنشاء token account عند عنوانه الحتمي.
+
+2. **إعادة تخصيص مساحة الحساب**: استدعِ تعليمة
+   `TokenInstruction::Reallocate` الخاصة بـ Token Extension Program
+   لإضافة مساحة لحالة `ConfidentialTransferAccount`.
+
+3. **التحقق من إثبات صلاحية pubkey**: أنشئ حسابًا يملكه برنامج
+   ZK ElGamal Proof، ثم استدعِ تعليمته `VerifyPubkeyValidity`
+   للتحقق من الإثبات وتخزين النتيجة الموثّقة في حساب
+   حالة السياق (context state account) ذاك.
+
+4. **إعداد الأرصدة السرية**: استدعِ تعليمة
+   [ConfidentialTransferInstruction::ConfigureAccount](https://github.com/solana-program/token-2022/blob/efd0c957fefbd79882d77df5fb2dac88c001249c/program/src/extension/confidential_transfer/processor.rs#L201)
+   الخاصة بـ Token Extension Program، مع الإشارة إلى حساب حالة سياق الإثبات عبر
+   `ProofLocation::ContextStateAccount`، لتهيئة حالة
+   `ConfidentialTransferAccount`.
+
+<Info>
+
+**يمكن لمالك token account فقط تفعيل الأرصدة السرية على
+token account**.
+
+تتطلب تعليمة `ConfigureAccount` توليد مفاتيح التشفير
+وإثبات من جانب العميل، ولا يمكن توليدهما إلا بواسطة مالك token account.
+
+يتحقق إثبات صلاحية pubkey من أن مفتاح ElGamal العام للحساب
+صالح. ويُولَّد باستخدام `build_pubkey_validity_proof_data`، ويجري التحقق منه على
+السلسلة بواسطة برنامج ZK ElGamal Proof داخل حساب حالة السياق، ثم
+يُشار إليه من `ConfigureAccount` عبر
+`ProofLocation::ContextStateAccount`، وبذلك لا تنتقل بايتات الإثبات ضمن تعليمة
+الرمز نفسها. لمزيد من تفاصيل التنفيذ، راجع:
+
+- [PubkeyValidityProofData](https://github.com/anza-xyz/agave/blob/b39a9764005ac8596b7e14e61d381305ce57ecaa/zk-sdk/src/zk_elgamal_proof_program/proof_data/pubkey_validity.rs#L58)
+- [PubkeyValidityProof](https://github.com/anza-xyz/agave/blob/b39a9764005ac8596b7e14e61d381305ce57ecaa/zk-sdk/src/sigma_proofs/pubkey_validity.rs#L65)
+
+</Info>
+
+## مثال برمجي
+
+ينشئ الكود التالي associated token account ويُعدّه لاستخدام
+الأرصدة السرية مع mint قائم ومتوافق.
+
+تعتمد الأرصدة السرية على برنامج ZK ElGamal Proof، المفعّل
+على mainnet وdevnet. أما برنامج Token-2022 المضمَّن مع
+`solana-test-validator` فقد جرى بناؤه بدون دعم التحويلات السرية، لذا
+يفشل الإيداع والخطوات التي تليه مع الخطأ `InvalidInstructionData`. شغّل
+الأمثلة على devnet (وهو الإعداد الافتراضي في الكود؛ واحصل على SOL الخاص بـ devnet من
+[صنبور سولانا](https://faucet.solana.com)) أو على
+validator محلي يحاكي mainnet مثل [Surfpool](https://surfpool.run).
+الدافع للرسوم (payer) هو المحفظة الموجودة في `~/.config/solana/id.json`. ينشئ المثال أولًا
+mint سري خاصًا به (كما في
+[إنشاء Mint](/developers/docs/tokens/extensions/confidential-transfer/create-mint)،
+مع مفتاح مدقِّق مؤقت)، لذلك لا توجد عناوين تحتاج إلى استبدالها.
+
+### Rust
+
+<CodeGroup>
+
+```rust main.rs expandable
+// Imports: dependencies used by this example.
+use anyhow::{Context, Result};
+use solana_address::Address;
+use solana_client::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_keypair::Keypair;
+use solana_pubkey::Pubkey;
+use solana_signer::Signer;
+use solana_system_interface::instruction as system_instruction;
+use solana_transaction::Transaction;
+use solana_zk_elgamal_proof_interface::{
+    instruction::{ContextStateInfo, ProofInstruction},
+    proof_data::PubkeyValidityProofContext,
+    state::ProofContextState,
+};
+use solana_zk_sdk::{
+    encryption::{derivation::derive_confidential_keys, elgamal::ElGamalKeypair},
+    zk_elgamal_proof_program::pubkey_validity::build_pubkey_validity_proof_data,
+};
+use solana_zk_sdk_pod::encryption::{auth_encryption::PodAeCiphertext, elgamal::PodElGamalPubkey};
+use spl_associated_token_account::{
+    get_associated_token_address_with_program_id, instruction::create_associated_token_account,
+};
+use spl_token_2022::{
+    extension::{
+        confidential_transfer::instruction::{
+            configure_account, initialize_mint as initialize_confidential_transfer_mint,
+            PubkeyValidityProofData,
+        },
+        ExtensionType,
+    },
+    instruction::{initialize_mint as initialize_mint_base, reallocate},
+    state::Mint,
+};
+use spl_token_confidential_transfer_proof_extraction::instruction::ProofLocation;
+use std::mem::size_of;
+
+// The native ZK ElGamal Proof program verifies the proof on chain.
+const ZK_PROOF_PROGRAM_ID: Pubkey =
+    solana_pubkey::pubkey!("ZkE1Gama1Proof11111111111111111111111111111");
+
+fn main() -> Result<()> {
+    // Use a cluster whose ZK ElGamal Proof program is enabled (mainnet, devnet).
+    let rpc_client = RpcClient::new_with_commitment(
+        String::from("https://api.devnet.solana.com"),
+        CommitmentConfig::confirmed(),
+    );
+
+    // The Solana CLI default keypair, used as fee payer, mint authority, and
+    // token account owner.
+    let payer = load_keypair()?;
+    let decimals: u8 = 2;
+
+    // Setup: create a confidential mint for the token account.
+    let mint = create_confidential_mint(&rpc_client, &payer, decimals)?;
+
+    let token_account = get_associated_token_address_with_program_id(
+        &payer.pubkey(),
+        &mint,
+        &spl_token_2022::id(),
+    );
+
+    // 1. Create the associated token account.
+    let create_ata_ix = create_associated_token_account(
+        &payer.pubkey(), // funding account
+        &payer.pubkey(), // token account owner
+        &mint,
+        &spl_token_2022::id(),
+    );
+
+    // 2. Add space for the ConfidentialTransferAccount extension.
+    let realloc_ix = reallocate(
+        &spl_token_2022::id(),
+        &token_account,
+        &payer.pubkey(), // payer
+        &payer.pubkey(), // owner
+        &[&payer.pubkey()],
+        &[ExtensionType::ConfidentialTransferAccount],
+    )?;
+
+    // 3. Derive the owner's ElGamal keypair and AES key from a wallet
+    //    signature over the constant solana-conf-bal/v1 message. The standard
+    //    derivation uses an empty seed (`&[]`), so the same signer always
+    //    derives the same keys and the owner can recover them from their wallet.
+    let (elgamal_keypair, aes_key) = derive_confidential_keys(&payer, &[])
+        .map_err(|e| anyhow::anyhow!("derive confidential keys: {e}"))?;
+
+    // Initial decryptable available balance of 0, encrypted with the AES key.
+    let decryptable_balance: PodAeCiphertext = aes_key.encrypt(0).into();
+    let maximum_pending_balance_credit_counter: u64 = 65_536;
+
+    // 4. Generate the pubkey-validity proof, then pre-verify it into a context
+    //    state account owned by the ZK ElGamal Proof program. configure_account
+    //    references the verified proof by account, so no proof bytes travel in
+    //    the token instruction itself.
+    let proof_data = build_pubkey_validity_proof_data(&elgamal_keypair)
+        .map_err(|e| anyhow::anyhow!("generate pubkey validity proof: {e}"))?;
+
+    let proof_account = Keypair::new();
+    let context_state_size = size_of::<ProofContextState<PubkeyValidityProofContext>>();
+    let context_state_rent =
+        rpc_client.get_minimum_balance_for_rent_exemption(context_state_size)?;
+
+    let create_proof_account_ix = system_instruction::create_account(
+        &payer.pubkey(),
+        &proof_account.pubkey(),
+        context_state_rent,
+        context_state_size as u64,
+        &ZK_PROOF_PROGRAM_ID,
+    );
+
+    let proof_account_address: Address = proof_account.pubkey().to_bytes().into();
+    let owner_address: Address = payer.pubkey().to_bytes().into();
+    let verify_proof_ix = ProofInstruction::VerifyPubkeyValidity.encode_verify_proof(
+        Some(ContextStateInfo {
+            context_state_account: &proof_account_address,
+            context_state_authority: &owner_address,
+        }),
+        &proof_data,
+    );
+
+    // 5. Configure the account, pointing at the pre-verified proof account.
+    let proof_location: ProofLocation<PubkeyValidityProofData> =
+        ProofLocation::ContextStateAccount(&proof_account.pubkey());
+    let configure_account_ixs = configure_account(
+        &spl_token_2022::id(),
+        &token_account,
+        &mint,
+        &decryptable_balance,
+        maximum_pending_balance_credit_counter,
+        &payer.pubkey(), // owner
+        &[],
+        proof_location,
+    )?;
+
+    // Everything fits in a single transaction.
+    let mut instructions = vec![
+        create_ata_ix,
+        realloc_ix,
+        create_proof_account_ix,
+        verify_proof_ix,
+    ];
+    instructions.extend(configure_account_ixs);
+
+    let blockhash = rpc_client.get_latest_blockhash()?;
+    let transaction = Transaction::new_signed_with_payer(
+        &instructions,
+        Some(&payer.pubkey()),
+        &[&payer, &proof_account],
+        blockhash,
+    );
+
+    let signature = rpc_client.send_and_confirm_transaction(&transaction)?;
+    println!("Enabled Confidential Balances on token account {token_account}: {signature}");
+
+    Ok(())
+}
+
+// Setup: helper function to create the confidential mint.
+fn create_confidential_mint(rpc_client: &RpcClient, payer: &Keypair, decimals: u8) -> Result<Pubkey> {
+    let mint = Keypair::new();
+
+    // Allocate space for a mint that carries the ConfidentialTransferMint
+    // extension, then fund it for rent exemption.
+    let space = ExtensionType::try_calculate_account_len::<Mint>(&[
+        ExtensionType::ConfidentialTransferMint,
+    ])?;
+    let rent = rpc_client.get_minimum_balance_for_rent_exemption(space)?;
+
+    // The auditor ElGamal key lets the issuer decrypt transfer amounts for
+    // compliance. Persist this key. Pass `None` to create a mint with no auditor.
+    let auditor = ElGamalKeypair::new_rand();
+    let auditor_pubkey: PodElGamalPubkey = (*auditor.pubkey()).into();
+
+    let create_account_ix = system_instruction::create_account(
+        &payer.pubkey(),
+        &mint.pubkey(),
+        rent,
+        space as u64,
+        &spl_token_2022::id(),
+    );
+
+    // The confidential-transfer extension must be initialized before the base
+    // mint and cannot be added later.
+    let init_confidential_ix = initialize_confidential_transfer_mint(
+        &spl_token_2022::id(),
+        &mint.pubkey(),
+        Some(payer.pubkey()), // authority that can update confidential settings
+        true,                 // auto-approve new accounts
+        Some(auditor_pubkey),
+    )?;
+
+    let init_mint_ix = initialize_mint_base(
+        &spl_token_2022::id(),
+        &mint.pubkey(),
+        &payer.pubkey(), // mint authority
+        None,            // freeze authority
+        decimals,
+    )?;
+
+    let blockhash = rpc_client.get_latest_blockhash()?;
+    let transaction = Transaction::new_signed_with_payer(
+        &[create_account_ix, init_confidential_ix, init_mint_ix],
+        Some(&payer.pubkey()),
+        &[payer, &mint],
+        blockhash,
+    );
+    let signature = rpc_client.send_and_confirm_transaction(&transaction)?;
+    println!("Created confidential mint {}: {signature}", mint.pubkey());
+
+    Ok(mint.pubkey())
+}
+
+// Load the Solana CLI default keypair (~/.config/solana/id.json).
+fn load_keypair() -> Result<Keypair> {
+    let keypair_path = dirs::home_dir()
+        .context("could not find home directory")?
+        .join(".config/solana/id.json");
+    let bytes: Vec<u8> = serde_json::from_reader(std::fs::File::open(keypair_path)?)?;
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(&bytes[0..32]);
+    Ok(Keypair::new_from_array(secret))
+}
+```
+
+```toml Cargo.toml
+[package]
+name = "confidential-transfer"
+version = "0.1.0"
+edition = "2021"
+
+# spl-token-2022 11 requires solana-system-interface 3.2 (which needs
+# solana-instruction >= 3.4), so this example uses the granular solana-* crates
+# instead of the solana-sdk umbrella. Keep solana-client on the 4.3 line (rustc
+# 1.97.1 or later): 4.4 moved to solana-transaction 5, so it no longer matches
+# the solana-transaction 4 that this example builds transactions with.
+[dependencies]
+solana-client = "~4.3"
+solana-pubkey = "4.2"
+solana-keypair = "3.1"
+solana-signer = "3.0"
+solana-transaction = "4"
+solana-commitment-config = "3.1.1"
+solana-system-interface = { version = "3.2.0", features = ["bincode"] }
+solana-address = "2.6"
+solana-zk-sdk = "7.0.1"
+solana-zk-sdk-pod = "0.1.2"
+solana-zk-elgamal-proof-interface = "0.1.2"
+spl-token-2022 = { version = "11.0.0", features = ["zk-ops"] }
+spl-associated-token-account = "8.0.0"
+spl-token-confidential-transfer-proof-extraction = "0.6.1"
+
+anyhow = "1.0"
+dirs = "6.0.0"
+serde_json = "1.0"
+```
+
+</CodeGroup>
+
+### Typescript
+
+<CodeGroup>
+
+```ts index.ts expandable
+// Imports: dependencies used by this example.
+import {
+  deriveConfidentialKeys,
+  getCreateConfidentialTransferAccountInstructionPlan
+} from "@solana-program/token-2022/confidential";
+import {
+  TOKEN_2022_PROGRAM_ADDRESS,
+  findAssociatedTokenPda,
+  getCreateMintInstructionPlan
+} from "@solana-program/token-2022";
+import { createClient, generateKeyPairSigner, some } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { signerFromFile } from "@solana/kit-plugin-signer";
+import {
+  AeKey,
+  ElGamalKeypair,
+  ElGamalSecretKey
+} from "@solana/zk-sdk/bundler";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const client = await createClient()
+  .use(signerFromFile(join(homedir(), ".config/solana/id.json")))
+  .use(
+    solanaRpc({
+      rpcUrl: "https://api.devnet.solana.com"
+    })
+  );
+
+// The Solana CLI default keypair, used as fee payer, mint authority, and
+// token account owner.
+const owner = client.payer;
+const decimals = 2;
+
+// Setup: create a confidential mint for the token account.
+const mint = await createConfidentialMint(client, owner, decimals);
+
+const [tokenAccount] = await findAssociatedTokenPda({
+  owner: owner.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS,
+  mint
+});
+
+// Derive recoverable ElGamal and AES keys bound to the main wallet. One
+// signature over the constant solana-conf-bal/v1 message derives both keys, and
+// re-deriving from the same wallet always yields the same keys, so the owner
+// can recover them rather than having to back up a separate secret.
+const derivedKeys = await deriveConfidentialKeys({ signer: owner });
+const elgamalKeypair = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(derivedKeys.elgamalKeypair.secretKey)
+);
+const aesKey = AeKey.fromBytes(derivedKeys.aeKey);
+
+// Build the create-ATA + reallocate + verify-proof + configure plan, then send.
+// The helper returns an instruction plan because the steps may span more than
+// one transaction.
+const plan = await getCreateConfidentialTransferAccountInstructionPlan({
+  rpc: client.rpc,
+  payer: owner,
+  owner,
+  mint,
+  elgamalKeypair,
+  aesKey
+});
+
+const result = await client.sendTransaction(plan);
+console.log(
+  `Enabled Confidential Balances on token account ${tokenAccount}: ${result.context.signature}`
+);
+
+// Setup: helper function to create the confidential mint.
+async function createConfidentialMint(
+  kitClient: typeof client,
+  payer: typeof owner,
+  decimals: number
+) {
+  const mint = await generateKeyPairSigner();
+  // Demo-only auditor from a throwaway wallet; see create-mint for real
+  // auditor setup.
+  const auditorSigner = await generateKeyPairSigner();
+  const { elgamalKeypair: auditor } = await deriveConfidentialKeys({
+    signer: auditorSigner
+  });
+
+  const plan = await getCreateMintInstructionPlan(kitClient, {
+    payer,
+    newMint: mint,
+    decimals,
+    mintAuthority: payer,
+    extensions: [
+      {
+        __kind: "ConfidentialTransferMint",
+        authority: some(payer.address),
+        autoApproveNewAccounts: true,
+        auditorElgamalPubkey: some(auditor.elgamalPubkey)
+      }
+    ]
+  });
+
+  await kitClient.sendTransaction(plan);
+
+  return mint.address;
+}
+```
+
+```json package.json
+{
+  "name": "confidential-account",
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {
+    "@solana-program/system": "^0.15.0",
+    "@solana-program/token-2022": "^0.19.0",
+    "@solana/kit": "^8.4.0",
+    "@solana/kit-plugin-rpc": "^0.19.0",
+    "@solana/kit-plugin-signer": "^0.19.0",
+    "@solana/zk-sdk": "^0.5.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "typescript": "^5.8.3"
+  }
+}
+```
+
+</CodeGroup>
+
+<Info>
+  توجد مساعدات TypeScript في المسار الفرعي `@solana-program/token-2022/confidential`
+  وتعتمد على `@solana/zk-sdk` للعمليات التشفيرية الأساسية. يأتي كل من `owner`
+  و`client` من إعداد `@solana/kit` لديك؛ وتُرسَل خطة التعليمات الناتجة
+  باستخدام دعم خطط التعليمات في `@solana/kit`، الذي يوزّع العمل
+  على عدة معاملات عندما تكون الإثباتات أكبر من أن تتسع لها معاملة واحدة.
+</Info>

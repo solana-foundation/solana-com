@@ -1,0 +1,184 @@
+---
+title: Compliance basata sulle attestazioni
+sidebarTitle: "Compliance basata sulle attestazioni"
+description:
+  Attesta che un controllo KYC, sulle sanzioni o sulla travel rule è stato eseguito senza inserire dati personali onchain, e collega l'attestazione al gate del token.
+type: conceptual
+prerequisites:
+  - /developers/docs/tokenization/design/choosing-controls
+related:
+  - /developers/docs/tools/attestations
+  - /developers/docs/tools/attestations/overview
+  - /developers/docs/tokenization/token-acl
+  - /developers/docs/tokenization/compliance/privacy-and-transfer-controls
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+"og:title": Privacy-Preserving KYC and Sanctions Compliance on Solana
+"twitter:title": Privacy-Preserving KYC and Sanctions Compliance on Solana
+---
+
+<Info>
+Esegui offchain i controlli KYC, sulle sanzioni e sulla travel rule, come avviene oggi.
+Pubblica onchain solo il _risultato_, sotto forma di attestazione che afferma un'asserzione circoscritta:
+"questo indirizzo ha superato lo screening sulle sanzioni, valido fino a questa data." Il
+gate del token legge l'attestazione. Le prove a sostegno dell'asserzione restano nei tuoi sistemi
+o in quelli del tuo provider.
+</Info>
+
+## Dati personali e registro pubblico
+
+Un token con gate richiede una risposta onchain alla domanda "questo indirizzo può detenere il token?"
+Gli input di questa risposta (documenti d'identità, riscontri dello screening e
+registri dei titolari effettivi) sono dati personali, che gli obblighi di protezione dei dati
+possono impedire di inserire in un registro pubblico.
+
+Le attestazioni separano il controllo dalle relative prove. Il controllo viene eseguito dove
+è sempre stato eseguito, all'interno della tua funzione di compliance o di quella del tuo fornitore. Ciò che arriva
+onchain è una dichiarazione firmata che attesta che il controllo è stato eseguito e quale ne è stato l'esito.
+
+<Warning>
+I dati di attestazione sono archiviati onchain e sono pubblici e permanenti. Questo schema
+protegge i dati personali solo perché scegli di attestare una conclusione circoscritta.
+Inserire in un'attestazione un nome, un numero di documento, una data di nascita, un indirizzo di residenza o
+un payload grezzo di screening significa pubblicarlo in modo permanente. Attesta
+valori booleani e categorie generiche, mai gli input.
+</Warning>
+
+## I tre oggetti
+
+[Solana Attestations](/developers/docs/tools/attestations) si basa su tre
+oggetti onchain. Ecco come si distribuiscono le responsabilità in un'emissione:
+
+| Oggetto          | Che cos'è                                                        | Chi ne è responsabile in pratica                                                                                    |
+| --------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **Credenziale**  | Un'autorità di attestazione, con un elenco di firmatari autorizzati       | L'istituzione che garantisce il controllo: tu o il tuo provider KYC                                       |
+| **Schema**      | La struttura e i tipi di campo a cui deve conformarsi un'attestazione valida | Una credenziale: la sua autorità crea lo schema e solo i firmatari di quella credenziale possono emettere attestazioni basate su di esso |
+| **Attestazione** | Un'asserzione firmata su un soggetto, conforme a uno schema            | Creata da un firmatario autorizzato della credenziale, una per indirizzo e per asserzione                               |
+
+Un'attestazione include un timestamp di scadenza e un nonce univoco e può
+essere emessa facoltativamente in forma tokenizzata, conservata nel token account del destinatario.
+Consulta [credenziali](/developers/docs/tools/attestations/credentials),
+[schemi](/developers/docs/tools/attestations/schemas) e
+[attestazioni](/developers/docs/tools/attestations/attestations) per i
+dettagli sul funzionamento.
+
+### Chi firma
+
+L'elenco dei firmatari autorizzati della credenziale è una decisione di compliance. Uno schema
+appartiene alla singola credenziale con cui è stato creato e un'attestazione deve usare
+la credenziale che possiede il suo schema: un firmatario di un'altra credenziale non può
+emettere attestazioni basate su di esso (il programma le rifiuta con `InvalidCredential`). Tre
+configurazioni possibili:
+
+- **Attesti tu.** La tua funzione di compliance detiene la credenziale e firma. Stai
+  affermando una conclusione tua.
+- **Il tuo provider attesta nel tuo formato.** Tu detieni la credenziale e il relativo
+  schema, e aggiungi la chiave di firma del tuo fornitore KYC o di screening ai firmatari
+  autorizzati della credenziale. Ogni attestazione usa un unico formato condiviso e puoi
+  rimuovere la chiave del fornitore al termine dell'incarico.
+- **Il tuo provider attesta con la propria credenziale.** Il tuo fornitore detiene una
+  credenziale e un proprio schema, e firma. Ti affidi alla sua asserzione e al suo
+  formato.
+
+Più credenziali possono coesistere per un unico token, ad esempio un attestatore per le sanzioni
+e un attestatore per l'accreditamento, ciascuno con il proprio schema.
+
+## Progettare lo schema
+
+La progettazione dello schema determina quanto il modello espone. Limita ogni campo
+al minimo indispensabile per supportare la decisione del gate.
+
+Campi ragionevoli:
+
+- Un booleano: screening superato, accreditamento confermato, idoneità soddisfatta.
+- Un codice di giurisdizione generico, se la regola varia in base alla giurisdizione.
+- Un livello o una categoria, se i limiti di detenzione differiscono in base alla classe di investitore.
+- Una finestra di validità, che ti è già fornita dal timestamp di scadenza.
+- Un riferimento opaco al tuo fascicolo, significativo solo all'interno dei tuoi
+  sistemi e non ricavabile dai dati onchain.
+
+Campi da escludere: qualsiasi elemento che identifichi una persona, qualsiasi elemento che descriva
+le prove e qualsiasi dato abbastanza preciso da re-identificare qualcuno se combinato con altri. Una
+data di nascita insieme a un CAP può identificare una persona anche se nessuno dei due campi è
+un nome.
+
+Versiona lo schema fin dall'inizio. Le regole cambiano e uno schema che non può essere
+sostituito senza invalidare ogni attestazione esistente impone una migrazione.
+
+## Collegare un'attestazione al gate
+
+L'asserzione può essere fatta rispettare in due punti, con costi diversi.
+
+|                   | Alimentare l'allowlist                                                                                          | Verificare all'interno di un transfer hook                                                                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Come funziona      | Un servizio aggiunge gli indirizzi attestati all'allowlist; i titolari effettuano lo sblocco (thaw) in base a essa                                  | Un [transfer hook](/developers/docs/tokens/extensions/transfer-hook) legge l'account di attestazione al momento del trasferimento e rifiuta il trasferimento se è mancante, scaduto o revocato |
+| Costo per trasferimento | Nessuno; il controllo avviene prima di qualsiasi trasferimento                                                                  | Calcolo a ogni trasferimento, più gli account aggiuntivi che il mittente deve fornire                                                                                                           |
+| Revoca        | Rimuovere l'indirizzo impedisce nuovi sblocchi ma **non congela un account già sbloccato**; congelalo esplicitamente | Ha effetto dal trasferimento successivo, che fallisce                                                                                                                                  |
+| Operatività        | Un servizio offchain, da mantenere attivo e monitorare, con una latenza tra l'attestazione e l'aggiornamento dell'elenco    | Il programma hook, sottoposto ad audit e manutenzione                                                                                                                                        |
+| Da usare per           | Asserzioni di idoneità riguardanti il titolare                                                                          | Regole che richiedono un'asserzione aggiornata al momento del trasferimento                                                                                                                                |
+
+Consulta [controllare i titolari con un gate](/developers/docs/tokenization/tutorials/issuing/gate-the-holders)
+per i dettagli sul funzionamento dell'allowlist.
+
+```mermaid
+flowchart LR
+  accTitle: From a credential to an enforced claim
+  accDescr: An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time.
+  C["Credential<br/>Authority with authorized signers<br/>You, or your KYC provider"] -->|an authorized signer creates| A["Attestation<br/>Signed claim about a subject<br/>One per address per claim"]
+  A -->|conforms to| S["Schema<br/>Structure and field types<br/>Belongs to one credential"]
+  A --> W1["Drive the allowlist<br/>A service adds attested addresses<br/>Removal stops new thaws only"]
+  A --> W2["Check inside a transfer hook<br/>Reads the attestation at transfer time<br/>Rejects if missing, expired, or revoked"]
+  class A focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="8c178ccdf59d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/8c178ccdf59d-light.svg" alt="From a credential to an enforced claim. An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/8c178ccdf59d.svg" alt="From a credential to an enforced claim. An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/8c178ccdf59d-sm-light.svg" alt="From a credential to an enforced claim. An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/8c178ccdf59d-sm.svg" alt="From a credential to an enforced claim. An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time." />
+</div>
+
+## Ciclo di vita
+
+Un'attestazione registra un controllo in un preciso momento. Decidi quanto segue prima del
+lancio:
+
+- **Scadenza.** Imposta una scadenza che corrisponda al tuo ciclo di nuovo screening.
+- **Riattestazione.** Chi ripete il controllo, con quale frequenza e il
+  titolare deve fare qualcosa? Preferisci un rinnovo che si completi senza intervento del titolare
+  rispetto a una scadenza scoperta al momento del trasferimento.
+- **Revoca.** Pianifica come gestire un riscontro sulle sanzioni a carico di un titolare esistente; consulta
+  [collegare un'attestazione al gate](#wiring-an-attestation-to-the-gate) per vedere
+  come lo gestisce ciascun modello.
+- **Un titolare la cui attestazione scade mentre detiene un saldo.** Continua a
+  detenere l'asset. Una scadenza non modifica di per sé lo stato dell'account; le
+  opzioni sono il congelamento, trasferimenti consentiti solo per il rimborso o un periodo di tolleranza.
+
+## Limiti
+
+- **Non è la prova che il controllo sia stato eseguito bene.** Un'attestazione è una firma
+  su un'asserzione. Il suo valore dipende dall'affidabilità di chi l'ha firmata.
+- **Non trasporta i dati della travel rule.** Dove si applica una travel rule,
+  le informazioni sull'ordinante e sul beneficiario transitano tra istituzioni e
+  i regimi possono differire. Si tratta di dati personali che restano offchain, sui tuoi
+  canali esistenti. Un'attestazione può invece affermare che la controparte
+  è un'istituzione con cui hai un accordo sulla travel rule.
+- **Non nasconde chi detiene il token.** Indirizzi, saldi e il fatto
+  che un indirizzo abbia un'attestazione sono tutti pubblici. Se le relazioni tra titolari
+  devono restare private, consulta
+  [privacy e controlli sui trasferimenti](/developers/docs/tokenization/compliance/privacy-and-transfer-controls).
+- **Non risolve l'identità tra catene o istituzioni.** Un'attestazione
+  riguarda un indirizzo, non una persona. Due indirizzi attestati dallo
+  stesso provider non sono collegati dalle attestazioni in sé, anche se i modelli di emissione
+  possono comunque consentire inferenze, e un riferimento al fascicolo riutilizzato
+  in entrambe li collegherebbe direttamente.
+
+## Correlati
+
+- [Controllare i titolari con un gate](/developers/docs/tokenization/tutorials/issuing/gate-the-holders):
+  l'allowlist da cima a fondo
+- [Token ACL](/developers/docs/tokenization/token-acl): il gate rispetto al quale
+  il percorso dell'allowlist effettua lo sblocco
+- [Attestations](/developers/docs/tools/attestations): il riferimento al programma

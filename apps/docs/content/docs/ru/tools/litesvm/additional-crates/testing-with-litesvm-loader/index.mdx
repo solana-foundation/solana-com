@@ -1,0 +1,199 @@
+---
+title: Быстрый старт
+description:
+  Узнайте, как использовать крейт litesvm-loader для тестирования развёртывания обновляемых программ
+---
+
+[Посмотреть `litesvm-loader` на crates.io](https://crates.io/crates/litesvm-loader)
+
+## Установка
+
+Убедитесь, что у вас есть все необходимые зависимости:
+
+```bash
+cargo add --dev litesvm litesvm-loader solana-keypair@3 solana-signer@3
+```
+
+Если ваш тест напрямую вызывает развёрнутую программу, также добавьте крейты Solana
+для инструкций и транзакций, которые использует ваш тест:
+
+```bash
+cargo add --dev solana-instruction@3 solana-message@4 solana-transaction@4
+```
+
+## Что такое litesvm-loader?
+
+Крейт `litesvm-loader` предоставляет вспомогательные функции для развёртывания программ через
+обновляемый загрузчик BPF внутри LiteSVM. Используйте его, когда вашему тесту нужны принадлежащие загрузчику
+program account, programdata account или поведение upgrade authority, а не
+прямая вставка программы через `svm.add_program(...)`.
+
+<Steps>
+<Step title="Обновляемое развёртывание">
+- Создаёт аккаунт буфера загрузчика
+- Записывает байты программы по частям
+- Развёртывает итоговый program account с помощью обновляемого загрузчика BPF
+- Использует переданный keypair программы в качестве ID программы
+</Step>
+
+<Step title="Управление полномочиями на обновление">
+- Изменяет полномочия на обновление для уже развёрнутой программы
+- Поддерживает назначение новых полномочий
+- Поддерживает передачу `None`, чтобы сделать программу неизменяемой
+</Step>
+
+<Step title="Реальное состояние загрузчика">
+- Использует ту же модель аккаунтов загрузчика, которую ваша программа видит в ончейне
+- Позволяет тестам проверять program account и programdata account
+- Помогает выявлять ошибки, скрытые при прямой вставке программы
+</Step>
+</Steps>
+
+<Info>
+  Для большинства тестов `svm.add_program(program_id, program_bytes)` по-прежнему остаётся
+  самым быстрым и простым способом загрузить программу. Используйте `litesvm-loader`, когда
+  структура аккаунтов загрузчика или полномочия на обновление входят в то, что вам нужно протестировать.
+</Info>
+
+## Краткий пример
+
+Вот полный пример, который развёртывает программу через обновляемый загрузчик
+и затем меняет её полномочия:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_loader::{deploy_upgradeable_program, set_upgrade_authority};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+#[test]
+fn test_upgradeable_deployment() {
+    let mut svm = LiteSVM::new();
+
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    // Use the keypair that should own the program ID.
+    // For Anchor programs, this is usually target/deploy/<program>-keypair.json.
+    let program = Keypair::new();
+    let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+    deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+
+    let program_account = svm.get_account(&program.pubkey()).unwrap();
+    assert!(program_account.executable);
+
+    let new_authority = Keypair::new();
+    set_upgrade_authority(
+        &mut svm,
+        &payer,
+        &program.pubkey(),
+        &payer,
+        Some(&new_authority.pubkey()),
+    )
+    .unwrap();
+}
+```
+
+## Выбор keypair программы
+
+`deploy_upgradeable_program` использует аргумент `program_kp` в качестве адреса
+программы. Если ваша программа объявляет фиксированный ID, загрузите сгенерированный keypair для развёртывания
+вместо создания случайного keypair:
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+## Вызов развёрнутой программы
+
+После развёртывания вызывайте программу так же, как любую программу,
+загруженную в LiteSVM. Создайте инструкцию для своей программы, подпишите
+транзакцию и отправьте её через тот же экземпляр `LiteSVM`:
+
+```rust
+use solana_instruction::Instruction;
+use solana_message::Message;
+use solana_transaction::Transaction;
+
+let instruction = Instruction::new_with_bytes(
+    program.pubkey(),
+    &[],  // instruction data for your program
+    vec![], // account metas for your program
+);
+
+let message = Message::new(&[instruction], Some(&payer.pubkey()));
+let tx = Transaction::new(&[&payer], message, svm.latest_blockhash());
+
+svm.send_transaction(tx).unwrap();
+```
+
+## Ключевые компоненты
+
+### deploy_upgradeable_program
+
+| Аргумент        | Описание                                                   |
+| --------------- | ------------------------------------------------------------- |
+| `svm`           | Изменяемый экземпляр `LiteSVM`, в который будет развёрнута программа |
+| `payer_kp`      | Плательщик комиссии и начальные полномочия на обновление                       |
+| `program_kp`    | Keypair, публичный ключ которого становится ID программы               |
+| `program_bytes` | Байты скомпилированной программы SBF, обычно из `target/deploy/*.so` |
+
+`deploy_upgradeable_program` создаёт буфер загрузчика, записывает байты программы
+частями по 512 байт и развёртывает программу с запасом места для будущих обновлений.
+
+### set_upgrade_authority
+
+| Аргумент                    | Описание                                                    |
+| --------------------------- | -------------------------------------------------------------- |
+| `svm`                       | Изменяемый экземпляр `LiteSVM` с развёрнутой программой     |
+| `from_keypair`              | Плательщик комиссии и подписывающая сторона транзакции            |
+| `program_address`           | ID программы, полномочия которой нужно изменить                       |
+| `current_authority_keypair` | Keypair текущих полномочий на обновление                              |
+| `new_authority_address`     | Адрес новых полномочий или `None`, чтобы сделать программу неизменяемой |
+
+<Warning>
+  В текущей реализации вспомогательной функции сгенерированная транзакция подписывается
+  через `from_keypair`. При смене полномочий на обновление передавайте текущие полномочия как `from_keypair`
+  либо используйте одного и того же плательщика и владельца текущих полномочий.
+</Warning>
+
+## Типичные сценарии
+
+### Развёртывание с объявленным ID программы
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+### Как сделать программу неизменяемой
+
+```rust
+set_upgrade_authority(
+    &mut svm,
+    &payer,
+    &program.pubkey(),
+    &payer,
+    None,
+)
+.unwrap();
+```
+
+## Устранение неполадок
+
+### Частые ошибки
+
+| Ошибка                                                                 | Причина                                                                          | Решение                                                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `ProgramAccountNotFound` или сбои инструкций при обращении к неверному ID | При развёртывании использовался случайный `Keypair`, тогда как программа ожидает объявленный ID | Прочитайте `target/deploy/<program>-keypair.json` и передайте этот keypair в `deploy_upgradeable_program`     |
+| `InsufficientFunds`                                                   | У плательщика недостаточно lamports для аккаунта буфера загрузчика и аккаунтов программы | Выполните airdrop дополнительных lamports перед развёртыванием                                                               |
+| Паника: `Transaction::sign failed with error NotEnoughSigners` при смене полномочий | `from_keypair` не является текущими полномочиями; вспомогательная функция подписывает только через `from_keypair` и не может вернуть ошибку | Передайте текущие полномочия как `from_keypair` либо используйте один и тот же keypair для плательщика и текущих полномочий |
+| Развёртывание программы идёт медленнее ожидаемого                            | Развёртывание через загрузчик записывает байты с помощью реальных инструкций загрузчика                | Используйте `svm.add_program(...)`, если вам не нужны состояние загрузчика или поведение upgrade authority            |

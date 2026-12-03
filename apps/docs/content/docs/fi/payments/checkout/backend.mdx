@@ -1,0 +1,254 @@
+---
+title: "Vahvista maksut taustajärjestelmästäsi"
+sidebarTitle: "Vahvista taustajärjestelmästä"
+description: "Toimita tilaus vasta, kun palvelimesi on hakenut maksun verkosta ja tarkistanut summan, vastaanottajan ja tilauksen viitteen."
+---
+
+import Stepper from "/snippets/paths/en/checkout/stepper-3.mdx";
+import RpcConcept from "/snippets/concepts/en/rpc.mdx";
+import CommitmentConcept from "/snippets/concepts/en/commitment.mdx";
+import ConfigExample from "/snippets/examples/paths/payments/checkout/config.mdx";
+import PayExample from "/snippets/examples/paths/payments/checkout/pay.mdx";
+import VerifyExample from "/snippets/examples/paths/payments/checkout/verify.mdx";
+import OrdersExample from "/snippets/examples/paths/payments/checkout/orders.mdx";
+import RouteExample from "/snippets/examples/paths/payments/checkout/route.mdx";
+import RunExample from "/snippets/examples/paths/payments/checkout/run.mdx";
+
+<Stepper />
+
+Selaimen kassa antaa sinulle allekirjoituksen. Palvelimesi hakee kyseisen
+transaktion ja tarkistaa, että se maksoi sinulle oikean määrän USDC:tä tähän tilaukseen,
+ennen kuin tilaus merkitään maksetuksi. Tässä vaiheessa rakennetaan tuo palvelin ja ajetaan se
+paikallista testiverkkoa tai devnetiä vasten.
+
+## 1. Luo projekti
+
+Tarvitset Node.js:n version 20.18 tai uudemman. Luo projektikansio `solana-payments`
+ja sen sisään `checkout`-kansio. Jokainen tämän oppaan tiedosto tallennetaan kansioon
+`checkout/`, ja jokainen komento ajetaan kansiossa `solana-payments`. (Opas ”Maksumuuri rajapintaan”
+lisää sen viereen `paywall-api/`-kansion.)
+
+```bash Terminal
+mkdir -p solana-payments/checkout && cd solana-payments
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token
+npm install --save-dev tsx
+```
+
+`"type": "module"` mahdollistaa ylimmän tason `await`-käytön skripteissä. `tsx` ajaa
+TypeScript-tiedostot suoraan. Esimerkit on testattu versioilla `@solana/kit` 8.4 ja
+`@solana-program/token` 0.17.
+
+Palvelimesi lukee verkkoa RPC:n kautta:
+
+<RpcConcept />
+
+Koodi lukee verkkoasetuksensa ympäristömuuttujista ja käyttää oletuksena
+devnetiä. Tallenna tämä tiedostoksi `checkout/config.ts`:
+
+<ConfigExample />
+
+Tallenna edellisen vaiheen maksukoodi tiedostoksi `checkout/pay.ts`:
+
+<PayExample />
+
+## 2. Varmista maksu
+
+Hae allekirjoituksen ja tilauksen perusteella transaktio ja tarkista kolme
+asiaa: se onnistui, se sisältää tilauksen viitteen ja kaupan USDC-saldo
+kasvoi täsmälleen tilauksen summan verran. Saldo luetaan vain USDC-mintille, joten
+muulla tokenilla tehty maksu ei kelpaa. Tallenna tämä tiedostoksi
+`checkout/verify-payment.ts`:
+
+<VerifyExample />
+
+Tarkistus pyytää transaktiota `confirmed`-vahvistustasolla:
+
+<CommitmentConcept />
+
+## 3. Lisää vahvistusrajapinta
+
+Rajapinta hakee tilauksen, joten tilauksille tarvitaan säilytyspaikka. Tämä
+muistinvarainen tallennus korvaa tietokantasi. Tallenna se tiedostoksi `checkout/orders.ts`:
+
+<OrdersExample />
+
+Tee tuotannossa `markPaidOnce`-funktiosta yksi tietokantatransaktio, jossa on yksilöllisyysrajoite
+allekirjoitukselle ja kunkin tilauksen maksuallekirjoitukselle, jotta kaksi
+samanaikaista pyyntöä eivät voi molemmat onnistua.
+
+Rajapinta vastaanottaa tilaukselle datan `{ "signature": "…" }`, suorittaa
+`verifyPayment`-funktion ja merkitsee tilauksen maksetuksi. Se hylkää allekirjoituksen, joka on
+jo käytetty, joten yksi maksu ei voi maksaa kahta tilausta. Tallenna Node.js-versio
+tiedostoksi `checkout/server.ts`. Se ei käytä mitään kehystä, joten käsittelijä siirtyy suoraan
+Expressiin, Fastifyyn tai Honoon. Next.js-välilehti on sama käsittelijä App Router
+-reittinä: tallenna se polkuun `app/api/orders/[orderId]/confirm/route.ts` ja osoita sen
+tuonnit omiin `config`-, `orders`- ja `verify-payment`-tiedostoihisi.
+
+<RouteExample />
+
+<Note>
+  `reference` on `verifyPayment`-funktiossa valinnainen, mutta pidä se mukana. Transaktiot ovat
+  julkisia, joten ilman sitä kuka tahansa, joka näkee kauppaasi tehdyn maksun, voisi lähettää
+  sen allekirjoituksen omalle samansuuruiselle tilaukselleen. Jos kassasi ei voi
+  liittää viitettä, tarkista myös, kuka maksoi, esimerkiksi että allekirjoittaja on
+  asiakkaan lompakko.
+</Note>
+
+Tuloste näyttää kolme tapausta, jotka rajapinnan on osattava käsitellä:
+
+- **200** oikean summan vahvistetusta maksusta.
+- **402 `already used`**, kun sama allekirjoitus lähetetään uudelleen.
+- **402 `amount mismatch`**, kun 2 USDC:n tilaus maksettiin 1 USDC:llä.
+
+## 4. Kutsu sitä kassalta
+
+Muodosta asiakkaan maksu `payStore`-funktiolla, joka liittää mukaan tilauksen
+viitteen, jota tämä rajapinta edellyttää.
+
+1. Kun asiakas siirtyy kassalle, luo tilaus palvelimellasi uudella
+   viitteellä (`(await generateKeyPairSigner()).address`) ja lähetä tilauksen
+   `storeOwner`, `amount` ja `reference` selaimelle.
+2. Kutsu selaimessa `payStore(customer, order)`, jossa `customer` on
+   lompakon `TransactionSigner` (esimerkiksi `useWalletAccountTransactionSigner`-hookista
+   paketissa [`@solana/react`](/developers/docs/clients/official/javascript)). Se palauttaa transaktion allekirjoituksen, kun maksu on
+   vahvistettu.
+3. Lähetä tämä allekirjoitus `POST`-pyynnöllä osoitteeseen `/api/orders/<order-id>/confirm` JSON-runkona
+   `{ "signature": "…" }`.
+
+Näytä vahvistussivu vain, kun vastaus on `200` ja siinä on
+`"paid": true`. Käsittele kaikki muut vastaukset maksamattomina ja anna asiakkaan
+yrittää uudelleen.
+
+<Warning>
+  Vaiheen 2 QR-koodikomponentti luo oman viitteensä selaimessa, joten
+  `verifyPayment` vastaa sen maksuille `reference not found` ja
+  rajapinta palauttaa `402`. Jos haluat vahvistaa QR-koodimaksuja, anna `encodeURL`-funktiolle ja
+  `watchReference`-funktiolle tilauksen `reference` palvelimeltasi ja lähetä sitten
+  allekirjoitus, jonka `watchReference` palauttaa.
+</Warning>
+
+## 5. Aja se omalla koneellasi
+
+Kansiossa `checkout/` on nyt viisi tiedostoa: `config.ts`, `pay.ts`,
+`verify-payment.ts`, `orders.ts` ja `server.ts`. Tämä skripti näyttelee molempia
+osapuolia: se käynnistää palvelimen portissa 3000, luo kauppalompakon ja sen USDC-tilin,
+luo tilauksen `order-1001` summalle 1 USDC, maksaa sen asiakkaana
+`payStore`-funktiolla ja lähettää allekirjoituksen vahvistusrajapintaan kahdesti. Tallenna se tiedostoksi
+`checkout/run.ts`:
+
+<RunExample />
+
+Skripti maksaa asiakkaana avaintiedostolla: joko `CUSTOMER_KEYPAIR`-muuttujassa
+nimetyllä tai Solana CLI:n oletuksella `~/.config/solana/id.json`. Jos sinulla
+ei vielä ole sellaista, tallenna tämä tiedostoksi `keygen.ts` kansioon `solana-payments`. Se
+kirjoittaa uuden avaintiedoston samassa muodossa ja tulostaa sen osoitteen:
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath = join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+Avaintiedosto on yksityinen avain. Pidä se poissa versionhallinnasta.
+
+Asiakas tarvitsee SOL-tokeneita maksuihin ja vähintään 1 USDC:n samalla USDC-mintillä, jota
+koodi käyttää. Valitse verkko:
+
+<Tabs>
+<Tab title="Local (Surfpool)">
+
+1. Asenna [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+   ja käynnistä paikallinen verkko, joka kopioi tilit devnetistä, jotta koodin käyttämä devnetin
+   USDC-mint on olemassa paikallisesti. Se jakaa SOL-tokeneita airdropina osoitteeseen
+   `~/.config/solana/id.json` käynnistyessään (luo avaintiedosto ensin):
+
+   ```bash Terminal
+   surfpool start --network devnet
+   ```
+
+2. Anna toisessa päätteessä kansiossa `solana-payments` asiakkaalle 10 testi-USDC:tä
+   Surfpoolin
+   [`surfnet_setTokenAccount`](/developers/docs/tools/surfpool/rpc/cheatcodes)
+   -cheatcodella. Korvaa `<customer address>` avaintiedostosi osoitteella:
+
+   ```bash Terminal
+   curl http://127.0.0.1:8899 -s -X POST -H "Content-Type: application/json" -d '
+     {"jsonrpc": "2.0", "id": 1, "method": "surfnet_setTokenAccount",
+      "params": ["<customer address>", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+                 {"amount": 10000000, "state": "initialized"},
+                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"]}'
+   ```
+
+3. Osoita koodi Surfpooliin:
+
+   ```bash Terminal
+   export RPC_URL=http://127.0.0.1:8899
+   export RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+   ```
+
+</Tab>
+<Tab title="Devnet">
+
+Jätä `RPC_URL` ja `RPC_SUBSCRIPTIONS_URL` asettamatta. Liitä asiakkaan
+osoite [Solana Faucetiin](https://faucet.solana.com/) saadaksesi devnetin SOL-tokeneita
+ja [Circlen faucetiin](https://faucet.circle.com/), jossa **Solana Devnet**
+on valittuna, saadaksesi devnetin USDC:tä.
+
+</Tab>
+</Tabs>
+
+Aja sitten skripti:
+
+```bash Terminal
+npx tsx checkout/run.ts
+```
+
+Odota skriptin alla näkyvää tulostetta, jossa ovat omat osoitteesi ja
+allekirjoituksesi: maksusta `200` ja `"paid": true`, sitten `402` ja
+`already used` samalle uudelleen lähetetylle allekirjoitukselle. Jokainen ajo luo uuden kauppa-
+lompakon, joten voit ajaa skriptin niin monta kertaa kuin asiakkaalla on USDC:tä.
+
+<Note>
+  Portti 3000 on käytössä? Aseta ajoa varten toinen, esimerkiksi
+  `PORT=3001 npx tsx checkout/run.ts`.
+</Note>
+
+### Aja testit sen sijaan
+
+Tämän sivun koodi ja sen testit sijaitsevat dokumentaatioarkistossa polussa
+`packages/docs-examples/paths/payments/checkout`. Testi käynnistää oman
+Surfpool-verkkonsa ja rahoittaa testiasiakkaan, joten et tarvitse Surfpool CLI:tä, avaimia,
+SOL-tokeneita tai USDC:tä. Se myös tarkistaa, että `verifyPayment` hylkää väärän summan, mintin,
+vastaanottajan tai viitteen:
+
+```bash Terminal
+git clone https://github.com/solana-foundation/solana-com.git
+cd solana-com
+corepack enable
+pnpm install
+pnpm --filter @workspace/docs-examples exec vitest run paths/payments/checkout
+```
+
+<Note>
+  Koko esimerkki on polussa
+  [`packages/docs-examples/paths/payments/checkout`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/payments/checkout).
+</Note>

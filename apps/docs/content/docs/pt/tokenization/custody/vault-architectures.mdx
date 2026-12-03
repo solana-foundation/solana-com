@@ -1,0 +1,146 @@
+---
+title: Arquiteturas de vault
+sidebarTitle: "Arquiteturas de vault"
+description:
+  Como o vault de um gestor de ativos mantém um token com acesso restrito, designs síncronos versus de solicitação e liquidação, e por que fundos precificados em um ponto de avaliação periódico precisam do design de solicitação e liquidação.
+type: conceptual
+prerequisites:
+  - /developers/docs/tokenization/custody/custody-integration
+related:
+  - /developers/docs/tokenization/nav-strikes
+  - /developers/docs/defi/dvp-program
+  - /developers/docs/tokenization/design/choosing-controls
+  - /developers/docs/tokenization/tutorials/vault
+"og:title": Vault Architectures for Tokenized Funds on Solana
+"twitter:title": Vault Architectures for Tokenized Funds on Solana
+---
+
+<Info>
+Um vault é um programa que mantém ativos e emite direitos sobre eles. A
+principal questão de design é se um depósito ou saque pode ser concluído na
+mesma transação. Se o preço do ativo é fixado periodicamente, e não de forma
+contínua, isso não é possível, e você precisa de um design de solicitação e
+liquidação (assíncrono).
+</Info>
+
+## Síncrono ou assíncrono
+
+**Um vault síncrono** liquida um depósito ou saque em uma única transação. O
+depositante envia ativos e recebe cotas imediatamente, com preço calculado a
+partir de um estado que o programa consegue ler naquele momento.
+
+Isso funciona quando o preço pode ser conhecido on-chain no momento da
+transação, como em um vault sobre ativos on-chain líquidos com um oráculo
+confiável. Não funciona quando um administrador fixa o preço off-chain, de
+forma periódica.
+
+**Um vault assíncrono** divide a operação em duas etapas. O participante envia
+uma _solicitação_; depois, em um ponto de avaliação, o operador a _liquida_ ao
+preço fixado. Entre as duas etapas, o participante detém um direito, não cotas.
+
+Isso corresponde à negociação de fundos existente: subscrições e resgates
+aceitos até um horário limite, precificados no próximo ponto de avaliação e
+liquidados depois. Veja
+[fixação de NAV](/developers/docs/tokenization/nav-strikes) para uma
+implementação completa desse padrão para fundos do mercado monetário, incluindo
+o padrão de autoridade delegada e os fluxos de subscrição e resgate.
+
+## O ciclo de vida de solicitação e liquidação
+
+Quatro etapas, cada uma com uma decisão associada.
+
+| Etapa       | O que acontece                                                                                                              | Decidir                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| **Solicitação** | Um participante compromete ativos (ou cotas, no caso de um resgate) e recebe um direito a ser liquidado no próximo ponto de avaliação | Em escrow ou apenas prometidos; o escrow reduz os modos de falha na liquidação               |
+| **Horário limite** | As solicitações feitas após um determinado momento passam para a avaliação seguinte                                                            | Como ele é aplicado; um horário limite off-chain não impede solicitações on-chain             |
+| **Fixação**  | A avaliação é determinada e publicada                                                                                 | Quem a publica e sob quais restrições; ela define o preço de liquidação de todas as solicitações |
+| **Liquidação**  | As solicitações são executadas ao preço fixado; as cotas são emitidas ou queimadas e os ativos são movimentados                                         | Rejeitar e devolver, manter pendente ou liquidar para um estado restrito                   |
+
+Uma solicitação pode falhar por falta de liquidez para resgate ou porque um
+participante foi removido da allowlist antes da liquidação. Defina o
+comportamento para que uma falha não deixe os ativos retidos.
+
+## Uma implementação de referência
+
+A Solana Foundation publica o
+[Vault Standard Suite](https://github.com/solana-foundation/vault), um
+programa Anchor de código aberto que implementa o design de solicitação e
+liquidação descrito acima. Uma autoridade do vault liquida as solicitações em
+fila depois que uma avaliação é publicada; cotas e ativos não se movem de forma
+atômica no momento da solicitação.
+
+Os módulos de extensão são opcionais: filas de subscrição e resgate, fluxos
+pausáveis, taxas e tamanhos mínimos de subscrição e resgate. O emissor fornece
+a mint das cotas em vez de o programa criá-la, e o programa foi projetado para
+funcionar em conjunto com o Token-2022 e as listas de controle de acesso do
+sRFC-37, de modo que possa manter um token com acesso restrito.
+
+O programa rejeita uma mint de ativo cuja taxa de transferência seja diferente
+de zero na epoch atual, verificada na criação do vault e no depósito, mas não
+rejeita um delegado permanente, uma autoridade de fechamento da mint ou uma
+autoridade de congelamento, que os
+[tutoriais de emissão](/developers/docs/tokenization/tutorials/issuing) habilitam.
+Avalie esses itens em relação às premissas do vault.
+
+<Warning>
+**Implementação de referência**
+
+Em outubro de 2026, o repositório descreve o programa como uma implementação de
+referência, sem auditoria para uso na mainnet e implantada apenas na devnet. Ele
+publica uma revisão e um arquivo de status de auditoria com o escopo e o commit
+revisado. Trate-o como uma referência para ler e adaptar, e faça uma revisão
+independente antes de implantar qualquer coisa derivada dele.
+</Warning>
+
+## Interação com os controles do token
+
+Um vault sobre um token com acesso restrito está sujeito a essa restrição como
+qualquer outro detentor:
+
+- **Sob uma restrição de allowlist, o endereço proprietário do vault deve estar na allowlist.**
+  É um endereço que detém o token; a restrição não isenta programas.
+  Inclua o endereço proprietário do vault na allowlist como parte da implantação.
+- **O congelamento por padrão também se aplica ao vault.** Sua conta é criada
+  congelada e precisa ser descongelada conforme a restrição antes de poder
+  receber qualquer coisa.
+- **Uma pausa interrompe o vault.** Se você pausar o token, as solicitações em
+  andamento não poderão ser liquidadas.
+- **O delegado permanente pode retirar ativos da conta do vault.** A
+  contabilidade do vault precisa levar isso em conta.
+- **Os tokens de cota também podem ter acesso restrito.** Se as cotas do fundo
+  forem, elas próprias, um token restrito, a conta de cotas do participante
+  precisa do mesmo tratamento que a conta de ativos do vault, e ambas as
+  restrições precisam ser atendidas para que uma subscrição seja concluída.
+  Veja [como escolher os controles do token](/developers/docs/tokenization/design/choosing-controls).
+
+## Liquidação contra dinheiro
+
+Uma subscrição é uma troca de dinheiro por cotas e um resgate é o inverso,
+portanto ambos são liquidados como entrega contra pagamento, que é atômica
+quando as duas pontas se movem em uma única transação; veja
+[como escolher a ponta em dinheiro](/developers/docs/defi/cash-leg).
+
+Em um vault de solicitação e liquidação, a solicitação e a liquidação são
+transações separadas, de modo que a atomicidade se aplica apenas à ponta da
+liquidação. Entre a solicitação e a liquidação, os ativos comprometidos do
+participante e a obrigação do fundo de liquidar constituem uma posição em
+aberto.
+
+## Questões operacionais em aberto
+
+- Qual é o procedimento de recuperação se a liquidação falhar no meio de um lote?
+- Como a posição do vault é conciliada com o registro oficial? Veja
+  [responsabilidades do agente de transferência](/developers/docs/tokenization/custody/transfer-agent-responsibilities).
+
+## Relacionado
+
+- [Preparar um vault para um token com acesso restrito](/developers/docs/tokenization/tutorials/vault):
+  inclua na allowlist e verifique as contas do vault
+- [Vault Standard Suite](https://github.com/solana-foundation/vault): o programa de vault de
+  solicitação e liquidação de código aberto da Foundation; apenas devnet, sem
+  auditoria para a mainnet
+- [Fixação de NAV](/developers/docs/tokenization/nav-strikes): uma
+  implementação completa do padrão de solicitação e liquidação para um fundo
+  precificado periodicamente
+- [Programa DvP](/developers/docs/defi/dvp-program): liquidação das duas pontas por meio de
+  escrow pertencente ao programa

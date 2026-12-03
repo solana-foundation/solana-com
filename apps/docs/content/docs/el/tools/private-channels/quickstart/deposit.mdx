@@ -1,0 +1,130 @@
+---
+title: Κατάθεση tokens
+description:
+  Κατάθεση SPL tokens σε ένα instance escrow των Private Channels στο devnet
+---
+
+## Επισκόπηση
+
+Η εντολή `Deposit` μεταφέρει SPL tokens από τον associated token account ενός χρήστη
+στον associated token account του escrow. Μόλις κατατεθούν, τα tokens είναι
+διαθέσιμα για offchain μεταφορές μέσω του gateway. Η προαιρετική παράμετρος `recipient`
+επιτρέπει στον καταθέτη να πιστώσει το υπόλοιπο καναλιού ενός άλλου χρήστη.
+
+## Προαπαιτούμενα
+
+- Ολοκληρωμένη εγκατάσταση και δημιουργία client
+- Ένα πορτοφόλι devnet με SOL (για τα τέλη συναλλαγών) και το SPL token που θέλετε
+  να καταθέσετε
+- Ένα ενεργό instance των Private Channels με το mint σας στη λίστα επιτρεπόμενων (allowlist)
+
+## Κώδικας
+
+<Note>
+  Το `payerSigner` πρέπει να είναι `TransactionSendingSigner`, όπως ένας signer πορτοφολιού από
+  το `@solana/kit-plugin-wallet`. Με έναν απλό `KeyPairSigner`, η
+  `assertIsTransactionMessageWithSingleSendingSigner` εμφανίζει το σφάλμα `No TransactionSendingSigner was identified` και δεν αποστέλλεται τίποτα. Για scripts με keypair, αντικαταστήστε τις δύο τελευταίες κλήσεις με `signTransactionMessageWithSigners`
+  μαζί με `sendAndConfirmTransactionFactory`, ή χρησιμοποιήστε `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## Επαλήθευση
+
+Αφού επιβεβαιωθεί η συναλλαγή σας στο devnet, ο indexer εντοπίζει το συμβάν κατάθεσης
+μέσω Yellowstone gRPC και ο operator κόβει (mint) το αντίστοιχο υπόλοιπο στο
+κανάλι. Πριν από την πίστωση εφαρμόζεται μια καθυστέρηση ασφαλείας για την οριστικοποίηση (finality), οπότε **περιμένετε ~15
+δευτερόλεπτα** μέχρι να είναι διαθέσιμο το υπόλοιπο του καναλιού.
+
+Ελέγξτε το υπόλοιπό σας μέσω του gateway (όχι μέσω του devnet RPC) για επιβεβαίωση:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+Ένα μη μηδενικό υπόλοιπο επιβεβαιώνει ότι η κατάθεση καταγράφηκε από τον indexer και πιστώθηκε. Αν το υπόλοιπο
+είναι μηδέν μετά από 30 δευτερόλεπτα, ελέγξτε ότι τα `indexer-solana` και `operator-solana` εκτελούνται
+(`make docker-devnet-logs`).
+
+## Επόμενα βήματα
+
+**[Αποστολή μεταφοράς](/developers/docs/tools/private-channels/quickstart/transfer)** - στείλτε
+την πρώτη σας offchain μεταφορά

@@ -1,0 +1,337 @@
+---
+title: Chiamare il Token Program tramite CPI
+description:
+  "Invoca il Token Program da un programma onchain con una Cross Program Invocation (CPI): trasferisci, conia e brucia token, firma con un'autorità PDA ed esegui più istruzioni token in batch in un'unica CPI."
+type: tutorial
+related:
+  - /developers/docs/core/cpi
+  - /developers/docs/tokens/basics/transfer-tokens
+  - /developers/docs/tokens/advanced/withdraw-excess-lamports
+  - /developers/docs/tokens/advanced/unwrap-lamports
+---
+
+I programmi onchain spostano i token emettendo una
+[cross-program invocation (CPI)](/developers/docs/core/cpi) verso il Token Program. Il tuo
+programma costruisce un'istruzione del Token Program, fornisce gli account necessari e
+chiama `invoke` (oppure `invoke_signed` quando un program-derived address
+firma). Il Token Program esegue quindi quell'istruzione con i privilegi che il tuo
+programma gli concede.
+
+Questa pagina tratta l'aspetto di questo flusso specifico dei token. Per il meccanismo
+delle CPI in sé (come funzionano `invoke` e `invoke_signed`, come si propagano i
+privilegi di firmatario e di scrittura e il
+[modello di costo per CPI](/developers/docs/core/cpi/cpi-cost-model)) consulta
+[cross-program invocation](/developers/docs/core/cpi).
+
+## Pattern comuni
+
+La maggior parte delle CPI sui token segue la stessa struttura: costruisci l'istruzione, passa i token
+account e un'autorità, quindi invoca. L'esempio seguente trasferisce token con
+`TransferChecked`, che verifica il mint e i decimali durante il
+trasferimento.
+
+Per compilare l'esempio Anchor in un progetto creato con `anchor init`, aggiungi
+`anchor-spl` dalla cartella del programma (`programs/<program-name>`):
+
+```bash Terminal
+cargo add anchor-spl
+```
+
+Aggiungi poi `anchor-spl/idl-build` alla feature `idl-build` nel file
+`Cargo.toml` del programma. Senza di esso, `anchor build` fallisce con `Building IDL failed`:
+
+```toml Cargo.toml
+[features]
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+```
+
+Dopo aver incollato l'esempio in `src/lib.rs`, esegui `anchor keys sync` per scrivere
+l'indirizzo del tuo programma in `declare_id!`. `anchor build` compila anche i
+test che `anchor init` ha creato per il programma template in
+`programs/<program-name>/tests`, quindi eliminali oppure riscrivili per questo
+programma. Se `anchor build` si interrompe con `Platform tools v1.52 is incompatible with
+SBPFv3` (Anchor 1.1 con una Solana CLI recente), consulta la soluzione alternativa in
+[Crea il tuo primo programma](/developers/docs/programs/build-first-program).
+
+Gli esempi Pinocchio in questa pagina usano `pinocchio` 0.12 e `pinocchio-token`
+0.8:
+
+```bash Terminal
+cargo add pinocchio@0.12 pinocchio-token@0.8
+```
+
+<CodeGroup>
+
+```rust Anchor
+use anchor_lang::prelude::*;
+use anchor_spl::token_interface::{transfer_checked, Mint, TokenAccount, TokenInterface, TransferChecked};
+
+declare_id!("YOUR_PROGRAM_ID");
+
+#[program]
+pub mod token_cpi {
+    use super::*;
+
+    pub fn transfer(ctx: Context<TokenTransfer>, amount: u64) -> Result<()> {
+        let cpi_accounts = TransferChecked {
+            from: ctx.accounts.source.to_account_info(),
+            mint: ctx.accounts.mint.to_account_info(),
+            to: ctx.accounts.destination.to_account_info(),
+            authority: ctx.accounts.authority.to_account_info(),
+        };
+        let cpi_ctx = CpiContext::new(
+            ctx.accounts.token_program.key(),
+            cpi_accounts,
+        );
+
+        transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct TokenTransfer<'info> {
+    #[account(mut)]
+    pub source: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(mut)]
+    pub destination: InterfaceAccount<'info, TokenAccount>,
+    pub authority: Signer<'info>,
+    pub token_program: Interface<'info, TokenInterface>,
+}
+```
+
+```rust title="Native (Pinocchio)"
+use pinocchio::{account::AccountView, error::ProgramError, ProgramResult};
+use pinocchio_token::instructions::TransferChecked;
+
+/// Account layout:
+///   [0] source      (writable) — source token account
+///   [1] mint                   — token mint
+///   [2] destination (writable) — destination token account
+///   [3] authority   (signer)   — owner or delegate of the source account
+///   [4] token_program          — SPL Token program
+pub fn process(accounts: &[AccountView], data: &[u8]) -> ProgramResult {
+    if accounts.len() < 5 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    if data.len() < 9 {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+
+    let amount = u64::from_le_bytes(data[0..8].try_into().unwrap());
+    let decimals = data[8];
+
+    let source = &accounts[0];
+    let mint = &accounts[1];
+    let destination = &accounts[2];
+    let authority = &accounts[3];
+
+    TransferChecked::new(source, mint, destination, authority, amount, decimals).invoke()?;
+
+    Ok(())
+}
+```
+
+</CodeGroup>
+
+Il mint, il burn e la chiusura degli account seguono lo stesso pattern con un'istruzione
+diversa: `MintTo`, `Burn` e `CloseAccount` nel modulo
+[`anchor_spl::token`](https://docs.rs/anchor-spl/latest/anchor_spl/token/index.html)
+di Anchor, oppure i builder corrispondenti in
+[`pinocchio-token`](https://crates.io/crates/pinocchio-token). Per programmi completi
+e eseguibili che effettuano CPI verso il Token Program sia in Anchor sia in Rust
+nativo, consulta gli [esempi di Token Program](/developers/docs/programs/examples#tokens), in
+particolare l'esempio "Transfer Tokens".
+
+<Security title="Check the token program and the accounts it acts on">
+
+- Verifica che il token program account sia `spl_token::ID` oppure
+  `spl_token_2022::ID` prima di invocarlo e che corrisponda al proprietario
+  dei token account e del mint che passi. In Anchor, usa
+  `Interface<'info, TokenInterface>` con `InterfaceAccount`.
+- Usa `TransferChecked`, non `Transfer`. Verifica il mint e i decimali
+  e il Token Extensions Program lo richiede per i mint con alcune
+  estensioni.
+- Controlla che il mint e il proprietario del token account di destinazione siano quelli
+  che ti aspetti. Un trasferimento di token verso l'account sbagliato va a buon fine.
+- Dopo la CPI, ricarica i token account prima di leggerne i saldi
+  (vedi [Ricaricare lo stato dopo una CPI](/developers/docs/core/cpi/cpi-cost-model)).
+
+</Security>
+
+## Firmare con un'autorità PDA
+
+Quando l'autorità di un token account è un
+[program-derived address](/developers/docs/core/pda) di proprietà del tuo programma, il programma
+firma la CPI da solo con `invoke_signed`, passando i seed della PDA come seed
+di firma. In Anchor, usa `CpiContext::new_with_signer` con i seed al posto
+di `CpiContext::new`. Per il resto l'istruzione è identica agli esempi
+precedenti. Consulta [CPI con firmatari PDA](/developers/docs/core/cpi/cpi-with-pda) per il funzionamento
+completo.
+
+## Batching
+
+L'istruzione `Batch` esegue più istruzioni del Token Program all'interno di una
+singola invocazione del programma. Poiché ogni CPI comporta un costo di calcolo fisso,
+eseguire più operazioni sui token in un'unica CPI batch consuma meno
+[compute unit](/developers/docs/core/fees/compute-budget) rispetto a emettere una CPI separata per ogni
+operazione: consulta il [modello di costo delle CPI](/developers/docs/core/cpi/cpi-cost-model) per capire come
+i costi per CPI si sommano.
+
+Un minore utilizzo di calcolo ti permette di richiedere un limite di compute unit più basso, il che riduce
+la [priority fee](/developers/docs/core/fees) totale a un dato prezzo per
+compute unit. Questo conta soprattutto per i programmi che eseguono molte operazioni sui token in una
+singola istruzione. Usi comuni includono la distribuzione di un trasferimento a molti
+destinatari o l'esecuzione di un flusso token in più passaggi (ad esempio sync, trasferimento e
+chiusura) in un'unica CPI.
+
+<Info>
+
+`Batch` accetta come figli solo istruzioni del Token Program e un batch
+non può contenere un altro batch. Per le operazioni che spostano token (come
+trasferimenti, mint e burn), il programma verifica che gli account interessati
+siano di proprietà del Token Program prima di eseguirle.
+
+</Info>
+
+### Riferimenti al codice sorgente
+
+| Elemento            | Descrizione                                | Sorgente                                                                                               |
+| --------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `Batch`         | L'istruzione Batch (discriminatore 255). | [Sorgente](https://github.com/solana-program/token/blob/main/pinocchio/interface/src/instruction.rs)   |
+| `process_batch` | Logica del processore di Batch.                     | [Sorgente](https://github.com/solana-program/token/blob/main/pinocchio/program/src/processor/batch.rs) |
+
+### Chiamare Batch tramite CPI
+
+Il crate [`pinocchio-token`](https://crates.io/crates/pinocchio-token) espone
+un builder `Batch` in `pinocchio_token::instructions::Batch`. Prepari
+ogni istruzione figlia nei buffer del batch e poi emetti un'unica
+CPI con `invoke_unchecked`. L'esempio seguente usa `pinocchio-token` 0.8.
+
+Un `Batch` si appoggia a tre buffer forniti dal chiamante: uno per le
+instruction data serializzate, uno per gli account meta delle istruzioni di ciascun figlio e uno per
+le account view passate alla CPI. Costruiscili come slice `MaybeUninit`,
+passali a `Batch::new`, aggiungi i figli, quindi invoca:
+
+```rust title="Batch two transfers in one CPI"
+use core::mem::MaybeUninit;
+use pinocchio::{account::AccountView, error::ProgramError, ProgramResult};
+use pinocchio_token::instructions::{Batch, IntoBatch, Transfer};
+
+/// Process SwapBatch.
+///
+/// Performs two transfers in a single batch CPI instead of two separate
+/// `invoke()` calls.
+///
+/// Data layout:
+///   [0..8]  amount_a_to_b (u64 LE)
+///   [8..16] amount_b_to_a (u64 LE)
+///
+/// Account layout:
+///   [0] source_a    (writable) — token account A
+///   [1] source_b    (writable) — token account B
+///   [2] authority_a (signer)   — authority for account A
+///   [3] authority_b (signer)   — authority for account B
+///   [4] token_program          — SPL Token program
+pub fn process(accounts: &[AccountView], data: &[u8]) -> ProgramResult {
+    if data.len() < 16 {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+    if accounts.len() < 5 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+
+    let amount_a_to_b = u64::from_le_bytes(data[0..8].try_into().unwrap());
+    let amount_b_to_a = u64::from_le_bytes(data[8..16].try_into().unwrap());
+
+    let source_a = &accounts[0];
+    let source_b = &accounts[1];
+    let authority_a = &accounts[2];
+    let authority_b = &accounts[3];
+
+    // Two child transfers, each with 3 accounts and 9 bytes of data
+    // (1-byte discriminator + 8-byte amount).
+    const NUM_CHILDREN: usize = 2;
+    const CHILD_ACCOUNTS: usize = 3;
+    const CHILD_DATA_LEN: usize = 9;
+
+    // Data buffer: 1-byte batch discriminator + per child (2-byte header + data).
+    const DATA_LEN: usize = 1 + NUM_CHILDREN * (2 + CHILD_DATA_LEN);
+    // Account buffers: total accounts across all children.
+    const ACCOUNTS_LEN: usize = NUM_CHILDREN * CHILD_ACCOUNTS;
+
+    let mut data_buf = [MaybeUninit::uninit(); DATA_LEN];
+    let mut ix_accounts_buf = [const { MaybeUninit::uninit() }; ACCOUNTS_LEN];
+    let mut accounts_buf = [MaybeUninit::uninit(); ACCOUNTS_LEN];
+
+    let mut batch = Batch::new(&mut data_buf, &mut ix_accounts_buf, &mut accounts_buf)?;
+
+    Transfer::new(source_a, source_b, authority_a, amount_a_to_b).into_batch(&mut batch)?;
+    Transfer::new(source_b, source_a, authority_b, amount_b_to_a).into_batch(&mut batch)?;
+
+    // SAFETY: `into_batch` checked that the accounts weren't borrowed, and
+    // nothing borrows their data or lamports before the batch is invoked.
+    unsafe { batch.invoke_unchecked() }?;
+
+    Ok(())
+}
+```
+
+`Batch::new` scrive il discriminatore del batch nel primo byte del buffer dei dati
+e restituisce un `Batch` che tiene traccia di quanto di ciascun buffer è stato
+utilizzato. Ogni builder di istruzioni del Token Program (come `Transfer`,
+`TransferChecked`, `MintTo` e `Burn`) implementa il
+trait `IntoBatch`, quindi `into_batch` aggiunge al batch i dati, gli
+account meta e le account view di quell'istruzione. La chiamata a `invoke_unchecked`
+emette il batch assemblato come un'unica CPI verso il Token Program.
+
+A partire da `pinocchio-token` 0.8, i metodi di invocazione del batch sono `unsafe`. `into_batch`
+verifica che gli account di un figlio non siano in prestito quando lo aggiungi, ma nulla
+lo verifica di nuovo quando il batch viene invocato. Tra l'aggiunta del primo figlio e
+l'invocazione del batch, non prendere in prestito i dati o i lamports di alcun account del
+batch; altrimenti la CPI può modificarli mentre un riferimento è ancora attivo.
+Le versioni 0.6 e 0.7 hanno invece metodi batch `invoke` e `invoke_signed`
+sicuri.
+
+I buffer delimitano la capacità del batch. Dimensiona il buffer dei dati a
+`1 + Σ(2 + child_data_len)` byte (il discriminatore, più un header di 2 byte e
+i dati serializzati di ciascun figlio) e ogni buffer degli account al numero totale
+di account di tutti i figli. Se un figlio non ci sta, `into_batch`
+restituisce `ProgramError::InvalidArgument`. Per riferimento,
+`Batch::MAX_DATA_LEN` è 10 KiB e `Batch::MAX_ACCOUNTS_LEN` è pari al
+numero massimo di account per CPI del runtime.
+
+Per i batch la cui dimensione è nota solo a runtime, abilita la feature `alloc`
+del crate e usa `BatchState::new(accounts_len, data_len)` per allocare i
+buffer sull'heap, quindi chiama `as_batch` per ottenere un `Batch`.
+
+Quando l'autorità di un'istruzione figlia è una PDA di proprietà del tuo programma, firma la
+CPI con `invoke_signed_unchecked` invece di `invoke_unchecked`, passando i
+seed della PDA come voci `Signer`.
+
+### Layout delle instruction data
+
+Un batch codifica i suoi figli uno dopo l'altro dietro il discriminatore `255`.
+Tutti gli account vengono passati in modo piatto, in ordine, e suddivisi tramite `num_accounts` per ciascun
+figlio. Il builder produce esattamente questo wire format:
+
+```text title="Batch Wire Format"
+[255]                    // Batch discriminator
+// For each child instruction, in order:
+//   [num_accounts: u8]  // accounts this instruction consumes
+//   [data_len: u8]      // length of this instruction's data
+//   [data: u8; data_len]// the instruction data (begins with its own discriminator)
+```
+
+<Warning>
+
+La capacità di un batch è delimitata dai buffer passati a `Batch::new`: il
+buffer dei dati deve contenere il discriminatore più l'header e i dati di ogni figlio e
+i buffer degli account devono contenere gli account di ogni figlio. Dimensionali per il batch
+più grande che costruisci, oppure usa `BatchState` (con la feature `alloc`) per dimensionarli
+a runtime. La CPI combinata è comunque soggetta ai limiti di account e
+dimensione della transazione, quindi per fan-out molto grandi usa le Address Lookup Table per includere più
+account.
+
+</Warning>

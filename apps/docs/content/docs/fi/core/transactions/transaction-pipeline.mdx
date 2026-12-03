@@ -1,0 +1,307 @@
+---
+title: Transaktioputki
+sidebarTitle: "Transaktioputki"
+description:
+  Miten Solana-transaktiot käsitellään lähetyksestä commitiin, mukaan lukien koko 8-vaiheinen validointiputki, transaktion tietojen lukeminen verkosta ja yleiset validointivirheet.
+type: reference
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+---
+
+<Info>
+  **Yhteenveto**
+
+  Transaktiot käyvät läpi 8 vaihetta: vastaanotto, sigverify, sanitointi,
+  budjetti- ja ikätarkistukset, kulujen maksajan validointi, tilien lataus,
+  instruktioiden suoritus ja commit.
+</Info>
+
+## Transaktioiden käsittelyputki
+
+Kun transaktio saapuu validator-solmulle, se käy läpi sarjan validointi- ja
+suoritusvaiheita. Seuraavassa kuvataan koko putki vastaanotosta commitiin
+lähdetiedostoviitteineen [agave](https://github.com/anza-xyz/agave/tree/v3.1.8) validator-asiakasohjelmaan.
+
+### 1. Vastaanotto ja deserialisointi
+
+Validator-solmu vastaanottaa transaktion tavut UDP/QUIC-protokollan kautta.
+Raakatavujen on mahduttava yhteen pakettiin (`PACKET_DATA_SIZE` = 1 232
+tavua). Tavut deserialisoidaan `VersionedTransaction`-olioksi, joka sisältää
+allekirjoitustaulukon ja `VersionedMessage`-viestin (joko legacy- tai
+v0-muotoinen).
+
+[v1-formaatti](/developers/docs/core/transactions/versioned-transactions#v1-format) nostaa rajan
+4 096 tavuun. QUIC ei rajoita stream-kokoa, joten v1-transaktio, joka ylittää
+MTU:n, jaetaan vastaanotossa useisiin QUIC-kehyksiin sen sijaan, että se
+hylättäisiin.
+
+### 2. Allekirjoitusten varmennus (sigverify)
+
+Allekirjoitukset varmennetaan
+[sigverify-vaiheessa](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)
+ennen kuin transaktio siirtyy banking-vaiheeseen. Jokaisen indeksin `i`
+allekirjoituksen kohdalla varmentaja tarkistaa Ed25519(`signatures[i]`,
+`account_keys[i]`, `message_bytes`). Jos jokin allekirjoitus on virheellinen,
+paketti hylätään.
+
+Varmennus on rinnakkaistettu: validator-solmu jakaa pakettierät osiin, joiden
+koko on [`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
+(128), ja käsittelee ne rinnakkain.
+
+### 3. Sanitointi
+
+Deserialisoitu transaktio sanitoidaan, jolloin syntyy
+`SanitizedTransaction` (tai
+[`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31)).
+Sanitointi validoi rakenteelliset invariantit:
+
+- Allekirjoitusten määrä vastaa otsakkeen arvoa `num_required_signatures`
+- Kaikki instruktioiden `program_id_index`- ja `account_indices`-arvot ovat rajojen sisällä
+- Kulujen maksaja (tilin indeksi 0) on kirjoitettava allekirjoittaja
+
+`RuntimeTransaction`-kääre välimuistittaa esilasketut metatiedot
+[`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44)-rakenteesta:
+viestin tiivisteen, äänestystransaktion lipun, precompile-allekirjoitusten
+määrät (Ed25519/secp256k1/secp256r1), compute budget -instruktioiden tiedot ja
+instruction data -kenttien kokonaispituuden.
+
+### 4. Compute budgetin, iän ja tilavälimuistin tarkistus
+
+Metodi
+[`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69)
+suorittaa jokaiselle transaktiolle useita tarkistuksia:
+
+**Compute budget**: Transaktion compute budget -instruktiot jäsennetään ja
+validoidaan ensin. Kulutiedot lasketaan budjettirajoista ja
+priorisointimaksusta. Jos compute budget on virheellinen tai ristiriitainen,
+transaktio epäonnistuu compute budgetin jäsennysvirheeseen, kuten
+`DuplicateInstruction`, `InstructionError(..., InvalidInstructionData)` tai
+`InvalidLoadedAccountsDataSizeLimit`.
+
+[v1-transaktioissa](/developers/docs/core/transactions/versioned-transactions#v1-format)
+ei ole jäsennettäviä compute budget -instruktioita: rajat ja prioriteettimaksu
+tulevat viestin konfiguraatiosta, ja viestin mahdolliset ComputeBudget-instruktiot
+jätetään konfiguroinnissa huomiotta. Asettamatta jätetyt konfiguraatiokentät saavat
+oletusarvon nolla, mikä tulee esiin myöhemmin [tilien latauksessa](#6-load-accounts).
+
+**Blockhashin ikä**: Transaktion `recent_blockhash` haetaan
+[`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33)-jonosta.
+Jos tiiviste löytyy ja sen ikä on enintään `MAX_PROCESSING_AGE` (150 slot),
+transaktio etenee. Jos tiivistettä ei löydy, validator-solmu tarkistaa, onko
+voimassa kelvollinen [durable nonce](/developers/docs/core/transactions/durable-nonces).
+
+**Tilavälimuisti**: Transaktion viestin tiiviste tarkistetaan tilavälimuistista.
+Jos se löytyy, transaktio hylätään virheellä `AlreadyProcessed`.
+
+### 5. Noncen ja kulujen maksajan validointi
+
+SVM:n metodi
+[`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620)
+hoitaa kaksi validointia:
+
+**Noncen validointi** (tarvittaessa): Nonce-transaktioissa validator-solmu
+lataa nonce-tilin ja varmistaa, että:
+
+- Tilin omistaa System Program
+- Se jäsentyy muotoon `State::Initialized`
+- Tallennettu durable nonce vastaa transaktion `recent_blockhash`-arvoa
+- Noncea voidaan edistää (sen nykyinen durable nonce eroaa seuraavasta
+  durable noncesta, eli noncea ei ole jo käytetty nykyisessä lohkossa)
+- Noncen authority on allekirjoittanut transaktion
+
+Jos nonce on kelvollinen, se edistetään seuraavaan durable nonce -arvoon. Katso
+[`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729).
+
+**Kulujen maksajan validointi**: Kulujen maksajan tili (aina indeksi 0) ladataan
+ja
+[`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)
+tarkistaa sen:
+
+- Tilin on oltava olemassa (lamports > 0), muuten `AccountNotFound`
+- Tilin on oltava system-tili tai nonce-tili, muuten
+  `InvalidAccountForFee`
+- Lamport-määrän on katettava `min_balance + total_fee`, jossa `min_balance` on 0
+  system-tileille tai `rent.minimum_balance(NonceState::size())` nonce-tileille;
+  muuten `InsufficientFundsForFee`
+- Kulun vähentämisen jälkeen tili ei voi siirtyä rent-exempt-tilasta
+  rent-paying-tilaan: sen on pysyttävä rent-exempt-tilassa tai sen lamport-saldon
+  on oltava 0; muuten `InsufficientFundsForRent`
+
+Kulu vähennetään kulujen maksajalta tässä vaiheessa. Tilannekuva kulun jälkeisestä
+kulujen maksajasta (ja edistetystä noncesta, jos sovellettavissa) tallennetaan
+`RollbackAccounts`-rakenteeseen, joka sisältää tilit, jotka commitoidaan, vaikka
+suoritus epäonnistuisi.
+
+### 6. Tilien lataus
+
+[`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)
+lataa kaikki transaktion viittaamat tilit.
+[`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)
+kääri ulkoisen tilivaraston ja ylläpitää eräkohtaista välimuistia, jotta saman
+erän aiempien transaktioiden muokkaamat tilit näkyvät myöhemmille
+transaktioille.
+
+Jokaisen muun tilin kuin kulujen maksajan kohdalla loader:
+
+1. Hakee tilin välimuistista tai accounts-db:stä
+2. Päivittää rent-exempt-tilan tarvittaessa
+3. Kerryttää tilin datan koon kohti rajaa
+   [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (oletus 64 MiB). Jokaisesta tilistä aiheutuu perusrasite
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   (64 tavua) lisättynä sen datan pituudella
+
+Jokaisen transaktion instruktioiden kutsuman ohjelman kohdalla loader varmistaa,
+että program account on olemassa ja että sen omistaa kelvollinen loader
+(`NativeLoader` tai jokin `PROGRAM_OWNERS`-arvoista). Virheelliset ohjelmat
+johtavat virheeseen `ProgramAccountNotFound` tai `InvalidProgramForExecution`.
+
+LoaderV3-ohjelmat (upgradeable) lataavat implisiittisesti myös niihin liittyvän
+programdata account -tilin, joka lasketaan myös ladatun datan kokorajaan.
+
+<Warning>
+  **v1-transaktioissa tämän rajan oletus on nolla**
+
+  64 MiB:n oletus koskee legacy- ja v0-transaktioita. [v1-formaatissa](/developers/docs/core/transactions/versioned-transactions#v1-format)
+  ladattujen tilien datakoon raja luetaan viestin konfiguraatiosta, ja
+  asettamatta jätetty kenttä saa oletusarvon **0 tavua** eikä anteliasta
+  oletusarvoa. Tyhjällä konfiguraatiolla varustettu v1-transaktio epäonnistuu
+  siksi tässä vaiheessa virheeseen `MaxLoadedAccountsDataSizeExceeded` —
+  pyydetty budjetti on liian pieni ensimmäiselle ladatulle tilille, joten
+  epäonnistuminen tapahtuu ennen kuin yhtään instruktiota suoritetaan, ja
+  virheilmoitus ei mainitse v1:tä eikä konfiguraatiota. Aseta compute unit
+  -raja ja ladattujen tilien datakoon raja aina eksplisiittisesti, kun rakennat
+  v1-transaktioita.
+</Warning>
+
+Jos tilien lataus epäonnistuu, mutta kulujen maksaja on validoitu onnistuneesti,
+transaktiosta tulee
+[`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152)
+-tulos: kulu peritään edelleen, mutta instruktioita ei suoriteta.
+
+### 7. Instruktioiden suoritus
+
+[`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)
+luo `TransactionContext`-kontekstin kaikilla ladatuilla tileillä ja kutsuu
+funktiota
+[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs).
+Instruktiot suoritetaan peräkkäin siinä järjestyksessä, jossa ne esiintyvät
+viestissä. Jokainen instruktion kutsu luo `InvokeContext`-kontekstin ja kutsuu
+kohdeohjelmaa.
+
+#### Instruktioiden käsittelyn yksityiskohdat
+
+Runtimen
+[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
+-funktio käy läpi jokaisen instruktion ja kutsuu kohdeohjelmaa:
+
+1. Jokaiselle instruktiolle runtime kutsuu
+   [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)
+   -funktiota, joka rakentaa
+   [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519)
+   -kontekstin. Tämä konteksti sisältää viitteet instruktion tileihin (ratkaistu
+   käännetyistä indekseistä), instruction data ja program account -indeksin.
+2. Runtime tarkistaa, onko ohjelma
+   [precompile](/developers/docs/core/programs/precompiles) (Ed25519, Secp256k1,
+   Secp256r1). Precompilet varmennetaan suoraan ilman BPF VM:n kutsumista.
+3. Kaikkien muiden ohjelmien kohdalla runtime kutsuu
+   [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477)
+   -funktiota, joka lataa ohjelman välimuistista ja suorittaa sen BPF-virtuaalikoneessa.
+4. Instruktion päätyttyä runtime
+   [varmistaa](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398),
+   että kaikkien instruktion tilien yhteenlaskettu lamport-saldo ei ole muuttunut
+   (`UnbalancedInstruction`-tarkistus).
+5. Jos jokin instruktio epäonnistuu, koko transaktio perutaan. Välitilan muutoksia
+   ei commitoida.
+
+Jokainen instruktio kasvattaa instruktiojälkeä (trace). Jälki sisältää sekä
+top-level-instruktiot että niiden kutsumat [CPI:t](/developers/docs/core/cpi). Jäljen kokonaispituus
+(top-level-instruktiot sekä kaikki sisäkkäiset CPI:t) ei saa ylittää arvoa 64
+(`MAX_INSTRUCTION_TRACE_LENGTH`). Rajan ylittäminen palauttaa virheen
+`InstructionError::MaxInstructionTraceLengthExceeded`.
+
+Suorituksen jälkeen runtime varmistaa, että:
+
+- Kaikkien tilien lamport-määrien summa ei ole muuttunut
+- Mikään tili ei ole siirtynyt rent-exempt-tilasta rent-paying-tilaan
+
+### 8. Commit tai palautus (rollback)
+
+Jos suoritus onnistuu, `TransactionContext`-kontekstin muokatut tilat kirjoitetaan
+takaisin `AccountLoader`-komponentin eräkohtaiseen välimuistiin. Jos suoritus
+epäonnistuu, takaisin kirjoitetaan vain `RollbackAccounts` (kulujen maksaja
+vähennetyllä kululla ja edistetty nonce). Kulu peritään silti, mutta kaikki muut
+tilien muutokset hylätään.
+
+### Putken yhteenveto
+
+```
+Receive packet (UDP/QUIC)
+  --> Deserialize into VersionedTransaction
+  --> Sigverify (parallel Ed25519 verification)
+  --> Sanitize (structural validation, metadata extraction)
+  --> Parse compute budget, calculate fees
+  --> Check blockhash age (or verify nonce account)
+  --> Check status cache (dedup)
+  --> Validate nonce authority and advanceability (if nonce transaction)
+  --> Validate fee payer (load, check balance, deduct fee)
+  --> Load all accounts (with data size limits)
+  --> Load programs (verify loaders)
+  --> Execute instructions sequentially
+  --> Verify post-conditions (lamport balance, rent state)
+  --> Commit account changes (or rollback on failure)
+```
+
+## Transaktiovirheiden viite
+
+Seuraavassa taulukossa luetellaan kaikki
+[`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15)
+-variantit ja putken vaihe, jossa ne esiintyvät:
+
+| Virhe                                                                                                                                   | Vaihe                  | Syy                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | Ajoitus             | Tili on jo toisen saman erän transaktion lukitsema                                                                        |
+| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | Ajoitus             | Pubkey esiintyy kahdesti transaktion `account_keys`-kentässä                                                                                |
+| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | Kulujen maksajan validointi   | Kulujen maksajan tiliä ei ole olemassa                                                                                                          |
+| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | Tilien lataus        | Kutsuttua ohjelmaa ei ole olemassa                                                                                                         |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Kulujen maksajan validointi   | Kulujen maksaja ei pysty kattamaan kulua (nonce-tilillä kulu sekä sen rent-exempt-vähimmäismäärä)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Kulujen maksajan validointi   | Kulujen maksaja ei ole system- tai nonce-tili                                                                                                |
+| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Tilavälimuisti           | Transaktio on jo käsitelty                                                                                                         |
+| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | Ikätarkistus              | Blockhash ei ole jonossa eikä ole kelvollinen nonce                                                                                              |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Suoritus              | Instruktion käsittelyssä tapahtui virhe (sisältää instruktion indeksin ja tarkan `InstructionError`-virheen)                            |
+| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | Tilien lataus        | Loaderin kutsuketju on liian syvä                                                                                                             |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Sanitointi               | Transaktiosta peritään kulu, mutta siinä ei ole allekirjoitusta                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Sanitointi               | Transaktio sisältää virheellisen tiliviitteen                                                                                         |
+| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Ed25519-allekirjoitus ei täsmää (paketti hylätään)                                                                                   |
+| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | Tilien lataus        | Ohjelman omistaja ei ole kelvollinen loader                                                                                                    |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Sanitointi               | Transaktion tilien offsetien sanitointi epäonnistui                                                                                 |
+| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | Ajoitus             | Transaktiot ovat tällä hetkellä pois käytöstä klusterin huollon vuoksi                                                                            |
+| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | Suoritus              | Transaktion käsittely jätti tilille avoimen lainatun viitteen                                                             |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Ajoitus             | Transaktio ylittäisi lohkon enimmäiskustannusrajan                                                                                             |
+| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | Sanitointi               | Transaktion versiota ei tueta                                                                                                        |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Tilien lataus        | Transaktio lataa kirjoitettavan tilin, johon ei voi kirjoittaa                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Ajoitus             | Transaktio ylittäisi tilin enimmäiskustannusrajan lohkossa                                                                          |
+| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | Ajoitus             | Transaktio ylittäisi tilidatan rajan lohkossa                                                                              |
+| [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | Ajoitus             | Transaktio lukitsi liian monta tiliä                                                                                                      |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Tilien lataus        | Address lookup table -tiliä ei ole olemassa                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Tilien lataus        | Address lookup tablen omistaa väärä ohjelma                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Tilien lataus        | Address lookup table sisältää virheellistä dataa                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Tilien lataus        | Address table lookup käyttää virheellistä indeksiä                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Suorituksen jälkeinen tarkistus   | Tili siirtyi rent-exempt-tilasta rent-paying-tilaan                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Ajoitus             | Transaktio ylittäisi äänestyksen enimmäiskustannusrajan                                                                                              |
+| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | Ajoitus             | Transaktio ylittäisi tilidatan kokonaisrajan                                                                                         |
+| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | Compute budgetin jäsennys | Sama compute budget -instruktion variantti esiintyy useita kertoja samassa transaktiossa                                                                      |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Suorituksen jälkeinen tarkistus   | Tili päätyisi rent-paying-tilaan (yli 0, mutta alle rent-exempt-vähimmäismääränsä) joko 0 lamportin tilasta tai rent-exempt-tilasta, esimerkiksi uusi tili, jolle on siirretty liian vähän lamport-määrää. Tarkistetaan myös kulujen maksajalle, kun kulu vähennetään |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Tilien lataus        | Ladattu data yhteensä ylittää transaktion ladattujen tilien datakoon rajan (oletus 64 MiB; v1:ssä 0, ellei sitä aseteta viestin konfiguraatiossa) |
+| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | Compute budgetin jäsennys | `SetLoadedAccountsDataSizeLimit` on asetettu arvoon 0                                                                                                 |
+| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | Sanitointi               | Transaktio erosi ennen ominaisuuden aktivointia ja sen jälkeen, ja se on sanitoitava uudelleen                                                             |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Tilien lataus        | Ohjelman suoritus on tilapäisesti rajoitettu viitatulla tilillä                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Suorituksen jälkeinen tarkistus   | Lamport-saldo yhteensä ennen transaktiota ei vastaa saldoa sen jälkeen                                                             |
+| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | Tilien lataus        | Ohjelmavälimuistin osumien enimmäisraja saavutettu                                                                                                               |
+| [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | Commit                 | Commit peruttiin sisäisesti                                                                                                               |

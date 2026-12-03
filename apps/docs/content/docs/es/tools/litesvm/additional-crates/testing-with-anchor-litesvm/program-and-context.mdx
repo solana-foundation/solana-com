@@ -1,0 +1,519 @@
+---
+title: Program y Context
+description:
+  Configuración de entornos de prueba y construcción de instrucciones con AnchorContext y Program
+---
+
+## Generación de tipos de cliente con declare_program!
+
+Anchor 1.0 introduce `declare_program!`, que lee el IDL de tu programa en tiempo
+de compilación y genera módulos `client::accounts::*` y `client::args::*` con
+seguridad de tipos. Esta es la forma recomendada de construir instrucciones en
+las pruebas.
+
+```rust
+// At the top of your test file, generate client modules from the IDL
+use anchor_lang::prelude::*;
+
+anchor_lang::declare_program!(my_program);
+
+// Now use the generated types:
+// my_program::ID (the program ID from the IDL)
+// my_program::client::accounts::Initialize { ... }
+// my_program::client::args::Initialize { ... }
+// my_program::accounts::MyAccount (for account deserialization)
+// my_program::events::MyEvent (for event parsing)
+```
+
+<Info>
+  Ejecuta `anchor build` y luego copia `target/idl/my_program.json` a
+  `idls/my_program.json`. `declare_program!` lee `idls/<name>.json` en tiempo
+  de compilación desde el directorio `idls` más cercano, ya sea en el directorio
+  del crate o en sus directorios superiores. El nombre de la macro debe coincidir
+  con el nombre del archivo IDL (el nombre en snake_case de tu programa).
+  `anchor_lang` debe estar en el ámbito donde llamas a la macro, así que añade
+  `use anchor_lang::prelude::*;` encima. Consulta el
+  [Inicio rápido](/developers/docs/tools/litesvm/additional-crates/testing-with-anchor-litesvm#project-setup)
+  para saber dónde colocar las pruebas y el IDL.
+</Info>
+
+<Warning>
+  Estos ejemplos necesitan una compilación SBPF v0 de tu programa. `anchor-litesvm` 0.4
+  usa LiteSVM 0.11, que no puede cargar programas SBPF v3, por lo que `build_with_program`
+  entra en pánico con `Failed to add program: Instruction(InvalidAccountData)`. Con
+  Anchor 1.2 y posteriores, compila con `anchor build --arch v0` y ejecuta
+  `anchor test --skip-build`. Para Anchor 1.1.x, consulta el
+  [Inicio rápido](/developers/docs/tools/litesvm/additional-crates/testing-with-anchor-litesvm#installation).
+</Warning>
+
+## Configuración del entorno de prueba
+
+El builder `AnchorLiteSVM` ofrece una API fluida para configurar tu entorno de
+prueba.
+
+### Configuración básica
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::AnchorLiteSVM;
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_basic_setup() {
+    // declare_program! provides the program ID from the IDL
+    let ctx = AnchorLiteSVM::new()
+        .deploy_program(
+            my_program::ID,
+            include_bytes!("../../../target/deploy/my_program.so"),
+        )
+        .build();
+
+    println!("Program deployed: {}", ctx.program().id());
+}
+```
+
+### Atajo para un solo programa
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::AnchorLiteSVM;
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_single_program() {
+    // Convenience method for single-program setups
+    let ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+}
+```
+
+### Varios programas
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::AnchorLiteSVM;
+
+anchor_lang::declare_program!(program_a);
+anchor_lang::declare_program!(program_b);
+
+#[test]
+fn test_multiple_programs() {
+    // Deploy multiple programs — first one becomes the primary (ctx.program_id)
+    let ctx = AnchorLiteSVM::build_with_programs(&[
+        (program_a::ID, include_bytes!("../../../target/deploy/program_a.so") as &[u8]),
+        (program_b::ID, include_bytes!("../../../target/deploy/program_b.so") as &[u8]),
+    ]);
+
+    // Primary program is program_a
+    assert_eq!(ctx.program().id(), program_a::ID);
+}
+```
+
+### Pagador personalizado
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Keypair, Signer};
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_custom_payer() {
+    let custom_payer = Keypair::new();
+
+    let ctx = AnchorLiteSVM::new()
+        .with_payer(custom_payer)
+        .deploy_program(
+            my_program::ID,
+            include_bytes!("../../../target/deploy/my_program.so"),
+        )
+        .build();
+
+    println!("Payer: {}", ctx.payer().pubkey());
+}
+```
+
+<Info>
+  Si no especificas un pagador, `AnchorLiteSVM` crea y financia uno
+  automáticamente por ti.
+</Info>
+
+## El AnchorContext
+
+`AnchorContext` es la interfaz principal para interactuar con tu entorno de
+prueba.
+
+### Propiedades principales
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Signer};
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_context_properties() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    // ctx.svm — direct access to the underlying LiteSVM instance (public field)
+    let balance = ctx.svm.get_balance(&ctx.payer().pubkey());
+
+    // ctx.payer() — the payer keypair
+    let payer = ctx.payer();
+    println!("Payer pubkey: {}", payer.pubkey());
+
+    // ctx.program() — Program instance for instruction building
+    let program = ctx.program();
+    println!("Program ID: {}", program.id());
+
+    // ctx.latest_blockhash()
+    let blockhash = ctx.latest_blockhash();
+}
+```
+
+### Creación de cuentas con fondos
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Keypair, Signer, TestHelpers};
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_create_accounts() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    // Option 1: via AnchorContext (returns Result<Keypair>)
+    let user = ctx.create_funded_account(10_000_000_000).unwrap();
+
+    // Option 2: via ctx.svm with TestHelpers (same result)
+    let user2 = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    // Airdrop to an existing address
+    let another_user = Keypair::new();
+    ctx.airdrop(&another_user.pubkey(), 5_000_000_000).unwrap();
+}
+```
+
+### Comprobación de la existencia de una cuenta
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, TestHelpers};
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_account_exists() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    let some_pda = ctx.svm.get_pda(&[b"vault"], &my_program::ID);
+
+    if ctx.account_exists(&some_pda) {
+        println!("Account exists!");
+    } else {
+        println!("Account not found");
+    }
+}
+```
+
+## Construcción de instrucciones con Program
+
+La estructura `Program` ofrece una API fluida para construir instrucciones que
+replica anchor-client. Usa los tipos generados por `declare_program!` para
+garantizar la seguridad de tipos.
+
+### Construcción básica de instrucciones
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_lang::system_program;
+use anchor_litesvm::{AnchorLiteSVM, Signer, TestHelpers};
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_build_instruction() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+    let seed: u64 = 42;
+    let user_pda = ctx.svm.get_pda(
+        &[b"user", user.pubkey().as_ref(), &seed.to_le_bytes()],
+        &my_program::ID,
+    );
+
+    // Build instruction using types generated by declare_program!
+    let ix = ctx.program()
+        .accounts(my_program::client::accounts::Initialize {
+            user: user.pubkey(),
+            user_account: user_pda,
+            system_program: system_program::ID,
+        })
+        .args(my_program::client::args::Initialize {
+            seed,
+            name: "test".to_string(),
+        })
+        .instruction()
+        .unwrap();
+
+    println!("Instruction built successfully!");
+}
+```
+
+<Info>
+  El método `.accounts()` acepta cualquier tipo que implemente `ToAccountMetas`,
+  lo cual hacen automáticamente todas las estructuras de cuentas de Anchor. Del mismo modo, `.args()`
+  acepta cualquier tipo que implemente `InstructionData`.
+</Info>
+
+### Ejecución de instrucciones
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_lang::system_program;
+use anchor_litesvm::{AnchorLiteSVM, Signer, TestHelpers};
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_execute_instruction() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+    let seed: u64 = 42;
+    let user_pda = ctx.svm.get_pda(
+        &[b"user", user.pubkey().as_ref(), &seed.to_le_bytes()],
+        &my_program::ID,
+    );
+
+    let ix = ctx.program()
+        .accounts(my_program::client::accounts::Initialize {
+            user: user.pubkey(),
+            user_account: user_pda,
+            system_program: system_program::ID,
+        })
+        .args(my_program::client::args::Initialize { seed, name: "test".to_string() })
+        .instruction()
+        .unwrap();
+
+    // Execute — returns TransactionResult
+    ctx.execute_instruction(ix, &[&user])
+        .unwrap()
+        .assert_success();
+}
+```
+
+### Ejecución de varias instrucciones
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Signer, TestHelpers};
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_execute_multiple_instructions() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    let ix1 = ctx.program()
+        .accounts(my_program::client::accounts::Initialize { /* ... */ })
+        .args(my_program::client::args::Initialize { seed: 42, name: "first".to_string() })
+        .instruction()
+        .unwrap();
+
+    let ix2 = ctx.program()
+        .accounts(my_program::client::accounts::Update { /* ... */ })
+        .args(my_program::client::args::Update { name: "second".to_string() })
+        .instruction()
+        .unwrap();
+
+    // Execute multiple instructions in one transaction
+    ctx.execute_instructions(vec![ix1, ix2], &[&user])
+        .unwrap()
+        .assert_success();
+}
+```
+
+### Uso de send_and_confirm_transaction
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Signer, TestHelpers};
+use solana_sdk::transaction::Transaction;
+
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_send_transaction() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    let ix = ctx.program()
+        .accounts(/* ... */)
+        .args(/* ... */)
+        .instruction()
+        .unwrap();
+
+    // Build transaction manually if needed
+    let tx = Transaction::new_signed_with_payer(
+        &[ix],
+        Some(&ctx.payer().pubkey()),
+        &[ctx.payer(), &user],
+        ctx.latest_blockhash(),
+    );
+
+    // Note: takes &Transaction (reference)
+    ctx.send_and_confirm_transaction(&tx).unwrap();
+}
+```
+
+## Ejemplo completo
+
+Este es un ejemplo completo que usa el patrón de escrow con `declare_program!`,
+para un programa de escrow como el de
+[anchor-escrow-with-litesvm](https://github.com/brimigs/anchor-escrow-with-litesvm).
+También usa los crates de Associated Token Account y SPL Token, así que añádelos
+primero (desde `programs/anchor_escrow`):
+
+```bash
+cargo add --dev spl-associated-token-account@8 litesvm-token@0.11
+```
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_lang::system_program;
+use anchor_litesvm::{AnchorLiteSVM, AssertionHelpers, Signer, TestHelpers};
+use litesvm_token::spl_token;
+use spl_associated_token_account::get_associated_token_address;
+
+anchor_lang::declare_program!(anchor_escrow);
+
+#[test]
+fn test_make_and_take() {
+    // 1. One-line setup
+    let program_id = anchor_escrow::ID;
+
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        program_id,
+        include_bytes!("../../../target/deploy/anchor_escrow.so"),
+    );
+
+    // 2. Create test accounts using TestHelpers on ctx.svm
+    let maker = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+    let taker = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    // 3. Create token mints and funded ATAs
+    let mint_a = ctx.svm.create_token_mint(&maker, 9).unwrap();
+    let mint_b = ctx.svm.create_token_mint(&maker, 9).unwrap();
+
+    let maker_ata_a = ctx.svm
+        .create_associated_token_account(&mint_a.pubkey(), &maker)
+        .unwrap();
+    ctx.svm.mint_to(&mint_a.pubkey(), &maker_ata_a, &maker, 1_000_000_000).unwrap();
+
+    let taker_ata_b = ctx.svm
+        .create_associated_token_account(&mint_b.pubkey(), &taker)
+        .unwrap();
+    ctx.svm.mint_to(&mint_b.pubkey(), &taker_ata_b, &maker, 500_000_000).unwrap();
+
+    // 4. Derive PDAs
+    let seed: u64 = 42;
+    let escrow_pda = ctx.svm.get_pda(
+        &[b"escrow", maker.pubkey().as_ref(), &seed.to_le_bytes()],
+        &program_id,
+    );
+    let vault = get_associated_token_address(&escrow_pda, &mint_a.pubkey());
+
+    // 5. Build and execute Make instruction using generated client types
+    let make_ix = ctx.program()
+        .accounts(anchor_escrow::client::accounts::Make {
+            maker: maker.pubkey(),
+            escrow: escrow_pda,
+            mint_a: mint_a.pubkey(),
+            mint_b: mint_b.pubkey(),
+            maker_ata_a,
+            vault,
+            associated_token_program: spl_associated_token_account::id(),
+            token_program: spl_token::id(),
+            system_program: system_program::ID,
+        })
+        .args(anchor_escrow::client::args::Make {
+            seed,
+            receive: 500_000_000,
+            amount: 1_000_000_000,
+        })
+        .instruction()
+        .unwrap();
+
+    ctx.execute_instruction(make_ix, &[&maker])
+        .unwrap()
+        .assert_success();
+
+    // 6. Assert state using AssertionHelpers on ctx.svm
+    assert!(ctx.account_exists(&escrow_pda));
+    ctx.svm.assert_token_balance(&vault, 1_000_000_000);
+    ctx.svm.assert_token_balance(&maker_ata_a, 0);
+
+    // 7. Execute Take
+    let taker_ata_a = get_associated_token_address(&taker.pubkey(), &mint_a.pubkey());
+    let maker_ata_b = get_associated_token_address(&maker.pubkey(), &mint_b.pubkey());
+
+    let take_ix = ctx.program()
+        .accounts(anchor_escrow::client::accounts::Take {
+            taker: taker.pubkey(),
+            maker: maker.pubkey(),
+            escrow: escrow_pda,
+            mint_a: mint_a.pubkey(),
+            mint_b: mint_b.pubkey(),
+            vault,
+            taker_ata_a,
+            taker_ata_b,
+            maker_ata_b,
+            associated_token_program: spl_associated_token_account::id(),
+            token_program: spl_token::id(),
+            system_program: system_program::ID,
+        })
+        .args(anchor_escrow::client::args::Take {})
+        .instruction()
+        .unwrap();
+
+    ctx.execute_instruction(take_ix, &[&taker])
+        .unwrap()
+        .assert_success();
+
+    // 8. Final assertions
+    ctx.svm.assert_account_closed(&escrow_pda);
+    ctx.svm.assert_account_closed(&vault);
+    ctx.svm.assert_token_balance(&taker_ata_a, 1_000_000_000);
+    ctx.svm.assert_token_balance(&maker_ata_b, 500_000_000);
+}
+```

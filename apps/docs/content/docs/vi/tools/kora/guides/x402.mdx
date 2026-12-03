@@ -1,0 +1,238 @@
+---
+title: Tích hợp x402 với Kora
+description:
+  Dùng Kora làm trình ký Solana và bên trả phí giao dịch có thực thi chính sách, đứng sau một facilitator x402 V2.
+---
+
+Kora có thể cung cấp lớp ký Solana, chính sách giao dịch và tài trợ phí
+phía sau một [facilitator x402 V2](/developers/docs/tools/x402-facilitator). Facilitator
+triển khai HTTP API của x402; Kora xác thực, ký và gửi các giao dịch
+thanh toán mà nó chấp nhận.
+
+Hướng dẫn này khởi chạy facilitator Kora tham chiếu trên Solana Devnet. Đây là
+môi trường phát triển để kiểm thử tích hợp, không phải bản triển khai
+production.
+
+## Kiến trúc
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 với Kora</p>
+
+Bốn vai trò ứng dụng vẫn được tách biệt:
+
+- **Client** chọn một yêu cầu thanh toán và ký ủy quyền thanh toán.
+- **Resource server** định giá một route và chỉ cung cấp tài nguyên sau khi xác minh
+  và thanh toán thành công.
+- **Facilitator** cung cấp các endpoint `/supported`, `/verify` và `/settle` của
+  x402.
+- **Kora** chỉ ký những giao dịch được chính sách của nó cho phép và có thể tài trợ
+  phí mạng Solana cho các giao dịch đó.
+
+Kora không thay thế giao thức x402. Nó là ranh giới ký và chính sách
+được triển khai facilitator này sử dụng.
+
+## Khởi chạy facilitator tham chiếu
+
+Bạn cần có Git, Node.js với pnpm (các script của bản demo gọi pnpm) và CLI `kora`
+([hướng dẫn cài đặt](/developers/docs/tools/kora/getting-started/installation)). Hãy clone
+bản phát hành Kora ổn định mới nhất và vào thư mục demo x402:
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+`pnpm run setup` tạo một keypair trình ký Kora (`KORA_SIGNER_ADDRESS` và
+`KORA_SIGNER_PRIVATE_KEY`) và một keypair người thanh toán (`PAYER_ADDRESS` và
+`PAYER_PRIVATE_KEY`), rồi thêm chúng vào `.env`. Tệp `kora/signers.toml` của bản demo
+đọc khóa bí mật của trình ký từ `KORA_PRIVATE_KEY`, vì vậy hãy thêm biến đó vào `.env`
+với cùng giá trị như `KORA_SIGNER_PRIVATE_KEY`:
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+Nạp Devnet SOL vào địa chỉ trình ký Kora từ
+[Solana Faucet](https://faucet.solana.com) để nó có thể tài trợ phí giao dịch.
+
+<Danger>
+  **Hãy dùng trình ký Devnet dùng một lần**
+
+Bản demo tải trình ký Kora từ một biến môi trường. Không đặt khóa ký
+production vào bản demo này và không commit tệp `.env`.
+
+</Danger>
+
+Khởi chạy Kora và facilitator trong các terminal riêng biệt:
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **Lưu ý:** Bản demo x402 không có `docker-compose.yml` ở `v2.0.5`. Quy trình
+> một lệnh `docker compose up --build` chỉ có trên `main` và trên tag
+> tiền phát hành `v2.2.0-beta.8`.
+
+Khi cả hai máy chủ đang chạy, hãy kiểm tra các khả năng mà facilitator công bố từ một terminal khác:
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+Phản hồi sẽ công bố x402 phiên bản `2`, scheme `exact` và định danh
+mạng CAIP-2 của Devnet:
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+Kora lắng nghe ở cổng `8080` và facilitator ở cổng `3000`, trên tất cả các giao
+diện mạng; các lệnh trong trang này truy cập chúng qua `127.0.0.1`. Trình
+ký Kora trả phí bằng Devnet SOL thật, vì vậy hãy chặn cả hai cổng này bằng tường lửa với các
+máy khác trong khi bản demo chạy. Dừng từng tiến trình bằng `Ctrl+C`.
+
+## Kết nối một resource server
+
+Cấu hình resource server x402 để dùng facilitator cục bộ và địa chỉ công khai của trình ký
+Kora làm người nhận:
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+Sau đó làm theo [x402 trên Solana](/developers/docs/payments/agentic-payments/x402) để thêm
+middleware x402 V2 vào một route Express. Một yêu cầu chưa thanh toán sẽ nhận
+`PAYMENT-REQUIRED`, yêu cầu thử lại mang theo `PAYMENT-SIGNATURE`, và phản hồi
+thành công mang theo `PAYMENT-RESPONSE`.
+
+Đừng sao chép các ví dụ dùng `X-PAYMENT`, `X-PAYMENT-RESPONSE` hoặc tên mạng
+`solana-devnet`. Những trường đó thuộc về x402 V1.
+
+Kho mã Kora cũng bao gồm một API được bảo vệ và một client hỗ trợ thanh toán trong
+cùng thư mục `examples/x402/demo`. Hãy dùng các ứng dụng đó khi bạn cần
+chạy thử toàn bộ quy trình cục bộ.
+
+## Cấu hình chính sách Kora
+
+Tệp `kora/kora.toml` tham chiếu được cố ý thiết lập ở phạm vi hẹp. Chính sách xác thực của nó
+kiểm soát:
+
+- những chương trình Solana nào được trình ký cho phép;
+- những mint token SPL nào có thể được sử dụng;
+- số lamports được tài trợ tối đa và số lượng chữ ký;
+- những thao tác nào của bên trả phí bị cấm; và
+- những extension Token-2022 nào bị từ chối.
+
+> **Cảnh báo:** Ở `v2.0.5`, tệp `kora/kora.toml` của bản demo liệt kê các extension
+> Token-2022 bị chặn trong `[validation.token2022]`. Kora 2.0.5 chỉ đọc
+> `[validation.token_2022]` và âm thầm bỏ qua tên còn lại, nên bản demo
+> không chặn extension nào. Hãy đổi tên section thành `[validation.token_2022]` trước khi
+> bạn dựa vào nó, và kiểm tra `validation_config.token_2022` trong phản hồi
+> `getConfig`. Xem
+> [Chặn Extension Token-2022](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking).
+
+Bản demo chỉ bật các phương thức Kora RPC mà facilitator của nó cần:
+`signTransaction`, `signAndSendTransaction`, `getBlockhash`, `getPayerSigner`
+và `getConfig`.
+
+Hãy coi chính sách là ranh giới bảo mật cho khóa của bên trả phí. Đối với một dịch vụ
+production:
+
+1. Chỉ đưa vào danh sách cho phép các chương trình, mint token và dạng giao dịch mà scheme x402
+   của bạn tạo ra.
+2. Từ chối các lệnh chuyển tiền, thay đổi quyền hạn, đóng tài khoản và các instruction khác
+   có thể chuyển giá trị ra khỏi trình ký Kora.
+3. Đặt giới hạn giao dịch và mức sử dụng để hạn chế thiệt hại từ một
+   thông tin xác thực facilitator bị xâm phạm.
+4. Dùng một backend trình ký được quản lý thay vì khóa riêng tư lưu trong biến môi trường.
+
+## Bảo mật kết nối giữa facilitator và Kora
+
+Bản demo bật xác thực khóa API của Kora. Facilitator gửi giá trị của
+`KORA_API_KEY`, giá trị này phải khớp với `[kora.auth].api_key` trong `kora.toml`.
+
+Đối với production, hãy đồng thời:
+
+- giữ Kora trong mạng riêng và kết thúc TLS tại một ranh giới đáng tin cậy;
+- lưu thông tin xác thực API trong trình quản lý bí mật và xoay vòng chúng;
+- cân nhắc xác thực yêu cầu HMAC của Kora để chống giả mạo và replay;
+- tách riêng khóa của bên trả phí và khóa của bên nhận thanh toán khi mô hình kế toán của bạn
+  yêu cầu; và
+- đặt cảnh báo cho các lần chính sách từ chối, lỗi thanh toán, mức tiêu thụ phí và số dư
+  của trình ký.
+
+## Tăng cường bảo mật cho việc thanh toán
+
+Kora xác thực giao dịch Solana, nhưng facilitator và resource server
+vẫn chịu trách nhiệm về tính đúng đắn của giao thức x402. Trước khi cung cấp tài nguyên, hãy thực thi:
+
+- phiên bản x402, scheme, mạng, tài sản, số tiền và người nhận đã chọn;
+- thời hạn ủy quyền và bố cục instruction Solana chính xác;
+- cơ chế chống replay nguyên tử và thanh toán idempotent;
+- xác nhận ở mức commitment mà sản phẩm yêu cầu; và
+- ánh xạ bền vững giữa giao dịch mua, kết quả thanh toán và việc cung cấp tài nguyên.
+
+Đừng trả nội dung trả phí chỉ vì Kora đã chấp nhận một giao dịch để
+ký. Chỉ cung cấp sau khi facilitator trả về kết quả thanh toán
+thành công.
+
+## Tài nguyên liên quan
+
+- [Kho mã Kora và bản demo x402](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Cấu hình vận hành Kora](/developers/docs/tools/kora/operators/configuration)
+- [Các backend trình ký của Kora](/developers/docs/tools/kora/operators/signers)
+- [Kiểm toán bảo mật Kora](/developers/docs/tools/kora/security-audits)
+- [Đặc tả x402 V2](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [Tổng quan về thanh toán agentic](/developers/docs/payments/agentic-payments)

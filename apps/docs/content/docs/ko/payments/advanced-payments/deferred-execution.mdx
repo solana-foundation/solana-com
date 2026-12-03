@@ -1,0 +1,745 @@
+---
+title: 지연 실행
+sidebarTitle: "지연 실행"
+description:
+  지금 트랜잭션에 서명하고 나중에 실행하세요. 승인 워크플로, 트레저리 운영, 안전한 서명을 지원합니다
+---
+
+모든 Solana 트랜잭션에는 최근 블록해시가 포함됩니다. 이는 트랜잭션이 "지금" 생성되었음을 증명하는
+최근 네트워크 상태에 대한 참조입니다. 네트워크는 블록해시가 150블록(200ms slot 기준 약 30초)보다
+오래된 트랜잭션을 거부하여 리플레이 공격과 오래된 트랜잭션 제출을 방지합니다. 이 방식은 실시간 결제에는
+완벽하게 작동합니다. 하지만 서명과 제출 사이에 시간 간격이 필요한 워크플로에서는 문제가 됩니다. 예를 들면 다음과 같습니다.
+
+| 시나리오                   | 표준 트랜잭션이 실패하는 이유                                            |
+| -------------------------- | ------------------------------------------------------------------------- |
+| **트레저리 운영**    | 도쿄의 CFO가 서명하고 뉴욕의 컨트롤러가 승인하는 경우, 30초로는 부족합니다    |
+| **컴플라이언스 워크플로**   | 실행 전에 법무/컴플라이언스 검토가 필요한 트랜잭션                |
+| **콜드 스토리지 서명**   | 에어갭 머신에서는 서명된 트랜잭션을 수동으로 옮겨야 합니다        |
+| **배치 준비**      | 급여 또는 지급 건을 업무 시간에 준비하고 야간에 실행 |
+| **멀티시그 조율** | 여러 시간대에 걸쳐 있는 다수의 승인자                                      |
+| **예약 결제**     | 미래의 특정 날짜에 실행되도록 결제를 예약                         |
+
+전통 금융에서 서명된 수표는 30초 만에 만료되지 않습니다. 일부 온체인 작업도 마찬가지여야 합니다.
+**Durable nonce**는 최근 블록해시를 저장된 영구 값으로 대체하여 이 문제를 해결합니다. 이 값은 사용할 때만
+갱신되므로, 제출할 준비가 될 때까지 트랜잭션이 유효한 상태로 유지됩니다.
+
+## 작동 방식
+
+최근 블록해시(약 150블록 동안 유효) 대신 **nonce account**를 사용합니다. nonce account는 블록해시 대신
+사용할 수 있는 _고유한_ 값을 저장하는 특수한 계정입니다. 이 nonce를 사용하는 각 트랜잭션은 첫 번째
+인스트럭션으로 nonce를 "advance(갱신)"해야 합니다. 각 nonce 값은 하나의 트랜잭션에만 사용할 수 있습니다.
+
+```mermaid
+flowchart LR
+    D1[Sign] --> D2[Store] --> D3[Submit]
+    D3 -. "✓ No time limit" .-> D4[Success]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="f4ea42c74587">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/f4ea42c74587-light.svg" alt="Durable Nonce" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/f4ea42c74587.svg" alt="Durable Nonce" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/f4ea42c74587-sm-light.svg" alt="Durable Nonce" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/f4ea42c74587-sm.svg" alt="Durable Nonce" />
+</div>
+
+<p className="sol-caption">Durable Nonce</p>
+
+```mermaid
+flowchart LR
+    S1[Sign] --> S2[Submit]
+    S2 -. "⏱️ ~30 sec limit" .-> S3[Expires]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="b1438071620c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/b1438071620c-light.svg" alt="Standard Blockhash" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/b1438071620c.svg" alt="Standard Blockhash" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/b1438071620c-sm-light.svg" alt="Standard Blockhash" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/b1438071620c-sm.svg" alt="Standard Blockhash" />
+</div>
+
+<p className="sol-caption">표준 블록해시</p>
+
+<Info>
+  nonce account는 rent 면제를 위해 약 0.001 SOL이 필요합니다(2026년 11월 기준 mainnet과 devnet의 요율로
+  80바이트에 대해 1,056,640 lamport이며, 로컬 validator는 더 많이 청구할 수 있습니다). nonce account 하나당
+  한 번에 하나의 대기 중인 트랜잭션만 처리할 수 있습니다. 병렬 워크플로가 필요하면 nonce account를
+  여러 개 생성하세요.
+</Info>
+
+### Nonce Account 생성
+
+nonce account를 생성하려면 하나의 트랜잭션에 두 개의 인스트럭션이 필요합니다.
+
+1. System Program의 `getCreateAccountInstruction`을 사용하여 **계정을 생성**합니다
+2. `getInitializeNonceAccountInstruction`을 사용하여 **nonce로 초기화**합니다
+
+<Steps codePanel>
+  <Step title="Keypair 생성">
+    nonce account 주소로 사용할 새 keypair를 생성하고, 필요한 공간과 rent를 계산합니다.
+
+    ```ts title="Create Nonce Account"
+    const nonceKeypair = await generateKeyPairSigner();
+    const nonceSpace = BigInt(getNonceSize());
+    const nonceRent = await rpc
+      .getMinimumBalanceForRentExemption(nonceSpace)
+      .send();
+    ```
+  </Step>
+
+  <Step title="계정 생성 인스트럭션">
+    rent 면제에 충분한 lamport를 담아 System Program이 소유하는 계정을 생성합니다.
+
+    ```ts title="Create Nonce Account" focus={7-13}
+    const nonceKeypair = await generateKeyPairSigner();
+    const nonceSpace = BigInt(getNonceSize());
+    const nonceRent = await rpc
+      .getMinimumBalanceForRentExemption(nonceSpace)
+      .send();
+
+    const createNonceAccountIx = getCreateAccountInstruction({
+      payer: sender,
+      newAccount: nonceKeypair,
+      lamports: nonceRent,
+      space: nonceSpace,
+      programAddress: SYSTEM_PROGRAM_ADDRESS
+    });
+    ```
+  </Step>
+
+  <Step title="Nonce 초기화 인스트럭션">
+    계정을 nonce account로 초기화하고, 이를 갱신할 수 있는 authority를 설정합니다.
+
+    ```ts title="Create Nonce Account" focus={15-18}
+    const nonceKeypair = await generateKeyPairSigner();
+    const nonceSpace = BigInt(getNonceSize());
+    const nonceRent = await rpc
+      .getMinimumBalanceForRentExemption(nonceSpace)
+      .send();
+
+    const createNonceAccountIx = getCreateAccountInstruction({
+      payer: sender,
+      newAccount: nonceKeypair,
+      lamports: nonceRent,
+      space: nonceSpace,
+      programAddress: SYSTEM_PROGRAM_ADDRESS
+    });
+
+    const initNonceIx = getInitializeNonceAccountInstruction({
+      nonceAccount: nonceKeypair.address,
+      nonceAuthority: sender.address
+    });
+    ```
+  </Step>
+
+  <Step title="트랜잭션 빌드">
+    두 인스트럭션을 모두 포함하는 트랜잭션을 빌드합니다.
+
+    ```ts title="Create Nonce Account" focus={20-26}
+    const nonceKeypair = await generateKeyPairSigner();
+    const nonceSpace = BigInt(getNonceSize());
+    const nonceRent = await rpc
+      .getMinimumBalanceForRentExemption(nonceSpace)
+      .send();
+
+    const createNonceAccountIx = getCreateAccountInstruction({
+      payer: sender,
+      newAccount: nonceKeypair,
+      lamports: nonceRent,
+      space: nonceSpace,
+      programAddress: SYSTEM_PROGRAM_ADDRESS
+    });
+
+    const initNonceIx = getInitializeNonceAccountInstruction({
+      nonceAccount: nonceKeypair.address,
+      nonceAuthority: sender.address
+    });
+
+    const { value: blockhash } = await rpc.getLatestBlockhash().send();
+    const createNonceTx = pipe(
+      createTransactionMessage({ version: 0 }),
+      (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+      (tx) => setTransactionMessageLifetimeUsingBlockhash(blockhash, tx),
+      (tx) =>
+        appendTransactionMessageInstructions(
+          [createNonceAccountIx, initNonceIx],
+          tx
+        )
+    );
+    ```
+  </Step>
+
+  <Step title="서명 및 전송">
+    트랜잭션에 서명하고 전송하여 nonce account를 생성하고 초기화합니다.
+
+    ```ts title="Create Nonce Account" focus={32-37}
+    const nonceKeypair = await generateKeyPairSigner();
+    const nonceSpace = BigInt(getNonceSize());
+    const nonceRent = await rpc
+      .getMinimumBalanceForRentExemption(nonceSpace)
+      .send();
+
+    const createNonceAccountIx = getCreateAccountInstruction({
+      payer: sender,
+      newAccount: nonceKeypair,
+      lamports: nonceRent,
+      space: nonceSpace,
+      programAddress: SYSTEM_PROGRAM_ADDRESS
+    });
+
+    const initNonceIx = getInitializeNonceAccountInstruction({
+      nonceAccount: nonceKeypair.address,
+      nonceAuthority: sender.address
+    });
+
+    const { value: blockhash } = await rpc.getLatestBlockhash().send();
+    const createNonceTx = pipe(
+      createTransactionMessage({ version: 0 }),
+      (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+      (tx) => setTransactionMessageLifetimeUsingBlockhash(blockhash, tx),
+      (tx) =>
+        appendTransactionMessageInstructions(
+          [createNonceAccountIx, initNonceIx],
+          tx
+        )
+    );
+
+    const signedCreateNonceTx =
+      await signTransactionMessageWithSigners(createNonceTx);
+
+    await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
+      signedCreateNonceTx,
+      { commitment: "confirmed" }
+    );
+    ```
+  </Step>
+</Steps>
+
+### 지연 트랜잭션 빌드
+
+최근 블록해시 대신 nonce account의 `blockhash`를 트랜잭션의 유효 기간(lifetime)으로 사용합니다.
+
+<Steps codePanel>
+  <Step title="Nonce 가져오기">
+    nonce account에서 데이터를 가져옵니다. nonce account의 `blockhash`를 트랜잭션의
+    lifetime으로 사용합니다.
+
+    ```sh title="Example Nonce Account Data" highlight={5}
+    {
+      version: 1,
+      state: 1,
+      authority: 'HgjaL8artMtmntaQDVM2UBk3gppsYYERS4PkUhiaLZD1',
+      blockhash: '5U7seXqfgZx1uh5DFhdH1vyBhr7XGRrKxBAnJJTbbUa',
+      lamportsPerSignature: 5000n
+    }
+    ```
+
+    ```ts title="Build Deferred Transaction" focus={1} panel
+    const { data: nonceData } = await fetchNonce(rpc, nonceKeypair.address);
+    ```
+  </Step>
+
+  <Step title="전송 인스트럭션 생성">
+    결제를 위한 인스트럭션을 생성합니다. 이 예제는 토큰 전송을 보여줍니다.
+
+    ```ts title="Build Deferred Transaction" focus={3-8} panel
+    const { data: nonceData } = await fetchNonce(rpc, nonceKeypair.address);
+
+    const transferInstruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipientAta,
+      authority: sender.address,
+      amount: 250_000n
+    });
+    ```
+  </Step>
+
+  <Step title="Durable Nonce로 트랜잭션 빌드">
+    `setTransactionMessageLifetimeUsingDurableNonce`를 사용하면 nonce가 블록해시로 설정되고
+    nonce 갱신 인스트럭션이 자동으로 맨 앞에 추가됩니다.
+
+    ```ts title="Build Deferred Transaction" highlight={14-21} focus={10-23} panel
+    const { data: nonceData } = await fetchNonce(rpc, nonceKeypair.address);
+
+    const transferInstruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipientAta,
+      authority: sender.address,
+      amount: 250_000n
+    });
+
+    const transactionMessage = pipe(
+      createTransactionMessage({ version: 0 }),
+      (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+      (tx) =>
+        setTransactionMessageLifetimeUsingDurableNonce(
+          {
+            nonce: nonceData.blockhash as Nonce,
+            nonceAccountAddress: nonceKeypair.address,
+            nonceAuthorityAddress: nonceData.authority
+          },
+          tx
+        ),
+      (tx) => appendTransactionMessageInstructions([transferInstruction], tx)
+    );
+    ```
+  </Step>
+
+  <Step title="트랜잭션 서명">
+    트랜잭션에 서명합니다. 이제 표준 블록해시 대신 durable nonce를 사용합니다.
+
+    ```ts title="Build Deferred Transaction" focus={25-26} panel
+    const { data: nonceData } = await fetchNonce(rpc, nonceKeypair.address);
+
+    const transferInstruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipientAta,
+      authority: sender.address,
+      amount: 250_000n
+    });
+
+    const transactionMessage = pipe(
+      createTransactionMessage({ version: 0 }),
+      (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+      (tx) =>
+        setTransactionMessageLifetimeUsingDurableNonce(
+          {
+            nonce: nonceData.blockhash as Nonce,
+            nonceAccountAddress: nonceKeypair.address,
+            nonceAuthorityAddress: nonceData.authority
+          },
+          tx
+        ),
+      (tx) => appendTransactionMessageInstructions([transferInstruction], tx)
+    );
+
+    const signedTransaction =
+      await signTransactionMessageWithSigners(transactionMessage);
+    ```
+  </Step>
+</Steps>
+
+### 트랜잭션 저장 또는 전송
+
+서명한 후 저장을 위해 트랜잭션을 인코딩합니다. 준비가 되면 네트워크로 전송합니다.
+
+<Steps codePanel>
+  <Step title="저장을 위한 인코딩">
+    서명된 트랜잭션을 base64로 인코딩합니다. 이 값을 데이터베이스에 저장하세요.
+
+    ```ts title="Store and Execute" focus={4-5}
+    const signedTransaction =
+      await signTransactionMessageWithSigners(transactionMessage);
+
+    const base64EncodedTransaction =
+      getBase64EncodedWireTransaction(signedTransaction);
+
+    // Store base64EncodedTransaction in your database
+    ```
+  </Step>
+
+  <Step title="트랜잭션 전송">
+    준비가 되면 서명된 트랜잭션을 전송합니다. 트랜잭션은 nonce가 갱신되기 전까지 유효합니다.
+
+    ```ts title="Store and Execute" focus={8-10}
+    const signedTransaction =
+      await signTransactionMessageWithSigners(transactionMessage);
+
+    const base64EncodedTransaction =
+      getBase64EncodedWireTransaction(signedTransaction);
+
+    // When ready to execute (could be days later):
+    await rpc
+      .sendTransaction(base64EncodedTransaction, { encoding: "base64" })
+      .send();
+    ```
+  </Step>
+</Steps>
+
+### 데모
+
+이 데모를 실행하려면 프로젝트를 만들고 패키지를 설치합니다. `"type": "module"`을 지정하면
+데모에서 최상위 `await`를 사용할 수 있습니다.
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/system @solana-program/token-2022
+npm install --save-dev tsx
+```
+
+두 번째 터미널에서 [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)로 `127.0.0.1:8899`에 로컬 네트워크를 시작하고 계속 실행해 두세요.
+
+```bash
+surfpool start
+```
+
+데모를 `demo.ts`로 저장하고 `npx tsx demo.ts`로 실행하세요.
+
+```ts Demo highlight={54,57-60,63-69,72-75,106,139-146,156-157,161-166} expandable
+// Click ">" icon on left to expand demo imports
+import {
+  airdropFactory,
+  appendTransactionMessageInstructions,
+  assertIsTransactionWithBlockhashLifetime,
+  assertIsTransactionWithDurableNonceLifetime,
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  getSignatureFromTransaction,
+  lamports,
+  type Nonce,
+  pipe,
+  sendAndConfirmTransactionFactory,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  setTransactionMessageLifetimeUsingDurableNonce,
+  signTransactionMessageWithSigners,
+  type KeyPairSigner,
+  getBase64EncodedWireTransaction
+} from "@solana/kit";
+import {
+  fetchNonce,
+  getCreateAccountInstruction,
+  getInitializeNonceAccountInstruction,
+  getNonceSize,
+  SYSTEM_PROGRAM_ADDRESS
+} from "@solana-program/system";
+import {
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeMintInstruction,
+  getMintSize,
+  TOKEN_2022_PROGRAM_ADDRESS,
+  findAssociatedTokenPda,
+  getMintToInstruction,
+  getTransferInstruction
+} from "@solana-program/token-2022";
+
+// Generate keypairs for sender and recipient
+const sender = await generateKeyPairSigner();
+const recipient = await generateKeyPairSigner();
+
+console.log("Sender Address:", sender.address);
+console.log("Recipient Address:", recipient.address);
+
+// Demo Setup: Create RPC connection, mint, and token accounts
+const { rpc, rpcSubscriptions, mint } = await demoSetup(sender, recipient);
+
+// =============================================================================
+// Step 1: Create a Nonce Account
+// =============================================================================
+
+const nonceKeypair = await generateKeyPairSigner();
+console.log("\nNonce Account Address:", nonceKeypair.address);
+
+const nonceSpace = BigInt(getNonceSize());
+const nonceRent = await rpc
+  .getMinimumBalanceForRentExemption(nonceSpace)
+  .send();
+
+// Instruction to create new account for the nonce
+const createNonceAccountIx = getCreateAccountInstruction({
+  payer: sender,
+  newAccount: nonceKeypair,
+  lamports: nonceRent,
+  space: nonceSpace,
+  programAddress: SYSTEM_PROGRAM_ADDRESS
+});
+
+// Instruction to initialize the nonce account
+const initNonceIx = getInitializeNonceAccountInstruction({
+  nonceAccount: nonceKeypair.address,
+  nonceAuthority: sender.address
+});
+
+// Build and send nonce account creation transaction
+const { value: blockhash } = await rpc.getLatestBlockhash().send();
+const createNonceTx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(blockhash, tx),
+  (tx) =>
+    appendTransactionMessageInstructions(
+      [createNonceAccountIx, initNonceIx],
+      tx
+    )
+);
+
+const signedCreateNonceTx =
+  await signTransactionMessageWithSigners(createNonceTx);
+assertIsTransactionWithBlockhashLifetime(signedCreateNonceTx);
+
+await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
+  signedCreateNonceTx,
+  { commitment: "confirmed" }
+);
+
+console.log("Nonce Account created.");
+
+// =============================================================================
+// Step 2: Token Payment with Durable Nonce
+// =============================================================================
+
+// Fetch current nonce value from the nonce account
+const { data: nonceData } = await fetchNonce(rpc, nonceKeypair.address);
+console.log("Nonce Account data:", nonceData);
+
+const [senderAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: sender.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const [recipientAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipient.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+console.log("\nMint Address:", mint.address);
+console.log("Sender Token Account:", senderAta);
+console.log("Recipient Token Account:", recipientAta);
+
+const transferInstruction = getTransferInstruction({
+  source: senderAta,
+  destination: recipientAta,
+  authority: sender.address,
+  amount: 250_000n // 0.25 tokens
+});
+
+// Create transaction message using durable nonce lifetime
+// setTransactionMessageLifetimeUsingDurableNonce automatically prepends
+// the AdvanceNonceAccount instruction
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+  (tx) =>
+    setTransactionMessageLifetimeUsingDurableNonce(
+      {
+        nonce: nonceData.blockhash as string as Nonce,
+        nonceAccountAddress: nonceKeypair.address,
+        nonceAuthorityAddress: nonceData.authority
+      },
+      tx
+    ),
+  (tx) => appendTransactionMessageInstructions([transferInstruction], tx)
+);
+
+const signedTransaction =
+  await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithDurableNonceLifetime(signedTransaction);
+const transactionSignature = getSignatureFromTransaction(signedTransaction);
+
+// Encode the transaction to base64, optionally save and send at a later time
+const base64EncodedTransaction =
+  getBase64EncodedWireTransaction(signedTransaction);
+console.log("\nBase64 Encoded Transaction:", base64EncodedTransaction);
+
+// Send the encoded transaction, blockhash does not expire
+await rpc
+  .sendTransaction(base64EncodedTransaction, {
+    encoding: "base64",
+    skipPreflight: true
+  })
+  .send();
+
+console.log("\n=== Token Payment with Durable Nonce Complete ===");
+console.log("Transaction Signature:", transactionSignature);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up for a token transfer demo:
+ * - Creates RPC connection
+ * - Airdrops SOL to sender for transaction fees
+ * - Generates mint keypair and creates/initializes mint account
+ * - Creates associated token accounts for sender and recipient
+ * - Mints initial tokens to sender
+ *
+ * @param sender - The sender's keypair (will be funded and used as mint authority)
+ * @param recipient - The recipient's keypair
+ * @returns RPC connection and mint address
+ */
+async function demoSetup(sender: KeyPairSigner, recipient: KeyPairSigner) {
+  const rpc = createSolanaRpc("http://localhost:8899");
+  const rpcSubscriptions = createSolanaRpcSubscriptions("ws://localhost:8900");
+
+  // Fund sender with SOL for transaction fees
+  await airdropFactory({ rpc, rpcSubscriptions })({
+    recipientAddress: sender.address,
+    lamports: lamports(1_000_000_000n),
+    commitment: "confirmed"
+  });
+
+  // Create Mint and Token Accounts
+  const mint = await generateKeyPairSigner();
+
+  const mintSpace = BigInt(getMintSize());
+  const mintRent = await rpc
+    .getMinimumBalanceForRentExemption(mintSpace)
+    .send();
+
+  const createMintAccountIx = getCreateAccountInstruction({
+    payer: sender,
+    newAccount: mint,
+    lamports: mintRent,
+    space: mintSpace,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  const initializeMintIx = getInitializeMintInstruction({
+    mint: mint.address,
+    decimals: 6,
+    mintAuthority: sender.address
+  });
+
+  const [senderAta] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: sender.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  const createSenderAtaIx = await getCreateAssociatedTokenInstructionAsync({
+    payer: sender,
+    mint: mint.address,
+    owner: sender.address
+  });
+
+  const createRecipientAtaIx = await getCreateAssociatedTokenInstructionAsync({
+    payer: sender,
+    mint: mint.address,
+    owner: recipient.address
+  });
+
+  const mintToIx = getMintToInstruction({
+    mint: mint.address,
+    token: senderAta,
+    mintAuthority: sender.address,
+    amount: 1_000_000n // Mint 1.00 tokens (1,000,000 base units with 6 decimals)
+  });
+
+  const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+
+  const instructions = [
+    createMintAccountIx,
+    initializeMintIx,
+    createSenderAtaIx,
+    createRecipientAtaIx,
+    mintToIx
+  ];
+
+  const transactionMessage = pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+    (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+    (tx) => appendTransactionMessageInstructions(instructions, tx)
+  );
+
+  const signedTransaction =
+    await signTransactionMessageWithSigners(transactionMessage);
+
+  assertIsTransactionWithBlockhashLifetime(signedTransaction);
+
+  await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
+    signedTransaction,
+    { commitment: "confirmed" }
+  );
+
+  return { rpc, rpcSubscriptions, mint };
+}
+```
+
+## 대기 중인 트랜잭션 무효화
+
+각 nonce account의 `blockhash`는 한 번만 사용할 수 있습니다. 대기 중인 트랜잭션을 무효화하거나
+nonce account를 재사용할 수 있도록 준비하려면 수동으로 갱신하세요.
+
+```ts
+import { getAdvanceNonceAccountInstruction } from "@solana-program/system";
+
+// Submit this instruction (with a regular blockhash) to invalidate any pending transaction
+getAdvanceNonceAccountInstruction({
+  nonceAccount: nonceAddress,
+  nonceAuthority
+});
+```
+
+이렇게 하면 새로운 nonce 값이 생성되어, 이전 값으로 서명된 모든 트랜잭션은 영구적으로 무효가 됩니다.
+
+## 다자간 승인 워크플로
+
+트랜잭션에 여러 사람의 서명이 필요한 경우, 첫 번째 승인자는 `signTransactionMessageWithSigners`를
+사용할 수 없습니다. 필요한 서명이 하나라도 없으면 오류가 발생하기 때문입니다. 메시지에서 나중에 서명할
+각 승인자는 `createNoopSigner(address)`로 대신 지정합니다. 이는 서명하지 않고 해당 계정을 필수
+서명자로 표시합니다. 예를 들어, 위의 전송 인스트럭션에서 두 번째 승인자가 소스 token account를
+소유하고 있다면 `authority: createNoopSigner(approverAddress)`로 설정합니다. 그런 다음
+`partiallySignTransactionMessageWithSigners`로 가능한 서명을 수행하고, 결과를 직렬화하여 저장합니다.
+
+```ts
+import {
+  getBase64EncodedWireTransaction,
+  partiallySignTransactionMessageWithSigners
+} from "@solana/kit";
+
+// Signs with the signers you hold (here the fee payer); no-op signers leave
+// their approvers' signatures empty
+const firstSignedTx =
+  await partiallySignTransactionMessageWithSigners(transactionMessage);
+
+// Store this string until the next approver signs
+const serializedString = getBase64EncodedWireTransaction(firstSignedTx);
+```
+
+이후의 각 승인자는 저장된 트랜잭션을 역직렬화하고, 서명을 추가한 다음, 저장 또는 제출을 위해 다시
+직렬화합니다.
+
+```ts
+import {
+  getBase64Encoder,
+  getTransactionDecoder,
+  getBase64EncodedWireTransaction,
+  partiallySignTransaction
+} from "@solana/kit";
+
+// Deserialize the stored transaction
+const txBytes = getBase64Encoder().encode(serializedString);
+const partiallySignedTx = getTransactionDecoder().decode(txBytes);
+
+// Each approver adds their signature. partiallySignTransaction takes
+// CryptoKeyPairs, so pass the KeyPairSigner's `keyPair`
+const fullySignedTx = await partiallySignTransaction(
+  [newKeyPairSigner.keyPair],
+  partiallySignedTx
+);
+
+// Serialize again for storage or submission
+const serialized = getBase64EncodedWireTransaction(fullySignedTx);
+```
+
+트랜잭션은 직렬화하여 저장하고 승인자 간에 전달할 수 있습니다. 필요한 모든 서명이 모이면 네트워크에
+제출합니다.
+
+## 프로덕션 고려 사항
+
+**Nonce account 관리:**
+
+- 병렬로 트랜잭션을 준비할 수 있도록 nonce account 풀을 만드세요
+- 어떤 nonce가 "사용 중"인지(서명된 대기 트랜잭션이 있는지) 추적하세요
+- 트랜잭션이 제출되었거나 폐기된 후 nonce를 재활용하는 로직을 구현하세요
+
+**보안:**
+
+- nonce authority는 트랜잭션을 무효화할 수 있는지 여부를 제어합니다. 추가적인 통제와 직무 분리를 위해
+  nonce authority를 트랜잭션 서명자와 분리하는 것을 고려하세요
+- 직렬화된 트랜잭션 바이트를 가진 _누구나_ 해당 트랜잭션을 네트워크에 제출할 수 있습니다
+
+## 관련 리소스
+
+- [Durable Nonce 소개](/developers/cookbook/transactions/durable-nonces)

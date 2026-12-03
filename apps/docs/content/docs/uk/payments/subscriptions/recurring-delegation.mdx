@@ -1,0 +1,295 @@
+---
+title: Періодичне делегування
+sidebarTitle: "Періодичне делегування"
+description: Посібник із налаштування транзакцій періодичного делегування.
+---
+
+Періодичне делегування дозволяє користувачеві схвалити для іншого гаманця або сервісу списання коштів
+у межах ліміту, який скидається щоперіоду.
+
+Цей посібник тримає всі складові на виду. Спочатку ви виводите акаунти,
+за потреби ініціалізуєте Subscription Authority, створюєте періодичне
+делегування, а потім використовуєте PDA цього делегування для переказів.
+
+Щоб запустити ці фрагменти в локальній мережі, спершу
+[налаштуйте локальне середовище](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
+
+## Встановлення
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```bash
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+    ```
+  </Tab>
+
+  <Tab title="Rust">
+    ```toml
+    [dependencies]
+    subscriptions = "0.5.0"
+    solana-instruction = "^3"
+    solana-address = { version = "^2", features = ["curve25519"] }
+    ```
+  </Tab>
+</Tabs>
+
+## Створення делегування
+
+Налаштування складається з чотирьох частин:
+
+1. Створіть клієнт із підписантом-користувачем і плагіном subscriptions.
+2. Виведіть адреси token account користувача, PDA Subscription Authority та PDA
+   періодичного делегування.
+3. Ініціалізуйте Subscription Authority, якщо його ще не існує.
+4. Створіть періодичне делегування із сумою за період, тривалістю періоду, часом
+   початку та терміном дії.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+    import {
+      fetchMaybeSubscriptionAuthority,
+      findRecurringDelegationPda,
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const delegatee = address('DELEGATEE_WALLET_ADDRESS_HERE');
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const nonce = 0n;
+    const amountPerPeriod = 1_000_000n;
+    const periodLengthS = 86_400n;
+    const startTs = 0n; // start when the transaction lands
+    const expiryTs = now + periodLengthS * 30n;
+
+    const [userAta] = await findAssociatedTokenPda({
+      mint: tokenMint,
+      owner: userSigner.address,
+      tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    });
+
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    const [delegationPda] = await findRecurringDelegationPda({
+      subscriptionAuthority: subscriptionAuthorityPda,
+      delegator: userSigner.address,
+      delegatee,
+      nonce,
+    });
+
+    const subscriptionAuthority = await fetchMaybeSubscriptionAuthority(
+      client.rpc,
+      subscriptionAuthorityPda,
+    );
+
+    if (!subscriptionAuthority.exists) {
+      await client.subscriptions.instructions
+        .initSubscriptionAuthority({
+          tokenMint,
+          tokenProgram: TOKEN_PROGRAM_ADDRESS,
+          userAta,
+        })
+        .sendTransaction();
+    }
+
+    await client.subscriptions.instructions
+      .createRecurringDelegation({
+        tokenMint,
+        delegatee,
+        nonce,
+        amountPerPeriod,
+        periodLengthS,
+        startTs,
+        expiryTs,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use solana_address::{address, Address};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
+
+    const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
+    let nonce = 0u64;
+    let amount_per_period = 1_000_000u64;
+    let period_length_s = 86_400u64;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let start_ts = 0i64; // start when the transaction lands
+    let expiry_ts = now + 86_400 * 30;
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let (delegation_pda, _) = Address::find_program_address(
+        &[
+            b"delegation",
+            subscription_authority.as_ref(),
+            user.as_ref(),
+            delegatee.as_ref(),
+            &nonce.to_le_bytes(),
+        ],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let init_ix = InitSubscriptionAuthorityBuilder::new()
+        .owner(user)
+        .subscription_authority(subscription_authority)
+        .token_mint(token_mint)
+        .user_ata(user_ata)
+        .system_program(SYSTEM_PROGRAM_ID)
+        .token_program(TOKEN_PROGRAM_ID)
+        .instruction();
+
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
+    let create_ix = CreateRecurringDelegationBuilder::new()
+        .delegator(user)
+        .subscription_authority(subscription_authority)
+        .delegation_account(delegation_pda)
+        .delegatee(delegatee)
+        .recurring_delegation(CreateRecurringDelegationData {
+            nonce,
+            amount_per_period,
+            period_length_s,
+            start_ts,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Переказ із делегування
+
+Кожен переказ підписує отримувач делегування. Програма перевіряє поточний період
+і відхиляє перекази, які перевищують залишок ліміту на цей період.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
+
+    await client.subscriptions.instructions
+      .transferRecurring({
+        delegatee: delegateeSigner,
+        delegator: userSigner.address,
+        delegatorAta: userAta,
+        tokenMint,
+        delegationPda,
+        amount: 100_000n,
+        receiverAta,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::generated::{instructions::TransferRecurringBuilder, types::TransferData};
+
+    let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
+
+    let transfer_ix = TransferRecurringBuilder::new()
+        .delegation_pda(delegation_pda)
+        .subscription_authority(subscription_authority)
+        .delegator_ata(user_ata)
+        .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .delegatee(delegatee)
+        .event_authority(event_authority)
+        .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Відкликання делегування
+
+Делегатор може відкликати періодичне делегування будь-коли. Відкликання закриває
+PDA делегування й повертає його rent підписантові.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    await client.subscriptions.instructions
+      .revokeDelegation({
+        authority: userSigner,
+        delegationAccount: delegationPda,
+      })
+      .sendTransaction();
+    ```
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::generated::instructions::*;
+
+    let revoke_ix = RevokeDelegationBuilder::new()
+        .authority(user)
+        .delegation_account(delegation_pda)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Примітки
+
+- `amountPerPeriod` вказується в базових одиницях. Для токена з 6 десятковими знаками `1_000_000` означає
+  `1` токен.
+- Програма відхиляє перекази, що перевищують залишок ліміту
+  поточного періоду.
+- Щойно починається наступний період, знята сума скидається.
+- `expiryTs` — це жорсткий ліміт: після його настання перекази завершуються помилкою, а спонсор може
+  повернути rent. Додаткового пільгового періоду на момент списання немає.
+- У прикладах використано `startTs = 0n` (`start_ts = 0` у Rust), тому делегування
+  починається, коли транзакція потрапляє в мережу. Фіксований `startTs` у минулому спричиняє помилку
+  `RecurringDelegationStartTimeInPast`. На локальному Surfpool годинник кластера може відставати від вашого, тож
+  `startTs` зі значенням «зараз» для програми все ще може бути в майбутньому, і переказ
+  одразу після створення завершується помилкою `DelegationNotStarted` (помилка 407). Або
+  залишайте `startTs` рівним `0`, або спершу перемотайте годинник за допомогою методу RPC
+  `surfnet_timeTravel`, передавши `absoluteTimestamp` зі значенням поточного часу.
+- Установіть `startTs` у `0`, щоб делегування починалося, коли транзакція потрапляє в
+  мережу, а не у фіксований час. Це розширює вікно, протягом якого користувач може
+  підписати та пройти онбординг. У такому разі `expiryTs` має бути ненульовим: делегування
+  з початком у момент потрапляння в мережу не може одночасно бути безстроковим.
+- Користувач підписує транзакції налаштування та відкликання. Отримувач делегування підписує перекази.

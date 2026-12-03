@@ -1,0 +1,197 @@
+---
+title: Exécution des CPI et privilèges
+sidebarTitle: "Exécution des CPI et privilèges"
+description:
+  Le flux d'exécution d'une CPI en 11 étapes à travers le runtime Solana, les règles d'extension des privilèges, les restrictions de réentrance et les vérifications des programmes autorisés.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI execution flow, Privilege rules */}
+
+<Info>
+  **Résumé**
+
+  Les CPI traversent 11 étapes du runtime, dont la vérification des privilèges, la traduction des comptes et la synchronisation des données. Profondeur d'appel maximale : 5 (9 avec
+  [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)). Les règles de privilèges
+  empêchent l'appelé d'obtenir plus que ce que l'appelant lui a accordé.
+</Info>
+
+## Règles de privilèges
+
+Les CPI étendent les privilèges de compte de l'appelant à l'appelé avec une application stricte. Le runtime vérifie ces règles dans
+[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432) :
+
+| Scénario                                                                                               | Autorisé ? | Point d'application                                                                                                           | Erreur                  |
+| ------------------------------------------------------------------------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| L'appelant transmet le compte en écriture, l'appelé le marque en écriture                                               | Oui      | --                                                                                                                          | --                     |
+| L'appelant transmet le compte en lecture seule, l'appelé le marque en écriture                                              | Non       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L388-L390) | `PrivilegeEscalation`  |
+| L'appelant transmet le compte en écriture, l'appelé le marque en lecture seule                                              | Oui      | --                                                                                                                          | --                     |
+| L'appelant transmet le compte comme signataire, l'appelé le marque comme signataire                                                   | Oui      | --                                                                                                                          | --                     |
+| L'appelant transmet le compte comme non signataire, l'appelé le marque comme signataire, le compte est un PDA dérivé des seeds de l'appelant | Oui      | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | --                     |
+| L'appelant transmet le compte comme non signataire, l'appelé le marque comme signataire, le compte N'EST PAS un PDA de l'appelant             | Non       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | `PrivilegeEscalation`  |
+| L'appelant transmet le compte comme signataire, l'appelé le marque comme non signataire                                               | Oui      | --                                                                                                                          | --                     |
+| Le programme A s'appelle directement lui-même (A -> A)                                                               | Oui      | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | --                     |
+| Le programme A appelle B, qui appelle A (réentrance indirecte)                                                  | Non       | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | `ReentrancyNotAllowed` |
+| CPI vers le native loader, bpf_loader, bpf_loader_deprecated ou un precompile                                 | Non       | [`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)            | `ProgramNotSupported`  |
+| Compte introuvable dans la transaction                                                                       | Non       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L310-L321) | `MissingAccount`       |
+
+Les règles de privilèges peuvent se résumer ainsi :
+
+1. **Le privilège d'écriture ne peut pas être escaladé.** Si l'appelant marque un compte en lecture seule, l'appelé ne peut pas le marquer en écriture.
+2. **Le privilège de signataire nécessite une autorisation.** Un compte ne peut être signataire dans l'appelé que si (a) il était déjà signataire dans l'appelant, OU (b) il s'agit d'un PDA dérivé des seeds du programme appelant via `invoke_signed`.
+3. **La réduction de privilèges est toujours autorisée.** L'appelé peut utiliser moins de privilèges que ceux accordés par l'appelant.
+
+<Security title="These rules stop escalation, not misuse">
+  Le runtime empêche un appelé d'obtenir des privilèges que l'appelant n'avait pas. Dans le cadre de ces privilèges, l'appelé peut tout faire. Un programme qui transmet le signataire d'un utilisateur, ou signe avec un PDA, à un programme non vérifié lui remet toute l'autorité de ces signatures. Vérifiez d'abord l'ID de programme de l'appelé (voir [CPI](/developers/docs/core/cpi)).
+</Security>
+
+## Flux d'exécution d'une CPI
+
+Une CPI traverse plusieurs couches du runtime. Cette section documente le pipeline complet, depuis l'appel du SDK du programme jusqu'au runtime en passant par la frontière des syscalls, puis le retour. Chaque étape renvoie au fichier source qui l'implémente.
+
+<Note>
+  La hauteur maximale d'invocation des instructions de programme s'appelle
+  [`max_instruction_stack_depth`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L66)
+  et est définie par la constante
+  [`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)
+  à 5. Avec [`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10) activée, elle passe à 9.
+
+La hauteur de pile 1 correspond à l'instruction initiale de la transaction. Chaque CPI incrémente la hauteur de 1. Une valeur maximale de 5 signifie qu'un programme peut effectuer des CPI jusqu'à 4 niveaux de profondeur (8 niveaux avec [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)).
+
+</Note>
+
+### Étape 1 : le programme appelle `invoke` ou `invoke_signed`
+
+Le programme appelle
+[`invoke`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L26)
+ou
+[`invoke_signed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L51).
+`invoke` est une fine surcouche qui appelle `invoke_signed` avec un tableau de signer seeds vide. La fonction du SDK sérialise l'`Instruction`, la slice `AccountInfo` et les signer seeds dans la mémoire de la VM, puis déclenche le syscall.
+
+### Étape 2 : entrée du syscall
+
+La VM SBF dirige l'appel vers le gestionnaire de syscall
+[`sol_invoke_signed_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/cpi.rs#L11-L33),
+qui appelle le point d'entrée partagé :
+[`cpi_common`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L802-L925).
+
+### Étape 3 : consommation du coût d'invocation
+
+La première action dans `cpi_common` consiste à
+[prélever le coût d'invocation fixe](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)
+sur le compteur de calcul partagé :
+[`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108)
+= 946 CU (1 000 CU avant SIMD-0339).
+
+### Étape 4 : traduction de l'instruction depuis la mémoire de la VM
+
+Le gestionnaire de syscall traduit l'instruction de l'espace d'adressage VM du programme vers des types Rust côté hôte via
+[`translate_instruction_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L529-L590),
+qui lit une struct `StableInstruction`, valide la longueur des données par rapport à
+[`MAX_INSTRUCTION_DATA_LEN`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L33)
+(10 240 octets), puis prélève le
+[coût de sérialisation des données](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).
+
+### Étape 5 : traduction des signer seeds et dérivation des PDA
+
+Le gestionnaire appelle
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661).
+Pour chaque ensemble de signer seeds, le runtime :
+
+1. Vérifie le nombre d'ensembles de signer seeds par rapport à
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16).
+2. Vérifie la longueur de chaque ensemble de seeds par rapport à
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16 seeds par ensemble).
+3. Appelle
+   [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   avec les seeds et l'ID de programme **de l'appelant**. Si les seeds ne produisent pas de PDA valide, la CPI échoue avec
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+4. Collecte les pubkeys des PDA obtenus dans un vec `signers`.
+
+Ces PDA dérivés sont traités comme des signataires valides pour l'instruction de l'appelé.
+
+### Étape 6 : vérification du programme autorisé
+
+Avant de poursuivre, le runtime appelle
+[`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)
+pour vérifier que le programme cible est autorisé pour une CPI. Les programmes suivants sont bloqués :
+
+- Le native loader
+- `bpf_loader` et `bpf_loader_deprecated`
+- `bpf_loader_upgradeable` (à l'exception de certaines instructions de gestion : `upgrade`,
+  `set_authority`, `set_authority_checked` (derrière un feature gate),
+  `extend_program_checked` (derrière un feature gate), `close`)
+- Les programmes precompile (ed25519, secp256k1, etc.)
+
+Toute violation renvoie
+[`ProgramNotSupported`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L55).
+
+### Étape 7 : vérification des privilèges (`prepare_next_instruction`)
+
+Le runtime appelle
+[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432)
+qui construit la liste `InstructionAccount` de l'appelé et applique les règles de privilèges. Consultez [Règles de privilèges](#privilege-rules) ci-dessous pour la table de décision complète.
+
+### Étape 8 : traduction des account infos
+
+Le gestionnaire appelle `translate_accounts`, qui :
+
+1. [Valide le nombre d'account infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L164-L190)
+   par rapport à `MAX_CPI_ACCOUNT_INFOS` (255 ; 128 avant SIMD-0339).
+2. [Prélève le coût de traduction des account infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981)
+   (ajouté par SIMD-0339) : `(num_account_infos * 80) / 250` CU.
+3. Pour chaque compte non exécutable et non dupliqué, construit un
+   [`CallerAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L228-L246)
+   en traduisant les pointeurs de la mémoire de la VM vers la mémoire de l'hôte. Cela inclut
+   [le prélèvement du coût de sérialisation des données par compte](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374) :
+   `account_data_len / cpi_bytes_per_unit` CU.
+
+### Étape 9 : synchronisation des comptes avant la CPI (de l'appelant vers l'appelé)
+
+Avant d'exécuter l'appelé, le runtime synchronise les modifications de comptes de l'appelant afin que l'appelé puisse les voir. La fonction
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+est appelée pour chaque compte traduit et copie les lamports, les données et le propriétaire. Consultez
+[Synchronisation des données de compte](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization)
+pour le détail de la correspondance des champs.
+
+### Étape 10 : empilement du contexte d'instruction, exécution de l'appelé et dépilement
+
+Le runtime appelle
+[`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477-L488),
+qui :
+
+1. Appelle
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233-L265)
+   pour ajouter un nouveau frame à la pile d'instructions. `push()` applique la
+   [règle de réentrance](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259) :
+   un programme ne peut s'appeler lui-même que s'il est l'appelant direct (c'est-à-dire que le programme A peut appeler A, mais A ne peut pas appeler B qui appelle A). Toute violation renvoie
+   `ReentrancyNotAllowed`.
+2. Appelle
+   [`process_executable_chain`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507-L602)
+   qui résout le point d'entrée du programme appelé et l'invoque. L'appelé s'exécute avec le même compteur de calcul partagé. Toute consommation de CU par l'appelé réduit le budget restant de l'appelant.
+3. Appelle
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)
+   pour retirer le frame de l'appelé et vérifier que les soldes de lamports sont inchangés
+   (`UnbalancedInstruction` dans le cas contraire).
+
+### Étape 11 : synchronisation des comptes après la CPI (de l'appelé vers l'appelant)
+
+Une fois que `process_instruction` a retourné (ce qui inclut le pop), le runtime resynchronise les changements vers l'appelant via
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+pour chaque compte en écriture. De plus,
+[`update_caller_account_region`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1217-L1252)
+met à jour les mappages des régions de mémoire de la VM pour les comptes dont les régions de données ont changé. Consultez
+[Synchronisation des données de compte](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization)
+pour le détail de la correspondance des champs.
+
+Le syscall CPI renvoie `0` (succès) au programme appelant.

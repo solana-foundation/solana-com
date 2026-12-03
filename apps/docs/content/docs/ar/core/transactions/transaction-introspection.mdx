@@ -1,0 +1,217 @@
+---
+title: فحص المعاملات
+sidebarTitle: "فحص المعاملات"
+description:
+  فك ترميز معاملة سولانا المؤكدة وفحصها باستخدام @solana/transaction-introspection - حلّ فهارس الحسابات وعناوين جداول البحث، والمرور على التعليمات الخارجية والداخلية (CPI)، وتحليلها باستخدام عملاء البرامج.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions/transaction-structure
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/rpc/http/gettransaction
+---
+
+<Info>
+  **ملخص**
+
+  تحوّل `@solana/transaction-introspection` استجابة RPC الخاصة بـ `getTransaction` إلى
+  قائمة من التعليمات بعناوينها الحقيقية. فهي تحلّ فهارس الحسابات
+  (بما في ذلك عناوين جداول البحث)، وتفك ترميز تعليمات CPI الداخلية، وتمرّ على
+  شجرة التعليمات كاملة بترتيب المستكشف.
+</Info>
+
+<Info>
+  هل تبحث عن كيفية فحص البرنامج للتعليمات المجاورة _على السلسلة_ أثناء التشغيل؟
+  ذلك هو Instructions sysvar - راجع [فحص
+  التعليمات](/developers/docs/core/instructions/instruction-introspection). تتناول
+  هذه الصفحة فك ترميز معاملة _خارج السلسلة_ من استجابة RPC.
+</Info>
+
+لا تمنحك استجابة [`getTransaction`](/developers/docs/rpc/http/gettransaction) قائمة تعليمات
+جاهزة للاستخدام. تُخزَّن الحسابات كفهارس رقمية، وتقسّم
+[المعاملات ذات الإصدارات](/developers/docs/core/transactions/versioned-transactions)
+هذه الحسابات إلى مفاتيح ثابتة وعناوين محمّلة من
+[جداول بحث العناوين](/developers/docs/core/transactions/versioned-transactions)، بينما تصل
+التعليمات الداخلية الناتجة عن الاستدعاءات بين البرامج (CPIs) على شكل كتل مشفّرة
+في بيانات تعريف المعاملة.
+
+تتولى `@solana/transaction-introspection` هذه العملية نيابةً عنك. فهي تفك ترميز
+المعاملة بصيغة الشبكة، وتربط كل فهرس حساب بعنوانه `Address`، وتوحّد صيغة
+التعليمات الداخلية، وتعيد التعليمات بالترتيب نفسه (الخارجية ثم الداخلية) الذي
+يعرضه مستكشف الكتل. وتتصل التعليمات المُعادة مباشرةً بدوال
+`parseXInstruction` المساعدة في العملاء المولَّدة بواسطة codama
+(مثل `@solana-program/*`).
+
+```shell Terminal
+npm install @solana/transaction-introspection @solana/kit @solana/instructions @solana-program/token
+```
+
+## فك ترميز الاستجابة
+
+اجلب المعاملة بترميز بصيغة الشبكة ومرّر الاستجابة إلى
+`decodeTransactionFromRpcResponse`.
+
+```ts title="Decode a transaction"
+import { createSolanaRpc, signature } from "@solana/kit";
+import { decodeTransactionFromRpcResponse } from "@solana/transaction-introspection";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const txid =
+  "4UFK4rGHADtybYjMhpk7y5Dq3V95SjM1tvD2WkBGjZUtPKxgmj6yxiHDy1V969NusK1XXpYP7H6HhdjWAn5hDxMf";
+
+const rpcTx = await rpc
+  .getTransaction(signature(txid), {
+    commitment: "confirmed",
+    encoding: "base64",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+if (!rpcTx) throw new Error(`Transaction ${txid} not found`);
+
+const { compiledMessage, loadedAddresses } =
+  decodeTransactionFromRpcResponse(rpcTx);
+```
+
+تعيد المقتطفات المتبقية استخدام `rpcTx` و`compiledMessage` و`loadedAddresses`
+من هذه الخطوة.
+
+<Info>
+  **الاستعداد لمعاملات v1**
+
+  [صيغة v1](/developers/docs/core/transactions/versioned-transactions#v1-format) مفعّلة،
+  لذا مرّر `maxSupportedTransactionVersion: 1` وإلا فشل الجلب مع معاملات v1.
+  تتعامل `decodeTransactionFromRpcResponse` مع `legacy` و`0` و`1` على حد
+  سواء (بدءًا من `@solana/kit` 7.0). لاحظ أن رسالة v1 تحمل حدود مواردها في كائن
+  `transactionConfig` بدلًا من تعليمات ComputeBudget، لذا فإن الشيفرة التي تستخرج
+  حدود الحوسبة أو رسوم الأولوية عبر فحص التعليمات المفكوكة لن تجد شيئًا في
+  معاملات v1.
+</Info>
+
+<Warning>
+  اجلب باستخدام ترميز `base64` أو `base58` أو `json`.
+  ترفض `decodeTransactionFromRpcResponse` استجابات `jsonParsed` - إذ يطلب
+  هذا الترميز من عقدة RPC تحليل التعليمات من جهة الخادم، فلا يتبقى
+  شيء لفك ترميزه على جهة العميل.
+</Warning>
+
+## المرور على التعليمات
+
+تعيد `walkInstructions` كل تعليمة - خارجية وداخلية - في مصفوفة بالترتيب
+الذي يعرضه مستكشف الكتل: تتبع كل تعليمة خارجية مباشرةً التعليمات الداخلية
+التي أنتجتها استدعاءات CPI الخاصة بها. تحمل كل تعليمة حقل `trace`
+يصف موضعها في التسلسل الهرمي للاستدعاءات.
+
+```ts title="Walk every instruction"
+import { walkInstructions } from "@solana/transaction-introspection";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  const location =
+    ix.trace.kind === "outer"
+      ? `outer[${ix.trace.index}]`
+      : `inner[${ix.trace.outerIndex}/${ix.trace.innerIndex}]`;
+  console.log(location, ix.programAddress, ix.accounts?.length ?? 0);
+}
+```
+
+الحقل `trace` اتحاد مميَّز: `{ kind: "outer", index }` للتعليمة ذات المستوى
+الأعلى، أو `{ kind: "inner", outerIndex, innerIndex, stackHeight? }` لتعليمة
+CPI متداخلة ضمن تعليمة خارجية.
+
+`meta` اختياري - مرّر `rpcTx.meta` مباشرةً حتى لو كان `null`. وفي غياب
+meta، تعيد `walkInstructions` التعليمات الخارجية فقط.
+
+## التحليل باستخدام عميل البرنامج
+
+كل تعليمة من `walkInstructions` هي `ResolvedInstruction`، لذا تعمل
+مباشرةً مع الدوال الشرطية من `@solana/instructions` ودوال
+`identifyXInstruction` / `parseXInstruction` المساعدة التي تولّدها عملاء
+`@solana-program/*` - دون أي خطوة تحويل.
+
+يدقّق هذا المثال كل تعليمة `SyncNative` الخاصة بـ Token Program في
+معاملة، سواء نُفِّذت على المستوى الأعلى أو داخل CPI.
+
+```ts title="Find and parse SyncNative instructions"
+import {
+  isInstructionForProgram,
+  isInstructionWithAccounts,
+  isInstructionWithData
+} from "@solana/instructions";
+import { walkInstructions } from "@solana/transaction-introspection";
+import {
+  identifyTokenInstruction,
+  parseSyncNativeInstruction,
+  TOKEN_PROGRAM_ADDRESS,
+  TokenInstruction
+} from "@solana-program/token";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  if (!isInstructionForProgram(ix, TOKEN_PROGRAM_ADDRESS)) continue;
+  if (!isInstructionWithData(ix) || !isInstructionWithAccounts(ix)) continue;
+  if (identifyTokenInstruction(ix) !== TokenInstruction.SyncNative) continue;
+
+  const parsed = parseSyncNativeInstruction(ix);
+  console.log(ix.trace, parsed);
+}
+```
+
+## دوال مساعدة منخفضة المستوى
+
+تلبّي `walkInstructions` معظم الاحتياجات، لكن الحزمة تتيح أيضًا الأجزاء التي
+تعتمد عليها:
+
+- تعيد `getInstructionsFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  التعليمات الخارجية فقط، مع الحسابات المحلولة والبيانات المفكوكة.
+- تفك `getInnerInstructionsFromMeta(meta, accountMetas)` ترميز تعليمات CPI
+  الداخلية من بيانات تعريف المعاملة.
+- تعيد `getAccountMetasFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  قائمة الحسابات الكاملة بترتيب المعاملة - وهي المُدخل الذي تحتاجه الدالة المساعدة
+  السابقة لحلّ فهارس حسابات التعليمات الداخلية.
+
+```ts title="Resolve outer and inner instructions separately"
+import {
+  getAccountMetasFromCompiledTransactionMessage,
+  getInnerInstructionsFromMeta,
+  getInstructionsFromCompiledTransactionMessage
+} from "@solana/transaction-introspection";
+
+const outer = getInstructionsFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+const accountMetas = getAccountMetasFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+if (!rpcTx.meta) throw new Error("Transaction metadata missing");
+const inner = getInnerInstructionsFromMeta(rpcTx.meta, accountMetas);
+```
+
+<Info>
+  **هل تستخدم Rust؟**
+
+  لا يوجد في Rust ما يعادل هذه الحزمة. للحصول على تعليمات محلَّلة من
+  Rust، اطلب `UiTransactionEncoding::JsonParsed` من
+  [`getTransaction`](/developers/docs/rpc/http/gettransaction) ودع عقدة RPC تحلّ
+  الحسابات والتعليمات الداخلية نيابةً عنك.
+</Info>
+
+## انظر أيضًا
+
+- [بنية المعاملة](/developers/docs/core/transactions/transaction-structure) - تشريح
+  الاستجابة التي تفك هذه الحزمة ترميزها
+- [المعاملات ذات الإصدارات](/developers/docs/core/transactions/versioned-transactions) - كيف
+  تقسّم جداول بحث العناوين الحسابات إلى مجموعات ثابتة ومحمّلة
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction) - طريقة RPC التي
+  تعيد المعاملة

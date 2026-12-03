@@ -1,0 +1,385 @@
+---
+title: Trừu tượng hóa phí
+sidebarTitle: "Trừu tượng hóa phí"
+description:
+  Tìm hiểu cách tài trợ phí giao dịch hoạt động và triển khai trừu tượng hóa phí với Kora.
+---
+
+Mọi giao dịch Solana đều cần SOL để trả phí mạng. Nhưng người dùng đến với
+ứng dụng thanh toán của bạn mong muốn giao dịch bằng stablecoin, chứ không
+muốn quản lý thêm một số dư token thứ hai. Trừu tượng hóa phí loại bỏ rào cản
+này bằng cách để một bên khác trả phí.
+
+Hướng dẫn này đề cập hai cấp độ:
+
+1. **Cách tài trợ phí giao dịch hoạt động** — nguyên thủy cốt lõi của Solana
+2. **Trừu tượng hóa phí ở quy mô lớn với Kora** — một dịch vụ trừu tượng hóa phí
+   sẵn sàng cho môi trường production
+
+Cookbook có các công thức ở cấp độ giao dịch:
+[tài trợ phí giao dịch](/developers/cookbook/transactions/fee-sponsorship) và
+[trả phí bằng bất kỳ token nào](/developers/cookbook/transactions/pay-fees-with-any-token).
+Đối với trang thanh toán (checkout), [Go live với checkout của bạn](/developers/docs/payments/checkout/go-live)
+nêu rõ khi nào nên tài trợ phí cho khách hàng của bạn.
+
+## Cách tài trợ phí giao dịch hoạt động
+
+Các giao dịch Solana có một người trả phí được chỉ định—tài khoản trả phí
+mạng. Theo mặc định, đó là người ký đầu tiên. Nhưng bạn có thể chỉ định một
+tài khoản khác làm người trả phí, cho phép bên thứ ba ("bên tài trợ") chi trả
+phí thay cho người gửi.
+
+Cả người gửi và bên tài trợ đều phải ký giao dịch:
+
+- **Người gửi** ký để ủy quyền chuyển token của mình
+- **Bên tài trợ** ký để ủy quyền thanh toán phí mạng
+
+<Note>
+  Xem [Cách thanh toán hoạt động trên Solana](/developers/docs/payments/how-payments-work) để biết các khái niệm
+  thanh toán cốt lõi.
+</Note>
+
+Các bước dưới đây trình bày luồng cốt lõi. Xem [Demo](#demo) để có mã hoàn
+chỉnh có thể chạy được.
+
+<Steps codePanel>
+  <Step title="Tạo tài khoản tài trợ">
+    Tạo một keypair riêng cho bên tài trợ sẽ trả phí giao dịch. Bên tài trợ cần
+    SOL để trả phí nhưng không cần nắm giữ các token được chuyển.
+
+    ```ts title="Sponsor Transaction Fee"
+    const sponsor = await generateKeyPairSigner();
+    ```
+  </Step>
+
+  <Step title="Tạo lệnh chuyển token">
+    Tạo lệnh chuyển token với người gửi làm authority. Người gửi sở hữu các token
+    và phải ký lệnh chuyển.
+
+    ```ts title="Sponsor Transaction Fee" focus={3-10}
+    const sponsor = await generateKeyPairSigner();
+
+    const transferInstruction = getTransferCheckedInstruction({
+      source: senderAta,
+      mint: mint.address,
+      destination: recipientAta,
+      authority: sender, // Sender signs for the transfer
+      amount: 250_000n, // adjusted for the mint's decimals
+      decimals: 6
+    });
+    ```
+  </Step>
+
+  <Step title="Gửi với bên tài trợ làm người trả phí">
+    Tạo client với bên tài trợ được đặt làm người trả phí thông qua `payer(sponsor)`,
+    sau đó gọi `client.sendTransaction`. Bên tài trợ ký để trả phí mạng
+    trong khi người gửi ký để ủy quyền chuyển token—`sendTransaction` tự động thu thập
+    mọi chữ ký của các bên được tham chiếu.
+
+    ```ts title="Sponsor Transaction Fee" highlight={13} focus={12-16}
+    const sponsor = await generateKeyPairSigner();
+
+    const transferInstruction = getTransferCheckedInstruction({
+      source: senderAta,
+      mint: mint.address,
+      destination: recipientAta,
+      authority: sender,
+      amount: 250_000n,
+      decimals: 6
+    });
+
+    const client = createClient()
+      .use(payer(sponsor)) // Sponsor pays the transaction fees
+      .use(solanaLocalRpc());
+
+    const { context } = await client.sendTransaction([transferInstruction]);
+    ```
+  </Step>
+</Steps>
+
+### Demo
+
+Để chạy demo này, hãy tạo một dự án và cài đặt các gói của nó. `"type": "module"`
+cho phép demo sử dụng `await` ở cấp cao nhất (top-level):
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system @solana-program/token-2022
+npm install --save-dev tsx
+```
+
+Trong một terminal thứ hai, khởi động mạng cục bộ trên `127.0.0.1:8899` bằng
+[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) và để nó tiếp tục chạy:
+
+```bash
+surfpool start
+```
+
+Lưu demo thành `demo.ts` và chạy bằng `npx tsx demo.ts`.
+
+```ts Demo highlight={20,64} expandable
+// Click ">" icon on left to expand demo imports
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import type { KeyPairSigner } from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { payer } from "@solana/kit-plugin-signer";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeMintInstruction,
+  getMintSize,
+  TOKEN_2022_PROGRAM_ADDRESS,
+  findAssociatedTokenPda,
+  getMintToInstruction,
+  getTransferCheckedInstruction
+} from "@solana-program/token-2022";
+
+// Generate keypairs for sender, recipient, and sponsor (fee payer)
+const sender = await generateKeyPairSigner();
+const recipient = await generateKeyPairSigner();
+const sponsor = await generateKeyPairSigner();
+
+console.log("Sender Address:", sender.address);
+console.log("Recipient Address:", recipient.address);
+console.log("Sponsor Address (Fee Payer):", sponsor.address);
+
+// Demo Setup: Create client, mint account, token accounts, and fund with initial tokens
+const { client, mint } = await demoSetup(sender, recipient, sponsor);
+
+console.log("\nMint Address:", mint.address);
+
+// Derive the Associated Token Accounts addresses (ATAs) for sender and recipient
+const [senderAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: sender.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const [recipientAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipient.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+console.log("Sender Token Account:", senderAta.toString());
+console.log("Recipient Token Account:", recipientAta.toString());
+
+// =============================================================================
+// Sponsored Token Payment Demo
+// =============================================================================
+
+// Create instruction to transfer tokens from sender to recipient
+// Transferring 250,000 base units = 0.25 tokens (with 6 decimals)
+const transferInstruction = getTransferCheckedInstruction({
+  source: senderAta,
+  mint: mint.address,
+  destination: recipientAta,
+  authority: sender, // Sender signs to authorize the transfer
+  amount: 250_000n, // 0.25 tokens
+  decimals: 6
+});
+
+// Send transaction with sponsor as fee payer using @solana/kit
+// The sponsor (client.payer) pays fees; the sender signs for the transfer
+const { context } = await client.sendTransaction([transferInstruction]);
+const signature = context.signature;
+
+console.log("\n=== Sponsored Token Payment Complete ===");
+console.log("Transaction Signature:", signature.toString());
+
+// Fetch final token account balances from the RPC
+const senderBalance = await client.rpc.getTokenAccountBalance(senderAta).send();
+const recipientBalance = await client.rpc
+  .getTokenAccountBalance(recipientAta)
+  .send();
+
+console.log("\nSender Token Account Balance:", senderBalance.value.uiAmount);
+console.log(
+  "Recipient Token Account Balance:",
+  recipientBalance.value.uiAmount
+);
+
+// Fetch transaction details
+const transaction = await client.rpc
+  .getTransaction(signature, {
+    encoding: "jsonParsed",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+
+const feePayer = transaction?.transaction.message.accountKeys?.[0];
+console.log("\nNote: The first account in accountKeys is always the fee payer");
+console.log("Fee Payer Address:", feePayer?.pubkey);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up for a sponsored token transfer demo:
+ * - Creates @solana/kit client pointing to a local validator
+ * - Airdrops SOL to sponsor for transaction fees
+ * - Generates mint keypair and creates/initializes mint account
+ * - Creates associated token accounts for sender and recipient
+ * - Mints initial tokens to sender
+ *
+ * @param sender - The sender's keypair (will be used as mint authority)
+ * @param recipient - The recipient's keypair
+ * @param sponsor - The sponsor's keypair (will pay all transaction fees)
+ * @returns Returns client instance and mint address
+ */
+async function demoSetup(
+  sender: KeyPairSigner,
+  recipient: KeyPairSigner,
+  sponsor: KeyPairSigner
+) {
+  // Create @solana/kit client with the sponsor set as the fee payer
+  const client = createClient().use(payer(sponsor)).use(solanaLocalRpc());
+
+  // Fund sponsor with SOL for transaction fees
+  await client.airdrop(sponsor.address, lamports(1_000_000_000n));
+
+  // Generate keypair to use as address of mint
+  const mint = await generateKeyPairSigner();
+
+  // Get default mint account size (in bytes), no extensions enabled
+  const space = BigInt(getMintSize());
+
+  // Get minimum balance for rent exemption
+  const rent = await client.rpc.getMinimumBalanceForRentExemption(space).send();
+
+  // Instruction to create new account for mint (token program)
+  // Invokes the system program (sponsor pays the rent)
+  const createAccountInstruction = getCreateAccountInstruction({
+    payer: sponsor,
+    newAccount: mint,
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Instruction to initialize mint account data
+  // Invokes the token 2022 program
+  const initializeMintInstruction = getInitializeMintInstruction({
+    mint: mint.address,
+    decimals: 6,
+    mintAuthority: sender.address
+  });
+
+  // Create instruction for sender's ATA (sponsor pays)
+  const createSenderAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sponsor,
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction for recipient's ATA (sponsor pays)
+  const createRecipientAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sponsor,
+      mint: mint.address,
+      owner: recipient.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Derive sender's associated token account address (ATA)
+  const [senderAta] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: sender.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Create instruction to mint initial tokens to sender
+  // Sender is the mint authority and must sign
+  const mintToInstruction = getMintToInstruction({
+    mint: mint.address,
+    token: senderAta,
+    mintAuthority: sender, // Pass signer, not just address
+    amount: 1_000_000n // Mint 1.00 tokens (1,000,000 base units with 6 decimals)
+  });
+
+  // Combine all setup instructions
+  const setupInstructions = [
+    createAccountInstruction, // Create mint account
+    initializeMintInstruction, // Initialize mint
+    createSenderAtaInstruction, // Create sender's ATA
+    createRecipientAtaInstruction, // Create recipient's ATA
+    mintToInstruction // Mint tokens to sender
+  ];
+
+  // Send transaction using @solana/kit with sponsor as fee payer
+  await client.sendTransaction(setupInstructions);
+
+  return {
+    client,
+    mint
+  };
+}
+```
+
+<Danger>
+  Khi bạn tạo một token account cho người dùng cuối, họ có thể đóng nó và nhận lại
+  SOL đã dùng cho rent. Hãy cân nhắc thu phí tạo tài khoản từ người dùng bằng
+  stablecoin, hoặc đưa chi phí này vào bài toán kinh tế của sản phẩm.
+</Danger>
+
+## Trừu tượng hóa phí ở quy mô lớn với Kora
+
+Trường người trả phí đảm nhận phần việc cốt lõi, nhưng một hệ thống không phí gas
+ở môi trường production cần nhiều hơn thế: quản lý ví của bên tài trợ, xử lý chuyển đổi token (để người dùng
+có thể "trả" phí bằng USDC), giới hạn tốc độ (rate limiting) và các biện pháp kiểm soát bảo mật.
+
+[Kora](/developers/docs/tools/kora) xử lý sự phức tạp này. Đây là một máy chủ JSON-RPC cung cấp
+trừu tượng hóa phí để người dùng không bao giờ cần SOL. Bạn có thể tài trợ toàn bộ phí hoặc
+chấp nhận thanh toán phí bằng bất kỳ token nào.
+
+Triển khai Kora chỉ với một lệnh:
+
+```bash
+cargo install kora-cli
+kora --config path/to/kora.toml rpc start --signers-config path/to/signers.toml
+```
+
+Sau đó trỏ một Kit client tới máy chủ Kora của bạn và gửi giao dịch bằng cùng
+API đã dùng ở trên:
+
+```bash
+npm install @solana/kora
+```
+
+```typescript
+import { address } from "@solana/kit";
+import { createKitKoraClient } from "@solana/kora";
+
+// A Kora-backed Kit client: Kora is the fee payer, and users pay
+// fees in the SPL token of your choice instead of SOL
+const kora = await createKitKoraClient({
+  endpoint: "https://your-kora-instance",
+  rpcUrl: "https://api.mainnet.solana.com",
+  feeToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), // USDC
+  feePayerWallet: sender // Signs to authorize the token fee payment
+});
+
+// Same instruction, same call—Kora sponsors the network fee
+const { context } = await kora.sendTransaction([transferInstruction]);
+console.log("Signature:", context.signature);
+```
+
+### Tài nguyên về Kora
+
+<Columns cols={2}>
+  <Card title="Bắt đầu nhanh với Kora" href="/developers/docs/tools/kora/getting-started/quick-start" arrow>
+    Chạy Kora cục bộ chỉ trong vài phút.
+  </Card>
+  <Card title="Demo giao dịch đầy đủ" href="/developers/docs/tools/kora/guides/full-demo" arrow>
+    Hướng dẫn triển khai giao dịch trừu tượng hóa phí hoàn chỉnh.
+  </Card>
+  <Card title="Tham chiếu API" href="/developers/docs/tools/kora/json-rpc-api" arrow>
+    Các phương thức JSON-RPC và tài liệu SDK.
+  </Card>
+  <Card title="Hướng dẫn dành cho nhà vận hành node" href="/developers/docs/tools/kora/operators" arrow>
+    Triển khai và cấu hình phiên bản Kora của riêng bạn.
+  </Card>
+</Columns>

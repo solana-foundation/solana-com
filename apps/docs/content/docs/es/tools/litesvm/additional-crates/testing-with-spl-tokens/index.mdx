@@ -1,0 +1,212 @@
+---
+title: Inicio rápido
+description:
+  Aprende a usar el crate litesvm-token para realizar pruebas con tokens SPL
+---
+
+[Ver `litesvm-token` en crates.io](https://crates.io/crates/litesvm-token)
+
+## Instalación
+
+Asegúrate de tener todas las dependencias necesarias:
+
+```bash
+cargo add --dev litesvm litesvm-token solana-sdk@4 spl-token spl-associated-token-account
+cargo add --dev solana-system-interface --features bincode
+```
+
+## Conceptos básicos de los tokens SPL
+
+En Solana, crear una token account es un proceso de dos pasos.
+
+<Steps>
+<Step title="Crear una Mint Account">
+- No tiene saldo de tokens 
+- Contiene toda la información global del token, como el suministro total, los decimales, la autoridad, etc.
+- Hay una Mint Account por token
+- El propietario es el Token Program (Tokenkeg o Token-2022)
+</Step>
+
+<Step title="Crear una token account">
+- Almacena el saldo de un token SPL específico 
+- Contiene la Mint Account para definir qué token SPL hay en esta token account 
+- Puede haber varias token accounts para una misma Mint Account 
+- El propietario es quien tiene el control sobre los tokens dentro de esta token account 
+</Step>
+</Steps>
+
+## Tipos de token accounts
+
+### Token account normal
+
+Una token account almacena tu saldo de un token SPL específico:
+
+```rust
+// Can create token accounts at ANY address
+let token_account = Keypair::new();  // Random address
+let create_ix = system_instruction::create_account(
+    &payer.pubkey(),
+    &token_account.pubkey(),  // Any address you want
+    rent,
+    165,  // Token account size
+    &spl_token::id(),
+);
+let init_ix = spl_token::instruction::initialize_account(
+    &spl_token::id(),
+    &token_account.pubkey(),
+    &mint,
+    &owner.pubkey(),
+)?;
+```
+
+<Columns cols={2}>
+  <Card title="Ventajas" icon="check">
+    - Se pueden crear varias token accounts para el mismo mint/propietario
+    - Flexible: se puede usar cualquier dirección
+  </Card>
+
+  <Card title="Desventajas" icon="x">
+    - No es determinista: hay que rastrear las direcciones manualmente
+    - El destinatario debe indicarte a qué cuenta enviar
+    - Genera confusión con varias cuentas
+  </Card>
+</Columns>
+
+<Info>
+  **Cuándo usarla:** cuentas temporales o de depósito en garantía (escrow), cuentas propiedad de un programa con lógica
+  personalizada, cuando necesitas varias cuentas para el mismo token y estrategias
+  avanzadas de DeFi.
+</Info>
+
+### Associated Token Account (ATA)
+
+Una ATA es una token account ubicada en una dirección PDA determinista:
+
+```rust
+// ATA address is ALWAYS the same for owner + mint
+let ata = get_associated_token_address(&owner.pubkey(), &mint);
+// Address derived from: [owner_pubkey, token_program_id, mint]
+```
+
+Cómo se deriva la dirección de la ATA:
+
+```rust
+// The ATA address is a PDA of the Associated Token Program;
+// the account itself is owned by the Token Program
+let (ata, bump) = Pubkey::find_program_address(
+    &[
+        owner.as_ref(),
+        spl_token::id().as_ref(),
+        mint.as_ref(),
+    ],
+    &spl_associated_token_account::id(),  // ATA program
+);
+```
+
+<Columns cols={2}>
+  <Card title="Ventajas" icon="check">
+    - Una cuenta canónica por cada par propietario/mint
+    - Determinista: cualquiera puede calcular la dirección
+    - Simplifica los pagos: solo se necesita la dirección de la wallet + el mint
+    - Convención estándar en todas las aplicaciones de Solana
+  </Card>
+
+  <Card title="Desventajas" icon="x">
+    - Solo puede haber UNA ATA por cada par propietario/mint (por diseño)
+  </Card>
+</Columns>
+
+<Info>
+  **Recomendado en la mayoría de los casos:** aplicaciones de wallet, protocolos DeFi, tenencias
+  de NFT, sistemas de pago y cualquier transferencia de tokens orientada al usuario.
+</Info>
+
+## Ejemplo rápido
+
+Este es un ejemplo completo de cómo crear un mint de token y acuñar tokens:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_token::{
+    get_spl_account,
+    spl_token::{native_mint::DECIMALS, state::Account as TokenAccount},
+    CreateAccount, CreateMint, MintTo, Transfer,
+};
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL,
+    signature::{Keypair, Signer},
+};
+
+#[test]
+fn test_create_and_mint_tokens() {
+    let mut svm = LiteSVM::new();
+
+    // Create payer account and fund it
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL).unwrap();
+
+    // Create a new SPL token mint with the payer as the mint authority
+    let mint = CreateMint::new(&mut svm, &payer)
+        .authority(&payer.pubkey())
+        .decimals(DECIMALS)
+        .send()
+        .unwrap();
+
+    // Create a token account for the payer
+    let token_account = CreateAccount::new(&mut svm, &payer, &mint)
+        .owner(&payer.pubkey())
+        .send()
+        .unwrap();
+
+    // Mint tokens into the payer's token account
+    MintTo::new(&mut svm, &payer, &mint, &token_account, 1000)
+        .owner(&payer)
+        .send()
+        .unwrap();
+
+    // Verify balance
+    let token_account: TokenAccount = get_spl_account(&svm, &token_account).unwrap();
+    let account_balance = token_account.amount;
+    assert_eq!(account_balance, 1000)
+}
+```
+
+## Conceptos clave
+
+### Decimales del token
+
+La mayoría de los tokens usan decimales para representar cantidades fraccionarias:
+
+```rust
+// SOL has 9 decimals
+let one_sol = 10_u64.pow(9);  // 1_000_000_000 lamports
+
+// USDC has 6 decimals
+let one_usdc = 10_u64.pow(6); // 1_000_000 micro-USDC
+
+// Always account for decimals in calculations
+let amount_tokens = 100;
+let amount_raw = amount_tokens * 10_u64.pow(decimals as u32);
+```
+
+### Relaciones entre cuentas
+
+Es fundamental comprender las relaciones entre las cuentas:
+
+- **Mint Account**: define el token (suministro, decimales, autoridades)
+- **Token Account**: contiene los tokens de un propietario específico
+- **Associated Token Account**: token account determinista para un par
+  propietario+mint
+- **Mint Authority**: puede crear tokens nuevos
+- **Freeze Authority**: puede congelar token accounts (opcional)
+
+## Solución de problemas
+
+### Errores comunes
+
+| Error                       | Causa                                               | Solución                                |
+| --------------------------- | --------------------------------------------------- | --------------------------------------- |
+| `AccountNotFound`           | Se intenta usar una cuenta que no existe         | Asegúrate de crear la cuenta antes de usarla    |
+| `AccountAlreadyInitialized` | Se intenta inicializar una cuenta que ya está inicializada | Comprueba si la cuenta existe antes de crearla |
+| `InsufficientFunds`         | No hay suficientes lamports para rent ni suficientes tokens para la transferencia | Asegúrate de contar con fondos o tokens acuñados suficientes       |
+| `OwnerMismatch`             | La cuenta pertenece a un programa incorrecto                      | Verifica que el ID del programa sea el correcto al crearla |

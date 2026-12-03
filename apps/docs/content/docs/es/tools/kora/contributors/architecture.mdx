@@ -1,0 +1,97 @@
+---
+title: Arquitectura
+description:
+  Cómo viaja una solicitud a través de un nodo Kora y en qué parte del crate se encuentra cada etapa. Empieza aquí antes de hacer tu primer cambio.
+---
+
+Kora es un workspace de Rust con tres crates:
+
+- `kora-lib` contiene la lógica central y el servidor RPC,
+- `kora-cli` compila el binario `kora` que ejecutan los operadores, y
+- `kora-deploy` es una herramienta especializada de despliegue de programas, con versionado independiente.
+  Todo lo que aparece a continuación se encuentra en `crates/lib/src`, salvo que se indique lo contrario.
+
+## El ciclo de vida de una solicitud
+
+El siguiente diagrama muestra el flujo general de una transacción a través de Kora.
+Comprender la ruta de las llamadas es importante para configurar un nodo Kora y añadir
+nuevas funcionalidades.
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/tools/kora/request-lifecycle-light.svg" alt="A transaction travels from the client app through the gateway, validation, plugins, and signing, before Kora either returns it or broadcasts it. Each stage is governed by a matching section of kora.toml or signers.toml." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/tools/kora/request-lifecycle.svg" alt="A transaction travels from the client app through the gateway, validation, plugins, and signing, before Kora either returns it or broadcasts it. Each stage is governed by a matching section of kora.toml or signers.toml." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/tools/kora/request-lifecycle-sm-light.svg" alt="A transaction travels from the client app through the gateway, validation, plugins, and signing, before Kora either returns it or broadcasts it. Each stage is governed by a matching section of kora.toml or signers.toml." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/tools/kora/request-lifecycle-sm.svg" alt="A transaction travels from the client app through the gateway, validation, plugins, and signing, before Kora either returns it or broadcasts it. Each stage is governed by a matching section of kora.toml or signers.toml." />
+</Frame>
+
+## Dónde se encuentra cada etapa
+
+| Etapa en el diagrama | Código fuente                               | Punto de entrada                           |
+| -------------------- | ------------------------------------ | ------------------------------------- |
+| Puerta de enlace              | `rpc_server/server.rs`               | `run_rpc_server`                      |
+| Despacho             | `rpc_server/rpc.rs`                  | `KoraRpc`                             |
+| Lógica por método     | `rpc_server/method/`                 | un archivo por método JSON-RPC          |
+| Validación           | `validator/transaction_validator.rs` | `TransactionValidator`                |
+| Plugins              | `plugin/mod.rs`                      | `TransactionPluginRunner`             |
+| Firma              | `signer/`                            | respaldada por el crate `solana-keychain` |
+
+Otros dos archivos que conviene conocer: `config.rs` define todo el esquema de `kora.toml`, y
+`state.rs` guarda la configuración deserializada en un estado global del proceso.
+
+### Cómo leer el servidor RPC
+
+`rpc.rs` es una capa de despacho ligera, con un método por cada endpoint JSON-RPC, y la
+forma más rápida de ver toda la API. La lógica de cada método está en su propio archivo dentro de
+`rpc_server/method/`. Lee `sign_transaction.rs` de principio a fin; los demás métodos
+de firma son variaciones de este.
+
+### Cómo leer el validador
+
+`transaction_validator.rs` y el módulo `transaction/instruction_util/` contienen
+la lógica para validar transacciones e instrucciones. Además, están las
+pruebas de propiedades de seguridad de fee-payer-policy, que se organizan en un archivo por cada programa restringido
+en `validator/transaction_validator/fee_payer_policy_props/`.
+
+## Convenciones que conviene conocer
+
+**Validación predeterminada.** Cada indicador de `[validation.fee_payer_policy]`
+tiene como valor predeterminado `false`, y las estructuras de la política llevan `#[serde(default)]`. Esa
+combinación es deliberada: añadir una instrucción recién restringida no debe romper la configuración
+de un operador existente, y debe traducirse en una denegación en lugar de
+una autorización accidental. Conserva ambas cosas cuando añadas un indicador.
+
+**Valida la transacción resuelta, nunca la original.** La
+`VersionedTransaction` original solo expone las claves de cuenta estáticas, por lo que validar o
+calcular el precio de una transacción V0 a partir de ella omite en silencio las cuentas de las tablas de búsqueda y
+cobra de menos. `VersionedTransactionResolved::from_transaction` resuelve esas
+direcciones desde el principio, por lo que todas las etapas posteriores reciben el tipo resuelto.
+
+## Cómo añadir un plugin de transacciones
+
+Los plugins implementan el trait `TransactionPlugin` en `plugin/mod.rs`. Tiene dos
+métodos: `validate` se ejecuta con cada transacción durante los flujos de firma, y
+`validate_config` se ejecuta una vez al inicio y devuelve errores y advertencias para el
+operador. Un `PluginExecutionContext` indica al plugin cuál de los cuatro métodos de
+firma lo invocó.
+
+`TransactionPluginRunner::from_config` hace match sobre `TransactionPluginType`,
+definido en `config.rs`. Un nuevo plugin integrado consiste en una nueva variante ahí más un nuevo
+brazo de match en el runner. Los dos plugins que se incluyen actualmente son `gas_swap` y
+`deploy_authority`.
+
+## Pruebas
+
+Kora mantiene la configuración en un estado global del proceso, por lo que `tests/` declara un
+target `[[test]]` por fase, y cada target arranca su propio surfnet integrado más un
+nodo Kora, inicializado desde cero. Una configuración por binario: una nueva fase necesita un nuevo
+target, no un nuevo módulo en uno existente.
+
+```bash
+cargo test -p tests --test <target>
+```
+
+Todo lo demás se conecta mediante el `justfile`. Léelo en lugar de
+reconstruir los comandos a mano.

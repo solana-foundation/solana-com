@@ -1,0 +1,309 @@
+---
+title: "Захист від MEV за допомогою Jito DontFront"
+sidebarTitle: "Захист від MEV за допомогою Jito DontFront"
+description: "Захистіть транзакції Solana від sandwich-атак за допомогою функції dontfront від Jito: принцип роботи, правила впорядкування бандлів, чайові та приклади на TypeScript і Rust."
+---
+
+Maximal Extractable Value (MEV) — це вартість, яку можна отримати шляхом
+зміни порядку, включення або виключення транзакцій у блоці. MEV не є
+унікальним для якогось одного ланцюга: це фундаментальна властивість будь-якого блокчейну, де
+виробники блоків контролюють порядок транзакцій. Деякі форми MEV, як-от арбітраж,
+допомагають підтримувати ефективність ринків, усуваючи розбіжності в цінах між DEX.
+Інші, як-от sandwich-атаки, забирають вартість безпосередньо у користувачів. Для розробників,
+які створюють DeFi-застосунки, це може означати гіршу якість виконання угод і втрачений
+прибуток.
+
+Цей посібник присвячено sandwich-атакам — поширеній формі шкідливого MEV — і способам
+їх пом'якшення за допомогою функції `dontfront` від Jito.
+
+Рекомендовано попередньо прочитати:
+[Jito Bundles](/developers/docs/tools/transaction-landing#jito-bundles)
+
+## MEV у Solana
+
+Архітектура Solana вже зменшує площу поверхні для MEV порівняно з ланцюгами
+з публічними мемпулами. Транзакції пересилаються безпосередньо наступному лідеру
+блоку, а не лежать у спільному мемпулі, а необроблені транзакції
+застарівають після 150 блоків (приблизно 30 секунд при slot тривалістю 200 мс). Це значно звужує
+вікно для пошуковців, у межах якого вони можуть помітити очікувані транзакції та відреагувати на них.
+
+Утім, видобуток MEV усе одно відбувається. Пошуковці з оптимізованою інфраструктурою
+та прямими з'єднаннями з validator можуть спостерігати за потоком транзакцій і реагувати на нього.
+Значна частина MEV-активності в Solana — це атомарний арбітраж: боти, які усувають різницю
+в цінах між DEX в межах однієї транзакції. Цей тип MEV загалом
+корисний, адже підвищує узгодженість цін між ринками.
+
+Шкідливий різновид — sandwich-атаки — це те, від чого розробникам слід
+активно захищатися.
+
+## Що таке sandwich-атака?
+
+Sandwich-атака відбувається, коли пошуковець виявляє ваш очікуваний своп і зловживає
+порядком транзакцій:
+
+1. **Front-run** (випередження): пошуковець купує токен перед вашою угодою, підвищуючи
+   ціну
+2. **Ваша угода виконується** за гіршою ціною, ніж очікувалося
+3. **Back-run** (замикання): пошуковець продає токен після вашої угоди, забираючи
+   різницю собі
+
+У Solana це може відбуватися через
+[бандли Jito](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles). Пошуковець
+подає бандл транзакцій на кшталт:
+`[frontrun_tx, your_tx, backrun_tx]`, і block engine виконує їх
+атомарно в заданому порядку. Жертва отримує гіршу ціну виконання, а пошуковець
+отримує прибуток зі спреду.
+
+## Як працює DontFront
+
+[DontFront](https://docs.jito.wtf/lowlatencytxnsend/#sandwich-mitigation) — це
+функція block engine від Jito, яка не дозволяє пошуковцям розміщувати
+транзакції перед вашою в бандлі.
+
+Механізм: додайте будь-який дійсний публічний ключ Solana, що починається з `jitodontfront`,
+до будь-якої інструкції у вашій транзакції. Block engine розпізнає цей префікс
+і застосовує правило: **будь-який бандл, що містить вашу транзакцію, повинен розмістити її
+за індексом 0**.
+
+```
+Without dontfront:  [frontrun_tx, your_tx, backrun_tx]  ← sandwich possible
+With dontfront:     [your_tx, ...]                       ← your tx must be first
+```
+
+### Покроково
+
+1. **Оберіть дійсну адресу**, що починається з `jitodontfront` (наприклад,
+   `jitodontfront111111111111111111111111111111`). Акаунт не обов'язково має
+   існувати в мережі: його ніколи не читають і не записують. Перевірити, що рядок є
+   дійсною адресою, можна за допомогою функції
+   [`assertIsAddress`](https://www.solanakit.com/api/functions/assertIsAddress)
+   з @solana/kit або ввівши адресу в Solana Explorer, щоб
+   побачити, чи вона розпізнається. Ось приклад
+   [недійсної адреси](https://explorer.solana.com/address/jitodontfront11111111111111111111111111111INVALID).
+
+2. **Додайте її як акаунт лише для читання без підпису** до будь-якої інструкції у вашій
+   транзакції. Позначте його як лише для читання для оптимальної швидкості потрапляння в блок. Більшість програм
+   (зокрема System Program) ігнорують зайві акаунти понад ті, що вони очікують.
+
+3. **Надішліть через Jito block engine**:
+   - `sendTransaction`:
+     `https://mainnet.block-engine.jito.wtf/api/v1/transactions`
+   - `sendBundle`: `https://mainnet.block-engine.jito.wtf/api/v1/bundles`
+
+   Документація:
+   [sendTransaction](https://docs.jito.wtf/lowlatencytxnsend/#sendtransaction)
+   і [sendBundle](https://docs.jito.wtf/lowlatencytxnsend/#sendbundle)
+
+4. Block engine виявляє префікс `jitodontfront` і застосовує правила
+   впорядкування.
+
+### Що відбувається в Block Engine
+
+Коли block engine бачить транзакцію з акаунтом `jitodontfront`:
+
+- Через `sendTransaction`: транзакція захищена. Жоден бандл не може розмістити
+  іншу транзакцію перед нею
+- Через `sendBundle`: транзакція повинна бути за індексом 0, інакше весь бандл
+  відхиляється
+
+Транзакції та бандли, що не містять акаунта `jitodontfront`,
+не зазнають впливу.
+
+## Правила впорядкування бандлів
+
+Ці правила застосовуються, коли транзакція `jitodontfront` міститься в бандлі.
+
+### Дозволені схеми
+
+```
+[tx_with_dontfront, tip]
+[tx_with_dontfront, arbitrage, tip]
+[tx_with_dontfront_signer1, tx_with_dontfront_signer1_and_signer2, tip]
+```
+
+### Кілька транзакцій DontFront в одному бандлі
+
+Кілька транзакцій dontfront в одному бандлі дозволені, якщо виконуються **обидві**
+умови:
+
+1. Усі транзакції dontfront розташовані **безперервно на початку** бандла
+2. Кожна транзакція dontfront має **принаймні одного спільного підписанта** з першою
+   транзакцією dontfront
+
+```
+✅ [txA_df, txB_df, txC_df, arbitrage, tip]
+   (contiguous at front, overlapping signers)
+
+✅ [txA_df_signer1_signer2, txB_df_signer1_signer3, txC_df_signer2_signer4]
+   (each shares a signer with txA)
+```
+
+### Відхилені схеми
+
+```
+❌ [tip, tx_with_dontfront]
+   → dontfront tx is not at index 0
+
+❌ [txA_df_signer1, txB_df_signer2]
+   → no overlapping signer between txA and txB
+
+❌ [trade, tx_with_dontfront, arbitrage, tip]
+   → dontfront tx is not at the front
+```
+
+## Приклади інтеграції
+
+Для швидкого рецепта коду дивіться
+[запис у cookbook про захист від MEV](/developers/cookbook/transactions/mev-protection).
+
+### TypeScript (@solana/kit)
+
+Основна ідея — допоміжна функція, що додає акаунт dontfront до будь-якої інструкції:
+
+<CodeGroup>
+
+```ts Kit highlight={12-20}
+import {
+  address,
+  AccountRole,
+  type Instruction,
+  type Address
+} from "@solana/kit";
+
+const DONT_FRONT: Address = address(
+  "jitodontfront111111111111111111111111111111"
+);
+
+function withDontFront(ix: Instruction): Instruction {
+  return {
+    ...ix,
+    accounts: [
+      ...(ix.accounts ?? []),
+      { address: DONT_FRONT, role: AccountRole.READONLY }
+    ]
+  };
+}
+```
+
+```rs Rust highlight={10-15}
+use solana_sdk::{
+    instruction::{AccountMeta, Instruction},
+    pubkey::Pubkey,
+};
+use std::str::FromStr;
+
+const DONT_FRONT_ACCOUNT: &str =
+    "jitodontfront111111111111111111111111111111";
+
+fn with_dontfront(ix: &mut Instruction) {
+    let dontfront =
+        Pubkey::from_str(DONT_FRONT_ACCOUNT).unwrap();
+    ix.accounts
+        .push(AccountMeta::new_readonly(dontfront, false));
+}
+```
+
+</CodeGroup>
+
+Потім надішліть підписану транзакцію до Jito block engine замість
+звичайного RPC-вузла. Завжди використовуйте кодування base64. Base58 у API Jito
+застаріло.
+
+<CodeGroup>
+
+```ts Kit highlight={1-2,10}
+const response = await fetch(
+  "https://mainnet.block-engine.jito.wtf/api/v1/transactions",
+  {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "sendTransaction",
+      params: [base64Tx, { encoding: "base64" }]
+    })
+  }
+);
+```
+
+```rs Rust highlight={2,5-6}
+let serialized = bincode::serialize(&tx)?;
+let base64_tx = base64::engine::general_purpose::STANDARD
+    .encode(&serialized);
+
+let response = client
+    .post("https://mainnet.block-engine.jito.wtf/api/v1/transactions")
+    .json(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "sendTransaction",
+        "params": [base64_tx, {"encoding": "base64"}]
+    }))
+    .send()
+    .await?;
+```
+
+</CodeGroup>
+
+## Найкращі практики
+
+DontFront — це один із рівнів захисту. Надійна стратегія пом'якшення MEV поєднує
+кілька підходів:
+
+### Захист на рівні транзакції
+
+- **Встановлюйте жорсткі допуски проковзування.** Найефективніший захист від
+  sandwich-атак — обмеження прийнятного проковзування у свопах. Менше вікно
+  проковзування зменшує маржу прибутку, доступну атакувальникам, і робить вашу
+  транзакцію менш привабливою для sandwich-атаки.
+
+- **Встановлюйте відповідні чайові та пріоритетні комісії.** Під час перевантаження вищі чайові та
+  пріоритетні комісії підвищують ймовірність того, що ваша транзакція/бандл швидко потрапить у блок,
+  зменшуючи вікно для дій пошуковців. Докладніше про те, як встановлювати відповідні чайові, дивіться в документації Jito про
+  [суми чайових](https://docs.jito.wtf/lowlatencytxnsend/#tip-amount).
+
+- **Оптимізуйте використання обчислювальних одиниць.** Кожен блок має обмежену кількість
+  доступних обчислювальних одиниць (і акаунти мають обмежену кількість обчислювальних одиниць
+  на блок). Щоб максимізувати ймовірність включення вашої транзакції/бандла
+  в блок, оптимізуйте використання обчислювальних одиниць. Докладніше дивіться в посібнику
+  [Як оптимізувати використання обчислень у Solana](/developers/cookbook/transactions/optimize-compute).
+
+### Специфічне для DontFront
+
+1. **Позначайте акаунт dontfront як лише для читання.** Позначка як доступного для запису працює, але
+   режим лише для читання
+   [оптимізує швидкість потрапляння в блок](https://docs.jito.wtf/lowlatencytxnsend/#sandwich-mitigation).
+
+2. **Використовуйте унікальний pubkey dontfront для кожного застосунку.** Працює будь-який pubkey, що починається з
+   `jitodontfront`. Використання унікального варіанта (наприклад,
+   `jitodontfront111111111111111111111111111123`) дає змогу розрізняти використання в
+   різних застосунках під час перегляду даних у мережі.
+
+3. **DontFront підтримує Address Lookup Tables.** Акаунт dontfront можна
+   включити через ALT. Але не використовуйте ALT для акаунтів чайових.
+
+## Обмеження
+
+- **Лише block engine.** DontFront забезпечується тільки Jito block engine.
+  Транзакції, надіслані безпосередньо до validator (в обхід Jito), не
+  захищені.
+
+- **Не гарантія.** З документації Jito: _"Ця функція може допомогти зменшити кількість sandwich-атак,
+  але це не гарантовано, і вона не є рішенням для всіх
+  варіацій впорядкування транзакцій, зокрема будь-якого впорядкування, яке здійснюють треті
+  сторони."_
+
+- **Лише Mainnet/Testnet.** Це функція Jito block engine. Вона не
+  працює в devnet або на localhost.
+
+## Джерела
+
+- [Документація Jito: Sandwich Mitigation](https://docs.jito.wtf/lowlatencytxnsend/#sandwich-mitigation)
+- [Документація Jito: sendTransaction](https://docs.jito.wtf/lowlatencytxnsend/#sendtransaction)
+- [Документація Jito: sendBundle](https://docs.jito.wtf/lowlatencytxnsend/#sendbundle)
+- [Документація Jito: Tip Accounts](https://docs.jito.wtf/lowlatencytxnsend/#gettipaccounts)
+- [Документація Jito: Tip Amounts](https://docs.jito.wtf/lowlatencytxnsend/#tip-amount)
+- [Tip Floor API](https://bundles.jito.wtf/api/v1/bundles/tip_floor)
+- [@solana/kit на GitHub](https://github.com/anza-xyz/kit)
+- [solana-sdk на crates.io](https://crates.io/crates/solana-sdk)

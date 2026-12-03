@@ -1,0 +1,214 @@
+---
+title: PDA Hesapları
+sidebarTitle: "PDA hesapları"
+description:
+  invoke_signed ve Anchor'ın init kısıtlamasını kullanarak Solana PDA adreslerinde zincir üstü hesaplar oluşturun. Kod örnekleriyle invoke_signed doğrulama akışı ve Anchor PDA oluşturma kalıpları.
+type: tutorial
+prerequisites:
+  - /developers/docs/core/pda
+  - /developers/docs/core/pda/pda-derivation
+  - /developers/docs/core/cpi
+related:
+  - /developers/docs/core/cpi/cpi-with-pda
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/program-deployment
+---
+
+{/* TOC: PDA Signing via invoke_signed, Create a PDA Account */}
+
+<Info>
+  **Özet**
+
+  PDA hesaplarını, PDA'nın seed'leriyle `invoke_signed` kullanarak oluşturun. Bir PDA adına yalnızca
+  sahibi olan program imza atabilir. Anchor'ın `init` kısıtlaması
+  PDA hesabı oluşturmayı otomatikleştirir.
+</Info>
+
+## `invoke_signed` ile PDA İmzalama
+
+Bir program, CPI sırasında bir PDA adına imza atması gerektiğinde PDA'nın seed'leriyle
+`invoke_signed` kullanır. Çalışma zamanı, seed'lerin beklenen PDA'yı **çağıran programın ID'si** ile
+türettiğini doğrular; böylece yalnızca sahibi olan program imza atabilir. Tam doğrulama akışı için
+[PDA İmzalama](/developers/docs/core/cpi/cpi-cost-model#pda-signing) bölümüne bakın.
+
+<Security title="Control what a PDA signature authorizes">
+  Çalışma zamanı, PDA'nın sahibinin programınız olup olmadığını kontrol eder. İmzanın ne için
+  kullanıldığını kontrol etmez. `invoke_signed` içinde çağrılan program, o PDA'nın imzasının izin verdiği
+  her şeyi yapabilir; bu nedenle:
+
+  - İmzalayan seed'leri hiçbir zaman ham instruction data'dan değil, doğrulanmış hesaplardan ve saklanan
+    durumdan oluşturun. Çağıranın sağladığı seed'ler, hangi PDA'nızın imza atacağını çağıranın seçmesine olanak tanır.
+  - İmzalamadan önce çağırdığınız programın ID'sini doğrulayın (bkz.
+    [CPI](/developers/docs/core/cpi)).
+  - PDA'yı yeniden türetin ve iletilen hesapla karşılaştırın; böylece
+    imza, amaçladığınız hesabı kapsar.
+</Security>
+
+## PDA Hesabı Oluşturma
+
+Bir PDA türetmek ile bir PDA'da hesap oluşturmak ayrı işlemlerdir. Adresi türettikten sonra
+hesabı açıkça oluşturmanız gerekir.
+
+Bir PDA'da hesap oluşturmak için, türetmeyi yapan program System Program'ın
+`create_account` instruction'ını [`invoke_signed`](/developers/docs/core/cpi) aracılığıyla çağırır ve
+çalışma zamanının programın o adres üzerindeki yetkisini doğrulayabilmesi için
+PDA'nın seed'lerini iletir.
+
+Aşağıdaki örnek, program tarafından türetilmiş bir adrese sahip yeni bir hesap oluşturmak için
+[Anchor çerçevesini](https://www.anchor-lang.com/docs)
+kullanır. Program, yeni hesabı oluşturan tek bir `initialize` instruction'ı içerir;
+bu hesap, kullanıcı adresini ve PDA'yı türetmek için kullanılan
+bump seed'i saklayacaktır.
+
+Bu örneği Anchor CLI ile yerel olarak çalıştırmak için:
+
+1. Tek dosyalı bir program ve bir Mocha testi içeren bir proje oluşturun:
+
+   ```bash Terminal
+   anchor init pda-account --template single --test-template mocha
+   cd pda-account
+   ```
+
+2. `programs/pda-account/src/lib.rs` dosyasını aşağıdaki programla ve
+   `tests/pda-account.ts` dosyasını teste ait kodla değiştirin.
+3. Programın `declare_id!` değerini projenizin program ID'sine yönlendirin:
+
+   ```bash Terminal
+   anchor keys sync
+   ```
+
+   Bu adım olmadan `anchor build` yalnızca
+   `Program ID mismatch detected` uyarısı verir ve `anchor test`,
+   `DeclaredProgramIdMismatch` (Anchor 1.1.2) veya
+   `This program may not be used for executing instructions` gibi bir hatayla başarısız olur.
+
+4. Programı derleyin ve testi çalıştırın:
+
+   ```bash Terminal
+   anchor test
+   ```
+
+```rs Program highlight={12,14,27,29,40-41}
+use anchor_lang::prelude::*;
+
+declare_id!("75GJVCJNhaukaa2vCCqhreY31gaphv7XTScBChmr1ueR");
+
+#[program]
+pub mod pda_account {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let account_data = &mut ctx.accounts.pda_account;
+        // store the address of the `user`
+        account_data.user = *ctx.accounts.user.key;
+        // store the canonical bump
+        account_data.bump = ctx.bumps.pda_account;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        // define the seeds to derive the PDA
+        seeds = [b"data", user.key().as_ref()],
+        // use the canonical bump
+        bump,
+        payer = user,
+        space = 8 + DataAccount::INIT_SPACE // 8 bytes for Anchor account discriminator
+    )]
+    pub pda_account: Account<'info, DataAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct DataAccount {
+    pub user: Pubkey,
+    pub bump: u8,
+}
+```
+
+`init` kısıtlaması, Anchor'a PDA'yı adres olarak kullanarak yeni bir hesap oluşturmak için
+[System Program'ı çağırmasını](/developers/docs/core/programs/builtin-programs#the-system-program)
+bildirir. PDA'yı oluşturmak için kullanılan seed'ler şunlardır:
+
+- Sabit dize: "data"
+- Instruction'da sağlanan kullanıcı hesabının adresi
+- Kanonik bump seed
+
+Bu örnekte bump kısıtlamasına bir değer atanmadığından Anchor, PDA'yı türetmek ve bump'ı bulmak için
+`find_program_address` kullanır.
+
+```rust pda_account
+#[account(
+    init,
+    seeds = [b"data", user.key().as_ref()],
+    bump,
+    payer = user,
+    space = 8 + DataAccount::INIT_SPACE // 8 bytes for Anchor account discriminator
+)]
+pub pda_account: Account<'info, DataAccount>,
+```
+
+Aşağıdaki test dosyası, program tarafından türetilmiş bir adrese sahip yeni bir hesap oluşturmak üzere
+`initialize` instruction'ını çağıran bir işlem içerir. Dosya, PDA'yı
+türetmek için gereken kodu da içerir.
+
+Örnek ayrıca oluşturulacak yeni hesabın
+nasıl getirileceğini de gösterir.
+
+```ts Test
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { PdaAccount } from "../target/types/pda_account";
+import { PublicKey } from "@solana/web3.js";
+
+describe("pda-account", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.PdaAccount as Program<PdaAccount>;
+  const user = provider.wallet as anchor.Wallet;
+
+  // Derive the PDA address using the seeds specified on the program
+  const [PDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("data"), user.publicKey.toBuffer()],
+    program.programId
+  );
+
+  it("Is initialized!", async () => {
+    const transactionSignature = await program.methods
+      .initialize()
+      .accounts({
+        user: user.publicKey
+      })
+      .rpc();
+
+    console.log("Transaction Signature:", transactionSignature);
+  });
+
+  it("Fetch Account", async () => {
+    const pdaAccount = await program.account.dataAccount.fetch(PDA);
+    console.log(JSON.stringify(pdaAccount, null, 2));
+  });
+});
+```
+
+<Warning>
+  `initialize` instruction'ını aynı `user` adresi
+  seed'iyle tekrar çağırırsanız işlem başarısız olur. Bunun nedeni, türetilen adreste
+  zaten bir hesabın bulunmasıdır.
+</Warning>
+
+<Security title="Reinitialization with init_if_needed">
+  Anchor'ın `init` kısıtlaması, hesap mevcutsa başarısız olur; yukarıdaki davranış budur.
+  `init_if_needed` ise her durumda başarılı olur ve işleyicinizi mevcut bir hesap üzerinde çalıştırır.
+  İşleyici başlangıç durumunu koşulsuz yazarsa, çağıran kişi etkin bir hesabı sıfırlayabilir; örneğin
+  saklanan `user` değerinin üzerine yazabilir veya bakiyeyi sıfırlayabilir. Mümkün olduğunda `init` kullanın;
+  `init_if_needed` kullanırken hesaba yazmadan önce hesabın zaten başlatılıp başlatılmadığını kontrol edin.
+</Security>

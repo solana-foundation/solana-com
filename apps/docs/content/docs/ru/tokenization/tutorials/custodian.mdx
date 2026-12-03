@@ -1,0 +1,254 @@
+---
+title: Хранение токена с ограниченным доступом в роли кастодиана
+sidebarTitle: "Хранение в роли кастодиана"
+description:
+  "Выступите на стороне кастодиана для токена с ограниченным доступом: выведите кастодиальный адрес, добавьте его в список разрешённых, примите актив, отследите заморозку и выполните сверку на заданном уровне подтверждения."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/custody-integration
+  - /developers/docs/tokenization/tutorials/issuing/operate-the-token
+  - /developers/docs/defi/exchange
+"og:title": Custodian Integration Tutorial for Gated Tokens on Solana
+"twitter:title": Custodian Integration Tutorial for Gated Tokens on Solana
+---
+
+import DeriveAta from "/snippets/examples/paths/assets/gated-token/derive-ata.mdx";
+import DisplayThawed from "/snippets/examples/paths/assets/gated-token/display-thawed.mdx";
+import ReadThawed from "/snippets/examples/paths/assets/gated-token/read-thawed.mdx";
+import DisplayFrozen from "/snippets/examples/paths/assets/gated-token/display-frozen.mdx";
+import ReadFrozen from "/snippets/examples/paths/assets/gated-token/read-frozen.mdx";
+import FinalizedConfig from "/snippets/examples/paths/assets/gated-token/finalized-config.mdx";
+import DisplayFinalized from "/snippets/examples/paths/assets/gated-token/display-finalized.mdx";
+import ReadFinalized from "/snippets/examples/paths/assets/gated-token/read-finalized.mdx";
+import SolanaAccount from "/snippets/examples/paths/assets/gated-token/solana-account.mdx";
+import PositionListing from "/snippets/examples/paths/assets/gated-token/position-listing.mdx";
+
+В [руководстве по выпуску](/developers/docs/tokenization/tutorials/issuing) токен с ограниченным доступом создаётся
+со стороны эмитента. Здесь рассматривается сторона кастодиана: система хранения
+держит актив для клиента и должна учитывать действия эмитента, связанные
+с его средствами контроля. Руководство продолжает работу с минтом из раздела
+[ограничение круга держателей](/developers/docs/tokenization/tutorials/issuing/gate-the-holders),
+поэтому `$MINT` и `$LIST` уже должны быть экспортированы в той же сети.
+
+<Info>
+**Шаги кастодиана и эмитента**
+
+Шаги на стороне кастодиана читают кастодиальный аккаунт с помощью `spl-token`,
+который входит в установку Solana CLI. Чтобы читать его ещё и из кода, используйте
+скрипты `derive-ata` и `read-account` из проекта на Kit, Web3.js v3 или Rust
+из руководства по выпуску. Команды `spl-token` используют `$RPC_URL`, если он
+задан, иначе — devnet. Шаги на стороне эмитента запускают скрипты из руководства
+по выпуску и помечены там, где встречаются: в реальной интеграции их выполняет
+другая сторона.
+</Info>
+
+<Steps titleSize="h2">
+
+<Step title="Создайте кастодиальный адрес">
+
+Кастодиан хранит актив по адресу, который контролирует. Здесь файл ключа
+заменяет то, что выдаёт ваш бэкенд управления ключами; о том, как это выглядит
+в продакшене, см. [выбор бэкенда](/developers/docs/tools/keychain/choosing-a-backend).
+В этом руководстве кастодиан ничего не подписывает, поэтому SOL ему не нужны.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-custodian.json
+export CUSTODIAN=$(solana-keygen pubkey ~/.config/solana/demo-custodian.json)
+```
+
+</Step>
+
+<Step title="Выведите адрес token account до его создания">
+
+Актив хранится не по адресу вашего кошелька, а в associated token
+account, производном от этого кошелька и минта. Задействованы два адреса:
+
+- **Кошелёк** — это то, что эмитент добавляет в список разрешённых. Таково
+  решение об онбординге.
+- **Associated token account** хранит баланс, именно его замораживает эмитент
+  и именно его читает ваша сверка.
+
+Адрес associated token account детерминирован, поэтому его можно вычислить до
+создания аккаунта и настроить мониторинг и сверку до первого перевода.
+Сохраните скрипт как `derive-ata.ts` (в Rust — `src/bin/derive-ata.rs`)
+и запустите его с `$CUSTODIAN`.
+
+<DeriveAta />
+
+Экспортируйте выведенный им `Associated token address` как `CUSTODY_ATA`;
+он используется в приведённых ниже чтениях:
+
+```bash Terminal
+export CUSTODY_ATA=<the associated token address>
+```
+
+Если ваша платформа меняет кошельки для каждого клиента или депозита, каждый
+кошелёк нужно добавить в список разрешённых до получения актива (см.
+[интеграцию кастодиана](/developers/docs/tokenization/custody/custody-integration)).
+
+</Step>
+
+<Step title="Добавьте адрес в список разрешённых">
+
+Сторона эмитента. Вы передаёте адрес кошелька, а не token account, и эмитент
+фиксирует решение об онбординге командой `allowlist-add`:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Получите актив">
+
+Снова сторона эмитента: минт 500 токенов на кастодиальный адрес. Token account
+создаётся и размораживается в той же транзакции, потому что кошелёк есть в списке.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx mint.ts $CUSTODIAN 500
+```
+
+```bash Rust
+cargo run --release --bin mint -- $CUSTODIAN 500
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Проверьте, чем вы владеете">
+
+Возвращаемся на сторону кастодиана. Прочитайте token account напрямую с помощью `spl-token`:
+
+<DisplayThawed />
+
+Чтобы прочитать его из кода, используйте скрипт `read-account` из
+[руководства по работе с токеном](/developers/docs/tokenization/tutorials/issuing/operate-the-token#offboard-a-holder),
+запустив его с `$CUSTODY_ATA`:
+
+<ReadThawed />
+
+Прочитайте два поля. **Balance** — это позиция. `spl-token` применяет шесть
+десятичных знаков минта и показывает `Balance: 500`; скрипты выводят необработанную
+сумму в базовых единицах, `500000000`. **State** — поле, которое должна
+обрабатывать система хранения: `Initialized` означает, что аккаунт разморожен
+и пригоден к использованию, а `Frozen` — что нет. Если система хранения не
+показывает это поле, неудачный вывод нельзя объяснить состоянием аккаунта.
+
+Вывод `spl-token display` также предупреждает, что у минта есть постоянный
+делегат (permanent delegate), который может в любой момент вывести баланс из
+аккаунта. Кастодиану нужно, чтобы эмитент раскрывал это, а в его сверке нужна
+категория для таких движений.
+
+</Step>
+
+<Step title="Понаблюдайте за заморозкой">
+
+Эмитент может заморозить принадлежащий вам аккаунт без вашего участия, поэтому
+обнаруживать это нужно мониторингом аккаунта, а не по неудачному выводу.
+Сторона эмитента:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx freeze.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin freeze -- $CUSTODIAN
+```
+</CodeGroup>
+
+Теперь снова прочитайте аккаунт:
+
+<DisplayFrozen />
+
+Из кода снова запустите `read-account` с `$CUSTODY_ATA`:
+
+<ReadFrozen />
+
+Теперь **State** — `Frozen`. Баланс не изменился: активы по-прежнему на месте,
+но перемещать их нельзя. Показывайте замороженную позицию как недоступную,
+а не как нулевую.
+
+Попросите эмитента разморозить аккаунт, прежде чем продолжать:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx thaw.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin thaw -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Сверка на заданном уровне подтверждения">
+
+Сверка с учётной книгой требует определённого момента времени, а не «сейчас».
+У `spl-token` нет флага `--commitment`: он читает на уровне подтверждения,
+заданном в конфигурации Solana CLI, по умолчанию `confirmed`. Для чтения на
+уровне `finalized` держите отдельный файл конфигурации и передавайте его через `-C`.
+
+Файл конфигурации заменяет ваши настройки, а не дополняет их, поэтому в нём
+нужно указать и кластер, и уровень подтверждения. Без `json_rpc_url` чтение
+идёт в mainnet, где `$CUSTODY_ATA` не существует. Команда ниже записывает в него
+`$RPC_URL`, если он задан, иначе — devnet.
+
+<FinalizedConfig />
+
+Затем прочитайте аккаунт с этой конфигурацией:
+
+<DisplayFinalized />
+
+Скрипты принимают уровень подтверждения вторым аргументом, поэтому из кода
+запустите `read-account` с `$CUSTODY_ATA finalized`:
+
+<ReadFinalized />
+
+Для задачи сверки используйте отдельный файл конфигурации, а не
+`solana config set --commitment finalized`, чтобы другие команды сохраняли
+свой уровень подтверждения.
+
+`solana account` возвращает необработанный аккаунт: его lamports, программу-владельца
+и байты данных в кодировке base64, причём баланс находится внутри данных:
+
+<SolanaAccount />
+
+Для списка позиций по всем активам клиента:
+
+<PositionListing />
+
+Используйте `finalized` для всего, что попадает в учётную книгу; о том, почему
+другие уровни там не подходят, см. [расчёты и финальность](/developers/docs/defi/finality).
+
+</Step>
+
+</Steps>
+
+## Требования к продакшен-интеграции
+
+Всё описанное выше — это чтение или одна транзакция. Продакшен-интеграции
+также требуется непрерывное обнаружение: подпишитесь на аккаунты, которыми вы
+владеете, и на минт, где фиксируется пауза, чтобы заморозка, пауза или перевод
+через постоянного делегата вызывали оповещение раньше, чем из-за них
+завершится ошибкой клиентская инструкция.
+[Интеграция кастодиана](/developers/docs/tokenization/custody/custody-integration)
+перечисляет, что должны поддерживать системы кастодиана.
+
+## Дальнейшие шаги
+
+- [Подготовка хранилища для токена с ограниченным доступом](/developers/docs/tokenization/tutorials/vault):
+  сторона управляющего активами для того же токена
+- [Интеграция кастодиана](/developers/docs/tokenization/custody/custody-integration):
+  что должен поддерживать кастодиан для хранения актива с ограниченным доступом

@@ -1,0 +1,215 @@
+---
+title: Opera el token
+sidebarTitle: "3. Opera el token"
+description:
+  "Ejecuta los controles que un emisor usa día a día en un token con acceso restringido: congelar una cuenta, pausar el token, forzar una transferencia, quemar con y sin el titular, y dar de baja un wallet."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/design
+  - /developers/docs/defi/finality
+  - /developers/docs/tokens/extensions/permanent-delegate
+"og:title": Operating a Regulated Token on Solana
+"twitter:title": Operating a Regulated Token on Solana
+---
+
+import Freeze from "/snippets/examples/paths/assets/gated-token/freeze.mdx";
+import TransferFrozen from "/snippets/examples/paths/assets/gated-token/transfer-frozen.mdx";
+import Thaw from "/snippets/examples/paths/assets/gated-token/thaw.mdx";
+import Pause from "/snippets/examples/paths/assets/gated-token/pause.mdx";
+import TransferPaused from "/snippets/examples/paths/assets/gated-token/transfer-paused.mdx";
+import Resume from "/snippets/examples/paths/assets/gated-token/resume.mdx";
+import ForceTransfer from "/snippets/examples/paths/assets/gated-token/force-transfer.mdx";
+import Burn from "/snippets/examples/paths/assets/gated-token/burn.mdx";
+import ForceBurn from "/snippets/examples/paths/assets/gated-token/force-burn.mdx";
+import AllowlistRemove from "/snippets/examples/paths/assets/gated-token/allowlist-remove.mdx";
+import AddressOutsider from "/snippets/examples/paths/assets/gated-token/address-outsider.mdx";
+import ReadOffboarded from "/snippets/examples/paths/assets/gated-token/read-offboarded.mdx";
+
+Ya tienes un mint y una lista de permitidos. Este paso ejecuta una vez cada poder que un emisor
+utiliza a diario, sobre el token de los dos pasos anteriores.
+
+Fíjate en qué clave firma cada operación: pausar, la transferencia forzada y quemar usan las
+autoridades dedicadas del primer paso, mientras que las operaciones de Token ACL
+(congelar, descongelar y cambios en la lista) usan el pagador de comisiones, que es la autoridad
+de configuración de Token ACL.
+
+<Steps titleSize="h2">
+
+<Step title="Congelar una cuenta">
+
+Congelar afecta a un solo titular. Úsalo cuando una cuenta debe detenerse y el
+resto del token debe seguir funcionando: un posible compromiso, un cliente bajo
+investigación o una cuenta a la espera de nuevos documentos. Token ACL posee la autoridad
+de congelación, así que el congelado pasa por él, firmado por la autoridad de configuración. Guarda
+esto como `freeze.ts` (en Rust, `src/bin/freeze.rs`) y ejecútalo con `$HOLDER`.
+
+<Freeze />
+
+Confirma que el titular no puede transferir. Ejecuta `transfer.ts` de nuevo con `$OUTSIDER 1`.
+La transferencia falla porque la cuenta de _origen_ está congelada, aunque el
+destinatario esté en la lista y tenga su cuenta descongelada. El error personalizado del programa `0x11`
+(17) es `AccountFrozen` de Token-2022:
+
+<TransferFrozen />
+
+Después, descongélala. Esta es la descongelación por autoridad, que no consulta al gate. Guarda
+esto como `thaw.ts` (en Rust, `src/bin/thaw.rs`) y ejecútalo con `$HOLDER`.
+
+<Thaw />
+
+Congelar por sí solo deja el wallet en la lista, por lo que su cuenta aún puede
+descongelarse a través del gate. Quitar el wallet de la lista es darlo de baja, el
+último paso de esta página.
+
+</Step>
+
+<Step title="Pausar todo el token">
+
+Pausar detiene la emisión, la quema y las transferencias para todos los titulares a la vez. Este
+es el control de respuesta a incidentes, por lo que su autoridad debe estar disponible
+en los plazos que exige un incidente. Guarda esto como `pause.ts` (en Rust,
+`src/bin/pause.rs`) y ejecútalo.
+
+<Pause />
+
+Mientras el token está pausado, una transferencia falla con el error personalizado del programa `0x43`
+(67), `MintPaused` de Token-2022:
+
+<TransferPaused />
+
+Luego, reanuda. Guarda esto como `resume.ts` (en Rust, `src/bin/resume.rs`) y
+ejecútalo.
+
+<Resume />
+
+</Step>
+
+<Step title="Forzar una transferencia">
+
+El delegado permanente puede mover el saldo de cualquier titular sin su firma.
+Este es el poder que se usa para cumplir una orden judicial, para recuperarse de una clave
+perdida y para mover un saldo tras una transferencia fraudulenta. Mueve los tokens hacia otro destino;
+la transferencia original permanece en el libro mayor. Guarda esto como `force-transfer.ts`
+(en Rust, `src/bin/force-transfer.rs`) y ejecútalo con `$HOLDER $OUTSIDER 10`.
+
+<ForceTransfer />
+
+El destino aún debe poder contener el token. El script abre una cuenta de destino nueva
+o congelada a través del gate, y el gate rechaza esa descongelación
+si el wallet no está en la lista, por lo que una transferencia forzada a un wallet que no figura en la lista
+falla con el mismo `0x1002` que una transferencia bloqueada. Mueve el saldo a un wallet de recuperación
+incluido en la lista.
+
+Esto funciona aquí porque ningún titular ha activado Confidential Balances. En un mint
+en el que un titular ha movido un saldo a su saldo confidencial, el
+delegado solo alcanza el saldo público; consulta
+[privacidad y controles de transferencia](/developers/docs/tokenization/compliance/privacy-and-transfer-controls#which-controls-still-work).
+
+En este tutorial, el delegado permanente es una clave propia. En producción, mantenerlo
+fuera de línea y tras un quórum reduce la probabilidad de que el compromiso de las
+claves de operaciones diarias llegue hasta él.
+
+</Step>
+
+<Step title="Reembolsar con el titular">
+
+Este mint incluye quema con permisos, por lo que un titular no puede quemar su propio saldo
+por sí solo: la autoridad de quema cofirma. En este mint, esa es la vía de reembolso:
+el titular da la instrucción, el emisor confirma que el tramo offchain se ha liquidado, y las
+dos firmas extinguen la posición conjuntamente. Mientras la extensión tenga una
+autoridad de quema, Token-2022 rechaza un `Burn` o `BurnChecked` simple en este mint
+con `InvalidInstruction`; la quema debe usar la instrucción de quema propia
+de la extensión, que firma la autoridad de quema. Guarda esto como `burn.ts` (en Rust,
+`src/bin/burn.rs`) y ejecútalo con `1`.
+
+<Burn />
+
+</Step>
+
+<Step title="Quemar sin el titular">
+
+El delegado permanente puede quemar un saldo sin la firma del titular, para
+reembolsos en los que no hay un titular que coopere: una clave perdida, una cuenta
+que no responde o una posición que se extingue por orden judicial. Dado que el
+mint incluye quema con permisos en una clave distinta, la autoridad de quema también cofirma
+esta vía. Guarda esto como `force-burn.ts` (en Rust, `src/bin/force-burn.rs`)
+y ejecútalo con `$OUTSIDER 1`.
+
+<ForceBurn />
+
+Token-2022 no quema desde una cuenta congelada. El script primero descongela, a través del gate, un
+origen congelado, lo cual solo funciona mientras el wallet esté en la
+lista; para un wallet dado de baja, vuelve a añadirlo mientras dure la quema.
+
+<Warning>
+La quema con permisos solo puede añadirse en la creación, y la extensión permanece en
+el mint. Su autoridad puede firmar un `SetAuthority` que la elimine, lo que permite que
+los titulares vuelvan a quemar por sí solos y no se puede deshacer. Apuntar la autoridad de quema con permisos a la clave del delegado permanente
+en la creación permite que un único firmante cubra ambos roles en una quema forzada; mantenerlos
+separados, como hace este tutorial, significa que dos firmas respaldan cada
+reducción del suministro. Ambos diseños están en uso.
+</Warning>
+
+Cuando el token representa un activo que se mantiene en otro lugar, registra cada quema en el
+registro offchain con una referencia compartida; consulta
+[diseño del token](/developers/docs/tokenization/design).
+
+</Step>
+
+<Step title="Dar de baja a un titular">
+
+Dar de baja elimina el wallet de la lista de permitidos. La eliminación por sí sola impide futuras
+descongelaciones, pero deja utilizable una cuenta abierta, por lo que la misma transacción también congela
+la token account del wallet si está abierta y descongelada. Un titular dado de baja
+no podrá entonces ni recibir ni enviar. Guarda esto como `allowlist-remove.ts` (en Rust,
+`src/bin/allowlist-remove.rs`) y ejecútalo con `$OUTSIDER`.
+
+<AllowlistRemove />
+
+Vuelve a leer la cuenta. Las lecturas toman la token account del externo, no el
+wallet, así que primero deriva su dirección:
+
+<AddressOutsider />
+
+`spl-token address --verbose` imprime dos líneas. Exporta la dirección de la línea
+`Associated token address` como `OUTSIDER_ATA`:
+
+```bash Terminal
+export OUTSIDER_ATA=<the associated token address>
+```
+
+Luego léela con `spl-token` o con un script `read-account`. Los scripts
+necesitan el cliente de Token-2022, así que se ejecutan en el proyecto de Kit, Web3.js v3 o Rust;
+con el SDK de Mosaic, usa `spl-token`. Guarda esto como `read-account.ts`
+(en Rust, `src/bin/read-account.rs`) y ejecútalo con `$OUTSIDER_ATA`. El script
+`derive-ata` del [tutorial del custodio](/developers/docs/tokenization/tutorials/custodian#derive-the-token-account-address-before-it-exists)
+deriva la misma dirección desde código.
+
+<ReadOffboarded />
+
+El saldo está intacto y el estado es `Frozen`. El externo recibió 1 y
+luego 10 tokens, y se quemó 1: `spl-token` muestra `Balance: 10`, y los
+scripts imprimen la cantidad en unidades base, `10000000` con seis decimales.
+
+Hay dos límites que debes tener en cuenta. Los scripts congelan únicamente la associated token
+account del wallet; un wallet que tenga el token en otras cuentas necesita que cada una se congele
+por separado. Volver a añadir el wallet con el SDK de Mosaic también descongela su cuenta en
+la misma transacción; los scripts de Kit, Web3.js v3 y Rust solo añaden la entrada
+a la lista, y la siguiente operación con gate sobre esa cuenta la descongela.
+
+Una transferencia forzada a un wallet de recuperación y una quema forzada requieren que la cuenta
+de origen esté descongelada, así que ejecútalas antes de la eliminación, o vuelve a añadir el wallet
+mientras duren.
+
+</Step>
+
+</Steps>
+
+## Próximos pasos
+
+- [Mantén un token con acceso restringido como custodio](/developers/docs/tokenization/tutorials/custodian):
+  el lado de la contraparte del token que acabas de crear
+- [Liquidación y finalidad](/developers/docs/defi/finality): cuándo una transferencia está
+  liquidada para tu contabilidad

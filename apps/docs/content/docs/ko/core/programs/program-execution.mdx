@@ -1,0 +1,170 @@
+---
+title: 프로그램 실행
+sidebarTitle: "프로그램 실행"
+description:
+  Solana가 프로그램을 컴파일하고 실행하는 방식을 sBPF VM, 컴퓨트 유닛 모델, 프로그램 캐시, 시스콜을 포함해 설명합니다.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/program-deployment
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+{/* TOC: Compilation, Write programs, Program execution model, Program cache, Syscalls */}
+
+<Info>
+  **요약**
+
+  프로그램은 LLVM을 통해 sBPF로 컴파일되며, 트랜잭션당 140만 CU 예산이 적용되는 샌드박스 VM에서 실행됩니다. 런타임은 컴파일된 프로그램을 최대 512개까지 캐시하고, 로깅, CPI, 암호화, 메모리를 위한 시스콜을 제공하며, 새 배포를 1 slot 지연시킵니다.
+</Info>
+
+## 컴파일
+
+Solana는 [LLVM](https://llvm.org/)을 사용하여 프로그램을 Solana Bytecode Format(sBPF)이 담긴
+[ELF](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format) 바이너리로 컴파일합니다. ELF 바이너리는 실행 가능한 계정에 온체인으로 저장됩니다.
+
+<Note>
+  sBPF는 Solana 런타임에 맞게 조정된 Solana 전용 [eBPF](https://en.wikipedia.org/wiki/EBPF)
+  바이트코드 변형입니다. 표준 eBPF가 아니며 Solana 고유의 수정 사항이 포함되어 있습니다.
+</Note>
+
+## 프로그램 작성
+
+Solana 프로그램은 주로
+[Rust](https://rust-book.cs.brown.edu/title-page.html)로 작성하며, 다음 세 가지 방식 중 하나를 사용합니다.
+
+<Columns cols={2}>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs">
+    Rust 매크로를 사용해 보일러플레이트를 줄여 주는 프레임워크입니다. 대부분의 개발자에게 권장됩니다.
+  </Card>
+  <Card title="Pinocchio" href="/developers/docs/clients/official/rust#program-crates">
+    컴퓨트 소비량과 바이너리 크기에 최적화된 경량 제로카피 Rust 라이브러리입니다. 자주 쓰이는 CPI를 위한 프로그램별 크레이트를 포함합니다.
+  </Card>
+  <Card title="네이티브 Rust" href="/developers/docs/programs/rust">
+    프레임워크 없이 Rust를 직접 사용하는 방식입니다. 완전한 제어가 가능하지만 더 많은 수동 구현이 필요합니다.
+  </Card>
+</Columns>
+
+이러한 방식 전반에 적용되는 CPI 개념과 예제는 [Cross-Program Invocations](/developers/docs/core/cpi)를 참조하세요.
+
+## 프로그램 실행 모델
+
+트랜잭션이 처리되면 런타임은
+[`process_message()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15) 함수를 통해 각 명령어를 순차적으로 실행합니다.
+각 명령어에 대해 런타임은 다음을 수행합니다.
+
+1. **명령어 컨텍스트를 준비합니다.**
+   [`prepare_next_top_level_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436) 함수를 호출하여
+   명령어의 계정 인덱스를 매핑하고, 서명자 및 쓰기 가능 플래그를 설정하며,
+   [`TransactionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L467)를 구성합니다.
+
+2. **프리컴파일을 확인합니다.** 프로그램이
+   [프리컴파일](/developers/docs/core/programs/precompiles)이면 런타임은
+   [`process_precompile()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L491) 함수를 호출합니다.
+   이 함수도 (`push()`와 `pop()`을 통해) 스택 프레임을 푸시하고 팝하지만,
+   sBPF VM과 프로그램 캐시 조회를 거치지 않고 네이티브 코드를
+   직접 실행합니다.
+
+3. **스택 프레임을 푸시합니다.** (3~6단계는 `process_message()`에서 호출되는
+   [`InvokeContext::process_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L481)
+   및
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507)
+   내부에서 수행됩니다.)
+   [`InvokeContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L184)의
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233) 함수를 호출하여
+   명령어 스택 높이를 증가시키고 재진입 규칙을 적용합니다.
+   프로그램은 **직접** 호출자(현재 명령어 스택 최상단의 프로그램)가 동일한 프로그램인 경우에만
+   자기 자신을 다시 호출할 수 있습니다.
+   깊은 자기 재귀(A -> A -> A)는 스택 깊이 제한 내에서 허용됩니다.
+   그 외의 재진입 패턴(예: A가 B를 호출하고 B가 A를 호출)은
+   `InstructionError::ReentrancyNotAllowed`를 반환합니다.
+
+4. **프로그램을 식별합니다.** 런타임은
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507) 함수를 호출하여
+   로더를 결정합니다. program account의 소유자가
+   [네이티브 로더](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L517)이면
+   해당 프로그램은 빌트인이며, 그 진입점 함수는
+   [`ProgramCacheForTxBatch`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L706)에서
+   직접 조회됩니다.
+   소유자가 BPF 로더(`bpf_loader_deprecated`,
+   `bpf_loader`, `bpf_loader_upgradeable`, `loader_v4`) 중 하나이면
+   해당 로더 자체의 빌트인 진입점이 대신 호출됩니다.
+
+5. **BPF 프로그램을 실행합니다.** BPF 프로그램의 경우
+   [로더 진입점](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L385)이
+   프로그램 캐시에서 컴파일된 실행 파일을 조회합니다. 이어서
+   [`execute()`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1449)
+   함수가 다음을 수행합니다.
+   - 계정 데이터를 평면 파라미터 버퍼로 직렬화합니다
+   - 스택, 힙, 메모리 영역을 갖춘 sBPF VM을 생성합니다
+   - 컴파일된 코드를 실행하며 그 동안 컴퓨트 유닛을 소비합니다. 예산을 초과하면
+     `ComputationalBudgetExceeded`를 반환합니다.
+   - 버퍼의 계정 데이터를 다시 계정 상태로 역직렬화합니다
+
+6. **스택 프레임을 팝합니다.**
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L268) 함수를 호출하여
+   명령어가 런타임의 계정 처리 규칙을 위반하지 않았는지
+   (lamport 잔액의 균형이 맞는지, 읽기 전용 계정이 수정되지 않았는지,
+   계정 데이터 크기가 제한 내에 있는지) 검증합니다.
+
+7. **컴퓨트 유닛을 누적합니다.** 명령어가 소비한 컴퓨트 유닛은
+   [`saturating_add`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L53)를 통해
+   트랜잭션 총합에 더해집니다.
+
+## 프로그램 캐시
+
+런타임은 검증 및 컴파일된 프로그램을 저장하는 전역
+[`ProgramCache`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L677)를 유지합니다. 이 캐시는 포크 그래프를 인식하며,
+배포 가시성 규칙, 제거(eviction), epoch 경계에서의 재컴파일을 처리합니다.
+
+### 캐시 항목 유형
+
+캐시된 모든 프로그램에는 런타임 동작을 결정하는
+[`ProgramCacheEntryType`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L132)이 있습니다.
+
+| 유형                                                                                                              | 설명                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`Loaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L147)             | 검증 및 컴파일이 완료되어 실행할 준비가 된 프로그램입니다.                                                                                                                                                                                                                                              |
+| [`Builtin`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L149)            | validator 바이너리에 컴파일되어 포함된 네이티브 프로그램(System, Vote, Compute Budget 등)입니다. 온체인에 저장되지 않습니다.                                                                                                                                                                                      |
+| [`Unloaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L145)           | 이전에 검증되었으나 공간 확보를 위해 컴파일된 실행 파일이 메모리에서 제거된 프로그램입니다. 사용 통계는 계속 추적됩니다. 재검증 없이 다시 로드할 수 있습니다.                                                                                                                             |
+| [`FailedVerification`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L134) | 현재 기능 세트에서 sBPF 검증기를 통과하지 못한 프로그램을 위한 툼스톤입니다. 기능 활성화로 검증 규칙이 변경되면 `Loaded`가 될 수 있습니다.                                                                                                                              |
+| [`Closed`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L139)             | 명시적으로 닫혔거나 배포된 적이 없는 프로그램을 위한 툼스톤입니다. 로더에 속하지만 실행 코드를 포함하지 않는 계정(예: 버퍼 계정)에도 사용됩니다.                                                                                                               |
+| [`DelayVisibility`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L141)    | `Loaded` 항목이 존재하지만 아직 유효하지 않은 경우(`effective_slot`이 미래인 경우) [`ProgramCacheForTxBatch::find()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L755)가 반환하는 합성 툼스톤입니다. 캐시에 직접 저장되지 않습니다. |
+
+### 가시성 지연
+
+새로 배포되거나 업그레이드된 프로그램은 즉시 유효해지지 않습니다.
+[`DELAY_VISIBILITY_SLOT_OFFSET`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L32)
+상수는 `1`이며, 이는 slot N에 배포된 프로그램이 slot
+N+1에서 유효해진다는 의미입니다. 배포 slot 동안 새 버전을 호출하려는 모든 시도는
+`DelayVisibility`를 반환하며, 이로 인해 런타임은 "Program is not deployed."를 보고합니다.
+
+### 제거 정책
+
+캐시는 최대
+[`MAX_LOADED_ENTRY_COUNT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L31)
+(512)개의 컴파일된 프로그램 항목을 보관합니다. 한도에 도달하면 가장 적게 사용된
+프로그램이 `Unloaded` 상태로 제거됩니다. 사용량은
+[`tx_usage_counter`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L197)
+(트랜잭션이 프로그램을 참조할 때마다 증가)와
+[`latest_access_slot`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L199)으로 추적됩니다.
+
+### epoch 경계 재컴파일
+
+기능 활성화로 epoch 경계에서
+[`ProgramRuntimeEnvironments`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L529)가 변경되면,
+캐시된 모든 프로그램이 새 환경에 맞게
+[재컴파일](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L1494)됩니다.
+
+## 반환 데이터
+
+프로그램은 `sol_set_return_data` 시스콜을 통해 반환 데이터를 설정할 수 있습니다. 이 데이터는
+트랜잭션 수준의
+[`TransactionReturnData`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L499)
+구조체에 저장되며, 이 구조체는 데이터 바이트와 해당 시스콜을 호출한
+명령어의 프로그램 `program_id`를 담고 있습니다. 최대 크기는 1,024바이트
+(`MAX_RETURN_DATA`)입니다.

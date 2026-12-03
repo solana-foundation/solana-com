@@ -1,0 +1,423 @@
+---
+title: Pendaratan Transaksi
+sidebarTitle: "Pendaratan transaksi"
+description:
+  "Cara membuat transaksi masuk di mainnet: penyedia RPC, pengaturan pengiriman, biaya prioritas, batas komputasi, percobaan ulang, tingkat konfirmasi, dan penanganan error."
+---
+
+## Infrastruktur RPC
+
+[Endpoint publik](/developers/docs/references/clusters#solana-public-rpc-endpoints)
+(`api.mainnet.solana.com`) dibatasi lajunya dan tidak memiliki SLA. Endpoint ini cocok untuk
+pengembangan dan tidak dimaksudkan untuk beban kerja produksi. Gunakan
+[penyedia RPC privat](https://solana.com/rpc) untuk produksi.
+
+Saat memilih penyedia RPC, bandingkan:
+
+- **Keandalan**: SLA dengan komitmen uptime
+- **Latensi**: kedekatan geografis dengan pengguna dan server Anda
+- **Cakupan metode**: metode RPC yang dibutuhkan beban kerja Anda, serta kedalaman
+  data historis yang mencakup periode rekonsiliasi Anda
+- **Pendaratan transaksi**: koneksi staked, API biaya prioritas, dan dukungan
+  bundle jika beban kerja Anda bergantung padanya
+- **Penanganan kredensial**: kunci terpisah untuk setiap lingkungan, serta cara untuk merotasinya
+
+Untuk daftar lengkap penyedia RPC, lihat panduan
+[Penyedia Infrastruktur RPC](https://solana.com/rpc).
+
+### Konfigurasi RPC Redundan
+
+Seperti penyedia layanan jaringan lainnya, penyedia RPC dapat mengalami downtime atau
+periode penurunan performa. Agar aplikasi Anda tangguh, Anda
+sebaiknya mengonfigurasi aplikasi untuk menggunakan beberapa penyedia RPC.
+
+[Solana Kit](https://github.com/anza-xyz/kit/tree/main/packages/rpc-transport-http)
+menyediakan pustaka untuk menyesuaikan transport RPC yang memungkinkan Anda membangun
+klien RPC redundan sendiri. Berikut contoh cara menggunakannya untuk membangun
+klien RPC redundan:
+
+```ts
+import { RpcTransport } from "@solana/rpc-spec";
+import { RpcResponse } from "@solana/rpc-spec-types";
+import { createHttpTransport } from "@solana/rpc-transport-http";
+
+// Create a transport for each RPC server
+const transports = [
+  createHttpTransport({ url: "https://mainnet-beta.my-server-1.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-2.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-3.com" })
+];
+
+// Create a wrapper transport that distributes requests to them
+let nextTransport = 0;
+async function roundRobinTransport<TResponse>(
+  ...args: Parameters<RpcTransport>
+): Promise<RpcResponse<TResponse>> {
+  const transport = transports[nextTransport];
+  nextTransport = (nextTransport + 1) % transports.length;
+  return await transport(...args);
+}
+```
+
+Jika Anda tidak ingin membangun alat perutean sendiri, Anda dapat menggunakan layanan
+pihak ketiga seperti [Iron Forge](https://www.ironforge.sanctum.so/) untuk menangani
+perutean bagi Anda.
+
+## Pendaratan Transaksi
+
+Di Devnet, transaksi relatif mudah masuk. Di Mainnet, Anda bersaing untuk mendapatkan
+ruang blok. Untuk meningkatkan peluang transaksi Anda disertakan dalam
+blok, pastikan transaksi Anda telah disusun dengan benar. Artinya:
+
+- menyertakan blockhash terbaru sebelum mengirim transaksi
+- menyertakan instruksi biaya prioritas dalam transaksi dengan biaya
+  prioritas yang kompetitif
+- menyertakan instruksi batas compute unit dalam transaksi dengan batas compute
+  unit berdasarkan perkiraan compute unit yang dibutuhkan transaksi
+
+Selain itu, pertimbangkan alat lain seperti Jito Bundles untuk meningkatkan
+peluang transaksi Anda disertakan dalam blok. Mari kita bahas alat-alat ini
+lebih detail.
+
+### Konfigurasi Pengiriman Transaksi
+
+Saat mengirim transaksi di Mainnet, konfigurasikan parameter berikut untuk tingkat
+pendaratan yang optimal:
+
+**Manajemen blockhash:**
+
+- Ambil dengan commitment `confirmed`
+- Simpan `lastValidBlockHeight` yang dikembalikan oleh `getLatestBlockhash`—ini memberi tahu
+  Anda kapan transaksi Anda kedaluwarsa
+- Sebuah blockhash valid selama 150 blok, sekitar 30 detik pada slot 200ms. Untuk
+  mengonversi slot ke waktu nyata, lihat
+  [settlement dan finalitas](/developers/docs/defi/finality)
+
+**Opsi pengiriman:**
+
+- `maxRetries: 0` — Menonaktifkan percobaan ulang RPC otomatis. Tangani percobaan ulang sendiri agar
+  Anda dapat menyegarkan blockhash saat diperlukan.
+- `skipPreflight: true` — Melewati simulasi sebelum pengiriman. Gunakan hanya jika
+  transaksi sudah disimulasikan, misalnya untuk memperkirakan compute
+  unit-nya. Jika tidak, biarkan `false` agar simulasi menangkap error sebelum biaya
+  terpakai.
+
+```typescript
+import { createSolanaRpc } from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+
+// 1. Get blockhash with confirmed commitment
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// 2. Build and sign your transaction with the blockhash
+// ... (transaction building code)
+
+// 3. Send with production settings
+const signature = await rpc
+  .sendTransaction(encodedTransaction, {
+    encoding: "base64",
+    maxRetries: 0n, // Handle retries yourself
+    skipPreflight: true, // Only after the transaction has been simulated
+    preflightCommitment: "confirmed"
+  })
+  .send();
+
+// 4. Track expiration using lastValidBlockHeight
+const { lastValidBlockHeight } = latestBlockhash;
+// Stop retrying when current block height exceeds lastValidBlockHeight
+```
+
+### Gunakan Biaya Prioritas
+
+Setiap transaksi Solana memerlukan biaya transaksi, yang dibayar dalam SOL. Biaya
+transaksi terbagi menjadi dua bagian: biaya dasar dan biaya prioritas. Separuh
+biaya dasar dibakar dan separuhnya diberikan kepada validator yang memproses
+transaksi. Biaya prioritas adalah biaya opsional yang meningkatkan peluang
+leader saat ini memproses transaksi Anda.
+
+**Cara kerja biaya:**
+
+```
+Total fee = Base fee (5,000 lamports per signature) + Priority fee
+Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
+Priority fee (v1 only) = Absolute total in lamports set in the message config
+```
+
+Biaya dasar adalah konstanta protokol; lihat
+[biaya transaksi](/developers/docs/core/fees). Level biaya prioritas bergerak mengikuti
+permintaan, jadi bacalah distribusi terkini dari
+[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)
+atau API biaya penyedia, bukan dari dokumentasi.
+
+**Contoh Implementasi:**
+
+Paket
+[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)
+menyediakan fungsi bantu untuk dengan mudah memperbarui atau menambahkan instruksi harga
+compute unit (dalam micro-lamport) ke transaksi.
+
+```typescript
+import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
+
+const tx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([myInstructions], m),
+  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+);
+```
+
+**Mendapatkan perkiraan biaya:** Sebagian besar penyedia RPC menawarkan API biaya prioritas:
+
+- [Carbium Priority Fee API](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
+- [Helius Priority Fee API](https://docs.helius.dev/solana-apis/priority-fee-api)
+- [QuickNode Priority Fee Add-on](https://marketplace.quicknode.com/add-on/solana-priority-fee)
+- [Triton Priority Fees API](https://docs.triton.one/chains/solana/improved-priority-fees-api)
+
+Untuk mekanisme biaya selengkapnya, lihat [Biaya Transaksi](/developers/docs/core/fees) dan
+panduan kami:
+[Cara Menambahkan Biaya Prioritas ke Transaksi](/developers/cookbook/transactions/add-priority-fees).
+
+### Optimalkan Compute Unit
+
+Komputasi di Solana pada dasarnya adalah ukuran jumlah pekerjaan yang dilakukan
+program. Sebuah transaksi dapat menggunakan paling banyak 1,4 juta compute unit, sebuah batas tetap. Batas
+per blok dan per akun yang dapat ditulis diatur melalui feature gate
+([SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md),
+[SIMD-0306](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0306-raise-account-cu-limits.md))
+dan berskala sesuai waktu slot berdasarkan
+[SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md).
+Pada target 200ms saat ini, batasnya adalah 50 juta compute unit per blok dan 20
+juta per akun yang dapat ditulis per blok. Verifikasi nilai terkini terhadap
+feature gate yang aktif; [compute budget](/developers/docs/core/fees/compute-budget)
+menjelaskan mekanismenya.
+
+Saat mengirimkan transaksi, Anda perlu memperkirakan jumlah komputasi yang
+akan digunakan, dan menetapkan batas compute unit yang sesuai - ini pada dasarnya
+adalah permintaan berapa banyak dari total kapasitas yang harus dicadangkan untuk
+transaksi Anda. Dalam praktiknya, ini berarti memperkirakan dengan tepat compute unit
+yang dibutuhkan transaksi Anda sangat penting agar transaksi Anda disertakan dalam
+blok (dan penting untuk mengelola biaya prioritas Anda).
+
+Solana JSON RPC API memiliki metode
+[`simulatetransaction`](/developers/docs/rpc/http/simulatetransaction) yang dapat
+digunakan untuk memperkirakan compute unit yang dibutuhkan sebuah transaksi, yang mencakup
+perkiraan compute unit yang akan digunakan.
+[`@solana/kit`](https://github.com/anza-xyz/kit) menyediakan fungsi bantu yang
+memperkirakan batas sumber daya transaksi dan menetapkannya pada pesan dalam satu langkah
+(menggunakan metode `simulatetransaction` di balik layar). Untuk transaksi
+versi 1, fungsi bantu ini juga memperkirakan batas ukuran data akun yang dimuat.
+
+```ts
+import {
+  estimateResourceLimitsFactory,
+  estimateAndSetResourceLimitsFactory
+} from "@solana/kit";
+
+const estimateResourceLimits = estimateResourceLimitsFactory({ rpc });
+const estimateAndSetResourceLimits = estimateAndSetResourceLimitsFactory(
+  estimateResourceLimits
+);
+const txWithResourceLimits = await estimateAndSetResourceLimits(tx);
+```
+
+<Info>
+  Jika Anda membangun dan mengirim transaksi dengan klien plugin kit, Anda biasanya
+  tidak perlu langkah ini — klien menambahkan instruksi compute budget untuk Anda
+  saat mengirim (`.sendTransaction()`). Alur manual di atas untuk kasus saat Anda
+  menyusun transaksi secara langsung dengan `@solana/kit`.
+</Info>
+
+Di produksi, jika Anda mengulang jenis transaksi yang sama berkali-kali,
+sebaiknya pertimbangkan untuk menyimpan cache perkiraan komputasi untuk jenis transaksi tersebut guna
+menghindari overhead memperkirakan compute unit setiap kali.
+
+### Jito Bundles
+
+Jito bundle mengelompokkan beberapa transaksi sehingga dieksekusi secara atomik dan
+berurutan ketika leader yang terhubung ke Jito menyertakannya. Bundle dikirim ke
+jaringan Jito dengan tip, yang merupakan insentif untuk disertakan, bukan
+jaminan.
+
+**Sumber daya:**
+
+- [Dokumentasi Jito](https://docs.jito.wtf/lowlatencytxnsend/)
+- [🎥 Video: Jito Bundles](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
+- [Panduan QuickNode tentang Jito bundles](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+
+### Strategi Percobaan Ulang
+
+Transaksi bisa gagal karena banyak alasan. Tidak seperti API pembayaran tradisional yang
+langsung mengembalikan sukses/gagal, transaksi Solana memerlukan pelacakan
+konfirmasi.
+
+**Konsep utama:**
+
+- **Kedaluwarsa blockhash**: Sebuah transaksi valid selama 150 blok sejak
+  blockhash-nya, sekitar 30 detik pada slot 200ms. Waktunya bervariasi sesuai produksi
+  blok, jadi gunakan `lastValidBlockHeight` untuk mengetahui kapan blockhash
+  telah kedaluwarsa
+- **Idempotensi**: Mengirim ulang transaksi bertanda tangan yang sama aman dilakukan; transaksi itu membawa
+  tanda tangan yang sama dan dieksekusi paling banyak satu kali. Transaksi yang dibangun ulang dengan
+  blockhash baru adalah transaksi baru, jadi bangun ulang hanya setelah blockhash aslinya
+  kedaluwarsa
+- **Exponential backoff**: Hindari membebani jaringan dengan percobaan ulang yang cepat
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  sendAndConfirmTransactionFactory,
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED
+} from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+const rpcSubscriptions = createSolanaRpcSubscriptions(process.env.RPC_WSS_URL!);
+
+const sendAndConfirmTransaction = sendAndConfirmTransactionFactory({
+  rpc,
+  rpcSubscriptions
+});
+
+// Send with automatic confirmation tracking and block height monitoring
+try {
+  await sendAndConfirmTransaction(signedTransaction, {
+    commitment: "confirmed",
+    // Optional: abort after 45 seconds
+    abortSignal: AbortSignal.timeout(45_000)
+  });
+} catch (e) {
+  if (isSolanaError(e, SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED)) {
+    // Blockhash expired—rebuild transaction with fresh blockhash and retry
+    rebuildAndRetryTransaction(); // implement your own logic for rebuilding and retrying the transaction
+  }
+  throw e;
+}
+```
+
+`sendAndConfirmTransactionFactory` dari `@solana/kit` menangani polling konfirmasi
+dan pelacakan tinggi blok secara otomatis. Fungsi ini melempar
+`SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED` ketika blockhash transaksi kedaluwarsa,
+yang menandakan Anda perlu membangun ulang transaksi dengan blockhash baru.
+
+### Sumber Daya Tambahan
+
+- [Konfirmasi & finalitas](/developers/docs/core/transactions/confirmation)
+- [Helius: Cara Mendaratkan Transaksi di Solana](https://www.helius.dev/blog/how-to-land-transactions-on-solana)
+- [QuickNode: Strategi Mengoptimalkan Transaksi Solana](https://www.quicknode.com/docs/solana/transactions)
+
+## Memahami Tingkat Konfirmasi
+
+Solana menyediakan tiga tingkat commitment:
+
+| Tingkat       | Definisi                | Kasus penggunaan                             |
+| ----------- | ------------------------- | ------------------------------------ |
+| `processed` | Ada dalam blok, belum divoting | Hanya untuk umpan balik antarmuka secara langsung    |
+| `confirmed` | Sama dengan `finalized`       | Kode yang sudah ada; direncanakan untuk dihapus   |
+| `finalized` | Disertifikasi oleh validator   | Tampilan untuk pengguna dan pencatatan      |
+
+Sebuah blok difinalisasi sekitar 150 milidetik setelah diproduksi, dan
+`confirmed` melaporkan blok yang sama, sehingga menunggu `finalized` tidak memerlukan
+biaya tambahan. Gunakan `finalized` untuk apa pun yang masuk ke catatan resmi. Persingkat setiap
+timeout, percobaan ulang, atau jeda antarmuka yang dirancang untuk menunggu beberapa detik.
+[Settlement dan finalitas](/developers/docs/defi/finality) membahas cara kerja
+finalitas, tingkat mana yang digunakan untuk blockhash dan untuk hasil, serta mengapa
+finalitas protokol bukanlah finalitas hukum.
+
+Untuk informasi lebih lanjut tentang memeriksa status transaksi, lihat
+[Berinteraksi dengan Solana](/developers/docs/payments/interacting-with-solana).
+
+## Penanganan Error
+
+Solana Kit menyediakan error bertipe melalui `isSolanaError()`. Gunakan kode error spesifik
+alih-alih pencocokan string:
+
+```typescript
+import {
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE,
+  SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+  SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND,
+  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  type SolanaErrorCode
+} from "@solana/kit";
+
+function handlePaymentError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  // Errors arrive wrapped, sometimes several levels deep (for example
+  // "Transaction simulation failed" from client.sendTransaction), with the
+  // specific code further down the `cause` chain. Check every level.
+  const chain: unknown[] = [];
+  for (let c: unknown = error; c; c = isSolanaError(c) ? c.cause : undefined) {
+    chain.push(c);
+  }
+  const has = (code: SolanaErrorCode) =>
+    chain.some((c) => isSolanaError(c, code));
+
+  // Blockhash expired—rebuild and retry
+  if (
+    has(SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED) ||
+    has(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+  ) {
+    return { message: "Transaction expired—rebuilding", retryable: true };
+  }
+
+  // Insufficient SOL for fees
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE)) {
+    return { message: "Not enough SOL for fees", retryable: false };
+  }
+
+  // Fee payer account has never been funded ("no record of a prior credit")
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND)) {
+    return { message: "Fee payer account is not funded", retryable: false };
+  }
+
+  // Insufficient SOL or token balance: the System Program and the Token
+  // programs both return custom error 1. Other programs use code 1 for
+  // other errors, so check `context.index` if your transaction calls them.
+  if (
+    chain.some(
+      (c) =>
+        isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) &&
+        c.context.code === 1
+    )
+  ) {
+    return { message: "Insufficient balance", retryable: false };
+  }
+
+  // Unknown error
+  console.error("Payment error:", error);
+  return { message: "Payment failed—please retry", retryable: true };
+}
+```
+
+Error simulasi preflight ditolak dengan error tingkat atas `Transaction simulation
+failed` dan membawa kode spesifik di bagian lebih dalam rantai `cause`, yang
+menjadi alasan handler memeriksa setiap tingkat. `BLOCK_HEIGHT_EXCEEDED` dilempar di
+tingkat atas.
+
+**Kode Error Umum:**
+
+| Kode Error                   | Penyebab                 | Pemulihan                                                                                                 |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `BLOCK_HEIGHT_EXCEEDED`      | Blockhash kedaluwarsa     | Bangun ulang dengan blockhash baru                                                                             |
+| `BLOCKHASH_NOT_FOUND`        | Blockhash tidak ditemukan   | Bangun ulang dengan blockhash baru                                                                             |
+| `INSUFFICIENT_FUNDS_FOR_FEE` | SOL tidak cukup        | Danai fee payer atau gunakan [abstraksi biaya](/developers/docs/payments/send-payments/payment-processing/fee-abstraction) |
+| `INSTRUCTION_ERROR__CUSTOM` (kode 1) | SOL atau token tidak cukup untuk transfer | Pengguna memerlukan saldo lebih banyak                                                          |
+| `ACCOUNT_NOT_FOUND`          | Akun tidak ada atau fee payer belum didanai | Danai fee payer, atau buat ATA dalam transaksi |
+
+## Transaksi Tanpa Gas
+
+Pengguna berharap membayar dengan stablecoin, bukan memperoleh SOL untuk biaya jaringan. Transaksi
+tanpa gas mengatasi hal ini—mirip dengan pengguna Venmo yang tidak memikirkan biaya ACH.
+Lihat
+[Abstraksi Biaya](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)
+untuk implementasi lengkap.

@@ -1,0 +1,204 @@
+---
+title: Kit 客户端集成
+description:
+  使用 createKitKoraClient 和 Kit 的插件架构构建无 Gas 交易,并自动处理手续费。
+date: 2026-03-09
+---
+
+_最后更新:2026-03-09_
+
+## 你将构建的内容
+
+Kit 客户端(`createKitKoraClient`)是将 Kora 集成到 Solana 应用中的推荐方式。它将 Kora 的手续费抽象封装到 Kit 的插件架构中,为你提供一个可自动处理以下事项的客户端:
+
+- 区块哈希(blockhash)管理
+- 手续费估算与支付指令注入
+- 通过 Kora 进行交易签名
+- 交易提交与确认
+- 计算预算优化(基于模拟的 CU 估算)
+
+这意味着你可以使用 `tokenProgram()` 等 Kit 程序插件,而由 Kora 在后台处理所有复杂的 Gas 费用问题。
+
+## 前提条件
+
+- 已完成 [Kora 快速入门指南](/developers/docs/tools/kora/getting-started/quick-start)——运行 Kora 服务器和本地 validator
+- 熟悉 [Solana Kit](https://www.solanakit.com/) 及其插件系统
+
+## 安装
+
+```bash
+npm install @solana/kora @solana/kit@^6.1 @solana-program/token@^0.12 \
+  @solana-program/compute-budget@^0.13 \
+  @solana/kit-plugin-instruction-plan@^0.6 @solana/kit-plugin-payer@^0.6 \
+  @solana/kit-plugin-rpc@^0.6
+```
+
+请将对等依赖(`@solana/kit`、`@solana-program/token`、`@solana-program/compute-budget`、`@solana/kit-plugin-*`)固定为这些版本。`@solana/kora` 0.2.x 需要 6.x 系列中的 Kit 6.1 或更高版本。**不支持 Kit 7 及更高版本。** 已安装 Kit 7 或更高版本的项目在安装时会因 `ERESOLVE` 冲突而失败;而跳过对等依赖检查的安装方式(`--legacy-peer-deps`,或未固定版本的 pnpm)会获取最新的 Kit,`@solana/kora` 0.2.x 无法加载该版本。具体错误请参见[安装](/developers/docs/tools/kora/getting-started/installation#peer-dependencies)。
+
+## 创建客户端
+
+`createKitKoraClient` 将多个 Kit 插件组合为单个客户端,该客户端满足 `ClientWithPayer`、`ClientWithTransactionPlanning` 和 `ClientWithTransactionSending`。
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080", // Kora RPC endpoint
+  rpcUrl: "http://127.0.0.1:8899", // Solana RPC for CU estimation
+  feeToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), // USDC mint
+  feePayerWallet: userSigner, // TransactionSigner for fee payment
+});
+```
+
+`feePayerWallet` 必须是 `TransactionSigner`——该钱包用于授权向 Kora 运营方支付 SPL 代币手续费。SOL 网络费用则由 Kora 运营方承担。
+
+### 配置选项
+
+| 选项             | 是否必填 | 说明                                                                                                |
+| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `endpoint`         | 是      | Kora RPC 端点 URL                                                                                      |
+| `rpcUrl`           | 是      | Solana RPC URL(不是 Kora 端点)——用于计算单元模拟和程序插件兼容性 |
+| `feeToken`         | 是      | 用于支付手续费的 SPL mint 地址(例如 USDC)                                                              |
+| `feePayerWallet`   | 是      | 授权 SPL 手续费支付的 `TransactionSigner`                                                    |
+| `apiKey`           | 否       | 用于 Kora 身份验证的 API 密钥                                                                            |
+| `hmacSecret`       | 否       | 用于基于签名的身份验证的 HMAC 密钥                                                             |
+| `computeUnitLimit` | 否       | 固定的 CU 限制。若省略,Kora 会模拟交易以估算最优 CU(推荐)            |
+| `computeUnitPrice` | 否       | 优先费,单位为 micro-lamports                                                                             |
+| `tokenProgramId`   | 否       | 默认为 Token Program。对于 Token-2022 手续费代币,请设置为 `TOKEN_2022_PROGRAM_ADDRESS`                   |
+
+## 与 Kit 程序插件配合使用
+
+Kit 客户端可与 Kit 程序插件组合使用。例如,搭配 `tokenProgram()`:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import {
+  findAssociatedTokenPda,
+  tokenProgram,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+import { address } from "@solana/kit";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+const koraClient = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: usdcMint,
+  feePayerWallet: userSigner,
+});
+
+// Derive the sender's and recipient's associated token accounts
+const [senderAta] = await findAssociatedTokenPda({
+  owner: userSigner.address,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [recipientAta] = await findAssociatedTokenPda({
+  owner: recipientAddress,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+// Compose with the token program plugin
+const client = koraClient.use(tokenProgram());
+
+// Use token program methods — Kora handles all fee abstraction
+await client.token.instructions
+  .transferToATA({
+    source: senderAta,
+    destination: recipientAta, // the recipient's ATA, not their wallet address
+    recipient: recipientAddress, // wallet that owns the destination ATA
+    mint: usdcMint,
+    decimals: 6,
+    amount: 1_000_000n, // 1 USDC
+    authority: userSigner,
+  })
+  .sendTransaction();
+```
+
+除了来源、目标、金额和授权方之外,`transferToATA` 还需要 `mint`、`decimals` 和 `recipient`。`destination` 必须是接收方的 associated token account(如果不存在,会以幂等方式创建),而不是接收方的钱包地址。
+
+在后台,Kit 客户端会:
+
+1. 使用由 Kora 管理的区块哈希和计算预算指令来规划交易
+2. 估算手续费,并注入(或更新)向 Kora 运营方支付的 SPL 支付指令
+3. 使用用户的钱包对交易进行部分签名
+4. 将交易发送给 Kora 进行联合签名并提交至 Solana
+
+## 访问 Kora RPC 方法
+
+Kit 客户端还通过 `.kora` 命名空间(来自 `koraPlugin`)提供完整的 Kora API:
+
+```typescript
+// Get server configuration
+const config = await client.kora.getConfig();
+
+// Get supported fee tokens
+const { tokens } = await client.kora.getSupportedTokens();
+
+// Estimate fees for an arbitrary transaction
+const estimate = await client.kora.estimateTransactionFee({
+  transaction: base64EncodedTx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+});
+```
+
+所有 `.kora` 方法的响应均使用 Kit 类型的值(`Address`、`Blockhash`、`Signature`),而非原始字符串。
+
+## Token-2022 支持
+
+若要使用 Token-2022 代币支付手续费,请将 Token-2022 程序地址作为 `tokenProgramId` 选项传入:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+// Token-2022 program address
+const TOKEN_2022_PROGRAM_ADDRESS = address(
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+);
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: address("your-token-2022-mint"),
+  feePayerWallet: userSigner,
+  tokenProgramId: TOKEN_2022_PROGRAM_ADDRESS,
+});
+```
+
+该示例自行定义了地址,而不是从 `@solana-program/token-2022` 导入 `TOKEN_2022_PROGRAM_ADDRESS`:该包中所有适用于 Kit 6 的版本都声明了对 `@solana/sysvars` 5 的对等依赖,而它与 Kit 6 冲突(`npm install` 会因 `ERESOLVE` 而失败)。
+
+## 计算预算
+
+默认情况下,Kit 客户端会针对 Solana RPC 模拟交易,以确定最优的计算单元限制。这样可以实现更精确的 CU 分配并降低手续费。
+
+如需使用固定值覆盖:
+
+```typescript
+import type { MicroLamports } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  // ...
+  computeUnitLimit: 200_000,
+  computeUnitPrice: 1_000_000n as MicroLamports, // priority fee in micro-lamports
+});
+```
+
+`computeUnitPrice` 的类型是 Kit 的品牌类型 `MicroLamports`,因此直接使用普通的 `bigint` 会导致类型检查失败;请使用 `as MicroLamports` 进行类型转换。
+
+## 何时使用各个客户端
+
+| 客户端                | 使用场景                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `createKitKoraClient` | **推荐。** 完整的 Kit 集成,自动处理手续费。最适合使用 Kit 程序插件的应用。 |
+| `KoraClient`          | 直接访问 RPC,适用于需要完全控制交易构建、签名和提交的场景。                |
+| `koraPlugin`          | 为已与其他插件组合好的现有 Kit 客户端添加 Kora 方法。                           |
+
+## 后续步骤
+
+- [完整交易流程](/developers/docs/tools/kora/guides/full-demo)——直接使用 `KoraClient` 的底层详解
+- [API 参考](/developers/docs/tools/kora/json-rpc-api)——所有可用的 RPC 方法
+- [Kora 配置](/developers/docs/tools/kora/operators/configuration)——服务器端配置选项

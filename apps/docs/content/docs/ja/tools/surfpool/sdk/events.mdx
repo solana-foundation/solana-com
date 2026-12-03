@@ -1,0 +1,200 @@
+---
+title: ランタイムイベント
+description:
+  テスト内からトランザクション、slot ティック、アカウントストリーミング、ランタイムエラーを観測します。Rust ではチャネルを、JS ではドレイン用メソッドを提供します。
+---
+
+Surfnet ランタイムは、トランザクション処理、slot ティック、アカウントストリーミング、タイムトラベル、エラーを網羅する構造化イベントのストリームを発行します。
+SDK はこのストリームを公開しているため、ログを解析しなくても、テストでランタイムの挙動をアサートできます。
+
+## Rust:チャネルレシーバー
+
+`Surfnet::events()` は、ランタイムが発行先とする `crossbeam_channel::Receiver<SimnetEvent>` への参照を返します。
+`try_iter()`(ノンブロッキング)でまとめて取り出すか、`recv()` / `recv_timeout()` で個別にイベントを読み取ります。
+
+```rust
+use surfpool_sdk::{SimnetEvent, Surfnet};
+
+let surfnet = Surfnet::start().await?;
+
+// Drain whatever has accumulated so far.
+for event in surfnet.events().try_iter() {
+    match event {
+        SimnetEvent::TransactionProcessed(_ts, metadata, error) => {
+            println!("tx {} -> {:?}", metadata.signature, metadata.logs);
+            if let Some(err) = error {
+                eprintln!("  failed: {err:?}");
+            }
+        }
+        SimnetEvent::ErrorLog(_ts, message) => {
+            eprintln!("runtime error: {message}");
+        }
+        other => {
+            println!("event: {other:?}");
+        }
+    }
+}
+```
+
+<Warning>
+  **Receiver は共有されます**
+
+  イベントを消費するバックグラウンドタスクを生成した場合は、メインスレッドから `try_iter` を呼び出さないでください。イベントが2つのコンシューマー間で予測不能に分割されてしまいます。
+</Warning>
+
+## JS:ドレインメソッド
+
+JS バインディングはイベントを内部でバッファリングし、`drainEvents` を通じて公開します。
+呼び出すたびに、前回の呼び出し以降に蓄積されたイベントが返され、その後バッファはクリアされます。
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  // ... do test setup that triggers events ...
+
+  const events = surfnet.drainEvents();
+  for (const event of events) {
+    switch (event.kind) {
+      case "transactionProcessed":
+        console.log("tx", event.transactionSignature, event.logs);
+        break;
+      case "errorLog":
+        console.error("runtime error:", event.message);
+        break;
+      default:
+        console.log(event.kind, event.message ?? "");
+    }
+  }
+} finally {
+  surfnet.stop();
+}
+```
+
+<Warning>
+  **バッファは無制限です**
+
+  `drainEvents` を一度も呼び出さないと、バッファはインスタンスが存在する限り増え続けます。短いテストでは問題ありませんが、長時間実行されるフィクスチャでは、メモリが膨れ上がらないよう定期的に呼び出してください。
+</Warning>
+
+## SimnetEventValue の形(JS)
+
+JS のイベント型は、判別用の `kind` と任意のフィールドを持つフラットなオブジェクトです。
+すべてのバリアントですべてのフィールドが設定されるわけではないため、`kind` に基づいて分割代入してください。
+
+```ts
+interface SimnetEventValue {
+  kind: string; // discriminator, e.g. "transactionProcessed"
+  message?: string; // human-readable message
+  timestamp?: string; // ISO timestamp
+
+  // startup
+  initialTransactionCount?: number;
+  clock?: ClockValue;
+
+  // slot / clock
+  epochInfo?: EpochInfoValue;
+  clockCommand?: string;
+  slotIntervalMs?: number;
+
+  // accounts
+  accountPubkey?: string;
+
+  // transactions
+  transactionSignature?: string;
+  logs?: string[];
+  computeUnitsConsumed?: number;
+  fee?: number;
+
+  // errors
+  errorMessage?: string;
+
+  // misc
+  tag?: string;
+  profileKey?: string;
+  profileSlot?: number;
+  runbookId?: string;
+  runbookErrors?: string[];
+}
+```
+
+## イベントの種類
+
+JS 側の kind 文字列は camelCase で、対応する Rust のバリアントは PascalCase です。
+これらの文字列は大文字・小文字が区別され、バージョン間でも安定しているため、正確に一致させてください。
+
+| JS `kind`                                       | Rust バリアント                                                 | 発行されるタイミング                                                                                                                                   |
+| ----------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ready`                                         | `SimnetEvent::Ready`                                         | ランタイムの起動が完了したとき。`initialTransactionCount` を含みます。                                                                               |
+| `connected`                                     | `SimnetEvent::Connected`                                     | アップストリームのリモート RPC に接続したとき。`message`(URL)を含みます。                                                                             |
+| `aborted`                                       | `SimnetEvent::Aborted`                                       | 起動が中止されたとき。`message`(理由)を含みます。                                                                                           |
+| `shutdown`                                      | `SimnetEvent::Shutdown`                                      | 正常なシャットダウンが始まったとき。                                                                                                                    |
+| `systemClockUpdated`                            | `SimnetEvent::SystemClockUpdated`                            | システムクロックが進んだとき。`clock` を含みます。                                                                                                    |
+| `clockUpdate`                                   | `SimnetEvent::ClockUpdate`                                   | クロックコマンド(一時停止/再開/間隔の更新)が実行されたとき。`clockCommand` と、任意で `slotIntervalMs` を含みます。                                    |
+| `epochInfoUpdate`                               | `SimnetEvent::EpochInfoUpdate`                               | 新しい epoch 情報のスナップショットが利用可能になったとき。`epochInfo` を含みます。                                                                                   |
+| `blockHashExpired`                              | `SimnetEvent::BlockHashExpired`                              | 使用中だったブロックハッシュが期限切れになったとき。                                                                                                       |
+| `transactionReceived`                           | `SimnetEvent::TransactionReceived`                           | トランザクションがキューに入ったとき。`timestamp`、`transactionSignature` を含みます。                                                                         |
+| `transactionProcessed`                          | `SimnetEvent::TransactionProcessed`                          | トランザクションが実行されたとき。`timestamp`、`transactionSignature`、`logs`、`computeUnitsConsumed`、`fee`、および失敗時は `errorMessage` を含みます。 |
+| `accountUpdate`                                 | `SimnetEvent::AccountUpdate`                                 | アカウントが変更されたとき。ストリーミングされたアカウントとチートコードによる変更の両方が対象です。`timestamp` と `accountPubkey` を含みます。                         |
+| `infoLog` / `warnLog` / `errorLog` / `debugLog` | `SimnetEvent::InfoLog` / `WarnLog` / `ErrorLog` / `DebugLog` | ランタイムがログ行を出力したとき。`timestamp` と `message` を含みます。                                                                             |
+| `pluginLoaded`                                  | `SimnetEvent::PluginLoaded`                                  | Geyser プラグインが読み込まれたとき。`message`(プラグイン名)を含みます。                                                                                   |
+| `taggedProfile`                                 | `SimnetEvent::TaggedProfile`                                 | プロファイラーの結果にタグが付けられたとき。`tag`、`profileKey`、`profileSlot`、`logs`、`computeUnitsConsumed` を含みます。                                      |
+| `runbookStarted` / `runbookCompleted`           | `SimnetEvent::RunbookStarted` / `RunbookCompleted`           | Runbook が開始または終了したとき。`runbookId` と、(完了時には)任意で `runbookErrors` を含みます。                                               |
+
+## アサーションパターン
+
+### トランザクションが反映されたことをアサートする
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  const sig = await sendTransaction(surfnet.rpcUrl /* ... */);
+  // ... wait for confirmation via RPC ...
+
+  const landed = surfnet
+    .drainEvents()
+    .some(
+      (e) => e.kind === "transactionProcessed" && e.transactionSignature === sig
+    );
+
+  console.assert(landed, "expected transaction to land");
+} finally {
+  surfnet.stop();
+}
+```
+
+### ランタイムエラーが発生していないことをアサートする
+
+```rust
+use surfpool_sdk::{SimnetEvent, Surfnet};
+
+let mut surfnet = Surfnet::start().await?;
+
+// ... run the test ...
+
+let errors: Vec<_> = surfnet
+    .events()
+    .try_iter()
+    .filter(|e| matches!(e, SimnetEvent::ErrorLog(_, _)))
+    .collect();
+
+assert!(errors.is_empty(), "runtime errors: {errors:?}");
+
+surfnet.stop()?;
+```
+
+## ログ解析よりイベントが優れている理由
+
+<Info>
+**stdout よりイベントストリームを優先してください**
+
+ランタイムは構造化イベントを `tracing` 経由で出力するため、stdout からキャプチャして解析したくなるかもしれません。しかし、おすすめしません。構造化イベントストリームには次の利点があります。
+
+- **ログレベルの変更に左右されない** — `RUST_LOG` に関係なくイベントが発行されます。
+- **型付きペイロードが付属** — 文字列解析が不要で、バージョン間でフォーマットがずれることもありません。
+- **kind が安定している** — ログ行は人間向けに整形されており自由に変更されますが、イベントの kind は SDK のコントラクトの一部です。
+
+</Info>

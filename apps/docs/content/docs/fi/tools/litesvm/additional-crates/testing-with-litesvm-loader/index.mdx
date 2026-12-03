@@ -1,0 +1,199 @@
+---
+title: Pikaopas
+description:
+  Opi käyttämään litesvm-loader-cratea päivitettävien ohjelmien deploy-testaukseen
+---
+
+[Katso `litesvm-loader` crates.io-sivustolla](https://crates.io/crates/litesvm-loader)
+
+## Asennus
+
+Varmista, että kaikki tarvittavat riippuvuudet ovat käytössä:
+
+```bash
+cargo add --dev litesvm litesvm-loader solana-keypair@3 solana-signer@3
+```
+
+Jos testisi kutsuu deployattua ohjelmaa suoraan, lisää myös testissäsi käytettävät Solanan
+instruction- ja transaction-cratet:
+
+```bash
+cargo add --dev solana-instruction@3 solana-message@4 solana-transaction@4
+```
+
+## Mikä litesvm-loader on?
+
+`litesvm-loader`-crate tarjoaa apufunktiot ohjelmien deployaamiseen
+BPF upgradeable loaderin kautta LiteSVM:n sisällä. Käytä sitä, kun testisi tarvitsee loaderin omistamia
+program accounts, program data accounts tai upgrade authorityn toimintaa sen sijaan,
+että ohjelma lisätään suoraan komennolla `svm.add_program(...)`.
+
+<Steps>
+<Step title="Päivitettävä deploy">
+- Luo loaderin buffer-tilin
+- Kirjoittaa ohjelman tavut paloissa
+- Deployaa lopullisen program accountin BPF upgradeable loaderilla
+- Käyttää annettua ohjelman keypairia ohjelman ID:nä
+</Step>
+
+<Step title="Upgrade authorityn hallinta">
+- Vaihtaa jo deployatun ohjelman upgrade authorityn
+- Tukee uuden authorityn määrittämistä
+- Tukee arvon `None` antamista, jolloin ohjelmasta tulee muuttumaton
+</Step>
+
+<Step title="Todellinen loaderin tila">
+- Käyttää samaa loader-tilimallia, jonka ohjelmasi näkee onchain
+- Mahdollistaa ohjelma- ja program data -tilien tarkastelun testeissä
+- Auttaa löytämään virheet, jotka jäävät piiloon, kun ohjelma lisätään suoraan
+</Step>
+</Steps>
+
+<Info>
+  Useimmissa testeissä `svm.add_program(program_id, program_bytes)` on edelleen
+  nopein ja yksinkertaisin tapa ladata ohjelma. Käytä `litesvm-loader`-cratea, kun
+  loader-tilien rakenne tai upgrade authority kuuluu testattaviin asioihin.
+</Info>
+
+## Pikaesimerkki
+
+Tässä on täydellinen esimerkki, joka deployaa ohjelman upgradeable loaderin kautta
+ja vaihtaa sen jälkeen sen authorityn:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_loader::{deploy_upgradeable_program, set_upgrade_authority};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+#[test]
+fn test_upgradeable_deployment() {
+    let mut svm = LiteSVM::new();
+
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    // Use the keypair that should own the program ID.
+    // For Anchor programs, this is usually target/deploy/<program>-keypair.json.
+    let program = Keypair::new();
+    let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+    deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+
+    let program_account = svm.get_account(&program.pubkey()).unwrap();
+    assert!(program_account.executable);
+
+    let new_authority = Keypair::new();
+    set_upgrade_authority(
+        &mut svm,
+        &payer,
+        &program.pubkey(),
+        &payer,
+        Some(&new_authority.pubkey()),
+    )
+    .unwrap();
+}
+```
+
+## Ohjelman keypairin valinta
+
+`deploy_upgradeable_program` käyttää `program_kp`-argumenttia ohjelman
+osoitteena. Jos ohjelmasi määrittelee kiinteän ID:n, lataa generoitu deploy-keypair
+satunnaisen keypairin luomisen sijaan:
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+## Deployatun ohjelman kutsuminen
+
+Deployauksen jälkeen kutsu ohjelmaa samalla tavalla kuin mitä tahansa
+LiteSVM:ään ladattua ohjelmaa. Rakenna ohjelmallesi instruction, allekirjoita
+transaktio ja lähetä se saman `LiteSVM`-instanssin kautta:
+
+```rust
+use solana_instruction::Instruction;
+use solana_message::Message;
+use solana_transaction::Transaction;
+
+let instruction = Instruction::new_with_bytes(
+    program.pubkey(),
+    &[],  // instruction data for your program
+    vec![], // account metas for your program
+);
+
+let message = Message::new(&[instruction], Some(&payer.pubkey()));
+let tx = Transaction::new(&[&payer], message, svm.latest_blockhash());
+
+svm.send_transaction(tx).unwrap();
+```
+
+## Keskeiset osat
+
+### deploy_upgradeable_program
+
+| Argumentti        | Kuvaus                                                   |
+| --------------- | ------------------------------------------------------------- |
+| `svm`           | Muokattava `LiteSVM`-instanssi, joka vastaanottaa deployatun ohjelman |
+| `payer_kp`      | Transaktiomaksun maksaja ja alkuperäinen upgrade authority                       |
+| `program_kp`    | Keypair, jonka julkisesta avaimesta tulee ohjelman ID               |
+| `program_bytes` | Käännetyn SBF-ohjelman tavut, yleensä tiedostosta `target/deploy/*.so` |
+
+`deploy_upgradeable_program` luo loaderin bufferin, kirjoittaa ohjelman tavut
+512 tavun paloissa ja deployaa ohjelman siten, että tilaa jää tuleville päivityksille.
+
+### set_upgrade_authority
+
+| Argumentti                    | Kuvaus                                                    |
+| --------------------------- | -------------------------------------------------------------- |
+| `svm`                       | Muokattava `LiteSVM`-instanssi, joka sisältää deployatun ohjelman     |
+| `from_keypair`              | Transaktiomaksun maksaja ja transaktion allekirjoittava authority            |
+| `program_address`           | Ohjelman ID, jonka authority vaihdetaan                       |
+| `current_authority_keypair` | Nykyisen upgrade authorityn keypair                              |
+| `new_authority_address`     | Uuden authorityn osoite, tai `None`, jolloin ohjelmasta tulee muuttumaton |
+
+<Warning>
+  Nykyisessä apufunktion toteutuksessa luotu transaktio allekirjoitetaan
+  `from_keypair`-avaimella. Kun vaihdat upgrade authorityä, anna nykyinen authority argumentiksi `from_keypair`
+  tai pidä maksaja ja nykyinen authority samana.
+</Warning>
+
+## Yleiset työnkulut
+
+### Deploy ohjelman määritellyllä ID:llä
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+### Ohjelman muuttaminen muuttumattomaksi
+
+```rust
+set_upgrade_authority(
+    &mut svm,
+    &payer,
+    &program.pubkey(),
+    &payer,
+    None,
+)
+.unwrap();
+```
+
+## Vianmääritys
+
+### Yleiset virheet
+
+| Virhe                                                                 | Syy                                                                          | Ratkaisu                                                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `ProgramAccountNotFound` tai instructionien epäonnistuminen väärää ID:tä vastaan | Deployssa käytettiin satunnaista `Keypair`-oliota, vaikka ohjelma odottaa määriteltyä ID:tä | Lue `target/deploy/<program>-keypair.json` ja anna kyseinen keypair funktiolle `deploy_upgradeable_program`     |
+| `InsufficientFunds`                                                   | Maksajalla ei ole tarpeeksi lamports-yksiköitä loaderin bufferia ja program accounts -tilejä varten | Tee airdrop lisää lamports-yksiköitä ennen deployta                                                               |
+| Panic: `Transaction::sign failed with error NotEnoughSigners` authorityä vaihdettaessa | `from_keypair` ei ole nykyinen authority; apufunktio allekirjoittaa vain `from_keypair`-avaimella eikä voi palauttaa virhettä | Anna nykyinen authority argumentiksi `from_keypair` tai pidä maksaja ja nykyinen authority samana keypairina |
+| Ohjelman deploy on odotettua hitaampi                            | Loaderin kautta tehtävä deploy kirjoittaa tavut todellisilla loader-instructioneilla                | Käytä `svm.add_program(...)`-funktiota, kun et tarvitse loaderin tilaa tai upgrade authorityn toimintaa            |

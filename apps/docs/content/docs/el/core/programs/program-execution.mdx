@@ -1,0 +1,156 @@
+---
+title: Εκτέλεση προγραμμάτων
+sidebarTitle: "Εκτέλεση προγραμμάτων"
+description:
+  Πώς το Solana μεταγλωττίζει και εκτελεί προγράμματα, συμπεριλαμβανομένων της sBPF VM, του μοντέλου μονάδων υπολογισμού, της προσωρινής μνήμης προγραμμάτων και των syscalls.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/program-deployment
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+{/* TOC: Compilation, Write programs, Program execution model, Program cache, Syscalls */}
+
+<Info>
+  **Περίληψη**
+
+  Τα προγράμματα μεταγλωττίζονται σε sBPF μέσω του LLVM και εκτελούνται σε απομονωμένη VM (sandbox) με προϋπολογισμό 1,4M CU ανά συναλλαγή. Το runtime διατηρεί στην προσωρινή μνήμη έως και 512 μεταγλωττισμένα προγράμματα, παρέχει syscalls για καταγραφή (logging), CPI, κρυπτογραφία και μνήμη, και καθυστερεί κατά 1 slot τις νέες αναπτύξεις (deployments).
+</Info>
+
+## Μεταγλώττιση
+
+Το Solana χρησιμοποιεί το [LLVM](https://llvm.org/) για να μεταγλωττίσει προγράμματα σε δυαδικά αρχεία [ELF](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format) που περιέχουν Solana Bytecode Format (sBPF). Το δυαδικό αρχείο ELF αποθηκεύεται onchain σε έναν εκτελέσιμο λογαριασμό.
+
+<Note>
+  Το sBPF είναι η προσαρμοσμένη παραλλαγή του bytecode [eBPF](https://en.wikipedia.org/wiki/EBPF) του Solana, σχεδιασμένη για το runtime του Solana. Δεν είναι το τυπικό eBPF και περιλαμβάνει τροποποιήσεις ειδικές για το Solana.
+</Note>
+
+## Συγγραφή προγραμμάτων
+
+Τα προγράμματα του Solana γράφονται κυρίως σε [Rust](https://rust-book.cs.brown.edu/title-page.html) με έναν από τρεις τρόπους:
+
+<Columns cols={2}>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs">
+    Ένα framework που χρησιμοποιεί macros της Rust για να μειώσει τον επαναλαμβανόμενο κώδικα (boilerplate). Συνιστάται για τους περισσότερους προγραμματιστές.
+  </Card>
+  <Card title="Pinocchio" href="/developers/docs/clients/official/rust#program-crates">
+    Μια ελαφριά βιβλιοθήκη Rust χωρίς αντιγραφή δεδομένων (zero-copy), βελτιστοποιημένη ως προς την κατανάλωση υπολογισμών και το μέγεθος του δυαδικού αρχείου. Περιλαμβάνει crates ειδικά για προγράμματα, για συνήθη CPI.
+  </Card>
+  <Card title="Native Rust" href="/developers/docs/programs/rust">
+    Απευθείας Rust χωρίς frameworks. Προσφέρει πλήρη έλεγχο, αλλά απαιτεί περισσότερη χειροκίνητη υλοποίηση.
+  </Card>
+</Columns>
+
+Δείτε το [Cross-Program Invocations](/developers/docs/core/cpi) για έννοιες και παραδείγματα CPI που ισχύουν για όλες αυτές τις προσεγγίσεις.
+
+## Μοντέλο εκτέλεσης προγραμμάτων
+
+Όταν επεξεργάζεται μια συναλλαγή, το runtime εκτελεί κάθε εντολή διαδοχικά μέσω της [`process_message()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15). Για κάθε εντολή, το runtime:
+
+1. **Προετοιμάζει το πλαίσιο της εντολής.** Καλεί την
+   [`prepare_next_top_level_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)
+   για να αντιστοιχίσει τους δείκτες λογαριασμών της εντολής, να ορίσει τις σημαίες signer και writable και να ρυθμίσει το
+   [`TransactionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L467).
+
+2. **Ελέγχει για precompiles.** Αν το πρόγραμμα είναι
+   [precompile](/developers/docs/core/programs/precompiles), το runtime καλεί την
+   [`process_precompile()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L491),
+   η οποία εξακολουθεί να κάνει push και pop ενός stack frame (μέσω των `push()` και `pop()`),
+   αλλά παρακάμπτει την sBPF VM και την αναζήτηση στην προσωρινή μνήμη προγραμμάτων, εκτελώντας απευθείας native κώδικα.
+
+3. **Κάνει push ένα stack frame.** (Τα βήματα 3-6 συμβαίνουν μέσα στις
+   [`InvokeContext::process_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L481)
+   και
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507),
+   που καλούνται από την `process_message()`.) Καλεί την
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233)
+   στο
+   [`InvokeContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L184),
+   η οποία αυξάνει το ύψος της στοίβας εντολών και επιβάλλει τον κανόνα επανεισόδου (reentrancy): ένα πρόγραμμα μπορεί να εισέλθει ξανά στον εαυτό του μόνο αν ο **άμεσος** καλών (το πρόγραμμα στην τρέχουσα κορυφή της στοίβας εντολών) είναι το ίδιο πρόγραμμα.
+   Η βαθιά αυτοαναδρομή (A -> A -> A) επιτρέπεται, εντός των ορίων βάθους στοίβας.
+   Άλλα μοτίβα επανεισόδου (π.χ., το A καλεί το B που καλεί το A) επιστρέφουν
+   `InstructionError::ReentrancyNotAllowed`.
+
+4. **Επιλύει το πρόγραμμα.** Το runtime καλεί την
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507)
+   η οποία καθορίζει τον loader. Αν ο ιδιοκτήτης του program account είναι ο
+   [native loader](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L517),
+   το πρόγραμμα είναι builtin και η συνάρτηση εισόδου (entrypoint) του αναζητείται απευθείας στο
+   [`ProgramCacheForTxBatch`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L706).
+   Αν ο ιδιοκτήτης είναι ένας από τους BPF loaders (`bpf_loader_deprecated`,
+   `bpf_loader`, `bpf_loader_upgradeable` ή `loader_v4`), καλείται αντ' αυτού το δικό του builtin entrypoint του loader.
+
+5. **Εκτελεί το πρόγραμμα BPF.** Για προγράμματα BPF, το
+   [entrypoint του loader](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L385)
+   αναζητά το μεταγλωττισμένο εκτελέσιμο στην προσωρινή μνήμη προγραμμάτων. Στη συνέχεια η συνάρτηση
+   [`execute()`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1449):
+   - Σειριοποιεί τα δεδομένα των λογαριασμών σε έναν επίπεδο buffer παραμέτρων
+   - Δημιουργεί την sBPF VM με περιοχές στοίβας (stack), σωρού (heap) και μνήμης
+   - Εκτελεί τον μεταγλωττισμένο κώδικα, καταναλώνοντας μονάδες υπολογισμού κατά την εκτέλεση. Επιστρέφει
+     `ComputationalBudgetExceeded` αν ο προϋπολογισμός ξεπεραστεί.
+   - Αποσειριοποιεί τα δεδομένα των λογαριασμών από τον buffer πίσω στην κατάσταση των λογαριασμών
+
+6. **Κάνει pop το stack frame.** Καλεί την
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L268)
+   η οποία επαληθεύει ότι η εντολή δεν παραβίασε τους κανόνες λογιστικής του runtime (τα υπόλοιπα σε lamport είναι ισοσκελισμένα, οι λογαριασμοί μόνο για ανάγνωση δεν τροποποιήθηκαν, τα μεγέθη των δεδομένων των λογαριασμών είναι εντός ορίων).
+
+7. **Συσσωρεύει μονάδες υπολογισμού.** Οι μονάδες υπολογισμού που κατανάλωσε η εντολή προστίθενται στο συνολικό της συναλλαγής μέσω της
+   [`saturating_add`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L53).
+
+## Προσωρινή μνήμη προγραμμάτων
+
+Το runtime διατηρεί μια καθολική
+[`ProgramCache`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L677)
+στην οποία αποθηκεύονται επαληθευμένα και μεταγλωττισμένα προγράμματα. Γνωρίζει το γράφημα των forks και χειρίζεται κανόνες ορατότητας των αναπτύξεων, εκκαθάριση (eviction) και επαναμεταγλώττιση στα όρια του epoch.
+
+### Τύποι εγγραφών της προσωρινής μνήμης
+
+Κάθε πρόγραμμα στην προσωρινή μνήμη έχει ένα
+[`ProgramCacheEntryType`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L132)
+που καθορίζει τη συμπεριφορά του κατά το runtime:
+
+| Τύπος                                                                                                              | Περιγραφή                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`Loaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L147)             | Επαληθευμένο και μεταγλωττισμένο πρόγραμμα, έτοιμο για εκτέλεση.                                                                                                                                                                                                                                              |
+| [`Builtin`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L149)            | Native πρόγραμμα μεταγλωττισμένο μέσα στο δυαδικό αρχείο του validator (System, Vote, Compute Budget κ.λπ.). Δεν αποθηκεύεται onchain.                                                                                                                                                                                      |
+| [`Unloaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L145)           | Πρόγραμμα που είχε επαληθευτεί προηγουμένως και του οποίου το μεταγλωττισμένο εκτελέσιμο αφαιρέθηκε από τη μνήμη για να ελευθερωθεί χώρος. Εξακολουθεί να παρακολουθεί στατιστικά χρήσης. Μπορεί να φορτωθεί ξανά χωρίς νέα επαλήθευση.                                                                                                                             |
+| [`FailedVerification`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L134) | Tombstone για προγράμματα που δεν πέρασαν τον επαληθευτή sBPF με το τρέχον σύνολο λειτουργιών (feature set). Μπορεί να γίνει `Loaded` αν οι ενεργοποιήσεις λειτουργιών αλλάξουν τους κανόνες επαλήθευσης.                                                                                                                              |
+| [`Closed`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L139)             | Tombstone για προγράμματα που έκλεισαν ρητά ή δεν αναπτύχθηκαν ποτέ. Χρησιμοποιείται επίσης για λογαριασμούς (όπως οι buffer accounts) που ανήκουν σε έναν loader αλλά δεν περιέχουν εκτελέσιμο κώδικα.                                                                                                               |
+| [`DelayVisibility`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L141)    | Συνθετικό tombstone που επιστρέφεται από την [`ProgramCacheForTxBatch::find()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L755) όταν υπάρχει εγγραφή `Loaded` αλλά δεν είναι ακόμη σε ισχύ (το `effective_slot` της βρίσκεται στο μέλλον). Δεν αποθηκεύεται ποτέ απευθείας στην προσωρινή μνήμη. |
+
+### Καθυστέρηση ορατότητας
+
+Τα προγράμματα που μόλις αναπτύχθηκαν ή αναβαθμίστηκαν δεν τίθενται σε ισχύ αμέσως. Η σταθερά
+[`DELAY_VISIBILITY_SLOT_OFFSET`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L32)
+είναι `1`, που σημαίνει ότι ένα πρόγραμμα που αναπτύχθηκε στο slot N τίθεται σε ισχύ στο slot
+N+1. Κατά τη διάρκεια του slot ανάπτυξης, κάθε απόπειρα κλήσης της νέας έκδοσης επιστρέφει
+`DelayVisibility`, με αποτέλεσμα το runtime να αναφέρει "Program is not deployed."
+
+### Πολιτική εκκαθάρισης
+
+Η προσωρινή μνήμη χωρά έως
+[`MAX_LOADED_ENTRY_COUNT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L31)
+(512) εγγραφές μεταγλωττισμένων προγραμμάτων. Όταν συμπληρωθεί το όριο, τα λιγότερο χρησιμοποιούμενα προγράμματα μεταφέρονται στην κατάσταση `Unloaded`. Η χρήση παρακολουθείται μέσω του
+[`tx_usage_counter`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L197)
+(που αυξάνεται κάθε φορά που μια συναλλαγή αναφέρεται στο πρόγραμμα) και του
+[`latest_access_slot`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L199).
+
+### Επαναμεταγλώττιση στα όρια του epoch
+
+Αν η ενεργοποίηση μιας λειτουργίας αλλάξει τα
+[`ProgramRuntimeEnvironments`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L529)
+σε ένα όριο epoch, όλα τα προγράμματα στην προσωρινή μνήμη
+[μεταγλωττίζονται εκ νέου](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L1494)
+για το νέο περιβάλλον.
+
+## Δεδομένα επιστροφής
+
+Τα προγράμματα μπορούν να ορίσουν δεδομένα επιστροφής μέσω του syscall `sol_set_return_data`. Τα δεδομένα αποθηκεύονται σε μια δομή (struct)
+[`TransactionReturnData`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L499)
+επιπέδου συναλλαγής, που περιέχει τα bytes των δεδομένων και το `program_id` του προγράμματος του οποίου η εντολή κάλεσε το syscall. Το μέγιστο μέγεθος είναι 1.024 bytes
+(`MAX_RETURN_DATA`).

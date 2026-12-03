@@ -1,0 +1,197 @@
+---
+title: x402 与 Kora 集成
+description:
+  将 Kora 用作 x402 V2 facilitator 背后由策略强制执行的 Solana 签名者和手续费支付方。
+---
+
+Kora 可以为 [x402 V2 facilitator](/developers/docs/tools/x402-facilitator) 提供背后的 Solana 签名、交易策略和费用代付层。
+facilitator 实现 x402 HTTP API;Kora 负责验证、签名并发送它所接受的支付交易。
+
+本指南将在 Solana Devnet 上启动 Kora facilitator 参考实现。这是用于测试集成的开发环境,而非生产部署。
+
+## 架构
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 与 Kora</p>
+
+四个应用角色保持相互独立:
+
+- **客户端**选择支付要求并对支付授权进行签名。
+- **资源服务器**为路由定价,并且仅在验证和结算成功后才提供资源。
+- **facilitator** 对外提供 x402 的 `/supported`、`/verify` 和 `/settle` 端点。
+- **Kora** 仅对其策略允许的交易进行签名,并可代付这些交易的 Solana 网络手续费。
+
+Kora 并不取代 x402 协议。它是此 facilitator 实现所使用的签名与策略边界。
+
+## 启动参考 facilitator
+
+你需要 Git、带有 pnpm 的 Node.js(演示脚本会调用 pnpm)以及 `kora` CLI([安装说明](/developers/docs/tools/kora/getting-started/installation))。克隆最新的 Kora 稳定版本并进入 x402 演示目录:
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+`pnpm run setup` 会生成一个 Kora 签名者 keypair(`KORA_SIGNER_ADDRESS` 和 `KORA_SIGNER_PRIVATE_KEY`)以及一个付款方 keypair(`PAYER_ADDRESS` 和 `PAYER_PRIVATE_KEY`),并将它们追加到 `.env` 中。演示中的 `kora/signers.toml` 从 `KORA_PRIVATE_KEY` 读取签名者密钥,因此请在 `.env` 中添加该变量,并使其值与 `KORA_SIGNER_PRIVATE_KEY` 相同:
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+从 [Solana Faucet](https://faucet.solana.com) 向 Kora 签名者地址充入 Devnet SOL,以便其代付交易手续费。
+
+<Danger>
+  **请使用一次性的 Devnet 签名者**
+
+演示从环境变量中加载 Kora 签名者。请勿在此演示中使用生产环境的签名密钥,也不要提交 `.env` 文件。
+
+</Danger>
+
+在不同的终端中分别启动 Kora 和 facilitator:
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **注意**:在 `v2.0.5` 版本中,x402 演示没有 `docker-compose.yml`。
+> 一条命令 `docker compose up --build` 的流程仅存在于 `main` 分支和
+> `v2.2.0-beta.8` 预发布标签中。
+
+两个服务器都运行后,在另一个终端中查看 facilitator 公布的能力:
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+响应应包含 x402 版本 `2`、`exact` 方案以及 Devnet 的 CAIP-2 网络标识符:
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+Kora 监听 `8080` 端口,facilitator 监听 `3000` 端口,均绑定在所有网络接口上;本页中的命令通过 `127.0.0.1` 访问它们。Kora 签名者使用真实的 Devnet SOL 支付手续费,因此在演示运行期间,请通过防火墙阻止其他机器访问这两个端口。使用 `Ctrl+C` 停止各个进程。
+
+## 连接资源服务器
+
+配置 x402 资源服务器,使其使用本地 facilitator,并将 Kora 签名者的公开地址作为收款方:
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+然后参照 [Solana 上的 x402](/developers/docs/payments/agentic-payments/x402),为 Express 路由添加 x402 V2 中间件。未付款的请求会收到 `PAYMENT-REQUIRED`,重试请求携带 `PAYMENT-SIGNATURE`,成功的响应则携带 `PAYMENT-RESPONSE`。
+
+请勿复制使用 `X-PAYMENT`、`X-PAYMENT-RESPONSE` 或 `solana-devnet` 网络名称的示例。这些字段属于 x402 V1。
+
+Kora 仓库在同一个 `examples/x402/demo` 目录中还包含一个受保护的 API 和支持支付的客户端。需要完整运行本地流程时,请使用这些应用。
+
+## 配置 Kora 策略
+
+参考配置 `kora/kora.toml` 刻意保持严格。其验证策略控制:
+
+- 签名者允许使用哪些 Solana 程序;
+- 可以使用哪些 SPL 代币 mint;
+- 代付的 lamports 上限和签名数量上限;
+- 禁止哪些手续费支付方操作;以及
+- 拒绝哪些 Token-2022 扩展。
+
+> **警告**:在 `v2.0.5` 版本中,演示的 `kora/kora.toml` 将被屏蔽的
+> Token-2022 扩展列在 `[validation.token2022]` 下。Kora 2.0.5 只读取
+> `[validation.token_2022]`,并会静默忽略另一个名称,因此该演示
+> 实际上没有屏蔽任何扩展。在依赖该配置之前,请将该节重命名为 `[validation.token_2022]`,
+> 并检查 `getConfig` 响应中的 `validation_config.token_2022`。参见
+> [Token-2022 扩展屏蔽](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking)。
+
+该演示仅启用其 facilitator 所需的 Kora RPC 方法:`signTransaction`、`signAndSendTransaction`、`getBlockhash`、`getPayerSigner` 和 `getConfig`。
+
+请将该策略视为手续费支付方密钥的安全边界。对于生产服务:
+
+1. 仅将你的 x402 方案会产生的程序、代币 mint 和交易形式加入允许列表。
+2. 禁止转账、权限变更、账户关闭以及其他可能转移 Kora 签名者资产的指令。
+3. 设置交易和使用限额,以限制 facilitator 凭据被盗用时造成的损失。
+4. 使用托管的签名者后端,而不是存放在环境变量中的私钥。
+
+## 保护 facilitator 与 Kora 之间的连接
+
+该演示启用了 Kora 的 API 密钥认证。facilitator 会发送 `KORA_API_KEY` 的值,该值必须与 `kora.toml` 中的 `[kora.auth].api_key` 一致。
+
+对于生产环境,还应:
+
+- 将 Kora 部署在私有网络中,并在可信边界处终止 TLS;
+- 将 API 凭据存放在密钥管理器中并定期轮换;
+- 考虑使用 Kora 的 HMAC 请求认证,以防止篡改和重放;
+- 当你的记账模型有需要时,将手续费支付方密钥与收款方密钥分开;以及
+- 对策略拒绝、结算失败、手续费消耗和签名者余额设置告警。
+
+## 加强支付结算的安全性
+
+Kora 会验证 Solana 交易,但 x402 协议的正确性仍由 facilitator 和资源服务器负责。在提供资源之前,请强制检查:
+
+- 所选的 x402 版本、方案、网络、资产、金额和收款方;
+- 授权有效期以及确切的 Solana 指令布局;
+- 原子性的重放保护和幂等结算;
+- 达到产品所要求的确认级别(commitment level);以及
+- 购买、结算结果与履约之间的持久化映射。
+
+不要仅因为 Kora 接受了某笔交易进行签名就返回付费内容。只有在 facilitator 返回成功的结算结果后才能履约。
+
+## 相关资源
+
+- [Kora 仓库和 x402 演示](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Kora 运营方配置](/developers/docs/tools/kora/operators/configuration)
+- [Kora 签名者后端](/developers/docs/tools/kora/operators/signers)
+- [Kora 安全审计](/developers/docs/tools/kora/security-audits)
+- [x402 V2 规范](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [智能体支付概览](/developers/docs/payments/agentic-payments)

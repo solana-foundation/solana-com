@@ -1,0 +1,85 @@
+---
+title: "Lire le code de l'opération"
+sidebarTitle: "Lire le code"
+description: "Lisez le code qui évalue une opération à partir d'un flux Pyth, l'enregistre avec le programme DvP et règle les deux volets en une seule transaction, puis parcourez sa sortie pas à pas."
+---
+
+import Stepper from "/snippets/paths/en/settle-trade/stepper-2.mdx";
+import Price from "/snippets/examples/paths/defi/settle-trade/price.mdx";
+import Trade from "/snippets/examples/paths/defi/settle-trade/trade.mdx";
+import Program from "/snippets/concepts/en/program.mdx";
+import Cpi from "/snippets/concepts/en/cpi.mdx";
+
+<Stepper />
+
+Voici le code derrière l'opération de l'étape précédente, réparti en deux fichiers :
+`price.ts` lit le prix et convertit les actions en USDC, et `trade.ts`
+enregistre, approvisionne et règle l'opération. Cliquez sur **Exécuter** sous chaque bloc pour parcourir
+sa sortie pas à pas sur un réseau de test local (Surfpool). Rien n'est envoyé depuis
+votre navigateur, et il n'y a rien à installer.
+
+## 1. Évaluer l'opération
+
+<Price />
+
+Un compte de flux de prix Pyth contient le dernier prix publié par Pyth pour un flux, et n'importe qui
+peut le lire par une simple consultation de compte. Le code lit le compte du flux USDC/USD
+<span className="sol-address" data-address="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX"><Tooltip headline="Pyth USDC/USD price feed account" tip="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX" cta="View on Solana Explorer" href="https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX">`Dpw1…eFbX`</Tooltip><span className="nojs-only"> ([compte du flux de prix Pyth USDC/USD](https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX))</span></span>
+et le vérifie avant d'utiliser le prix :
+
+1. **Le propriétaire.** Le compte doit appartenir au programme récepteur de Pyth
+   (`rec5EKMG…LtFJ`). N'importe qui peut créer un compte dont les octets ressemblent à un
+   prix, mais seul ce programme peut écrire dans les comptes qui lui appartiennent.
+2. **La structure et le flux.** Les 8 premiers octets identifient un compte
+   `PriceUpdateV2`, et l'identifiant de flux qu'il contient doit être USDC/USD.
+3. **La vérification.** La mise à jour doit être entièrement vérifiée (l'octet 40 vaut `1`).
+4. **L'ancienneté.** `publishTime` ne doit pas dater de plus de `MAX_PRICE_AGE_SECONDS`, soit 120 par
+   défaut. Pyth met à jour ce flux sur le mainnet toutes les 55 secondes, ou plus tôt lorsque
+   le prix varie de 0,5 % ([flux sponsorisés](https://docs.pyth.network/price-feeds/core/push-feeds/solana)).
+5. **La confiance.** Pyth publie un intervalle de confiance avec chaque prix. Le
+   code refuse un prix dont l'intervalle dépasse 0,5 % du prix.
+
+`priceTrade` convertit ensuite le montant en dollars en USDC à ce prix, avec un arrondi
+à l'unité de base supérieure. Les valeurs de Pyth sont des entiers accompagnés d'un exposant : un
+`price` de `99987452` avec un exposant de `-8` correspond à 0,99987452.
+
+L'adresse du flux et l'adresse du programme récepteur sont les mêmes sur le mainnet et
+le devnet (voir les [adresses de contrat](https://docs.pyth.network/price-feeds/core/contract-addresses/solana) de Pyth).
+
+## 2. Enregistrer, approvisionner et régler
+
+<Trade />
+
+`trade.ts` utilise le client généré à partir de l'IDL du programme DvP (`./dvp`).
+
+- **`createTrade`** dérive l'adresse de l'enregistrement de l'opération à partir de l'agent, des deux
+  parties, des deux mints et d'un nonce aléatoire, puis envoie `CreateDvp` avec les deux
+  montants et une expiration fixée à un jour plus tard. L'agent verse les dépôts pour
+  l'enregistrement et les deux séquestres, et les récupère lors du règlement. Ensuite,
+  `verifyTrade` relit l'enregistrement.
+- **`verifyTrade`** vérifie que l'enregistrement appartient au programme DvP, fait
+  exactement 458 octets, se trouve à l'adresse que dérivent ses conditions, et contient les
+  parties, mints, montants et adresses de paiement convenus. La création d'un enregistrement est ouverte à
+  tous, donc chaque partie le vérifie avant d'agir (voir
+  [vérifier les conditions](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms)).
+  `settle` exécute la même vérification avant que l'agent ne signe.
+- **`approveEscrow`** dégèle le séquestre LSF avec l'autorité de gel de l'émetteur.
+  Sans cela, le transfert du vendeur vers un compte gelé échoue.
+- **`fundAssetLeg`** et **`fundCashLeg`** sont de simples transferts `TransferChecked`
+  vers les séquestres. LSF est un token Token-2022 et USDC un token SPL Token
+  ; une même opération peut combiner les deux.
+- **`settle`** crée les quatre token accounts sur lesquels le règlement verse les fonds, s'ils
+  n'existent pas, puis envoie `SettleDvp`, signé par l'agent. Le programme
+  vérifie les deux séquestres, transfère 4 LSF à l'acheteur et les USDC au vendeur,
+  restitue tout excédent, puis ferme l'enregistrement et les deux séquestres.
+- **`settleUnfunded`** envoie le même règlement avec `skipPreflight`, de sorte que la
+  tentative échouée est inscrite on-chain et que le code peut lire son erreur.
+
+<Program />
+
+<Cpi />
+
+Le programme DvP transfère les tokens en appelant le programme Token-2022 pour le volet LSF
+et le Token Program pour le volet USDC, au sein de la même transaction de règlement.
+
+Pour exécuter ce code vous-même et modifier l'opération, passez à l'étape suivante.

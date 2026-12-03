@@ -1,0 +1,329 @@
+---
+title: Zarządzanie kontami
+description:
+  Pobieranie i deserializacja kont Anchor z automatyczną obsługą dyskryminatora
+---
+
+## Czym są dyskryminatory kont Anchor
+
+Programy Anchor dodają na początku wszystkich danych konta 8-bajtowy dyskryminator. Jest on hashem nazwy typu konta i służy do sprawdzenia, czy dane konta odpowiadają oczekiwanemu typowi.
+
+```
+┌─────────────────────────────────────────────────┐
+│ Account Data Layout                             │
+├────────────────┬────────────────────────────────┤
+│ Discriminator  │ Account Fields                 │
+│ (8 bytes)      │ (variable size)                │
+└────────────────┴────────────────────────────────┘
+```
+
+Narzędzia `anchor-litesvm` do obsługi kont obsługują ten dyskryminator automatycznie.
+
+<Warning>
+  Te przykłady wymagają kompilacji Twojego programu w wersji SBPF v0. `anchor-litesvm` 0.4
+  używa LiteSVM 0.11, który nie potrafi ładować programów SBPF v3, więc `build_with_program`
+  kończy się paniką z komunikatem `Failed to add program: Instruction(InvalidAccountData)`. W
+  Anchor 1.2 i nowszych zbuduj program poleceniem `anchor build --arch v0` i uruchom
+  `anchor test --skip-build`. Informacje dotyczące Anchor 1.1.x oraz tego, gdzie umieścić test
+  i plik IDL, znajdziesz w
+  [Szybkim starcie](/developers/docs/tools/litesvm/additional-crates/testing-with-anchor-litesvm#installation).
+</Warning>
+
+Typy kont pochodzą z `declare_program!(your_program)`, które generuje
+je na podstawie IDL Twojego programu: struktury kont w `your_program::accounts`,
+a pozostałe typy, takie jak enumy, w `your_program::types`. Nie deklaruj struktur
+`#[account]` w samym pliku testowym: makro oczekuje `ID` programu w głównym module crate'a,
+którego crate testowy nie ma.
+
+## Pobieranie kont Anchor
+
+### Podstawowe pobieranie kont
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Pubkey, Signer};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_fetch_account() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let user = ctx.create_funded_account(10_000_000_000).unwrap();
+
+    // ... initialize the account ...
+
+    let (user_pda, _) = Pubkey::find_program_address(
+        &[b"user", user.pubkey().as_ref()],
+        &your_program::ID,
+    );
+
+    // Fetch and deserialize the account
+    let account: UserAccount = ctx.get_account(&user_pda).unwrap();
+
+    assert_eq!(account.name, "Alice");
+    assert_eq!(account.authority, user.pubkey());
+}
+```
+
+<Info>
+  `get_account<T>()` automatycznie waliduje 8-bajtowy dyskryminator, aby upewnić się, że dane konta odpowiadają oczekiwanemu typowi.
+</Info>
+
+### Deserializacja bez sprawdzania
+
+W przypadku PDA lub niestandardowych układów kont, dla których walidacja dyskryminatora może się nie powieść,
+użyj `get_account_unchecked`:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::AnchorLiteSVM;
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_fetch_unchecked() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    // Fetch without discriminator validation
+    let account: UserAccount = ctx.get_account_unchecked(&some_pda).unwrap();
+}
+```
+
+<Warning>
+  Korzystaj z `get_account_unchecked` ostrożnie. Bez walidacji dyskryminatora
+  możesz zdeserializować nieprawidłowe dane. Używaj tej funkcji tylko wtedy, gdy masz pewność co do
+  typu konta.
+</Warning>
+
+## Bezpośrednie użycie modułu kont
+
+Możesz też bezpośrednio używać funkcji deserializacji kont:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{get_anchor_account, get_anchor_account_unchecked, LiteSVM};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_direct_account_fetch() {
+    let mut svm = LiteSVM::new();
+    // ... setup ...
+
+    // Fetch with discriminator check
+    let account: UserAccount = get_anchor_account(&svm, &account_pubkey).unwrap();
+
+    // Fetch without discriminator check
+    let account: UserAccount = get_anchor_account_unchecked(&svm, &account_pubkey).unwrap();
+}
+```
+
+## Błędy kont
+
+Enum `AccountError` zawiera szczegółowe informacje o błędach:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AccountError, AnchorLiteSVM};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_handle_errors() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let result = ctx.get_account::<UserAccount>(&nonexistent_pubkey);
+
+    match result {
+        Ok(account) => println!("Found account: {}", account.name),
+        Err(AccountError::AccountNotFound(pubkey)) => {
+            println!("Account not found: {}", pubkey);
+        }
+        Err(AccountError::DiscriminatorMismatch) => {
+            println!("Wrong account type!");
+        }
+        Err(AccountError::DeserializationError(msg)) => {
+            println!("Failed to deserialize: {}", msg);
+        }
+    }
+}
+```
+
+| Błąd                          | Opis                                       |
+| ------------------------------ | ------------------------------------------------- |
+| `AccountNotFound(Pubkey)`      | Pod podanym adresem nie istnieje żadne konto            |
+| `DiscriminatorMismatch`        | Dyskryminator konta nie odpowiada oczekiwanemu typowi |
+| `DeserializationError(String)` | Nie udało się zdeserializować danych konta                |
+
+## Praca z wieloma typami kont
+
+### Pobieranie różnych typów kont
+
+W tym przykładzie `your_program` definiuje konta `Config`, `UserProfile` i `Order` oraz enum
+`OrderStatus` (`Pending`, `Completed`, `Cancelled`), który przechowuje `Order`:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::AnchorLiteSVM;
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::{Config, Order, UserProfile};
+use your_program::types::OrderStatus;
+
+#[test]
+fn test_multiple_account_types() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    // Each account type is deserialized correctly
+    let config: Config = ctx.get_account(&config_pda).unwrap();
+    let profile: UserProfile = ctx.get_account(&profile_pda).unwrap();
+    let order: Order = ctx.get_account(&order_pda).unwrap();
+
+    assert_eq!(config.fee_bps, 100);
+    assert_eq!(profile.username, "alice");
+    assert!(matches!(order.status, OrderStatus::Pending));
+}
+```
+
+### Sprawdzanie istnienia konta przed pobraniem
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Pubkey};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_check_before_fetch() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let user_pda = Pubkey::new_unique();
+
+    // Check existence first
+    if ctx.account_exists(&user_pda) {
+        let account: UserAccount = ctx.get_account(&user_pda).unwrap();
+        println!("Found: {}", account.name);
+    } else {
+        println!("Account not initialized yet");
+    }
+}
+```
+
+## Kompletny przykład
+
+Oto kompleksowy przykład pokazujący zarządzanie kontami na przykładzie programu licznika,
+którego `initialize` tworzy PDA `Counter` (`count`, `authority`,
+`bump`), a `increment` dodaje jeden do `count`:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Pubkey, Signer, TestHelpers};
+
+anchor_lang::declare_program!(counter);
+
+#[test]
+fn test_counter_workflow() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        counter::ID,
+        include_bytes!("../../../target/deploy/counter.so"),
+    );
+
+    let authority = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    // Derive the counter PDA
+    let (counter_pda, bump) = Pubkey::find_program_address(
+        &[b"counter", authority.pubkey().as_ref()],
+        &counter::ID,
+    );
+
+    // Verify counter doesn't exist yet
+    assert!(!ctx.account_exists(&counter_pda));
+
+    // Initialize using generated client types
+    let init_ix = ctx.program()
+        .accounts(counter::client::accounts::Initialize {
+            authority: authority.pubkey(),
+            counter: counter_pda,
+            system_program: anchor_lang::system_program::ID,
+        })
+        .args(counter::client::args::Initialize {})
+        .instruction()
+        .unwrap();
+
+    ctx.execute_instruction(init_ix, &[&authority])
+        .unwrap()
+        .assert_success();
+
+    // Verify counter exists and has correct initial state
+    assert!(ctx.account_exists(&counter_pda));
+    let counter: counter::accounts::Counter = ctx.get_account(&counter_pda).unwrap();
+    assert_eq!(counter.count, 0);
+    assert_eq!(counter.authority, authority.pubkey());
+    assert_eq!(counter.bump, bump);
+
+    // Increment using generated client types
+    let increment_ix = ctx.program()
+        .accounts(counter::client::accounts::Increment {
+            authority: authority.pubkey(),
+            counter: counter_pda,
+        })
+        .args(counter::client::args::Increment {})
+        .instruction()
+        .unwrap();
+
+    ctx.execute_instruction(increment_ix.clone(), &[&authority])
+        .unwrap()
+        .assert_success();
+
+    // Verify incremented
+    let counter: counter::accounts::Counter = ctx.get_account(&counter_pda).unwrap();
+    assert_eq!(counter.count, 1);
+
+    // An identical transaction with the same blockhash is rejected as
+    // AlreadyProcessed, so move to a new blockhash before repeating it
+    ctx.svm.expire_blockhash();
+
+    // Increment again
+    ctx.execute_instruction(increment_ix, &[&authority])
+        .unwrap()
+        .assert_success();
+
+    let counter: counter::accounts::Counter = ctx.get_account(&counter_pda).unwrap();
+    assert_eq!(counter.count, 2);
+
+    println!("Counter test passed! Final count: {}", counter.count);
+}
+```
+
+<Info>
+  `execute_instruction(...).unwrap()` rozpakowuje tylko samo wywołanie. Transakcja
+  odrzucona przez środowisko uruchomieniowe nadal zwraca `Ok`, dlatego dodaj w łańcuchu
+  `.assert_success()`, aby test kończył się niepowodzeniem, gdy transakcja się nie powiedzie.
+</Info>

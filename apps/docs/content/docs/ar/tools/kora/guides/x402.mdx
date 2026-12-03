@@ -1,0 +1,195 @@
+---
+title: تكامل x402 مع Kora
+description:
+  استخدم Kora كموقّع ودافع رسوم على سولانا مع فرض السياسات، خلف ميسّر x402 V2.
+---
+
+يمكن لـ Kora توفير طبقة التوقيع وسياسات المعاملات ورعاية الرسوم على سولانا خلف [ميسّر x402 V2](/developers/docs/tools/x402-facilitator). يطبّق الميسّر واجهة x402 HTTP API، بينما تتحقق Kora من معاملات الدفع التي يقبلها، وتوقّعها، وترسلها.
+
+يبدأ هذا الدليل بتشغيل الميسّر المرجعي لـ Kora على سولانا Devnet. وهي بيئة تطوير لاختبار التكامل، وليست بيئة إنتاج.
+
+## البنية
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 مع Kora</p>
+
+تبقى أدوار التطبيق الأربعة منفصلة:
+
+- **العميل** يختار متطلبات الدفع ويوقّع تفويض الدفع.
+- **خادم الموارد** يسعّر المسار ولا ينفّذه إلا بعد نجاح التحقق والتسوية.
+- **الميسّر** يوفّر نقاط النهاية `/supported` و`/verify` و`/settle` الخاصة بـ x402.
+- **Kora** توقّع فقط المعاملات التي تسمح بها سياستها، ويمكنها رعاية رسوم شبكة سولانا الخاصة بها.
+
+لا تحل Kora محل بروتوكول x402. بل هي حدّ التوقيع والسياسات الذي يستخدمه تطبيق الميسّر هذا.
+
+## تشغيل الميسّر المرجعي
+
+تحتاج إلى Git وNode.js مع pnpm (إذ تستدعي نصوص العرض التوضيحي الأمر pnpm)، وإلى واجهة سطر الأوامر `kora` ([التثبيت](/developers/docs/tools/kora/getting-started/installation)). استنسخ أحدث إصدار مستقر من Kora ثم انتقل إلى العرض التوضيحي لـ x402:
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+ينشئ الأمر `pnpm run setup` keypair للموقّع في Kora (`KORA_SIGNER_ADDRESS` و`KORA_SIGNER_PRIVATE_KEY`) وkeypair للدافع (`PAYER_ADDRESS` و`PAYER_PRIVATE_KEY`) ويضيفهما إلى `.env`. يقرأ الملف `kora/signers.toml` في العرض التوضيحي السرّ الخاص بالموقّع من `KORA_PRIVATE_KEY`، لذا أضف هذا المتغير إلى `.env` بالقيمة نفسها الموجودة في `KORA_SIGNER_PRIVATE_KEY`:
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+موّل عنوان موقّع Kora برصيد SOL على Devnet من [صنبور سولانا](https://faucet.solana.com) ليتمكن من رعاية رسوم المعاملات.
+
+<Danger>
+  **استخدم موقّعًا مؤقتًا على Devnet**
+
+يحمّل العرض التوضيحي موقّع Kora من متغير بيئة. لا تضع مفتاح توقيع خاصًا بالإنتاج في هذا العرض التوضيحي ولا ترفع ملف `.env` إلى المستودع.
+
+</Danger>
+
+شغّل Kora والميسّر في نافذتَي طرفية منفصلتين:
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **ملاحظة:** لا يحتوي العرض التوضيحي لـ x402 على ملف `docker-compose.yml` في الإصدار `v2.0.5`. فمسار الأمر الواحد `docker compose up --build` موجود فقط على `main` وفي وسم الإصدار التجريبي `v2.2.0-beta.8`.
+
+عند تشغيل الخادمين، افحص إمكانات الميسّر المعلنة من نافذة طرفية أخرى:
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+يجب أن تعلن الاستجابة عن إصدار x402 رقم `2`، ومخطط `exact`، ومعرّف شبكة CAIP-2 الخاص بـ Devnet:
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+تستمع Kora على المنفذ `8080` ويستمع الميسّر على المنفذ `3000`، على جميع واجهات الشبكة؛ وتصل الأوامر في هذه الصفحة إليهما عبر `127.0.0.1`. يدفع موقّع Kora الرسوم برصيد SOL حقيقي على Devnet، لذا احمِ كلا المنفذين بجدار حماية من الأجهزة الأخرى أثناء تشغيل العرض التوضيحي. أوقف كل عملية بالضغط على `Ctrl+C`.
+
+## ربط خادم موارد
+
+اضبط خادم موارد x402 لاستخدام الميسّر المحلي والعنوان العام لموقّع Kora بوصفه المستلم:
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+ثم اتبع [x402 على سولانا](/developers/docs/payments/agentic-payments/x402) لإضافة وسيط x402 V2 إلى مسار Express. يتلقى الطلب غير المدفوع الترويسة `PAYMENT-REQUIRED`، وتحمل إعادة المحاولة الترويسة `PAYMENT-SIGNATURE`، وتحمل الاستجابة الناجحة الترويسة `PAYMENT-RESPONSE`.
+
+لا تنسخ الأمثلة التي تستخدم `X-PAYMENT` أو `X-PAYMENT-RESPONSE` أو اسم الشبكة `solana-devnet`. فهذه الحقول تخص x402 V1.
+
+يتضمن مستودع Kora أيضًا واجهة API محمية وعميلًا يدعم الدفع في الدليل نفسه `examples/x402/demo`. استخدم هذين التطبيقين عندما تحتاج إلى تجربة التدفق المحلي الكامل.
+
+## ضبط سياسة Kora
+
+الملف المرجعي `kora/kora.toml` ضيّق النطاق عن قصد. وتتحكم سياسة التحقق فيه في:
+
+- برامج سولانا التي يسمح بها الموقّع؛
+- سكّات رموز SPL (mints) التي يمكن استخدامها؛
+- الحد الأقصى لـ lamports المرعية وعدد التوقيعات؛
+- عمليات دافع الرسوم المحظورة؛
+- امتدادات Token-2022 المرفوضة.
+
+> **تحذير:** في الإصدار `v2.0.5`، يسرد الملف `kora/kora.toml` في العرض التوضيحي امتدادات
+> Token-2022 المحظورة ضمن `[validation.token2022]`. لا تقرأ Kora 2.0.5 سوى
+> `[validation.token_2022]` وتتجاهل الاسم الآخر بصمت، وبذلك لا يحظر العرض التوضيحي
+> أي امتدادات. أعد تسمية القسم إلى `[validation.token_2022]` قبل
+> الاعتماد عليه، وتحقق من `validation_config.token_2022` في استجابة
+> `getConfig`. راجع
+> [حظر امتدادات Token-2022](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking).
+
+يفعّل العرض التوضيحي فقط أساليب Kora RPC التي يحتاجها الميسّر: `signTransaction` و`signAndSendTransaction` و`getBlockhash` و`getPayerSigner` و`getConfig`.
+
+تعامل مع السياسة بوصفها الحد الأمني لمفتاح دافع الرسوم. في خدمة الإنتاج:
+
+1. اسمح فقط بالبرامج وسكّات الرموز وأشكال المعاملات التي ينتجها مخطط x402 الخاص بك.
+2. امنع التحويلات وتغييرات الصلاحيات وإغلاق الحسابات وغيرها من التعليمات التي يمكنها نقل القيمة من موقّع Kora.
+3. حدّد حدودًا للمعاملات والاستخدام تقيّد الخسارة الناتجة عن اختراق بيانات اعتماد الميسّر.
+4. استخدم خدمة توقيع مُدارة بدلًا من مفتاح خاص محفوظ في متغير بيئة.
+
+## تأمين الاتصال بين الميسّر وKora
+
+يفعّل العرض التوضيحي مصادقة مفتاح API في Kora. يرسل الميسّر قيمة `KORA_API_KEY`، التي يجب أن تطابق `[kora.auth].api_key` في `kora.toml`.
+
+في الإنتاج، يُنصح أيضًا بما يلي:
+
+- أبقِ Kora على شبكة خاصة وأنهِ TLS عند حدّ موثوق؛
+- خزّن بيانات اعتماد API في مدير أسرار وبدّلها دوريًا؛
+- فكّر في استخدام مصادقة الطلبات عبر HMAC في Kora للحماية من العبث وإعادة التشغيل؛
+- افصل مفتاح دافع الرسوم عن مفتاح مستلم الدفعات عندما يتطلب نموذجك المحاسبي ذلك؛
+- فعّل التنبيهات عند رفض السياسات، وفشل التسويات، واستهلاك الرسوم، ورصيد الموقّع.
+
+## تعزيز تسوية الدفعات
+
+تتحقق Kora من معاملة سولانا، لكن الميسّر وخادم الموارد يظلان مسؤولين عن سلامة بروتوكول x402. قبل تقديم أي مورد، تأكد من فرض ما يلي:
+
+- إصدار x402 والمخطط والشبكة والأصل والمبلغ والمستلم المختارة؛
+- مدة صلاحية التفويض والتخطيط الدقيق لتعليمات سولانا؛
+- حماية ذرّية من إعادة التشغيل وتسوية متكررة الأمان (idempotent)؛
+- التأكيد عند مستوى الالتزام (commitment) الذي يتطلبه المنتج؛
+- ربط دائم بين عملية الشراء ونتيجة التسوية والتنفيذ.
+
+لا تُرجع المحتوى المدفوع لمجرد أن Kora قبلت معاملة للتوقيع. نفّذ الطلب فقط بعد أن يُرجع الميسّر نتيجة تسوية ناجحة.
+
+## مصادر ذات صلة
+
+- [مستودع Kora والعرض التوضيحي لـ x402](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [إعدادات المشغّل في Kora](/developers/docs/tools/kora/operators/configuration)
+- [خلفيات التوقيع في Kora](/developers/docs/tools/kora/operators/signers)
+- [عمليات التدقيق الأمني لـ Kora](/developers/docs/tools/kora/security-audits)
+- [مواصفات x402 V2](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [نظرة عامة على المدفوعات الوكيلة](/developers/docs/payments/agentic-payments)

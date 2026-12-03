@@ -1,0 +1,252 @@
+---
+title: Cliente Kit
+description:
+  Crie um cliente Solana a partir de plugins do Kit para RPC, assinatura e envio de transações.
+---
+
+O `@solana/kit` inclui `createClient`, uma base simples que você estende com plugins. Cada
+plugin adiciona uma capacidade — uma conexão RPC, um signatário, o planejamento de transações —
+e o cliente composto serve a scripts, rotas de servidor e interfaces de usuário.
+
+<Info>
+  Está criando um app React? O [guia de React](/developers/docs/frontend/react-hooks) envolve este
+  mesmo cliente com `@solana/react` para que os componentes leiam o estado da carteira e os dados de RPC
+  por meio de hooks. Comece por lá e volte aqui quando precisar de um controle mais detalhado.
+</Info>
+
+## Instalação
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system
+```
+
+Use qualquer gerenciador de pacotes. O Kit está na v7+ e os pacotes `@solana/kit-plugin-*` estão na
+0.13+. O `@solana-program/system` fornece a instrução de transferência em
+[Enviar uma transação](#send-a-transaction).
+
+<Security title="Lock your dependency versions">
+  - Faça commit do lockfile e instale com `npm ci` ou
+    `pnpm install --frozen-lockfile` na CI e no deploy.
+  - Revise as alterações do lockfile em pull requests como qualquer outra mudança de código.
+  - Adie novas versões por alguns dias com a configuração de idade de lançamento do seu gerenciador de pacotes,
+    como `minimumReleaseAge` do pnpm.
+  - Ative o Dependabot ou os alertas de segurança do GitHub e atualize quando um aviso
+    afetar um pacote que você usa.
+  - Copie os nomes dos pacotes desta documentação. O Kit e seus plugins são publicados
+    em `@solana`, e os clientes de programas em `@solana-program`.
+  - Permita scripts de instalação de dependências apenas para os pacotes que precisam deles.
+</Security>
+
+## Criar um cliente
+
+Componha plugins com `.use(...)`. Defina primeiro um signatário e depois a conexão RPC.
+`solanaDevnetRpc()` adiciona `client.rpc`, as subscrições, o
+planejador/executor de transações e o auxiliar `client.sendTransaction` — assim, um app raramente
+precisa conectar essas peças por conta própria.
+
+```ts
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+const slot = await client.rpc.getSlot().send();
+console.log("current slot", slot);
+```
+
+O plugin `signer` define tanto o pagador de taxas quanto a identidade do app. O pacote de RPC
+exige que um pagador já esteja definido, e é por isso que a ordem importa.
+
+### Variantes de signatário
+
+O `@solana/kit-plugin-signer` expõe três papéis para que você conceda apenas o que um cliente
+precisa:
+
+- `signer(x)` — define `client.payer` e `client.identity`.
+- `payer(x)` — somente o pagador de taxas.
+- `identity(x)` — somente a autoridade do app.
+
+Cada um tem as variantes `*FromFile(path)` (Node), `generated*()`, `generated*WithSol(amount)`
+e `airdrop*()` para testes e scripts. As variantes `*WithSol` e `airdrop*`
+chamam `client.airdrop`, portanto use-as em um validator local.
+
+## Enviar uma transação
+
+Monte as instruções com um cliente de programa gerado e depois passe-as para
+`client.sendTransaction`. O planejador resolve o blockhash, estima a computação,
+assina com o pagador do cliente e envia.
+
+O pagador de [Criar um cliente](#create-a-client) é um novo keypair sem SOL,
+portanto ainda não consegue pagar a taxa nem a transferência. `client.airdrop` chama o
+faucet de RPC da rede, que a devnet pública não oferece mais; por isso, financie o pagador em
+um validator local ou carregue um keypair da devnet que você mesmo financiou:
+
+<Tabs>
+<Tab title="Local validator">
+
+Inicie um validator local com `surfpool start` (instale a
+[CLI do Surfpool](/developers/docs/tools/surfpool/toolchain/getting-started)) ou
+`solana-test-validator`. Esta versão troca `solanaDevnetRpc()` por
+`solanaLocalRpc()` e faz airdrop de 1 SOL para o pagador antes da transferência:
+
+```ts
+import { address, createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaLocalRpc());
+
+await client.airdrop(payer.address, lamports(1_000_000_000n)); // 1 SOL
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // replace with the recipient
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+</Tab>
+<Tab title="Devnet">
+
+Crie um arquivo de keypair e imprima o endereço dele:
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --outfile payer.json
+solana-keygen pubkey payer.json
+```
+
+Cole o endereço no [Solana Faucet](https://faucet.solana.com/) para obter
+SOL da devnet. Esta versão carrega o arquivo com `signerFromFile` em vez de
+gerar um novo signatário:
+
+```ts
+import { address, createClient, lamports } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signerFromFile } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const client = await createClient()
+  .use(signerFromFile("payer.json"))
+  .use(solanaDevnetRpc());
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // replace with the recipient
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+O arquivo de chave é uma chave privada. Mantenha-o fora do controle de versão.
+
+</Tab>
+</Tabs>
+
+`sendTransaction` resolve para um objeto de resultado; a assinatura da transação está em
+`result.context.signature`. Ele verifica se o plano cabe em uma única transação e
+lança um erro caso contrário — use `sendTransactions` quando um lote puder abranger várias
+transações.
+
+## Escolha um pacote de RPC
+
+O `@solana/kit-plugin-rpc` inclui predefinições de cluster:
+
+- `solanaDevnetRpc()` — padrões da devnet. Ele adiciona `client.airdrop`, mas o
+  RPC público da devnet não oferece mais airdrops; obtenha SOL da devnet no
+  [Solana Faucet](https://faucet.solana.com/).
+- `solanaMainnetRpc({ rpcUrl: "https://..." })` — mainnet; `rpcUrl` é
+  obrigatório, e usar airdrop é um erro em tempo de compilação.
+- `solanaLocalRpc()` — `http://127.0.0.1:8899` para um validator local, com um
+  `client.airdrop` funcional.
+- `solanaRpc({ rpcUrl })` — qualquer endpoint.
+
+Somente as predefinições de devnet, testnet e local têm uma URL padrão; a predefinição
+da mainnet gera um erro se você a chamar sem uma configuração.
+
+```ts
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpc({ rpcUrl: "https://your-rpc-provider.example" }));
+```
+
+<Security title="Keep RPC API keys out of the browser">
+  Uma URL de RPC que você passa para `solanaRpc` em código de navegador é incluída no seu bundle
+  de JavaScript, junto com qualquer chave de API que ela contenha. No navegador, use um endpoint que seu
+  provedor restrinja ao seu domínio e defina limites de uso nele, ou envie
+  as requisições por uma rota de servidor que limite a taxa de cada cliente. Aplique a mesma
+  restrição a `rpcSubscriptionsUrl`, que por padrão é `rpcUrl` com o esquema `ws`
+  ou `wss`. Consulte
+  [Segurança de RPC](/developers/docs/tools/security#rpc-security).
+</Security>
+
+### Composição granular
+
+As predefinições agrupam a conexão RPC, o planejador, o executor e os auxiliares de envio, de modo que
+a maioria dos apps nunca precisa das peças individualmente. Use os plugins granulares apenas
+para personalizar uma delas — por exemplo, um planejador personalizado ou um canal de subscrição
+diferente. Esse caminho também exige o `@solana/kit-plugin-instruction-plan`, que as
+predefinições normalmente incluem para você:
+
+```ts
+import {
+  solanaRpcConnection,
+  rpcAirdrop,
+  rpcTransactionPlanner,
+  rpcTransactionPlanExecutor
+} from "@solana/kit-plugin-rpc";
+import { planAndSendTransactions } from "@solana/kit-plugin-instruction-plan";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpcConnection({ rpcUrl: "https://api.devnet.solana.com" }))
+  .use(rpcAirdrop())
+  .use(rpcTransactionPlanner())
+  .use(rpcTransactionPlanExecutor())
+  .use(planAndSendTransactions());
+```
+
+## Adicionar clientes de programa
+
+Os pacotes `@solana-program/*` gerados expõem plugins de cliente para que as chamadas de programa
+fiquem acopladas ao cliente. Instale o programa de que você precisa e use `.use()` no plugin dele:
+
+```ts
+import { tokenProgram } from "@solana-program/token";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaDevnetRpc())
+  .use(tokenProgram()); // adds client.token
+```
+
+## Assinatura sem carteira de navegador
+
+Está executando em modo headless em uma rota de API, worker ou script? Assine com um serviço de
+gerenciamento de chaves de back-end em vez de um keypair bruto. Consulte
+[Keychain](/developers/docs/tools/keychain) e
+[Assinatura em produção](/developers/docs/core/transactions/signing-in-production).
+
+## Padrões comuns para desenvolvedores Solana
+
+- **Configuração compartilhada**: crie o cliente uma vez em um módulo central e importe-o em
+  scripts, rotas de servidor e na sua interface.
+- **Leituras no servidor**: um cliente apenas com `signer` + `solanaRpc` (sem plugin de
+  carteira) lê contas e simula transações a partir do servidor.
+- **Testes locais**: troque o pacote de RPC por `.use(litesvm())` de
+  `@solana/kit-plugin-litesvm` para executar em um validator em memória (somente
+  Node).
+- **Testabilidade**: o cliente composto é fácil de simular — substitua respostas de RPC ou
+  signatários sem precisar de uma carteira de navegador.

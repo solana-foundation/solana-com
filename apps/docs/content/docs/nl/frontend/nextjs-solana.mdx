@@ -1,0 +1,501 @@
+---
+title: Next.js + Kit
+description:
+  Zet Solana-walletintegratie op in Next.js met @solana/kit en @solana/react om SOL-overdrachten te versturen.
+"og:title": Solana wallet integration with Next.js and @solana/kit
+"twitter:title": Solana wallet integration with Next.js and @solana/kit
+---
+
+Zet een minimale Solana-walletintegratie op in Next.js (App Router) met
+`@solana/kit`, de kit-plugins en `@solana/react`. Je maakt een dropdown om
+je wallet te verbinden en een component voor SOL-overdrachten.
+
+<Frame caption="Next.js Kit-app">
+  ![Next.js Kit-app](/docs-assets/assets/docs/frontend/01-hero-wallet.webp)
+</Frame>
+
+## Bronnen
+
+- [Solana Kit](https://github.com/anza-xyz/kit)
+- [Kit-plugins](https://github.com/anza-xyz/kit-plugins)
+- [Solana JSON RPC](/developers/docs/rpc)
+
+## Vereisten
+
+- Node.js 20.18 of hoger (de ondergrens die `@solana/kit` hanteert)
+- npm
+
+## Next.js-project aanmaken
+
+```bash Terminal
+npx create-next-app@latest my-app
+cd my-app
+```
+
+Accepteer bij de prompts alle standaardinstellingen (de starter bevat Tailwind, dat deze
+handleiding gebruikt voor eenvoudige utility-styling).
+
+<Info>
+**Twee aanpassingen aan de scaffold**
+
+De standaardoutput van `create-next-app` vraagt voor deze handleiding om twee kleine wijzigingen:
+
+- Stel in `tsconfig.json` `"target": "ES2020"` (of hoger) in. De overdrachtsbedragen
+  gebruiken `bigint`-literals zoals `1_000_000_000n`, waarvoor ES2020 vereist is.
+- Verwijder in `app/globals.css` het gegenereerde
+  `@media (prefers-color-scheme: dark)`-blok en de achtergrondregel voor `body`.
+  Deze UI is alleen licht; de donkere standaardwaarden overschrijven anders de
+  `bg-white`-utility, waardoor de pagina in de donkere modus onleesbaar wordt.
+
+</Info>
+
+### Solana-dependencies installeren
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+`react@latest react-dom@latest` houdt React op of boven de versie die
+`@solana/kit-plugin-wallet` verwacht (19.3.1 of hoger voor 0.23). Zonder dit kan npm
+stoppen met een `ERESOLVE`-fout wanneer `create-next-app` een oudere React-versie heeft vastgepind.
+
+Deze handleiding is gericht op Kit 7+, de `@solana/kit-plugin-*`-pakketten vanaf 0.13
+(vanaf 0.14 voor `@solana/kit-plugin-wallet`) en `@solana/react` 7+.
+
+<Steps codePanel>
+  <Step title="1. Solana Provider aanmaken">
+    `app/providers.tsx` bouwt één client op moduleniveau en publiceert die met
+    `ClientProvider`. De `walletSigner`-plugin maakt van de verbonden wallet de fee
+    payer en identiteit; exporteer het clienttype zodat componenten `useClient` kunnen typeren.
+
+    ```tsx app/providers.tsx panel
+    "use client";
+
+    import { createClient } from "@solana/kit";
+    import { solanaRpc } from "@solana/kit-plugin-rpc";
+    import { walletSigner } from "@solana/kit-plugin-wallet";
+    import { ClientProvider } from "@solana/react";
+
+    const rpcUrl =
+      process.env.NEXT_PUBLIC_SOLANA_RPC_URL ?? "https://api.devnet.solana.com";
+
+    export const client = createClient()
+      .use(walletSigner({ chain: "solana:devnet" }))
+      .use(solanaRpc({ rpcUrl }));
+
+    export type AppClient = Awaited<typeof client>;
+
+    export default function Providers({ children }: { children: React.ReactNode }) {
+      return <ClientProvider client={client}>{children}</ClientProvider>;
+    }
+    ```
+
+    <Security title="NEXT_PUBLIC_ variables are public">
+      Next.js voegt `NEXT_PUBLIC_`-waarden tijdens de build inline in de client-JavaScript
+      in. Stel `NEXT_PUBLIC_SOLANA_RPC_URL` alleen in op een openbaar endpoint of een endpoint
+      dat je provider tot jouw domein beperkt. Bewaar RPC-URL's met sleutel en andere
+      geheimen in variabelen zonder het voorvoegsel, lees ze alleen in servercode
+      zoals een Route Handler, en importeer `server-only` in modules die ze
+      lezen.
+    </Security>
+  </Step>
+
+  <Step title="2. Layout bijwerken">
+    Omhul je applicatie met de component `Providers`. Werk `app/layout.tsx` bij om
+    deze te importeren en te gebruiken:
+
+    ```tsx app/layout.tsx panel
+    import type { Metadata } from "next";
+    import { Geist, Geist_Mono } from "next/font/google";
+    import "./globals.css";
+    import Providers from "./providers";
+
+    const geistSans = Geist({
+      variable: "--font-geist-sans",
+      subsets: ["latin"]
+    });
+
+    const geistMono = Geist_Mono({
+      variable: "--font-geist-mono",
+      subsets: ["latin"]
+    });
+
+    export const metadata: Metadata = {
+      title: "Solana App",
+      description: "Solana wallet integration with Next.js"
+    };
+
+    export default function RootLayout({
+      children
+    }: Readonly<{
+      children: React.ReactNode;
+    }>) {
+      return (
+        <html lang="en">
+          <body
+            className={`${geistSans.variable} ${geistMono.variable} antialiased bg-white`}
+          >
+            <Providers>{children}</Providers>
+          </body>
+        </html>
+      );
+    }
+    ```
+
+    Hiermee wordt de hele app omhuld met de Solana-context, zodat alle onderliggende componenten toegang hebben tot
+    de client en de wallet-hooks.
+  </Step>
+
+  <Step title="3. Wallet-verbindingsknop">
+    Dropdown om Wallet Standard-wallets te verbinden of de verbinding te verbreken. `useWallets` geeft de
+    wallets terug die in de browser zijn gevonden; `useConnect` / `useDisconnect` geven een
+    `ActionResult` terug — deze component gebruikt de velden `dispatch`, `isRunning` en `error`
+    daarvan. Elke wallet-hook neemt de client als eerste argument, dus haal die
+    eerst op via `useClient<AppClient>()`.
+
+    ```tsx app/components/wallet-connect-button.tsx expandable panel
+    "use client";
+
+    import { useState } from "react";
+    import {
+      useConnect,
+      useConnectedWallet,
+      useDisconnect,
+      useWallets,
+      useWalletStatus
+    } from "@solana/kit-plugin-wallet/react";
+    import { useClient } from "@solana/react";
+    import type { AppClient } from "../providers";
+
+    function truncate(address: string) {
+      return `${address.slice(0, 4)}…${address.slice(-4)}`;
+    }
+
+    export function WalletConnectButton() {
+      const client = useClient<AppClient>();
+      const status = useWalletStatus(client);
+      const wallets = useWallets(client);
+      const connected = useConnectedWallet(client);
+      const connect = useConnect(client);
+      const disconnect = useDisconnect(client);
+      const [open, setOpen] = useState(false);
+
+      const address = connected ? String(connected.account.address) : null;
+      const error = connect.error ?? disconnect.error;
+
+      return (
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="inline-flex w-full items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-900 shadow-sm transition"
+          >
+            {address ? (
+              <span className="font-mono">{truncate(address)}</span>
+            ) : (
+              <span>Connect wallet</span>
+            )}
+            <span className="text-xs text-slate-500">{open ? "▲" : "▼"}</span>
+          </button>
+
+          {open ? (
+            <div className="absolute z-10 mt-2 w-full min-w-[240px] rounded-xl border border-slate-200 bg-white p-3 shadow-lg">
+              {connected ? (
+                <div className="space-y-3">
+                  <div className="rounded border border-slate-100 bg-slate-50 px-3 py-2">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                      Connected
+                    </p>
+                    <p
+                      className="font-mono text-sm text-slate-900"
+                      title={address ?? ""}
+                    >
+                      {address ? truncate(address) : ""}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void disconnect.dispatch();
+                      setOpen(false);
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Disconnect
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                    Wallet Standard
+                  </p>
+                  <div className="space-y-1.5">
+                    {wallets.length === 0 ? (
+                      <p className="text-sm text-slate-500">No wallets detected.</p>
+                    ) : (
+                      wallets.map((wallet) => (
+                        <button
+                          key={wallet.name}
+                          type="button"
+                          disabled={connect.isRunning || status === "pending"}
+                          onClick={() => {
+                            void connect.dispatch(wallet);
+                            setOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          <span>{wallet.name}</span>
+                          <span className="text-xs text-slate-500">Connect</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+              {error ? (
+                <p className="mt-2 text-sm font-semibold text-red-600">
+                  {error instanceof Error ? error.message : String(error)}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+    ```
+
+    <Frame caption="Opties in de wallet-dropdown">
+      ![Opties in de wallet-dropdown](/docs-assets/assets/docs/frontend/02-wallet-dropdown-options.webp)
+    </Frame>
+
+    <Frame caption="Wallet-dropdown verbonden">
+      ![Wallet-dropdown verbonden](/docs-assets/assets/docs/frontend/03-wallet-dropdown-connected.webp)
+    </Frame>
+  </Step>
+
+  <Step title="4. SOL-overdracht">
+    Bouw een overdrachtsinstructie met `@solana-program/system` en verstuur die via
+    `client.sendTransaction`. De verbonden wallet ondertekent en betaalt.
+
+    ```tsx app/components/sol-transfer-card.tsx expandable panel
+    "use client";
+
+    import { address, lamports } from "@solana/kit";
+    import { getTransferSolInstruction } from "@solana-program/system";
+    import { useClient } from "@solana/react";
+    import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+    import { useState } from "react";
+    import type { AppClient } from "../providers";
+
+    const LAMPORTS_PER_SOL = 1_000_000_000n;
+
+    function parseLamports(input: string) {
+      const sol = Number(input);
+      if (!Number.isFinite(sol) || sol <= 0) return null;
+      const whole = Math.trunc(sol);
+      const frac = sol - whole;
+      const amount =
+        BigInt(whole) * LAMPORTS_PER_SOL +
+        BigInt(Math.round(frac * Number(LAMPORTS_PER_SOL)));
+      return amount > 0n ? amount : null;
+    }
+
+    export function SolTransferCard() {
+      const client = useClient<AppClient>();
+      const connected = useConnectedWallet(client);
+      const [destination, setDestination] = useState("");
+      const [amount, setAmount] = useState("0.001");
+      const [signature, setSignature] = useState<string | null>(null);
+      const [isSending, setIsSending] = useState(false);
+      const [error, setError] = useState<string | null>(null);
+
+      const statusText = connected ? "Wallet connected" : "Wallet disconnected";
+
+      async function sendSol() {
+        if (!connected?.signer) {
+          setError("Connect a wallet first.");
+          return;
+        }
+        const amountLamports = parseLamports(amount);
+        if (!amountLamports) {
+          setError("Enter an amount greater than 0.");
+          return;
+        }
+        const dest = destination.trim();
+        if (!dest) {
+          setError("Enter a destination address.");
+          return;
+        }
+        setError(null);
+        setIsSending(true);
+        try {
+          const transfer = getTransferSolInstruction({
+            source: connected.signer,
+            destination: address(dest),
+            amount: lamports(amountLamports)
+          });
+          const result = await client.sendTransaction([transfer]);
+          setSignature(result.context.signature);
+          setAmount("0.001");
+        } catch (err) {
+          setError(err instanceof Error ? err.message : "Failed to send SOL");
+        } finally {
+          setIsSending(false);
+        }
+      }
+
+      return (
+        <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="space-y-1">
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+              SOL Transfer
+            </p>
+            <h2 className="text-xl font-semibold text-slate-900">
+              Send SOL with the connected wallet
+            </h2>
+            <p className="text-sm text-slate-600">
+              Uses the connected signer as the fee payer and authorizes the
+              transfer.
+            </p>
+          </div>
+          <div className="space-y-2">
+            <label
+              className="text-sm font-semibold text-slate-800"
+              htmlFor="destination"
+            >
+              Destination address
+            </label>
+            <input
+              id="destination"
+              value={destination}
+              onChange={(event) => setDestination(event.target.value)}
+              placeholder="Destination wallet address"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+            />
+          </div>
+          <div className="space-y-2">
+            <label
+              className="text-sm font-semibold text-slate-800"
+              htmlFor="amount"
+            >
+              Amount (SOL)
+            </label>
+            <input
+              id="amount"
+              value={amount}
+              onChange={(event) => setAmount(event.target.value)}
+              type="number"
+              min="0"
+              step="0.001"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-slate-600">Status: {statusText}</p>
+            <button
+              type="button"
+              onClick={() => void sendSol()}
+              disabled={!connected?.signer || isSending}
+              className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isSending ? "Sending…" : "Send SOL"}
+            </button>
+          </div>
+          {signature ? (
+            <div className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
+              <p className="font-semibold">Transfer sent</p>
+              <a
+                className="text-sky-700 underline"
+                href={`https://explorer.solana.com/tx/${signature}?cluster=devnet`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                View on Solana Explorer →
+              </a>
+            </div>
+          ) : null}
+          {error ? (
+            <p className="text-sm font-semibold text-red-600">{error}</p>
+          ) : null}
+        </section>
+      );
+    }
+    ```
+
+    <Frame caption="Ingevuld formulier voor SOL-overdracht">
+      ![Ingevuld formulier voor SOL-overdracht](/docs-assets/assets/docs/frontend/04-sol-transfer-filled.webp)
+    </Frame>
+
+    <Frame caption="SOL-overdracht geslaagd">
+      ![SOL-overdracht geslaagd](/docs-assets/assets/docs/frontend/05-sol-transfer-success.webp)
+    </Frame>
+
+    Wallets komen uit Wallet Standard-discovery; zodra de verbinding is gemaakt, gebruikt de SOL-overdracht
+    de verbonden signer als fee payer.
+  </Step>
+
+  <Step title="5. Pagina">
+    `app/page.tsx` rendert de componenten voor wallet-verbinding en SOL-overdracht:
+
+    ```tsx app/page.tsx panel
+    import { SolTransferCard } from "./components/sol-transfer-card";
+    import { WalletConnectButton } from "./components/wallet-connect-button";
+
+    export default function HomePage() {
+      return (
+        <main className="mx-auto flex max-w-5xl flex-col gap-6 px-5 py-10">
+          <header className="space-y-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+              @solana/kit + Next.js
+            </p>
+            <h1 className="text-3xl font-bold text-slate-900">
+              Solana wallet + SOL transfer
+            </h1>
+            <p className="max-w-3xl text-base text-slate-700">
+              Connect a Wallet Standard wallet and send a SOL transfer using the
+              connected signer.
+            </p>
+          </header>
+          <section className="space-y-3 rounded border border-slate-200 bg-white p-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  Wallet
+                </p>
+                <p className="text-sm text-slate-700">
+                  Pick a Wallet Standard connector.
+                </p>
+              </div>
+              <div className="sm:min-w-[240px]">
+                <WalletConnectButton />
+              </div>
+            </div>
+          </section>
+          <SolTransferCard />
+        </main>
+      );
+    }
+    ```
+  </Step>
+
+  <Step title="6. De applicatie uitvoeren">
+    ```bash Terminal
+    npm run dev
+    ```
+
+    Open http://localhost:3000, verbind een devnet-wallet en verstuur een SOL-overdracht.
+    De wallet betaalt de fee en het bedrag, dus vul eerst het devnet-adres aan via de
+    [Solana Faucet](https://faucet.solana.com/).
+  </Step>
+</Steps>
+
+<Security title="Control what runs on pages that sign">
+  Elk script op je origin kan op dezelfde manier handtekeningen aanvragen als je app.
+  Voordat je uitrolt:
+
+  - Stel een nonce-gebaseerde `Content-Security-Policy` in (zie de Next.js
+    [CSP-gids](https://nextjs.org/docs/app/guides/content-security-policy))
+    met `frame-ancestors 'none'`.
+  - Houd scripts van derden weg van routes die handtekeningen aanvragen, of zet ze vast
+    met Subresource Integrity.
+</Security>

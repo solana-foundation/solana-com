@@ -1,0 +1,288 @@
+---
+title: Solana에서 결제가 작동하는 방식
+sidebarTitle: "결제 작동 방식"
+description: Solana에서 결제를 보내고 받기 위한 핵심 개념
+---
+
+Solana의 결제는 지갑, 스테이블코인, token account, 수수료, 트랜잭션이라는 다섯 가지 개념을 기반으로 합니다.
+이 개념들은 다중 통화 결제 시스템에 다음과 같이 대응됩니다:
+
+| 기존 결제 모델    | Solana                  | 설명                                 |
+| ---------------------------- | ----------------------- | ------------------------------------------- |
+| 고객 ID / 계좌 번호 | 지갑 주소          | 계정 보유자의 고유 식별자     |
+| 통화(USD, EUR)          | 토큰 민트(USDG, USDC) | 전송되는 자산 유형            |
+| 통화별 잔액          | Token Account (ATA)     | 특정 통화/민트의 잔액을 보유 |
+
+은행 고객이 하나의 신원과 통화별 잔액을 가지는 것처럼,
+Solana 지갑은 하나의 주소와 자산별 token account를 가집니다.
+
+## 지갑: 송신자와 수신자
+
+모든 결제에는 두 당사자가 관여하며, 각 당사자는 **지갑 주소**로 식별됩니다. 지갑 주소는
+고유한 32바이트 공개 키입니다(예: `7EcDhS...`).
+
+- **송신자**: 결제를 시작하는 지갑입니다. 충분한 스테이블코인
+  잔액을 보유해야 하며 트랜잭션에 서명해야 합니다.
+- **수신자**: 목적지 지갑입니다. 서명할 필요가 없으며
+  기존 잔액을 보유하고 있을 필요도 없습니다.
+- **수수료 납부자(Fee Payer)**: 선택 사항입니다. 네트워크 수수료를 대신 지불하므로
+  사용자는 스테이블코인만 보유하고도 트랜잭션을 실행할 수 있습니다.
+
+지갑 주소는 은행 계좌 번호처럼 작동합니다. 공개되어 있어 공유해도 안전하며,
+자금을 보내거나 받을 때 필요합니다.
+
+## 스테이블코인
+
+Solana에서 스테이블코인은 토큰이며, 각 토큰은 **민트
+주소**로 식별됩니다. 메인넷의 주요 스테이블코인 민트는 다음과 같습니다:
+
+| 토큰 | 발행사 | 민트 주소                                   |
+| ----- | ------ | ---------------------------------------------- |
+| USDC  | Circle | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` |
+| USDT  | Tether | `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB` |
+| PYUSD | PayPal | `2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` |
+| USDG  | Paxos  | `2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH` |
+
+Solana의 스테이블코인에 대한 자세한 내용은
+[스테이블코인](https://solana.com/solutions/stablecoins) 솔루션 페이지를 참고하세요.
+
+<Note>
+  결제를 수락할 때는 항상 민트 주소와 token program을 검증하세요.
+  토큰은 이름이 같아도 발행사와 기초 자산이 다를 수 있습니다.
+</Note>
+
+## Token Accounts
+
+지갑은 토큰을 직접 보유하지 않습니다. 각 지갑은 보유한 토큰마다 **token account**를
+제어하며, 결제는 동일한 민트에 대해 송신자의 token account에서
+수신자의 token account로 토큰을 이동시킵니다:
+
+<Frame caption="결제는 동일한 민트의 두 token account 간에 잔액을 이동시킵니다.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/payments/payment-flow-light.svg" alt="A payment moves balance between two token accounts of the same mint." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/payments/payment-flow.svg" alt="A payment moves balance between two token accounts of the same mint." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/payments/payment-flow-sm-light.svg" alt="A payment moves balance between two token accounts of the same mint." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/payments/payment-flow-sm.svg" alt="A payment moves balance between two token accounts of the same mint." />
+</Frame>
+
+**Associated Token Account**는 특정 지갑과 민트에 연결된 결정적(deterministic)
+token account입니다. 지갑 주소와 민트가 주어지면 ATA 주소는
+항상 동일합니다.
+
+1. **민트당 ATA 하나**. 지갑은 USDC용 ATA 하나, USDT용 ATA 하나 등
+   정확히 하나씩만 가집니다.
+2. **수신 전에 존재해야 함**. 존재하지 않는 ATA로는
+   토큰을 보낼 수 없습니다.
+3. **일반적으로 송신자가 생성**. 수신자의 ATA가 없으면 송신자가
+   결제 트랜잭션의 일부로 생성할 수 있습니다.
+
+```typescript
+import { findAssociatedTokenPda } from "@solana-program/token";
+import { TOKEN_2022_PROGRAM_ADDRESS } from "@solana-program/token-2022";
+
+// USDG is a Token-2022 mint, so its ATA is derived with the Token-2022 program
+const [receiverATA] = await findAssociatedTokenPda({
+  mint: USDG_MINT_ADDRESS,
+  owner: receiverWallet.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+```
+
+## Token Programs
+
+Token account는 전송을 검증하고 잔액을 업데이트하는 온체인 코드인
+**token program**이 관리합니다. Solana에는 두 가지가 있습니다:
+
+| 프로그램           | 주소                                       | 이 프로그램을 사용하는 <br/> 토큰 예시 |
+| ----------------- | --------------------------------------------- | ------------------------------------------ |
+| **Token Program** | `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` | USDC, USDT                                 |
+| **Token-2022**    | `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` | PYUSD, USDG                                |
+
+Token-2022는 전송 훅(transfer hook), 전송 수수료, Confidential Balances 같은
+선택적 [확장 기능](/developers/docs/tokens/extensions)을 추가합니다. 기본 전송에서는 두 프로그램이
+동일하게 작동하지만, 반드시 해당 토큰의 고유 프로그램을 사용해야 합니다.
+
+### 이것이 중요한 이유
+
+ATA는 `wallet + mint + token_program`의 세 가지 입력값으로 파생됩니다.
+잘못된 프로그램을 사용하면 **완전히 다른 주소**가 생성됩니다:
+
+```typescript
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+import { TOKEN_2022_PROGRAM_ADDRESS } from "@solana-program/token-2022";
+
+// USDC uses Token Program
+const [usdcAta] = await findAssociatedTokenPda({
+  mint: USDC_MINT,
+  owner: walletAddress,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS // ✓ Correct
+});
+
+// ❌ This will produce a different address because it uses the wrong program
+const [wrongUsdcAta] = await findAssociatedTokenPda({
+  mint: USDC_MINT,
+  owner: walletAddress,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS // ❌ Wrong program
+});
+
+// PYUSD uses Token-2022
+const [pyusdAta] = await findAssociatedTokenPda({
+  mint: PYUSD_MINT,
+  owner: walletAddress,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS // ✓ Correct
+});
+```
+
+각 token program에는 고유한 전송 인스트럭션도 있습니다. 검증 버전인
+`transferChecked`를 사용하세요. 이 인스트럭션은 민트와 소수점 자릿수를 명시하므로,
+프로그램이 잘못된 토큰이나 잘못된 소수 자릿수를 사용하는 전송을
+거부합니다. PYUSD처럼 전송 수수료 확장이 적용된 Token-2022 민트는
+`transferChecked`만 허용하며, 일반 `transfer` 인스트럭션은 "Mint
+required for this account to transfer tokens, use transfer_checked"라는 오류와 함께 실패합니다.
+
+```typescript
+import {
+  getTransferCheckedInstruction,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+import { getTransferCheckedInstruction as getTransferCheckedInstruction22 } from "@solana-program/token-2022";
+
+// For USDC (Token Program)
+const usdcTransferIx = getTransferCheckedInstruction({
+  source: senderUsdcAta,
+  mint: USDC_MINT,
+  destination: receiverUsdcAta,
+  authority: senderWallet,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  decimals: 6
+});
+
+// For PYUSD (Token-2022)
+const pyusdTransferIx = getTransferCheckedInstruction22({
+  source: senderPyusdAta,
+  mint: PYUSD_MINT,
+  destination: receiverPyusdAta,
+  authority: senderWallet,
+  amount: 1_000_000n, // 1 PYUSD (6 decimals)
+  decimals: 6
+});
+
+// *Note*: Most token program JS Client functions include the ability
+// to specify the token program address. Generally, defining it is a
+// good practice to ensure you are fully aware of the program you are using
+const usdcTransferIx2 = getTransferCheckedInstruction(
+  {
+    source: senderUsdcAta,
+    mint: USDC_MINT,
+    destination: receiverUsdcAta,
+    authority: senderWallet,
+    amount: 1_000_000n, // 1 USDC (6 decimals)
+    decimals: 6
+  },
+  { programAddress: TOKEN_PROGRAM_ADDRESS }
+);
+```
+
+잘못된 프로그램으로 보낸 전송은 실패합니다. 각 프로그램은 자신이 소유한
+token account만 이동시키기 때문입니다. 토큰이 어떤 프로그램을 사용하는지 확인하려면
+민트 또는 token account를 조회하여 `owner` 필드를 읽으세요:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const accountInfo = await rpc.getAccountInfo(address(mintAddress)).send();
+
+// The owner field tells you which program manages this token
+const tokenProgram = accountInfo.value?.owner;
+// Returns: TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA (Token Program)
+//      or: TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb (Token-2022)
+```
+
+지원하는 각 토큰과 함께 프로그램 주소를 저장하세요:
+
+```typescript
+const SUPPORTED_TOKENS = {
+  USDC: {
+    mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    program: TOKEN_PROGRAM_ADDRESS,
+    decimals: 6
+  },
+  PYUSD: {
+    mint: "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",
+    program: TOKEN_2022_PROGRAM_ADDRESS,
+    decimals: 6
+  }
+};
+```
+
+## 수수료
+
+Solana 결제에는 최대 세 가지 비용 구성 요소가 있습니다:
+
+| 수수료 유형                    | SOL                         | USD(추정) | 발생 시점                                                     |
+| --------------------------- | --------------------------- | ---------- | -------------------------------------------------------- |
+| **기본 트랜잭션 수수료**    | 5,000 lamports<sup>\*</sup> | ~$0.0005   | 모든 트랜잭션(여러 결제를 묶어 비용 분산) |
+| **우선순위 수수료**            | 가변                    | 가변   | 선택 사항, 혼잡 시 더 빠르게 포함됨             |
+| **계정 생성(rent)** | ~0.0015 SOL<sup>†</sup>     | ~$0.15     | 새 token account를 생성할 때만                   |
+
+USD 추정치는 \$100/SOL을 가정한 값입니다. <sup>†</sup>2026년 10월 기준 메인넷이 사용하는 요율로 계산한
+165바이트 token account의 rent 예치금이며, 계정을 닫으면
+환불됩니다. [rent](/developers/docs/core/rent)를 참고하세요.
+
+**결제당 총 비용**: 대부분의 전송은 약 \$0.0005입니다. 새
+token account를 생성하는 경우 총 약 \$0.15를 예상하세요.
+
+Solana에는 로컬 수수료 시장이 있습니다. 트랜잭션은 동일한 상태에 쓰기를 하는 다른 트랜잭션과만
+경쟁하므로, 네트워크의 다른 곳이 혼잡해도 결제 수수료는 낮게 유지됩니다.
+또한 사용자가 SOL을 전혀 다루지 않도록 사용자 대신 수수료를 지불할 수도 있습니다.
+[수수료 추상화](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)를 참고하세요.
+
+## 트랜잭션과 인스트럭션
+
+트랜잭션에는 하나 이상의 인스트럭션이 포함됩니다. 예를 들어 "token account 생성"과
+"10 USDC 전송"이 있으며, 모두 성공하거나 모두 실패합니다. 일반적인
+결제에는 두 개의 인스트럭션이 있습니다. 필요한 경우 수신자의 token account를 생성한 다음 전송합니다.
+비용을 줄이기 위해 [여러 결제를 하나의 트랜잭션으로 묶을](/developers/docs/payments/send-payments/payment-processing) 수도 있습니다.
+
+## 전체 흐름 정리
+
+일반적인 결제 흐름:
+
+1. **입력값 수집**. 송신자와 수신자의 지갑 주소, 그리고 전송할 토큰의 민트
+   주소를 가져옵니다.
+2. **ATA 파생**. 양 당사자의 token account를 결정합니다.
+3. **빌드 및 서명**. 필요한 전송 인스트럭션으로 트랜잭션을 구성하고
+   송신자의 키로 서명합니다.
+4. **전송 및 확인**. 트랜잭션은 1초 이내에 정산됩니다.
+
+## 다음 단계
+
+<Columns cols={2}>
+  <Card
+    title="Solana와 상호작용하기"
+    href="/developers/docs/payments/interacting-with-solana"
+  >
+    네트워크에 연결하고 Solana 결제 데이터를 살펴보세요.
+  </Card>
+  <Card title="첫 결제 보내기" href="/developers/docs/payments/send-payments">
+    스테이블코인 전송을 빌드하고 보내세요.
+  </Card>
+  <Card
+    title="샌드박스 x402 결제 만들기"
+    href="/developers/docs/payments/pay-sh#let-an-agent-pay-x402"
+  >
+    Pay를 사용하여 지갑이 승인한 x402 V2 요청 하나를 로컬 API로 보내세요.
+  </Card>
+</Columns>
+
+<br />
+<small>
+  <sup>\*</sup> lamport는 SOL의 가장 작은 단위이며
+  0.000000001 SOL과 같습니다
+</small>

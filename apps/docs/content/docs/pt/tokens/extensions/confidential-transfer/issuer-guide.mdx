@@ -1,0 +1,466 @@
+---
+title: Guia do Emissor de Confidential Balances
+sidebarTitle: "Guia do emissor de Confidential Balances"
+description:
+  Saiba como emitir e operar um token que utiliza Confidential Balances, incluindo política de aprovação, auditores, taxas e mint e burn confidenciais.
+---
+
+Este guia é para **emissores**: equipas que criam e operam um mint do Token-2022
+que utiliza Confidential Balances. Abrange as decisões que toma na criação do
+mint e as operações que executa ao longo da sua vida útil. Para o fluxo do lado
+do detentor (depositar, aplicar, transferir, levantar), consulte as páginas
+passo a passo e, para suportar estes tokens num produto, consulte o
+[Guia de Integração](/developers/docs/tokens/extensions/confidential-transfer/integration-guide).
+
+O Confidential Balances mantém os valores das transferências e os saldos das contas
+cifrados, deixando públicos os endereços das contas, o mint e os proprietários. A extensão
+depende do ZK ElGamal Proof Program para a verificação de provas onchain, pelo que o
+mint pode ser utilizado em clusters onde esse programa esteja ativado.
+
+## Decisões que toma na criação
+
+A extensão Confidential Balances tem de ser inicializada antes de o mint ser
+inicializado e não pode ser adicionada posteriormente. Na criação, decide:
+
+- **Política de aprovação**: se as contas podem aderir ao Confidential Balances
+  sem permissão (`auto`) ou se têm de ser aprovadas pela autoridade de Confidential
+  Balances do mint (`manual`).
+- **Auditor**: se deve definir uma chave pública ElGamal de auditor global, para que uma
+  parte designada possa decifrar todos os valores de transferência do mint. É opcional e
+  pode ser alterada mais tarde.
+- **Extensões complementares opcionais**: taxas de transferência confidenciais (associadas à
+  extensão de taxa de transferência) e mint/burn confidencial, ambas abordadas abaixo. Estas
+  também têm de ser inicializadas na criação.
+
+## Criar um mint confidencial
+
+A CLI define a política de aprovação com `--enable-confidential-transfers auto` ou
+`manual`; `auto` permite que qualquer detentor configure a sua própria conta, enquanto `manual`
+condiciona essa configuração à aprovação da autoridade de Confidential Balances (que
+por predefinição é a autoridade do mint). Os caminhos de cliente recebem as mesmas definições através
+dos parâmetros de `ConfidentialTransferMint`: uma autoridade, o indicador de aprovação automática
+e uma chave de auditor opcional. Tanto a política de aprovação como o auditor podem ser
+alterados mais tarde (consulte [Configurar um auditor](#configure-an-auditor)); apenas a
+presença da própria extensão é fixada na criação.
+
+<CodeGroup>
+
+```bash create-confidential-mint.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --enable-confidential-transfers auto
+```
+
+```rust create-confidential-mint.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+let extensions = vec![ExtensionInitializationParams::ConfidentialTransferMint {
+    authority: Some(authority.pubkey().into()),
+    auto_approve_new_accounts: true, // false for a manual approve policy
+    auditor_elgamal_pubkey: None,    // Some(pubkey) to set a global auditor
+}];
+
+token
+    .create_mint(&mint_authority, freeze_authority.as_ref(), extensions, &[&mint_keypair])
+    .await?;
+```
+
+```ts create-confidential-mint.ts
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  getMintSize,
+  getInitializeConfidentialTransferMintInstruction,
+  getInitializeMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Size the mint account to include the Confidential Balances extension.
+const space = BigInt(
+  getMintSize([
+    extension("ConfidentialTransferMint", {
+      authority: authority.address,
+      autoApproveNewAccounts: true, // false for a manual approve policy
+      auditorElgamalPubkey: null // an ElGamal pubkey Address to set an auditor
+    })
+  ])
+);
+const rent = await rpc.getMinimumBalanceForRentExemption(space).send();
+
+// Create the account, initialize the extension, then initialize the mint, in one
+// transaction. The extension instruction must come before InitializeMint.
+const instructions = [
+  getCreateAccountInstruction({
+    payer,
+    newAccount: mint, // mint keypair signer
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  }),
+  getInitializeConfidentialTransferMintInstruction({
+    mint: mint.address,
+    authority: authority.address,
+    autoApproveNewAccounts: true,
+    auditorElgamalPubkey: null
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address,
+    decimals,
+    mintAuthority: mintAuthority.address,
+    freezeAuthority: null
+  })
+];
+// Sign with the payer and mint keypair, then send.
+```
+
+</CodeGroup>
+
+## Configurar um auditor
+
+Um auditor global é uma chave pública ElGamal armazenada no mint. Quando definida, cada
+transferência confidencial cifra adicionalmente o seu valor com esta chave, pelo que
+quem possuir a chave secreta correspondente pode decifrar todos os valores de transferência
+do mint. É assim que o Confidential Balances se mantém compatível com requisitos de auditoria e
+conformidade: o público não vê nada, o auditor vê tudo.
+
+A autoridade de Confidential Balances pode definir, rodar ou remover o auditor a qualquer
+momento. A mesma operação também atualiza a política de aprovação. Na CLI, a chave
+do auditor é uma codificação base64 de uma chave pública ElGamal; utilize `--auditor-pubkey none`
+para a remover e `--approve-policy auto|manual` para alterar a política.
+
+A rotação afeta apenas transferências futuras. Os valores em transações que já estão onchain
+permanecem cifrados com a chave de auditor que estava ativa quando foram executados, por isso conserve
+as chaves de auditor antigas se precisar de decifrar a atividade histórica.
+
+<CodeGroup>
+
+```bash update-confidential-settings.sh
+spl-token update-confidential-transfer-settings <MINT_PUBKEY> --auditor-pubkey <AUDITOR_ELGAMAL_PUBKEY>
+```
+
+```rust update-confidential-settings.rs
+token
+    .confidential_transfer_update_mint(
+        &authority,
+        true,                         // auto_approve_new_account
+        Some(auditor_elgamal_pubkey), // None to clear the auditor
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts update-confidential-settings.ts
+import { getUpdateConfidentialTransferMintInstruction } from "@solana-program/token-2022";
+
+const ix = getUpdateConfidentialTransferMintInstruction({
+  mint,
+  authority, // Confidential Balances authority (signer)
+  autoApproveNewAccounts: true,
+  auditorElgamalPubkey // an ElGamal pubkey Address, or null to clear
+});
+```
+
+</CodeGroup>
+
+<Warning>
+  A chave secreta do auditor pode decifrar todos os valores de transferência do mint. Guarde-a
+  com o mesmo rigor que uma chave de assinatura e planeie a rotação. Definir o
+  auditor como `None` desativa a visibilidade dos valores para todos, exceto para os
+  próprios proprietários das contas.
+</Warning>
+
+## Aprovar contas (política manual)
+
+Com uma política de aprovação manual, uma conta configurada para Confidential Balances
+não pode realizar transações confidenciais até que a autoridade de Confidential Balances
+a aprove. Isto dá aos emissores um controlo de acesso para participantes em lista de permissões ou com KYC.
+O spl-token-cli 5.7 e posteriores tem um comando `approve-confidential-transfer-account`,
+assinado pela autoridade de Confidential Balances (o keypair da CLI, a menos que
+indique `--confidential-transfer-authority`). As versões anteriores da CLI não têm
+comando de aprovação, por isso aprove através de um cliente.
+
+<CodeGroup>
+
+```bash approve-account.sh
+# Requires spl-token-cli 5.7 or later.
+spl-token approve-confidential-transfer-account --address <TOKEN_ACCOUNT_ADDRESS>
+```
+
+```rust approve-account.rs
+token
+    .confidential_transfer_approve_account(
+        &token_account,
+        &authority,
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts approve-account.ts
+import { getApproveConfidentialTransferAccountInstruction } from "@solana-program/token-2022";
+
+const ix = getApproveConfidentialTransferAccountInstruction({
+  token, // the token account to approve
+  mint,
+  authority // Confidential Balances authority (signer)
+});
+```
+
+</CodeGroup>
+
+## Taxas de transferência confidenciais
+
+Se o seu mint cobra uma [taxa de transferência](/developers/docs/tokens/extensions/transfer-fees) e
+as transferências são confidenciais, a taxa também tem de ser retida de forma confidencial. A
+extensão `ConfidentialTransferFeeConfig` trata disto e é inicializada na criação do
+mint, juntamente com as extensões de taxa de transferência e de Confidential Balances.
+
+As taxas retidas acumulam-se cifradas nas contas dos destinatários, são recolhidas para o mint
+e depois levantadas pela autoridade de levantamento de taxas retidas. Todos os valores de taxa permanecem
+cifrados durante todo o processo. Na CLI, `create-token` configura a taxa e o
+spl-token-cli 5.7 e posteriores também pode recolher e levantar taxas confidenciais;
+as versões anteriores não podem. A chave secreta ElGamal da autoridade de levantamento de
+taxas retidas pode decifrar os valores das taxas retidas que,
+combinados com os parâmetros públicos da taxa, podem revelar informações sobre os valores
+de transferência, pelo que deve tratar essa chave como sensível.
+
+### Inicializar a configuração de taxas
+
+Inclua isto juntamente com `ConfidentialTransferMint` e a configuração de taxa de transferência na
+mesma criação do mint. Na CLI, `create-token` adiciona
+`ConfidentialTransferFeeConfig` sempre que indica uma taxa de transferência em conjunto com
+`--enable-confidential-transfers` e deriva a chave ElGamal de levantamento de taxas retidas
+a partir do keypair da CLI.
+
+<CodeGroup>
+
+```bash init-confidential-fee.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-fee-basis-points 100 --transfer-fee-maximum-fee 50 \
+  --enable-confidential-transfers auto
+```
+
+```rust init-confidential-fee.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+ExtensionInitializationParams::ConfidentialTransferFeeConfig {
+    authority: Some(authority.pubkey().into()),
+    withdraw_withheld_authority_elgamal_pubkey: withdraw_withheld_elgamal_pubkey,
+};
+```
+
+```ts init-confidential-fee.ts
+import { getInitializeConfidentialTransferFeeInstruction } from "@solana-program/token-2022";
+
+const ix = getInitializeConfidentialTransferFeeInstruction({
+  mint,
+  authority, // authority allowed to change the withdraw withheld ElGamal key
+  withdrawWithheldAuthorityElGamalPubkey // ElGamal pubkey Address
+});
+```
+
+</CodeGroup>
+
+### Recolher e levantar taxas retidas
+
+A recolha move as taxas retidas cifradas das contas para o mint;
+o levantamento move-as do mint para uma conta à escolha. Estão envolvidas duas autoridades,
+e qualquer uma pode ser diferente da autoridade do mint:
+
+- A **autoridade de taxa de transferência confidencial** (a `authority` definida em
+  `ConfidentialTransferFeeConfig`) ativa ou desativa a recolha.
+- A **autoridade de levantamento de taxas retidas** (do `TransferFeeConfig` da extensão de
+  taxa de transferência) levanta do mint as taxas recolhidas.
+
+Os levantamentos exigem uma prova de igualdade e uma prova de intervalo, fornecidas inline ou verificadas
+em contas de estado de contexto.
+
+Na CLI, uma transferência confidencial num mint com taxa de transferência precisa de
+`--expected-fee <AMOUNT>`. Sem isso, a CLI envia uma `Transfer` confidencial simples,
+que o programa rejeita com `InvalidInstructionData`.
+
+<CodeGroup>
+
+```bash harvest-withdraw-fees.sh
+# Requires spl-token-cli 5.7 or later.
+
+# Confidential transfer fee authority: allow (or stop) harvesting to the mint.
+spl-token enable-confidential-fee-harvesting <MINT_ADDRESS>
+
+# Permissionless: move withheld fees from accounts into the mint.
+spl-token harvest-withheld-confidential-tokens <MINT_ADDRESS> <TOKEN_ACCOUNT_ADDRESS>
+
+# Withdraw withheld authority: move the harvested fees into a token account
+# configured for Confidential Balances (--owner signs for that account if it
+# isn't the CLI keypair).
+spl-token withdraw-withheld-tokens <RECIPIENT_TOKEN_ACCOUNT> --include-mint --confidential
+```
+
+```rust harvest-withdraw-fees.rs
+// Permissionless: move withheld fees from accounts into the mint.
+token
+    .confidential_transfer_harvest_withheld_tokens_to_mint(&[&source_account])
+    .await?;
+
+// Withdraw withheld fees from the mint (requires the withdraw withheld authority).
+token
+    .confidential_transfer_withdraw_withheld_tokens_from_mint(
+        &destination_account,
+        &withdraw_withheld_authority,
+        None, // proof context state account, supplied inline if None
+        None, // withheld tokens info, fetched if None
+        &withdraw_withheld_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        &new_decryptable_available_balance,
+        &[&withdraw_withheld_authority_keypair],
+    )
+    .await?;
+```
+
+```ts harvest-withdraw-fees.ts
+import {
+  getEnableHarvestToMintInstruction,
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction
+} from "@solana-program/token-2022";
+
+// Allow accounts to harvest their withheld fees to the mint, signed by the
+// confidential transfer fee authority.
+const enableIx = getEnableHarvestToMintInstruction({ mint, authority });
+
+// Permissionless: move withheld fees from accounts into the mint.
+const harvestIx =
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction({
+    mint,
+    sources: [sourceAccount]
+  });
+```
+
+</CodeGroup>
+
+No cliente JS, levantar do mint as taxas recolhidas
+(`getWithdrawWithheldTokensFromMintForConfidentialTransferFeeInstruction`)
+exige adicionalmente uma prova de igualdade e uma prova de intervalo verificadas em contas de
+estado de contexto, pelo que segue o mesmo padrão de contas de prova de uma transferência
+confidencial.
+
+## Mint e burn confidenciais
+
+A extensão `ConfidentialMintBurn` permite que a autoridade do mint emita e queime
+oferta diretamente em saldos confidenciais, mantendo a oferta total
+cifrada. Um mint com esta extensão desativa o caminho público de depósito e levantamento,
+uma vez que os tokens só existem de forma confidencial. Consulte a
+[documentação do protocolo](https://www.solana-program.com/docs/confidential-balances)
+para o modelo completo.
+
+<Info>
+  O mint/burn confidencial é mais fácil através do `spl-token-client` em Rust ou do
+  spl-token-cli 5.7 e posteriores, que geram as provas necessárias e sequenciam
+  as transações por si. O cliente JS `@solana-program/token-2022` inclui
+  os construtores de instruções de baixo nível (`getConfidentialMintInstruction`,
+  `getConfidentialBurnInstruction` e semelhantes), mas nenhum auxiliar de alto nível que
+  construa as provas, pelo que os exemplos abaixo são apenas para CLI e Rust.
+</Info>
+
+Inicialize a extensão na criação do mint e depois faça mint, burn e reconcilie a
+oferta ao longo do tempo. O mint emite um valor cifrado para o saldo
+confidencial de um destinatário; o burn remove um valor cifrado para um burn pendente
+que é posteriormente incorporado na oferta. Ambos geram provas como uma transferência
+confidencial.
+
+<CodeGroup>
+
+```bash confidential-mint-burn.sh
+# Requires spl-token-cli 5.7 or later. The CLI derives the supply encryption
+# keys from the CLI keypair, so create the mint, mint, and apply the pending
+# burn with the same keypair (here it is also the holder).
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --enable-confidential-transfers auto --enable-confidential-mint-burn
+
+# The holder configures an account, as for any confidential mint.
+spl-token create-account <MINT_ADDRESS>
+spl-token configure-confidential-transfer-account <MINT_ADDRESS>
+
+# Mint into the account's pending balance, then apply it.
+spl-token mint <MINT_ADDRESS> 100
+spl-token apply-pending-balance <MINT_ADDRESS>
+
+# Burn from the available balance into the mint's pending burn, then fold the
+# pending burn into the confidential supply.
+spl-token burn <TOKEN_ACCOUNT_ADDRESS> 10
+spl-token apply-pending-burn <MINT_ADDRESS>
+```
+
+```rust confidential-mint-burn.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+// 1. Initialize at creation (alongside ConfidentialTransferMint).
+ExtensionInitializationParams::ConfidentialMintBurn {
+    supply_elgamal_pubkey, // encrypts the confidential supply
+    decryptable_supply,    // AES ciphertext of the initial supply (zero)
+};
+
+// 2. Mint an encrypted amount into a recipient's confidential balance.
+token
+    .confidential_transfer_mint(
+        &mint_authority,
+        &destination_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        mint_amount,
+        &supply_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &supply_aes_key,
+        None, // supply account info, fetched if None
+        &[&mint_authority_keypair],
+    )
+    .await?;
+
+// 3. Burn an encrypted amount from a holder's confidential balance into the
+//    mint's pending burn. Generates proofs like a confidential transfer.
+token
+    .confidential_transfer_burn(
+        &owner,
+        &source_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        burn_amount,
+        &source_elgamal_keypair,
+        &supply_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &source_aes_key,
+        None, // burn account info, fetched if None
+        &[&owner_keypair],
+    )
+    .await?;
+
+// 4. Fold the accumulated pending burn into the confidential supply.
+token
+    .confidential_transfer_apply_pending_burn(&mint_authority, &[&mint_authority_keypair])
+    .await?;
+```
+
+</CodeGroup>
+
+Rode a chave de cifragem da oferta com
+`confidential_transfer_rotate_supply_elgamal_pubkey` (o burn pendente tem de estar
+a zero primeiro) e atualize o texto cifrado legível da oferta com
+`confidential_transfer_update_decrypt_supply`.
+
+## Considerações operacionais e de conformidade
+
+- **Custódia da chave de auditor.** Se definir um auditor, a chave secreta do auditor é uma
+  chave de decifragem de elevado valor. Armazene-a e rode-a com cuidado e decida quem
+  na sua organização (ou que regulador) a detém.
+- **Postura de conformidade.** A triagem de endereços e a análise do grafo de contrapartes continuam
+  a funcionar porque os endereços permanecem públicos. A monitorização baseada em valores depende da
+  chave de auditor ou da divulgação seletiva por parte dos proprietários das contas. Decida a sua
+  abordagem antes do lançamento.
+- **Integração de detentores.** Configurar uma conta confidencial exige a assinatura do
+  proprietário. Para provisionar contas aos utilizadores sem atritos, peça-lhes que registem uma
+  chave ElGamal uma só vez e utilizem o caminho de registo, descrito no
+  [Guia de Integração](/developers/docs/tokens/extensions/confidential-transfer/integration-guide#creating-and-configuring-accounts).
+- **Número de transações.** Atualmente, uma transferência confidencial abrange algumas transações
+  dependentes, porque as provas excedem o limite de tamanho das transações legadas. O
+  formato de transação v1 eleva esse limite e permite uma única transação
+  onchain.

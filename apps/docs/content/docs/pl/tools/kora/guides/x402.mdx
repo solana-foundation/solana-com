@@ -1,0 +1,237 @@
+---
+title: Integracja x402 z Kora
+description:
+  Użyj Kory jako egzekwującego polityki signera Solana i płatnika opłat za <facilitatorem x402 V2.
+---
+
+Kora może zapewnić warstwę podpisywania transakcji w Solanie, polityk transakcji i sponsorowania opłat
+za [facilitatorem x402 V2](/developers/docs/tools/x402-facilitator). Facilitator
+implementuje API HTTP x402, a Kora waliduje, podpisuje i wysyła
+aakceptowane przez niego transakcje płatnicze.
+
+Ten przewodnik uruchamia referencyjnego facilitatora Kora w sieci Solana Devnet. Jest to
+środowisko deweloperskie do testowania integracji, a nie wdrożenie
+produkcyjne.
+
+## Architektura
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 z Kora</p>
+
+Cztery role aplikacyjne pozostają rozdzielone:
+
+- **Klient** wybiera wymaganie płatnicze i podpisuje autoryzację
+  płatności.
+- **Serwer zasobów** wycenia trasę i realizuje ją dopiero po pomyślnej
+  weryfikacji i rozliczeniu.
+- **Facilitator** udostępnia endpointy x402: `/supported`, `/verify` i `/settle`.
+- **Kora** podpisuje wyłącznie transakcje dozwolone przez jej politykę i może sponsorować
+  opłaty sieciowe Solany za te transakcje.
+
+Kora nie zastępuje protokołu x402. Jest granicą podpisywania i polityk
+wykorzystywaną przez tę implementację facilitatora.
+
+## Uruchomienie referencyjnego facilitatora
+
+Potrzebujesz Gita, Node.js z pnpm (skrypty dema wywołują pnpm) oraz CLI `kora`
+([instalacja](/developers/docs/tools/kora/getting-started/installation)). Sklonuj
+najnowsze stabilne wydanie Kory i przejdź do dema x402:
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+`pnpm run setup` generuje keypair signera Kora (`KORA_SIGNER_ADDRESS` i
+`KORA_SIGNER_PRIVATE_KEY`) oraz keypair płatnika (`PAYER_ADDRESS` i
+`PAYER_PRIVATE_KEY`) i dopisuje je do `.env`. Plik dema `kora/signers.toml`
+odczytuje klucz prywatny signera ze zmiennej `KORA_PRIVATE_KEY`, więc dodaj tę zmienną do `.env`
+z taką samą wartością jak `KORA_SIGNER_PRIVATE_KEY`:
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+Zasil adres signera Kora tokenami SOL z Devnetu z
+[Solana Faucet](https://faucet.solana.com), aby mógł sponsorować opłaty transakcyjne.
+
+<Danger>
+  **Użyj jednorazowego signera Devnet**
+
+Demo ładuje signera Kora ze zmiennej środowiskowej. Nie umieszczaj w tym demie
+produkcyjnego klucza podpisującego ani nie zatwierdzaj pliku `.env` w repozytorium.
+
+</Danger>
+
+Uruchom Korę i facilitatora w osobnych terminalach:
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **Uwaga:** Demo x402 w wersji `v2.0.5` nie zawiera pliku `docker-compose.yml`.
+> Przepływ z jednym poleceniem `docker compose up --build` istnieje tylko na gałęzi `main` oraz w
+> tagu wersji wstępnej `v2.2.0-beta.8`.
+
+Gdy oba serwery działają, sprawdź możliwości udostępniane przez facilitatora w innym terminalu:
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+Odpowiedź powinna wskazywać wersję x402 `2`, schemat `exact` oraz identyfikator sieci Devnet w formacie CAIP-2:
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+Kora nasłuchuje na porcie `8080`, a facilitator na porcie `3000`, na wszystkich interfejsach
+sieciowych; polecenia na tej stronie łączą się z nimi pod adresem `127.0.0.1`. Signer Kora
+płaci opłaty prawdziwymi tokenami SOL z Devnetu, więc na czas działania dema zablokuj oba porty zaporą dla innych
+maszyn. Każdy proces zatrzymasz za pomocą `Ctrl+C`.
+
+## Połączenie z serwerem zasobów
+
+Skonfiguruj serwer zasobów x402 tak, aby korzystał z lokalnego facilitatora, a publiczny adres signera Kora
+jako odbiorcę:
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+Następnie skorzystaj z [x402 on Solana](/developers/docs/payments/agentic-payments/x402), aby dodać middleware x402
+V2 do trasy Express. Nieopłacone żądanie otrzymuje
+`PAYMENT-REQUIRED`, ponowione żądanie zawiera `PAYMENT-SIGNATURE`, a pomyślna
+odpowiedź zawiera `PAYMENT-RESPONSE`.
+
+Nie kopiuj przykładów, które używają `X-PAYMENT`, `X-PAYMENT-RESPONSE` ani nazwy sieci
+`solana-devnet`. Te pola należą do x402 V1.
+
+Repozytorium Kory zawiera także chronione API i klienta obsługującego płatności w
+tym samym katalogu `examples/x402/demo`. Użyj tych aplikacji, gdy chcesz
+przetestować pełny lokalny przepływ.
+
+## Konfiguracja polityki Kory
+
+Referencyjny plik `kora/kora.toml` jest celowo restrykcyjny. Jego polityka walidacji
+kontroluje:
+
+- które programy Solany dopuszcza signer;
+- które mincie tokenów SPL mogą być używane;
+- maksymalną liczbę sponsorowanych lamport oraz liczbę podpisów;
+- które operacje płatnika opłat są zabronione; oraz
+- które rozszerzenia Token-2022 są odrzucane.
+
+> **Ostrzeżenie:** W wersji `v2.0.5` plik dema `kora/kora.toml` wymienia blokowane
+> rozszerzenia Token-2022 w sekcji `[validation.token2022]`. Kora 2.0.5 odczytuje wyłącznie
+> `[validation.token_2022]` i po cichu ignoruje drugą nazwę, więc demo
+> nie blokuje żadnych rozszerzeń. Zmień nazwę sekcji na `[validation.token_2022]`, zanim
+> zaczniesz na tym polegać, i sprawdź `validation_config.token_2022` w odpowiedzi
+> `getConfig`. Zobacz
+> [Token-2022 Extension Blocking](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking).
+
+Demo włącza tylko te metody RPC Kory, których potrzebuje jego facilitator:
+`signTransaction`, `signAndSendTransaction`, `getBlockhash`, `getPayerSigner`
+oraz `getConfig`.
+
+Traktuj politykę jako granicę bezpieczeństwa klucza płatnika opłat. W przypadku usługi
+produkcyjnej:
+
+1. Dodaj do allowlisty tylko programy, mincie tokenów i formy transakcji, które tworzy Twój schemat
+   x402.
+2. Zablokuj transfery, zmiany uprawnień, zamykanie kont i inne instrukcje,
+   które mogą przenieść wartość z signera Kora.
+3. Ustaw limity transakcji i użycia, które ograniczą stratę w razie przejęcia
+   poświadczeń facilitatora.
+4. Używaj zarządzanego backendu signera zamiast klucza prywatnego przechowywanego w środowisku.
+
+## Zabezpieczenie połączenia facilitatora z Korą
+
+Demo włącza uwierzytelnianie kluczem API Kory. Facilitator wysyła wartość
+`KORA_API_KEY`, która musi odpowiadać `[kora.auth].api_key` w `kora.toml`.
+
+W środowisku produkcyjnym dodatkowo:
+
+- utrzymuj Korę w sieci prywatnej i kończ TLS na zaufanej granicy;
+- przechowuj poświadczenia API w menedżerze sekretów i regularnie je rotuj;
+- rozważ uwierzytelnianie żądań HMAC w Korze w celu ochrony przed modyfikacją i atakami powtórzeniowymi;
+- rozdziel klucze płatnika opłat i odbiorcy płatności, jeśli wymaga tego Twój model
+  księgowy; oraz
+- ustaw alerty na odrzucenia przez politykę, błędy rozliczeń, zużycie opłat i saldo
+  signera.
+
+## Wzmocnienie rozliczania płatności
+
+Kora waliduje transakcję Solany, ale poprawność protokołu x402 nadal leży po stronie facilitatora i serwera zasobów.
+Przed udostępnieniem zasobu wymuś:
+
+- wybraną wersję x402, schemat, sieć, aktywo, kwotę i odbiorcę;
+- okres ważności autoryzacji i dokładny układ instrukcji Solany;
+- atomową ochronę przed powtórzeniami i idempotentne rozliczanie;
+- potwierdzenie na poziomie commitment wymaganym przez produkt; oraz
+- trwałe powiązanie między zakupem, wynikiem rozliczenia i realizacją.
+
+Nie zwracaj płatnej treści tylko dlatego, że Kora przyjęła transakcję do
+podpisania. Realizuj dopiero po tym, jak facilitator zwróci pomyślny wynik
+rozliczenia.
+
+## Powiązane zasoby
+
+- [Repozytorium Kory i demo x402](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Konfiguracja operatora Kory](/developers/docs/tools/kora/operators/configuration)
+- [Backendy signera Kory](/developers/docs/tools/kora/operators/signers)
+- [Audyty bezpieczeństwa Kory](/developers/docs/tools/kora/security-audits)
+- [Specyfikacja x402 V2](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [Przegląd płatności agentowych](/developers/docs/payments/agentic-payments)

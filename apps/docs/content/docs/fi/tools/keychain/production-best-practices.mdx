@@ -1,0 +1,104 @@
+---
+title: Tuotannon parhaat käytännöt
+description:
+  "Käytä Keychainin allekirjoitustaustajärjestelmiä turvallisesti tuotannossa: tehtävien eriyttäminen, avainten kierrätys, vähimpien oikeuksien periaate, saatavuus, siirtoturvallisuus, valvonta ja auditointi."
+related:
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
+---
+
+Keychain abstrahoi allekirjoitustaustajärjestelmän, mutta allekirjoittajan
+ylläpito tuotannossa on edelleen operaattorin vastuulla. Nämä käytännöt pätevät
+kaikille taustajärjestelmille; valinnasta katso
+[Taustajärjestelmän valinta](/developers/docs/tools/keychain/choosing-a-backend).
+
+## Erota kuuma ja kylmä allekirjoittaja
+
+Käytä vähän varoja sisältävää operatiivista ("kuuma") allekirjoittajaa usein toistuviin, automaattisiin
+transaktioihin ja erillistä arvokasta ("kylmä") allekirjoittajaa treasury-siirtoihin.
+Tue kylmää allekirjoittajaa MPC-säilytyksellä tai pilvi-HSM:llä ja vaadi hyväksyntäkäytännöt
+ennen kuin se allekirjoittaa. Koska rajapinta on identtinen, kumpikin rooli voi käyttää
+eri taustajärjestelmää muuttamatta kutsukohtia.
+
+## Kierrätä avaimet harkitusti
+
+keypair-tilillä osoite on julkinen avain, joten avaimen vaihtaminen
+tuottaa uuden osoitteen. Suunnittele kierrätys migraationa: luo uusi avain, siirrä
+asianomaiset valtuudet (tai varat) uudelle osoitteelle ja poista vanha
+avain käytöstä. Käytä ympäristökohtaisia avaimia, jotta devnet-avaimia ei koskaan käytetä uudelleen
+mainnetissa.
+
+## Myönnä vähimmät tarvittavat oikeudet
+
+Rajaa kunkin taustajärjestelmän tunnistetiedot allekirjoittamiseen tarvittavaan minimiin. AWS KMS:n osalta
+tämä tarkoittaa oikeuksia `kms:Sign`, `kms:DescribeKey` ja `kms:GetPublicKey` kyseiseen avaimeen
+(saatavuustarkistus käyttää kahta jälkimmäistä); suosi IAM-rooleja staattisten
+tunnistetietojen sijaan. Sovella samaa periaatetta Vault-käytäntöihin ja hallinnoitujen lompakoiden API-
+avaimiin.
+
+## Suunnittele saatavuus
+
+Etätaustajärjestelmät riippuvat verkkopalvelusta. Tarkista saatavuus ennen kuin luotat
+allekirjoittajaan (`isAvailable()` TypeScriptissä, `is_available()` Rustissa ja
+Pythonissa sekä `IsAvailable(ctx)` Gossa), yritä pelkän allekirjoituksen epäonnistumiset uudelleen viiveellä (backoff),
+ja määritä varapolku katkoksia varten. Älä yritä sokeasti uudelleen lähettävää
+taustajärjestelmää (Crossmint, Fordefin natiivi auto-tila): katso
+[Käsittele vahvistamattomat lähetykset](#handle-unconfirmed-broadcasts).
+
+## Käsittele vahvistamattomat lähetykset
+
+Crossmint ja Fordefin natiivi auto-tila allekirjoittavat ja lähettävät palvelinpuolella, joten
+epäonnistunut kutsu ei tarkoita, ettei mitään mennyt perille. Kun palveluntarjoaja on saattanut hyväksyä
+transaktion, Keychain ilmoittaa `BROADCAST_UNCONFIRMED`
+(`SignerError::BroadcastUnconfirmed` Rustissa). Virhe sisältää palveluntarjoajan
+transaktiotunnuksen, jos luontipyyntö hyväksyttiin, ja sisältää aina idempotenssiavaimen,
+jolla luontipyyntö lähetettiin ja joka johdetaan viestistä.
+
+- Täsmäytä tilanne palveluntarjoajan kanssa transaktiotunnuksen avulla ennen muita toimia.
+- Tavu tavulta identtisen transaktion uudelleenlähetys on turvallista: idempotenssiavain
+  poistaa kaksoiskappaleen.
+- Transaktion uudelleenrakentaminen (esimerkiksi uusi blockhash) tuottaa uuden avaimen
+  ja siten uuden siirron.
+
+## Suojaa salaisuudet ja tiedonsiirto
+
+- Etätaustajärjestelmät edellyttävät HTTPS:ää määritetyissä perus-URL-osoitteissa, hylkäävät uudelleenohjaukset ja
+  käyttävät oletuksena pyyntöjen aikakatkaisua. Vault ei ole poikkeus: jokainen kieli hylkää
+  oletuksena pelkän HTTP-osoitteen, myös loopback-osoitteen `vault server -dev`. Paikallista
+  kehitystä varten suorita `vault server -dev-tls` ja luota CA-varmenteeseen, jonka se
+  tulostaa nimellä `VAULT_CACERT`. Vain Rust ja Go voivat valita pelkän HTTP:n käyttöön:
+  - Rust: rakenna allekirjoittaja funktiolla `VaultSigner::with_client_builder`. Se säilyttää
+    ei-uudelleenohjauskäytännön ja jättää TLS:n sinun välittämäsi builderin vastuulle.
+  - Go: aseta `HTTPClient` kohdassa `vault.Config`. Toimittamasi client ohittaa HTTPS-
+    ja uudelleenohjaustarkistukset, joten estä uudelleenohjaukset sen `CheckRedirect`-kentässä.
+  - TypeScriptissä ja Pythonissa ei ole pelkän HTTP:n vaihtoehtoa. Käytä komentoa `vault server -dev-tls`.
+- Toimita API-avaimet, tokenit ja tunnistetiedot salaisuuksien hallinnasta tai ympäristömuuttujista.
+  Älä koskaan kovakoodaa niitä tai tallenna niitä lähdekoodin versionhallintaan.
+- Keychain puhdistaa virhevastaukset, jotta salaisuudet eivät vuoda lokeihin; pidä
+  oma lokituksesi vapaana raakatunnisteista ja avainmateriaalista.
+
+## Valvo ja auditoi allekirjoitusta
+
+Seuraa allekirjoitusten onnistumisprosenttia, viivettä ja epäonnistumismääriä, ja määritä hälytykset piikeille.
+Katso mittarit kohdasta
+[Tuotantovalmius](/developers/docs/tools/security#monitoring).
+Ota käyttöön palveluntarjoajan puolen auditointilokit (KMS, Vault tai säilyttäjä) ja täsmäytä ne
+sovelluksesi lähettämiin transaktioihin.
+
+## Tiedä, mitä Keychain tarkistaa
+
+- Keychain validoi allekirjoitusvaiheen, ei transaktiotasi: simulointia,
+  transaktion sisällön tarkistusta tai käytäntömoottoria ei ole. Toteuta nämä
+  sovelluksessasi tai palveluntarjoajan käytäntöhallinnassa.
+- Fordefin natiivi manuaalitila kirjoittaa transaktion uudelleen (blockhash, Compute Budget
+  -maksuohjeet) ennen sen allekirjoittamista. Jatka palautetusta transaktiosta,
+  älä koskaan lähettämästäsi, ja suorita se ennen muita allekirjoittajia.
+- Rust nollaa välivaiheen avainpuskurit; Python ja Go eivät pysty siihen. Memory-
+  taustajärjestelmää käytettäessä näillä kielillä käsittele koko prosessin muistia arkaluonteisena.
+- Ledgerin kanssa laitteen näyttö on ainoa luotettava kuvaus siitä, mitä
+  allekirjoitetaan. Älä ota tuotannossa käyttöön `unsafe-debug`-ominaisuutta tai `TRACE`-lokitusta
+  kohteelle `solana_remote_wallet`, koska molemmat kirjaavat laitteen ja transaktion
+  tietoja.
+
+Katso kokonaiskuva
+[tietoturvamallista](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md).

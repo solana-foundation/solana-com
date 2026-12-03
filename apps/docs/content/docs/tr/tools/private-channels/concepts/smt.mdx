@@ -1,0 +1,112 @@
+---
+title: Sparse Merkle Tree
+description:
+  Private Channels, çekimlerde çifte harcamayı önlemek için Sparse Merkle Tree'yi nasıl kullanır?
+---
+
+<Info>
+  Kullanıcılar ve geliştiriciler SMT ile doğrudan etkileşime girmez; dışlama kanıtları
+  `operator-private-channel` servisi tarafından otomatik olarak hesaplanır ve gönderilir.
+  Bu sayfa, operatörler ve operatör araçları geliştiren herkes için başvuru materyalidir.
+</Info>
+
+<Info>
+  Bu sayfa, solana-private-channels deposunun `c9e2240` commit'indeki Sparse Merkle Tree
+  tasarımını belgelemektedir; bu commit, devnet'e dağıtılan programın kaynağıdır (bkz.
+  [Kurulum](/developers/docs/tools/private-channels/quickstart/installation)).
+  `46a8e24` commit'inden (2026-09-09) itibaren upstream `main`, bunun yerine zincir üstü
+  (onchain) bir çekim bitmap'i kullanır ve `main`'den üretilen istemciler SMT parametrelerini
+  ya da `ResetSmtRoot`'u içermez.
+</Info>
+
+## Amaç
+
+Private Channels, her çekim nonce'unun yalnızca bir kez gerçekleştirilebilmesini garanti etmek için
+Sparse Merkle Tree (SMT) kullanır. Bir operatör `ReleaseFunds` çağrısı yaptığında iki kanıt sunmak zorundadır: nonce'un
+mevcut kök karşısında HENÜZ var OLMADIĞINI gösteren bir dışlama kanıtı ve nonce'un çağıranın sağladığı yeni kökte
+VAR OLDUĞUNU gösteren bir dahil etme kanıtı. Program yeni kökü yalnızca her iki kontrol de geçildikten sonra
+saklar; böylece nonce'u yeniden kullanmaya yönelik her girişim kanıtlanabilir biçimde geçersiz hale gelir.
+
+## Ağaç Parametreleri
+
+- Ağaç yüksekliği: `16`
+- Maksimum yaprak sayısı: `65,536` (2^16)
+- Hash fonksiyonu: SHA-256
+- Boş yaprak değeri: `[0u8; 32]` (32 sıfır bayt)
+- Boş olmayan yaprak değeri: `SHA256([1u8; 32])`, `NON_EMPTY_LEAF_HASH`
+  sabiti olarak saklanır
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## Yaprak Yapısı
+
+Her çekim tam olarak bir yaprağı kaplar. Yaprak konumu şu şekilde belirlenir:
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+Bir yaprağın değeri `NON_EMPTY_LEAF_HASH`'e (yani `SHA256([1u8; 32])`) eşitse
+yaprak boş değil kabul edilir. Boş bir yaprak tamamen sıfırlardan oluşur.
+
+## Nonce ve Yaprak Konumu
+
+`ReleaseFunds` içindeki `transaction_nonce`, bir `u64` değeridir. Ağaçtaki konumu
+`nonce % 65536`'dır. Beklenen dönemi ise `nonce / 65536`'dır. Zincir üstü program,
+hesaplanan bu dönemin `Instance.current_tree_index` değerine eşit olduğunu doğrular;
+eşleşmezse `InvalidTransactionNonceForCurrentTreeIndex` hatası fırlatılır.
+
+## Ağaç Rotasyonu
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+SMT'nin sabit kapasitesi 65.536 yapraktır. Operatör servisi, rotasyonun ne zaman gerekli olduğunu
+`nonce % 65536 == 0` olup olmadığını (`nonce > 0` için) kontrol ederek tespit eder;
+bu sınır yeni bir dönemin başladığını gösterir. Bu noktada
+`operator-private-channel`, bir sonraki `ReleaseFunds` çağrısını göndermeden önce `ResetSmtRoot`'u çağırır:
+
+- `Instance.current_tree_index` bir artırılır
+- Çekim kökü boş ağaca sıfırlanır
+- Önceki ağaç döneminden kalan nonce'lar geçersiz kılınır
+
+Operatör servisi ayrıca her `ReleaseFunds` çağrısından önce yerel SMT kökünün zincir üstündeki
+`Instance.withdrawal_transactions_root` ile eşleştiğini doğrular; eşleşmeme durumunda, potansiyel olarak geçersiz
+bir kanıt göndermek yerine güvenlik amaçlı kapatma tetiklenir.
+
+Ağaç rotasyonu, zincir üstünde saklanan `Instance.current_tree_index: u64` ile takip edilir.
+
+## ReleaseFunds'ta Doğrulama
+
+`ReleaseFunds` içindeki `sibling_proofs` argümanı tam olarak `[u8; 512]` boyutundadır: her biri 32 bayt olan 16
+kardeş hash'i; bu, 16 olan ağaç yüksekliğiyle eşleşir.
+
+Zincir üstü doğrulama süreci, iki ayrı kontrolü sırayla çalıştırır:
+
+1. `verify_smt_exclusion_proof`, nonce yaprağının mevcut
+   `Instance.withdrawal_transactions_root` karşısında şu anda boş olduğunu kanıtlar
+2. `verify_smt_inclusion_proof`, nonce yaprağının çağıranın sağladığı
+   `new_withdrawal_root` argümanında bulunduğunu kanıtlar
+3. Program, yalnızca her iki kontrol de geçilirse `new_withdrawal_root` değerini yeni
+   `Instance.withdrawal_transactions_root` olarak saklar ve tokenleri serbest bırakır
+
+Kontrollerden herhangi birinin başarısız olması `InvalidSmtProof` hatası fırlatır. 3. adımdaki kök güncellemesi,
+her `ReleaseFunds` çağrısıyla atomiktir.

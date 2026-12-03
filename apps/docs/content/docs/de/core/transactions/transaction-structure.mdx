@@ -1,0 +1,1135 @@
+---
+title: Transaktionsstruktur
+sidebarTitle: "Transaktionsstruktur"
+description:
+  Aufbau einer Solana-Transaktion einschließlich Signaturen, Nachrichtenformat, Header, Kontoadressen, Blockhash, kompilierter Anweisungen, Binärcodierung und Größenbudget.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: Signatures, Message (Header, Account addresses, Recent blockhash, Instructions), Transaction binary format, SOL transfer example */}
+
+<Info>
+  **Zusammenfassung**
+
+  Eine Transaktion besteht aus Signaturen + einer Nachricht. Die Nachricht enthält einen Header,
+  Kontoadressen, den aktuellen Blockhash und kompilierte Anweisungen. Maximale serialisierte
+  Größe: 1.232 Bytes (4.096 Bytes beim v1-Format).
+</Info>
+
+Eine
+[`Transaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction/src/lib.rs#L193)
+hat zwei Felder auf oberster Ebene:
+
+- `signatures`: Ein Array von Signaturen
+- `message`: Transaktionsinformationen, einschließlich der Liste der zu verarbeitenden
+  Anweisungen
+
+```rust Transaction
+pub struct Transaction {
+    pub signatures: Vec<Signature>,
+    pub message: Message,
+}
+```
+
+<Frame caption="Eine Transaktion besteht aus ihren Signaturen und der Nachricht, die sie signieren.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/tx_format-light.svg" alt="A transaction is its signatures plus the message they sign." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/tx_format.svg" alt="A transaction is its signatures plus the message they sign." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/tx_format-sm-light.svg" alt="A transaction is its signatures plus the message they sign." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/tx_format-sm.svg" alt="A transaction is its signatures plus the message they sign." />
+</Frame>
+
+Die gesamte serialisierte Größe einer Transaktion darf
+[`PACKET_DATA_SIZE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/packet/src/lib.rs#L32)
+(1.232 Bytes) nicht überschreiten. Dieses Limit entspricht 1.280 Bytes (der minimalen IPv6-MTU) abzüglich 48
+Bytes für Netzwerk-Header (40 Bytes IPv6 + 8 Bytes Fragment-Header). Die 1.232
+Bytes umfassen sowohl das Array [`signatures`](#signatures) als auch die
+Struct [`message`](#message).
+
+<Info>
+  **v1-Transaktionen erhöhen das Limit auf 4.096 Bytes**
+
+  Diese Seite beschreibt das Legacy-Transaktionsformat, dem auch das v0-Format
+  folgt – abgesehen von seinem Versionspräfix und den Address Lookup Tables. Das [v1-
+  Format](/developers/docs/core/transactions/versioned-transactions#v1-format) erhöht das
+  Größenlimit auf 4.096 Bytes und verwendet ein anderes Wire-Layout.
+</Info>
+
+<Frame caption="Signaturen und Nachricht müssen zusammen in ein 1.232-Byte-Paket passen.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/issues_with_legacy_txs-light.svg" alt="Signatures and message together must fit in one 1,232-byte packet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/issues_with_legacy_txs.svg" alt="Signatures and message together must fit in one 1,232-byte packet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/issues_with_legacy_txs-sm-light.svg" alt="Signatures and message together must fit in one 1,232-byte packet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/issues_with_legacy_txs-sm.svg" alt="Signatures and message together must fit in one 1,232-byte packet." />
+</Frame>
+
+## Signaturen
+
+Das Feld `signatures` ist ein kompakt codiertes Array von
+[`Signature`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/signature/src/lib.rs#L34)-Werten. Jede `Signature` ist eine 64 Byte große Ed25519-Signatur der serialisierten
+`Message`, signiert mit dem privaten Schlüssel des Signer-Kontos. Für jedes
+[Signer-Konto](#account-addresses), das in den Anweisungen der
+Transaktion referenziert wird, ist eine Signatur erforderlich.
+
+Jede Signatur wird mit einem privaten Schlüssel erzeugt. Wo dieser Schlüssel liegt – in einem lokalen
+keypair, einem Cloud-HSM oder -KMS oder einem verwalteten Wallet-Dienst – ist eine Designentscheidung für die Produktion. Siehe
+[Signieren in der Produktion](/developers/docs/core/transactions/signing-in-production).
+
+Die erste Signatur im Array gehört dem **Fee Payer**, dem Konto, das die
+[Basis-Fee und priority fee](/developers/docs/core/fees/fee-structure#base-fee) der Transaktion
+bezahlt. Diese erste Signatur dient zugleich als **Transaktions-ID**, mit der die
+Transaktion im Netzwerk nachgeschlagen wird. Die Transaktions-ID wird üblicherweise auch als
+**Transaktionssignatur** bezeichnet.
+
+Anforderungen an den Fee Payer:
+
+- Muss das erste Konto in der Nachricht (Index 0) und ein Signer sein.
+- Muss ein im Besitz des System Program befindliches Konto oder ein Nonce-Konto sein (geprüft durch
+  [`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)).
+- Muss mindestens die gesamte Fee halten (bei einem Nonce-Konto die Fee zuzüglich des
+  Rent-Exempt-Minimums des Kontos); andernfalls schlägt die Transaktion mit
+  `InsufficientFundsForFee` fehl.
+- Darf beim Abzug der Fee nicht von rent-exempt auf rent-paying fallen: Ein
+  rent-exempt Fee Payer muss auf oder über seinem Rent-Exempt-Minimum bleiben oder
+  auf genau 0 lamports geleert werden. Andernfalls schlägt die Transaktion mit
+  `InsufficientFundsForRent` fehl.
+
+## Nachricht
+
+Das Feld `message` ist eine
+[`Message`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/legacy.rs#L161)-Struct, die die Nutzdaten der Transaktion enthält:
+
+- `header`: Der [Header](#header) der Nachricht
+- `account_keys`: Ein Array der
+  [Kontoadressen](#account-addresses), die für die Anweisungen der Transaktion
+  erforderlich sind
+- `recent_blockhash`: Ein
+  [Blockhash](#recent-blockhash), der als Zeitstempel der Transaktion dient
+- `instructions`: Ein Array von
+  [Anweisungen](#instructions)
+
+```rust Message
+pub struct Message {
+    /// The message header, identifying signed and read-only `account_keys`.
+    pub header: MessageHeader,
+
+    /// All the account keys used by this transaction.
+    #[serde(with = "short_vec")]
+    pub account_keys: Vec<Pubkey>,
+
+    /// The id of a recent ledger entry.
+    pub recent_blockhash: Hash,
+
+    /// Programs that will be executed in sequence and committed in
+    /// one atomic transaction if all succeed.
+    #[serde(with = "short_vec")]
+    pub instructions: Vec<CompiledInstruction>,
+}
+```
+
+### Header
+
+Das Feld `header` ist eine
+[`MessageHeader`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/lib.rs#L109)-Struct mit drei `u8`-Feldern, die das Array `account_keys` in
+Berechtigungsgruppen unterteilen:
+
+- `num_required_signatures`: Gesamtanzahl der
+  für die Transaktion erforderlichen Signaturen.
+- `num_readonly_signed_accounts`: Anzahl
+  der signierten Konten, die schreibgeschützt sind.
+- `num_readonly_unsigned_accounts`:
+  Anzahl der nicht signierten Konten, die schreibgeschützt sind.
+
+```rust MessageHeader
+pub struct MessageHeader {
+    /// The number of signatures required for this message to be considered
+    /// valid. The signers of those signatures must match the first
+    /// `num_required_signatures` of [`Message::account_keys`].
+    pub num_required_signatures: u8,
+
+    /// The last `num_readonly_signed_accounts` of the signed keys are read-only
+    /// accounts.
+    pub num_readonly_signed_accounts: u8,
+
+    /// The last `num_readonly_unsigned_accounts` of the unsigned keys are
+    /// read-only accounts.
+    pub num_readonly_unsigned_accounts: u8,
+}
+```
+
+<Info>
+  **Präfixe von Legacy- und versionierten Nachrichten**
+
+  In einer Legacy-Transaktionsnachricht ist das erste Nachrichtenbyte
+  `num_required_signatures`, gefolgt von den beiden anderen `MessageHeader`-Bytes. In
+  einer versionierten Transaktionsnachricht ist das erste Byte stattdessen ein Versionspräfix;
+  der drei Byte lange `MessageHeader` beginnt unmittelbar nach diesem Präfix. Siehe
+  [versionierte Transaktionen](/developers/docs/core/transactions/versioned-transactions) für
+  die vollständigen v0- und v1-Nachrichtenlayouts.
+</Info>
+
+<Frame caption="Die drei Zähler des Headers legen die Berechtigungen jedes Kontos in account_keys fest.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/message_header-light.svg" alt="The header's three counts give every account in account_keys its permissions." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/message_header.svg" alt="The header's three counts give every account in account_keys its permissions." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/message_header-sm-light.svg" alt="The header's three counts give every account in account_keys its permissions." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/message_header-sm.svg" alt="The header's three counts give every account in account_keys its permissions." />
+</Frame>
+
+### Kontoadressen
+
+Das Feld
+[`account_keys`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/legacy.rs#L168)
+ist ein kompakt codiertes Array öffentlicher Schlüssel. Jeder Eintrag identifiziert ein
+Konto, das von mindestens einer der Anweisungen der Transaktion verwendet wird. Das Array muss
+alle Konten enthalten und folgende strikte Reihenfolge einhalten:
+
+1. Signer + beschreibbar
+2. Signer + schreibgeschützt
+3. Nicht-Signer + beschreibbar
+4. Nicht-Signer + schreibgeschützt
+
+<Note>
+  Diese strikte Reihenfolge ermöglicht es, das Array `account_keys` mit den
+  drei Zählern im [`header`](#header) der Nachricht zu kombinieren, um die Berechtigungen
+  jedes Kontos zu bestimmen, ohne Metadaten-Flags pro Konto zu speichern. Die Zähler im Header
+  unterteilen das Array in die vier oben aufgeführten Berechtigungsgruppen.
+</Note>
+
+<Frame caption="Kontoadressen sind nach Berechtigung geordnet; die Zähler im Header markieren die Grenzen.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/compat_array_of_account_addresses-light.svg" alt="Account addresses are ordered by permission; the header counts mark the boundaries." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/compat_array_of_account_addresses.svg" alt="Account addresses are ordered by permission; the header counts mark the boundaries." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/compat_array_of_account_addresses-sm-light.svg" alt="Account addresses are ordered by permission; the header counts mark the boundaries." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/compat_array_of_account_addresses-sm.svg" alt="Account addresses are ordered by permission; the header counts mark the boundaries." />
+</Frame>
+
+### Recent Blockhash
+
+Das Feld `recent_blockhash` ist ein 32 Byte großer Hash, der zwei Zwecken dient:
+
+1. **Zeitstempel**: belegt, dass die Transaktion kürzlich erstellt wurde.
+2. **Deduplizierung**: verhindert, dass dieselbe Transaktion zweimal verarbeitet wird.
+
+Ein Blockhash läuft nach 150 Blöcken ab, bei 200-ms-Slots nach etwa 30 Sekunden. Ist der Blockhash bei Eingang
+der Transaktion nicht mehr gültig, wird sie mit `BlockhashNotFound` abgelehnt, es sei denn,
+es handelt sich um eine gültige [Durable-Nonce-Transaktion](/developers/docs/core/transactions/durable-nonces).
+
+<Note>
+  Mit der RPC-Methode [`getLatestBlockhash`](/developers/docs/rpc/http/getlatestblockhash)
+  erhalten Sie den aktuellen Blockhash und die letzte Blockhöhe, bis zu der der
+  Blockhash gültig ist.
+</Note>
+
+### Anweisungen
+
+Das Feld
+[`instructions`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/legacy.rs#L176)
+ist ein kompakt codiertes Array von
+[`CompiledInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/compiled_instruction.rs#L21)-Structs. Jede `CompiledInstruction` referenziert Konten über den Index im
+Array `account_keys` statt über den vollständigen öffentlichen Schlüssel. Sie enthält:
+
+1. `program_id_index`: Index in `account_keys`,
+   der das aufzurufende Programm identifiziert.
+2. `accounts`: Array von Indizes in `account_keys`,
+   das die Konten angibt, die an das Programm übergeben werden.
+3. `data`: Byte-Array mit dem Anweisungs-
+   Discriminator und den serialisierten Argumenten.
+
+```rust CompiledInstruction
+pub struct CompiledInstruction {
+    /// Index into the transaction keys array indicating the program account that executes this instruction.
+    pub program_id_index: u8,
+    /// Ordered indices into the transaction keys array indicating which accounts to pass to the program.
+    #[serde(with = "short_vec")]
+    pub accounts: Vec<u8>,
+    /// The program input data.
+    #[serde(with = "short_vec")]
+    pub data: Vec<u8>,
+}
+```
+
+<Frame caption="Jede kompilierte Anweisung benennt ihr Programm und ihre Konten über Indizes in account_keys.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/compact_array_of_ixs-light.svg" alt="Each compiled instruction names its program and accounts by index into account_keys." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/compact_array_of_ixs.svg" alt="Each compiled instruction names its program and accounts by index into account_keys." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/compact_array_of_ixs-sm-light.svg" alt="Each compiled instruction names its program and accounts by index into account_keys." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/compact_array_of_ixs-sm.svg" alt="Each compiled instruction names its program and accounts by index into account_keys." />
+</Frame>
+
+## Binärformat der Transaktion
+
+Transaktionen werden mit einem kompakten Codierungsschema serialisiert. Allen Arrays variabler Länge
+(Signaturen, Account Keys, Anweisungen) wird eine Längenangabe im compact-u16-Format vorangestellt.
+Dieses Format verwendet 1 Byte für Werte von 0–127 und 2–3 Bytes für
+größere Werte.
+
+**Legacy-Transaktionslayout** (auf der Leitung):
+
+| Feld                     | Größe                          | Beschreibung                                     |
+| ------------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`          | 1–3 Bytes (compact-u16)       | Anzahl der Signaturen                            |
+| `signatures`              | `num_signatures` x 64 Bytes   | Ed25519-Signaturen                              |
+| `num_required_signatures` | 1 Byte                        | `MessageHeader`-Feld 1                         |
+| `num_readonly_signed`     | 1 Byte                        | `MessageHeader`-Feld 2                         |
+| `num_readonly_unsigned`   | 1 Byte                        | `MessageHeader`-Feld 3                         |
+| `num_account_keys`        | 1–3 Bytes (compact-u16)       | Anzahl der statischen Account Keys                   |
+| `account_keys`            | `num_account_keys` x 32 Bytes | Öffentliche Schlüssel                                     |
+| `recent_blockhash`        | 32 Bytes                      | Blockhash                                       |
+| `num_instructions`        | 1–3 Bytes (compact-u16)       | Anzahl der Anweisungen                          |
+| `instructions`            | variabel                      | Array der [kompilierten Anweisungen](#instructions) |
+
+Jede kompilierte Anweisung wird wie folgt serialisiert:
+
+| Feld              | Größe                    | Beschreibung                |
+| ------------------ | ----------------------- | -------------------------- |
+| `program_id_index` | 1 Byte                  | Index in die Account Keys    |
+| `num_accounts`     | 1–3 Bytes (compact-u16) | Anzahl der Konto-Indizes  |
+| `account_indices`  | `num_accounts` x 1 Byte | Indizes der Account Keys        |
+| `data_len`         | 1–3 Bytes (compact-u16) | Länge der instruction data |
+| `data`             | `data_len` Bytes        | Opake instruction data    |
+
+### Größenberechnung
+
+Bei `PACKET_DATA_SIZE` = 1.232 Bytes lässt sich der verfügbare Platz
+berechnen:
+
+```
+Total = 1232 bytes
+ - compact-u16(num_sigs)          # 1 byte
+ - num_sigs * 64                  # signature bytes
+ - 3                              # message header
+ - compact-u16(num_keys)          # 1 byte
+ - num_keys * 32                  # account key bytes
+ - 32                             # recent blockhash
+ - compact-u16(num_ixs)           # 1 byte
+ - sum(instruction_sizes)         # per-instruction overhead + data
+```
+
+## Beispiel: SOL-Transfer-Transaktion
+
+Das folgende Diagramm zeigt, wie Transaktionen und Anweisungen zusammenwirken, damit
+Nutzer mit dem Netzwerk interagieren können. In diesem Beispiel wird SOL von einem
+Konto auf ein anderes übertragen.
+
+Die
+[Metadaten](/developers/docs/core/instructions/instruction-structure#account-metadata)
+des Sender-Kontos zeigen an, dass es die Transaktion signieren muss. So kann das System Program
+lamports abbuchen. Sowohl das Sender- als auch das Empfänger-Konto müssen beschreibbar sein, damit
+sich ihr lamport-Guthaben ändern kann. Um diese Anweisung auszuführen, sendet die
+Wallet des Senders die Transaktion, die ihre Signatur und die Nachricht mit der
+SOL-Transfer-Anweisung enthält.
+
+<Frame caption="Der Sender signiert; die Anweisung führt den Sender als beschreibbaren Signer und den Empfänger als beschreibbar auf.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/sol-transfer-light.svg" alt="The sender signs; the instruction lists the sender as a writable signer and the receiver as writable." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/sol-transfer.svg" alt="The sender signs; the instruction lists the sender as a writable signer and the receiver as writable." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/sol-transfer-sm-light.svg" alt="The sender signs; the instruction lists the sender as a writable signer and the receiver as writable." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/sol-transfer-sm.svg" alt="The sender signs; the instruction lists the sender as a writable signer and the receiver as writable." />
+</Frame>
+
+Nach dem Senden der Transaktion verarbeitet das System Program die Transfer-
+Anweisung und aktualisiert das lamport-Guthaben beider Konten.
+
+<Frame caption="Das System Program belastet den Sender und schreibt dem Empfänger gut.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/sol-transfer-process-light.svg" alt="The System Program debits the sender and credits the receiver." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/sol-transfer-process.svg" alt="The System Program debits the sender and credits the receiver." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/sol-transfer-process-sm-light.svg" alt="The System Program debits the sender and credits the receiver." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/sol-transfer-process-sm.svg" alt="The System Program debits the sender and credits the receiver." />
+</Frame>
+
+<Warning>
+
+**Prüfen Sie den Empfänger, bevor Sie SOL senden**
+
+Ein Transfer über das System Program fügt lamports zu **jedem** Konto hinzu. Es gibt keine
+Prüfung auf Protokollebene, ob der Empfänger die SOL wieder abziehen kann. lamports können
+nur vom Programm bewegt werden, dem das Konto gehört. Wenn Sie SOL an einen
+[Token Mint](/developers/docs/tokens/basics/create-mint), ein Programm oder eine
+[PDA](/developers/docs/core/pda) senden, die Sie nicht kontrollieren, **riskieren Sie den dauerhaften Verlust der Mittel** – nur
+eine vom besitzenden Programm festgelegte Autorität kann sie zurückholen. SOL, die an ein
+[token account](/developers/docs/tokens/basics/create-token-account) gesendet wurden, kann nur der
+Besitzer dieses Kontos wiederherstellen, niemals der Sender.
+
+SPL-**Token**-Transfers sind teilweise selbstschützend: Das Token Program lehnt einen
+Transfer ab, dessen Konten nicht zum erwarteten Mint passen. Native **SOL**-Transfers
+haben keine solche Schutzvorrichtung, daher muss der Sender den Empfänger vor dem Signieren prüfen. Siehe
+[Adresse verifizieren](/developers/docs/payments/send-payments/verify-address) für die vollständige
+Klassifizierungslogik.
+
+</Warning>
+
+Das folgende Beispiel zeigt den Code zu den obigen Diagrammen. Siehe die
+[Funktion `transfer`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/system/src/system_processor.rs#L210) des System Program.
+
+<Note>
+  Der Rust-Tab benötigt `solana-sdk` 4.x, das zum aktuellen
+  `solana-client` passt. Mit dem neuesten `solana-sdk` (5.x) stimmt der Transaktionstyp nicht
+  mehr mit dem überein, den `solana-client` erwartet. Installieren Sie die Abhängigkeiten
+  mit:
+
+  ```bash
+  cargo add solana-sdk@4 solana-client solana-commitment-config anyhow
+  cargo add tokio --features full
+  cargo add solana-system-interface --features bincode
+  ```
+</Note>
+
+<CodeGroup>
+
+```ts Kit highlight={32-37}
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { systemProgram } from "@solana-program/system";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)))
+  .use(systemProgram());
+
+const sender = client.payer;
+const recipient = await generateKeyPairSigner();
+
+const LAMPORTS_PER_SOL = 1_000_000_000n;
+const transferAmount = lamports(LAMPORTS_PER_SOL / 100n); // 0.01 SOL
+
+// Check balance before transfer
+const { value: preBalance1 } = await client.rpc
+  .getBalance(sender.address)
+  .send();
+const { value: preBalance2 } = await client.rpc
+  .getBalance(recipient.address)
+  .send();
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = client.system.instructions.transferSol({
+  source: sender,
+  destination: recipient.address,
+  amount: transferAmount // 0.01 SOL in lamports
+});
+
+const transactionSignature = await client.sendTransaction([
+  transferInstruction
+]);
+
+// Check balance after transfer
+const { value: postBalance1 } = await client.rpc
+  .getBalance(sender.address)
+  .send();
+const { value: postBalance2 } = await client.rpc
+  .getBalance(recipient.address)
+  .send();
+
+console.log(
+  "Sender prebalance:",
+  Number(preBalance1) / Number(LAMPORTS_PER_SOL)
+);
+console.log(
+  "Recipient prebalance:",
+  Number(preBalance2) / Number(LAMPORTS_PER_SOL)
+);
+console.log(
+  "Sender postbalance:",
+  Number(postBalance1) / Number(LAMPORTS_PER_SOL)
+);
+console.log(
+  "Recipient postbalance:",
+  Number(postBalance2) / Number(LAMPORTS_PER_SOL)
+);
+console.log("Transaction Signature:", transactionSignature.context.signature);
+```
+
+```ts title="Web3.js v3" highlight={31-36}
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+  Connection
+} from "@solana/web3.js";
+
+// Create a connection to cluster
+const connection = new Connection("http://localhost:8899", "confirmed");
+
+// Generate sender and recipient keypairs
+const sender = await Keypair.generate();
+const recipient = await Keypair.generate();
+
+// Fund sender with airdrop
+const airdropSignature = await connection.requestAirdrop(
+  sender.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction(airdropSignature, "confirmed");
+
+// Check balance before transfer
+const preBalance1 = await connection.getBalance(sender.publicKey);
+const preBalance2 = await connection.getBalance(recipient.publicKey);
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+// Add the transfer instruction to a new transaction
+const transaction = new Transaction().add(transferInstruction);
+
+// Send the transaction to the network
+const transactionSignature = await sendAndConfirmTransaction(
+  connection,
+  transaction,
+  [sender] // signer
+);
+
+// Check balance after transfer
+const postBalance1 = await connection.getBalance(sender.publicKey);
+const postBalance2 = await connection.getBalance(recipient.publicKey);
+
+console.log("Sender prebalance:", Number(preBalance1) / LAMPORTS_PER_SOL);
+console.log("Recipient prebalance:", Number(preBalance2) / LAMPORTS_PER_SOL);
+console.log("Sender postbalance:", Number(postBalance1) / LAMPORTS_PER_SOL);
+console.log("Recipient postbalance:", Number(postBalance2) / LAMPORTS_PER_SOL);
+console.log("Transaction Signature:", transactionSignature);
+```
+
+```rs Rust
+use anyhow::Result;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL, signature::Signer, signer::keypair::Keypair,
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::transfer;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Create a connection to cluster
+    let connection = RpcClient::new_with_commitment(
+        "http://localhost:8899".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+
+    // Generate sender and recipient keypairs
+    let sender = Keypair::new();
+    let recipient = Keypair::new();
+
+    // Fund sender with airdrop
+    let airdrop_signature = connection
+        .request_airdrop(&sender.pubkey(), LAMPORTS_PER_SOL)
+        .await?;
+    loop {
+        let confirmed = connection.confirm_transaction(&airdrop_signature).await?;
+        if confirmed {
+            break;
+        }
+    }
+
+    // Check balance before transfer
+    let pre_balance1 = connection.get_balance(&sender.pubkey()).await?;
+    let pre_balance2 = connection.get_balance(&recipient.pubkey()).await?;
+
+    // Define the amount to transfer
+    let transfer_amount = LAMPORTS_PER_SOL / 100; // 0.01 SOL
+
+    // Create a transfer instruction for transferring SOL from sender to recipient
+    let transfer_instruction = transfer(&sender.pubkey(), &recipient.pubkey(), transfer_amount);
+
+    // Add the transfer instruction to a new transaction
+    let mut transaction =
+        Transaction::new_with_payer(&[transfer_instruction], Some(&sender.pubkey()));
+    let blockhash = connection.get_latest_blockhash().await?;
+    transaction.sign(&[&sender], blockhash);
+
+    // Send the transaction to the network
+    let transaction_signature = connection
+        .send_and_confirm_transaction(&transaction)
+        .await?;
+
+    // Check balance after transfer
+    let post_balance1 = connection.get_balance(&sender.pubkey()).await?;
+    let post_balance2 = connection.get_balance(&recipient.pubkey()).await?;
+
+    println!(
+        "Sender prebalance: {}",
+        pre_balance1 as f64 / LAMPORTS_PER_SOL as f64
+    );
+    println!(
+        "Recipient prebalance: {}",
+        pre_balance2 as f64 / LAMPORTS_PER_SOL as f64
+    );
+    println!(
+        "Sender postbalance: {}",
+        post_balance1 as f64 / LAMPORTS_PER_SOL as f64
+    );
+    println!(
+        "Recipient postbalance: {}",
+        post_balance2 as f64 / LAMPORTS_PER_SOL as f64
+    );
+    println!("Transaction Signature: {}", transaction_signature);
+
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)" highlight={31-36}
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+  Connection
+} from "@solana/web3.js";
+
+// Create a connection to cluster
+const connection = new Connection("http://localhost:8899", "confirmed");
+
+// Generate sender and recipient keypairs
+const sender = Keypair.generate();
+const recipient = new Keypair();
+
+// Fund sender with airdrop
+const airdropSignature = await connection.requestAirdrop(
+  sender.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction(airdropSignature, "confirmed");
+
+// Check balance before transfer
+const preBalance1 = await connection.getBalance(sender.publicKey);
+const preBalance2 = await connection.getBalance(recipient.publicKey);
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+// Add the transfer instruction to a new transaction
+const transaction = new Transaction().add(transferInstruction);
+
+// Send the transaction to the network
+const transactionSignature = await sendAndConfirmTransaction(
+  connection,
+  transaction,
+  [sender] // signer
+);
+
+// Check balance after transfer
+const postBalance1 = await connection.getBalance(sender.publicKey);
+const postBalance2 = await connection.getBalance(recipient.publicKey);
+
+console.log("Sender prebalance:", preBalance1 / LAMPORTS_PER_SOL);
+console.log("Recipient prebalance:", preBalance2 / LAMPORTS_PER_SOL);
+console.log("Sender postbalance:", postBalance1 / LAMPORTS_PER_SOL);
+console.log("Recipient postbalance:", postBalance2 / LAMPORTS_PER_SOL);
+console.log("Transaction Signature:", transactionSignature);
+```
+
+</CodeGroup>
+
+Das folgende Beispiel zeigt die Struktur einer Transaktion, die eine
+einzelne SOL-Transfer-Anweisung enthält.
+
+<CodeGroup>
+
+```ts Kit
+import {
+  createClient,
+  generateKeyPairSigner,
+  lamports,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstructions,
+  pipe,
+  signTransactionMessageWithSigners,
+  getCompiledTransactionMessageDecoder
+} from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { systemProgram } from "@solana-program/system";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)))
+  .use(systemProgram());
+
+const { value: latestBlockhash } = await client.rpc.getLatestBlockhash().send();
+
+const sender = client.payer;
+const recipient = await generateKeyPairSigner();
+
+// Define the amount to transfer
+const LAMPORTS_PER_SOL = 1_000_000_000n;
+const transferAmount = lamports(LAMPORTS_PER_SOL / 100n); // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = client.system.instructions.transferSol({
+  source: sender,
+  destination: recipient.address,
+  amount: transferAmount
+});
+
+// Create transaction message
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+  (tx) => appendTransactionMessageInstructions([transferInstruction], tx)
+);
+
+const signedTransaction =
+  await signTransactionMessageWithSigners(transactionMessage);
+
+// Decode the messageBytes
+const compiledTransactionMessage =
+  getCompiledTransactionMessageDecoder().decode(signedTransaction.messageBytes);
+
+console.log(JSON.stringify(compiledTransactionMessage, null, 2));
+```
+
+```ts title="Web3.js v3"
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  Keypair,
+  Connection
+} from "@solana/web3.js";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const { blockhash, lastValidBlockHeight } =
+  await connection.getLatestBlockhash();
+
+// Generate sender and recipient keypairs
+const sender = await Keypair.generate();
+const recipient = await Keypair.generate();
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+const transaction = new Transaction({
+  blockhash,
+  lastValidBlockHeight,
+  feePayer: sender.publicKey
+}).add(transferInstruction);
+await transaction.sign(sender);
+
+const compiledMessage = transaction.compileMessage();
+console.log(JSON.stringify(compiledMessage, null, 2));
+```
+
+```rs Rust
+use anyhow::Result;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL, signature::Signer, signer::keypair::Keypair,
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::transfer;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let connection = RpcClient::new_with_commitment(
+        "http://localhost:8899".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+
+    // Fetch the latest blockhash and last valid block height
+    let blockhash = connection.get_latest_blockhash().await?;
+
+    // Generate sender and recipient keypairs
+    let sender = Keypair::new();
+    let recipient = Keypair::new();
+
+    // Create a transfer instruction for transferring SOL from sender to recipient
+    let transfer_instruction = transfer(
+        &sender.pubkey(),
+        &recipient.pubkey(),
+        LAMPORTS_PER_SOL / 100, // 0.01 SOL
+    );
+
+    let mut transaction =
+        Transaction::new_with_payer(&[transfer_instruction], Some(&sender.pubkey()));
+    transaction.sign(&[&sender], blockhash);
+
+    println!("{:#?}", transaction);
+
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  Keypair,
+  Connection
+} from "@solana/web3.js";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const { blockhash, lastValidBlockHeight } =
+  await connection.getLatestBlockhash();
+
+// Generate sender and recipient keypairs
+const sender = Keypair.generate();
+const recipient = new Keypair();
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+const transaction = new Transaction({
+  blockhash,
+  lastValidBlockHeight,
+  feePayer: sender.publicKey
+}).add(transferInstruction);
+transaction.sign(sender);
+
+const compiledMessage = transaction.compileMessage();
+console.log(JSON.stringify(compiledMessage, null, 2));
+```
+
+</CodeGroup>
+
+Der folgende Code zeigt die Ausgabe der vorherigen Codebeispiele.
+Das Format unterscheidet sich je nach SDK,
+aber beachten Sie, dass jede Anweisung dieselben erforderlichen Informationen enthält.
+
+<CodeGroup>
+
+```json Kit
+{
+  "version": 0,
+  "header": {
+    "numSignerAccounts": 1,
+    "numReadonlySignerAccounts": 0,
+    "numReadonlyNonSignerAccounts": 1
+  },
+  "staticAccounts": [
+    "HoCy8p5xxDDYTYWEbQZasEjVNM5rxvidx8AfyqA4ywBa",
+    "5T388jBjovy7d8mQ3emHxMDTbUF8b7nWvAnSiP3EAdFL",
+    "11111111111111111111111111111111"
+  ],
+  "lifetimeToken": "EGCWPUEXhqHJWYBfDirq3mHZb4qDpATmYqBZMBy9TBC1",
+  "instructions": [
+    {
+      "programAddressIndex": 2,
+      "accountIndices": [0, 1],
+      "data": {
+        "0": 2,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 128,
+        "5": 150,
+        "6": 152,
+        "7": 0,
+        "8": 0,
+        "9": 0,
+        "10": 0,
+        "11": 0
+      }
+    }
+  ]
+}
+```
+
+```json title="Web3.js v3"
+{
+  "header": {
+    "numRequiredSignatures": 1,
+    "numReadonlySignedAccounts": 0,
+    "numReadonlyUnsignedAccounts": 1
+  },
+  "accountKeys": [
+    "EPLUagqZZAuAtJ5LSbK7eeXjqeTdesd4q8WhoqVrfG3g",
+    "9Txf5pi5jzm7FydFAsQafk7xn5wY9yN2UNm5LW15qvcK",
+    "11111111111111111111111111111111"
+  ],
+  "recentBlockhash": "2qYPgehzMKXcMt4Ku1tKAk9DACKUbtYEY9EUEN42cseT",
+  "instructions": [
+    {
+      "programIdIndex": 2,
+      "accounts": [0, 1],
+      "data": "3Bxs4NN8M2Yn4TLb"
+    }
+  ],
+  "indexToProgramIds": {}
+}
+```
+
+```txt Rust
+Transaction {
+    signatures: [
+        FwPdamXXvZMbmHeyEf9tqEHfDGL5TPe43XpZda7HS5Fr2tqcMXDpZKvGM4s52UrmPYzf1obrVPbAuXYtHFH5h7j,
+    ],
+    message: Message {
+        header: MessageHeader {
+            num_required_signatures: 1,
+            num_readonly_signed_accounts: 0,
+            num_readonly_unsigned_accounts: 1,
+        },
+        account_keys: [
+            HkzoMCYBNXVmyhajh5SjsYp9VPoHt2kkx4FZQDd3JSxL,
+            6uZfBq4fnLCnbULazkPrFgPwwCaQBs8NnaGfAnyVdikS,
+            11111111111111111111111111111111,
+        ],
+        recent_blockhash: 4QMYZBXZytyR9RAH2NmZqpQMu5enYLybSzQkB4Wv8X2z,
+        instructions: [
+            CompiledInstruction {
+                program_id_index: 2,
+                accounts: [
+                    0,
+                    1,
+                ],
+                data: [
+                    2,
+                    0,
+                    0,
+                    0,
+                    128,
+                    150,
+                    152,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            },
+        ],
+    },
+}
+```
+
+```json title="Web3.js (legacy)"
+{
+  "header": {
+    "numRequiredSignatures": 1,
+    "numReadonlySignedAccounts": 0,
+    "numReadonlyUnsignedAccounts": 1
+  },
+  "accountKeys": [
+    "EPLUagqZZAuAtJ5LSbK7eeXjqeTdesd4q8WhoqVrfG3g",
+    "9Txf5pi5jzm7FydFAsQafk7xn5wY9yN2UNm5LW15qvcK",
+    "11111111111111111111111111111111"
+  ],
+  "recentBlockhash": "2qYPgehzMKXcMt4Ku1tKAk9DACKUbtYEY9EUEN42cseT",
+  "instructions": [
+    {
+      "programIdIndex": 2,
+      "accounts": [0, 1],
+      "data": "3Bxs4NN8M2Yn4TLb"
+    }
+  ],
+  "indexToProgramIds": {}
+}
+```
+
+</CodeGroup>
+
+### Empfänger vor dem Transfer prüfen
+
+Da ein SOL-Transfer an jedes Konto erfolgreich ist, prüfen Sie den Empfänger vor dem
+Signieren. Rufen Sie das Konto ab und senden Sie nur an eine System Program-Wallet (oder eine
+nicht mit Guthaben ausgestattete
+[On-Curve](/developers/docs/payments/send-payments/verify-address#on-curve-addresses)-
+Adresse); lehnen Sie Mints, token accounts, Programme und PDAs ab, die Sie nicht kontrollieren.
+
+```ts Kit
+import {
+  type Address,
+  createSolanaRpc,
+  fetchJsonParsedAccount,
+  isOffCurveAddress
+} from "@solana/kit";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const SYSTEM_PROGRAM = "11111111111111111111111111111111" as Address;
+
+/**
+ * Throws if `recipient` cannot safely receive native SOL.
+ *
+ * Only System Program wallets (or unfunded on-curve addresses) are safe. Any
+ * other account locks the lamports because no authority can debit them.
+ */
+async function assertSafeSolRecipient(recipient: Address): Promise<void> {
+  const account = await fetchJsonParsedAccount(rpc, recipient);
+
+  if (!account.exists) {
+    // Off-curve = a PDA with no account; reject conservatively.
+    if (isOffCurveAddress(recipient)) {
+      throw new Error(
+        "Recipient is a PDA with no account; SOL would be locked"
+      );
+    }
+    // On-curve = an unfunded wallet, safe to fund.
+    return;
+  }
+
+  if (account.programAddress !== SYSTEM_PROGRAM) {
+    throw new Error(
+      `Recipient is owned by ${account.programAddress}, not a wallet; SOL would be locked`
+    );
+  }
+}
+
+// A wallet: safe.
+await assertSafeSolRecipient(
+  "H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS" as Address
+);
+
+// The USDC mint: rejected before any SOL leaves the sender.
+await assertSafeSolRecipient(
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" as Address
+);
+```
+
+<Note>
+  Dieses Snippet prüft native SOL-Empfänger. Für die vollständige Klassifizierung, die
+  auch SPL-Token-Transfers abdeckt (token accounts, ATAs, Token-2022), siehe [Adresse
+  verifizieren](/developers/docs/payments/send-payments/verify-address).
+</Note>
+
+## Transaktionsdetails abrufen
+
+Nach dem Absenden rufen Sie die Transaktionsdetails mit der Transaktionssignatur
+und der RPC-Methode [getTransaction](/developers/docs/rpc/http/gettransaction) ab.
+
+<Note>
+  Sie können die Transaktion auch im [Solana
+  Explorer](https://explorer.solana.com) finden.
+</Note>
+
+```json title="Transaction Data"
+{
+  "blockTime": 1745196488,
+  "meta": {
+    "computeUnitsConsumed": 150,
+    "err": null,
+    "fee": 5000,
+    "innerInstructions": [],
+    "loadedAddresses": {
+      "readonly": [],
+      "writable": []
+    },
+    "logMessages": [
+      "Program 11111111111111111111111111111111 invoke [1]",
+      "Program 11111111111111111111111111111111 success"
+    ],
+    "postBalances": [989995000, 10000000, 1],
+    "postTokenBalances": [],
+    "preBalances": [1000000000, 0, 1],
+    "preTokenBalances": [],
+    "rewards": [],
+    "status": {
+      "Ok": null
+    }
+  },
+  "slot": 13049,
+  "transaction": {
+    "message": {
+      "header": {
+        "numReadonlySignedAccounts": 0,
+        "numReadonlyUnsignedAccounts": 1,
+        "numRequiredSignatures": 1
+      },
+      "accountKeys": [
+        "8PLdpLxkuv9Nt8w3XcGXvNa663LXDjSrSNon4EK7QSjQ",
+        "7GLg7bqgLBv1HVWXKgWAm6YoPf1LoWnyWGABbgk487Ma",
+        "11111111111111111111111111111111"
+      ],
+      "recentBlockhash": "7ZCxc2SDhzV2bYgEQqdxTpweYJkpwshVSDtXuY7uPtjf",
+      "instructions": [
+        {
+          "accounts": [0, 1],
+          "data": "3Bxs4NN8M2Yn4TLb",
+          "programIdIndex": 2,
+          "stackHeight": null
+        }
+      ],
+      "indexToProgramIds": {}
+    },
+    "signatures": [
+      "3jUKrQp1UGq5ih6FTDUUt2kkqUfoG2o4kY5T1DoVHK2tXXDLdxJSXzuJGY4JPoRivgbi45U2bc7LZfMa6C4R3szX"
+    ]
+  },
+  "version": "legacy"
+}
+```
+
+Die Rohantwort identifiziert Konten über Indizes und speichert innere (CPI-)
+Anweisungen als codierte Blobs. Wie Sie diese in Adressen auflösen und den vollständigen
+Anweisungsbaum durchlaufen, erfahren Sie unter
+[Transaction Introspection](/developers/docs/core/transactions/transaction-introspection).

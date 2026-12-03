@@ -1,0 +1,286 @@
+---
+title: Pay.sh
+description:
+  Vastaanota käyttöpohjaisia ja tilausmaksuja API-rajapinnoille Pay.sh-komentorivigatewayn avulla.
+type: guide
+related:
+  - /developers/docs/payments/accept-payments
+  - /developers/docs/payments/subscriptions/overview
+anchorAliases:
+  1-install-pay: install-pay
+  2-start-an-x402-sandbox-api: let-an-agent-pay-x402
+  3-launch-the-agent-with-pay: let-an-agent-pay-x402
+  4-make-one-x402-request: let-an-agent-pay-x402
+---
+
+[Pay.sh](https://pay.sh/) on HTTP-rajapintojen komentorivipohjainen maksukerros. Pay-
+gateway palauttaa HTTP-vastauksen `402 Payment Required`, tarkistaa asiakkaan
+maksutodisteen ja palvelee tai välittää sen jälkeen pyydetyn päätepisteen. Se tukee
+käyttöpohjaisia päätepisteitä ja toistuvia tilaussuunnitelmia.
+
+<Info>
+  Aloita `--sandbox`-valitsimella. Se käyttää tilapäistä, rahoitettua paikallista tiliä,
+  joten esimerkit eivät kuluta oikeita varoja eivätkä vaadi mainnet-lompakon käyttöönottoa.
+</Info>
+
+## Asenna Pay
+
+macOS:ssä asenna valmiiksi käännetty binääri Homebrew'n avulla:
+
+```shell
+brew install pay
+pay --version
+```
+
+Linuxissa ja Windowsissa lataa alustallesi sopiva arkisto
+[uusimmasta `pay`-julkaisusta](https://github.com/solana-foundation/pay/releases/latest),
+pura se ja lisää `pay`-binääri `PATH`-polkuusi:
+
+```shell
+pay --version
+```
+
+Tämän sivun komennot vaativat version `pay` 0.29.0 tai uudemman. npm-paketti
+(`npm install --global @solana/pay`) asentaa myös `pay`-binäärin, mutta
+lokakuussa 2026 se lataa version `pay` 0.26.0, jossa ei ole komentoja `pay gate demo` tai
+`pay gate scaffold`. Se toimii silti asiakkaana `npx`-komennon kautta, esimerkiksi
+kohdassa [Rajapinnan suojaaminen](#gate-an-api) käyttämääsi gatewayta vasten:
+
+```shell
+npx @solana/pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+Katso alustakohtaiset tiedot, päivitykset ja asennus lähdekoodista
+[Payn asennusoppaasta](https://pay.sh/docs/get-started/install).
+
+## Kokeile demogatewayta
+
+Käynnistä sisäänrakennettu gateway-demo sandbox-tilassa:
+
+```shell
+pay --sandbox gate demo --bind 127.0.0.1:1402
+```
+
+Komento tulostaa paikalliset päätepisteet, joita voit kutsua toisesta päätteestä. Käytä
+asiakkaana komentoa `pay curl`, jotta se osaa käsitellä `402`-vastauksen ja yrittää uudelleen
+maksutodisteen kanssa.
+
+## Rajapinnan suojaaminen
+
+Paywall-määrittely kuvaa reitityksen, sallitut päätepisteet, hinnoittelun, valuutat
+ja operaattorin asetukset. Luo pohja sellaiselle komennolla:
+
+```shell
+pay gate scaffold paywall.yml
+```
+
+Tämä minimaalinen sandbox-esimerkki palauttaa kiinteän vastauksen ja veloittaa yhden sentin
+pyyntöä kohden:
+
+```yaml paywall.yml
+name: usage-api
+subdomain: usage-api
+title: "Usage API"
+description: "Metered usage reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC", "USDT"]
+  network: localnet
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "api/v1/reports/usage"
+    resource: "reports"
+    description: "Usage report"
+    metering:
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.01
+```
+
+Käynnistä gateway:
+
+```shell
+pay --sandbox gate api paywall.yml --bind 127.0.0.1:1402
+```
+
+Vertaa sitten maksamatonta ja maksettua pyyntöä toisesta päätteestä:
+
+```shell
+curl -i http://127.0.0.1:1402/api/v1/reports/usage
+pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+Tavallisen pyynnön pitäisi saada `402`-vastaus. Pay-asiakas käsittelee
+haasteen ja palauttaa gatewayn vastauksen, kun sandbox-maksu onnistuu.
+Vaihda oikeassa rajapinnassa `routing.type`-arvoksi `proxy`, määritä upstream-URL
+ja pidä upstream-tunnistetiedot ympäristömuuttujissa.
+
+Katso täydellinen skeema ja tuotantoreitityksen asetukset kohdasta
+[Paywall-määrittelyn kirjoittaminen](https://pay.sh/docs/accept-payments/provider-spec).
+
+## Anna agentin maksaa (x402)
+
+Pay voi toimia myös tekoälyagentin asiakaspuolena. Tässä pelkästään x402:ta käyttävä sandbox-rajapinta
+veloittaa kymmenesosan sentistä pyyntöä kohden, ja Claude Code maksaa sen Payn
+paikallisten työkalujen kautta. Rajapinta, maksajan lompakko ja selvitys käyttävät kaikki Solanan sandboxia,
+joten tiliä tai oikeita varoja ei tarvita. Tarvitset asennettuna Payn ja Claude Coden.
+
+Luo tiedosto `x402-demo.yaml`. Kohdan `metering` alla oleva `schemes: [x402-exact]` tekee tästä
+pelkästään x402:ta käyttävän päätepisteen:
+
+```yaml x402-demo.yaml
+name: x402-demo
+subdomain: x402-demo
+title: "x402 Demo"
+description: "Minimal x402 V2 sandbox endpoint."
+category: devtools
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: "localnet"
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "report"
+    description: "Return a sandbox report."
+    metering:
+      schemes: [x402-exact]
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.001
+```
+
+Käynnistä rajapinta ja jätä se käyntiin. Sandbox-tila luo ja rahoittaa tilapäiset
+operaattorin ja maksajan tilit automaattisesti:
+
+```shell
+pay --sandbox gate api x402-demo.yaml --bind 127.0.0.1:1402
+```
+
+Käynnistä toisessa päätteessä Claude Code sandbox-tilassa:
+
+```shell
+pay --sandbox claude
+```
+
+Pay liittää paikalliset MCP-työkalunsa agentin istuntoon. Agentti ei
+saa yksityistä avainta. Liitä tämä kehote agentille:
+
+```text
+Use Pay to make exactly one sandbox x402 API request to
+http://127.0.0.1:1402/report.
+
+Before paying, show me the amount and ask for approval. Then return the API
+result and payment receipt. Do not make any other paid requests.
+```
+
+Pyyntö noudattaa yhtä täydellistä x402 V2 -maksusilmukkaa:
+
+1. Rajapinta palauttaa vastauksen `402 Payment Required` ja `PAYMENT-REQUIRED`-haasteen.
+2. Pay validoi x402-vaatimukset ja näyttää maksuehdot.
+3. Hyväksynnän jälkeen sandbox-lompakko allekirjoittaa, ja Pay yrittää pyyntöä uudelleen
+   `PAYMENT-SIGNATURE`-otsakkeella.
+4. Rajapinta palauttaa tuloksen ja `PAYMENT-RESPONSE`-kuitin.
+
+Oikeita varoja ei siirry. Hyväksynnän hylkääminen pysäyttää pyynnön. Jos haluat rakentaa x402
+V2 -asiakkaan ja resurssipalvelimen itse, jatka kohtaan
+[x402 Solanalla](/developers/docs/payments/agentic-payments/x402). Jos haluat nähdä saman kulun
+asentamatta mitään, käy läpi vaiheittain
+[Maksullisen rajapinnan kutsuminen](/developers/docs/payments/paywall-api/try-it). Jos haluat selvittää x402-maksuja
+muille palvelimille, [ryhdy x402-facilitatoriksi](/developers/docs/tools/x402-facilitator).
+
+## Lisää tilaus
+
+Käytä `subscription`-lohkoa `metering`-lohkon sijaan, kun käyttöoikeuden pitäisi uusiutua
+kiinteän jakson välein. Tämä päätepiste luo 30 päivän, 9,99 USDC:n suunnitelman.
+
+Tilauspäätepisteet tarvitsevat myös `challenge_binding_secret`-arvon kohdassa `operator`.
+Luo sellainen komennolla `openssl rand -hex 32`, liitä se ja pidä sama arvo
+käynnistysten välillä: sen muuttaminen mitätöi kaikki avoimet tilausistunnot. Älä
+tallenna sitä versionhallintaan.
+
+```yaml monthly.yml
+name: subscriptions-api
+subdomain: subscriptions-api
+title: "Subscriptions API"
+description: "Subscription-gated reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: localnet
+  fee_payer: true
+  challenge_binding_secret: "<OUTPUT_OF_openssl_rand_hex_32>"
+endpoints:
+  - method: GET
+    path: "api/v1/pro/feed"
+    resource: "pro-feed"
+    description: "Subscriber feed"
+    subscription:
+      period: "30d"
+      price_usd: 9.99
+      currency: USDC
+```
+
+Käynnistä gateway. Ensimmäisellä käynnistyskerralla Pay kehottaa julkaisemaan tilaus-
+suunnitelman; sandbox-tila hoitaa tilin rahoituksen.
+
+```shell
+pay --sandbox gate api monthly.yml --bind 127.0.0.1:1402
+```
+
+Kutsu päätepistettä kahdesti toisesta päätteestä:
+
+```shell
+# First call activates the subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+
+# Calls during the paid period reuse the active subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+```
+
+Tarkastele aktiiviseen Pay-tiliin liittyviä tilauksia:
+
+```shell
+pay subscriptions list
+pay subscriptions list --network mainnet
+pay subscriptions list --json
+```
+
+Katso viikko- ja vuosijaksot, useat tasot, voimassaolon ylärajat, tulonjako ja
+peruutuskomennot
+[tilausesimerkeistä](https://pay.sh/docs/building-with-pay/subscriptions/examples).
+
+## Valmistaudu tuotantoon
+
+Sandbox ja tuotanto käyttävät eri tilejä ja verkkoja. Ennen oikeiden maksujen
+vastaanottamista:
+
+1. Lue [palveluntarjoajan käyttöönotto-opas](https://pay.sh/docs/accept-payments).
+2. Määritä mainnet-operaattori, vastaanottaja, allekirjoittaja ja kulujen maksaja erikseen.
+3. Käytä oikeassa upstream-palvelussa asetusta `routing.type: proxy` ja salli vain
+   ne päätepisteet, jotka aiot julkaista.
+4. Pidä allekirjoitusaineisto ja upstream-API:n tunnistetiedot poissa YAML-tiedostosta ja
+   versionhallinnasta.
+5. Testaa haasteiden käsittely, selvitys, uudelleenyritykset ja virhevastaukset ennen
+   päätepisteen julkaisemista.
+
+Suorita `pay --help` ja kyseisen alikomennon `--help`, niin näet asennetussa versiossasi
+tuetut valitsimet tarkasti.

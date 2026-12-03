@@ -1,0 +1,277 @@
+---
+title: Rozliczenie transakcji
+sidebarTitle: "Rozliczenie transakcji"
+description:
+  Podmiot rozliczający ponownie sprawdza zapisane warunki, tworzy cztery token account odbiorców i wysyła SettleDvp, aby w jednej transakcji przenieść obie nogi sfinansowanej transakcji, a następnie czeka na status finalized, zanim zapisze wynik.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/fund-the-legs
+related:
+  - /developers/docs/defi/dvp-program/unwind-a-trade
+"og:title": Settle a DvP Trade on Solana
+"twitter:title": Settle a DvP Trade on Solana
+---
+
+`SettleDvp` jest podpisywane przez podmiot rozliczający wskazany w rekordzie transakcji. W jednej
+transakcji przenosi `amount_a` nogi aktywa na adres docelowy strony nogi gotówkowej oraz `amount_b` nogi gotówkowej na adres docelowy strony nogi aktywa,
+zwraca ewentualną nadwyżkę w każdym z escrow stronie danej nogi oraz zamyka rekord
+i oba escrow. Jeśli któregokolwiek z tych transferów nie da się zrealizować, instrukcja
+kończy się niepowodzeniem i nic nie zostaje przeniesione.
+
+Ta strona jest kontynuacją artykułów [tworzenie transakcji](/developers/docs/defi/dvp-program/create-a-trade)
+oraz [finansowanie nóg](/developers/docs/defi/dvp-program/fund-the-legs); klient, podpisujący,
+`trade` i token account stron są przenoszone dalej.
+
+## Ponowna weryfikacja przed podpisaniem
+
+Podmiot rozliczający podpisuje transakcję, która przenosi obie nogi, więc przed podpisaniem
+wykonuje ten sam odczyt co każda ze stron: właściciel, rozmiar, strony,
+mint, kwoty, termin ważności i oba adresy docelowe (zob.
+[finansowanie nóg](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms)). Sam
+program przy rozliczeniu ponownie sprawdza, czy każdy mint nadal należy do
+Token Program zapisanego podczas tworzenia, nie ma zablokowanego rozszerzenia i ma ten sam
+mint authority co w chwili utworzenia transakcji, dlatego mint odtworzony z zablokowanym
+rozszerzeniem, z innym Token Program lub z innym mint authority nie może
+zostać rozliczony.
+
+## Utworzenie kont odbiorców
+
+Settle zapisuje dane w czterech token account, których program nie tworzy:
+
+| Konto                | Otrzymuje                     | Właściciel                           |
+| ---------------------- | ---------------------------- | ------------------------------- |
+| `userADestinationAtaB` | Noga gotówkowa (`amount_b`)    | `user_a_settlement_destination` |
+| `userBDestinationAtaA` | Noga aktywa (`amount_a`)   | `user_b_settlement_destination` |
+| `userAAtaA`            | Ewentualna nadwyżka z nogi aktywa | `user_a`                        |
+| `userBAtaB`            | Ewentualna nadwyżka z nogi gotówkowej  | `user_b`                        |
+
+Konta nadwyżek są używane tylko wtedy, gdy escrow zawiera więcej niż uzgodniona
+kwota, ale każdy, kto posiada dany mint, może wytworzyć nadwyżkę, wysyłając do escrow kilka jednostek
+bazowych. Jeśli konto zwrotu nie istnieje, całe Settle
+kończy się niepowodzeniem, dlatego utwórz wszystkie cztery idempotentnie w tej samej transakcji.
+
+Podmiot rozliczający jest `payer` przy tworzeniu tych kont, więc płaci rent
+za każde konto, które jeszcze nie istnieje, maksymalnie za cztery na transakcję. Token account Token-2022
+dla mint bez rozszerzeń ma 170 bajtów, co kosztuje 1 513 840
+lamport (około 0,0015 SOL) w mainnet i devnet według stanu na listopad 2026; konta
+dla mintów, których rozszerzenia dodają dane konta, kosztują więcej. Aktualną kwotę odczytasz
+metodą RPC `getMinimumBalanceForRentExemption`. Utrzymuj na koncie podmiotu rozliczającego wystarczającą ilość SOL, aby ją pokryć, albo przekaż jako `payer` osobno
+sfinansowanego podpisującego, na przykład `payerSigner` (w Rust pierwszy argument). Jeśli płatnik nie może
+pokryć rent, cała transakcja Settle kończy się niepowodzeniem i nic nie zostaje przeniesione.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import {
+      findAssociatedTokenPda,
+      getCreateAssociatedTokenIdempotentInstruction,
+    } from "@solana-program/token-2022";
+
+    const destinationA = t.userASettlementDestination; // defaults to userA
+    const destinationB = t.userBSettlementDestination; // defaults to userB
+
+    const [userADestinationAtaB] = await findAssociatedTokenPda({
+      mint: mintB,
+      owner: destinationA,
+      tokenProgram: tokenProgramB,
+    });
+    const [userBDestinationAtaA] = await findAssociatedTokenPda({
+      mint: mintA,
+      owner: destinationB,
+      tokenProgram: tokenProgramA,
+    });
+    // userAAtaA and userBAtaB are from fund the legs.
+
+    const createRecipientAccounts = [
+      { ata: userADestinationAtaB, owner: destinationA, mint: mintB, tokenProgram: tokenProgramB },
+      { ata: userBDestinationAtaA, owner: destinationB, mint: mintA, tokenProgram: tokenProgramA },
+      { ata: userAAtaA, owner: userA, mint: mintA, tokenProgram: tokenProgramA },
+      { ata: userBAtaB, owner: userB, mint: mintB, tokenProgram: tokenProgramB },
+    ].map(({ ata, owner, mint, tokenProgram }) =>
+      getCreateAssociatedTokenIdempotentInstruction({
+        payer: authoritySigner,
+        ata,
+        owner,
+        mint,
+        tokenProgram,
+      }),
+    );
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use spl_associated_token_account_client::address::get_associated_token_address_with_program_id;
+    use spl_associated_token_account_client::instruction::create_associated_token_account_idempotent;
+
+    let authority: Pubkey = pubkey!("SETTLEMENT_AUTHORITY_ADDRESS_HERE");
+    let destination_a = trade.user_a_settlement_destination; // defaults to user_a
+    let destination_b = trade.user_b_settlement_destination; // defaults to user_b
+
+    let user_a_destination_ata_b =
+        get_associated_token_address_with_program_id(&destination_a, &mint_b, &token_program_b);
+    let user_b_destination_ata_a =
+        get_associated_token_address_with_program_id(&destination_b, &mint_a, &token_program_a);
+    let user_a_ata_a = get_associated_token_address_with_program_id(&user_a, &mint_a, &token_program_a);
+    let user_b_ata_b = get_associated_token_address_with_program_id(&user_b, &mint_b, &token_program_b);
+
+    let create_recipient_accounts = [
+        create_associated_token_account_idempotent(&authority, &destination_a, &mint_b, &token_program_b),
+        create_associated_token_account_idempotent(&authority, &destination_b, &mint_a, &token_program_a),
+        create_associated_token_account_idempotent(&authority, &user_a, &mint_a, &token_program_a),
+        create_associated_token_account_idempotent(&authority, &user_b, &mint_b, &token_program_b),
+    ];
+    ```
+
+  </Tab>
+</Tabs>
+
+## Settle
+
+`legAExtrasCount` informuje program, ile z kont dołączonych po
+stałej liście należy do transfer hook nogi aktywa; pozostałe należą do nogi
+gotówkowej. W przypadku mintów bez transfer hooks przekaż zero i nie dołączaj niczego. Konto memo program account
+jest wymagane przez instrukcję i jest używane tylko dla adresów docelowych,
+które wymagają memo.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { MEMO_PROGRAM_ADDRESS } from "@solana-program/memo";
+    import { getSettleDvpInstruction } from "./dvp";
+
+    const settleInstruction = getSettleDvpInstruction({
+      settlementAuthority: authoritySigner,
+      swapDvp,
+      mintA,
+      mintB,
+      dvpAtaA: escrowA,
+      dvpAtaB: escrowB,
+      userADestinationAtaB,
+      userBDestinationAtaA,
+      userAAtaA,
+      userBAtaB,
+      tokenProgramA,
+      tokenProgramB,
+      memoProgram: MEMO_PROGRAM_ADDRESS,
+      legAExtrasCount: 0,
+    });
+
+    const { context: settleContext } = await client.sendTransaction([
+      ...createRecipientAccounts,
+      settleInstruction,
+    ]);
+    const settleSignature = settleContext.signature;
+    console.log("Submitted:", settleSignature);
+
+    // sendTransaction returns at the client's commitment (confirmed by default).
+    // Wait for finalized before recording the trade as settled.
+    let finalized = false;
+    for (let attempt = 0; attempt < 30 && !finalized; attempt++) {
+      const {
+        value: [status],
+      } = await client.rpc.getSignatureStatuses([settleSignature]).send();
+      if (status?.err) {
+        throw new Error("Settle transaction failed");
+      }
+      finalized = status?.confirmationStatus === "finalized";
+      if (!finalized) {
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+      }
+    }
+    if (!finalized) {
+      // A closed record means it settled; an open one is safe to settle again.
+      throw new Error("Settle not finalized after 60s; read the trade record");
+    }
+    console.log("Settled:", settleSignature);
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::SettleDvpBuilder;
+
+    const MEMO_PROGRAM_ID: Pubkey = pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+    let settle_ix = SettleDvpBuilder::new()
+        .settlement_authority(authority)
+        .swap_dvp(swap_dvp)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .dvp_ata_a(escrow_a)
+        .dvp_ata_b(escrow_b)
+        .user_a_destination_ata_b(user_a_destination_ata_b)
+        .user_b_destination_ata_a(user_b_destination_ata_a)
+        .user_a_ata_a(user_a_ata_a)
+        .user_b_ata_b(user_b_ata_b)
+        .token_program_a(token_program_a)
+        .token_program_b(token_program_b)
+        .memo_program(MEMO_PROGRAM_ID)
+        .leg_a_extras_count(0)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+```mermaid
+flowchart TD
+  subgraph TX["One SettleDvp transaction, signed by the settlement authority"]
+    EA["Escrow A<br/>asset leg"] -->|amount_a| BD["userBDestinationAtaA<br/>user_b's settlement destination"]
+    EB["Escrow B<br/>cash leg"] -->|amount_b| AD["userADestinationAtaB<br/>user_a's settlement destination"]
+    EA -.->|any surplus| UA["userAAtaA<br/>user_a"]
+    EB -.->|any surplus| UB["userBAtaB<br/>user_b"]
+  end
+  TX --> X["Record and both escrows closed<br/>Their rent to the settlement authority"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="bdf52e98817f">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/bdf52e98817f-light.svg" alt="Settle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/bdf52e98817f.svg" alt="Settle diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/bdf52e98817f-sm-light.svg" alt="Settle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/bdf52e98817f-sm.svg" alt="Settle diagram" />
+</div>
+
+### Transfer hooks
+
+Wygenerowany IDL wymienia tylko stałe konta, więc wygenerowane buildery
+nie znają kont hooków. Rozwiąż dodatkowe account metas każdego mintu z hookiem
+tak samo jak przy bezpośrednim transferze tego tokenu, a następnie dołącz je do
+instrukcji: najpierw konta nogi aktywa, potem nogi gotówkowej, przy czym
+`legAExtrasCount` ustaw na liczbę kont w pierwszej grupie. W TypeScript rozwiń
+rozwiązane metas w tablicy `accounts` instrukcji; w Rust użyj
+`add_remaining_accounts` w builderze. Limit wynosi 32 konta na nogę,
+łącznie z programem hooka i kontem walidacji; limit kont w transakcji
+może zadziałać wcześniej, gdy obie nogi mają hooki. Program usuwa flagę podpisującego
+ze wszystkich przekazywanych kont, więc hook nie może uzyskać podpisu
+podmiotu rozliczającego tą drogą.
+
+## Zapisanie wyniku
+
+Uznaj transakcję za rozliczoną, gdy transakcja Settle osiągnie status `finalized`
+(zob. [rozliczenie i finalność](/developers/docs/defi/finality)). Rekord
+i oba escrow po rozliczeniu już nie istnieją, więc system, który potrzebuje
+warunków później, zapisuje je z odczytu sprzed rozliczenia lub z transakcji
+tworzącej. Rent zamkniętych kont trafił do podmiotu
+rozliczającego.
+
+## Błędy Settle
+
+`LegNotFunded` oznacza, że escrow zawiera mniej niż uzgodniona kwota; `DvpExpired`
+i `SettlementTooEarly` oznaczają, że okno czasowe zostało przekroczone; `MintAuthorityChanged`
+i `BlockedMintExtension` oznaczają, że mint zmienił się po utworzeniu;
+`RecipientAtaMismatch` oznacza, że token account adresu docelowego lub zwrotu nie istnieje albo
+nie należy już do oczekiwanego właściciela i mintu, zwykle dlatego, że krok
+tworzenia kont opisany powyżej został pominięty. W każdym przypadku nic nie zostało przeniesione, a
+strony mogą się wycofać, z zastrzeżeniem uprawnień mintu (zob.
+[wycofanie transakcji](/developers/docs/defi/dvp-program/unwind-a-trade)).
+
+## Następne kroki
+
+- [Wycofanie transakcji](/developers/docs/defi/dvp-program/unwind-a-trade): odzyskiwanie sfinansowanych
+  nóg, gdy transakcja nie zostaje rozliczona

@@ -1,0 +1,466 @@
+---
+title: Panduan Penerbit Confidential Balances
+sidebarTitle: "Panduan penerbit Confidential Balances"
+description:
+  Pelajari cara menerbitkan dan mengoperasikan token yang menggunakan Confidential Balances, termasuk kebijakan persetujuan, auditor, biaya, serta mint dan burn rahasia.
+---
+
+Panduan ini ditujukan untuk **penerbit**: tim yang membuat dan mengoperasikan mint Token-2022
+yang menggunakan Confidential Balances. Panduan ini mencakup keputusan yang Anda ambil saat
+pembuatan mint dan operasi yang Anda jalankan selama masa pakai mint. Untuk alur
+sisi pemegang (deposit, apply, transfer, withdraw), lihat halaman langkah demi langkah,
+dan untuk mendukung token ini dalam produk, lihat
+[Panduan Integrasi](/developers/docs/tokens/extensions/confidential-transfer/integration-guide).
+
+Confidential Balances menjaga jumlah transfer dan saldo akun tetap terenkripsi
+sementara alamat akun, mint, dan pemilik tetap publik. Ekstensi ini
+bergantung pada ZK ElGamal Proof Program untuk verifikasi bukti onchain, sehingga
+mint dapat digunakan pada cluster yang mengaktifkan program tersebut.
+
+## Keputusan yang Anda ambil saat pembuatan
+
+Ekstensi Confidential Balances harus diinisialisasi sebelum mint
+diinisialisasi dan tidak dapat ditambahkan setelahnya. Saat pembuatan, Anda menentukan:
+
+- **Kebijakan persetujuan**: apakah akun boleh memilih menggunakan Confidential Balances
+  tanpa izin (`auto`) atau harus disetujui oleh otoritas Confidential
+  Balances milik mint (`manual`).
+- **Auditor**: apakah akan menetapkan kunci publik ElGamal auditor global agar pihak
+  yang ditunjuk dapat mendekripsi setiap jumlah transfer untuk mint. Bersifat opsional, dan
+  dapat diubah nanti.
+- **Ekstensi pendamping opsional**: biaya transfer rahasia (dipasangkan dengan ekstensi
+  biaya transfer) dan mint/burn rahasia, keduanya dibahas di bawah. Ekstensi ini
+  juga harus diinisialisasi saat pembuatan.
+
+## Membuat mint rahasia
+
+CLI menetapkan kebijakan persetujuan dengan `--enable-confidential-transfers auto` atau
+`manual`; `auto` memungkinkan setiap pemegang mengonfigurasi akunnya sendiri, sedangkan `manual`
+membatasinya dengan persetujuan dari otoritas Confidential Balances (yang secara
+default adalah otoritas mint). Jalur klien menggunakan pengaturan yang sama melalui
+parameter `ConfidentialTransferMint`: sebuah otoritas, flag persetujuan otomatis,
+and kunci auditor opsional. Kebijakan persetujuan maupun auditor dapat
+diubah nanti (lihat [Mengonfigurasi auditor](#configure-an-auditor)); hanya
+keberadaan ekstensi itu sendiri yang tetap sejak pembuatan.
+
+<CodeGroup>
+
+```bash create-confidential-mint.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --enable-confidential-transfers auto
+```
+
+```rust create-confidential-mint.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+let extensions = vec![ExtensionInitializationParams::ConfidentialTransferMint {
+    authority: Some(authority.pubkey().into()),
+    auto_approve_new_accounts: true, // false for a manual approve policy
+    auditor_elgamal_pubkey: None,    // Some(pubkey) to set a global auditor
+}];
+
+token
+    .create_mint(&mint_authority, freeze_authority.as_ref(), extensions, &[&mint_keypair])
+    .await?;
+```
+
+```ts create-confidential-mint.ts
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  getMintSize,
+  getInitializeConfidentialTransferMintInstruction,
+  getInitializeMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Size the mint account to include the Confidential Balances extension.
+const space = BigInt(
+  getMintSize([
+    extension("ConfidentialTransferMint", {
+      authority: authority.address,
+      autoApproveNewAccounts: true, // false for a manual approve policy
+      auditorElgamalPubkey: null // an ElGamal pubkey Address to set an auditor
+    })
+  ])
+);
+const rent = await rpc.getMinimumBalanceForRentExemption(space).send();
+
+// Create the account, initialize the extension, then initialize the mint, in one
+// transaction. The extension instruction must come before InitializeMint.
+const instructions = [
+  getCreateAccountInstruction({
+    payer,
+    newAccount: mint, // mint keypair signer
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  }),
+  getInitializeConfidentialTransferMintInstruction({
+    mint: mint.address,
+    authority: authority.address,
+    autoApproveNewAccounts: true,
+    auditorElgamalPubkey: null
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address,
+    decimals,
+    mintAuthority: mintAuthority.address,
+    freezeAuthority: null
+  })
+];
+// Sign with the payer and mint keypair, then send.
+```
+
+</CodeGroup>
+
+## Mengonfigurasi auditor
+
+Auditor global adalah kunci publik ElGamal yang disimpan pada mint. Jika ditetapkan, setiap
+transfer rahasia juga mengenkripsi jumlahnya dengan kunci ini, sehingga
+siapa pun yang memegang kunci rahasia yang sesuai dapat mendekripsi semua jumlah transfer untuk
+mint. Inilah cara Confidential Balances tetap kompatibel dengan persyaratan audit dan
+kepatuhan: publik tidak melihat apa pun, auditor melihat semuanya.
+
+Otoritas Confidential Balances dapat menetapkan, merotasi, atau menghapus auditor kapan
+saja. Operasi yang sama juga memperbarui kebijakan persetujuan. Pada CLI, kunci auditor
+adalah encoding base64 dari kunci publik ElGamal; gunakan `--auditor-pubkey none`
+untuk menghapusnya dan `--approve-policy auto|manual` untuk mengubah kebijakan.
+
+Rotasi hanya memengaruhi transfer di masa mendatang. Jumlah pada transaksi yang sudah onchain
+tetap terenkripsi dengan kunci auditor mana pun yang aktif saat transaksi dieksekusi, jadi simpanlah
+kunci auditor lama jika Anda perlu mendekripsi aktivitas historis.
+
+<CodeGroup>
+
+```bash update-confidential-settings.sh
+spl-token update-confidential-transfer-settings <MINT_PUBKEY> --auditor-pubkey <AUDITOR_ELGAMAL_PUBKEY>
+```
+
+```rust update-confidential-settings.rs
+token
+    .confidential_transfer_update_mint(
+        &authority,
+        true,                         // auto_approve_new_account
+        Some(auditor_elgamal_pubkey), // None to clear the auditor
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts update-confidential-settings.ts
+import { getUpdateConfidentialTransferMintInstruction } from "@solana-program/token-2022";
+
+const ix = getUpdateConfidentialTransferMintInstruction({
+  mint,
+  authority, // Confidential Balances authority (signer)
+  autoApproveNewAccounts: true,
+  auditorElgamalPubkey // an ElGamal pubkey Address, or null to clear
+});
+```
+
+</CodeGroup>
+
+<Warning>
+  Kunci rahasia auditor dapat mendekripsi setiap jumlah transfer untuk mint. Jaga
+  dengan ketelitian yang sama seperti kunci penandatanganan, dan rencanakan rotasinya. Menetapkan
+  auditor ke `None` menonaktifkan visibilitas jumlah bagi semua orang kecuali pemilik
+  akun itu sendiri.
+</Warning>
+
+## Menyetujui akun (kebijakan manual)
+
+Dengan kebijakan persetujuan manual, akun yang dikonfigurasi untuk Confidential Balances
+tidak dapat bertransaksi secara rahasia sampai otoritas Confidential Balances
+menyetujuinya. Ini memberi penerbit gerbang untuk peserta yang masuk allowlist atau telah lolos KYC.
+spl-token-cli 5.7 dan yang lebih baru memiliki perintah `approve-confidential-transfer-account`,
+yang ditandatangani oleh otoritas Confidential Balances (keypair CLI kecuali
+Anda memberikan `--confidential-transfer-authority`). Versi CLI sebelumnya tidak memiliki
+perintah approve, jadi setujui melalui klien.
+
+<CodeGroup>
+
+```bash approve-account.sh
+# Requires spl-token-cli 5.7 or later.
+spl-token approve-confidential-transfer-account --address <TOKEN_ACCOUNT_ADDRESS>
+```
+
+```rust approve-account.rs
+token
+    .confidential_transfer_approve_account(
+        &token_account,
+        &authority,
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts approve-account.ts
+import { getApproveConfidentialTransferAccountInstruction } from "@solana-program/token-2022";
+
+const ix = getApproveConfidentialTransferAccountInstruction({
+  token, // the token account to approve
+  mint,
+  authority // Confidential Balances authority (signer)
+});
+```
+
+</CodeGroup>
+
+## Biaya transfer rahasia
+
+Jika mint Anda mengenakan [biaya transfer](/developers/docs/tokens/extensions/transfer-fees) dan
+transfer bersifat rahasia, biaya tersebut juga harus ditahan secara rahasia.
+Ekstensi `ConfidentialTransferFeeConfig` menangani hal ini, dan diinisialisasi saat
+pembuatan mint bersama ekstensi biaya transfer dan Confidential Balances.
+
+Biaya yang ditahan terakumulasi dalam bentuk terenkripsi pada akun penerima, dipanen ke mint,
+lalu ditarik oleh otoritas penarikan biaya tertahan. Setiap jumlah biaya tetap
+terenkripsi sepanjang proses. Pada CLI, `create-token` menyiapkan konfigurasi biaya, dan
+spl-token-cli 5.7 dan yang lebih baru juga dapat memanen dan menarik biaya rahasia;
+versi sebelumnya tidak bisa. Kunci rahasia ElGamal milik otoritas penarikan
+biaya tertahan dapat mendekripsi jumlah biaya yang ditahan, yang
+jika digabungkan dengan parameter biaya publik dapat mengungkap informasi tentang jumlah
+transfer, jadi perlakukan kunci itu sebagai data sensitif.
+
+### Menginisialisasi konfigurasi biaya
+
+Sertakan ini bersama `ConfidentialTransferMint` dan konfigurasi biaya transfer pada
+pembuatan mint yang sama. Pada CLI, `create-token` menambahkan
+`ConfidentialTransferFeeConfig` setiap kali Anda memberikan biaya transfer bersama
+`--enable-confidential-transfers`, dan menurunkan kunci ElGamal penarikan biaya tertahan
+dari keypair CLI.
+
+<CodeGroup>
+
+```bash init-confidential-fee.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-fee-basis-points 100 --transfer-fee-maximum-fee 50 \
+  --enable-confidential-transfers auto
+```
+
+```rust init-confidential-fee.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+ExtensionInitializationParams::ConfidentialTransferFeeConfig {
+    authority: Some(authority.pubkey().into()),
+    withdraw_withheld_authority_elgamal_pubkey: withdraw_withheld_elgamal_pubkey,
+};
+```
+
+```ts init-confidential-fee.ts
+import { getInitializeConfidentialTransferFeeInstruction } from "@solana-program/token-2022";
+
+const ix = getInitializeConfidentialTransferFeeInstruction({
+  mint,
+  authority, // authority allowed to change the withdraw withheld ElGamal key
+  withdrawWithheldAuthorityElGamalPubkey // ElGamal pubkey Address
+});
+```
+
+</CodeGroup>
+
+### Memanen dan menarik biaya tertahan
+
+Memanen memindahkan biaya tertahan terenkripsi dari akun-akun ke mint;
+menarik memindahkannya keluar dari mint ke akun pilihan. Ada dua otoritas yang
+terlibat, dan keduanya dapat berbeda dari otoritas mint:
+
+- **Otoritas biaya transfer rahasia** (`authority` yang ditetapkan pada
+  `ConfidentialTransferFeeConfig`) mengaktifkan atau menonaktifkan pemanenan.
+- **Otoritas penarikan biaya tertahan** (dari `TransferFeeConfig` milik ekstensi biaya
+  transfer) menarik biaya yang telah dipanen keluar dari mint.
+
+Penarikan memerlukan bukti kesetaraan (equality) dan bukti rentang (range), yang disertakan inline atau diverifikasi
+ke akun context state.
+
+Pada CLI, transfer rahasia pada mint dengan biaya transfer memerlukan
+`--expected-fee <AMOUNT>`. Tanpa itu, CLI mengirim `Transfer` rahasia biasa,
+yang ditolak oleh program dengan `InvalidInstructionData`.
+
+<CodeGroup>
+
+```bash harvest-withdraw-fees.sh
+# Requires spl-token-cli 5.7 or later.
+
+# Confidential transfer fee authority: allow (or stop) harvesting to the mint.
+spl-token enable-confidential-fee-harvesting <MINT_ADDRESS>
+
+# Permissionless: move withheld fees from accounts into the mint.
+spl-token harvest-withheld-confidential-tokens <MINT_ADDRESS> <TOKEN_ACCOUNT_ADDRESS>
+
+# Withdraw withheld authority: move the harvested fees into a token account
+# configured for Confidential Balances (--owner signs for that account if it
+# isn't the CLI keypair).
+spl-token withdraw-withheld-tokens <RECIPIENT_TOKEN_ACCOUNT> --include-mint --confidential
+```
+
+```rust harvest-withdraw-fees.rs
+// Permissionless: move withheld fees from accounts into the mint.
+token
+    .confidential_transfer_harvest_withheld_tokens_to_mint(&[&source_account])
+    .await?;
+
+// Withdraw withheld fees from the mint (requires the withdraw withheld authority).
+token
+    .confidential_transfer_withdraw_withheld_tokens_from_mint(
+        &destination_account,
+        &withdraw_withheld_authority,
+        None, // proof context state account, supplied inline if None
+        None, // withheld tokens info, fetched if None
+        &withdraw_withheld_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        &new_decryptable_available_balance,
+        &[&withdraw_withheld_authority_keypair],
+    )
+    .await?;
+```
+
+```ts harvest-withdraw-fees.ts
+import {
+  getEnableHarvestToMintInstruction,
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction
+} from "@solana-program/token-2022";
+
+// Allow accounts to harvest their withheld fees to the mint, signed by the
+// confidential transfer fee authority.
+const enableIx = getEnableHarvestToMintInstruction({ mint, authority });
+
+// Permissionless: move withheld fees from accounts into the mint.
+const harvestIx =
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction({
+    mint,
+    sources: [sourceAccount]
+  });
+```
+
+</CodeGroup>
+
+Pada klien JS, penarikan biaya yang telah dipanen keluar dari mint
+(`getWithdrawWithheldTokensFromMintForConfidentialTransferFeeInstruction`)
+juga memerlukan bukti kesetaraan dan bukti rentang yang diverifikasi ke akun context
+state, sehingga mengikuti pola akun bukti yang sama seperti transfer
+rahasia.
+
+## Mint dan burn rahasia
+
+Ekstensi `ConfidentialMintBurn` memungkinkan otoritas mint menerbitkan dan membakar
+suplai langsung terhadap saldo rahasia, sehingga total suplai tetap
+terenkripsi. Mint dengan ekstensi ini menonaktifkan jalur deposit dan withdraw
+publik, karena token hanya pernah ada secara rahasia. Lihat
+[dokumentasi protokol](https://www.solana-program.com/docs/confidential-balances)
+untuk model lengkapnya.
+
+<Info>
+  Mint/burn rahasia paling mudah dilakukan melalui `spl-token-client` Rust atau
+  spl-token-cli 5.7 dan yang lebih baru, yang menghasilkan bukti yang diperlukan dan mengurutkan
+  transaksi untuk Anda. Klien JS `@solana-program/token-2022` menyediakan
+  builder instruksi tingkat rendah (`getConfidentialMintInstruction`,
+  `getConfidentialBurnInstruction`, dan sejenisnya) tetapi tidak ada helper tingkat tinggi yang
+  membangun bukti, jadi contoh di bawah hanya untuk CLI dan Rust.
+</Info>
+
+Inisialisasi ekstensi saat pembuatan mint, lalu lakukan mint, burn, dan rekonsiliasi
+suplai dari waktu ke waktu. Mint menerbitkan jumlah terenkripsi ke saldo
+rahasia penerima; burn memindahkan jumlah terenkripsi ke burn tertunda
+yang kemudian digabungkan ke dalam suplai. Keduanya menghasilkan bukti seperti transfer
+rahasia.
+
+<CodeGroup>
+
+```bash confidential-mint-burn.sh
+# Requires spl-token-cli 5.7 or later. The CLI derives the supply encryption
+# keys from the CLI keypair, so create the mint, mint, and apply the pending
+# burn with the same keypair (here it is also the holder).
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --enable-confidential-transfers auto --enable-confidential-mint-burn
+
+# The holder configures an account, as for any confidential mint.
+spl-token create-account <MINT_ADDRESS>
+spl-token configure-confidential-transfer-account <MINT_ADDRESS>
+
+# Mint into the account's pending balance, then apply it.
+spl-token mint <MINT_ADDRESS> 100
+spl-token apply-pending-balance <MINT_ADDRESS>
+
+# Burn from the available balance into the mint's pending burn, then fold the
+# pending burn into the confidential supply.
+spl-token burn <TOKEN_ACCOUNT_ADDRESS> 10
+spl-token apply-pending-burn <MINT_ADDRESS>
+```
+
+```rust confidential-mint-burn.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+// 1. Initialize at creation (alongside ConfidentialTransferMint).
+ExtensionInitializationParams::ConfidentialMintBurn {
+    supply_elgamal_pubkey, // encrypts the confidential supply
+    decryptable_supply,    // AES ciphertext of the initial supply (zero)
+};
+
+// 2. Mint an encrypted amount into a recipient's confidential balance.
+token
+    .confidential_transfer_mint(
+        &mint_authority,
+        &destination_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        mint_amount,
+        &supply_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &supply_aes_key,
+        None, // supply account info, fetched if None
+        &[&mint_authority_keypair],
+    )
+    .await?;
+
+// 3. Burn an encrypted amount from a holder's confidential balance into the
+//    mint's pending burn. Generates proofs like a confidential transfer.
+token
+    .confidential_transfer_burn(
+        &owner,
+        &source_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        burn_amount,
+        &source_elgamal_keypair,
+        &supply_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &source_aes_key,
+        None, // burn account info, fetched if None
+        &[&owner_keypair],
+    )
+    .await?;
+
+// 4. Fold the accumulated pending burn into the confidential supply.
+token
+    .confidential_transfer_apply_pending_burn(&mint_authority, &[&mint_authority_keypair])
+    .await?;
+```
+
+</CodeGroup>
+
+Rotasi kunci enkripsi suplai dengan
+`confidential_transfer_rotate_supply_elgamal_pubkey` (burn tertunda harus
+nol terlebih dahulu), dan segarkan ciphertext suplai yang dapat dibaca dengan
+`confidential_transfer_update_decrypt_supply`.
+
+## Pertimbangan operasional dan kepatuhan
+
+- **Penyimpanan kunci auditor.** Jika Anda menetapkan auditor, kunci rahasia auditor adalah
+  kunci dekripsi bernilai tinggi. Simpan dan rotasi dengan hati-hati, dan tentukan siapa
+  di organisasi Anda (atau regulator mana) yang memegangnya.
+- **Postur kepatuhan.** Penyaringan alamat dan analisis graf rekanan tetap
+  berfungsi karena alamat tetap publik. Pemantauan berbasis jumlah bergantung pada
+  kunci auditor atau pada pengungkapan selektif dari pemilik akun. Tentukan
+  pendekatan Anda sebelum peluncuran.
+- **Onboarding pemegang.** Mengonfigurasi akun rahasia memerlukan tanda tangan
+  pemilik. Untuk menyiapkan akun bagi pengguna dengan lancar, minta mereka mendaftarkan
+  kunci ElGamal sekali dan gunakan jalur registry, seperti dijelaskan dalam
+  [Panduan Integrasi](/developers/docs/tokens/extensions/confidential-transfer/integration-guide#creating-and-configuring-accounts).
+- **Jumlah transaksi.** Transfer rahasia saat ini mencakup beberapa transaksi
+  yang saling bergantung karena bukti melebihi batas ukuran transaksi legacy. Format
+  transaksi v1 menaikkan batas tersebut dan memungkinkan satu transaksi
+  onchain.

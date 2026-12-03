@@ -1,0 +1,240 @@
+---
+title: 認証
+description: 認証に関するオペレーター向けリファレンスガイド
+anchorAliases:
+  typescript-examples: client-implementation
+---
+
+Kora では、RPC エンドポイントを保護するために、API キー認証と HMAC 認証という 2 種類のオプション認証方式をサポートしています。このガイドでは、セットアップ、実装、およびセキュリティのベストプラクティスについて説明します。
+
+認証は任意ですが、本番環境へのデプロイでは**強く推奨**されます。認証がない場合、Kora のエンドポイントを知った第三者が誰でもトランザクションを送信でき、あなたの SOL 残高が消費される可能性があります。
+
+| 方式      | セキュリティレベル | ユースケース                                  | 複雑さ |
+| ----------- | -------------- | ----------------------------------------- | ---------- |
+| **なし**    | ⚠️ なし        | 開発、テスト、高マージンの価格設定 | なし       |
+| **API キー** | 基本          | 社内アプリ、信頼できるクライアント            | 低        |
+| **HMAC**    | 高           | パブリック API、信頼できないネットワーク           | 中     |
+| **両方**    | 最大        | 高セキュリティ環境                | 中     |
+
+Kora の認証は、`kora.toml` ファイルの `[kora.auth]` セクションで設定します。
+
+このドキュメントの内容:
+
+- [API キー認証](#api-key-authentication)
+- [HMAC 認証](#hmac-authentication)
+- [複合認証](#combined-authentication)
+- [セキュリティのベストプラクティス](#security-best-practices)
+- [認証が免除されるエンドポイント](#exempt-endpoints)
+- [トラブルシューティング](#troubleshooting)
+
+## API キー認証
+
+HTTP ヘッダーを使用する、シンプルな共有シークレット認証です。新しい API キーは、ターミナルで `openssl` コマンド(または同様のコマンド)を使用して生成できます:
+
+```bash
+openssl rand -hex 32
+```
+
+### サーバー設定
+
+- `KORA_API_KEY` を .env(環境変数)に追加します(こちらが優先されます)。または、
+- `kora.toml` に `api_key` を追加します:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"  # Use a strong, unique key
+```
+
+このキーは、Kora RPC エンドポイントへのすべてのリクエストでグローバルに必須となります。
+
+### クライアントの実装
+
+すべてのリクエストで、API キーを `x-api-key` ヘッダーに含めます:
+
+**cURL の例:**
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: kora_live_sk_1234567890abcdef" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+このページの JavaScript の例は、トップレベルの `await` を使用する ES モジュールです。`.mjs` ファイルとして保存するか、`package.json` に `"type": "module"` を設定してください。
+
+**Kora SDK を使用した JavaScript の例:**
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  apiKey: process.env.KORA_API_KEY
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**fetch を使用した JavaScript の例:**
+
+```javascript
+async function callKora(method, params = []) {
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.KORA_API_KEY //'kora_live_sk_1234567890abcdef'
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method,
+      params,
+      id: 1
+    })
+  });
+
+  return response.json();
+}
+
+const config = await callKora("getConfig");
+console.log(config);
+```
+
+## HMAC 認証
+
+HMAC は、リクエストごとに API キーを送信する代わりに、シークレットを明かすことなく、それを知っていることを証明する一意の暗号署名を作成します。各署名にはタイムスタンプが含まれ、5 分後に失効するため、傍受されたリクエストを再利用(リプレイ)することはできません。攻撃者はシークレットキーを持っていないため、新しいリクエストを作成することもできません。
+
+### サーバー設定
+
+- `KORA_HMAC_SECRET` を .env(環境変数)に追加します(こちらが優先されます)。または、
+- `kora.toml` にグローバルな `hmac_secret` を追加します(32 文字以上。`openssl rand -hex 32` などで生成できます):
+
+```toml
+[kora.auth]
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+### HMAC の仕組み
+
+1. クライアントが `{timestamp}{request_body}` を連結してメッセージを作成します
+2. クライアントが共有シークレットを使用して HMAC-SHA256 でメッセージに署名します
+3. クライアントがタイムスタンプと署名のヘッダーを付けてリクエストを送信します
+4. サーバーが署名とタイムスタンプを検証します(5 分以内である必要があります)
+
+### クライアントの実装
+
+クライアント側で HMAC を使用するには、Kora SDK、または JavaScript の `crypto` ライブラリを使用できます:
+
+1. タイムスタンプを作成する
+2. リクエストボディを作成する
+3. タイムスタンプとボディを連結してメッセージを作成する(例:`message = timestamp + body`)
+4. HMAC シークレットでメッセージに署名して、署名を作成する(`crypto.createHmac` メソッドを使用)
+5. タイムスタンプ(`x-timestamp`)と署名(`x-hmac-signature`)のヘッダーを付けてリクエストを送信する
+
+**Kora SDK を使用した JavaScript の例:**
+
+Kora SDK は HMAC 認証の処理を抽象化しているため、呼び出したいメソッドをそのまま呼び出すだけで、認証は SDK が自動的に処理します。
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  hmacSecret: process.env.KORA_HMAC_SECRET
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**`crypto` ライブラリを使用した JavaScript の例:**
+
+```javascript
+import crypto from "node:crypto";
+
+async function callKoraHMAC(method, params = []) {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    method,
+    params,
+    id: 1
+  });
+
+  // Create HMAC signature
+  const message = timestamp + body;
+  const signature = crypto
+    .createHmac("sha256", process.env.KORA_HMAC_SECRET) // kora_hmac_your-strong-hmac-secret-key
+    .update(message)
+    .digest("hex");
+
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-timestamp": timestamp,
+      "x-hmac-signature": signature
+    },
+    body: body
+  });
+
+  return response.json();
+}
+
+const config = await callKoraHMAC("getConfig");
+console.log(config);
+```
+
+## 複合認証
+
+最大限のセキュリティを確保するため、両方の認証方式を同時に有効にすることもできます:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+両方を設定した場合、クライアントは `x-api-key`、`x-timestamp`、`x-hmac-signature` の各ヘッダーを送信する必要があります。
+
+## セキュリティのベストプラクティス
+
+- **強力なランダムキーを使用する**:エントロピーの高い 32 文字以上のキーを使用してください
+- **定期的にローテーションする**:キーを定期的に(毎月/四半期ごとに)変更してください
+- **安全に保管する**:環境変数やシークレット管理(Railway のシークレット、AWS Secrets Manager など)を使用してください
+- **ハードコードしない**:キーをソースコードやログに含めないでください
+- **HTTPS を使用する**:本番環境では常に TLS を使用して、送信中のキーを保護してください
+- **アクセスを監視する**:通常とは異なる認証パターンや、繰り返される失敗がないか監視してください
+
+## 認証が免除されるエンドポイント
+
+ヘルスチェックは認証が免除されます。Kora は `liveness` を JSON-RPC メソッドとして公開しているほか、プレーンな HTTP の `GET /liveness` パスとしても提供しており、サーバーがこれを `liveness` の JSON-RPC 呼び出しに変換します。API キーと HMAC のチェックは、JSON-RPC メソッドが `liveness` であるリクエストをスキップするため、どちらの形式でも認証ヘッダーなしで動作します:
+
+```bash
+# Both work even with authentication enabled
+curl http://localhost:8080/liveness
+
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"liveness"}'
+```
+
+チェックが成功すると、HTTP 200 が返されます。`liveness` メソッドは、[`[kora.enabled_methods]`](/developers/docs/tools/kora/operators/configuration) で有効のままにしておく必要があります(デフォルトで有効です)。無効にすると、どちらの形式も拒否されます。ヘルスチェックにもレート制限は引き続き適用されます。
+
+## トラブルシューティング
+
+401 レスポンスのボディは空であるため、`response.json()` や Kora SDK は `SyntaxError: Unexpected end of JSON input` で失敗します。`fetch` で Kora を呼び出す場合は、パースする前に `response.status` を確認してください。
+
+**API キーでの 401 Unauthorized:**
+
+- API キーが正しく、サーバーの設定と一致していることを確認してください
+- `x-api-key` ヘッダーが送信されていることを確認してください
+- キーに余分な空白が含まれていないことを確認してください
+
+**HMAC での 401 Unauthorized:**
+
+- タイムスタンプが現在の時刻(5 分以内)であることを確認してください
+- メッセージの構成が `{timestamp}{body}` と一致していることを確認してください
+- HMAC シークレットがサーバーの設定と一致していることを確認してください
+- 署名が小文字の 16 進数であることを確認してください

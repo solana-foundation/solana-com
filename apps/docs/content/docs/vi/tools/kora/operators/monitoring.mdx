@@ -1,0 +1,248 @@
+---
+title: Giám sát & số liệu
+description: Giám sát node Kora của bạn bằng Prometheus và Grafana
+---
+
+_Cập nhật lần cuối: 2025-08-22_
+
+[Kora Metrics Crate](https://github.com/solana-foundation/kora/tree/v2.0.5/crates/lib/src/metrics)
+cung cấp khả năng thu thập và giám sát số liệu toàn diện cho máy chủ
+Kora RPC.
+
+Kora cung cấp endpoint `/metrics`, trả về dữ liệu hiệu năng theo thời gian thực
+theo định dạng Prometheus. Đặt `port` trong `[metrics]` trùng với cổng RPC để phục vụ số liệu
+trên máy chủ RPC, hoặc đặt cổng khác để chạy một trình lắng nghe số liệu riêng. Các
+ví dụ trong trang này dùng một trình lắng nghe riêng trên cổng `8081`, còn máy chủ RPC chạy trên
+cổng `8080`.
+
+## Cấu hình
+
+Số liệu được cấu hình trong phần `[metrics]` của tệp `kora.toml`. Phần
+`[metrics]` cấu hình việc thu thập và giám sát số liệu. Phần này
+là tùy chọn và theo mặc định, số liệu bị tắt.
+
+```toml
+[metrics]
+enabled = true
+endpoint = "/metrics"
+port = 8081  # Separate listener; use the RPC port (8080 by default) to serve metrics there
+scrape_interval = 60
+
+[metrics.fee_payer_balance]
+enabled = true
+expiry_seconds = 30
+```
+
+| Tùy chọn            | Mô tả                                                            | Bắt buộc | Kiểu    |
+| ----------------- | ---------------------------------------------------------------------- | -------- | ------- |
+| `enabled`         | Bật thu thập số liệu                                              | ✅       | boolean |
+| `endpoint`        | Đường dẫn endpoint số liệu tùy chỉnh                                           | ✅       | string  |
+| `port`            | Cổng số liệu: dùng cổng RPC để phục vụ số liệu tại đó, hoặc dùng một cổng riêng | ✅       | number  |
+| `scrape_interval` | Tần suất Prometheus thu thập (scrape) số liệu (giây)                               | ✅       | number  |
+
+Khi `port` trùng với cổng RPC, Kora ghi log
+`Metrics endpoint enabled at /metrics on RPC server` và phản hồi `/metrics` trên
+cổng RPC. Với cổng riêng, chỉ cổng đó phản hồi `/metrics`.
+
+### Theo dõi số dư của người trả phí
+
+Phần `[metrics.fee_payer_balance]` cấu hình việc tự động giám sát số dư SOL
+của người trả phí (fee payer):
+
+Bỏ qua phần này nếu muốn tắt theo dõi số dư. Nếu đã thêm phần này, hãy đặt cả hai
+khóa:
+
+| Tùy chọn           | Mô tả                             | Bắt buộc | Kiểu    |
+| ---------------- | --------------------------------------- | -------- | ------- |
+| `enabled`        | Bật theo dõi số dư của người trả phí       | ✅       | boolean |
+| `expiry_seconds` | Khoảng thời gian theo dõi nền, tính bằng giây | ✅       | number  |
+
+Khi được bật, Kora tự động theo dõi số dư SOL của người trả phí và hiển thị
+qua gauge Prometheus `signer_balance_lamports`, có gắn nhãn
+`signer_name` và `signer_pubkey`. Điều này hỗ trợ
+lập kế hoạch dung lượng và cảnh báo khi số dư thấp.
+
+## Bắt đầu nhanh
+
+**Truy cập số liệu:**
+
+```bash
+curl http://localhost:8081/metrics
+```
+
+## Bạn sẽ thấy gì
+
+Các số liệu cho biết máy chủ RPC của bạn đang hoạt động như thế nào:
+
+```
+# Total requests by method and HTTP status
+kora_http_requests_total{method="signTransaction",status="200"} 42
+kora_http_requests_total{method="signTransaction",status="401"} 3
+
+# Request duration (in seconds) by method, as a Prometheus histogram
+kora_http_request_duration_seconds_bucket{method="signTransaction",le="0.05"} 40
+kora_http_request_duration_seconds_bucket{method="signTransaction",le="+Inf"} 45
+kora_http_request_duration_seconds_sum{method="signTransaction"} 1.9
+kora_http_request_duration_seconds_count{method="signTransaction"} 45
+
+# Signer balances (for multi-signer setups)
+signer_balance_lamports{signer_name="primary_signer",signer_pubkey="4gBe...xyz"} 500000000
+signer_balance_lamports{signer_name="backup_signer",signer_pubkey="7XyZ...abc"} 300000000
+```
+
+Nếu bạn chưa gọi máy chủ RPC, bạn sẽ không thấy số liệu nào. Bạn có thể
+chạy một bài kiểm tra đơn giản bằng cách gọi phương thức `getConfig`:
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+rồi kiểm tra số liệu:
+
+```bash
+curl http://localhost:8081/metrics
+```
+
+## Giải thích các số liệu chính
+
+1. **`kora_http_requests_total`** - Số lượng yêu cầu bạn đã xử lý
+   - `method`: Phương thức RPC được gọi
+   - `status`: Mã trạng thái HTTP của phản hồi
+   - Các lỗi JSON-RPC, chẳng hạn giao dịch bị từ chối hoặc thiếu tham số,
+     được trả về với HTTP 200, nên được tính vào `status="200"`.
+     Các yêu cầu xác thực thất bại được tính vào `status="401"`.
+     Các phương thức không xác định hoặc bị vô hiệu hóa nhận HTTP 405 trước khi số liệu được thu thập,
+     nên không được tính.
+   - Dùng số liệu này để theo dõi mô hình sử dụng và các lần xác thực thất bại
+
+2. **`kora_http_request_duration_seconds`** - Tốc độ xử lý các yêu cầu của bạn
+   - Một histogram Prometheus gồm các chuỗi bucket, sum và count; tính thời gian phản hồi p50,
+     p95 và p99 bằng `histogram_quantile()`
+   - Dùng số liệu này để xác định các endpoint chậm
+
+3. **`signer_balance_lamports`** - Số dư SOL hiện tại của từng signer
+   - Hiển thị số dư bằng lamports (1 SOL = 1,000,000,000 lamports) cho từng signer
+   - Nhãn: `signer_name` (tên dễ đọc) và `signer_pubkey` (khóa
+     công khai)
+   - Được cập nhật tự động ở chế độ nền khi được bật
+   - Dùng số liệu này để lập kế hoạch dung lượng và cảnh báo số dư thấp trên tất cả signer
+
+## Sử dụng dữ liệu
+
+### Lựa chọn 1: Kiểm tra nhanh tình trạng hoạt động
+
+```bash
+# See all metrics
+curl http://localhost:8081/metrics
+
+# Check specific method performance
+curl http://localhost:8081/metrics | grep signTransaction
+```
+
+### Lựa chọn 2: Prometheus + Grafana (khuyến nghị)
+
+Để có biểu đồ và cảnh báo, hãy chạy toàn bộ stack giám sát:
+
+```bash
+# from kora root directory
+make run-metrics   # on main or beta tags: just run-metrics
+```
+
+Sau đó truy cập:
+
+- Prometheus: http://localhost:9090 (truy vấn số liệu)
+- Dashboard Kora dựng sẵn trên Grafana: http://localhost:3000
+  - Đăng nhập mặc định: admin/admin (hoặc dùng thông tin xác thực `GF_SECURITY_ADMIN_PASSWORD` và
+    `GF_SECURITY_ADMIN_USER` trong tệp `.env` của bạn)
+
+### Lựa chọn 3: Hệ thống giám sát riêng của bạn
+
+Trỏ bất kỳ công cụ nào tương thích với Prometheus tới `http://your-server:8081/metrics`:
+
+- Datadog
+- New Relic
+- CloudWatch
+- VictoriaMetrics
+
+## Ví dụ truy vấn (Prometheus)
+
+```sh
+# Requests per second by method
+rate(kora_http_requests_total[1m])
+
+# 95th percentile response time
+histogram_quantile(0.95, sum by (le) (rate(kora_http_request_duration_seconds_bucket[5m])))
+
+# Authentication failures per second (JSON-RPC errors are counted as status 200)
+rate(kora_http_requests_total{status="401"}[5m])
+
+# Balance of specific signer by name
+signer_balance_lamports{signer_name="primary_signer"} / 1000000000
+
+# Balance of specific signer by public key
+signer_balance_lamports{signer_pubkey="4gBe...xyz"} / 1000000000
+
+# Total balance across all signers
+sum(signer_balance_lamports) / 1000000000
+
+# Minimum balance across all signers (useful for alerts)
+min(signer_balance_lamports) / 1000000000
+```
+
+## Giám sát nhiều signer
+
+Khi dùng nhiều signer, bạn có thể giám sát từng signer riêng lẻ hoặc theo dõi
+các số liệu tổng hợp:
+
+### Số liệu của từng signer
+
+```bash
+# Check balance of specific signer
+curl http://localhost:8081/metrics | grep 'signer_balance_lamports{signer_name="primary_signer"}'
+
+# View all signer balances
+curl http://localhost:8081/metrics | grep signer_balance_lamports
+```
+
+### Truy vấn Prometheus cho cấu hình nhiều signer
+
+```sh
+# Alert if any signer has low balance (< 0.05 SOL)
+min(signer_balance_lamports) < 50000000
+
+# Monitor balance distribution across signers
+signer_balance_lamports / on() group_left() sum(signer_balance_lamports)
+
+# Track signer with lowest balance
+min_over_time(signer_balance_lamports[1h])
+
+# Count number of healthy signers (> 0.01 SOL)
+count(signer_balance_lamports > 10000000)
+
+# Average balance across all signers
+avg(signer_balance_lamports) / 1000000000
+```
+
+## Lưu ý bảo mật
+
+Endpoint `/metrics` mặc định là công khai. Trong môi trường production, hãy cân nhắc:
+
+- Đặt endpoint này phía sau tường lửa
+- Dùng một cổng số liệu riêng
+- Thêm xác thực thông qua reverse proxy
+
+## Cách thu thập số liệu hoạt động
+
+1. **Lớp HTTP Middleware** - Chặn tất cả yêu cầu và thu thập:
+   - Số lượng yêu cầu theo phương thức JSON-RPC và trạng thái
+   - Thời lượng yêu cầu theo phương thức
+
+2. **Endpoint số liệu** - Endpoint `/metrics` được cung cấp tự động khi tính năng
+   được bật
+   - Được xử lý bởi `MetricsHandlerLayer`
+   - Trả về số liệu theo định dạng Prometheus
+
+3. **Prometheus Scraping** - Được cấu hình để thu thập số liệu từ Kora mỗi 60 giây (xem
+   [`crates/lib/src/metrics/prometheus.yml`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/metrics/prometheus.yml))

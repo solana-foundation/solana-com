@@ -1,0 +1,154 @@
+---
+title: 发行受准入控制的代币
+sidebarTitle: "概览"
+description:
+  构建一个账户默认冻结的 Token-2022 铸币账户，通过链上许可名单限制可持有该代币的地址，并执行发行方日常运营所需的各项管控。
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/design/choosing-controls
+related:
+  - /developers/docs/tokenization/tutorials/issuing/create-the-mint
+  - /developers/docs/tokens/extensions
+  - /developers/cookbook/tokens/create-mint-with-extensions
+"og:title": Issue a Gated Token-2022 Mint on Solana
+"twitter:title": Issue a Gated Token-2022 Mint on Solana
+---
+
+import Common from "/snippets/examples/paths/assets/gated-token/common.mdx";
+import Gate from "/snippets/examples/paths/assets/gated-token/gate.mdx";
+
+本教程分三步构建一个代币。最终得到的是一个 Token-2022 铸币账户：其账户默认处于冻结状态，持有者受链上许可名单限制，而暂停、强制转移、销毁和元数据权限则分别由不同的密钥掌管。该铸币账户背后的设计决策详见[如何选择代币控制方式](/developers/docs/tokenization/design/choosing-controls)。
+
+<Columns cols={2}>
+  <Card title="1. 创建铸币账户" href="/developers/docs/tokenization/tutorials/issuing/create-the-mint">
+    创建一个具备元数据、暂停、永久委托、受权限控制的销毁、链上许可名单以及默认冻结账户的铸币账户，并将各项运营权限分配给不同的密钥。
+  </Card>
+  <Card title="2. 控制持有者准入" href="/developers/docs/tokenization/tutorials/issuing/gate-the-holders">
+    将一个地址加入许可名单，观察其账户解冻，并确认不在名单上的地址无法持有该代币。
+  </Card>
+  <Card title="3. 运营代币" href="/developers/docs/tokenization/tutorials/issuing/operate-the-token">
+    冻结单个账户、暂停代币、强制转移、在有持有者参与和无持有者参与的情况下销毁代币，以及下线一个钱包。
+  </Card>
+</Columns>
+
+每个步骤都是一个简短的脚本，从 `~/.config/solana` 读取密钥文件，并从环境变量读取铸币账户的地址，因此你需要在终端中依次运行这些脚本。这些页面上的每个代码块都经过测试。大多数步骤会展示全部四种实现；如果某个步骤只展示了其中部分实现，页面会特别说明。代码下方的输出是该脚本在本地测试网络（[Surfpool](/developers/docs/tools/surfpool)）上打印的内容。
+
+## 开始之前
+
+你需要使用 [Solana CLI](/developers/docs/quickstart) 来处理密钥文件和转账；同时，TypeScript 实现需要 Node.js 20.18 或更高版本，Rust 实现则需要 Rust 工具链。
+
+### 1. 创建项目
+
+<Tabs>
+  <Tab title="Mosaic SDK">
+    这些脚本使用顶层 `await`，因此项目必须是 ES 模块项目。Mosaic SDK 及其使用的 Token ACL 客户端声明依赖 `@solana/kit` 6 和较旧的 Token-2022 客户端；`overrides` 会让项目只使用一份 Kit 8 及其 `@solana/sysvars`，并为 Token ACL 客户端提供针对 Kit 8 构建的 Token-2022 客户端。
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/sysvars]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=^0.19.0'
+    npm install @solana/kit@8 @solana/mosaic-sdk@0.2.0
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Kit">
+    这些脚本使用顶层 `await`，因此项目必须是 ES 模块项目。Token ACL 客户端声明依赖 `@solana/kit` 6 和较旧的 `@solana-program/token-2022`；`overrides` 会让项目对两者各只使用一份。
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=$@solana-program/token-2022'
+    npm install @solana/kit@8 @solana-program/system@0.15 \
+      @solana-program/token-2022@0.19 @solana/token-acl-sdk @solana/token-acl-gate-sdk
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Web3.js v3">
+    这些脚本使用顶层 `await`，因此项目必须是 ES 模块项目。Token ACL 客户端声明依赖 `@solana/kit` 6 和较旧的 `@solana-program/token-2022`；`overrides` 会让项目使用 web3.js v3 所用的那一份 Kit，并只使用一份 Token-2022 客户端。
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=$@solana-program/token-2022'
+    npm install @solana/web3.js @solana/kit@8 @solana-program/system@0.15 \
+      @solana-program/token-2022@0.19 @solana/token-acl-sdk @solana/token-acl-gate-sdk
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Rust">
+    已发布的 Token ACL 及其准入程序（gate program）的 Rust 客户端固定依赖 `spl-token-2022-interface` 2.x，该版本早于此铸币账户所用的 Permissioned Burn（受权限控制的销毁）扩展，因此该 crate 需要自行构建这些指令（见下文的 `src/acl.rs`）。
+
+    ```bash Terminal
+    cargo new --lib gated-token && cd gated-token && mkdir src/bin
+    cargo add anyhow tokio --features tokio/full
+    cargo add solana-client@=4.2.2 solana-sdk@4 solana-commitment-config@3 \
+      solana-system-interface@3 solana-account-decoder-client-types@4 \
+      spl-token-2022-interface@3 spl-token-metadata-interface@1
+    ```
+
+    每个步骤都是 `src/bin` 中的一个二进制程序，使用 `cargo run --release --bin <step> -- <arguments>` 运行。
+  </Tab>
+</Tabs>
+
+<Warning>
+Mosaic SDK 和 Token ACL 客户端都还处于 1.0 之前的版本，次要版本更新就可能改变其 API。这些教程是基于 `@solana/mosaic-sdk` 0.2.0、`@solana/token-acl-sdk` 0.4.0 和 `@solana/token-acl-gate-sdk` 0.3.1 测试的。在任何依赖它们的项目中，请固定这些版本，并在升级前查看 [Mosaic](https://github.com/solana-foundation/mosaic) 和 [Token ACL](https://github.com/solana-foundation/token-acl) 代码仓库。
+</Warning>
+
+### 2. 生成发行方的密钥
+
+费用支付账户 `tokenization-demo.json` 负责创建铸币账户并持有铸币权限。现在请一并创建四个运营密钥；下一页会说明每个密钥分别控制什么。
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/tokenization-demo.json
+mkdir -p ~/.config/solana/demo-authorities
+for role in metadata pause delegate burn; do
+  solana-keygen new --no-bip39-passphrase --silent \
+    --outfile ~/.config/solana/demo-authorities/$role.json
+done
+```
+
+### 3. 选择网络
+
+脚本从两个环境变量中读取网络配置；如果未设置，则使用 devnet。
+
+- **本地：** 安装 [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)（1.6 或更高版本）并运行 `surfpool start`。在运行脚本的终端中设置这两个变量：
+
+  ```bash Terminal
+  export RPC_URL=http://127.0.0.1:8899 RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+  ```
+
+- **Devnet：** 两个变量都不设置。
+
+然后为费用支付账户充值。
+
+- **本地：** 从 Surfpool 空投 SOL：
+
+  ```bash Terminal
+  solana airdrop 2 $(solana-keygen pubkey ~/.config/solana/tokenization-demo.json) \
+    --url $RPC_URL
+  ```
+
+- **Devnet：** 公共 devnet RPC 已不再提供空投服务。请使用 `solana-keygen pubkey ~/.config/solana/tokenization-demo.json` 打印费用支付账户的地址，并从 [Solana Faucet](https://faucet.solana.com/) 为其申请 devnet SOL。
+
+### 4. 添加共享的辅助代码
+
+将其保存为 `common.ts`（Rust 中为 `src/lib.rs`）。每个脚本都会导入它：它负责创建连接、加载密钥文件、读取 `$MINT` 和 `$LIST`，以及发送交易。当交易被拒绝时，它会打印出失败程序的错误信息，并以非零退出码退出。
+
+<Common />
+
+Kit、Web3.js v3 和 Rust 的实现需要自行构建 Token ACL 指令，因此还需要再添加一个文件：将其保存为 `gate.ts`（Rust 中为 `src/acl.rs`）。该铸币账户下的新账户默认处于冻结状态，而 `openThroughGate`（Rust 中为 `open_through_gate`）会返回用于创建持有者账户并通过准入程序将其解冻的指令。解冻无需权限：任何人都可以发送，而准入程序只会对许可名单上的钱包予以批准。Mosaic SDK 在其交易构建器内部完成同样的操作。
+
+<Gate />
+
+<Note>
+Mosaic 还发布了一个 CLI，即 `@solana/mosaic-cli`。在 0.2.0 版本（2026 年 10 月）中，它的写入类命令不会发送交易，因此这些教程使用的是 SDK。
+</Note>
+
+## 后续步骤
+
+- [创建铸币账户](/developers/docs/tokenization/tutorials/issuing/create-the-mint)：一个将各项运营权限分配给不同密钥的 Token-2022 铸币账户

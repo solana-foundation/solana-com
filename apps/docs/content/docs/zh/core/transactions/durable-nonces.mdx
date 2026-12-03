@@ -1,0 +1,80 @@
+---
+title: 持久 Nonce
+sidebarTitle: "持久 Nonce"
+description:
+  介绍持久 nonce 在 Solana 上如何用于离线签名和延迟提交交易,包括 nonce 的生命周期、检测、验证和失败行为。
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **摘要**
+
+  持久 nonce 交易使用存储的 nonce 值替代最近的区块哈希,从而取消交易 150 个 slot 的过期窗口。这使得离线签名和延迟提交成为可能。
+</Info>
+
+<Warning>
+  持久 nonce 可能会在未来版本中被弃用。详情请参阅 [SIMD
+  讨论](https://github.com/solana-foundation/solana-improvement-documents/discussions/415)。
+</Warning>
+
+## 持久 Nonce
+
+持久 nonce 交易使用存储的 nonce 值替代最近的区块哈希,从而取消 150 个 slot 的过期窗口。这使得离线签名和延迟提交成为可能。
+
+### Nonce 交易的工作原理
+
+nonce 账户是由 System Program 拥有的账户,存储一个 `State::Initialized` 值,其中包含三个字段:**authority** pubkey(可推进 nonce 的账户)、**durable nonce** 值(由最近区块哈希派生的哈希)以及 **lamports per signature**(上次推进 nonce 时的每签名费率,单位为 lamports)。
+
+使用持久 nonce 的步骤:
+
+1. 使用 `CreateAccount` + `InitializeNonceAccount` 创建并初始化 nonce 账户
+2. 构建交易,将 `AdvanceNonceAccount` 作为**第一条指令**,并将 nonce 值作为 `recent_blockhash`
+3. 对交易签名(由于 nonce 不会过期,可以离线完成)
+4. 准备就绪后提交
+
+### 创建并使用 nonce 账户
+
+此示例创建一个 nonce 账户,读取其中存储的 nonce,并使用该 nonce 发送一笔 SOL 转账。示例使用本地 validator,因此付款方账户可以自动获得资金。
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce` 会将存储的 nonce 设置为交易的有效期,并在最前面添加所需的 `AdvanceNonceAccount` 指令。请在应用持久 nonce 有效期之后再添加交易的其他指令,以确保推进指令始终位于第一位。
+
+该交易处理完成后,nonce 账户会包含一个新的值。在构建下一笔交易之前,请重新获取该账户;使用旧 nonce 签名的交易无法再次提交。
+
+### Nonce 检测
+
+运行时通过检查第一条指令(索引
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0)是否为对 System Program 的 `AdvanceNonceAccount`
+指令调用,来检测 nonce 交易。nonce 账户必须是该指令的第一个账户,并且必须可写。请参阅
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121)。
+
+### Nonce 验证流程
+
+当交易的 `recent_blockhash` 在 `BlockhashQueue` 中找不到时,validator 会通过
+[`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180)
+检查它是否为有效的 nonce 交易:
+
+1. nonce 中存储的 `durable_nonce` 必须不同于下一个持久 nonce(由当前区块哈希派生)。这可确保该 nonce 尚未在此区块中被使用
+2. 必须能够加载 nonce 账户,并且其内容必须能解析为 `State::Initialized`
+3. 存储的 `durable_nonce` 必须与交易的 `recent_blockhash` 一致
+
+nonce authority 的签名检查会在稍后执行
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729))。
+
+如果所有检查均通过,nonce 会在执行开始前推进到下一个持久 nonce 值。若执行失败,已推进的 nonce 以及已扣除费用的手续费支付方状态仍会被提交(在收取费用的同时防止重放)。
+
+### Nonce 失败行为
+
+如果 nonce 交易**验证失败**(nonce 已被使用、authority 未签名、找不到账户),整笔交易将被丢弃,不会收取费用,也不会产生状态变更。
+
+如果 nonce 交易**通过验证但执行失败**(某条指令返回错误),nonce 仍会被推进,费用仍会被收取。这样既能防止该交易被重放,又能确保 validator 获得补偿。

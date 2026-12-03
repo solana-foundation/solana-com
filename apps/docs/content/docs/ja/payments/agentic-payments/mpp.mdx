@@ -1,0 +1,182 @@
+---
+title: Solana上のMachine Payments Protocol
+description:
+  Machine Payments Protocolのチャレンジ、クレデンシャル、レシートを使って、Solana上で1回限りのチャージや従量制の支払いセッションを実現します。
+"og:title": MPP Agentic Payments on Solana
+"twitter:title": MPP Agentic Payments on Solana
+---
+
+[Machine Payments Protocol(MPP)](https://mpp.dev/)は、HTTP認証のセマンティクスを支払いに適用します。サーバーは未払いのリクエストに対してチャレンジを返し、クライアントは支払いクレデンシャルを返送し、サーバーは支払いを受理した後にレシートを返します。
+
+MPPは3つの関心事を分離しています。
+
+- **インテント**は、1回限りの`charge`や従量制の`session`など、商取引上のやり取りを表します。
+- **支払いメソッド**は、価値の移動方法を表します。Solanaメソッドは、チャージにおいてネイティブのSOLとSPLトークンをサポートします。
+- HTTP**トランスポート**は、チャレンジ、クレデンシャル、レシート、エラーを運びます。
+
+MPPは一連のInternet-Draftとして公開されています。[最新の仕様](https://paymentauth.org/)を正式な情報源として扱い、ドラフトが作業中である間は詳細が変更される可能性があることをご承知おきください。
+
+## HTTPのやり取り
+
+MPPは、プロトコル固有の支払いヘッダーではなく、標準のHTTP認証フィールドを使用します。
+
+| メッセージ                 | HTTPでの表現                                         |
+| ----------------------- | ----------------------------------------------------------- |
+| 支払いチャレンジ       | `WWW-Authenticate: Payment ...`を付けた`402 Payment Required` |
+| 支払いクレデンシャル      | `Authorization: Payment ...`を付けて再送したリクエスト           |
+| 成功レシート      | `Payment-Receipt: ...`を含むリソースレスポンス               |
+| 無効な支払い詳細 | `application/problem+json`を使用するProblem Detailsボディ       |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: GET /report
+    Server-->>Client: 402 with WWW-Authenticate: Payment
+    Note over Client: Validate terms and authorize payment
+    Client->>Server: GET /report with Authorization: Payment
+    Server->>Server: Verify challenge binding and transaction
+    Server->>Solana: Broadcast signed transfer
+    Solana-->>Server: Confirmed transaction
+    Server-->>Client: 200 with the report and Payment-Receipt
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="e6a69dfe09ef">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef.svg" alt="MPP Charge Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm.svg" alt="MPP Charge Flow" />
+</div>
+
+<p className="sol-caption">MPPチャージフロー</p>
+
+チャレンジには、サーバーが生成したID、レルム、メソッド、インテント、エンコードされた支払いリクエスト、有効期限が含まれます。クレデンシャルはチャレンジをそのまま返し、メソッド固有の支払い証明を追加します。サーバーは両方を検証する必要があります。別のチャレンジに属する有効な送金で、リソースのロックを解除してはなりません。
+
+## Solanaでの1回限りのチャージ
+
+Solanaの`charge`インテントは、2種類のクレデンシャルをサポートします。
+
+- **プルモード**は署名済みトランザクションを使用します。クライアントが送金に署名し、そのトランザクションをサーバーに送信します。サーバーは検証を行い、必要に応じてfee payerの署名を追加し、ブロードキャストと承認確認を行ったうえで、レシートにトランザクション署名を含めて返します。
+- **プッシュモード**はトランザクション署名を使用します。クライアントが先にブロードキャストし、承認済みの署名をサーバーに送信します。サーバーはトランザクションを取得して検証したうえで、リソースを返します。
+
+プルモードでは、サーバーによる手数料のスポンサーとサーバー側のリトライロジックが可能になります。プッシュモードは、ウォレットがクライアント自身によるトランザクション送信を必要とする場合に便利ですが、サーバーによる手数料のスポンサーは利用できません。
+
+規範となるフィールドと検証ルールについては、[Solana charge仕様](https://paymentauth.org/draft-solana-charge-00.html)を参照してください。
+
+## Express APIにMPPチャージを追加する
+
+Solana Pay Kitは、MPPとx402に対応した最新のTypeScript統合を提供します。プロジェクトを作成し、Expressとともにインストールしてください。`"type": "module"`を指定すると、サーバーでトップレベルの`await`を使用できます。
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/pay-kit @solana/kit@^6.9.0 express
+npm install --save-dev @types/express tsx
+```
+
+この最小の例では、ホスト型のSurfpoolサンドボックスと、パッケージの公開デモ用受取人を使用します。ローカル開発専用です。
+
+```ts server.ts
+import express from "express";
+import { createPayKit, usd } from "@solana/pay-kit";
+
+const pay = await createPayKit({
+  accept: ["mpp"],
+  rpcUrl: "https://402.surfnet.dev:8899"
+});
+
+const app = express();
+
+app.get("/report", pay.express(usd("0.01")), (_req, res) => {
+  res.json({ report: "Paid report" });
+});
+
+app.listen(4567, () => {
+  console.log("Paid API listening on http://127.0.0.1:4567");
+});
+```
+
+以下の支払い対応リクエストでは、`pay`コマンドラインクライアントを使用します。macOSでは`brew install pay`でインストールするか、LinuxおよびWindowsでは[最新の`pay`リリース](https://github.com/solana-foundation/pay/releases/latest)からバイナリをダウンロードしてください。インストールを省略するには、`pay`を`npx @solana/pay`に置き換えます。インストール方法については[Pay.sh](/developers/docs/payments/pay-sh)を参照してください。
+
+サーバーを起動し、未払いのリクエストと支払い対応リクエストを比較します。
+
+```bash
+npx tsx server.ts
+curl -i http://127.0.0.1:4567/report
+pay --sandbox curl http://127.0.0.1:4567/report
+```
+
+ルートハンドラーは、ミドルウェアが支払いを受理した後にのみ実行されます。
+
+<Warning>
+  **既知の問題:サンドボックスでの支払いが失敗する**
+
+  2026年11月時点では、未払いのリクエストは想定どおり`402`チャレンジを返しますが、支払い済みのリクエストは`Server returned 402 again after payment`で終了します。`@solana/pay-kit`がホスト型サンドボックスで支払いを決済する際、サーバーログに`Transaction simulation failed: Blockhash not found`と表示されます。このページのコードが原因ではありません。修正については[Solana Pay Kit](https://github.com/solana-foundation/pay-kit/issues)をフォローしてください。それまでの間、MPPの支払いをローカルで完了するには、MPPチャレンジを発行する[Pay.shゲートウェイ](/developers/docs/payments/pay-sh#gate-an-api)を実行してください。
+</Warning>
+
+<Warning>
+  **本番環境ではサンドボックスの既定値をすべて置き換えてください**
+
+  明示的なネットワーク、加盟店の受取人、専用RPC、安定したチャレンジバインド用シークレット、本番用署名者、永続的なリプレイストアを設定してください。実際の支払いをパッケージのデモ用署名者に送ってはいけません。
+</Warning>
+
+## 従量制セッション
+
+クライアントが関連する少額の支払いを何度も行う場合は、Solana MPPの`session`を使用します。セッションは上限デポジット付きのオンチェーン支払いチャネルを開き、利用量の増加に応じて累積の署名付きバウチャーを使用します。サーバーはバウチャーをオフチェーンで検証し、受理した最大額を後で決済できます。
+
+トークン従量制の推論、バイト従量制のダウンロード、ライブデータ、繰り返されるツール呼び出しなどに便利です。イベントごとに個別のオンチェーン支払いを送るのとは異なります。
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: Request with session support
+    Server-->>Client: 402 with a capped session challenge
+    Client->>Solana: Open channel and deposit maximum
+    Solana-->>Server: Channel confirmed
+    loop Metered usage
+        Client->>Server: Request with a larger signed voucher
+        Server-->>Client: Resource and receipt
+    end
+    Server->>Solana: Settle highest accepted voucher
+    Solana-->>Client: Return unused deposit when closed
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d3a3a38bc38c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c.svg" alt="MPP Session Lifecycle" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm.svg" alt="MPP Session Lifecycle" />
+</div>
+
+<p className="sol-caption">MPPセッションのライフサイクル</p>
+
+セッションは、**セッション支払い**、**支払いチャネル**、または**上限付き反復承認**と呼んでください。サービスと支払いコントラクトが実際に利用量のストリームを従量計測している場合にのみ、ストリーミング支払いと呼びます。
+
+## 本番環境での検証
+
+Solanaのチャージごとに、サーバーは少なくとも次を検証する必要があります。
+
+- チャレンジが正規のものであり、有効期限内で、このリクエストに紐づけられ、このレルム向けであること。
+- トランザクションが、想定されるネットワーク、アセットまたはmint、受取人、金額、token programを使用していること。
+- fee payerやassociated token accountのinstructionsが明示的に許可されており、サーバー署名者の資金を流出させられないこと。
+- トランザクションが、必要なコミットメントレベルで成功していること。
+- トランザクション署名がまだ使用済みになっていないこと。
+- リプレイチェックと消費操作が、すべてのサーバーインスタンスにわたってアトミックであること。
+
+セッションでは、チャネル状態、受理した累積額、決済ウォーターマークも共有ストアに永続化してください。サーバーが利用できなくなった場合に、クライアントが未使用の資金を回収する方法を文書化してください。
+
+## 関連リソース
+
+- [MPP仕様](https://paymentauth.org/)
+- [MPPプロトコルドキュメント](https://mpp.dev/protocol)
+- [Solana Pay Kit](https://github.com/solana-foundation/pay-kit)
+- [エージェント型決済の概要](/developers/docs/payments/agentic-payments)
+- [本番環境への準備状況](/developers/docs/tools/security#verify-addresses)

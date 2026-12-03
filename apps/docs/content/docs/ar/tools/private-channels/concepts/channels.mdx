@@ -1,0 +1,173 @@
+---
+title: دورة حياة القناة
+description:
+  كيف تعمل قنوات الدفع الخاصة، ومن هم المشاركون فيها، ومتى تستخدمها
+---
+
+<Info>
+  توثّق هذه الصفحة تصميم Sparse Merkle Tree في solana-private-channels
+  عند الـ commit رقم `c9e2240`، وهو مصدر البرنامج المنشور على devnet (راجع
+  [التثبيت](/developers/docs/tools/private-channels/quickstart/installation)).
+  منذ الـ commit رقم `46a8e24` (2026-09-09)، يستخدم الفرع الرئيسي `main` في المستودع الأصلي
+  بدلاً من ذلك bitmap للسحب على السلسلة (onchain)، ولا تتضمّن العملاء المولَّدة من `main`
+  معاملات SMT ولا `ResetSmtRoot`.
+</Info>
+
+## ما هي القناة الخاصة؟
+
+القناة الخاصة هي شبكة دفع خارج السلسلة (offchain) مرتبطة بسولانا. يودع المستخدمون رموز SPL في برنامج ضمان (escrow) على السلسلة، ثم يجرون معاملاتهم خارج السلسلة عبر بوابة (gateway) بسرعة عالية ودون أي تكلفة لكل عملية تحويل. وتتم التسوية على شبكة Mainnet الخاصة بسولانا عبر إثبات Sparse Merkle Tree، مما يضمن إمكانية استرداد الأموال دائماً واستحالة الإنفاق المزدوج.
+
+على عكس تدفق الدفع الأصلي في سولانا، لا تظهر التحويلات داخل القناة على السلسلة إلا عندما يسحب المستخدم أمواله. تشغّل شبكة القناة مسار معاملات خاصاً بها (dedup -> sig verify -> sequencer -> executor -> settler) يعالج المعاملات بشكل مستقل عن زمن الكتلة في سولانا.
+
+## المشاركون
+
+### مسؤول النسخة (Instance Admin)
+
+ينشر المسؤول الحساب `Instance` PDA عبر `CreateInstance` ويتحكم في رموز SPL المقبولة (`AllowMint` / `BlockMint`). ويقوم المسؤول بتعيين المشغّلين وإلغاء صلاحياتهم عبر `AddOperator` / `RemoveOperator`، ويمكنه نقل صلاحيات المسؤول عبر `SetNewAdmin`. يوجد مسؤول واحد لكل نسخة. ونقل صلاحيات المسؤول لا رجعة فيه في خطوة واحدة: إذ لا يستطيع المسؤول الحالي استعادة الدور دون تعاون المسؤول الجديد.
+
+### المشغّلون
+
+يعيّن المسؤول المشغّلين. يمتلك المشغّلون حساب `Operator` PDA، وهم الحسابات الوحيدة المسموح لها باستدعاء `ReleaseFunds` (لتسوية عمليات السحب على Mainnet) و`ResetSmtRoot` (لتدوير Sparse Merkle Tree). يتجاوز المشغّلون جميع فحوصات الملكية في البوابة ويملكون صلاحية الوصول إلى جميع طرق JSON-RPC بما في ذلك `getBlock` و`getTransaction` و`simulateTransaction`. دور JWT: `"operator"`. يجب تعيين المشغّلين مباشرةً في قاعدة البيانات؛ ولا توجد ترقية ذاتية للصلاحيات. راجع
+[دليل المشغّلين](/developers/docs/tools/private-channels/operators) لمعرفة تفاصيل النشر
+والإعداد.
+
+### المستخدمون
+
+يسجّل المستخدمون أنفسهم عبر خدمة المصادقة (Auth Service). دور JWT: `"user"`. يمكن للمستخدمين استدعاء
+`Deposit` مباشرةً على برنامج الضمان (Escrow Program) وبدء عمليات السحب عبر التعليمة
+`WithdrawFunds` على جانب القناة في برنامج السحب (Withdraw Program). ويقتصر الوصول إلى البوابة
+على محافظهم الموثّقة؛ ولا يمكنهم استدعاء `getBlock` أو
+`getTransaction` أو `simulateTransaction`.
+
+## دورة حياة القناة
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant Alice
+    participant Mainnet as Solana Mainnet
+    participant Channel as Private Channel Network
+
+    Note over Admin,Channel: SETUP (one time)
+    Admin->>Mainnet: CreateInstance
+    Admin->>Mainnet: AllowMint
+    Admin->>Mainnet: AddOperator
+
+    Note over Alice,Channel: DEPOSIT
+    Alice->>Mainnet: Deposit (tokens to escrow ATA)
+    Note over Channel: Indexer detects deposit event,<br/>credits Alice's channel balance
+
+    Note over Alice,Channel: OFFCHAIN TRANSFERS
+    Alice->>Channel: SPL token transfer (via gateway)
+    Channel-->>Alice: Confirmed (~100 ms, no Mainnet fee)
+
+    Note over Alice,Mainnet: WITHDRAWAL
+    Alice->>Channel: WithdrawFunds (burns channel balance)
+    Note over Channel: Indexer detects burn (~1 s),<br/>operator submits ReleaseFunds
+    Channel->>Mainnet: ReleaseFunds (with SMT exclusion proof)
+    Mainnet-->>Alice: Tokens released to Mainnet wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="769e8bf99c19">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm.svg" alt="Channel Lifecycle diagram" />
+</div>
+
+1. **إنشاء النسخة** - يستدعي المسؤول `CreateInstance`، فيُنشئ الحساب `Instance`
+   PDA ويضبط الرموز المسموح بها.
+2. **الإيداع** - يودع المستخدمون رموز SPL في حساب الضمان عبر التعليمة `Deposit`.
+   تنتقل الرموز إلى associated token account الخاص بالنسخة.
+3. **التحويلات خارج السلسلة** - يرسل المستخدمون التحويلات عبر البوابة. تُرتَّب
+   التحويلات وتُنفَّذ على شبكة القناة دون المرور بـ Mainnet.
+4. **بدء السحب** - يستدعي المستخدم `WithdrawFunds` على برنامج السحب
+   (Withdraw Program) من جانب القناة لحرق رصيده والإشارة إلى عملية سحب.
+5. **التسوية على Mainnet** - يقدّم المشغّل إثبات استبعاد SMT صالحاً ويستدعي
+   `ReleaseFunds` على برنامج الضمان (Mainnet)، فتُحرَّر الرموز إلى
+   محفظة المستخدم.
+6. **تدوير الشجرة** - عندما تقترب SMT من سعتها القصوى (65,536 ورقة)،
+   يستدعي المشغّل `ResetSmtRoot` لتدوير الشجرة وبدء epoch جديد.
+
+### التحويل
+
+```mermaid
+sequenceDiagram
+    participant Alice
+    participant Bob
+    participant GW as Gateway
+    participant Pipeline as Write Node Pipeline
+    participant DB as Channel State
+
+    Alice->>GW: SPL token transfer to Bob
+    GW->>Pipeline: Route to write node
+
+    Note over Pipeline: 1. Dedup - reject duplicates and replays<br/>2. SigVerify - validate signatures<br/>3. Sequencer - order into conflict-free batch<br/>4. Executor - apply to offchain account state<br/>5. Settler - commit to database, update blockhash
+
+    Pipeline->>DB: Commit updated balances
+    GW-->>Alice: Confirmed (offchain, not recorded on Mainnet)
+    Note over Bob: Balance updated in channel state
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9be46cc54c85">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85.svg" alt="Transfer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm.svg" alt="Transfer diagram" />
+</div>
+
+### السحب
+
+```mermaid
+sequenceDiagram
+    participant Bob
+    participant Channel as Private Channel Network
+    participant Indexer as indexer-private-channel
+    participant Operator as operator-private-channel
+    participant Mainnet as Solana Mainnet
+
+    Bob->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>Bob: Burn confirmed offchain
+
+    Note over Indexer: Polls gateway every 1 s
+    Indexer->>Channel: Detect burn event
+    Indexer->>Indexer: Write pending withdrawal to database
+
+    Operator->>Indexer: Pick up pending record
+    Operator->>Mainnet: ReleaseFunds (SMT exclusion proof)
+    Mainnet-->>Bob: Tokens transferred to Mainnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="fbdcc12b1f66">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66.svg" alt="Withdrawal diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm.svg" alt="Withdrawal diagram" />
+</div>
+
+## متى تستخدم القنوات الخاصة
+
+استخدم القنوات الخاصة عندما يحتاج تطبيقك إلى:
+
+- **إنتاجية خارج السلسلة** - عندما يتسبب حجم تحويلاتك في إشباع TPS الخاصة بسولانا
+  أو عندما تحتاج إلى تأكيد في أقل من ثانية
+- **الخصوصية** - عندما يجب ألا تظهر هويات الأطراف المقابلة ومبالغ التحويل
+  على السلسلة
+- **انعدام رسوم التحويل** - عندما تُجرى تحويلات متكررة تكون فيها تكلفة SOL
+  لكل معاملة باهظة
+
+استخدم تحويلات SPL الأصلية بدلاً من ذلك عندما:
+
+- تحتاج إلى **قابلية التركيب على السلسلة** (DeFi، المبادلات، الإقراض؛ إذ يجب أن تتمكن
+  البرامج الأخرى من رصد التحويل أو التصرف بناءً عليه)
+- تكون **التسوية بتحويل واحد** كافية ولا تمثّل الخصوصية مصدر قلق
+- لا تتوفر **بنية البوابة التحتية** أو يتعذّر تشغيلها عملياً

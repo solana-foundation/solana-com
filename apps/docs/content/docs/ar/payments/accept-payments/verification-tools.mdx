@@ -1,0 +1,247 @@
+---
+title: أدوات التحقق
+sidebarTitle: "أدوات التحقق"
+description:
+  تحقّق من مدفوعات العملات المستقرة الواردة وطابقها مع طلباتك.
+---
+
+تصل الرموز إلى محفظتك لحظة تأكيد المعاملة، ولا يتطلب الأمر أي إجراء من المستلم. تقوم سولانا بزيادة رصيد token account الخاص بالمستلم وخفض رصيد المرسل بشكل ذري. في هذا الدليل نستعرض بعض الأدوات المفيدة لفهم رصيد token account الخاص بك ومراقبة المدفوعات الواردة.
+
+## الاستعلام عن رصيد الرمز
+
+تحقّق من رصيد عملتك المستقرة باستخدام طريقة RPC ‏[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance):
+
+```typescript
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const USDC_MINT = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+async function getBalance(walletAddress: Address) {
+  // Derive the token account address
+  const [ata] = await findAssociatedTokenPda({
+    mint: USDC_MINT,
+    owner: walletAddress,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS
+  });
+
+  // Query balance via RPC
+  const { value } = await rpc.getTokenAccountBalance(ata).send();
+
+  return {
+    raw: BigInt(value.amount), // "1000000" -> 1000000n
+    formatted: value.uiAmountString, // "1.00"
+    decimals: value.decimals // 6
+  };
+}
+```
+
+## مراقبة التحويلات الواردة
+
+اشترك في token account الخاص بك لتلقي إشعارات الدفع في الوقت الفعلي باستخدام طريقة RPC ‏`accountNotifications`:
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const rpcSubscriptions = createSolanaRpcSubscriptions(
+  "wss://api.mainnet.solana.com"
+);
+
+async function watchPayments(
+  tokenAccountAddress: Address,
+  onPayment: (amount: bigint) => void
+) {
+  const abortController = new AbortController();
+
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
+  const subscription = await rpcSubscriptions
+    .accountNotifications(tokenAccountAddress, {
+      commitment: "confirmed",
+      encoding: "base64"
+    })
+    .subscribe({ abortSignal: abortController.signal });
+
+  for await (const notification of subscription) {
+    const [data] = notification.value.data;
+    const dataBytes = getBase64Codec().encode(data);
+    const token = getTokenCodec().decode(dataBytes);
+    if (token.amount > previousBalance) {
+      const received = token.amount - previousBalance;
+      onPayment(received);
+    }
+    previousBalance = token.amount;
+  }
+  abortController.abort();
+}
+```
+
+لاحظ هنا أننا نستخدم اشتراكات RPC واتصال websocket بشبكة سولانا.
+
+يحتوي كل إشعار على سلسلة نصية مشفّرة بصيغة base64 تمثّل بيانات token account. وبما أننا نعلم أن الحساب الذي نراقبه هو token account، يمكننا فك ترميز البيانات باستخدام الدالة `getTokenCodec` من حزمة `@solana-program/token`.
+
+تقرأ الدالة الرصيد الحالي قبل الاشتراك، لذا فإن كل دفعة تمثّل الفرق عن الرصيد السابق، وليست الرصيد الكامل للحساب. يخبرك تغيّر الرصيد بأن أموالًا قد وصلت، ولا يخبرك بمن أرسلها ولا بالطلب الذي تسدّده، وقد يصل تحويلان متقاربان زمنيًا على هيئة تغيير واحد. لمطابقة كل دفعة مع طلبها، اقرأ معاملتها كما هو موضح في [تحليل سجل المعاملات](#parsing-transaction-history) أدناه.
+
+لاحظ أنه في تطبيقات الإنتاج ينبغي أن تفكّر في حل بثّ أكثر متانة. ومن الخيارات المتاحة:
+
+- [Alchemy](https://docs.alchemy.com/reference/subscription-api)
+- [Triton](https://docs.triton.one/chains/solana/streaming)
+- [Helius](https://www.helius.dev/docs/data-streaming)
+- [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
+
+## تحليل سجل المعاملات
+
+توفّر سولانا طرق RPC تتيح لك جلب سجل معاملات حساب ما ([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)) والحصول على تفاصيل معاملة معيّنة ([`getTransaction`](/developers/docs/rpc/http/gettransaction)). ولتحليل سجل المعاملات، نجلب أحدث التوقيعات الخاصة بـ token account لدينا، ثم نسترجع أرصدة الرموز قبل كل معاملة وبعدها. وبمقارنة رصيد ATA الخاص بنا قبل كل معاملة وبعدها، يمكننا تحديد مبلغ الدفعة واتجاهها (واردة أم صادرة).
+
+```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
+async function getRecentPayments(
+  tokenAccountAddress: Address,
+  limit = 100
+): Promise<Payment[]> {
+  const signatures = await rpc
+    .getSignaturesForAddress(tokenAccountAddress, { limit })
+    .send();
+  const payments: Payment[] = [];
+
+  for (const sig of signatures) {
+    const tx = await rpc
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
+      .send();
+
+    if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
+
+    // Find our ATA's index in the transaction
+    const accountKeys = tx.transaction.message.accountKeys;
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
+    if (ataIndex === -1) continue;
+
+    // Compare pre/post balances for our ATA
+    const pre = tx.meta.preTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+    const post = tx.meta.postTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+
+    const preAmount = BigInt(pre?.uiTokenAmount.amount ?? "0");
+    const postAmount = BigInt(post?.uiTokenAmount.amount ?? "0");
+    const diff = postAmount - preAmount;
+
+    if (diff !== 0n) {
+      payments.push({
+        signature: sig.signature,
+        timestamp: tx.blockTime,
+        amount: diff > 0n ? diff : -diff,
+        type: diff > 0n ? "incoming" : "outgoing"
+      });
+    }
+  }
+
+  return payments;
+}
+```
+
+لتحديد الطرف المقابل، يمكنك فحص أرصدة الرموز في المعاملة بحثًا عن حساب آخر تغيّر رصيده في الاتجاه المعاكس؛ فإذا كنت قد استلمت أموالًا، فابحث عن حساب انخفض رصيده بالمبلغ نفسه.
+
+ولأن تحويلات رموز SPL قد لا تقتصر على المدفوعات بين المستخدمين، فقد ينتج عن هذا النهج بعض المعاملات التي ليست مدفوعات. ومن البدائل الجيدة هنا استخدام Memos.
+
+### قيود تحليل الأرصدة قبل/بعد المعاملة
+
+يعمل النهج أعلاه بشكل جيد مع تدفقات الدفع البسيطة. لكن الشركات التي تعالج المدفوعات على نطاق واسع تحتاج غالبًا إلى بيانات أكثر تفصيلًا وفي الوقت الفعلي:
+
+- **تفصيل لكل تعليمة:** قد تحتوي المعاملة الواحدة على عدة تحويلات. أما الأرصدة قبل/بعد فتُظهر صافي التغيير فقط، وليس كل تحويل على حدة.
+- **المعاملات متعددة الأطراف:** تشمل المعاملات المعقدة (المبادلات، والمدفوعات المجمّعة) عدة حسابات. ولا تكشف فروق الأرصدة المسار الكامل للأموال.
+- **متطلبات التدقيق:** غالبًا ما يتطلب الامتثال المالي إعادة بناء تسلسل التحويلات بدقة، وليس الأرصدة النهائية فحسب.
+
+بالنسبة إلى أنظمة الإنتاج التي تتعامل مع أحجام كبيرة، فكّر في استخدام [حلول فهرسة](/developers/docs/payments/accept-payments/indexing) مخصصة تحلّل تعليمات التحويل الفردية وتوفّر تفاصيل على مستوى المعاملة.
+
+## مطابقة المدفوعات باستخدام Memos
+
+عندما يُضمّن المرسلون memos (مثل معرّفات الفواتير أو أرقام الطلبات)، يمكنك استخراجها من رسالة المعاملة باستخدام طريقة RPC ‏`getTransaction` وترميز `jsonParsed`. لا تحلّل RPC الـ memos إلا في بعض إصدارات برنامج Memo. أما في الإصدارات الأخرى، مثل البرنامج الذي تستخدمه `@solana-program/memo`، فتحمل التعليمة `programId` والبيانات بصيغة base58 `data` فقط، لذا طابق معرّف البرنامج وفك ترميز البيانات بنفسك:
+
+```typescript
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
+  const { instructions } = transaction.transaction.message;
+  let memos = "";
+  for (const instruction of instructions) {
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
+  }
+  return memos;
+}
+
+async function getTransactionMemo(
+  signature: Signature
+): Promise<string | null> {
+  const tx = await rpc
+    .getTransaction(signature, {
+      maxSupportedTransactionVersion: 1,
+      encoding: "jsonParsed"
+    })
+    .send();
+  if (!tx) return null;
+  return extractMemos(tx);
+}
+```
+
+## إجراءات الحماية
+
+إليك بعض حالات الفشل التي ينبغي تجنبها. تطبّقها جميعًا خطوة [تأكيد المدفوعات من الخادم الخلفي](/developers/docs/payments/checkout/backend) في درس الدفع التعليمي ضمن نقطة نهاية تأكيد واحدة، وتتناول [خطوة الإطلاق](/developers/docs/payments/checkout/go-live) الحالات الحدّية التي يواجهها العملاء الحقيقيون.
+
+- **الوثوق بالواجهة الأمامية.** تعرض صفحة الدفع عبارة "اكتمل الدفع"، لكن هل وصلت المعاملة فعلًا؟ تحقّق دائمًا من جهة الخادم عبر الاستعلام من RPC. فتأكيدات الواجهة الأمامية يمكن تزويرها.
+
+- **الاعتماد على حالة "processed".** تمر معاملات سولانا بثلاث مراحل: processed ← confirmed ← finalized. ويمكن أن تُسقَط المعاملة ذات الحالة "processed" إذا تم تخطي كتلتها. لا تنفّذ الطلب إلا بعد أن تصبح دفعته `finalized`. وعلى الشبكة الرئيسية يستغرق ذلك نحو 150 مللي ثانية، كما أن `confirmed` يشير إلى الكتلة نفسها، لذا فإن الشيفرة التي تتحقق من `confirmed` (كما يفعل درس الدفع التعليمي) آمنة بالقدر نفسه. راجع [التسوية والنهائية](/developers/docs/defi/finality).
+
+- **تجاهل عنوان الـ mint.** يمكن لأي شخص إنشاء رمز باسم "USDC". تحقّق من أن mint الخاص بـ token account يطابق عنوان mint الحقيقي للعملة المستقرة وبرنامج الرمز، وليس اسم الرمز فقط.
+
+- **التنفيذ المزدوج.** يُطلق الـ webhook الخاص بك فتشحن الطلب. ثم يحدث خلل بسيط في الشبكة فيُطلق الـ webhook مرة أخرى، فتكون قد شحنت الطلب مرتين. خزّن توقيعات المعاملات التي تمت معالجتها وتحقق منها قبل تنفيذ الطلب.
+
+- **المطابقة بالمبلغ وحده.** المعاملات علنية، لذا يمكن لأي شخص يرى دفعة بالمبلغ المطلوب إلى عنوانك أن يدّعيها لطلبه الخاص. طابق كل دفعة مع طلبها عبر [مرجع](/developers/docs/tools/solana-pay/specification/version1-1#reference) فريد (عنوان جديد يُضاف إلى التحويل كحساب للقراءة فقط)، وليس عبر المبلغ.

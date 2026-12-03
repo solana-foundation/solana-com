@@ -1,0 +1,108 @@
+---
+title: 账户运行时
+sidebarTitle: "账户运行时"
+description:
+  Solana 运行时在执行前如何加载和验证账户，以及用于向程序传递账户数据的序列化格式。
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/constants-reference
+---
+
+<Info>
+  **摘要**
+
+  执行之前，运行时会加载账户、验证手续费支付者、检查免租状态，并将账户数据序列化为程序可以访问的内存布局。
+</Info>
+
+<Note>
+  本页介绍运行时的内部机制。大多数开发者在构建程序时无需了解这些信息。面向开发者的视图请参阅 [账户结构](/developers/docs/core/accounts/account-structure)。
+</Note>
+
+## 账户加载
+
+在交易执行之前，运行时会通过
+[`load_transaction_accounts()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L489-L519)
+加载所有被引用的账户。该过程会执行多项验证：
+
+1. **手续费支付者验证**：手续费支付者（第一个账户）必须存在，必须是系统账户或 nonce 账户，并且拥有足够的 lamports 来支付手续费
+   （[`validate_fee_payer()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)）。
+   支付手续费后，该账户必须保持免租状态，或者恰好剩余 0 lamports，不能停留在 0 与免租最低额度之间。
+   nonce 账户必须始终保留足够的 lamports 以保持免租状态。如果
+   支付者既不是系统账户也不是 nonce 账户，交易将失败，并返回 `TransactionError::InvalidAccountForFee`。
+
+2. **已加载数据大小限制**：所有已加载账户的总大小（包括每个账户
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   所规定的 64 字节）不得超过
+   [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   （64 MiB）。超出此限制将产生
+   `TransactionError::MaxLoadedAccountsDataSizeExceeded`。
+
+3. **Program account 验证**：指令调用的每个程序都必须存在，并且由有效的加载器所拥有：即
+   [`PROGRAM_OWNERS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account/src/lib.rs#L802)
+   之一（BPF Loader Upgradeable、BPF Loader、BPF Loader Deprecated、Loader V4）或原生加载器。如果 program account 不存在，交易将失败，并返回
+   `TransactionError::ProgramAccountNotFound`。如果它存在但所有者无效，交易将失败，并返回
+   `TransactionError::InvalidProgramForExecution`。
+
+4. **不存在的账户**：链上不存在的账户会作为默认账户加载（0 lamports、空数据、归 system program 所有），
+   且 `rent_epoch` 设置为 `u64::MAX`。
+
+## BPF 序列化格式
+
+调用程序时，运行时会将账户序列化到一块连续的内存缓冲区中，并将其传递给 BPF 虚拟机。序列化格式（适用于除已弃用的 loader-v1 之外所有加载器所使用的标准对齐格式）定义在
+[`serialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L474-L578) 中。
+
+缓冲区以一个 `u64`（8 字节，小端序）开头，其中包含账户数量。随后，对于指令中的每个账户，缓冲区包含：
+
+| 偏移量        | 大小            | 字段                                  | 类型                                                                                                      |
+| ------------- | --------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 0             | 1               | 重复标记                       | `u8`（`0xFF` = 唯一，索引值 = 该索引对应账户的重复项）                                                 |
+| 1             | 1               | is_signer                              | `u8`（0 或 1）                                                                                             |
+| 2             | 1               | is_writable                            | `u8`（0 或 1）                                                                                             |
+| 3             | 1               | executable                             | `u8`（0 或 1）                                                                                             |
+| 4             | 4               | original_data_len（保留，始终为 0） | `[0u8; 4]`                                                                                                |
+| 8             | 32              | key                                    | `Pubkey`                                                                                                  |
+| 40            | 32              | owner                                  | `Pubkey`                                                                                                  |
+| 72            | 8               | lamports                               | `u64`（小端序）                                                                                     |
+| 80            | 8               | data_len                               | `u64`（小端序）                                                                                     |
+| 88            | data_len        | data                                   | `[u8]`                                                                                                    |
+| 88 + data_len | 10240 + 填充 | 重新分配空间 + 对齐              | 零填充至 `MAX_PERMITTED_DATA_INCREASE`（10 KiB），并填充至按 `BPF_ALIGN_OF_U128`（8 字节）对齐 |
+| ...           | 8               | rent_epoch                             | `u64`（小端序）                                                                                     |
+
+在所有账户之后，缓冲区会追加：
+
+| 大小                 | 字段                                       |
+| -------------------- | ------------------------------------------- |
+| 8                    | instruction_data_len（`u64`，小端序） |
+| instruction_data_len | instruction_data                            |
+| 32                   | program_id（`Pubkey`）                       |
+
+对于重复账户，仅写入 1 个字节（带有原始账户索引的重复标记）外加 7 个字节的填充。
+
+## 账户去重
+
+当同一个账户公钥在指令的 `accounts` 数组中多次出现时，运行时会对它们进行
+[去重](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607-L623)。
+指令账户列表中的每个条目都有各自的
+[`InstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L75)
+结构体，但指向同一交易级账户的条目会指向相同的底层数据。
+
+
+[`is_instruction_account_duplicate`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607)
+方法通过查找交易级账户索引，并找到映射到该账户的第一个指令级索引，来判断给定的指令账户索引是首次出现还是重复项：
+
+- 如果当前指令账户索引等于第一个映射的索引，则它**不是**重复项（返回 `None`）。
+- 否则，返回 `Some(first_index)`，其中 `first_index` 是首次出现位置的索引。
+
+由于对同一账户的所有引用共享相同的底层 `AccountSharedData`，通过任一引用所做的修改会立即对所有其他引用可见。不过，同一时间只能持有一个可变借用。尝试通过两个不同的指令账户索引同时可变地借用同一个账户，会返回
+`InstructionError::AccountBorrowFailed`。程序必须先释放一个借用，才能再次借用同一个底层账户。
+
+程序执行之后，运行时会将缓冲区反序列化回来
+（[`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L580-L667)），
+并应用对 `lamports`、`data`（包括最多不超过
+`MAX_PERMITTED_DATA_INCREASE` 的长度变化）以及 `owner` 的任何更改。

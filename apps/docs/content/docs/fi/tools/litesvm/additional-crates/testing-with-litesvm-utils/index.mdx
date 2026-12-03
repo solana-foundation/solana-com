@@ -1,0 +1,182 @@
+---
+title: Pikaopas
+description:
+  Opi käyttämään litesvm-utils-crate-pakettia Solana-ohjelmien sujuvaan testaamiseen
+---
+
+[Katso `litesvm-utils` crates.io-sivustolla](https://crates.io/crates/litesvm-utils)
+
+## Asennus
+
+Varmista, että kaikki tarvittavat riippuvuudet ovat käytössä:
+
+```bash
+cargo add --dev litesvm-utils solana-sdk@3 spl-token
+cargo add --dev solana-system-interface@2 --features bincode
+```
+
+<Warning>
+  `litesvm-utils` kiinnittää oman `litesvm`-versionsa ja re-eksporttaa sen. Tuo
+  `LiteSVM` paketista `litesvm_utils` (kuten alla olevat esimerkit tekevät) äläkä lisää
+  erillistä `litesvm`-riippuvuutta, tai päädyt kahteen yhteensopimattomaan
+  kopioon crate-paketista.
+</Warning>
+
+## Mikä on litesvm-utils?
+
+`litesvm-utils`-crate tarjoaa olennaisia apu-traiteja ja työkaluja, jotka
+yksinkertaistavat Solana-ohjelmien testausta. Se vähentää testien yleistä toistuvaa vakiokoodia
+yli 30 rivistä minimaaliseen, luettavaan koodiin ergonomisten API-rajapintojen avulla.
+
+<Steps>
+<Step title="TestHelpers-trait">
+- Luo rahoitetut tilit yhdellä metodikutsulla
+- Määritä token mintit ja token account -tilit helposti
+- Johda PDA:t ilman toistuvaa vakiokoodia
+- Hallitse slot-arvoja aikaan perustuvaa testausta varten
+</Step>
+
+<Step title="AssertionHelpers-trait">
+- Varmista tilien tilat (olemassaolo, suljettu, omistaja)
+- Varmista token-saldot ja mintin kokonaistarjonta
+- Tarkista SOL-saldot
+- Validoi tilien datan pituudet
+</Step>
+
+<Step title="TransactionHelpers-trait">
+- Suorita instruktioita monipuolisella tulosten käsittelyllä
+- Varmista transaktion onnistuminen tai epäonnistuminen
+- Tarkista tietyt virheet
+- Tarkastele transaktiolokeja ja laskentayksiköitä
+</Step>
+
+<Step title="LiteSVMBuilder">
+- Sujuva builder-malli testiympäristön määritykseen
+- Ota ohjelmat käyttöön metodiketjutuksella
+- Käteviä staattisia factory-metodeja
+</Step>
+</Steps>
+
+## Pikaesimerkki
+
+Tässä on täydellinen esimerkki, joka osoittaa litesvm-utils-kirjaston tehon:
+
+```rust
+use litesvm_utils::{AssertionHelpers, LiteSVM, Signer, TestHelpers, TransactionHelpers};
+use solana_sdk::native_token::LAMPORTS_PER_SOL;
+use solana_system_interface::instruction as system_instruction;
+
+#[test]
+fn test_with_utils() {
+    let mut svm = LiteSVM::new();
+
+    // Create funded accounts in one line
+    let alice = svm.create_funded_account(10 * LAMPORTS_PER_SOL).unwrap();
+    let bob = svm.create_funded_account(0).unwrap();
+
+    // Create a token mint easily
+    let mint = svm.create_token_mint(&alice, 9).unwrap();
+
+    // Create an associated token account (returns Pubkey)
+    let alice_ata = svm.create_associated_token_account(&mint.pubkey(), &alice).unwrap();
+
+    // Mint tokens
+    svm.mint_to(&mint.pubkey(), &alice_ata, &alice, 1000).unwrap();
+
+    // Assert balances
+    svm.assert_token_balance(&alice_ata, 1000);
+
+    // Execute a SOL transfer with rich result handling
+    let transfer_ix = system_instruction::transfer(
+        &alice.pubkey(),
+        &bob.pubkey(),
+        LAMPORTS_PER_SOL,
+    );
+
+    let result = svm.send_instruction(transfer_ix, &[&alice]).unwrap();
+    result.assert_success();
+
+    // Verify the transfer
+    svm.assert_sol_balance(&bob.pubkey(), LAMPORTS_PER_SOL);
+
+    // Bob now has SOL, so he can pay for his own associated token account
+    let bob_ata = svm.create_associated_token_account(&mint.pubkey(), &bob).unwrap();
+    svm.assert_token_balance(&bob_ata, 0);
+}
+```
+
+## Keskeiset hyödyt
+
+### Ennen litesvm-utils-kirjastoa
+
+```rust
+// Creating a funded account manually
+let keypair = Keypair::new();
+let airdrop_tx = Transaction::new_signed_with_payer(
+    &[system_instruction::transfer(
+        &payer.pubkey(),
+        &keypair.pubkey(),
+        lamports,
+    )],
+    Some(&payer.pubkey()),
+    &[&payer],
+    svm.latest_blockhash(),
+);
+svm.send_transaction(airdrop_tx).unwrap();
+```
+
+### litesvm-utils-kirjaston kanssa
+
+```rust
+// One line to create a funded account
+let keypair = svm.create_funded_account(lamports).unwrap();
+```
+
+## Traitien yleiskatsaus
+
+### TestHelpers
+
+| Metodi                                         | Palauttaa                | Kuvaus                         |
+| ---------------------------------------------- | ---------------------- | ----------------------------------- |
+| `create_funded_account(lamports)`              | `Result<Keypair>`      | Luo keypair-avainparin ja rahoittaa sen      |
+| `create_funded_accounts(count, lamports)`      | `Result<Vec<Keypair>>` | Luo useita rahoitettuja keypair-avainpareja    |
+| `create_token_mint(authority, decimals)`       | `Result<Keypair>`      | Luo SPL-tokenin mintin           |
+| `create_token_account(mint, owner)`            | `Result<Keypair>`      | Luo tavallisen token account -tilin     |
+| `create_associated_token_account(mint, owner)` | `Result<Pubkey>`       | Luo ATA:n ja palauttaa sen osoitteen |
+| `mint_to(mint, account, authority, amount)`    | `Result<()>`           | Mintaa tokeneita tilille          |
+| `derive_pda(seeds, program_id)`                | `(Pubkey, u8)`         | Johtaa PDA:n bump seed -arvon kanssa        |
+| `get_pda(seeds, program_id)`                   | `Pubkey`               | Hakee pelkän PDA-osoitteen           |
+| `get_pda_with_bump(seeds, program_id)`         | `(Pubkey, u8)`         | `derive_pda`-metodin alias              |
+| `get_current_slot()`                           | `u64`                  | Palauttaa nykyisen slot-arvon                |
+| `advance_slot(slots)`                          | `()`                   | Siirtää aikaa eteenpäin N slot-arvoa            |
+
+### AssertionHelpers
+
+| Metodi                                  | Kuvaus                                                            |
+| --------------------------------------- | ---------------------------------------------------------------------- |
+| `assert_account_exists(pubkey)`         | Aiheuttaa paniikin, jos tiliä ei ole olemassa                                       |
+| `assert_account_closed(pubkey)`         | Aiheuttaa paniikin, ellei tiliä puutu tai sen lamport-saldo ole nolla eikä siinä ole dataa |
+| `assert_token_balance(account, amount)` | Varmistaa token-saldon                                                 |
+| `assert_sol_balance(pubkey, lamports)`  | Varmistaa SOL-saldon                                                   |
+| `assert_mint_supply(mint, supply)`      | Varmistaa mintin kokonaistarjonnan                                             |
+| `assert_account_owner(pubkey, owner)`   | Varmistaa tilin omistajan                                                 |
+| `assert_account_data_len(pubkey, len)`  | Varmistaa datan pituuden                                                   |
+
+### TransactionHelpers
+
+| Metodi                            | Palauttaa                                       | Kuvaus                           |
+| --------------------------------- | --------------------------------------------- | ------------------------------------- |
+| `send_instruction(ix, signers)`   | `Result<TransactionResult, TransactionError>` | Lähettää yksittäisen instruktion            |
+| `send_instructions(ixs, signers)` | `Result<TransactionResult, TransactionError>` | Lähettää useita instruktioita yhdessä transaktiossa |
+| `send_transaction_result(tx)`     | `Result<TransactionResult, TransactionError>` | Lähettää raa'an `Transaction`-objektin             |
+
+## Vianmääritys
+
+### Yleiset virheet
+
+| Virhe               | Syy                                       | Ratkaisu                          |
+| ------------------- | ------------------------------------------- | --------------------------------- |
+| `AccountNotFound`   | Yritetään käyttää tiliä, jota ei ole olemassa | Käytä ensin `create_funded_account`-metodia |
+| `InsufficientFunds` | Lamport-määrä ei riitä transaktioon         | Kasvata alkurahoituksen määrää   |
+| `OwnerMismatch`     | Tilin omistaa väärä ohjelma              | Tarkista, että ohjelman ID on oikea         |
+| `AssertionFailed`   | Saldo tai tila ei vastaa odotettua     | Tarkista testilogiikkasi             |

@@ -1,0 +1,222 @@
+---
+title: Compute Budget
+sidebarTitle: "Compute budget"
+description:
+  Batas compute unit, varian ComputeBudgetInstruction, model biaya scheduler, batas blok, dan konstanta execution budget di Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/fees
+  - /developers/docs/core/fees/fee-structure
+related:
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: Compute unit limit, Compute budget instructions, Scheduler cost model, Block limits, Execution budget constants */}
+
+<Info>
+  **Ringkasan**
+
+Default 200 ribu CU per instruksi, maksimum 1,4 juta per transaksi. Gunakan instruksi
+`SetComputeUnitLimit` dan `SetComputeUnitPrice` untuk mengoptimalkan.
+Priority fee dihitung berdasarkan CU yang diminta, bukan penggunaan aktual.
+
+</Info>
+
+<Warning>
+  **Instruksi ComputeBudget tidak berlaku untuk transaksi v1**
+
+Halaman ini menjelaskan transaksi legacy dan v0. Pada [format v1](/developers/docs/core/transactions/versioned-transactions#v1-format),
+instruksi ComputeBudget diabaikan untuk konfigurasi (instruksi tersebut dijalankan sebagai
+no-op yang tetap memakan 150 CU dan satu slot instruksi) — batas dan
+priority fee diatur langsung di konfigurasi pesan, dan batas yang tidak diatur secara default bernilai
+**nol**, bukan nilai-nilai di bawah ini.
+
+</Warning>
+
+## Batas compute unit
+
+Setiap instruksi dialokasikan
+[default 200.000 CU](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44),
+dan setiap transaksi dibatasi maksimum
+[1.400.000 CU](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39).
+Jika tidak ada instruksi `SetComputeUnitLimit` yang eksplisit,
+[nilai default dihitung](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L196-L219)
+berdasarkan jenis instruksi:
+
+```text title="Default CU limit calculation"
+default_cu_limit = (num_non_migratable_builtin_instructions * 3,000)
+                 + (num_not_migrated_builtin_instructions * 3,000)
+                 + (num_non_builtin_instructions * 200,000)
+                 + (num_migrated_builtin_instructions * 200,000)
+```
+
+- **Instruksi builtin** (System Program, Vote, Compute Budget, dan builtin lain yang
+  belum dimigrasikan ke SBF): masing-masing dialokasikan
+  [`MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L47)
+  = 3.000 CU (sesuai
+  [SIMD-0170](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0170-builtin-instruction-cost-and-budget.md)).
+- **Instruksi non-builtin** (program SBF yang di-deploy pengguna): masing-masing dialokasikan
+  [`DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)
+  = 200.000 CU.
+- **Builtin yang dimigrasikan** yang telah menyelesaikan migrasi ke SBF (dikendalikan feature gate):
+  diperlakukan sebagai non-builtin (masing-masing 200.000 CU). Stake, Config, dan Address Lookup
+  Table kini merupakan program Core BPF milik loader-v3, sehingga instruksinya mendapat
+  default 200.000 CU.
+
+Hasilnya dibatasi hingga `MAX_COMPUTE_UNIT_LIMIT` (1.400.000).
+
+Anda dapat menimpa nilai default ini dengan menyertakan instruksi
+[`SetComputeUnitLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L32)
+dalam transaksi Anda.
+
+Untuk menentukan batas CU yang tepat:
+
+1. Simulasikan transaksi untuk mengukur konsumsi CU.
+2. Tambahkan margin keamanan 10% pada nilai hasil simulasi.
+
+<Warning>
+  Priority fee ditentukan oleh batas compute unit yang diminta pada
+  transaksi, *bukan* jumlah compute unit yang benar-benar digunakan. Jika Anda menetapkan
+  batas compute unit yang terlalu tinggi atau memakai jumlah default, Anda membayar
+  compute unit yang tidak terpakai.
+</Warning>
+
+## Instruksi compute budget
+
+[Compute Budget Program](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L155-L189)
+(`ComputeBudget111111111111111111111111111111`) memiliki empat instruksi.
+
+| Varian                          | Discriminator | Parameter        | Tipe  | Deskripsi                                                      |
+| -------------------------------- | ------------- | ---------------- | ----- | ---------------------------------------------------------------- |
+| `RequestHeapFrame`               | `1`           | `bytes`          | `u32` | Ukuran heap yang diminta dalam byte untuk setiap program dalam transaksi |
+| `SetComputeUnitLimit`            | `2`           | `units`          | `u32` | Maksimum CU yang boleh dikonsumsi transaksi                              |
+| `SetComputeUnitPrice`            | `3`           | `micro_lamports` | `u64` | Harga CU dalam micro-lamport                                       |
+| `SetLoadedAccountsDataSizeLimit` | `4`           | `bytes`          | `u32` | Maksimum total byte data akun yang boleh dimuat transaksi         |
+
+[Sumber: enum `ComputeBudgetInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L24)
+
+### Batasan dan kondisi error
+
+Aturan berikut berlaku saat
+[memproses instruksi compute budget](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L101-L153):
+
+- **Satu per jenis**: hanya satu dari setiap varian instruksi yang diizinkan per
+  transaksi. Menyertakan duplikat menyebabkan error `DuplicateInstruction`
+  (seluruh transaksi gagal).
+- **`RequestHeapFrame`**: nilainya harus berada di antara
+  [`MIN_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L49)
+  (32 KiB) dan
+  [`MAX_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L48)
+  (256 KiB), serta harus merupakan
+  [kelipatan 1.024](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L192-L194).
+  Jika tidak, transaksi gagal dengan `InvalidInstructionData`. Ukuran heap
+  berlaku untuk setiap program yang dipanggil dalam transaksi (termasuk CPI).
+- **`SetComputeUnitLimit`**: nilai `u32` apa pun diterima. Batas efektifnya
+  dibatasi hingga
+  [`MAX_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)
+  (1.400.000).
+- **`SetComputeUnitPrice`**: nilai `u64` apa pun diterima (0 hingga `u64::MAX`).
+- **`SetLoadedAccountsDataSizeLimit`**: nilainya harus lebih besar dari 0
+  (`NonZeroU32`). Nilai 0 menyebabkan
+  [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L141).
+  Batas efektifnya dibatasi hingga
+  [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+  (64 MiB).
+- **Data tidak dikenali**: instruksi apa pun yang dikirim ke Compute Budget Program yang
+  tidak dapat dideserialisasi menjadi varian yang dikenal gagal dengan
+  `InvalidInstructionData`.
+
+<Note>
+  Model biaya scheduler di bawah ini menjelaskan estimasi biaya pra-eksekusi yang bersifat internal validator.
+  Sebagian besar developer hanya membutuhkan instruksi compute budget di atas.
+</Note>
+
+## Model biaya scheduler
+
+[Scheduler](https://github.com/anza-xyz/agave/blob/v3.1.8/core/src/banking_stage/transaction_scheduler/receive_and_buffer.rs)
+validator menggunakan
+[model biaya](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs)
+untuk memperkirakan penggunaan sumber daya transaksi **sebelum eksekusi**. Estimasi biaya
+pra-eksekusi ini menentukan apakah suatu transaksi muat dalam sisa kapasitas
+blok. Estimasi ini terpisah dari pengukuran CU yang terjadi selama eksekusi.
+
+Total biaya scheduler adalah jumlah dari lima komponen
+([`UsageCostDetails::sum`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/transaction_cost.rs#L168-L174)):
+
+```text title="Scheduler cost formula"
+total_cost = signature_cost
+           + write_lock_cost
+           + data_bytes_cost
+           + programs_execution_cost
+           + loaded_accounts_data_size_cost
+```
+
+### Komponen biaya
+
+| Komponen                                                                                                             | Deskripsi                                |
+| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| [**Biaya tanda tangan**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L144-L179)            | Biaya per tanda tangan untuk setiap jenis tanda tangan |
+| [**Biaya write lock**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L182-L184)           | Per akun yang dapat ditulis                       |
+| [**Biaya instruction data**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L211-L213)     | Berdasarkan total byte instruction data      |
+| [**Biaya eksekusi program**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L187-L208)   | Batas CU dari compute budget atau default    |
+| [**Biaya data akun yang dimuat**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L215-L219) | Berdasarkan total ukuran data akun yang dimuat    |
+
+Semua nilai dalam satuan compute unit.
+
+### Konstanta biaya scheduler
+
+| Konstanta                                                                                                               | Nilai     |
+| ---------------------------------------------------------------------------------------------------------------------- | --------- |
+| [`COMPUTE_UNIT_TO_US_RATIO`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L8)     | 30        |
+| [`SIGNATURE_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L10)              | 720 CU   |
+| [`SECP256K1_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L12)       | 6.690 CU |
+| [`ED25519_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L14)         | 2.280 CU |
+| [`ED25519_VERIFY_STRICT_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L16)  | 2.400 CU |
+| [`SECP256R1_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L18)       | 4.800 CU |
+| [`WRITE_LOCK_UNITS`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L20)            | 300 CU   |
+| [`INSTRUCTION_DATA_BYTES_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L22) | 4         |
+
+### Batas blok
+
+Scheduler menerapkan batas per blok. Jika penambahan suatu transaksi akan melampaui
+batas apa pun, transaksi tersebut tidak dimasukkan ke dalam blok.
+
+Batas blok menyesuaikan dengan waktu slot
+([SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md)).
+Mainnet menjalankan slot 200 md dengan
+[SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md)
+aktif, sehingga batasnya adalah:
+
+| Batas                                                                                                                            | Nilai      |
+| -------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| [Compute unit per blok](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L171)                     | 50.000.000 |
+| [Compute unit per akun yang dapat ditulis per blok](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L94) | 20.000.000 |
+| [Pertumbuhan ukuran data akun per blok](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L171)         | 50 MB      |
+
+Dengan SIMD-0286 pada waktu slot 400 md yang asli, batas yang sama adalah
+100.000.000, 40.000.000, dan 100 MB.
+
+## Konstanta execution budget
+
+Konstanta berikut dari
+[`execution_budget.rs`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs)
+menentukan batas runtime selama eksekusi transaksi:
+
+| Konstanta                                                                                                                                 | Nilai       | Deskripsi                                                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------ |
+| [`MAX_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)                    | 1.400.000   | Batas CU maksimum per transaksi                                                                                   |
+| [`DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)    | 200.000     | CU default per instruksi non-builtin                                                                            |
+| [`MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L47) | 3.000       | CU default per instruksi builtin (SIMD-0170)                                                                    |
+| [`DEFAULT_HEAP_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L43)                         | 8 CU       | Biaya per halaman heap 32 KiB                                                                                          |
+| [`INVOKE_UNITS_COST_SIMD_0339`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L23)               | 946 CU     | Biaya satu pemanggilan CPI (SIMD-0339 aktif di Mainnet, Devnet, dan Testnet)                                  |
+| [`DEFAULT_INVOCATION_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L21)                   | 1.000 CU   | Biaya pemanggilan CPI sebelum SIMD-0339                                                                               |
+| [`MIN_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L49)                      | 32.768      | Ukuran heap minimum (32 KiB)                                                                                         |
+| [`MAX_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L48)                      | 262.144     | Ukuran heap maksimum (256 KiB)                                                                                        |
+| [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)       | 67.108.864  | Maksimum data akun yang dimuat per transaksi (64 MiB)                                                               |
+| [`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)                | 5           | Kedalaman instruction stack maksimum (tingkat atas + CPI)                                                                 |
+| [`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10)     | 9           | Kedalaman instruction stack maksimum (tingkat atas + CPI) dengan [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth) |
+| [`MAX_CALL_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L34)                            | 64          | Kedalaman pemanggilan SBF-ke-SBF maksimum dalam satu program                                                                     |
+| [`STACK_FRAME_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L37)                          | 4.096 byte | Ukuran satu stack frame SBF                                                                                        |

@@ -1,0 +1,294 @@
+---
+title: Descripción general
+description: Arquitectura y flujo de datos del protocolo Private Channels
+---
+
+<Warning>
+  OtterSec auditó Private Channels (tres informes con fecha del 2 de septiembre de 2026, en
+  los commits `977327b` y `d2a25b3`) y Cantina lo volvió a revisar (19 de octubre de
+  2026, en el commit `641a5f1b`); los informes están en la carpeta
+  [`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits)
+  del repositorio. Esta documentación corresponde al commit `c9e2240`, el código fuente del programa en devnet,
+  y muchas correcciones de los hallazgos de la auditoría se incorporaron después. Haz que revisen el commit exacto
+  y la configuración que despliegues antes de usarlo con fondos reales.
+</Warning>
+
+<Info>
+  **¿Vas a desplegar una instancia?** Ve a la [guía para operadores](/developers/docs/tools/private-channels/operators). **¿Vas a integrarte con una
+  instancia existente?** Ve a la
+  [guía de inicio rápido](/developers/docs/tools/private-channels/quickstart/installation). Esta página
+  es la referencia de arquitectura para ambos públicos.
+</Info>
+
+## Arquitectura
+
+Private Channels se compone de cuatro componentes: dos programas onchain de Solana
+(Escrow y Withdraw) y dos servicios offchain (Gateway y Auth Service).
+Juntos forman un protocolo de canales de estado en el que los fondos residen en Mainnet, pero
+las transferencias se liquidan offchain.
+
+### Programa Escrow
+
+El programa Escrow es un programa onchain de Solana que custodia los tokens SPL
+depositados. Es el ancla de confianza del sistema: todos los fondos permanecen en
+escrow hasta que un operador presenta una prueba de exclusión válida de Sparse Merkle Tree para
+liberarlos.
+
+- ID del programa: `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- Este ID se compila en el binario del programa mediante `declare_id!()`. Los servicios
+  offchain leen el mismo ID en tiempo de compilación desde el crate de cliente generado, no
+  desde una variable de entorno.
+- Gestiona las PDA `Instance`, `AllowedMint` y `Operator`
+- Instrucciones: `CreateInstance`, `AllowMint`, `BlockMint`, `AddOperator`,
+  `RemoveOperator`, `SetNewAdmin`, `Deposit`, `ReleaseFunds`, `ResetSmtRoot`
+
+### Programa Withdraw
+
+El programa Withdraw se ejecuta en la red de canales privados, no en Solana Mainnet.
+Los usuarios llaman a `WithdrawFunds` para quemar su saldo de tokens dentro del canal. Esta quema
+no libera fondos automáticamente; indica al operador que hay un
+retiro pendiente. Después, el operador llama a `ReleaseFunds` en el programa
+Escrow con una prueba SMT válida para completar la liquidación.
+
+- ID del programa: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Este ID se compila en el binario del programa. Los servicios offchain leen el mismo
+  ID en tiempo de compilación desde el crate de cliente generado, no desde una variable
+  de entorno.
+
+### Gateway
+
+El Gateway es un proxy compatible con JSON-RPC de Solana que enruta las solicitudes de los clientes al
+nodo de escritura de la red del canal (para el envío de transacciones) y al nodo de lectura (para
+consultas). Se configura mediante variables de entorno: `GATEWAY_PORT`,
+`GATEWAY_WRITE_URL`, `GATEWAY_READ_URL`.
+
+Endpoints de estado (no requieren autenticación):
+
+- `GET /health` - comprobación de actividad; devuelve `200 {"status":"ok"}`
+- `GET /ready` - comprobación exhaustiva de disponibilidad, sondea los nodos de escritura y lectura; devuelve
+  `200 {"status":"ready"}` o `503 {"status":"degraded"}`
+
+#### Enrutamiento y acceso a métodos RPC
+
+El gateway enruta `sendTransaction` al nodo de escritura y todos los demás métodos al
+nodo de lectura. Las solicitudes de más de 64 KB se rechazan con HTTP 413. Cuando
+la autenticación está habilitada, el acceso a los métodos se controla según el rol del JWT. Consulta
+**[Autenticación y roles](/developers/docs/tools/private-channels/concepts/auth)** para ver la
+matriz completa de métodos.
+
+### Auth Service
+
+El Auth Service es un componente opcional que emite JWT HS256 (con caducidad de 24 horas)
+para el control de acceso al gateway. Se habilita cuando se define la variable de entorno
+`JWT_SECRET`. Sin ella, el gateway acepta todas las conexiones.
+
+Claims del JWT: `sub` (UUID del usuario), `role` (`"user"` u `"operator"`), `iss`
+(`"private-channel-auth"`), `aud` (`"private-channel-gateway"`), `exp` (marca de tiempo
+Unix). `iss` y `aud` se validan mediante la configuración JWT del gateway,
+no se deserializan en el struct de claims de la aplicación: solo `sub`, `role` y
+`exp` están disponibles para el código de la capa de aplicación.
+
+Roles:
+
+- `user` - acceso limitado a sus propias wallets verificadas; no puede llamar a `getBlock`,
+  `getTransaction` ni `simulateTransaction`
+- `operator` - omite todas las comprobaciones de propiedad; acceso completo a los métodos RPC; debe
+  aprovisionarse en la base de datos (sin escalada de privilegios por autoservicio)
+
+### Streamer
+
+El Streamer es un servidor WebSocket que envía actualizaciones del estado del canal a los
+clientes conectados en tiempo real, lo que elimina la necesidad de sondear el RPC. Sondea
+PostgreSQL para detectar cambios de estado. Forma parte de la pila base de Docker Compose, no de
+la pila de devnet que despliega esta guía; consulta la
+[referencia de configuración](/developers/docs/tools/private-channels/operators/configuration#service-port-reference).
+
+- Puerto: `8902`, configurable mediante `STREAMER_PORT`
+- Conexión: `ws://localhost:8902`
+- Endpoint de estado: `GET /health` - devuelve `503` si algún bucle de sondeo interno
+  se bloquea durante más de 30 segundos
+
+<Warning>
+  El esquema de eventos de WebSocket aún no está documentado públicamente. Consulta
+  [`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs)
+  para ver los detalles de implementación hasta que haya documentación formal.
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## Pipeline de transacciones
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+Las transacciones enviadas al Gateway pasan por un pipeline de cinco etapas antes de
+confirmar su estado:
+
+1. **Dedup** - filtra las transacciones duplicadas antes de que entren en el pipeline
+2. **SigVerify** - valida las firmas de las transacciones con la clave pública
+   del firmante
+3. **Sequencer** - ordena las transacciones válidas de forma determinista para establecer un
+   historial canónico
+4. **Executor** - ejecuta las transacciones sobre la capa de cuentas del canal
+   (BOB Cache + AccountsDB) y actualiza los saldos offchain
+5. **Settler** - confirma los resultados acumulados de las transacciones en PostgreSQL y
+   actualiza la caché de Redis; genera nuevos blockhashes para el siguiente ciclo de bloque.
+   La liquidación en Mainnet (llamada a `ReleaseFunds`) la gestiona por separado el
+   servicio `operator-private-channel`
+
+## Características principales
+
+### Privacidad
+
+Las transferencias entre los participantes del canal no se registran en Solana Mainnet. Solo
+los depósitos (entrada al canal) y los retiros finales (salida del canal)
+aparecen onchain. Las identidades de las contrapartes y los importes de las transferencias no son visibles para
+observadores externos durante el funcionamiento del canal.
+
+### Rendimiento
+
+El pipeline offchain elimina el tiempo de bloque de Solana de la ruta crítica.
+Las transferencias se confirman cuando el sequencer las procesa, no cuando un bloque de Solana
+se confirma. Esto permite una finalidad inferior al segundo y un rendimiento superior a los TPS nativos de Solana
+para transferencias en la capa de aplicación.
+
+### Liquidación
+
+Cada retiro está protegido por una prueba onchain de Sparse Merkle Tree. La raíz del SMT
+se almacena en `Instance.withdrawal_transactions_root` en el programa Escrow.
+Cuando se llama a `ReleaseFunds`, el programa primero verifica una prueba de exclusión de
+un nonce no utilizado frente a la raíz onchain actual y, a continuación, verifica una prueba de
+inclusión independiente de ese nonce frente a la nueva raíz proporcionada por quien llama. Solo después de que
+ambas comprobaciones se superen almacena la nueva raíz, lo que hace imposible el doble gasto incluso
+si la clave de un operador se ve comprometida.
+
+## Modelo de seguridad
+
+**Clave de administrador** - controla la creación de instancias (`CreateInstance`) y el
+aprovisionamiento de operadores (`AddOperator` / `RemoveOperator`). Si la clave de administrador se ve comprometida,
+se puede aprovisionar operadores arbitrarios. `SetNewAdmin` transfiere la autoridad de administrador
+de forma irreversible en un solo paso; protege la clave de administrador en consecuencia.
+
+**Claves de operador** - pueden llamar a `ReleaseFunds` y `ResetSmtRoot`. No pueden
+liberar fondos sin una prueba de exclusión SMT válida frente a la raíz
+onchain actual. La comprobación onchain `verify_smt_exclusion_proof` es la última línea de
+defensa contra retiros no autorizados: una clave de operador comprometida por sí sola no
+basta para vaciar el escrow.
+
+**Raíz SMT** - almacenada onchain en `Instance.withdrawal_transactions_root`.
+Se actualiza de forma atómica con cada llamada a `ReleaseFunds`. Como cada prueba debe
+referirse a un nonce no utilizado, es imposible gastar dos veces el mismo saldo del canal
+incluso si la clave de un operador se ve comprometida.
+
+**Rotación del árbol** - `Instance.current_tree_index` registra las épocas del árbol. Cuando
+se llama a `ResetSmtRoot`, incrementa el índice del árbol e invalida todos los
+nonces de la época anterior del árbol, lo que proporciona una pizarra limpia para los nuevos
+ciclos de liquidación.
+
+## Seguridad de las claves operativas
+
+<Warning>
+  Los servicios offchain usan su propio vocabulario de firmantes, que no guarda relación con
+  las autoridades onchain de administrador/operador descritas en el modelo de seguridad anterior.
+  `ADMIN_PRIVATE_KEY` es obligatoria para todos los servicios de operador y paga las
+  comisiones de transacción; una `OPERATOR_PRIVATE_KEY` independiente y opcional aporta la
+  firma onchain del operador para `ReleaseFunds` y `ResetSmtRoot`, y recurre al valor de
+  `ADMIN_PRIVATE_KEY` cuando no está definida. Nunca introduzcas la clave de administrador de la instancia a nivel de protocolo
+  (usada para `CreateInstance` / `AddOperator` / `SetNewAdmin`)
+  en ninguna de las dos variables ni la expongas en tiempo de ejecución; mantén esa clave en frío y sin conexión.
+</Warning>
+
+`ReleaseFunds` y `ResetSmtRoot` requieren dos firmas onchain: la del pagador de comisiones
+(de `ADMIN_PRIVATE_KEY`) y la de la autoridad de la PDA Operator (de
+`OPERATOR_PRIVATE_KEY`, o de `ADMIN_PRIVATE_KEY` si esa no está definida). El recorrido por devnet de esta guía
+de despliegue coloca el keypair de operador generado en
+`ADMIN_PRIVATE_KEY` y deja `OPERATOR_PRIVATE_KEY` sin definir, de modo que el mismo keypair
+cumple ambos roles de firmante. Trata la clave que acabe en `ADMIN_PRIVATE_KEY` con
+los mismos controles que la clave privada de una hot wallet:
+
+- Guárdala únicamente en el archivo `.env` excluido de git, nunca en `.env.devnet` ni en ninguna
+  configuración confirmada en el repositorio
+- En despliegues de producción, considera usar un gestor de secretos (AWS Secrets Manager,
+  HashiCorp Vault) en lugar de una variable de entorno en texto plano
+- El keypair de administrador de la instancia a nivel de protocolo (usado para llamar a `AddOperator` /
+  `SetNewAdmin`) debe mantenerse en frío; solo se necesita durante la configuración de la instancia
+  y el aprovisionamiento de operadores, no durante la ejecución
+
+`SetNewAdmin` transfiere los derechos de administrador **de forma irreversible en una sola transacción**:
+el administrador actual no tiene forma de recuperarlos sin la cooperación del nuevo administrador. No
+lo llames sin verificar la dirección de destino.
+
+## Próximos pasos
+
+<Columns cols={2}>
+  <Card
+    title="Inicio rápido"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Configura tu entorno y genera clientes TypeScript.
+  </Card>
+  <Card title="Canales" href="/developers/docs/tools/private-channels/concepts/channels">
+    Conoce a los participantes y el ciclo de vida del canal.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Descubre cómo se verifican onchain las pruebas de retiro.
+  </Card>
+  <Card
+    title="Instrucciones"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    Referencia completa de instrucciones de todos los programas.
+  </Card>
+</Columns>

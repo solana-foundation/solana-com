@@ -1,0 +1,452 @@
+---
+title: Операторы
+description: Разверните и запустите экземпляр Private Channels с помощью Docker Compose
+anchorAliases:
+  set-up-the-admin-ui: set-up-instance-management-tooling
+---
+
+## Что такое оператор Private Channels?
+
+Оператор — это доверенная сущность с ончейн-разрешениями, которая служит мостом
+между Solana Mainnet и сетью приватных каналов. Операторов назначает
+администратор экземпляра через `AddOperator`, что создаёт ончейн-PDA `Operator`;
+без этого никто не может вызвать `ReleaseFunds`. На практике оператор — это
+организация или команда, которая запускает сервисы для отслеживания депозитов,
+минта токенов на стороне канала, обнаружения выводов и расчётов по возврату
+средств в Mainnet. Запуск собственного экземпляра даёт вашим пользователям
+приватные переводы большого объёма, которые не отображаются в Solana Mainnet,
+мгновенную пропускную способность без комиссий, превышающую нативный TPS Solana,
+а также управляемый доступ через RBAC.
+
+<Info>
+  Если вы разработчик и интегрируетесь с уже существующим экземпляром Private
+  Channels, а не развёртываете свой, начните с раздела
+  [Быстрый старт](/developers/docs/tools/private-channels/quickstart/installation).
+</Info>
+
+## Перед началом
+
+<Info>
+  Это руководство рассчитано на коммит `c9e2240` репозитория
+  solana-private-channels — исходный код программы эскроу, развёрнутой в devnet
+  по адресу `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`. Ветка `main` в
+  upstream с тех пор ушла вперёд: `ESCROW_INSTANCE_ID` переименован в
+  `COMMON_ESCROW_INSTANCE_ID`, добавлены требования к ключам permanent-delegate
+  и дополнительным секретам, у `allow_mint` появились новые аргументы, а
+  разреженное дерево Меркла (Sparse Merkle Tree) заменено ончейн-битовой картой
+  выводов. Программа в devnet по-прежнему работает на коде `c9e2240`, поэтому
+  следуйте этому руководству, используя checkout `c9e2240`.
+</Info>
+
+### Предварительные требования
+
+Зафиксируйте на хосте следующие версии, чтобы они совпадали с образами Docker:
+
+- Docker Engine 26+ (macOS на Apple Silicon: включите «Docker VMM» в Settings ->
+  Virtual Machine Options)
+- Node.js **24** и pnpm **10.15.1** — версии, которые используют Dockerfile
+  и `versions.env` в репозитории
+- Solana CLI **3.1.13** (Agave)
+- Rust **1.91.0**
+- Эндпоинт Yellowstone gRPC для Devnet (доступен у Helius, Triton,
+  QuickNode)
+
+Требования к сети и порты по умолчанию описаны в
+[`docs/TECHNICAL_REQUIREMENTS.md`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/TECHNICAL_REQUIREMENTS.md)
+в репозитории.
+
+Клонируйте репозиторий на коммите, для которого написано это руководство, затем установите
+зафиксированный набор инструментов Solana и прогрейте кэш SBF:
+
+```bash
+git clone https://github.com/solana-foundation/solana-private-channels.git
+cd solana-private-channels
+git checkout c9e2240
+make install-toolchain
+```
+
+### Сервисы
+
+Запуск экземпляра Private Channels означает пять постоянных зон ответственности,
+каждую из которых обслуживают отдельные контейнеры в стеке Docker Compose:
+
+1. **Индексация депозитов в Mainnet** — `indexer-solana` отслеживает в Solana
+   Mainnet события `Deposit` через Yellowstone gRPC; `operator-solana`
+   подхватывает подтверждённые депозиты и минтит эквивалентный баланс токенов в
+   сети канала
+2. **Индексация выводов в канале** — `indexer-private-channel` каждую секунду
+   опрашивает канал на наличие событий сжигания `WithdrawFunds` и записывает
+   ожидающие выводы в базу данных
+3. **Выпуск средств в Mainnet** — `operator-private-channel` подхватывает
+   ожидающие записи и вызывает `ReleaseFunds` в программе Escrow с доказательством
+   отсутствия nonce вывода в
+   [разреженном дереве Меркла](/developers/docs/tools/private-channels/concepts/smt)
+4. **Ротация разреженного дерева Меркла** — когда все 65 536 nonce дерева
+   использованы, `operator-private-channel` вызывает `ResetSmtRoot`, чтобы начать
+   новое дерево; ончейн-проверка доказательства, которая допускает выпуск каждого
+   nonce не более одного раза, — последний рубеж защиты от повторных выводов
+5. **Запуск шлюза и сервиса аутентификации** — шлюз — единая публичная точка
+   входа для всего клиентского трафика; сервис аутентификации (опционально)
+   обеспечивает JWT/RBAC, если задан `JWT_SECRET`
+
+Полный перечень сервисов и назначение портов см. в
+[справочнике по конфигурации](/developers/docs/tools/private-channels/operators/configuration).
+
+> **Примечание по безопасности:** порты write-node и read-node привязаны только к
+> loopback (`127.0.0.1`), но несколько других сервисов (шлюз, auth, метрики
+> оператора, Grafana, Prometheus, cAdvisor) по умолчанию опубликованы на всех
+> сетевых интерфейсах. Полную таблицу портов см. в
+> [справочнике по конфигурации](/developers/docs/tools/private-channels/operators/configuration#service-port-reference);
+> закройте эти порты файрволом перед любым публичным развёртыванием. RBAC
+> охватывает только собственные JSON-RPC-методы шлюза, но не эти другие сервисы.
+
+### Контроль доступа: открытый режим и RBAC
+
+По умолчанию шлюз принимает все подключения; токены не требуются. Чтобы включить
+RBAC на основе JWT, задайте `JWT_SECRET` и запустите стек с `--profile auth`. См.
+**[Аутентификация & роли](/developers/docs/tools/private-channels/concepts/auth)** — там приведён
+полный справочник по конфигурации, включая выдачу роли `operator` и регистрацию
+пользовательских кошельков.
+
+Если вы включаете аутентификацию, добавьте следующие переменные в окружение перед запуском стека:
+
+```bash
+JWT_SECRET=<openssl rand -hex 32>   # must match on gateway and auth service
+AUTH_PORT=8903
+```
+
+## Настройка окружения
+
+Файл `.env.devnet` уже есть в репозитории, в нём заполнены значения по умолчанию
+для devnet; редактируйте его напрямую, а не создавайте заново из `.env.example`,
+иначе эти значения будут перезаписаны.
+
+Остальные значения заполняйте по ходу шагов развёртывания ниже; некоторые из них
+станут доступны только в процессе развёртывания. Секреты помещайте в файл `.env`,
+который указан в gitignore; несекретные переменные — в `.env.devnet`.
+
+**Секреты — задайте сразу:**
+
+```bash
+POSTGRES_PASSWORD=<openssl rand -hex 32>
+POSTGRES_REPLICATION_PASSWORD=<openssl rand -hex 32>
+GF_ADMIN_PASSWORD=<openssl rand -hex 16>
+```
+
+`make docker-devnet-up` не запустится без двух паролей PostgreSQL.
+`GF_ADMIN_PASSWORD` не проверяется, но в `.env.devnet` он равен `admin`, поэтому
+переопределите его здесь.
+
+**Переменные, которые вы получите в ходе развёртывания:**
+
+```bash
+ESCROW_INSTANCE_ID=<instance address - from Step 3>
+ADMIN_PRIVATE_KEY=<operator keypair as u8 array or base58 - from Step 4>
+DEVNET_RPC_URL=https://api.devnet.solana.com
+DEVNET_YELLOWSTONE_ENDPOINT=<your Yellowstone gRPC endpoint>
+INDEXER_YELLOWSTONE_TOKEN=<your Yellowstone auth token>
+```
+
+<Warning>
+  `ADMIN_PRIVATE_KEY` — это собственный обязательный подписант комиссий для
+  офчейн-сервисов, не связанный с ончейн-администратором экземпляра из шага 3.
+  В этом руководстве **operator** keypair, созданный на шаге 4 ниже, помещается в
+  `ADMIN_PRIVATE_KEY`, а необязательная переменная `OPERATOR_PRIVATE_KEY`
+  остаётся незаданной, поэтому подписант оператора использует тот же ключ.
+  Никогда не помещайте keypair администратора экземпляра уровня протокола из
+  шага 3 ни в одну из этих переменных.
+</Warning>
+
+Полный справочник по переменным окружения см. в разделе
+**[Конфигурация](/developers/docs/tools/private-channels/operators/configuration)**.
+
+## Развёртывание
+
+<Steps titleSize="h3">
+
+<Step title="Сборка образов">
+
+```bash
+make docker-devnet-build
+```
+
+Эта команда компилирует все сервисы на Rust в общий образ Docker. Первая сборка
+занимает от 30 минут до часа.
+
+</Step>
+
+<Step title="Настройка инструментов управления экземпляром">
+
+Экземпляр эскроу создаётся и настраивается (`CreateInstance`, `AllowMint`,
+`AddOperator`) с помощью CLI-бинарников из
+[`scripts/devnet`](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/scripts/devnet),
+которые запускаются из корня репозитория. Они читают подписантов из файлов
+keypair, поэтому сначала создайте их:
+
+```bash
+mkdir -p keypairs
+# Escrow admin (Instance.admin): signs create_instance, allow_mint, add_operator
+solana-keygen new -o ./keypairs/escrow-admin.json -s --no-bip39-passphrase
+# User: holds the whitelisted token, signs deposit and withdraw
+solana-keygen new -o ./keypairs/user.json -s --no-bip39-passphrase
+```
+
+Бинарники компилируются с клиентами эскроу и вывода, сгенерированными Codama,
+которые не хранятся в репозитории. Установите зависимости программы и
+сгенерируйте клиенты перед первым `cargo run`:
+
+```bash
+make install
+make generate-clients
+```
+
+Скрипты строят свои инструкции из исходного кода программы, который вы
+получили в checkout, поэтому вызываемая ими программа эскроу должна ему
+соответствовать. На `c9e2240` программа отличается от исходного кода развёртывания
+в devnet только строкой `declare_id!` (переключение на `9tgHa1`), так что
+развёрнутая программа актуальна для этого коммита. Чтобы убедиться, что она не
+была переразвёрнута после 23 июня 2026 г.:
+
+```bash
+solana program show 9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU --url devnet   # note "Last Deployed In Slot"
+solana block-time <LAST_DEPLOYED_SLOT> --url devnet
+```
+
+Если программа была переразвёрнута из более нового коммита или вы изменили
+исходный код программы, скрипты и программа расходятся, и `create_instance` может
+завершиться ошибкой (например, `NotEnoughAccountKeys`). Переразвёрните программы
+из своего checkout, как описано в
+[шаге 0 быстрого старта для devnet](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/DEVNET_QUICKSTART.md#step-0-check-the-on-chain-programs-are-current-upgrade-if-stale).
+
+</Step>
+
+<Step title="Создание экземпляра эскроу">
+
+Убедитесь, что на keypair администратора эскроу есть Devnet SOL для оплаты
+комиссий (при необходимости воспользуйтесь
+[Solana Faucet](https://faucet.solana.com/)), затем запустите CLI-скрипт
+из `scripts/devnet`: он создаст экземпляр и выведет его адрес
+(`escrow_instance_id`). Укажите этот адрес как `ESCROW_INSTANCE_ID` в
+`.env.devnet`.
+
+```bash
+cargo run --bin create_instance -- \
+  https://api.devnet.solana.com \
+  ./keypairs/escrow-admin.json
+```
+
+</Step>
+
+<Step title="Создание keypair оператора">
+
+```bash
+solana-keygen new -o operator-keypair.json -s --no-bip39-passphrase
+solana-keygen pubkey operator-keypair.json
+```
+
+Задайте содержимое keypair как `ADMIN_PRIVATE_KEY` в своём окружении. Публичный
+ключ не является переменной окружения; вы передадите его напрямую как pubkey
+оператора на шаге «Настройка экземпляра» ниже.
+
+</Step>
+
+<Step title="Завершение настройки переменных окружения">
+
+Обновите `.env.devnet`, указав `ESCROW_INSTANCE_ID`, `DEVNET_RPC_URL`,
+`DEVNET_YELLOWSTONE_ENDPOINT` и `INDEXER_YELLOWSTONE_TOKEN`. Секреты
+(`POSTGRES_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `GF_ADMIN_PASSWORD`,
+`ADMIN_PRIVATE_KEY`) поместите в файл `.env`, указанный в gitignore.
+
+Если вы решили включить RBAC
+([Контроль доступа: открытый режим и RBAC](#access-control-open-vs-rbac)), также добавьте
+`JWT_SECRET` и `AUTH_PORT`.
+
+</Step>
+
+<Step title="Запуск всех сервисов">
+
+Без аутентификации:
+
+```bash
+make docker-devnet-up
+```
+
+С аутентификацией:
+
+```bash
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+```
+
+Compose отключает автоматическую загрузку `.env`, как только передан любой флаг
+`--env-file`, поэтому завершающий `--env-file .env` обязателен. Без него
+`POSTGRES_PASSWORD`, `ADMIN_PRIVATE_KEY` и `JWT_SECRET` (которые вы поместили в
+`.env` выше) окажутся пустыми, и стек запустится некорректно.
+
+> Запускайте сервисы до настройки экземпляра. Индексатор получает события в
+> реальном времени, поэтому если сначала поднять стек, `AllowMint` и ваш первый
+> депозит будут проиндексированы по порядку без необходимости в бэкфилле.
+
+</Step>
+
+<Step title="Настройка экземпляра">
+
+Когда стек запущен, добавьте токен в белый список и зарегистрируйте оператора с
+помощью cargo-бинарников из `scripts/devnet`.
+
+1. **Allow Mint**: добавьте в белый список минт токена, который хотите
+   поддерживать (например, Devnet USDC,
+   `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`):
+
+   ```bash
+   cargo run --bin allow_mint -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <MINT_ADDRESS>
+   ```
+
+2. **Add Operator**: зарегистрируйте публичный ключ оператора со шага «Создание
+   keypair оператора»:
+
+   ```bash
+   cargo run --bin add_operator -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <OPERATOR_PUBKEY>
+   ```
+
+</Step>
+
+</Steps>
+
+<Warning>
+
+Это руководство рассчитано на Solana devnet. Для Mainnet:
+
+- ID программ зашиты в код через `declare_id!()`: убедитесь, что вы используете
+  правильные ID для Mainnet из репозитория
+- Эндпоинты Yellowstone gRPC требуют тарифа для Mainnet; эндпоинты devnet не
+  будут передавать события Mainnet
+- Кошелёк оператора оплачивает комиссии в SOL при каждом вызове `ReleaseFunds`,
+  поэтому рассчитывайте баланс SOL исходя из ожидаемого объёма выводов
+- Смените все учётные данные по умолчанию (Grafana, PostgreSQL) перед любым
+  публичным развёртыванием
+
+</Warning>
+
+## Эксплуатация
+
+### Администрирование экземпляра
+
+После настройки экземпляром управляет keypair администратора эскроу. В `c9e2240`
+в `scripts/devnet` есть только перечисленные выше команды настройки, а также
+тестовые команды `deposit` и `withdraw`. Для блокировки минта, отзыва оператора
+и передачи роли администратора CLI-скрипта нет; отправьте инструкции
+[BlockMint](/developers/docs/tools/private-channels/instructions/block-mint),
+[RemoveOperator](/developers/docs/tools/private-channels/instructions/remove-operator)
+и [SetNewAdmin](/developers/docs/tools/private-channels/instructions/set-new-admin)
+с помощью сгенерированных
+[клиентов программы эскроу](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/private-channel-escrow-program/clients).
+`BlockMint` закрывает аккаунт `AllowedMint` этого минта. Новые депозиты этого
+минта завершаются ошибкой, как и `ReleaseFunds`, который читает тот же аккаунт:
+выводы этого минта не смогут пройти расчёт, пока вы снова не выполните для него
+`allow_mint`.
+
+### Полезные команды
+
+```bash
+# View logs (all services)
+make docker-devnet-logs
+
+# View logs (specific service)
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana
+
+# Stop services
+make docker-devnet-down
+
+# Stop and wipe all state (volumes)
+make docker-devnet-clean
+```
+
+### Наблюдаемость
+
+В стек входят Prometheus, Grafana и cAdvisor для метрик и мониторинга
+контейнеров. Grafana работает на порту `37429`, опубликованном на всех сетевых
+интерфейсах.
+
+<Warning>
+  В `.env.devnet` пароль администратора Grafana (`GF_ADMIN_PASSWORD`) равен
+  `admin`. Переопределите его в `.env` до запуска стека и закройте порт 37429
+  файрволом для сетей за пределами localhost.
+</Warning>
+
+## Устранение неполадок
+
+### Баланс канала не обновляется после депозита
+
+1. Убедитесь в обозревателе Mainnet, что транзакция депозита в Mainnet прошла
+2. Проверьте, что `indexer-solana` запущен:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana`
+3. Проверьте, что `operator-solana` запущен:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-solana`
+4. Убедитесь, что ваш эндпоинт Yellowstone gRPC доступен, а токен действителен
+   (`DEVNET_YELLOWSTONE_ENDPOINT`, `INDEXER_YELLOWSTONE_TOKEN`)
+5. Подождите до 30 секунд после ончейн-подтверждения: перед зачислением индексатор
+   применяет задержку для обеспечения финальности
+
+### Вывод не проходит расчёт в Mainnet
+
+1. Проверьте, что `indexer-private-channel` запущен:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-private-channel`
+2. Проверьте, что `operator-private-channel` запущен:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-private-channel`
+3. Убедитесь, что keypair оператора в `ADMIN_PRIVATE_KEY` соответствует ключу,
+   зарегистрированному через `AddOperator` в ончейне
+4. Если `operator-private-channel` завершается при запуске с `SMT root mismatch` в
+   логах, значит, корень SMT, перестроенный из базы данных, не совпадает с
+   ончейн-значением `withdrawal_transactions_root`. Перед перезапуском следуйте
+   [руководству репозитория по остановке конвейера выводов](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/runbooks/withdrawal_pipeline_halt_runbook.md)
+
+### Ошибки аутентификации JWT (401 на все запросы)
+
+1. Убедитесь, что `JWT_SECRET` одинаков в контейнерах шлюза и сервиса
+   аутентификации
+2. Убедитесь, что стек запущен с `--profile auth`
+3. Срок действия токенов истекает через 24 часа; пройдите аутентификацию заново,
+   чтобы получить новый токен
+
+### Первая сборка занимает слишком много времени
+
+Это нормально. Первая команда `make docker-devnet-build` компилирует все сервисы
+на Rust и на обычном оборудовании может занять 30–60 минут. Последующие сборки
+используют кэш слоёв Docker и проходят значительно быстрее.
+
+## Дальнейшие шаги
+
+<Columns cols={2}>
+  <Card
+    title="Быстрый старт"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Проверьте своё развёртывание: депозит, перевод и вывод в devnet.
+  </Card>
+  <Card
+    title="Конфигурация"
+    href="/developers/docs/tools/private-channels/operators/configuration"
+  >
+    Полный справочник по переменным окружения для всех сервисов.
+  </Card>
+  <Card
+    title="Аутентификация и роли"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Настройте аутентификацию JWT и создайте пользователей с ролью оператора.
+  </Card>
+  <Card
+    title="Инструкции"
+    href="/developers/docs/tools/private-channels/instructions/create-instance"
+  >
+    Полный справочник по всем ончейн-инструкциям.
+  </Card>
+</Columns>

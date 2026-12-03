@@ -1,0 +1,777 @@
+---
+title: Повний цикл транзакції в Kora
+description:
+  Цей посібник навчить вас реалізовувати повний цикл безгазової транзакції за допомогою Kora RPC, зокрема інструкції з оплати та підписання транзакцій.
+date: 2025-08-26
+---
+
+_Останнє оновлення: 2025-10-31_
+
+## Що ви створите
+
+У короткому посібнику ви навчилися налаштовувати Kora RPC і виконувати базові
+виклики. Тепер ми створимо повноцінну систему безгазових транзакцій, яка
+демонструє всі можливості Kora. До кінця цього посібника ви реалізуєте
+цикл транзакції, який:
+
+- Створює кілька інструкцій переказу (токени SPL і SOL)
+- Отримує від Kora інструкції з оплати для покриття комісій
+- Підписує транзакції ключами користувача, поки Kora сплачує комісії за газ
+- Надсилає повністю підписані транзакції в мережу Solana
+
+Кінцевий результат — робоча система безгазових транзакцій:
+
+```shell
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KORA GASLESS TRANSACTION DEMO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[1/6] Initializing clients
+  → Kora RPC: http://localhost:8080/
+  → Solana RPC: http://127.0.0.1:8899
+
+[2/6] Setting up keypairs
+  → Sender: BYJVBqQ2xV9GECc84FeoPQy2DpgoonZQFQu97MMWTbBc
+  → Destination: C8MC9E6nf9Am1rVqdDedDavm53uCJMiSwarEko1aXmny
+  → Kora signer address: 3Z1Ef7YaxK8oUMoi6exf7wYZjZKWJJsrzJXSt1c3qrDE
+
+[3/6] Creating demonstration instructions
+  → Payment token: 9BgeTKqmFsPVnfYscfM6NvsgmZxei7XfdciShQ6D3bxJ
+  ✓ Token transfer instruction created
+  ✓ SOL transfer instruction created
+  ✓ Memo instruction created
+  → Total: 3 instructions
+
+[4/6] Estimating Kora fee and assembling payment instruction
+  → Fee payer: 3Z1Ef7Ya...
+  → Blockhash: 7HZUaMqV...
+  ✓ Estimate transaction built
+  ✓ Payment instruction received from Kora
+
+[5/6] Creating and signing final transaction (with payment)
+  ✓ Final transaction built with payment
+  ✓ Transaction signed by user
+
+[6/6] Signing transaction with Kora and sending to Solana cluster
+  ✓ Transaction co-signed by Kora
+  ✓ Transaction submitted to network
+  ⏳ Awaiting confirmation...
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+SUCCESS: Transaction confirmed on Solana
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Transaction signature:
+41hmwmkMfHR5mmhG9sNkjiakwHxpmr1H3Gi3bBL8v5PbsRrH7FhpUT8acHaf2mrPKNVD894dSYXfjp6LfAbVpcCE
+```
+
+Створімо її крок за кроком.
+
+## Передумови
+
+Перш ніж почати цей посібник, переконайтеся, що ви маєте:
+
+- Пройдений
+  [короткий посібник Kora](/developers/docs/tools/kora/getting-started/quick-start) — ми
+  використаємо те саме тестове середовище, що й у ньому.
+- [**Node.js**](https://nodejs.org/en/download) (LTS або новіша версія) і
+  [pnpm](https://pnpm.io/) (демонстраційний клієнт має lock-файл pnpm)
+- [**Solana CLI**](/developers/docs/quickstart) версії 2.2.x або новішої
+- **Знайомство** з
+  [транзакціями Solana](/developers/docs/core/transactions) та
+  [токенами SPL](/developers/docs/tokens/basics)
+- Запущений сервер Kora RPC із налаштованими підписувачами (інструкції дивіться в
+  [короткому посібнику](/developers/docs/tools/kora/getting-started/quick-start))
+
+## Цикл транзакції в Kora
+
+Kora уможливлює безгазові транзакції, виступаючи платником комісій за
+транзакції ваших користувачів. Цикл безгазової транзакції складається з таких основних кроків:
+
+1. **Створення транзакції** — формування бажаної транзакції користувача (перекази,
+   виклики програм тощо)
+2. **Оцінка комісії** — створення оціночної транзакції для розрахунку необхідних
+   комісій
+3. **Інструкція з оплати** — отримання від Kora інструкції з оплати, яка вказує
+   розмір комісії
+4. **Підписання користувачем** — користувач підписує транзакцію разом з інструкцією
+   з оплати
+5. **Співпідписання Kora** — Kora перевіряє оплату та співпідписує транзакцію як платник комісії
+6. **Надсилання** — надсилання повністю підписаної транзакції в Solana
+
+_\*Примітка: Kora можна налаштувати так, щоб оплата не вимагалася, але ми використовуємо її,
+щоб продемонструвати повний цикл._
+
+## Налаштування проєкту
+
+### Особливості сервера Kora
+
+- **Список дозволених токенів** — для оплати можна використовувати лише токени, налаштовані в `kora.toml`.
+  Переконайтеся, що токен, визначений у вашому `.env`, додано до списку дозволених у
+  [kora.toml](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/getting-started/demo/server/kora.toml).
+- **Обмеження програм** — транзакції можуть взаємодіяти лише з програмами зі списку дозволених.
+  Ми попередньо налаштували
+  [kora.toml](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/getting-started/demo/server/kora.toml)
+  так, щоб дозволити взаємодію з System Program, Token Program, Compute Unit
+  Program і Memo program.
+
+### Налаштування клієнта
+
+_Цей посібник передбачає, що ви пройшли
+[короткий посібник](/developers/docs/tools/kora/getting-started/quick-start) і налаштували демонстраційний
+проєкт. Якщо ні, спочатку зробіть це._
+
+Перейдіть до каталогу демонстраційного клієнта:
+
+```shell
+cd kora/examples/getting-started/demo/client
+```
+
+> **Примітка**: файли демонстрації розташовані в
+> [репозиторії GitHub](https://github.com/solana-foundation/kora/tree/v2.0.5/examples/getting-started/demo),
+> оскільки для них потрібне повноцінне середовище розробки.
+
+## Реалізація
+
+Перш ніж запускати демонстрацію, пройдімося крок за кроком по
+[повній реалізації демо](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/getting-started/demo/client/src/full-demo.ts):
+
+### Імпорти та конфігурація
+
+Наша демонстрація починається з необхідних імпортів і конфігурації:
+
+```ts
+import { KoraClient } from "@solana/kora";
+import {
+  createKeyPairSignerFromBytes,
+  getBase58Encoder,
+  createNoopSigner,
+  address,
+  getBase64EncodedWireTransaction,
+  partiallySignTransactionMessageWithSigners,
+  Blockhash,
+  Base64EncodedWireTransaction,
+  partiallySignTransaction,
+  TransactionVersion,
+  Instruction,
+  KeyPairSigner,
+  Rpc,
+  SolanaRpcApi,
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  MicroLamports,
+  appendTransactionMessageInstructions
+} from "@solana/kit";
+import { getAddMemoInstruction } from "@solana-program/memo";
+import { createRecentSignatureConfirmationPromiseFactory } from "@solana/transaction-confirmation";
+import {
+  updateOrAppendSetComputeUnitLimitInstruction,
+  updateOrAppendSetComputeUnitPriceInstruction
+} from "@solana-program/compute-budget";
+import dotenv from "dotenv";
+import path from "path";
+
+dotenv.config({ path: path.join(process.cwd(), "..", ".env") });
+
+const CONFIG = {
+  computeUnitLimit: 200_000,
+  computeUnitPrice: 1_000_000n as MicroLamports,
+  solanaRpcUrl: "http://127.0.0.1:8899",
+  solanaWsUrl: "ws://127.0.0.1:8900",
+  koraRpcUrl: "http://localhost:8080/"
+};
+```
+
+Ми імпортуємо клієнт Kora з
+[Kora SDK](https://www.npmjs.com/package/@solana/kora) та кілька типів і допоміжних функцій
+з бібліотеки Solana Kit для створення транзакцій.
+
+Також ми створюємо глобальний об’єкт конфігурації, який визначає:
+
+- **Обчислювальний бюджет** — одиниці та ціну для пріоритизації транзакцій
+- **Кінцеві точки RPC** — локальні сервери Solana і Kora RPC
+
+Повідомлення транзакцій далі в цьому посібнику використовують версію 0
+(`createTransactionMessage({ version: 0 })`), яка підтримує таблиці пошуку
+адрес.
+
+Поки залиште ці значення за замовчуванням — після демонстрації ви зможете експериментувати з іншими
+значеннями, щоб побачити, як вони впливають на цикл транзакції.
+
+### Допоміжні функції
+
+Демонстрація містить допоміжну функцію для завантаження keypair зі змінних
+середовища:
+
+```ts
+async function getEnvKeyPair(envKey: string) {
+  if (!process.env[envKey]) {
+    throw new Error(`Environment variable ${envKey} is not set`);
+  }
+  const base58Encoder = getBase58Encoder();
+  const b58SecretEncoded = base58Encoder.encode(process.env[envKey]);
+  return await createKeyPairSignerFromBytes(b58SecretEncoded);
+}
+```
+
+Ця функція:
+
+- Зчитує приватні ключі в кодуванні base58 зі змінних середовища
+- Кодує рядок приватного ключа в масив байтів U8
+- Перетворює їх на об’єкти підписувачів keypair
+
+### Крок 1: Ініціалізація клієнтів
+
+Спершу налаштуємо з’єднання з Kora і Solana:
+
+```ts
+async function initializeClients() {
+  console.log("\n[1/6] Initializing clients");
+  console.log("  → Kora RPC:", CONFIG.koraRpcUrl);
+  console.log("  → Solana RPC:", CONFIG.solanaRpcUrl);
+
+  const client = new KoraClient({
+    rpcUrl: CONFIG.koraRpcUrl
+    // apiKey: process.env.KORA_API_KEY, // Uncomment if authentication is enabled
+    // hmacSecret: process.env.KORA_HMAC_SECRET, // Uncomment if HMAC is enabled
+  });
+
+  const rpc = createSolanaRpc(CONFIG.solanaRpcUrl);
+  const rpcSubscriptions = createSolanaRpcSubscriptions(CONFIG.solanaWsUrl);
+
+  const confirmTransaction = createRecentSignatureConfirmationPromiseFactory({
+    rpc,
+    rpcSubscriptions
+  });
+
+  return { client, rpc, confirmTransaction };
+}
+```
+
+Ця функція:
+
+- Створює екземпляр клієнта Kora, передаючи URL нашого Kora RPC.
+- Встановлює RPC-з’єднання із Solana з підтримкою підписок (ми використаємо його
+  для надсилання транзакцій у кластер Solana та підтвердження їх)
+- Налаштовує утиліти підтвердження транзакцій
+
+_Примітка: наш файл
+[kora.toml](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/getting-started/demo/server/kora.toml)
+не містить автентифікації, тому нам не потрібно передавати ключ API
+або секрет HMAC, але ми залишили закоментований код для довідки._
+
+### Крок 2: Налаштування ключів
+
+Завантажте необхідні keypair зі змінних середовища та отримайте адресу підписувача
+Kora:
+
+```ts
+async function setupKeys(client: KoraClient) {
+  console.log("\n[2/6] Setting up keypairs");
+
+  const testSenderKeypair = await getEnvKeyPair("TEST_SENDER_KEYPAIR");
+  const destinationKeypair = await getEnvKeyPair("DESTINATION_KEYPAIR");
+  const { signer_address } = await client.getPayerSigner();
+
+  console.log("  → Sender:", testSenderKeypair.address);
+  console.log("  → Destination:", destinationKeypair.address);
+  console.log("  → Kora signer address:", signer_address);
+
+  return { testSenderKeypair, destinationKeypair, signer_address };
+}
+```
+
+Тут ми використовуємо нашу функцію `getEnvKeyPair`, щоб завантажити keypair зі
+змінних середовища. Ці keypair представляють:
+
+- **Відправник** — користувач, який ініціює транзакцію та відповідає за оплату
+  вузлу Kora в платіжному токені.
+- **Одержувач** — отримувач переказів.
+
+Ми також використовуємо метод `getPayerSigner`, щоб отримати адресу підписувача Kora. Це
+адреса, яка використовуватиметься для підписання транзакції підписом Kora.
+Важливо отримати валідного підписувача від вузла Kora і послідовно використовувати його
+протягом усього циклу транзакції.
+
+### Крок 3: Створення демонстраційних інструкцій
+
+Далі ми формуємо набір інструкцій, які наш `testSender` хоче надіслати в
+мережу. Деякі з цих інструкцій ми створимо за допомогою клієнта Kora, а інші — за допомогою
+бібліотеки @solana/programs, щоб продемонструвати,
+як використовувати обидва підходи.
+
+```ts
+async function createInstructions(
+  client: KoraClient,
+  testSenderKeypair: KeyPairSigner,
+  destinationKeypair: KeyPairSigner
+) {
+  console.log("\n[3/6] Creating demonstration instructions");
+
+  const paymentToken = await client
+    .getConfig()
+    .then((config) => config.validation_config.allowed_spl_paid_tokens[0]);
+  console.log("  → Payment token:", paymentToken);
+
+  // Create token transfer (will initialize ATA if needed)
+  const transferTokens = await client.transferTransaction({
+    amount: 10_000_000, // 10 USDC (6 decimals)
+    token: paymentToken,
+    source: testSenderKeypair.address,
+    destination: destinationKeypair.address
+  });
+  console.log("  ✓ Token transfer instruction created");
+
+  // Create SOL transfer
+  const transferSol = await client.transferTransaction({
+    amount: 10_000_000, // 0.01 SOL (9 decimals)
+    token: "11111111111111111111111111111111", // SOL mint address
+    source: testSenderKeypair.address,
+    destination: destinationKeypair.address
+  });
+  console.log("  ✓ SOL transfer instruction created");
+
+  // Add memo instruction
+  const memoInstruction = getAddMemoInstruction({
+    memo: "Hello, Kora!"
+  });
+  console.log("  ✓ Memo instruction created");
+
+  const instructions = [
+    ...transferTokens.instructions,
+    ...transferSol.instructions,
+    memoInstruction
+  ];
+
+  console.log(`  → Total: ${instructions.length} instructions`);
+  return { instructions, paymentToken };
+}
+```
+
+Тут відбувається чимало, тож розгляньмо все крок за кроком:
+
+1. Ми використовуємо `getConfig`, щоб отримати платіжний токен з конфігурації Kora.
+   Оскільки ми самі налаштували сервер, ми знаємо, що в списку дозволених лише один токен,
+   тож можемо звернутися до нього напряму за першою позицією
+   (`config.validation_config.allowed_spl_paid_tokens[0]`).
+2. Ми створюємо інструкцію переказу токена за допомогою методу `transferTransaction`
+   клієнта Kora. Це допоміжний метод, який спрощує
+   створення інструкції переказу токена.
+3. Ми створюємо інструкцію переказу SOL за допомогою методу `transferTransaction`
+   клієнта Kora. Ми додаємо її тут, щоб показати, як створювати
+   перекази SOL за допомогою клієнта Kora. Зверніть увагу: ми використовуємо mint нативного SOL
+   `11111111111111111111111111111111`, щоб вказати, що хочемо переказати SOL,
+   а не виконати переказ токена SPL.
+4. Ми додаємо інструкцію memo за допомогою функції `getAddMemoInstruction`
+   з бібліотеки @solana/programs.
+5. Ми об’єднуємо всі інструкції в один масив. Цей масив ми використаємо
+   для створення оціночної транзакції на наступному кроці.
+
+### Крок 4: Отримання інструкції з оплати від Kora
+
+Створіть транзакцію, яка сформує інструкцію з оплати для Kora в
+обмін на комісії, необхідні для виконання транзакції.
+
+```ts
+async function getPaymentInstruction(
+  client: KoraClient,
+  instructions: Instruction[],
+  testSenderKeypair: KeyPairSigner,
+  paymentToken: string
+): Promise<{ paymentInstruction: Instruction }> {
+  console.log("\n[4/6] Estimating Kora fee and assembling payment instruction");
+
+  const { signer_address } = await client.getPayerSigner();
+  const noopSigner = createNoopSigner(address(signer_address));
+  const latestBlockhash = await client.getBlockhash();
+
+  console.log("  → Fee payer:", signer_address.slice(0, 8) + "...");
+  console.log("  → Blockhash:", latestBlockhash.blockhash.slice(0, 8) + "...");
+
+  // Create estimate transaction to get payment instruction
+  const estimateTransaction = pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(noopSigner, tx),
+    (tx) =>
+      setTransactionMessageLifetimeUsingBlockhash(
+        {
+          blockhash: latestBlockhash.blockhash as Blockhash,
+          lastValidBlockHeight: 0n
+        },
+        tx
+      ),
+    (tx) => appendTransactionMessageInstructions(instructions, tx),
+    (tx) =>
+      updateOrAppendSetComputeUnitPriceInstruction(CONFIG.computeUnitPrice, tx),
+    (tx) =>
+      updateOrAppendSetComputeUnitLimitInstruction(CONFIG.computeUnitLimit, tx)
+  );
+
+  const signedEstimateTransaction =
+    await partiallySignTransactionMessageWithSigners(estimateTransaction);
+  const base64EncodedWireTransaction = getBase64EncodedWireTransaction(
+    signedEstimateTransaction
+  );
+  console.log("  ✓ Estimate transaction built");
+
+  // Get payment instruction from Kora
+  const paymentInstruction = await client.getPaymentInstruction({
+    transaction: base64EncodedWireTransaction,
+    fee_token: paymentToken,
+    source_wallet: testSenderKeypair.address
+  });
+  console.log("  ✓ Payment instruction received from Kora");
+
+  return { paymentInstruction: paymentInstruction.payment_instruction };
+}
+```
+
+Kora SDK має допоміжний метод `getPaymentInstruction`, який розрахує
+точні комісії, необхідні для транзакції, і створить інструкцію переказу
+оплати. Ось як ми його використовуємо:
+
+1. Спершу ми створюємо `estimateTransaction`, що містить потрібні нам
+   інструкції — ця транзакція буде симульована на сервері Kora, щоб
+   оцінити комісії, необхідні для транзакції.
+2. Потім ми частково підписуємо транзакцію, щоб отримати рядок wire у кодуванні base64.
+3. Ми передаємо нашу wire-транзакцію в кодуванні base64 методу `getPaymentInstruction`
+   разом із платіжним токеном і джерелом оплати. Він поверне
+   об’єкт `Instruction`, який ми можемо додати до нашої транзакції.
+
+Ключові поняття:
+
+- **Валідний blockhash** — ми використовуємо метод `getBlockhash`, щоб отримати валідний
+  blockhash для нашої транзакції. Він потрібен для оцінки транзакції,
+  оскільки вона симулюватиметься на сервері.
+- **Noop-підписувач** — підписувач-заповнювач, який використовується під час створення транзакцій до того, як
+  їх підпише Kora. Це дає змогу вказати платника комісії в нашій транзакції
+  ще до отримання підпису Kora. Докладніше про Noop-підписувачів дивіться в
+  [документації Solana Kit](https://www.solanakit.com/docs/concepts/signers#no-op-signers).
+- **Часткове підписання** — щоб отримати нашу транзакцію як рядок wire у кодуванні base64
+  (він потрібен для надсилання транзакції через Kora RPC), нам потрібно
+  частково підписати транзакцію. Докладніше про часткових підписувачів дивіться в
+  [документації Solana Kit](https://www.solanakit.com/docs/concepts/signers#partial-signers).
+
+### Крок 5: Створення та підписання фінальної транзакції
+
+Тепер, коли в нас є інструкція з оплати, ми можемо створити фінальну транзакцію, яка
+містить наші початкові інструкції та інструкцію з оплати.
+
+```ts
+async function getFinalTransaction(
+  client: KoraClient,
+  paymentInstruction: Instruction,
+  testSenderKeypair: KeyPairSigner,
+  instructions: Instruction[],
+  signer_address: string
+): Promise<Base64EncodedWireTransaction> {
+  console.log("\n[5/6] Creating and signing final transaction (with payment)");
+  const noopSigner = createNoopSigner(address(signer_address));
+
+  // Build final transaction with payment instruction
+  const newBlockhash = await client.getBlockhash();
+  const fullTransaction = pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(noopSigner, tx),
+    (tx) =>
+      setTransactionMessageLifetimeUsingBlockhash(
+        {
+          blockhash: newBlockhash.blockhash as Blockhash,
+          lastValidBlockHeight: 0n
+        },
+        tx
+      ),
+    (tx) =>
+      appendTransactionMessageInstructions(
+        [...instructions, paymentInstruction],
+        tx
+      ),
+    (tx) =>
+      updateOrAppendSetComputeUnitPriceInstruction(CONFIG.computeUnitPrice, tx),
+    (tx) =>
+      updateOrAppendSetComputeUnitLimitInstruction(CONFIG.computeUnitLimit, tx)
+  );
+  console.log("  ✓ Final transaction built with payment");
+
+  // Sign with user keypair
+  const signedFullTransaction =
+    await partiallySignTransactionMessageWithSigners(fullTransaction);
+  const userSignedTransaction = await partiallySignTransaction(
+    [testSenderKeypair.keyPair],
+    signedFullTransaction
+  );
+  const base64EncodedWireFullTransaction = getBase64EncodedWireTransaction(
+    userSignedTransaction
+  );
+  console.log("  ✓ Transaction signed by user");
+
+  return base64EncodedWireFullTransaction;
+}
+```
+
+Ми використовуємо ту саму функцію `pipe`, щоб зібрати транзакцію. Наша фінальна
+транзакція містить:
+
+- Наші початкові інструкції
+- Інструкцію з оплати
+- Новий blockhash
+- Того самого noop-підписувача, якого ми раніше використали для створення оціночної транзакції
+
+Потім ми викликаємо ту саму функцію `partiallySignTransactionMessageWithSigners`, щоб
+отримати рядок wire транзакції в кодуванні base64. Однак цього разу ми також
+викликаємо `partiallySignTransaction`, щоб підписати транзакцію нашим
+`testSenderKeypair`. Хоча мережеві комісії сплачує наш вузол Kora, наш
+`testSender` усе одно має підписати, щоб авторизувати оплату токенами та інші
+інструкції переказу, які ми створили. Для вузлів Kora, що не вимагають оплати,
+деякі інструкції можуть не потребувати цього кроку підписання. Нарешті, ми повертаємо
+рядок wire транзакції в кодуванні base64.
+
+### Крок 6: Надсилання транзакції
+
+Нарешті, нам потрібно, щоб вузол Kora підписав транзакцію, аби ми могли надіслати
+повністю підписану транзакцію в мережу. Для цього ми викликаємо
+метод `signTransaction` клієнта Kora.
+
+```ts
+async function submitTransaction(
+  client: KoraClient,
+  rpc: Rpc<SolanaRpcApi>,
+  confirmTransaction: ReturnType<
+    typeof createRecentSignatureConfirmationPromiseFactory
+  >,
+  signedTransaction: Base64EncodedWireTransaction,
+  signer_address: string
+) {
+  console.log(
+    "\n[6/6] Signing transaction with Kora and sending to Solana cluster"
+  );
+
+  // Get Kora's signature
+  const { signed_transaction } = await client.signTransaction({
+    transaction: signedTransaction,
+    signer_key: signer_address
+  });
+  console.log("  ✓ Transaction co-signed by Kora");
+
+  // Submit to Solana network
+  const signature = await rpc
+    .sendTransaction(signed_transaction as Base64EncodedWireTransaction, {
+      encoding: "base64"
+    })
+    .send();
+  console.log("  ✓ Transaction submitted to network");
+
+  console.log("  ⏳ Awaiting confirmation...");
+  await confirmTransaction({
+    commitment: "confirmed",
+    signature,
+    abortSignal: new AbortController().signal
+  });
+
+  console.log("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("SUCCESS: Transaction confirmed on Solana");
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("\nTransaction signature:");
+  console.log(signature);
+
+  return signature;
+}
+```
+
+Тут ми робимо три речі:
+
+1. Ми викликаємо метод `signTransaction` клієнта Kora, щоб вузол Kora
+   підписав транзакцію. Вузол проаналізує транзакцію, щоб переконатися,
+   що оплата достатня, а потім підпише її. _Примітка: деякі вузли Kora
+   можуть увімкнути `signTransaction` без вимоги оплати. Ви можете перевірити
+   конфігурацію свого вузла, щоб дізнатися, чи це ввімкнено, виконавши
+   `getConfig()`._
+2. Ми надсилаємо повністю підписану транзакцію в мережу Solana за допомогою RPC-клієнта
+   Solana.
+3. Ми чекаємо підтвердження транзакції в мережі.
+
+### Головна функція-оркестратор
+
+Головна функція поєднує все разом і викликає кожну з наших функцій
+послідовно:
+
+```ts
+async function main() {
+  console.log("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("KORA GASLESS TRANSACTION DEMO");
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+  try {
+    // Step 1: Initialize clients
+    const { client, rpc, confirmTransaction } = await initializeClients();
+
+    // Step 2: Setup keys
+    const { testSenderKeypair, destinationKeypair, signer_address } =
+      await setupKeys(client);
+
+    // Step 3: Create demo instructions
+    const { instructions, paymentToken } = await createInstructions(
+      client,
+      testSenderKeypair,
+      destinationKeypair
+    );
+
+    // Step 4: Get payment instruction from Kora
+    const { paymentInstruction } = await getPaymentInstruction(
+      client,
+      instructions,
+      testSenderKeypair,
+      paymentToken
+    );
+
+    // Step 5: Create and partially sign final transaction
+    const finalSignedTransaction = await getFinalTransaction(
+      client,
+      paymentInstruction,
+      testSenderKeypair,
+      instructions,
+      signer_address
+    );
+
+    // Step 6: Get Kora's signature and submit to Solana cluster
+    await submitTransaction(
+      client,
+      rpc,
+      confirmTransaction,
+      finalSignedTransaction,
+      signer_address
+    );
+  } catch (error) {
+    console.error("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("ERROR: Demo failed");
+    console.error("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("\nDetails:", error);
+    process.exit(1);
+  }
+}
+
+main().catch((e) => console.error("Error:", e));
+```
+
+## Запуск повної демонстрації
+
+Щоб запустити повну демонстрацію безгазової транзакції:
+
+### 1. Переконайтеся, що передумови виконано
+
+Відкрийте три вікна термінала:
+
+1. Запустіть локальний тестовий validator:
+
+```bash
+solana-test-validator -r
+```
+
+2. Запустіть свій сервер Kora RPC (з каталогу examples/getting-started/demo/server):
+
+```bash
+kora rpc start --signers-config signers.toml
+```
+
+3. Ініціалізуйте середовище (з каталогу examples/getting-started/demo/client):
+
+```bash
+pnpm init-env
+```
+
+### 2. Запустіть демонстрацію
+
+```bash
+# From the client directory
+pnpm full-demo
+```
+
+### 3. Очікуваний результат
+
+Ви маєте побачити покрокове виконання з успішною транзакцією в
+кінці. Транзакція:
+
+- Перекаже токени від відправника до одержувача
+- Перекаже SOL від відправника до одержувача
+- Міститиме повідомлення memo «Hello, Kora!»
+- Сплатить комісії оператору вузла Kora в налаштованому вами токені SPL
+- Матиме комісії за газ, сплачені оператором вузла Kora
+
+## Підсумок: розуміння процесу
+
+Розгляньмо, що відбувається в цій демонстрації:
+
+1. **Намір користувача** — користувач сформував транзакцію, що містила різні
+   інструкції, які він хотів виконати.
+2. **Оцінка комісії** — Kora розрахувала вартість транзакції в
+   бажаному токені користувача та створила інструкцію з оплати.
+3. **Збирання транзакції** — користувач зібрав фінальну транзакцію, що містила
+   його заплановані інструкції та інструкцію з оплати Kora.
+4. **Підписання транзакції** — користувач частково підписав транзакцію своїм
+   keypair і надіслав вузлу Kora для підписання після перевірки достатності
+   оплати.
+5. **Атомарне виконання** — користувач надсилає транзакцію в Solana, і все
+   відбувається в межах однієї транзакції:
+   - Виконуються заплановані користувачем перекази
+   - Оплата комісій переказується Kora
+   - Kora сплачує комісії мережі Solana та підписує транзакцію
+
+Ось так користувачам не потрібно мати SOL для оплати комісій за газ — вони можуть платити
+за все токенами, які вже мають.
+
+## Усунення несправностей
+
+### Поширені проблеми
+
+**Помилка валідації транзакції**
+
+- Переконайтеся, що всі програми додано до списку дозволених у `kora.toml`
+- Перевірте, що mint-адреси токенів є в `allowed_spl_paid_tokens`
+- Переконайтеся, що транзакція не перевищує `max_allowed_lamports`
+
+**Помилка генерації інструкції з оплати**
+
+- Переконайтеся, що оціночна транзакція має новий blockhash для симуляції
+- Перевірте, що платіжна адреса Kora має ініціалізовані ATA
+- Перевірте, що платіжний токен налаштовано правильно
+
+**Помилка перевірки підпису**
+
+- Переконайтеся, що додано всіх необхідних підписувачів (Kora та будь-яких підписувачів, потрібних для
+  оплати токенами чи інших інструкцій у вашій транзакції)
+- Перевірте, що транзакцію не змінювали після підписання
+- Перевірте, що keypair завантажено правильно
+
+## Підсумок
+
+Ви реалізували повний цикл безгазової транзакції
+з Kora.
+
+З Kora вашим користувачам ніколи не потрібно сплачувати мережеві комісії чи мати SOL. Створюєте ви
+необанк, ігрову платформу чи платформу ліквідного стейкінгу — безгазові
+транзакції Kora усувають головну перешкоду для залучення користувачів.
+
+> **Порада:** для простішої інтеграції ознайомтеся з
+> [посібником із Kit Client](/developers/docs/tools/kora/guides/kit-client). API
+> `createKitKoraClient()` автоматично керує blockhash, оцінкою комісій,
+> додаванням інструкції з оплати та надсиланням транзакції —
+> скорочуючи ручні кроки, показані в цьому посібнику, до кількох рядків коду.
+
+## Додаткові ресурси
+
+- **Потрібна допомога?** Ставте запитання на
+  [Solana Stack Exchange](https://solana.stackexchange.com/) з тегом `Kora`
+- [**Посібник із конфігурації Kora**](/developers/docs/tools/kora/operators/configuration) —
+  докладні параметри конфігурації
+- [**Посібник із підписувачів**](/developers/docs/tools/kora/operators/signers) — керування різними
+  типами підписувачів
+- [**Довідник API**](/developers/docs/tools/kora/json-rpc-api) — повна документація
+  методів RPC
+- [**Репозиторій GitHub**](https://github.com/solana-foundation/kora) — вихідний
+  код і приклади
+- [**Kora SDK**](https://www.npmjs.com/package/@solana/kora) — SDK для
+  взаємодії з кінцевими точками Kora RPC

@@ -1,0 +1,106 @@
+---
+title: Розгортання програм
+sidebarTitle: "Розгортання програм"
+description: Розгортання, оновлення та верифікація програм Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/builtin-programs
+  - /developers/docs/core/transactions
+---
+
+<Info>
+  **Підсумок**
+
+  Програми, розгорнуті через loader-v3, можна оновлювати, якщо встановлено
+  повноваження на оновлення. Відкликання цих повноважень робить програму
+  незмінною. Розглянуто механізм оновлення, інструкції розгортання й оновлення
+  в loader-v3, верифікацію збірок і доступні loader-програми.
+</Info>
+
+## Розгортання програм
+
+<Columns cols={2}>
+  <Card title="Native Rust" href="/developers/docs/programs/deploying">
+    Розгортайте за допомогою Solana CLI командою `solana program deploy`.
+  </Card>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs/quickstart/local">
+    Розгортайте за допомогою фреймворку Anchor командою `anchor program deploy`.
+  </Card>
+</Columns>
+
+## Оновлення програм
+
+Щоб оновити програму, обліковий запис повинен мати повноваження на оновлення
+(зазвичай це обліковий запис, який первинно [розгорнув програму](/developers/docs/programs/deploying)).
+Під час розгортання або оновлення новий байт-код завантажується до тимчасового
+буферного облікового запису, а потім записується в programdata account.
+Встановлення повноваження на оновлення в `None` робить програму незмінною та
+назавжди унеможливлює подальші оновлення.
+
+### Механізм оновлення
+
+Коли обробляється
+[`UpgradeableLoaderInstruction::Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662),
+середовище виконання робить таке:
+
+1. Перевіряє, що Program account доступний для запису й належить loader-v3.
+2. Перевіряє, що буферний обліковий запис містить стан `Buffer` із правильним
+   authority.
+3. Перевіряє, що `upgrade_authority_address` у ProgramData account збігається та
+   не дорівнює `None`.
+4. Перевіряє, що програму ще не було розгорнуто в поточному slot
+   (`clock.slot != slot`).
+5. Завантажує та верифікує нові ELF-байти з буфера.
+6. Копіює новий байт-код із буфера в ProgramData account і обнуляє решту байтів.
+7. Поповнює ProgramData account до рівня, що звільняє від rent.
+8. Спорожняє буферний обліковий запис (встановлює lamports у 0) і скорочує його дані.
+9. Нова версія набуває чинності в наступному slot (`deployment_slot + 1`).
+
+Сам `Program` account (його стан і вказівник `programdata_address`)
+не змінюється під час оновлення. Оновлюються лише байт-код і метадані slot
+у `ProgramData` account.
+
+## Довідник інструкцій loader-v3
+
+Loader-v3 (BPF Loader Upgradeable) — це поточний loader за замовчуванням для
+розгортання програм у Solana.
+
+| Інструкція                                                                                                  | Опис                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`InitializeBuffer`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L454)      | Встановлює стан буферного облікового запису в `Buffer` із вказаним authority. Завершується помилкою, якщо його вже ініціалізовано.                                                                                                                                        |
+| [`Write`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L469)                 | Записує байти за вказаним зміщенням у буферному обліковому записі. Потрібен підпис authority.                                                                                                                                                               |
+| [`DeployWithMaxDataLen`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L498)  | Створює нову програму: виводить адресу ProgramData, створює ProgramData account через CPI до System Program, верифікує та розгортає ELF із буфера, встановлює стан Program account і позначає його як виконуваний.                   |
+| [`Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)               | Замінює байт-код в наявному ProgramData account програми вмістом буфера.                                                                                                                                                            |
+| [`SetAuthority`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L835)          | Змінює authority для Buffer або ProgramData account. Встановлення `None` для ProgramData робить програму незмінною. Для Buffer authority не можна встановити `None`.                                                                            |
+| [`SetAuthorityChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L892)   | Як `SetAuthority`, але вимагає, щоб нове authority також підписало транзакцію.                                                                                                                                                            |
+| [`Close`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L960)                 | Закриває буферний, неініціалізований обліковий запис або ProgramData account, переказуючи його lamports отримувачу. Закриття ProgramData також записує в кеш програм позначку `Closed`. Неможливо закрити програму, розгорнуту в поточному slot. |
+| [`ExtendProgram`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1058)        | Збільшує виділений розмір ProgramData account на додаткові байти. Без обмежень доступу: жодне authority не підписує, а платник сплачує додатковий rent. Починаючи з [SIMD-0431](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0431-minimum-extend-program-size.md), кожен виклик має додавати щонайменше 10 240 байтів, якщо тільки він не розширює обліковий запис до максимального розміру. Цю інструкцію надсилають `solana program extend` і `solana program deploy` (коли для оновлення потрібно більше місця). |
+| [`ExtendProgramChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1071) | Як `ExtendProgram`, але upgrade authority повинно підписати. Залежить від feature gate: ця функція неактивна в Mainnet і Devnet, тому інструкція завершується помилкою `InvalidInstructionData`.                                                            |
+
+## Верифікація програм
+
+Solana підтримує [верифіковані збірки](/developers/docs/programs/verified-builds), які дають
+змогу користувачам підтвердити, що байт-код програми в мережі відповідає її
+публічному вихідному коду. Фреймворк Anchor надає
+[вбудовану підтримку](https://www.anchor-lang.com/docs/verifiable-builds) верифікованих
+збірок.
+
+Щоб перевірити статус верифікації розгорнутої програми, знайдіть її ID програми
+в
+[Solana Explorer](https://explorer.solana.com/address/PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY)
+або скористайтеся
+[Solana Verifiable Build CLI](https://github.com/solana-foundation/solana-verifiable-build)
+для незалежної верифікації програм у мережі.
+
+## Loader-програми
+
+| Loader                     | Адреса                                       | Можливість оновлення                         | Опис                                           |
+| -------------------------- | --------------------------------------------- | ----------------------------------- | ----------------------------------------------------- |
+| **Native Loader**          | `NativeLoader1111111111111111111111111111111` | Лише через оновлення програмного забезпечення validator | Володіє вбудованими програмами (System, Vote, Compute Budget) та іншими loader |
+| **BPF Loader (v1)**        | `BPFLoader1111111111111111111111111111111111` | Ні (керування loader вимкнено)     | Застарілі програми                                       |
+| **BPF Loader (v2)**        | `BPFLoader2111111111111111111111111111111111` | Ні (керування loader вимкнено)     | Застарілі програми                                       |
+| **BPF Loader Upgradeable** | `BPFLoaderUpgradeab1e11111111111111111111111` | Так, якщо встановлено upgrade authority    | Володіє всіма новорозгорнутими програмами                      |

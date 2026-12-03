@@ -1,0 +1,510 @@
+---
+title: React Hooks
+description: Solana Commerce React フックでカスタム決済 UI を構築
+---
+
+<Warning>
+  **Commerce Kit はメンテナンスされなくなりました**
+
+  Commerce Kit パッケージは、更新や修正を受け取らなくなりました。新しい決済
+  インテグレーションには [Solana Pay](/developers/docs/tools/solana-pay) を使用してください。
+</Warning>
+
+`@solana-commerce/sdk` パッケージは、カスタムの Solana 決済体験を構築するための React フックを提供します。これらのフックは、組み込みの状態管理、自動リトライロジック、エラー処理、UI ヘルパーにより、SOL と SPL トークンの転送を完全に制御できます。
+
+内部では、SDK はキャッシュと状態管理に [TanStack Query](https://tanstack.com/query)、Solana プリミティブに [@solana/kit](https://github.com/anza-xyz/kit) を使用し、ウォレット接続には `@solana-commerce/connector` と連携します。
+
+## インストール
+
+```bash
+npm install @solana-commerce/sdk
+```
+
+## プロバイダーのセットアップ
+
+### `ArcProvider`
+
+`ArcProvider` は、Solana RPC クライアントを初期化し、ネットワーク設定を管理し、すべてのフックにブロックチェーン接続を提供するルートプロバイダーです。SDK フックを使用するコンポーネントは必ずこれでラップする必要があります。
+
+#### Props
+
+- **`config`** (`ArcWebClientConfig`) - Arc クライアントの設定オブジェクト
+- **`children`** (`ReactNode`) - フックにアクセスできる子コンポーネント
+- **`queryClient`** (`QueryClient`、任意) - カスタム TanStack Query クライアント。指定しない場合は、デフォルトのインスタンスが内部で作成されます。
+
+#### `ArcWebClientConfig`
+
+RPC 接続とコミットメントレベルを制御する Arc クライアントの設定です。
+
+##### 必須フィールド
+
+プロバイダーは `useConnectorClient` フックを通じて `@solana-commerce/connector` と自動的に統合されるため、`ConnectorProvider` 内で使用する場合、明示的なコネクター設定は不要です。
+
+##### 任意フィールド
+
+- **`network`** (`'mainnet' | 'devnet' | 'testnet'`) - 接続先の Solana ネットワーク。デフォルト: `'mainnet'`。
+
+- **`rpcUrl`** (`string`) - カスタム RPC エンドポイント URL。指定しない場合は、選択したネットワークの公開エンドポイントを使用します。
+
+- **`commitment`** (`'processed' | 'confirmed' | 'finalized'`) - トランザクションの確認レベル。デフォルト: `'confirmed'`。
+
+- **`debug`** (`boolean`) - デバッグ用の詳細なコンソールログを有効にします。デフォルト: `false`。
+
+- **`autoConnect`** (`boolean`) - コンポーネントのマウント時にウォレットへ自動接続します。デフォルト: `true`。
+
+- **`storage`** (`Storage`) - ウォレット設定を永続化するためのカスタムストレージアダプター。次を実装する必要があります。
+  - `getItem(key: string): string | null`
+  - `setItem(key: string, value: string): void`
+  - `removeItem(key: string): void`
+
+  デフォルト: 利用可能な場合は `window.localStorage`（ブラウザーのみ）。React Native（`AsyncStorage`）やカスタムの SSR セーフなストレージに使用します。
+
+#### `ConnectorProvider` との統合
+
+このプロバイダーは `@solana-commerce/connector` の `ConnectorProvider` と統合されます。必ず `ArcProvider` より前に `ConnectorProvider` でアプリをラップしてください。
+
+```tsx
+import { ConnectorProvider } from "@solana-commerce/connector";
+import { ArcProvider } from "@solana-commerce/sdk";
+
+function App() {
+  return (
+    <ConnectorProvider config={{ autoConnect: true }}>
+      <ArcProvider config={{ network: "mainnet", commitment: "confirmed" }}>
+        <YourApp />
+      </ArcProvider>
+    </ConnectorProvider>
+  );
+}
+```
+
+## コアフック
+
+### `useTransferSOL`
+
+自動リトライロジック、状態管理、UI ヘルパー関数を備えた SOL 転送用のフックです。キャッシュとリクエストの重複排除には TanStack Query を基盤として使用しています。
+
+#### シグネチャ
+
+```typescript
+function useTransferSOL(
+  initialToInput?: string,
+  initialAmountInput?: string
+): UseTransferSOLReturn;
+```
+
+#### パラメーター
+
+- **`initialToInput`** (`string`、任意) - 受取人アドレス入力の初期値。フォームの事前入力に便利です。
+- **`initialAmountInput`** (`string`、任意) - SOL 単位の金額入力の初期値。フォームの事前入力に便利です。
+
+#### 戻り値
+
+```typescript
+interface UseTransferSOLReturn {
+  // Core transfer function
+  transferSOL: (options: TransferSOLOptions) => Promise<TransferSOLResult>;
+
+  // State
+  isLoading: boolean;
+  error: Error | null;
+  data: TransferSOLResult | null;
+  reset: () => void;
+
+  // UI Helpers
+  toInput: string;
+  amountInput: string;
+  setToInput: (value: string) => void;
+  setAmountInput: (value: string) => void;
+  handleToInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleAmountInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleSubmit: (event?: {
+    preventDefault?: () => void;
+  }) => Promise<TransferSOLResult | undefined>;
+  transferFromInputs: () => Promise<TransferSOLResult | undefined>;
+}
+```
+
+##### コア関数
+
+- **`transferSOL`** - SOL 転送を開始します。トランザクションがオンチェーンで確認されると解決される Promise を返します。
+
+##### 状態プロパティ
+
+- **`isLoading`** (`boolean`) - トランザクションの処理中（署名、送信、確認）は `true` になります。ローディングインジケーターやボタンの状態に使用します。
+
+- **`error`** (`Error | null`) - トランザクションがいずれかの段階で失敗した場合のエラーオブジェクト。エラーがない場合は `null`。エラーには、ウォレットによる拒否、残高不足、ネットワーク障害などが含まれます。
+
+- **`data`** (`TransferSOLResult | null`) - トランザクションが成功した場合の結果オブジェクト。署名、アドレス、金額、ブロックチェーンメタデータを含みます。初回の転送成功前は `null` です。
+
+- **`reset`** (`() => void`) - ミューテーション状態をリセットし、`error` と `data` をクリアします。リトライフローや、完了後にフォームをリセットする場合に便利です。
+
+##### UI ヘルパーのプロパティとメソッド
+
+このフックは、フォーム入力向けの組み込み状態管理を提供します。
+
+- **`toInput`** / **`setToInput`** - 受取人アドレス入力フィールドの制御された状態
+
+- **`amountInput`** / **`setAmountInput`** - 金額入力フィールドの制御された状態（lamport ではなく SOL）
+
+- **`handleToInputChange`** - 受取人入力用に事前バインドされた onChange ハンドラー: `<input onChange={handleToInputChange} />`
+
+- **`handleAmountInputChange`** - 金額入力用に事前バインドされた onChange ハンドラー: `<input onChange={handleAmountInputChange} />`
+
+- **`transferFromInputs`** - 現在の `toInput` と `amountInput` の値を使用して SOL を転送する便利なメソッド。金額を SOL から lamport に自動変換します。
+
+- **`handleSubmit`** - `transferFromInputs()` を呼び出し、デフォルトのフォーム動作を防ぐフォーム送信ハンドラー。`<form onSubmit={handleSubmit}>` と一緒に使用します。
+
+#### オプション
+
+```typescript
+interface TransferSOLOptions {
+  to: string | Address; // Recipient wallet address
+  amount: bigint; // Amount in lamports (1 SOL = 1,000,000,000 lamports)
+  from?: string | Address; // Optional sender address (defaults to connected wallet)
+}
+```
+
+- **`to`**（必須）- 受取人の Solana アドレス。文字列または `@solana/kit` の `Address` 型を指定できます。
+
+- **`amount`**（必須）- **lamport** 単位の転送金額（SOL ではありません）。`bigint` である必要があります。`BigInt()` またはリテラル表記を使用します: `1_000_000_000n` = 1 SOL。
+
+- **`from`**（任意）- 送信者アドレス。指定しない場合は、接続中のウォレットのアドレスを使用します。高度なユースケース（例: 別アカウントのために署名する場合）でのみ必要です。
+
+#### 結果
+
+結果には、転送の詳細とトランザクション署名を含むトランザクションメタデータが含まれます。
+
+```typescript
+interface TransferSOLResult {
+  signature: string; // Transaction signature (base58)
+  amount: bigint; // Amount transferred in lamports
+  from: Address; // Sender address
+  to: Address; // Recipient address
+  blockTime?: number; // Unix timestamp when transaction was processed
+  slot?: number; // Slot number where transaction was confirmed
+}
+```
+
+#### 内部アーキテクチャ
+
+**トランザクションビルダー:** このフックは、次を行う共有トランザクションビルダーを使用します。
+
+- 各トランザクションに新しいブロックハッシュを取得します
+- 最小限の手数料で最適化されたトランザクションメッセージを構築します
+- 接続中のウォレットを使用してトランザクションに署名します
+- 単一のフローでトランザクションを送信して確認します
+
+**キャッシュの無効化:** 転送が成功すると、このフックは TanStack Query のキャッシュを自動的に無効化します。対象は次のとおりです。
+
+- 送信者の残高（`from` アドレス）
+- 受取人の残高（`to` アドレス）
+
+これにより、残高を表示するコンポーネント（例: `useArcClient` 経由）は、手動操作なしで自動的に再取得され、更新されます。
+
+**正確な金額変換:** `transferFromInputs()` を使用する場合、浮動小数点の精度エラーを避けるため、金額は文字列ベースの演算で SOL から lamport に変換されます。この変換では次を行います。
+
+- 入力形式を検証します（負の値や無効な数値を拒否）
+- 小数点以下 9 桁まで処理します（1 lamport = 0.000000001 SOL）
+- 必要に応じて小数部分の値を切り捨てまたはパディングします
+- 無効な入力に対して説明的なエラーをスローします
+
+---
+
+### `useTransferToken`
+
+`useTransferSOL` と同様に、このフックは SPL トークンの転送に使用します。転送の処理に加えて、必要に応じて Associated Token Account（ATA）の自動作成も処理します。
+
+#### シグネチャ
+
+```typescript
+function useTransferToken(
+  initialMintInput?: string,
+  initialToInput?: string,
+  initialAmountInput?: string
+): UseTransferTokenReturn;
+```
+
+#### パラメーター
+
+- **`initialMintInput`** (`string`、任意) - トークンの初期 mint アドレス。固定トークンの転送に便利です。
+- **`initialToInput`** (`string`、任意) - 受取人アドレスの初期値。
+- **`initialAmountInput`** (`string`、任意) - トークンの基本単位（小数桁を考慮）での初期金額。
+
+#### 戻り値
+
+```typescript
+interface UseTransferTokenReturn {
+  // Core transfer function
+  transferToken: (
+    options: TransferTokenOptions
+  ) => Promise<TransferTokenResult>;
+
+  // State
+  isLoading: boolean;
+  error: Error | null;
+  data: TransferTokenResult | null;
+  reset: () => void;
+
+  // UI Helpers
+  mintInput: string;
+  toInput: string;
+  amountInput: string;
+  setMintInput: (value: string) => void;
+  setToInput: (value: string) => void;
+  setAmountInput: (value: string) => void;
+  handleMintInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleToInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleAmountInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleSubmit: (event?: {
+    preventDefault?: () => void;
+  }) => Promise<TransferTokenResult | undefined>;
+  transferFromInputs: () => Promise<TransferTokenResult | undefined>;
+}
+```
+
+戻り値は `useTransferSOL` と似ていますが、トークン選択用の追加の `mintInput` 状態が含まれます。
+
+#### オプション
+
+```typescript
+interface TransferTokenOptions {
+  mint: string | Address; // Token mint address
+  to: string | Address; // Recipient wallet address
+  amount: bigint; // Amount in token's smallest unit
+  from?: string | Address; // Optional sender (defaults to connected wallet)
+  createAccountIfNeeded?: boolean; // Auto-create recipient's ATA (default: true)
+  retryConfig?: TransferRetryConfig; // Optional retry configuration
+}
+```
+
+##### 必須フィールド
+
+- **`mint`** - SPL トークンの mint アドレス。例:
+  - USDC: `'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'`
+  - USDT: `'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'`
+
+- **`to`** - 受取人のウォレットアドレス（受取人の token account ではありません）。このフックは正しい Associated Token Account を自動的に導出します。
+
+- **`amount`** - トークンの**最小単位**での転送金額。トークンの小数桁を考慮する必要があります。
+  - USDC（小数 6 桁）: `1_000_000n` = 1 USDC
+  - SOL ラップトークン（小数 9 桁）: `1_000_000_000n` = 1 トークン
+
+##### 任意フィールド
+
+- **`from`** - 送信者のウォレットアドレス。デフォルトは接続中のウォレットです。
+
+- **`createAccountIfNeeded`**（デフォルト: `true`）- 受取人がこの mint の token account を持っていない場合、トランザクションの一部として自動的に作成します。`false` の場合、受取人アカウントが存在しないと転送は失敗します。
+
+  _注_: token account の作成には、メインネットで約
+  0.0015 SOL の返金可能な rent デポジットがかかります（2026 年 10 月時点）。これは送信者が支払います。
+
+- **`retryConfig`** - ブロックハッシュ期限切れ時の自動リトライ設定。[リトライ設定](#retry-configuration) を参照してください。
+
+#### 結果
+
+結果には、転送の詳細とトランザクション署名を含むトランザクションメタデータが含まれます。
+
+```typescript
+interface TransferTokenResult {
+  signature: string; // Transaction signature
+  mint: Address; // Token mint address
+  amount: bigint; // Amount transferred
+  from: Address; // Sender wallet address
+  to: Address; // Recipient wallet address
+  fromTokenAccount: Address; // Sender's token account
+  toTokenAccount: Address; // Recipient's token account
+  createdAccount?: boolean; // Whether recipient's ATA was created
+  blockTime?: number; // Transaction timestamp
+  slot?: number; // Block slot number
+}
+```
+
+#### リトライ設定
+
+このフックには、ネットワーク混雑時によく発生するブロックハッシュの期限切れを処理するための高度なリトライロジックが含まれています。
+
+```typescript
+interface TransferRetryConfig {
+  maxAttempts?: number; // Max retry attempts (default: 3)
+  baseDelay?: number; // Base delay in ms (default: 1000)
+  backoffMultiplier?: number; // Backoff multiplier (default: 1)
+}
+```
+
+- **`maxAttempts`** - トランザクション試行の最大回数。各試行で新しいブロックハッシュを取得します。デフォルト: `3`。
+
+- **`baseDelay`** - 最初のリトライまでの遅延（ミリ秒）。デフォルト: `1000`（1 秒）。
+
+- **`backoffMultiplier`** - 指数バックオフの乗数。各リトライは `baseDelay * (backoffMultiplier ^ attemptNumber)` ミリ秒待機します。
+  - `1` = 線形バックオフ（1s、1s、1s）
+  - `1.5` = 指数バックオフ（1s、1.5s、2.25s）
+  - `2` = 強めの指数バックオフ（1s、2s、4s）
+
+**リトライの仕組み:**
+
+1. **初回試行:** 現在のブロックハッシュでトランザクションを構築し、送信します
+2. **ブロックハッシュの期限切れ:** 確認前にブロックハッシュが古くなると、Solana はトランザクションを拒否します
+3. **自動リトライ:** フックが期限切れを検出し、新しいブロックハッシュを取得してトランザクションを再構築し、再送信します
+4. **指数バックオフ:** ネットワーク混雑を避けるため、各リトライでは待機時間を長くします
+5. **最終的な失敗:** `maxAttempts` 後、コンテキスト付きで `BlockhashExpirationError` をスローします
+
+**リトライが発動しない場合:**
+
+- ブロックハッシュ以外のエラー（資金不足、無効なアカウントなど）は、リトライせずに即座にスローされます
+- リトライメカニズムが発動するのは、ブロックハッシュの期限切れエラーのみです
+
+#### 内部アーキテクチャ
+
+**ATA 管理:**
+
+- `findAssociatedTokenPda` を使用して Associated Token Account を決定論的に導出します（_注: 現時点では Token Program のみがサポートされています_）
+- 送信者が token account を持っているか確認します（送信者がトークンを保有していない場合は早期に失敗します）
+- 受取人が token account を持っているか確認します（必要で `createAccountIfNeeded: true` の場合は作成します）
+- リトライ中の冗長な RPC 呼び出しを避けるため、アカウントチェックは初回試行時にのみ実行されます
+
+**キャッシュの無効化:** 成功時に、次に対する TanStack Query のキャッシュを無効化します。
+
+- この mint に対する送信者のトークン残高
+- この mint に対する受取人のトークン残高
+- 関連するアカウントデータ
+
+これにより、残高を表示するすべての UI コンポーネントが自動的に同期された状態に保たれます。
+
+### `useArcClient`
+
+基盤となる Solana RPC クライアント、ウォレット状態、ネットワーク設定にアクセスするためのフックです。直接 RPC アクセスを必要とする高度なユースケース向けの、より低レベルなフックです。
+
+#### シグネチャ
+
+```typescript
+function useArcClient(): ArcClientSnapshot;
+```
+
+#### 戻り値
+
+```typescript
+interface ArcClientSnapshot {
+  // Wallet State
+  wallet: {
+    wallets: StandardWalletInfo[];
+    selectedWallet: Wallet | null;
+    connected: boolean;
+    connecting: boolean;
+    address: Address | null;
+    signer: TransactionSigner | null;
+    accounts?: Array<{ address: Address; icon?: string; raw?: unknown }>;
+    selectedAccount?: Address | null;
+    capabilities?: { walletSupportsVersioned: boolean };
+    connectors?: Array<{
+      id: string;
+      name: string;
+      icon?: string;
+      available: () => boolean;
+      connect: () => Promise<void>;
+    }>;
+  };
+
+  // Network Configuration
+  network: {
+    rpcUrl: string;
+    isMainnet: boolean;
+    isDevnet: boolean;
+    isTestnet: boolean;
+    canAirdrop: boolean;
+    clusterInfo: ClusterInfo; // { name, rpcUrl, wsUrl?, ... }
+  };
+
+  // Client Configuration
+  config: ArcWebClientConfig;
+
+  // Actions
+  select: (walletName: string) => Promise<void>;
+  disconnect: () => Promise<void>;
+  selectAccount: (accountAddress: Address) => Promise<void>;
+}
+```
+
+##### 状態
+
+`ArcClientSnapshot` は `ArcWebClient` を拡張し、次へのアクセスを提供します。
+
+- ウォレット状態（アドレス、署名者、利用可能なウォレット、機能、ウォレットステータス）
+- ネットワーク設定（RPC エンドポイント、`isMainnet`/`isDevnet`/`isTestnet`、`canAirdrop`、`clusterInfo.name`）
+
+#### ユースケース
+
+**直接 RPC クエリ:**
+
+```tsx
+import { useState, useEffect } from "react";
+import { useArcClient } from "@solana-commerce/sdk";
+import { createSolanaRpc } from "@solana/kit";
+
+function AccountBalance() {
+  const { network, wallet } = useArcClient();
+  const [balance, setBalance] = useState<bigint | null>(null);
+
+  useEffect(() => {
+    if (!wallet.address) return;
+
+    const rpc = createSolanaRpc(network.rpcUrl);
+
+    async function fetchBalance() {
+      // getBalance resolves to { context, value }
+      const { value } = await rpc.getBalance(wallet.address!).send();
+      setBalance(value);
+    }
+
+    fetchBalance();
+  }, [wallet.address, network.rpcUrl]);
+
+  if (!wallet.address) return <div>Connect wallet to see balance</div>;
+
+  if (balance === null) return <div>Loading balance...</div>;
+
+  return <div>Balance: {(Number(balance) / 1e9).toFixed(4)} SOL</div>;
+}
+```
+
+**ネットワーク対応コンポーネント:**
+
+```tsx
+function NetworkIndicator() {
+  const { network } = useArcClient();
+
+  return (
+    <div>
+      <span>Network: {network.clusterInfo.name}</span>
+      {network.canAirdrop && <button onClick={handleAirdrop}>Airdrop</button>}
+    </div>
+  );
+}
+```
+
+**ウォレットに基づく条件付きレンダリング:**
+
+```tsx
+function SendButton() {
+  const { wallet } = useArcClient();
+  const { transferSOL, isLoading } = useTransferSOL();
+
+  if (!wallet.address) {
+    return <div>Connect wallet to send SOL</div>;
+  }
+
+  return (
+    <button
+      onClick={() =>
+        transferSOL({
+          to: "recipient-address",
+          amount: BigInt(1_000_000_000)
+        })
+      }
+      disabled={isLoading}
+    >
+      {isLoading ? "Sending..." : "Send 1 SOL"}
+    </button>
+  );
+}
+```

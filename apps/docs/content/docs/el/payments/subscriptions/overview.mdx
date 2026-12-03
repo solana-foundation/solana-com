@@ -1,0 +1,222 @@
+---
+title: Επισκόπηση
+description: Επισκόπηση του προγράμματος συνδρομών της Solana.
+anchorAliases:
+  on-chain-events: onchain-events
+---
+
+Το Subscriptions Delegation Program επιτρέπει στους προγραμματιστές να δίνουν στους χρήστες τη δυνατότητα να εξουσιοδοτούν
+μελλοντικές μεταφορές token από τα πορτοφόλια τους με σαφή όρια. Έχει σχεδιαστεί για
+επαναλαμβανόμενες πληρωμές, συνδρομές, χρέωση εμπόρων και άλλες ροές όπου ο
+χρήστης δεν πρέπει να υπογράφει χειροκίνητα κάθε μεταφορά.
+
+## Σκοπός
+
+Τα token account της Solana μπορούν να εγκρίνουν μια άλλη αρχή για τη μετακίνηση token, αλλά κάθε
+token account μπορεί να έχει μόνο μία εγκεκριμένη αρχή τη φορά. Αυτό δυσκολεύει
+ένα πορτοφόλι να υποστηρίζει με ασφάλεια περισσότερες ρυθμίσεις δαπανών για το ίδιο
+token, όπως μια μηνιαία συνδρομή, ένα σταθερό όριο δαπανών και μια
+συμφωνία χρέωσης εμπόρου.
+
+Το πρόγραμμα το λύνει αυτό δίνοντας σε κάθε ζεύγος `(user, token mint)` μια
+**Subscription Authority** που ελέγχεται από το πρόγραμμα. Το token account του χρήστη εγκρίνει
+την αρχή αυτή μία φορά. Στη συνέχεια, το πρόγραμμα ελέγχει κάθε αιτούμενη μεταφορά με βάση μια
+ξεχωριστή εγγραφή που ορίζει ποιος μπορεί να αντλήσει κεφάλαια, πόσα μπορεί να αντλήσει και
+πότε λήγει ή επαναφέρεται η εξουσιοδότηση.
+
+Η Subscription Authority δεν μπορεί να μετακινήσει κεφάλαια από μόνη της. Μια μεταφορά πετυχαίνει μόνο
+όταν ταιριάζει με μία από τις ενεργές εξουσιοδοτήσεις του χρήστη.
+
+<Info>
+  Για να τοποθετήσετε ένα HTTP API πίσω από ένα πλάνο συνδρομής με ένα gateway γραμμής εντολών, δείτε
+  [τον οδηγό Pay.sh](/developers/docs/payments/pay-sh).
+</Info>
+
+## Program ID
+
+```text
+De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44
+```
+
+Το program ID δηλώνεται στο `program/src/lib.rs`. Οι τοπικές ροές εργασίας με το Surfpool
+εγκαθιστούν το πρόγραμμα σε αυτή την κανονική διεύθυνση.
+
+## Ρύθμιση τοπικού περιβάλλοντος
+
+Οι οδηγοί αυτής της ενότητας βασίζονται σε μερικές κοινές τιμές: έναν χρήστη που πληρώνει, έναν
+εκπρόσωπο (delegatee) ή έμπορο που εισπράττει, ένα token mint και χρηματοδοτημένα token account.
+Αυτή η ρύθμιση τα δημιουργεί σε ένα τοπικό δίκτυο, ώστε να μπορείτε να εκτελέσετε κάθε απόσπασμα
+χωρίς πραγματικά κεφάλαια.
+
+Δημιουργήστε ένα έργο και εγκαταστήστε το TypeScript SDK με τις εκδόσεις του `@solana/kit`
+που υποστηρίζει. Το `"type": "module"` επιτρέπει στα scripts να χρησιμοποιούν `await` ανώτατου επιπέδου:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+npm install --save-dev tsx
+```
+
+Εγκαταστήστε το [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+και ξεκινήστε ένα τοπικό δίκτυο που κάνει fork το mainnet, ώστε το πρόγραμμα Subscriptions και
+το USDC mint να φορτώνονται από το mainnet κατά την πρώτη χρήση. Αφήστε το να τρέχει σε δικό του
+τερματικό:
+
+```bash
+surfpool start --network mainnet
+```
+
+Στη συνέχεια, δημιουργήστε τους υπογράφοντες και χρηματοδοτήστε τους. Η μέθοδος RPC `surfnet_setTokenAccount`
+του Surfpool γράφει ένα token account με οποιοδήποτε υπόλοιπο, οπότε δεν χρειάζεστε faucet
+ή mint authority. Αποθηκεύστε το ως `setup.ts`:
+
+```ts setup.ts
+import { address, generateKeyPairSigner } from '@solana/kit';
+import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+const RPC_URL = 'http://127.0.0.1:8899';
+
+// Mainnet USDC, which Surfpool clones on first use
+const usdcMint = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+export const userSigner = await generateKeyPairSigner(); // grants delegations and pays
+export const subscriberSigner = userSigner; // the same user, in the subscription plan guide
+export const delegateeSigner = await generateKeyPairSigner(); // pulls from fixed and recurring delegations
+export const merchantSigner = await generateKeyPairSigner(); // publishes plans and receives payments
+
+async function surfnet(method: string, params: unknown[]) {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const { error } = await response.json();
+  if (error) throw new Error(`${method}: ${error.message}`);
+}
+
+// 1 SOL each for transaction fees and rent
+for (const wallet of [userSigner, delegateeSigner, merchantSigner]) {
+  await surfnet('requestAirdrop', [wallet.address, 1_000_000_000]);
+}
+
+// 100 USDC for the user, and an empty USDC account for the merchant
+await surfnet('surfnet_setTokenAccount', [
+  userSigner.address,
+  usdcMint,
+  { amount: 100_000_000, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+await surfnet('surfnet_setTokenAccount', [
+  merchantSigner.address,
+  usdcMint,
+  { amount: 0, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+
+// The merchant's USDC account, which receives payments
+export const [merchantTokenAccount] = await findAssociatedTokenPda({
+  mint: usdcMint,
+  owner: merchantSigner.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+```
+
+Εκτελέστε κάθε οδηγό στο δικό του αρχείο δίπλα στο `setup.ts`, όπως το `fixed.ts`. Ξεκινήστε
+το αρχείο με αυτή την εισαγωγή (import). Εκτελεί πρώτα το `setup.ts`, ώστε κάθε εκτέλεση να ξεκινά με
+νέα χρηματοδοτημένα πορτοφόλια:
+
+```ts
+import {
+  delegateeSigner,
+  merchantSigner,
+  merchantTokenAccount,
+  subscriberSigner,
+  userSigner,
+} from './setup';
+```
+
+Επικολλήστε από κάτω τα αποσπάσματα TypeScript του οδηγού με τη σειρά. Μετακινήστε τα imports τους
+στην αρχή του αρχείου και κάντε import κάθε όνομα μία φορά. Έπειτα συμπληρώστε τα placeholders:
+
+| Στον οδηγό                                                                                                                     | Χρησιμοποιήστε                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `TOKEN_MINT_ADDRESS_HERE`                                                                                                        | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (USDC) |
+| `address('DELEGATEE_WALLET_ADDRESS_HERE')`, `address('PULLER_WALLET_ADDRESS_HERE')`, `address('NEW_PULLER_WALLET_ADDRESS_HERE')` | `delegateeSigner.address`                             |
+| `address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE')`, `address('MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE')`                               | `merchantTokenAccount`                                |
+| `merchantOrPullerSigner`                                                                                                         | `merchantSigner`                                      |
+
+Εκτελέστε το αρχείο με `npx tsx fixed.ts`. Ξεκινήστε με
+[Δημιουργία Subscription Authority](/developers/docs/payments/subscriptions/create-subscription-authority).
+Το [Κλείσιμο Subscription Authority](/developers/docs/payments/subscriptions/close-subscription-authority)
+κλείνει μια αρχή που δημιουργήθηκε από άλλον οδηγό. Προσθέστε τα αποσπάσματά του στο τέλος
+του αρχείου εκείνου του οδηγού, αφαιρέστε τις δηλώσεις `client`, `tokenMint` και
+`subscriptionAuthorityPda`, που το αρχείο έχει ήδη, και παραλείψτε το
+`receiver`, επειδή κανένας χορηγός δεν χρηματοδότησε την αρχή.
+
+## Μοντέλα εκχώρησης
+
+Το πρόγραμμα υποστηρίζει τρία μοντέλα εξουσιοδότησης:
+
+| Μοντέλο                | Σκοπός                                                                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Σταθερή εκχώρηση     | Επιτρέψτε σε άλλο πορτοφόλι ή υπηρεσία να ξοδέψει έως ένα σταθερό συνολικό ποσό, προαιρετικά έως μια χρονική λήξη.                                      |
+| Επαναλαμβανόμενη εκχώρηση | Επιτρέψτε σε άλλο πορτοφόλι ή υπηρεσία να ξοδέψει έως ένα όριο που επαναφέρεται σε κάθε περίοδο, όπως ημερησίως, εβδομαδιαίως ή μηνιαίως.                        |
+| Πλάνο συνδρομής    | Επιτρέψτε σε έναν έμπορο να δημοσιεύει όρους χρέωσης που οι χρήστες μπορούν να αποδεχτούν και, στη συνέχεια, επιτρέψτε σε εγκεκριμένους εισπράκτορες να χρεώνουν τους συνδρομητές σε κάθε περίοδο χρέωσης. |
+
+## Υποστηριζόμενα token
+
+Υποστηρίζει όλα τα mint τόσο του SPL Token όσο και του Token-2022.
+
+Για mint του Token-2022 με ρυθμισμένο `TransferHook`, το πρόγραμμα προωθεί τους
+λογαριασμούς hook του mint (πρόγραμμα hook, PDA `ExtraAccountMetaList`, επιπλέον λογαριασμούς) στο
+CPI `TransferChecked` σε κάθε εκχωρημένη μεταφορά, ώστε η πολιτική του hook να
+εφαρμόζεται. Το SDK τους επιλύει για εσάς:
+
+- Πελάτης plugin (`transferFixed`, `transferRecurring`, `transferSubscription`) —
+  προστίθενται αυτόματα.
+- Χειροκίνητη κατασκευή — καλέστε το `resolveTransferHookAccounts` και περάστε το
+  `transferHookAccounts`.
+
+## Onchain συμβάντα
+
+Το πρόγραμμα εκπέμπει onchain συμβάντα μέσω self-CPI, ώστε οι indexers και οι εφαρμογές να μπορούν να
+παρακολουθούν τη δραστηριότητα. Όλα τα συμβάντα καταχωρίζονται στο δημοσιευμένο IDL, ώστε οι παραγόμενοι
+πελάτες να μπορούν να τα αποκωδικοποιούν. Τα συμβάντα που εκπέμπονται είναι:
+
+- `FixedTransferEvent`, `RecurringTransferEvent` και
+  `SubscriptionTransferEvent` — ένα για κάθε εκχωρημένη μεταφορά. Κάθε ένα περιέχει το
+  πιστωμένο `receiverTokenAccount`· το `SubscriptionTransferEvent` περιέχει επίσης τον
+  `puller`.
+- `SubscriptionCreatedEvent`, `SubscriptionCancelledEvent` και
+  `SubscriptionResumedEvent` — κύκλος ζωής της συνδρομής.
+  Το `SubscriptionCreatedEvent` περιέχει τον `payer`. Οι άμεσες ακυρώσεις με διπλή υπογραφή
+  εκπέμπουν επίσης `SubscriptionCancelledEvent`, με το `expiresAtTs` ορισμένο
+  στη στιγμή της ακύρωσης αντί για το τέλος της περιόδου χρέωσης.
+- `PlanUpdatedEvent` — εκπέμπεται όταν ενημερώνεται ένα πλάνο.
+
+## Έκδοση
+
+Οι εγγραφές που ανήκουν στο πρόγραμμα περιλαμβάνουν ένα πεδίο έκδοσης. Αυτό δίνει στο πρόγραμμα τη δυνατότητα να
+ναναβαθμίζει τα δεδομένα των λογαριασμών με την πάροδο του χρόνου χωρίς να επηρεάζει τους υπάρχοντες χρήστες. Η στρατηγική
+μετάβασης υποστηρίζει:
+
+- Lazy ενημέρωση επί τόπου
+- Ρητή εντολή migrate
+- Εναλλακτική λύση ανάκλησης και αναδημιουργίας
+
+## Συντελεστές
+
+Το έργο συντηρείται από συντελεστές του
+[αποθετηρίου `solana-program/subscriptions`](https://github.com/solana-program/subscriptions).
+
+## Κατάσταση ελέγχου
+
+Το πρόγραμμα έχει ελεγχθεί από την Cantina. Η κατάσταση του ελέγχου, το baseline commit,
+το fix-verified commit και το τρέχον μη ελεγμένο delta καταγράφονται στον
+[κατάλογο `audits/`](https://github.com/solana-program/subscriptions/tree/main/audits) του αποθετηρίου.
+
+## Εφαρμογή επίδειξης
+
+Αν θέλετε να πειραματιστείτε οι ίδιοι με το πρόγραμμα, μπορείτε να δείτε μια
+[εφαρμογή-παράδειγμα εδώ](https://solana-subscriptions-program.vercel.app/) για
+να δείτε μια ολοκληρωμένη υλοποίηση των εννοιών που καλύπτονται σε αυτή την ενότητα.

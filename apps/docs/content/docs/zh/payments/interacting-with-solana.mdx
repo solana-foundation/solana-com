@@ -1,0 +1,205 @@
+---
+title: 与 Solana 交互
+description: 连接网络并浏览区块链数据
+---
+
+本页介绍如何使用 `@solana/kit` 和 Solana CLI 连接 Solana、调用支付场景常用的 RPC 方法，
+以及如何借助区块浏览器验证支付并排查问题。
+
+## 连接 Solana
+
+您的代码通过 RPC 端点与网络通信。
+
+<Danger>
+  **请勿在生产环境中使用公共 RPC**
+
+  公共端点（`api.mainnet.solana.com`、`api.devnet.solana.com`）有速率限制，且没有 SLA。
+  在生产环境中请使用 [RPC 提供商](/developers/docs/rpc/providers)。
+</Danger>
+
+创建 RPC 客户端：
+
+<CodeGroup>
+
+```ts Kit
+import { createSolanaRpc, createSolanaRpcSubscriptions } from "@solana/kit";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const rpcSubscriptions = createSolanaRpcSubscriptions(
+  "wss://api.mainnet.solana.com"
+);
+```
+
+```bash CLI
+solana config set --url https://api.mainnet.solana.com
+solana config get # to verify the connection
+```
+
+</CodeGroup>
+
+<Note>
+  开发时，请使用 devnet（`https://api.devnet.solana.com`）或本地
+  validator，例如 [Surfpool](/developers/docs/intro/installation/surfpool-cli-basics)。
+</Note>
+
+## 常用 RPC 方法
+
+以下是支付流程最常用的 [RPC 方法](/developers/docs/rpc)。
+
+### 获取账户信息
+
+[`getAccountInfo`](/developers/docs/rpc/http/getaccountinfo) 会返回任意账户的 SOL
+余额、所有者、数据及其他元数据。其 `data` 字段是一个
+`[base64String, "base64"]` 元组：先使用 `getBase64Codec` 将字符串转换为字节，
+再使用该账户对应的编解码器进行解码，例如对 token account 使用
+`getTokenCodec`。
+
+<CodeGroup>
+
+```ts Kit
+const accountInfo = await rpc
+  .getAccountInfo(address("7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St"), {
+    encoding: "base64"
+  })
+  .send();
+
+// `value` is null when the account does not exist
+if (!accountInfo.value) throw new Error("Account not found");
+
+// `data` is a `[base64String, "base64"]` tuple
+const dataBytes = getBase64Codec().encode(accountInfo.value.data[0]);
+const parsedTokenData = getTokenCodec().decode(dataBytes);
+
+console.log(parsedTokenData);
+```
+
+```bash CLI
+solana account 7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St
+```
+
+</CodeGroup>
+
+### 获取代币余额
+
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance) 会返回
+token account 的余额：
+
+<CodeGroup>
+
+```ts Kit
+const balance = await rpc.getTokenAccountBalance(tokenAccountAddress).send();
+
+console.log(balance.value.uiAmount); // Human-readable (e.g., 100.50)
+console.log(balance.value.amount); // Base units (e.g., "100500000")
+```
+
+```bash CLI
+spl-token balance --address 7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St
+```
+
+</CodeGroup>
+
+### 构建交易
+
+每笔交易都需要一个最近的 blockhash。可使用
+[`getLatestBlockhash`](/developers/docs/rpc/http/getlatestblockhash) 获取：
+
+<CodeGroup>
+
+```ts Kit
+const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+```
+
+```bash CLI
+curl https://api.mainnet.solana.com -X POST -H "Content-Type: application/json" -d '
+  {"jsonrpc":"2.0","id":1,"method":"getLatestBlockhash","params":[{"commitment":"finalized"}]}
+'
+```
+
+</CodeGroup>
+
+> blockhash 在 150 个区块后过期，按每个 slot 200ms 计算约为 30 秒。请在签名并发送之前
+> 立即获取新的 blockhash。
+
+### 查询交易状态
+
+使用 [`getSignatureStatuses`](/developers/docs/rpc/http/getsignaturestatuses)
+检查交易是否已完成结算：
+
+<CodeGroup>
+
+```ts Kit
+const status = await rpc.getSignatureStatuses([signature]).send();
+
+const result = status.value[0];
+// result.confirmationStatus: "processed" | "confirmed" | "finalized"
+```
+
+```bash CLI
+solana confirm <SIGNATURE>
+# For more details:
+solana confirm <SIGNATURE> -v
+```
+
+</CodeGroup>
+
+### 获取交易详情
+
+使用 [`getTransaction`](/developers/docs/rpc/http/gettransaction)
+获取已确认交易的详细信息：
+
+<CodeGroup>
+
+```ts Kit
+const transaction = await rpc
+  .getTransaction(signature, {
+    encoding: "json",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+```
+
+```bash CLI
+solana transaction-history <ADDRESS> --limit 1 -v
+# Or decode a specific transaction:
+solana confirm <SIGNATURE> -v
+```
+
+</CodeGroup>
+
+### 交易历史
+
+使用 [`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)
+列出某个地址最近的交易：
+
+<CodeGroup>
+
+```ts Kit
+const signatures = await rpc
+  .getSignaturesForAddress(walletAddress, { limit: 10 })
+  .send();
+```
+
+```bash CLI
+solana transaction-history <ADDRESS> --limit 10
+```
+
+</CodeGroup>
+
+> 有关 webhook 和实时支付检测，请参阅
+> [接受支付](/developers/docs/payments/accept-payments)。
+
+## 浏览公开数据
+
+每一笔交易、token account 和 mint 都是公开的。借助
+[Solana Explorer](https://explorer.solana.com)、[SolanaFM](https://solana.fm)、
+[Solscan](https://solscan.io) 或 [Orb](https://www.orbmarkets.io/) 等区块浏览器，
+无需编写代码即可验证支付、查看余额、调试失败的交易，
+以及查询 mint 的供应量、小数位数和权限。例如：
+
+- [USDC mint](https://explorer.solana.com/address/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v)：
+  供应量、持有者和交易
+- [一笔 USDC 转账](https://explorer.solana.com/tx/3d2mQChCbqM5iogAN5PZw7KGZuVtQq3LbwU8hk55u4iUvYH1XJ7SQVQpWwoZj43MtthBqGBoqGBe9fn4Bo1VznjG)：
+  一次支付的详细信息
+- [一个 USDG token account](https://explorer.solana.com/address/7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St)：
+  某个钱包的 USDG 余额和交易历史

@@ -1,0 +1,137 @@
+---
+title: Programme Rewards
+description:
+  Distribuez des tokens SPL Token et Token-2022 avec des calendriers de vesting, via des comptes par bénéficiaire ou une racine merkle, avec révocation et clawback optionnels.
+"og:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+"twitter:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+---
+
+Le programme Rewards distribue des tokens depuis un vault appartenant au programme
+à un ensemble de bénéficiaires, chacun soumis à un calendrier de vesting. Une autorité
+alimente le vault et définit qui reçoit quoi. Les bénéficiaires réclament leurs tokens
+acquis au fil du temps, et l'autorité peut révoquer des bénéficiaires ou récupérer
+les tokens restants lorsque la distribution le permet. Le programme est développé
+avec Pinocchio, maintenu par la Solana Foundation, et fonctionne avec les mints
+SPL Token comme Token-2022, à l'exception des mints Token-2022 dotés de l'extension
+transfer hook.
+
+ID du programme (mainnet et devnet) :
+
+```text
+REWArDioXgQJ2fZKkfu9LCLjQfRwYWVVfsvcsR5hoXi
+```
+
+<Info>
+  Le programme a été audité par OtterSec. Consultez
+  [AUDIT_STATUS.md](https://github.com/solana-foundation/rewards/blob/main/audits/AUDIT_STATUS.md)
+  pour connaître le commit couvert par l'audit.
+</Info>
+
+## Choisir un type de distribution
+
+Le programme prend en charge deux types de distribution. Les deux utilisent les mêmes
+calendriers de vesting et les mêmes modes de révocation.
+
+|                  | Direct                                       | Merkle                                                                   |
+| ---------------- | -------------------------------------------- | ------------------------------------------------------------------------ |
+| **Fonctionnement** | Crée un compte on-chain par bénéficiaire     | Stocke une unique racine merkle on-chain ; les bénéficiaires fournissent des preuves pour réclamer  |
+| **Coût initial** | Le payeur finance le rent de chaque compte de bénéficiaire | Aucun compte par bénéficiaire tant que personne n'a réclamé                           |
+| **Échelle**        | Pratique jusqu'à quelques milliers de bénéficiaires  | Passe à l'échelle jusqu'à des millions de bénéficiaires ; le stockage n'augmente qu'à mesure que les bénéficiaires réclament |
+| **Modifiabilité**   | Des bénéficiaires peuvent être ajoutés après la création       | L'ensemble des bénéficiaires est figé à la création                                       |
+| **À utiliser pour**   | Les petites distributions qui évoluent dans le temps    | Les distributions volumineuses et fixes, comme les airdrops                              |
+
+## Calendriers de vesting
+
+Chaque allocation suit l'un des quatre calendriers. Les horodatages sont en secondes Unix.
+
+| Calendrier      | Comportement                                                                                                               |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `Immediate`   | Tous les tokens sont réclamables immédiatement                                                                                    |
+| `Linear`      | Les tokens se débloquent proportionnellement entre `startTs` et `endTs`                                                             |
+| `Cliff`       | Rien n'est débloqué avant `cliffTs`, puis tout est débloqué d'un coup                                                       |
+| `CliffLinear` | Vesting linéaire de `startTs` à `endTs`, sans rien de réclamable avant `cliffTs` ; les tokens accumulés avant le cliff sont débloqués au moment du cliff |
+
+## Comptes
+
+| Compte              | seeds du PDA                                        | Contenu                                       |
+| -------------------- | ------------------------------------------------ | -------------------------------------------- |
+| `DirectDistribution` | `["direct_distribution", mint, authority, seed]` | Autorité, mint et totaux des allocations       |
+| `DirectRecipient`    | `["direct_recipient", distribution, recipient]`  | L'allocation et le vesting d'un bénéficiaire       |
+| `MerkleDistribution` | `["merkle_distribution", mint, authority, seed]` | Autorité, mint, totaux et racine merkle |
+| `MerkleClaim`        | `["merkle_claim", distribution, claimant]`       | Montant déjà réclamé par un bénéficiaire        |
+| `Revocation`         | `["revocation", distribution, user]`             | Marqueur qui bloque un bénéficiaire merkle révoqué |
+
+Le `seed` est l'adresse d'un signataire supplémentaire transmis à la création, de sorte
+qu'une même autorité puisse gérer plusieurs distributions pour le même mint. Le vault
+de chaque distribution est l'associated token account du PDA de la distribution pour
+son mint.
+
+## Instructions
+
+### Distribution directe
+
+1. L'autorité appelle `CreateDirectDistribution` pour créer le PDA de la distribution
+   et son vault.
+2. L'autorité appelle `AddDirectRecipient` une fois par bénéficiaire, avec un montant
+   et un calendrier de vesting. Chaque appel transfère ce montant du token account
+   de l'autorité vers le vault.
+3. Les bénéficiaires appellent `ClaimDirect` pour retirer les tokens acquis. Passez
+   `amount: 0` pour réclamer tout ce qui est actuellement acquis.
+4. Une fois qu'un bénéficiaire a tout réclamé, ou que la distribution est clôturée,
+   `CloseDirectRecipient` ferme le compte du bénéficiaire et rembourse le rent au
+   compte qui l'a payé.
+5. L'autorité appelle `CloseDirectDistribution` pour récupérer le solde restant du vault
+   et le rent. Si `clawbackTs` est défini, la clôture n'est autorisée qu'après
+   cette date.
+
+### Distribution merkle
+
+1. L'autorité construit un arbre merkle off-chain. Chaque feuille engage un bénéficiaire,
+   son montant total et un calendrier de vesting.
+2. L'autorité appelle `CreateMerkleDistribution` avec la racine, le montant total
+   réclamable et un `clawbackTs`, et alimente le vault dans la même
+   instruction.
+3. Les bénéficiaires appellent `ClaimMerkle` avec les données de leur feuille et leur preuve.
+   La première réclamation crée le compte `MerkleClaim` du bénéficiaire. Passez `amount: 0`
+   pour réclamer tout ce qui est actuellement acquis.
+4. Après `clawbackTs`, l'autorité appelle `CloseMerkleDistribution` pour récupérer
+   le solde restant du vault et le rent.
+5. Une fois la distribution clôturée, les bénéficiaires appellent `CloseMerkleClaim` pour
+   récupérer le rent de leur compte de réclamation.
+
+Le programme hache les feuilles avec Keccak-256 sous la forme
+`keccak256(0x00 || keccak256(claimant || totalAmount || schedule))`, où
+`totalAmount` est un `u64` en little-endian et `schedule` utilise le même encodage que
+l'argument `VestingSchedule` de l'instruction. Les nœuds de preuve sont hachés par
+paires triées, le plus petit hash en premier.
+
+### Révocation
+
+La révocation est optionnelle (opt-in). Le bitmask `revocable` défini à la création détermine
+les modes que l'autorité peut utiliser : le bit 0 active `NonVested`, le bit 1 active `Full`,
+et `0` désactive la révocation.
+
+| Mode        | Instruction                                    | Résultat                                                                           |
+| ----------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
+| `NonVested` | `RevokeDirectRecipient` ou `RevokeMerkleClaim` | Les tokens acquis non réclamés vont à l'utilisateur ; les tokens non acquis retournent à l'autorité |
+| `Full`      | `RevokeDirectRecipient` ou `RevokeMerkleClaim` | Tous les tokens non réclamés, acquis ou non, retournent à l'autorité               |
+
+La révocation d'un bénéficiaire merkle crée un marqueur `Revocation` qui bloque toute
+réclamation future, même s'il n'a jamais réclamé. La révocation d'un bénéficiaire direct
+ferme son compte `DirectRecipient` et rembourse son rent.
+
+## Clients
+
+Le dépôt inclut des clients [`@solana/kit`](/developers/docs/clients/official/javascript) et
+Rust générés à partir de l'IDL du programme avec Codama, dans
+[`clients/`](https://github.com/solana-foundation/rewards/tree/main/clients).
+Le client n'est pas encore publié sur npm. Compilez-le depuis les sources avec
+`just generate-clients`.
+
+## Ressources
+
+- [Code source](https://github.com/solana-foundation/rewards)
+- [Rapport d'audit OtterSec](https://github.com/solana-foundation/rewards/blob/main/audits/2026-ottersec-solana-foundation-rewards-audit.pdf)
+- [Signaler un problème](https://github.com/solana-foundation/rewards/issues/new)
+- [Solana StackExchange](https://solana.stackexchange.com/), tag
+  `rewards-program`

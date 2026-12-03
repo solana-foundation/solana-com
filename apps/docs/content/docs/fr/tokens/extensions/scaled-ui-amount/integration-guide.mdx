@@ -1,0 +1,824 @@
+---
+title: Guide d'intégration de Scaled UI Amount
+sidebarTitle: "Guide d'intégration de Scaled UI Amount"
+description:
+  Découvrez comment intégrer dans votre application un jeton qui utilise l'extension Scaled UI Amount.
+---
+
+## Contexte
+
+L'extension Scaled UI Amount permet aux émetteurs de jetons de définir un multiplicateur
+à utiliser pour calculer le montant UI du solde de jetons d'un utilisateur. Cela permet
+aux émetteurs de créer des jetons à rebasage et de gérer des cas comme les fractionnements d'actions. Cette
+extension, tout comme l'extension de jeton portant intérêts, fournit un montant
+UI purement cosmétique, ce qui signifie que les équipes doivent faire un travail supplémentaire pour offrir une bonne
+expérience. Les calculs sous-jacents et les transferts s'effectuent tous à partir des montants
+bruts dans le programme.
+
+### Ressources :
+
+- [Documentation développeur](https://www.solana-program.com/docs/token-2022/extensions#scaled-ui-amount)
+- [Code Rust de l'extension](https://github.com/solana-program/token-2022/tree/program%40v11.1.0/program/src/extension/scaled_ui_amount)
+- [Code Rust de conversion du montant en montant UI](https://github.com/solana-program/token-2022/blob/program%40v11.1.0/program/src/processor.rs#L1547-L1571)
+
+## TL;DR
+
+- Les utilisateurs finaux doivent, dans la mesure du possible, interagir avec l'UIAmount (montant brut \* multiplicateur) pour le
+  prix du jeton, le solde en jetons et les montants de jetons
+- Les dApps et les fournisseurs de services doivent utiliser le montant brut et les prix non mis à l'échelle
+  pour tous les calculs, et effectuer la conversion pour les utilisateurs en bout de chaîne
+- Des flux de prix historiques doivent être fournis pour les montants mis à l'échelle comme pour les montants non mis à l'échelle,
+  afin de faciliter l'intégration
+- Les valeurs historiques du multiplicateur doivent être accessibles afin de disposer de données
+  historiques précises
+
+## Définitions des termes
+
+- Multiplicateur : multiplicateur statique et modifiable, utilisé pour les calculs de l'UIAmount
+- UIAmount : multiplicateur \* montant brut (alias : montant mis à l'échelle)
+- Montant brut : montant (alias : montant non mis à l'échelle)
+
+## Solde actuel
+
+### Montant actuel à afficher
+
+- Chaque fois que vous affichez à l'utilisateur final des montants de jetons qui utilisent l'extension Scaled UI Amount,
+  vous devez utiliser l'une des deux options suivantes :
+  - UIAmount/UIAmountString (**_recommandé_**)
+  - Un calcul manuel : montant brut \* multiplicateur
+  - Nous recommandons de tronquer cette valeur en fonction du nombre de décimales
+    du jeton.
+    - Ex. : si yUSD a 6 décimales et qu'un utilisateur a un UIAmount de 1.123456789, vous
+      devez afficher « 1.123456 »
+
+### Où obtenir ces données :
+
+- Pour le solde en temps réel d'un utilisateur, vous pouvez obtenir les montants ci-dessus à jour
+  en appelant getTokenAccountBalance ou getAccountInfo
+- Si vous avez besoin de connaître le montant UI pour un montant arbitraire, vous pouvez obtenir ce
+  calcul en appelant la fonction
+  [`amountToUiAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L287-L333)
+  ou en simulant une transaction avec amountToUiAmount. La même fonction
+  est exportée par `@solana-program/token-2022` (qui prend un RPC Kit) et par
+  `@solana/spl-token` (qui prend une `Connection` web3.js historique).
+  - Remarque : amountToUiAmount nécessite une simulation de transaction, ce qui implique également
+    un payeur de frais valide disposant d'un solde. Pour cette raison, ce n'est pas
+    la méthode à utiliser par défaut pour obtenir un solde.
+
+#### Appels RPC
+
+Les exemples de cette page interrogent un token account devnet (`2uuv…`) et son mint
+(`BZCd…`). L'exemple de résultat a été capturé lors de la rédaction de cette page ; les
+montants, le multiplicateur et les slots que vous obtiendrez seront donc différents.
+
+- `getTokenAccountBalance`
+  - Renvoie le solde du token account et les informations sur le mint
+
+<CodeGroup>
+
+```txt curl-getTokenAccountBalance.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getTokenAccountBalance", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381130751
+    },
+    "value": {
+      "amount": "10000000",
+      "decimals": 6,
+      "uiAmount": 20.0,
+      "uiAmountString": "20"
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+let tokenAddress = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+
+let tokenBalance = await rpc.getTokenAccountBalance(tokenAddress).send();
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711 },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+</CodeGroup>
+
+- `getAccountInfo`
+  - Renvoie les informations du compte et celles du mint
+
+<CodeGroup>
+
+```console curl-getAccountInfo.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk", {"encoding": "jsonParsed"}]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381131001
+    },
+    "value": {
+      "data": {
+        "parsed": {
+          "info": {
+            "extensions": [
+              {
+                "extension": "immutableOwner"
+              },
+              {
+                "extension": "pausableAccount"
+              }
+            ],
+            "isNative": false,
+            "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+            "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+            "state": "initialized",
+            "tokenAmount": {
+              "amount": "10000000",
+              "decimals": 6,
+              "uiAmount": 20.0,
+              "uiAmountString": "20"
+            }
+          },
+          "type": "account"
+        },
+        "program": "spl-token-2022",
+        "space": 174
+      },
+      "executable": false,
+      "lamports": 2101920,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "rentEpoch": 18446744073709551615,
+      "space": 174
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log("Account Info:", JSON.stringify(accountInfo, null, 2));
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": 511356960
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": 174
+    },
+    "executable": false,
+    "lamports": 2101920,
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": 18446744073709552000,
+    "space": 174
+  }
+} */
+```
+
+</CodeGroup>
+
+### Mise à jour du montant actuel
+
+Les émetteurs pouvant modifier le multiplicateur à tout moment, vous pouvez envisager
+d'interroger périodiquement afin de maintenir le solde du compte à jour. Il est
+peu probable que les émetteurs modifient ce multiplicateur plus d'une fois par jour. Si un multiplicateur est
+défini pour une date future, vous pouvez effectuer l'interrogation automatiquement à l'heure de cette mise à jour
+
+## Montants de jetons dans les transactions (transferts / swaps, etc.)
+
+- Les utilisateurs doivent saisir des montants qui seront interprétés comme l'« UIAmount » mis à l'échelle. L'application
+  chargée de traiter cette saisie doit les convertir en montant brut de jetons pour la
+  transaction.
+  - En cas de problème d'arrondi, arrondissez à l'inférieur et privilégiez le fait de laisser une infime quantité de
+    poussière plutôt que de risquer l'échec de la transaction
+  - Pour effectuer cette conversion, vous pouvez utiliser la fonction
+    [`uiAmountToAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L415-L460)
+    (exportée par `@solana-program/token-2022` pour Kit et par
+    `@solana/spl-token`) ou simuler une transaction avec amountToUiAmount. Avec
+    web3.js v3, vous pouvez aussi lire le multiplicateur sur le mint décodé, choisir celui
+    qui est actif à l'aide de l'horodatage du sysvar Clock du cluster, puis convertir localement
+    avec `uiAmountToAmountForScaledUiAmountMintWithoutSimulation`, comme ci-dessous.
+
+<Note>
+  Le code de cette page importe des utilitaires du sysvar Clock depuis `@solana/sysvars`,
+  que `@solana/kit` ne réexporte pas. Installez-le explicitement :
+  `npm i @solana/sysvars`.
+</Note>
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana-program/token-2022";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  rpc,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import {
+  getMintDecoder,
+  uiAmountToAmountForScaledUiAmountMintWithoutSimulation
+} from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+if (!scaledUiAmountConfig) {
+  throw new Error("ScaledUiAmountConfig not found");
+}
+
+const multiplier =
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig.multiplier;
+
+const rawAmount = uiAmountToAmountForScaledUiAmountMintWithoutSimulation(
+  uiAmount,
+  mintAccount.decimals,
+  multiplier
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana/spl-token";
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  connection as unknown as Connection,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+</CodeGroup>
+
+- Les applications doivent utiliser le montant brut total lorsqu'un utilisateur demande d'effectuer une action avec
+  « max » ou « tout » son solde. Cela garantit qu'il ne reste aucune poussière.
+  - Facultatif : vous pouvez envisager de fermer automatiquement un compte lorsque « max » est
+    utilisé, afin de rembourser à l'utilisateur son dépôt de stockage
+
+<Security title="Keep program logic on raw amounts">
+
+Les programmes onchain doivent calculer les soldes, les parts et les prix à partir du
+`amount` brut. Le multiplicateur change lorsque l'émetteur le met à jour ; une valeur
+calculée à partir d'un montant UI peut donc être erronée au moment où la transaction est confirmée.
+Ne convertissez en montants UI que pour l'affichage, et arrondissez à l'inférieur lors de la conversion de la saisie
+utilisateur en montants bruts.
+
+</Security>
+
+## Prix du jeton
+
+- Le prix du jeton doit toujours être affiché sous forme de prix mis à l'échelle, dans la mesure du possible.
+- Si vous êtes un fournisseur de flux de prix, tel qu'un oracle, vous devez exposer
+  à la fois le prix mis à l'échelle et le prix non mis à l'échelle.
+  - Dans la mesure du possible, fournissez un SDK/une API qui masque la complexité de l'extension
+    Scaled UI Amount.
+
+## Multiplicateur actuel
+
+- Le multiplicateur actuel peut être lu à tout moment depuis le mint du jeton en appelant
+  `getAccountInfo`. De plus, si un multiplicateur futur est défini, cette
+  information est également disponible depuis le mint du jeton. Nous recommandons de ne pas afficher
+  ce multiplicateur, car cela peut nuire à l'expérience utilisateur.
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchSysvarClock } from "@solana/sysvars";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+const { unixTimestamp } = await fetchSysvarClock(rpc);
+
+const mintData = accountInfo.value?.data as Readonly<{
+  parsed: {
+    info?: {
+      extensions: {
+        extension: string;
+        state: object;
+      }[];
+    };
+    type: string;
+  };
+  program: string;
+  space: bigint;
+}>;
+
+const scaledUiAmountConfig = mintData.parsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000n
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import { getMintDecoder } from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+
+const currentMultiplier =
+  scaledUiAmountConfig &&
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig?.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  __kind: 'ScaledUiAmountConfig',
+  authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+  multiplier: 2,
+  newMultiplierEffectiveTimestamp: 1743000000n,
+  newMultiplier: 2
+}
+Current Multiplier: 2
+*/
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  type AccountInfo,
+  Connection,
+  type ParsedAccountData,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const accountInfo = await connection.getParsedAccountInfo(mint);
+const clockAccountInfo =
+  await connection.getParsedAccountInfo(SYSVAR_CLOCK_PUBKEY);
+const { unixTimestamp } = (clockAccountInfo.value?.data as ParsedAccountData)
+  .parsed.info as { unixTimestamp: number };
+const mintData = accountInfo?.value as AccountInfo<ParsedAccountData>;
+const mintDataParsed = mintData?.data.parsed as Readonly<{
+  info?: {
+    extensions: {
+      extension: string;
+      state: object;
+    }[];
+  };
+  type: string;
+}>;
+
+const scaledUiAmountConfig = mintDataParsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+</CodeGroup>
+
+## Données historiques
+
+### Données historiques pour le flux de prix
+
+- Les services qui fournissent des données historiques doivent stocker et **exposer à la fois les prix
+  mis à l'échelle et non mis à l'échelle pour l'extension Scaled UI Amount**.
+- Nous nous attendons à ce que les montants mis à l'échelle soient les plus utilisés, car cela correspond à la façon dont
+  la finance traditionnelle traite les graphiques relatifs aux jetons avec fractionnements
+  d'actions.
+- Les mises à jour du multiplicateur peuvent comporter un horodatage situé dans le passé. Nous recommandons
+  d'utiliser l'horodatage du bloc pour les données historiques.
+- Notez que le multiplicateur actif peut être « multiplier » ou « newMultiplier »,
+  selon l'horodatage actuel et le moment où le nouveau multiplicateur doit devenir
+  actif.
+
+### Données historiques pour les montants
+
+- Si vous souhaitez afficher le solde transféré par le passé, vous devez avoir accès
+  au multiplicateur à ce slot donné. Vous pouvez aussi enregistrer l'UiAmount des
+  transferts au fil du traitement des transactions afin d'éviter de refaire ce calcul
+  par la suite.
+
+## Rétrocompatibilité
+
+- Par défaut, les portefeuilles et applications qui ne prennent pas en charge l'extension Scaled UI
+  Amount afficheront le prix total correct d'une activité en
+  multipliant le prix non mis à l'échelle \* le montant brut.
+- Ils afficheraient toutefois le prix non mis à l'échelle, ce qui prêterait à confusion pour certains utilisateurs.
+- Nous espérons que cela incitera les équipes à mettre à jour leurs dApps pour qu'elles soient compatibles avec les
+  jetons qui utilisent l'extension Scaled UI Amount, et nous sommes heureux de fournir
+  une assistance durant ce processus.
+
+## Priorités d'intégration recommandées par plateforme
+
+### **Exigences générales**
+
+| Exigence                         | Description                                                                                                                                                                              | Priorité |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Prendre en charge les actions utilisateur via UiAmount | Toutes les actions utilisateur doivent être saisies en UiAmount lorsque UiAmount est activé dans l'ensemble de l'application. Si UiAmount n'est pas visible dans l'application, les montants bruts doivent être utilisés jusqu'à la mise à jour de l'application. | **P0**   |
+
+---
+
+### **Portefeuilles**
+
+| Exigence                                    | Description                                                                                                        | Priorité |
+| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :------- |
+| Afficher le solde mis à l'échelle                         | Afficher le montant mis à l'échelle (uiAmount) comme solde principal.                                                          | **P0**   |
+| Prise en charge des transferts de jetons                    | Les utilisateurs finaux doivent saisir les montants de transfert à partir de leurs soldes mis à l'échelle (montant brut \* multiplicateur).                     | **P0**   |
+| Afficher le prix au comptant                             | Afficher le prix au comptant mis à l'échelle aux utilisateurs                                                                            | **P0**   |
+| Métadonnées de l'historique des transactions                   | Afficher le montant mis à l'échelle (UIAmount) de chaque transfert dans la mesure du possible.                                             | **P1**   |
+| Afficher les mises à jour du multiplicateur dans l'historique des transactions | Lorsque des mises à jour du multiplicateur ont lieu, les afficher comme un événement dans l'historique des transactions de l'utilisateur, avec le montant gagné | **P2**   |
+| Afficher le graphique de l'historique des prix                    | Refléter les prix mis à l'échelle dans le graphique des prix                                                                       | **P1**   |
+| Onboarding/infobulles                            | Proposer des infobulles ou un onboarding pour informer les utilisateurs sur les jetons qui utilisent l'extension Scaled UI Amount                 | **P2**   |
+
+---
+
+### **Explorateurs**
+
+| Exigence                                               | Description                                                                          | Priorité |
+| :-------------------------------------------------------- | :----------------------------------------------------------------------------------- | :------- |
+| Améliorations de la page de détails du jeton                           | Afficher des métadonnées telles que la capitalisation boursière totale mise à l'échelle et le multiplicateur actuel              | **P0**   |
+| Afficher le solde mis à l'échelle pour les soldes                       | Afficher les soldes mis à l'échelle (UiAmount) pour les soldes actuels.                             | **P0**   |
+| Afficher le solde mis à l'échelle pour les transactions                   | Afficher les soldes mis à l'échelle (UiAmount) pour les montants de transfert des transactions passées. | **P0**   |
+| Afficher le prix mis à l'échelle pour les transactions                     | Afficher les prix mis à l'échelle pour les transactions précédentes                                      | **P1**   |
+| Analyser et afficher correctement les transactions de mise à jour du multiplicateur | Afficher correctement les détails de la mise à jour du multiplicateur                                    | **P2**   |
+
+---
+
+### **Agrégateurs de données de marché (ex. : CoinGecko, Birdeye)**
+
+| Exigence                         | Description                                                                                                                                                                                                                                                                    | Priorité |
+| :---------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Mises à jour de l'API pour les données mises à l'échelle         | Étendre les fonctionnalités de l'API afin d'inclure l'évolution du multiplicateur dans le temps ainsi que le flux de prix mis à l'échelle.                                                                                                                                                                             | **P0**   |
+| Offre totale avec ajustement d'échelle | Lors de l'affichage de l'offre totale et de la capitalisation boursière totale, prendre en compte les soldes mis à l'échelle                                                                                                                                                                                       | **P0**   |
+| Suivi de l'historique des prix           | Fournir un graphique historique des prix à partir du prix mis à l'échelle dans le temps.                                                                                                                                                                                                         | **P1**   |
+| Suivi de l'historique du multiplicateur      | Fournir des repères historiques des mises à jour du multiplicateur pour les jetons Scaled UI Amount. Notez que les mises à jour du multiplicateur peuvent comporter un horodatage situé dans le passé. Nous recommandons d'utiliser l'horodatage du bloc plutôt que celui indiqué dans la mise à jour du multiplicateur pour les données historiques. | **P2**   |
+| Contenu pédagogique ou explications | Inclure de brèves descriptions ou infobulles expliquant le fonctionnement des jetons mis à l'échelle.                                                                                                                                                                                                      | **P2**   |
+
+---
+
+### **Fournisseurs de flux de prix**
+
+| Exigence                     | Description                                                                                                                                                                                                                                     | Priorité |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Flux de prix mis à l'échelle et non mis à l'échelle | Fournir des flux de prix pour les prix mis à l'échelle comme pour les prix non mis à l'échelle.                                                                                                                                                                                      | **P0**   |
+| Données historiques du multiplicateur      | Proposer des API donnant l'historique des changements du multiplicateur. Notez que les mises à jour du multiplicateur peuvent comporter un horodatage situé dans le passé. Nous recommandons d'utiliser l'horodatage du bloc plutôt que celui indiqué dans la mise à jour du multiplicateur pour les données historiques. | **P0**   |
+| Données historiques des prix           | Proposer des API donnant l'historique des prix, fondé à la fois sur les montants mis à l'échelle et non mis à l'échelle.                                                                                                                                                                  | **P0**   |
+
+---
+
+### **DEX**
+
+| Exigence                    | Description                                                                                            | Priorité |
+| :----------------------------- | :----------------------------------------------------------------------------------------------------- | :------- |
+| Afficher les soldes de jetons rebasés | Afficher les soldes mis à l'échelle pour le trading ou la fourniture de liquidité dans l'interface. (le backend peut continuer à utiliser les montants bruts) | **P0**   |
+| Prise en charge des actions sur les jetons      | Les utilisateurs finaux doivent saisir les montants des actions à partir de leurs soldes en UiAmount (multiplicateur \* montant brut).         | **P0**   |
+| Adaptation du flux de prix          | Partout où un flux de prix sert à afficher le prix actuel, fournir le prix mis à l'échelle aux utilisateurs finaux.         | **P1**   |
+| Afficher le graphique de l'historique des prix    | Refléter les prix mis à l'échelle dans le graphique des prix                                                           | **P1**   |
+
+---
+
+### **CEX**
+
+| Exigence                               | Description                                                                                                                               | Priorité |
+| :---------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Suivre les mises à jour du multiplicateur                  | Suivre les mises à jour du multiplicateur pour les jetons qui utilisent l'extension Scaled UI Amount.                                                              | **P0**   |
+| Afficher les soldes de jetons rebasés            | Afficher les soldes mis à l'échelle pour le trading ou la fourniture de liquidité dans l'interface. (le backend peut continuer à utiliser les montants bruts)                                    | **P0**   |
+| Prise en charge des actions sur les jetons                 | Les utilisateurs finaux doivent saisir les montants des actions à partir de leurs soldes en UiAmount (multiplicateur \* montant brut).                                            | **P0**   |
+| Les actions historiques ne doivent pas être remises à l'échelle | Les actions historiques, telles que les transactions, doivent être affichées avec le montant et le prix mis à l'échelle exacts au moment de l'action.                       | **P1**   |
+| Suivre en interne les soldes bruts             | Suivre les soldes bruts des transactions onchain plutôt que les soldes mis à l'échelle. Ce sera plus précis et plus facile à gérer à long terme. | **P1**   |
+| Adaptation du flux de prix                     | Partout où un flux de prix sert à afficher le prix actuel, fournir le prix mis à l'échelle aux utilisateurs finaux.                                            | **P1**   |
+| Afficher le graphique de l'historique des prix               | Refléter les prix mis à l'échelle dans le graphique des prix. Cela inclut la remise à l'échelle des prix historiques selon le multiplicateur actuel.                        | **P1**   |
+| Mettre à l'échelle le prix de revient                          | Le coût par action doit être mis à l'échelle selon le multiplicateur actuel.                                                                                | **P1**   |

@@ -1,0 +1,273 @@
+---
+title: Kimlik Doğrulama
+description: Operatörler için kimlik doğrulama başvuru kılavuzu
+anchorAliases:
+  typescript-examples: client-implementation
+---
+
+Kora, RPC uç noktanızı korumak için iki isteğe bağlı kimlik doğrulama yöntemi
+desteklemektedir: API Anahtarı ve HMAC kimlik doğrulaması. Bu kılavuz kurulumu,
+uygulamayı ve güvenlik en iyi uygulamalarını kapsar.
+
+Kimlik doğrulama isteğe bağlıdır ancak canlı ortam dağıtımları için
+**şiddetle tavsiye edilir**. Kimlik doğrulama olmadan, Kora uç noktanızı keşfeden
+herkes işlem gönderebilir ve SOL bakiyenizi tüketebilir.
+
+| Yöntem      | Güvenlik Seviyesi | Kullanım Senaryosu                                  | Karmaşıklık |
+| ----------- | -------------- | ----------------------------------------- | ---------- |
+| **Yok**    | ⚠️ Yok        | Geliştirme, test, yüksek marjlı fiyatlandırma | Yok       |
+| **API Anahtarı** | Temel          | Dahili uygulamalar, güvenilir istemciler            | Düşük        |
+| **HMAC**    | Yüksek           | Herkese açık API'ler, güvenilmeyen ağlar           | Orta     |
+| **İkisi birden**    | Maksimum        | Yüksek güvenlikli ortamlar                | Orta     |
+
+Kora Kimlik Doğrulaması, `kora.toml` dosyasındaki `[kora.auth]`
+bölümünde yapılandırılır.
+
+Bu belgede:
+
+- [API Anahtarı Kimlik Doğrulaması](#api-key-authentication)
+- [HMAC Kimlik Doğrulaması](#hmac-authentication)
+- [Birleşik Kimlik Doğrulama](#combined-authentication)
+- [Güvenlik En İyi Uygulamaları](#security-best-practices)
+- [Muaf Uç Noktalar](#exempt-endpoints)
+- [Sorun Giderme](#troubleshooting)
+
+## API Anahtarı Kimlik Doğrulaması
+
+HTTP başlıkları kullanan basit paylaşımlı gizli anahtar kimlik doğrulaması.
+Terminalinizde `openssl` komutunu (veya benzer bir komutu) kullanarak yeni bir
+API anahtarı oluşturabilirsiniz:
+
+```bash
+openssl rand -hex 32
+```
+
+### Sunucu Yapılandırması
+
+- `KORA_API_KEY` değerini .env dosyanıza (ortam değişkenleri) ekleyin (öncelikli
+  olandır) veya
+- `kora.toml` dosyanıza bir `api_key` ekleyin:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"  # Use a strong, unique key
+```
+
+Bu anahtar, Kora RPC uç noktasına yapılan tüm isteklerde genel olarak zorunlu olacaktır.
+
+### İstemci Uygulaması
+
+API anahtarını her istekte `x-api-key` başlığına ekleyin:
+
+**cURL Örneği:**
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: kora_live_sk_1234567890abcdef" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+Bu sayfadaki JavaScript örnekleri, üst düzey `await` kullanan ES modülleridir.
+Bunları `.mjs` dosyaları olarak kaydedin veya `package.json` dosyanızda
+`"type": "module"` ayarını yapın.
+
+**Kora SDK Kullanan JavaScript Örneği:**
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  apiKey: process.env.KORA_API_KEY
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**fetch Kullanan JavaScript Örneği:**
+
+```javascript
+async function callKora(method, params = []) {
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.KORA_API_KEY //'kora_live_sk_1234567890abcdef'
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method,
+      params,
+      id: 1
+    })
+  });
+
+  return response.json();
+}
+
+const config = await callKora("getConfig");
+console.log(config);
+```
+
+## HMAC Kimlik Doğrulaması
+
+Her istekle birlikte bir API anahtarı göndermek yerine, HMAC bir gizli anahtarı
+açığa çıkarmadan bildiğinizi kanıtlayan benzersiz bir kriptografik imza oluşturur.
+Her imza bir zaman damgası içerir ve 5 dakika sonra geçerliliğini yitirir; bu
+nedenle ele geçirilen istekler tekrar oynatılamaz. Saldırganlar gizli anahtarınıza
+sahip olmadıkları için yeni istekler oluşturamaz.
+
+### Sunucu Yapılandırması
+
+- `KORA_HMAC_SECRET` değerini .env dosyanıza (ortam değişkenleri) ekleyin (öncelikli
+  olandır) veya
+- `kora.toml` dosyanıza genel bir `hmac_secret` ekleyin (en az 32 karakter; bir
+  tanesini `openssl rand -hex 32` veya benzeri bir komutla oluşturabilirsiniz):
+
+```toml
+[kora.auth]
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+### HMAC Nasıl Çalışır
+
+1. İstemci, şu birleştirmeyle bir mesaj oluşturur: `{timestamp}{request_body}`
+2. İstemci, mesajı paylaşılan gizli anahtarla HMAC-SHA256 kullanarak imzalar
+3. İstemci, isteği zaman damgası ve imza başlıklarıyla birlikte gönderir
+4. Sunucu, imzayı ve zaman damgasını doğrular (5 dakika içinde olmalıdır)
+
+### İstemci Uygulaması
+
+HMAC'yi istemci tarafında kullanmak için Kora SDK'yı veya JavaScript'teki
+`crypto` kütüphanesini kullanabilirsiniz:
+
+1. Bir zaman damgası oluşturun
+2. İstek gövdesini oluşturun
+3. Zaman damgasını ve gövdeyi birleştirerek bir mesaj oluşturun (ör.
+   `message = timestamp + body`)
+4. Mesajı HMAC gizli anahtarıyla imzalayarak bir imza oluşturun
+   (`crypto.createHmac` metodunu kullanarak)
+5. İsteği, zaman damgası (`x-timestamp`) ve imza (`x-hmac-signature`)
+   başlıklarıyla birlikte gönderin
+
+**Kora SDK Kullanan JavaScript Örneği:**
+
+Kora SDK, HMAC kimlik doğrulama sürecini sizin yerinize üstlenir; yani çağırmak
+istediğiniz metodu çağırmanız yeterlidir, kimlik doğrulamayı SDK halleder.
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  hmacSecret: process.env.KORA_HMAC_SECRET
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**`crypto` kütüphanesini kullanan JavaScript Örneği:**
+
+```javascript
+import crypto from "node:crypto";
+
+async function callKoraHMAC(method, params = []) {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    method,
+    params,
+    id: 1
+  });
+
+  // Create HMAC signature
+  const message = timestamp + body;
+  const signature = crypto
+    .createHmac("sha256", process.env.KORA_HMAC_SECRET) // kora_hmac_your-strong-hmac-secret-key
+    .update(message)
+    .digest("hex");
+
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-timestamp": timestamp,
+      "x-hmac-signature": signature
+    },
+    body: body
+  });
+
+  return response.json();
+}
+
+const config = await callKoraHMAC("getConfig");
+console.log(config);
+```
+
+## Birleşik Kimlik Doğrulama
+
+Maksimum güvenlik için her iki kimlik doğrulama yöntemini aynı anda etkinleştirebilirsiniz:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+Her ikisi de yapılandırıldığında, istemciler `x-api-key`, `x-timestamp` ve
+`x-hmac-signature` başlıklarını göndermelidir.
+
+## Güvenlik En İyi Uygulamaları
+
+- **Güçlü, rastgele anahtarlar kullanın**: Yüksek entropiye sahip en az 32 karakter
+- **Düzenli olarak yenileyin**: Anahtarları periyodik olarak değiştirin (aylık/üç aylık)
+- **Güvenli depolama**: Ortam değişkenlerini veya gizli anahtar yönetimini kullanın
+  (Railway secrets, AWS Secrets Manager vb.)
+- **Asla koda gömmeyin**: Anahtarları kaynak kodunun ve günlüklerin dışında tutun
+- **HTTPS kullanın**: Aktarım sırasında anahtarları korumak için canlı ortamda her zaman TLS kullanın
+- **Erişimi izleyin**: Olağandışı kimlik doğrulama örüntülerine veya tekrarlanan
+  başarısızlıklara dikkat edin
+
+## Muaf Uç Noktalar
+
+Sağlık kontrolleri kimlik doğrulamadan muaftır. Kora, `liveness` metodunu bir
+JSON-RPC metodu olarak sunar ve ayrıca sunucunun bir `liveness` JSON-RPC çağrısına
+dönüştürdüğü düz bir HTTP `GET /liveness` yolu olarak da sunar. API anahtarı ve HMAC
+kontrolleri, JSON-RPC metodu `liveness` olan istekleri atlar; dolayısıyla her iki
+biçim de kimlik doğrulama başlıkları olmadan çalışır:
+
+```bash
+# Both work even with authentication enabled
+curl http://localhost:8080/liveness
+
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"liveness"}'
+```
+
+Başarılı bir kontrol HTTP 200 döndürür. `liveness` metodu
+[`[kora.enabled_methods]`](/developers/docs/tools/kora/operators/configuration)
+içinde etkin kalmalıdır (varsayılan olarak etkindir). Devre dışı bırakırsanız her iki
+biçim de reddedilir. Hız sınırlaması sağlık kontrolleri için de geçerlidir.
+
+## Sorun Giderme
+
+401 yanıtının gövdesi boştur; bu nedenle `response.json()` ve Kora SDK
+`SyntaxError: Unexpected end of JSON input` hatasıyla başarısız olur. Kora'yı
+`fetch` ile çağırırken ayrıştırmadan önce `response.status` değerini kontrol edin.
+
+**API Anahtarı ile 401 Unauthorized:**
+
+- API anahtarının doğru olduğunu ve sunucu yapılandırmasıyla eşleştiğini doğrulayın
+- `x-api-key` başlığının gönderildiğinden emin olun
+- Anahtarda fazladan boşluk olmadığından emin olun
+
+**HMAC ile 401 Unauthorized:**
+
+- Zaman damgasının güncel olduğunu doğrulayın (5 dakika içinde)
+- Mesaj oluşturma biçiminin şununla eşleştiğini kontrol edin: `{timestamp}{body}`
+- HMAC gizli anahtarının sunucu yapılandırmasıyla eşleştiğinden emin olun
+- İmzanın küçük harfli onaltılık (hex) olduğunu doğrulayın

@@ -1,0 +1,405 @@
+---
+title: PDA 서명자 없는 CPI
+sidebarTitle: "PDA 서명자 없는 CPI"
+description:
+  PDA 서명이 필요하지 않을 때 Solana에서 Cross-Program Invocations를 위해 invoke 함수를 사용하는 방법을 Anchor CpiContext 및 Native Rust 예제와 함께 설명합니다.
+type: tutorial
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/cpi/cpi-with-pda
+  - /developers/docs/core/cpi/cpi-execution
+  - /developers/docs/core/cpi/cpi-cost-model
+---
+
+<Info>
+  **요약**
+
+  필요한 모든 서명자가 원래 트랜잭션에 이미 서명한 CPI에는 `invoke`를 사용합니다. PDA 서명은 필요하지 않습니다. 서명자 및 쓰기 가능 권한은 호출자에서 피호출자로 확장됩니다.
+</Info>
+
+## PDA 서명자 없는 CPI
+
+CPI에 PDA 서명자가 필요하지 않을 때는
+[`invoke`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L26)
+함수를 사용합니다. `invoke` 함수는 빈 `signers_seeds` 배열로 `invoke_signed`
+함수를 호출합니다. 빈 서명자 배열은 서명에 PDA가 필요하지 않음을
+나타냅니다.
+
+```rust title="Invoke function"
+pub fn invoke(instruction: &Instruction, account_infos: &[AccountInfo]) -> ProgramResult {
+    invoke_signed(instruction, account_infos, &[])
+}
+```
+
+아래 예제는 Anchor와 Native Rust를 사용하여 CPI를 수행합니다. 한 계정에서 다른 계정으로 SOL을 전송하는
+단일 instruction이 포함되어 있습니다.
+
+### Anchor
+
+다음 예제는 [Anchor](https://www.anchor-lang.com/docs) 프로그램에서 CPI를 구현하는 두 가지 방식을 보여줍니다. 두 예제는
+기능적으로 동일하지만, 서로 다른 수준의 추상화를 보여줍니다.
+
+- **예제 1**: Anchor의 `CpiContext`와 헬퍼 함수를 사용합니다.
+- **예제 2**: `solana_program` 크레이트의 `system_instruction::transfer` 함수를
+  사용합니다.
+- **예제 3**: CPI instruction을 직접 구성합니다. 이 방식은 호출하려는 instruction을 빌드하는 데 도움이 되는
+  크레이트가 없을 때 유용합니다.
+
+Anchor CLI로 이 예제 중 하나를 로컬에서 실행하려면 다음을 따르세요.
+
+1. 단일 파일 프로그램과 Mocha 테스트로 프로젝트를 생성합니다.
+
+   ```bash Terminal
+   anchor init cpi --template single --test-template mocha
+   cd cpi
+   ```
+
+2. `programs/cpi/src/lib.rs`를 아래 프로그램으로, `tests/cpi.ts`를 테스트로
+   교체합니다.
+3. 프로그램의 `declare_id!`가 프로젝트의 프로그램 ID를 가리키도록 설정합니다.
+
+   ```bash Terminal
+   anchor keys sync
+   ```
+
+   이 단계를 건너뛰면 `anchor build`는 `Program ID mismatch detected` 경고만 표시하고, `anchor test`는
+   `DeclaredProgramIdMismatch`(Anchor 1.1.2) 또는
+   `This program may not be used for executing instructions`와 같은 오류로 실패합니다.
+
+4. 프로그램을 빌드하고 테스트를 실행합니다.
+
+   ```bash Terminal
+   anchor test
+   ```
+
+<CodeGroup>
+
+```rs title="Example 1"
+use anchor_lang::prelude::*;
+use anchor_lang::system_program::{transfer, Transfer};
+
+declare_id!("9AvUNHjxscdkiKQ8tUn12QCMXtcnbR9BVGq3ULNzFMRi");
+
+#[program]
+pub mod cpi {
+    use super::*;
+
+    pub fn sol_transfer(ctx: Context<SolTransfer>, amount: u64) -> Result<()> {
+        let from_pubkey = ctx.accounts.sender.to_account_info();
+        let to_pubkey = ctx.accounts.recipient.to_account_info();
+        let program_id = ctx.accounts.system_program.key();
+
+        let cpi_context = CpiContext::new(
+            program_id,
+            Transfer {
+                from: from_pubkey,
+                to: to_pubkey,
+            },
+        );
+
+        transfer(cpi_context, amount)?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct SolTransfer<'info> {
+    #[account(mut)]
+    sender: Signer<'info>,
+    #[account(mut)]
+    recipient: SystemAccount<'info>,
+    system_program: Program<'info, System>,
+}
+```
+
+```rs title="Example 2"
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::{program::invoke, system_instruction};
+
+declare_id!("BrcdB9sV7z9DvF9rDHG263HUxXgJM3iCQdF36TcxbFEn");
+
+#[program]
+pub mod cpi {
+    use super::*;
+
+    pub fn sol_transfer(ctx: Context<SolTransfer>, amount: u64) -> Result<()> {
+        let from_pubkey = ctx.accounts.sender.to_account_info();
+        let to_pubkey = ctx.accounts.recipient.to_account_info();
+        let program_id = ctx.accounts.system_program.to_account_info();
+
+        let instruction =
+            &system_instruction::transfer(&from_pubkey.key(), &to_pubkey.key(), amount);
+
+        invoke(instruction, &[from_pubkey, to_pubkey, program_id])?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct SolTransfer<'info> {
+    #[account(mut)]
+    sender: Signer<'info>,
+    #[account(mut)]
+    recipient: SystemAccount<'info>,
+    system_program: Program<'info, System>,
+}
+```
+
+```rs title="Example 3"
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::{program::invoke, instruction::Instruction};
+
+declare_id!("BrcdB9sV7z9DvF9rDHG263HUxXgJM3iCQdF36TcxbFEn");
+
+#[program]
+pub mod cpi {
+    use super::*;
+
+    pub fn sol_transfer(ctx: Context<SolTransfer>, amount: u64) -> Result<()> {
+        let from_pubkey = ctx.accounts.sender.to_account_info();
+        let to_pubkey = ctx.accounts.recipient.to_account_info();
+        let program_id = ctx.accounts.system_program.to_account_info();
+
+        // Prepare instruction AccountMetas
+        let account_metas = vec![
+            AccountMeta::new(from_pubkey.key(), true),
+            AccountMeta::new(to_pubkey.key(), false),
+        ];
+
+        // SOL transfer instruction discriminator
+        let instruction_discriminator: u32 = 2;
+
+        // Prepare instruction data
+        let mut instruction_data = Vec::with_capacity(4 + 8);
+        instruction_data.extend_from_slice(&instruction_discriminator.to_le_bytes());
+        instruction_data.extend_from_slice(&amount.to_le_bytes());
+
+        // Create instruction
+        let instruction = Instruction {
+            program_id: program_id.key(),
+            accounts: account_metas,
+            data: instruction_data,
+        };
+
+        // Invoke instruction
+        invoke(&instruction, &[from_pubkey, to_pubkey, program_id])?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct SolTransfer<'info> {
+    #[account(mut)]
+    sender: Signer<'info>,
+    #[account(mut)]
+    recipient: SystemAccount<'info>,
+    system_program: Program<'info, System>,
+}
+```
+
+```ts Test
+import * as anchor from "@anchor-lang/core";
+import { BN, Program } from "@anchor-lang/core";
+import { Cpi } from "../target/types/cpi";
+import { Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
+
+describe("cpi", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.Cpi as Program<Cpi>;
+  const sender = provider.wallet as anchor.Wallet;
+  const recipient = new Keypair();
+
+  const transferAmount = 0.01 * LAMPORTS_PER_SOL;
+
+  it("SOL Transfer Anchor", async () => {
+    const transactionSignature = await program.methods
+      .solTransfer(new BN(transferAmount))
+      .accounts({
+        sender: sender.publicKey,
+        recipient: recipient.publicKey
+      })
+      .rpc();
+
+    console.log(`\nTransaction Signature: ${transactionSignature}`);
+  });
+});
+```
+
+</CodeGroup>
+
+### Rust
+
+다음 예제는 Native Rust로 작성된 프로그램에서 CPI를 수행하는 방법을 보여줍니다. 한 계정에서 다른 계정으로
+SOL을 전송하는 단일 instruction이 포함되어 있습니다. (테스트 파일은 [LiteSVM](https://github.com/LiteSVM/litesvm)을 사용하여
+프로그램을 테스트합니다.)
+
+<Note>
+이 테스트는 Kit API와 함께 `litesvm`을 사용하며 [Vitest](https://vitest.dev)로 실행됩니다. `npm i -D vitest litesvm @solana/kit @solana-program/system` 명령으로 테스트 의존성을 설치하세요. `cargo build-sbf`로 프로그램을 빌드하고, `target/deploy`에서 `.so` 파일을 테스트 파일 옆에 `program.so`로 복사한 다음, `npx vitest run`으로 테스트를 실행합니다. 프로그램의 `Cargo.toml`에는 다음 의존성이 필요합니다.
+
+```toml
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.2"
+borsh = "1"
+```
+
+</Note>
+
+<CodeGroup>
+
+```rs Example
+use borsh::BorshDeserialize;
+use solana_program::{
+    account_info::AccountInfo,
+    entrypoint,
+    entrypoint::ProgramResult,
+    program::invoke,
+    program_error::ProgramError,
+    pubkey::Pubkey,
+    system_instruction,
+};
+
+// Declare program entrypoint
+entrypoint!(process_instruction);
+
+// Define program instructions
+#[derive(BorshDeserialize)]
+enum ProgramInstruction {
+    SolTransfer { amount: u64 },
+}
+
+impl ProgramInstruction {
+    fn unpack(input: &[u8]) -> Result<Self, ProgramError> {
+        Self::try_from_slice(input).map_err(|_| ProgramError::InvalidInstructionData)
+    }
+}
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    // Deserialize instruction data
+    let instruction = ProgramInstruction::unpack(instruction_data)?;
+
+    // Process instruction
+    match instruction {
+        ProgramInstruction::SolTransfer { amount } => {
+            // Parse accounts
+            let [sender_info, recipient_info, system_program_info] = accounts else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+
+            // Verify the sender is a signer
+            if !sender_info.is_signer {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+
+            // Create and invoke the transfer instruction
+            let transfer_ix = system_instruction::transfer(
+                sender_info.key,
+                recipient_info.key,
+                amount,
+            );
+
+            invoke(
+                &transfer_ix,
+                &[
+                    sender_info.clone(),
+                    recipient_info.clone(),
+                    system_program_info.clone(),
+                ],
+            )?;
+
+            Ok(())
+        }
+    }
+}
+```
+
+```ts Test
+import { expect, test } from "vitest";
+import * as path from "path";
+import {
+  AccountRole,
+  appendTransactionMessageInstruction,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  getStructEncoder,
+  getU64Encoder,
+  getU8Encoder,
+  lamports,
+  pipe,
+  setTransactionMessageFeePayerSigner,
+  signTransactionMessageWithSigners,
+  type Instruction
+} from "@solana/kit";
+import { SYSTEM_PROGRAM_ADDRESS } from "@solana-program/system";
+import { FailedTransactionMetadata, LiteSVM } from "litesvm";
+
+test("sol transfer cpi", async () => {
+  const svm = new LiteSVM();
+
+  const programId = (await generateKeyPairSigner()).address;
+  const programPath = path.join(__dirname, "program.so");
+  svm.addProgramFromFile(programId, programPath);
+
+  // Create sender and recipient
+  const sender = await generateKeyPairSigner();
+  const recipient = await generateKeyPairSigner();
+
+  // Fund sender
+  const amount = lamports(1_000_000_000n);
+  svm.airdrop(sender.address, amount); // 1 SOL
+
+  // Create instruction data
+  const transferAmount = amount / 2n; // 0.5 SOL
+  const instructionIndex = 0; // instruction index 0 for SolTransfer enum
+
+  const data = getStructEncoder([
+    ["instructionIndex", getU8Encoder()], // 1 byte identifies the instruction
+    ["amount", getU64Encoder()] // 8 bytes for the u64 argument
+  ]).encode({ instructionIndex, amount: transferAmount });
+
+  // Create instruction
+  const instruction: Instruction = {
+    programAddress: programId,
+    accounts: [
+      { address: sender.address, role: AccountRole.WRITABLE_SIGNER },
+      { address: recipient.address, role: AccountRole.WRITABLE },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY }
+    ],
+    data
+  };
+
+  // Create and send transaction (sender pays the fee)
+  const transaction = await pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+    (tx) => svm.setTransactionMessageLifetimeUsingLatestBlockhash(tx),
+    (tx) => appendTransactionMessageInstruction(instruction, tx),
+    (tx) => signTransactionMessageWithSigners(tx)
+  );
+
+  const result = svm.sendTransaction(transaction);
+  if (result instanceof FailedTransactionMetadata) {
+    throw new Error(`Transaction failed: ${result.err()}`);
+  }
+
+  // Check balances
+  const recipientBalance = svm.getBalance(recipient.address);
+  const senderBalance = svm.getBalance(sender.address);
+
+  const transactionFee = 5000n;
+  expect(recipientBalance).toBe(transferAmount);
+  expect(senderBalance).toBe(amount - transferAmount - transactionFee);
+});
+```
+
+</CodeGroup>

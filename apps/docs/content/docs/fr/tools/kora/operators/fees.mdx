@@ -1,0 +1,161 @@
+---
+title: Référence des frais
+description: Référence complète du calcul des frais de Kora.
+---
+
+_Dernière mise à jour : 2025-10-31_
+
+Kora estime les frais de transaction lors de l'exécution des méthodes RPC `estimate_transaction_fee` et
+`sign_transaction`. Pour estimer les frais, Kora calcule le coût total
+d'exécution des transactions sur Solana, y compris les frais de réseau, les coûts
+de création de compte et les éventuels frais de traitement des paiements. Ce guide détaille chaque
+composante du calcul des frais.
+
+## Formule de calcul des frais
+
+Les frais sont déterminés par le modèle de tarification configuré dans `kora.toml` :
+
+- `PriceModel::Free` - Prend en charge tous les frais de transaction (frais totaux = 0)
+- `PriceModel::Fixed` - Facture un montant fixe dans un token donné (quels que soient
+  les frais de réseau)
+- `PriceModel::Margin` - Ajoute une marge en pourcentage aux frais totaux.
+
+Le point d'entrée principal de l'estimation des frais totaux utilisée dans `PriceModel::Margin` est
+`FeeConfigUtil::estimate_kora_fee()` dans
+[`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs).
+Il utilise la formule généralisée suivante :
+
+```
+Total Fee = Base Fee
+          + Account Creation Fee
+          + Kora Signature Fee
+          + Fee Payer Outflow
+          + Payment Instruction Fee
+          + Transfer Fee Amount
+          + Margin Adjustment
+```
+
+## Composantes des frais
+
+| Composante                   | Description                                                                               | Méthode de calcul                                                                                                                         | Quand elle s'applique                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **Frais de base**                | Frais de transaction Solana de base couvrant la vérification des signatures et le traitement de la transaction    | `RpcClient.get_fee_for_message()` - Utilise le calcul des frais de Solana basé sur les unités de calcul et les frais de priorité                                 | Toujours                                                   |
+| **Frais de création de compte**    | Solde minimum exempté de rent pour la création de nouveaux Associated Token Accounts (ATAs)             | `Rent::default().minimum_balance(account_size)` - Calcule le rent en fonction de la taille des données du compte (165 à 355 octets selon les token extensions) | Lorsque la transaction crée de nouveaux ATAs                        |
+| **Frais de signature Kora**      | Frais supplémentaires lorsque Kora signe en tant que payeur de frais non participant                             | Fixe : 5 000 lamports (`LAMPORTS_PER_SIGNATURE`)                                                                                           | Lorsque le payeur de frais n'est pas déjà signataire de la transaction       |
+| **Sorties du payeur de frais**       | Total de SOL que le payeur de frais envoie dans la transaction (transferts, créations de compte, etc.) | Somme de : transferts System depuis le payeur de frais, CreateAccount financés par le payeur de frais, retraits de Nonce depuis le payeur de frais                               | Lorsque le payeur de frais effectue des opérations du System Program        |
+| **Frais d'instruction de paiement** | Coût estimé des frais de priorité pour ajouter une instruction de paiement aux transactions sans gas     | Estimation fixe : 50 lamports (`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                                                 | Lorsque le paiement est requis mais n'est pas inclus dans la transaction |
+| **Frais de transfert**            | Frais de transfert Token2022 configurés sur le mint (p. ex., 1 % du montant du transfert)              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` - Basé sur la configuration des frais de transfert du mint                                         | Uniquement pour les transferts Token2022 vers l'adresse de paiement Kora     |
+| **Ajustement de marge**       | Majoration/ajustement du modèle de tarification de Kora                                                    | Marge configurée dans `validation.price` - Peut ajouter une majoration en % des frais totaux                                                           | Lorsque `[validation.price]` est renseigné dans kora.toml       |
+
+## Modèles de tarification et sorties du payeur de frais
+
+Kora prend en charge trois modèles de tarification qui déterminent la façon dont les utilisateurs sont facturés pour les
+transactions :
+
+### Tarification avec marge (par défaut)
+
+- **Formule :** `Frais totaux = (Base + Sorties + Autres composantes) × (1 + marge)`
+- **Inclut les sorties du payeur de frais :** Oui
+- **Idéal pour :** Les déploiements en production où les frais doivent refléter les coûts réels
+  avec une marge d'exploitation ajoutée
+
+### Tarification fixe
+
+- **Formule :** `Frais totaux = Montant fixe (dans le token spécifié)`
+- **Inclut les sorties du payeur de frais :** Non
+- **Idéal pour :** Une expérience utilisateur simplifiée avec une tarification prévisible dans des
+  environnements contrôlés
+
+### Tarification gratuite
+
+- **Formule :** `Frais totaux = 0`
+- **Inclut les sorties du payeur de frais :** Non (l'opérateur absorbe tous les coûts)
+- **Idéal pour :** Les campagnes promotionnelles, les tests ou les applications entièrement sponsorisées
+
+---
+
+## ⚠️ Avertissement de sécurité : modèles de tarification fixe/gratuite
+
+**CRITIQUE :** Les modèles de tarification fixe/gratuite n'incluent **PAS** les sorties du payeur de frais
+dans le montant facturé. Cela crée un risque de sécurité important en cas de mauvaise
+configuration. Si la politique de votre payeur de frais autorise les transferts ou d'autres opérations
+de sortie, des attaquants peuvent l'exploiter pour vider le compte de votre payeur de frais.
+
+### Contrôles de sécurité requis
+
+Lorsque vous utilisez une tarification fixe/gratuite, vous **DEVEZ** configurer des politiques
+restrictives pour le payeur de frais afin de bloquer TOUTES les opérations monétaires et de modification d'autorité. Kora 2.0.5
+exige chaque clé de chaque sous-section que vous incluez (une sous-section partielle ne
+se charge pas et renvoie une erreur telle que `missing field allow_initialize`), c'est pourquoi ce bloc
+les définit toutes sur `false` :
+
+```toml
+[validation.fee_payer_policy.system]
+allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
+allow_create_account = false        # Block account creation with lamports
+allow_allocate = false              # Block space allocation
+
+[validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
+allow_withdraw = false              # Block nonce account withdrawals
+
+[validation.fee_payer_policy.spl_token]
+allow_transfer = false              # Block SPL transfers
+allow_burn = false                  # Block SPL token burning
+allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
+allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+```
+
+### Protections supplémentaires
+
+1. **Activez l'authentification :** Exigez toujours une authentification par clé API ou HMAC avec
+   une tarification fixe/gratuite
+2. **Définissez des limites basses :** Utilisez des valeurs `max_allowed_lamports` prudentes
+3. **Surveillez l'utilisation :** Repérez les schémas inhabituels de transactions à fortes sorties
+4. **Envisagez la tarification avec marge :** Elle inclut automatiquement les coûts de sortie
+   dans les frais
+
+### Avertissements de validation
+
+Le validateur de configuration de Kora vous avertira des configurations dangereuses :
+
+```bash
+kora --config kora.toml config validate
+```
+
+Avertissements attendus pour les configurations vulnérables :
+
+```
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
+    This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
+```

@@ -1,0 +1,256 @@
+---
+title: React
+description:
+  شارك عميل Kit عبر تطبيق React الخاص بك باستخدام @solana/react وخطافات إضافة المحفظة.
+---
+
+تنشر `@solana/react` عميل Kit إلى شجرة المكوّنات لديك عبر مزوّد واحد،
+ثم تقرأ الخطافات منه بيانات RPC والاشتراكات وحالة المحفظة. توجد خطافات
+محفظة المتصفح في `@solana/kit-plugin-wallet/react` وتقرأ من المزوّد نفسه —
+فلا يوجد مزوّد محفظة منفصل.
+
+## التثبيت
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+يتوقع `@solana/kit-plugin-wallet` 0.23 الإصدار 19.3.1 من React أو أحدث،
+لذا يقوم الأمر بتحديث React أيضًا؛ وإلا فإن المشروع المنشأ بإصدار أقدم من
+React يفشل بالخطأ `ERESOLVE`. يوفّر `@solana-program/system` تعليمة التحويل
+المستخدمة في [إرسال معاملة](#send-a-transaction).
+
+## بناء العميل
+
+أنشئ العميل مرة واحدة، على مستوى الوحدة، خارج شجرة React. في المتصفح،
+يجعل `walletSigner` المحفظة المتصلة هي دافع الرسوم والهوية معًا.
+
+```tsx client.ts
+import { createClient } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { walletSigner } from "@solana/kit-plugin-wallet";
+
+export const client = createClient()
+  .use(walletSigner({ chain: "solana:devnet" }))
+  .use(solanaRpc({ rpcUrl: "https://api.devnet.solana.com" }));
+
+export type AppClient = Awaited<typeof client>;
+```
+
+يضيف `walletSigner` الخاصية `client.wallet` (اكتشاف المحافظ والاتصال بها عبر Wallet Standard)،
+ويضيف `solanaRpc` الخاصية `client.rpc` بالإضافة إلى الدالة المساعدة `client.sendTransaction`.
+صدّر نوع العميل ملفوفًا في `Awaited<>` ليبقى صحيحًا إذا أضفت لاحقًا
+إضافة تُحَل بشكل غير متزامن، ومرّر `AppClient` هذا إلى كل استدعاء لـ
+`useClient`.
+
+## غلّف شجرتك مرة واحدة
+
+ينشر `ClientProvider` العميل. تقرؤه خطافات البيانات (`useRequest` و
+`useSubscription` و`useTrackedData`) عبر `useClient`. أما خطافات المحفظة
+أدناه فتحتاج إلى تمرير العميل نفسه صراحةً كأول وسيط لها.
+
+```tsx providers.tsx
+"use client";
+
+import { ClientProvider } from "@solana/react";
+import { client } from "./client";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <ClientProvider client={client}>{children}</ClientProvider>;
+}
+```
+
+## خطافات المحفظة
+
+تحتاج خطافات المحفظة إلى عميل مثبّت عليه إضافة محفظة (مثل
+`walletSigner`). احصل عليه من `useClient<AppClient>()` ومرّره كأول وسيط
+لكل خطاف — فهذا يُبقي التطبيق مضبوط الأنواع بالكامل من البداية إلى النهاية
+بدلًا من الاعتماد على البحث في السياق.
+
+- `useWallets(client)` — محافظ Wallet Standard المكتشفة لسلسلة العميل.
+- `useWalletStatus(client)` —
+  `"pending" | "disconnected" | "connecting" | "connected" | "disconnecting" | "reconnecting"`.
+- `useConnectedWallet(client)` — `{ account, signer, wallet }` أو `null`.
+  تكون قيمة `signer` هي `null` للمحافظ للقراءة فقط.
+- `useConnect(client)` / `useDisconnect(client)` — يعيدان `ActionResult`
+  تشغّل الدالة `dispatch` (و`dispatchAsync`) فيه الإجراء، وتتتبع `isRunning`
+  و`status` و`data` و`error` و`reset` نتيجته.
+
+```tsx
+"use client";
+
+import {
+  useConnect,
+  useConnectedWallet,
+  useDisconnect,
+  useWallets,
+  useWalletStatus
+} from "@solana/kit-plugin-wallet/react";
+import { useClient } from "@solana/react";
+import type { AppClient } from "./client";
+
+function WalletPanel() {
+  const client = useClient<AppClient>();
+  const status = useWalletStatus(client);
+  const wallets = useWallets(client);
+  const connected = useConnectedWallet(client);
+  const connect = useConnect(client);
+  const disconnect = useDisconnect(client);
+
+  if (status === "pending") return null; // wait out auto-reconnect
+
+  if (connected) {
+    return (
+      <div>
+        <p>{connected.account.address}</p>
+        <button onClick={() => disconnect.dispatch()}>Disconnect</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {wallets.map((wallet) => (
+        <button
+          key={wallet.name}
+          disabled={connect.isRunning}
+          onClick={() => connect.dispatch(wallet)}
+        >
+          Connect {wallet.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+
+<Security title="A connected wallet isn't a signed-in user">
+  تعيد `useConnectedWallet` العنوان الذي أبلغت عنه المحفظة لهذه الصفحة.
+  خادمك لا يرى هذا الاتصال أبدًا، ويمكن لأي عميل أن يرسل إليه أي عنوان.
+  قبل أن يعيد خادمك بيانات مستخدم أو يتصرف نيابةً عنه، اجعل المحفظة توقّع
+  تحديًا (challenge) وتحقق من التوقيع على الخادم. راجع
+  [توقيع الرسائل ومصادقة المستخدمين](/developers/docs/frontend/messages-and-auth).
+</Security>
+
+## إرسال معاملة
+
+يعيد `useClient` العميل نفسه الذي نشرته. أنشئ التعليمات باستخدام
+عميل برنامج مولَّد وأرسلها عبر `client.sendTransaction`.
+
+```tsx
+"use client";
+
+import { address, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { useClient } from "@solana/react";
+import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+import type { AppClient } from "./client";
+
+function SendSol({ destination }: { destination: string }) {
+  const client = useClient<AppClient>();
+  const connected = useConnectedWallet(client);
+
+  async function handleSend() {
+    if (!connected?.signer) return;
+    const transfer = getTransferSolInstruction({
+      source: connected.signer,
+      destination: address(destination),
+      amount: lamports(10_000_000n) // 0.01 SOL
+    });
+    const result = await client.sendTransaction([transfer]);
+    console.log("sent", result.context.signature);
+  }
+
+  return (
+    <button disabled={!connected?.signer} onClick={handleSend}>
+      Send 0.01 SOL
+    </button>
+  );
+}
+```
+
+تمرير النوع المصدَّر `AppClient` إلى `useClient` يمنح الخطاف العميل الكامل
+الموسَّع بالإضافات، بحيث تكون `client.rpc` و`client.sendTransaction` مضبوطتي الأنواع.
+
+<Security title="Build only what the user asked for">
+  تعرض معظم المحافظ للمستخدم محاكاةً للمعاملة، لا ما وعدت به واجهتك.
+  أبقِ الاثنين متطابقين:
+
+  - أنشئ المعاملة من القيم الظاهرة على الشاشة: المستلم والمبلغ والرمز
+    الذي يراه المستخدم.
+  - أضف فقط التعليمات التي يحتاجها إجراء المستخدم. تحذّر كثير من المحافظ
+    المستخدمين من موافقات الرموز وتغييرات الصلاحيات، لذا لا تضفها ما لم
+    يتطلبها الإجراء.
+  - حلّل المُدخل باستخدام `address()` الذي يرمي خطأً عند عنوان مشوّه، وتحقق
+    من نوع حساب المستلم قبل الإرسال (راجع
+    [التحقق من العنوان](/developers/docs/payments/send-payments/verify-address)).
+  - فك ترميز أي معاملة يعيدها خادمك أو واجهة برمجة تطبيقات خارجية، وتحقق من
+    دافع رسومها وبرامجها وتعليماتها قبل تمريرها إلى المحفظة.
+</Security>
+
+## قراءة البيانات
+
+تأتي `@solana/react` بخطافات تقرأ عبر العميل:
+
+- `useRequest(source)` — قراءة RPC لمرة واحدة؛ تعيد
+  `{ data, error, status, refresh }`.
+- `useSubscription(source)` — اشتراك مباشر؛ يعيد
+  `{ data, error, reconnect, status }`.
+- `useTrackedData(spec)` — قيمة مبدوءة عبر RPC ويُبقيها الاشتراك محدّثة.
+
+```tsx
+"use client";
+
+import { address } from "@solana/kit";
+import { useClient, useRequest } from "@solana/react";
+import { useMemo } from "react";
+import type { AppClient } from "./client";
+
+function Balance({ owner }: { owner: string }) {
+  const client = useClient<AppClient>();
+  const source = useMemo(
+    () => client.rpc.getBalance(address(owner)),
+    [client, owner]
+  );
+  const { data, status, refresh } = useRequest(source);
+
+  if (status === "fetching") return <p>Loading…</p>;
+  if (status === "error") return <p role="alert">RPC error</p>;
+
+  return (
+    <div>
+      <p>Lamports: {data?.value.toString()}</p>
+      <button onClick={() => refresh()}>Refresh</button>
+    </div>
+  );
+}
+```
+
+احفظ المصدر (memoize) باستخدام `useMemo`، أو `useCallback` للدالة، بحيث
+يعيد الخطاف الجلب فقط عند تغيّر مدخلاته بدلًا من كل عملية عرض.
+
+للتخزين المؤقت وإعادة التحقق، تغلّف المسارات الفرعية `@solana/react/swr` و`@solana/react/query`
+الخطافات نفسها لـ [SWR](https://swr.vercel.app) و
+[TanStack Query](https://tanstack.com/query).
+
+## أنماط شائعة لمطوّري سولانا
+
+- **مزوّد واحد**: `ClientProvider` هو المزوّد الوحيد الذي تحتاجه؛ احصل على
+  العميل عبر `useClient<AppClient>()` ومرّره إلى خطافات المحفظة.
+- **مراعاة مكوّنات الخادم**: ضع `"use client"` فقط على المكوّنات الطرفية التي
+  تستدعي الخطافات؛ يمكن لقراءات الخادم استخدام عميل Kit RPC عادي دون محفظة.
+- **الاختبار**: انشر عميلًا وهميًا عبر `ClientProvider` لمحاكاة
+  المحافظ واستجابات RPC.
+
+<Warning>
+  **عائلتان من الخطافات بالأسماء نفسها**
+
+  يوجد `useSignIn` و`useSignMessage` في كل من `@solana/react` (يأخذان
+  وسيط `UiWalletAccount`) و`@solana/kit-plugin-wallet/react` (يأخذان
+  `client` بدلًا منه، ويعيدان `ActionResult`). استخدم نسخ
+  `@solana/kit-plugin-wallet/react` مع نمط العميل أعلاه؛ فخطافات المحفظة الأقدم
+  في `@solana/react` في طريقها إلى الاستبدال.
+</Warning>
+
+اقرن هذا الدليل بـ[نظرة عامة على عميل Kit](/developers/docs/frontend/client) لفهم
+العميل الذي يقرأ منه كل خطاف.

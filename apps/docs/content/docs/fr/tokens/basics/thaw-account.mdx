@@ -1,0 +1,808 @@
+---
+title: Dégeler le compte
+sidebarTitle: "Dégeler le compte"
+description:
+  Dégelez un token account gelé afin que les transferts, les burns et les changements de délégué puissent reprendre.
+type: tutorial
+prerequisites:
+  - /developers/docs/tokens/basics/freeze-account
+related:
+  - /developers/docs/tokens/basics/set-authority
+  - /developers/docs/tokens/basics/close-account
+  - /developers/docs/tokens/basics/transfer-tokens
+---
+
+## Que fait le dégel d'un token account ?
+
+Le dégel fait repasser un token account de l'état gelé à l'état initialisé.
+
+Une fois le dégel effectué, le compte peut de nouveau recevoir, transférer et brûler des tokens.
+Seule l'autorité de gel du mint peut dégeler des token accounts.
+
+## Comment dégeler un token account
+
+Le dégel d'un token account utilise l'instruction `ThawAccount` du Token Program.
+
+L'instruction `ThawAccount` vérifie que le token account appartient au mint
+et que le signataire est l'autorité de gel du mint, puis fait passer l'état du
+token account de gelé à initialisé.
+
+[Les token accounts natifs](/developers/docs/tokens/basics/sync-native) ne prennent pas en charge le dégel.
+
+### Référence du code source
+
+| Élément                            | Description                                                                       | Token Program                                                                                                  | Token Extension Program                                                                                              |
+| ------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `Mint`                          | L'état du mint stocke l'autorité de gel facultative utilisée pour dégeler les token accounts.  | [Source](https://github.com/solana-program/token/blob/program%40v9.0.0/interface/src/state.rs#L13-L30)         | [Source](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/state.rs#L25-L42)         |
+| `AccountState`                  | Les états du token account, dont `Frozen` et `Initialized`.                   | [Source](https://github.com/solana-program/token/blob/program%40v9.0.0/interface/src/state.rs#L185-L195)       | [Source](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/state.rs#L203-L213)       |
+| `ThawAccount`                   | Instruction qui fait repasser un token account gelé à l'état initialisé. | [Source](https://github.com/solana-program/token/blob/program%40v9.0.0/interface/src/instruction.rs#L229-L243) | [Source](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/instruction.rs#L292-L306) |
+| `process_toggle_freeze_account` | Logique de traitement partagée pour le gel et le dégel des token accounts.                   | [Source](https://github.com/solana-program/token/blob/program%40v9.0.0/program/src/processor.rs#L713-L754)     | [Source](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/processor.rs#L1293-L1341)   |
+
+### Kit
+
+Ces exemples utilisent `@solana/kit`.
+
+<CodeGroup>
+
+```ts Plugin highlight={20,53-57} expandable
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import {
+  findAssociatedTokenPda,
+  tokenProgram,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)))
+  .use(tokenProgram());
+
+const mint = await generateKeyPairSigner();
+
+const [tokenAccount] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: client.payer.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Setup: create a mint, fund the payer's ATA, and freeze the token account before thawing.
+await client.sendTransaction([
+  await client.token.instructions.createMint({
+    newMint: mint,
+    decimals: 2,
+    mintAuthority: client.payer.address,
+    freezeAuthority: client.payer.address
+  }),
+  await client.token.instructions.mintToATA({
+    mint: mint.address,
+    owner: client.payer.address,
+    mintAuthority: client.payer,
+    amount: 100n,
+    decimals: 2
+  }),
+  client.token.instructions.freezeAccount({
+    account: tokenAccount,
+    mint: mint.address,
+    owner: client.payer
+  })
+]);
+
+const result = await client.token.instructions
+  .thawAccount({
+    account: tokenAccount, // Token account to thaw.
+    mint: mint.address, // Mint for the token account being thawed.
+    owner: client.payer // Freeze authority approving this change.
+  })
+  .sendTransaction();
+
+const tokenAccountData = await client.token.accounts.token.fetch(tokenAccount);
+
+console.log("Mint Address:", mint.address);
+console.log("\nToken Account Address:", tokenAccount);
+console.log("Token Account:", tokenAccountData.data);
+console.log("\nTransaction Signature:", result.context.signature);
+```
+
+```ts Instructions highlight={58-62} expandable
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import {
+  fetchToken,
+  findAssociatedTokenPda,
+  getCreateMintInstructionPlan,
+  getFreezeAccountInstruction,
+  getMintToATAInstructionPlanAsync,
+  getThawAccountInstruction,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)));
+
+const mint = await generateKeyPairSigner();
+
+const [tokenAccount] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: client.payer.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Setup: create a mint, fund the payer's ATA, and freeze the token account before thawing.
+await client.sendTransaction([
+  await getCreateMintInstructionPlan(client, {
+    payer: client.payer,
+    newMint: mint,
+    decimals: 2,
+    mintAuthority: client.payer.address,
+    freezeAuthority: client.payer.address
+  }),
+  await getMintToATAInstructionPlanAsync({
+    payer: client.payer,
+    mint: mint.address,
+    owner: client.payer.address,
+    mintAuthority: client.payer,
+    amount: 100n,
+    decimals: 2
+  }),
+  getFreezeAccountInstruction({
+    account: tokenAccount,
+    mint: mint.address,
+    owner: client.payer
+  })
+]);
+
+const result = await client.sendTransaction([
+  getThawAccountInstruction({
+    account: tokenAccount, // Token account to thaw.
+    mint: mint.address, // Mint for the token account being thawed.
+    owner: client.payer // Freeze authority approving this change.
+  })
+]);
+
+const tokenAccountData = await fetchToken(client.rpc, tokenAccount);
+
+console.log("Mint Address:", mint.address);
+console.log("\nToken Account Address:", tokenAccount);
+console.log("Token Account:", tokenAccountData.data);
+console.log("\nTransaction Signature:", result.context.signature);
+```
+
+</CodeGroup>
+
+### Web3.js v3
+
+Ces exemples utilisent l'API v3 de `@solana/web3.js`, basée sur des classes, avec
+des constructeurs d'instructions `@solana-program`.
+
+```ts Instructions highlight={101-105} expandable
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  sendAndConfirmTransaction,
+  Transaction,
+  LAMPORTS_PER_SOL
+} from "@solana/web3.js";
+import {
+  findAssociatedTokenPda,
+  getCreateMintInstructionPlan,
+  getFreezeAccountInstruction,
+  getMintToATAInstructionPlanAsync,
+  getThawAccountInstruction,
+  getTokenDecoder,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+// Setup: create a mint, fund the payer's ATA, and freeze the token account first.
+const connection = new Connection("http://localhost:8899", "confirmed");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = await Keypair.generate();
+
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const mint = await Keypair.generate();
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction({
+    feePayer: feePayer.publicKey,
+    blockhash: latestBlockhash.blockhash,
+    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight
+  }).add(
+    await getCreateMintInstructionPlan(
+      {
+        getMinimumBalance: (space: number) =>
+          connection.getMinimumBalanceForRentExemption(space)
+      },
+      {
+        payer: feePayer,
+        newMint: mint,
+        decimals: 2,
+        mintAuthority: feePayer.publicKey.toBase58(),
+        freezeAuthority: feePayer.publicKey.toBase58()
+      }
+    ),
+    await getMintToATAInstructionPlanAsync({
+      payer: feePayer,
+      owner: feePayer.publicKey.toBase58(),
+      mint: mint.publicKey.toBase58(),
+      mintAuthority: feePayer,
+      amount: 100,
+      decimals: 2
+    })
+  ),
+  [feePayer, mint]
+);
+
+const [tokenAccount] = await findAssociatedTokenPda({
+  mint: mint.publicKey.toBase58(),
+  owner: feePayer.publicKey.toBase58(),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+const freezeBlockhash = await connection.getLatestBlockhash();
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction({
+    feePayer: feePayer.publicKey,
+    blockhash: freezeBlockhash.blockhash,
+    lastValidBlockHeight: freezeBlockhash.lastValidBlockHeight
+  }).add(
+    getFreezeAccountInstruction({
+      account: tokenAccount,
+      mint: mint.publicKey,
+      owner: feePayer
+    })
+  ),
+  [feePayer]
+);
+
+const thawBlockhash = await connection.getLatestBlockhash();
+
+const result = await sendAndConfirmTransaction(
+  connection,
+  new Transaction({
+    feePayer: feePayer.publicKey,
+    blockhash: thawBlockhash.blockhash,
+    lastValidBlockHeight: thawBlockhash.lastValidBlockHeight
+  }).add(
+    getThawAccountInstruction({
+      account: tokenAccount, // Token account to thaw.
+      mint: mint.publicKey, // Mint for the token account being thawed.
+      owner: feePayer // Freeze authority approving this change.
+    })
+  ),
+  [feePayer]
+);
+
+const tokenAccountInfo = await connection.getAccountInfo(
+  new PublicKey(tokenAccount)
+);
+const tokenAccountData = getTokenDecoder().decode(tokenAccountInfo!.data);
+
+console.log("Mint Address:", mint.publicKey.toBase58());
+console.log("\nToken Account Address:", tokenAccount);
+console.log("Token Account:", tokenAccountData);
+console.log("\nTransaction Signature:", result);
+```
+
+### Rust
+
+Ajoutez ces dépendances à `Cargo.toml` (testé avec Rust 1.89 et 1.98) :
+
+```toml Cargo.toml
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+solana-client = "2"
+solana-commitment-config = "2"
+solana-sdk = "2"
+solana-system-interface = "1"
+spl-token-interface = "1"
+spl-associated-token-account-interface = "1"
+```
+
+```rust Rust highlight={98-104} expandable
+use anyhow::Result;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    program_pack::Pack,
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::create_account;
+use spl_associated_token_account_interface::{
+    address::get_associated_token_address, instruction::create_associated_token_account,
+};
+use spl_token_interface::{
+    id as token_program_id,
+    instruction::{freeze_account, initialize_mint, mint_to_checked, thaw_account},
+    state::{Account, Mint},
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = RpcClient::new_with_commitment(
+        String::from("http://localhost:8899"),
+        CommitmentConfig::confirmed(),
+    );
+
+    // Setup: create a mint, fund the payer's ATA, and freeze the token account first.
+    let fee_payer = Keypair::new();
+    let decimals = 2;
+
+    let airdrop_signature = client
+        .request_airdrop(&fee_payer.pubkey(), 1_000_000_000)
+        .await?;
+    loop {
+        let confirmed = client.confirm_transaction(&airdrop_signature).await?;
+        if confirmed {
+            break;
+        }
+    }
+
+    let mint = Keypair::new();
+    let mint_rent = client
+        .get_minimum_balance_for_rent_exemption(Mint::LEN)
+        .await?;
+    let associated_token_address = get_associated_token_address(
+        &fee_payer.pubkey(),
+        &mint.pubkey(),
+    );
+    let latest_blockhash = client.get_latest_blockhash().await?;
+    let setup_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_account(
+                &fee_payer.pubkey(),
+                &mint.pubkey(),
+                mint_rent,
+                Mint::LEN as u64,
+                &token_program_id(),
+            ),
+            initialize_mint(
+                &token_program_id(),
+                &mint.pubkey(),
+                &fee_payer.pubkey(),
+                Some(&fee_payer.pubkey()),
+                decimals,
+            )?,
+            create_associated_token_account(
+                &fee_payer.pubkey(),
+                &fee_payer.pubkey(),
+                &mint.pubkey(),
+                &token_program_id(),
+            ),
+            mint_to_checked(
+                &token_program_id(),
+                &mint.pubkey(),
+                &associated_token_address,
+                &fee_payer.pubkey(),
+                &[],
+                100,
+                decimals,
+            )?,
+            freeze_account(
+                &token_program_id(),
+                &associated_token_address,
+                &mint.pubkey(),
+                &fee_payer.pubkey(),
+                &[],
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer, &mint],
+        latest_blockhash,
+    );
+    client
+        .send_and_confirm_transaction(&setup_transaction)
+        .await?;
+
+    let transaction = Transaction::new_signed_with_payer(
+        &[
+            thaw_account(
+                &token_program_id(), // Token program to invoke.
+                &associated_token_address, // Token account to thaw.
+                &mint.pubkey(), // Mint for the token account being thawed.
+                &fee_payer.pubkey(), // Freeze authority approving this change.
+                &[], // Additional multisig signers.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        latest_blockhash,
+    );
+
+    let transaction_signature = client.send_and_confirm_transaction(&transaction).await?;
+    let token_account = client.get_account(&associated_token_address).await?;
+    let token_data = Account::unpack(&token_account.data)?;
+
+    println!("Mint Address: {}", mint.pubkey());
+    println!("\nToken Account Address: {}", associated_token_address);
+    println!("Token Account: {:#?}", token_data);
+    println!("\nTransaction Signature: {}", transaction_signature);
+
+    Ok(())
+}
+```
+
+### Python
+
+Cet exemple utilise `solana` (solana-py) 0.41 et `solders` :
+
+```bash Terminal
+pip install solana==0.41.0 solders==0.29.0
+```
+
+```py Python highlight={68-75} expandable
+#!/usr/bin/env python3
+
+import asyncio
+import json
+from solana.rpc.async_api import AsyncClient
+from solders.keypair import Keypair
+from solders.message import Message
+from solders.system_program import create_account, CreateAccountParams
+from solders.transaction import Transaction
+from solders.token.state import TokenAccount, TokenAccountState
+from spl.token.instructions import (
+    create_associated_token_account,
+    freeze_account,
+    get_associated_token_address,
+    initialize_mint,
+    mint_to_checked,
+    thaw_account,
+)
+from spl.token.models import (
+    FreezeAccountParams,
+    InitializeMintParams,
+    MintToCheckedParams,
+    ThawAccountParams,
+)
+from spl.token.constants import MINT_LEN, TOKEN_PROGRAM_ID
+
+DECIMALS = 2
+AMOUNT_TO_MINT = 100
+
+def token_account_to_dict(account: TokenAccount) -> dict:
+    return {
+        "mint": str(account.mint),
+        "owner": str(account.owner),
+        "amount": account.amount,
+        "delegate": None if account.delegate is None else str(account.delegate),
+        "delegated_amount": account.delegated_amount,
+        "is_initialized": account.state != TokenAccountState.Uninitialized,
+        "is_frozen": account.state == TokenAccountState.Frozen,
+        "is_native": account.is_native,
+        "close_authority": None if account.close_authority is None else str(account.close_authority),
+    }
+
+async def main():
+    rpc = AsyncClient("http://localhost:8899")
+
+    async with rpc:
+        # Setup: create a mint, token account, token balance, and frozen account before thawing.
+        fee_payer = Keypair()
+        airdrop_signature = (await rpc.request_airdrop(fee_payer.pubkey(), 1_000_000_000)).value
+        await rpc.confirm_transaction(airdrop_signature)
+        mint = Keypair()
+        token_account_address = get_associated_token_address(fee_payer.pubkey(), mint.pubkey())
+        mint_rent = (await rpc.get_minimum_balance_for_rent_exemption(MINT_LEN)).value
+        setup_instructions = [
+            create_account(CreateAccountParams(from_pubkey=fee_payer.pubkey(), to_pubkey=mint.pubkey(), lamports=mint_rent, space=MINT_LEN, owner=TOKEN_PROGRAM_ID)),
+            initialize_mint(InitializeMintParams(decimals=DECIMALS, program_id=TOKEN_PROGRAM_ID, mint=mint.pubkey(), mint_authority=fee_payer.pubkey(), freeze_authority=fee_payer.pubkey())),
+            create_associated_token_account(fee_payer.pubkey(), fee_payer.pubkey(), mint.pubkey(), TOKEN_PROGRAM_ID),
+            mint_to_checked(MintToCheckedParams(program_id=TOKEN_PROGRAM_ID, mint=mint.pubkey(), dest=token_account_address, mint_authority=fee_payer.pubkey(), amount=AMOUNT_TO_MINT, decimals=DECIMALS)),
+            freeze_account(FreezeAccountParams(program_id=TOKEN_PROGRAM_ID, account=token_account_address, mint=mint.pubkey(), authority=fee_payer.pubkey())),
+        ]
+        setup_blockhash = await rpc.get_latest_blockhash()
+        setup_transaction = Transaction(
+            [fee_payer, mint],
+            Message(setup_instructions, fee_payer.pubkey()),
+            setup_blockhash.value.blockhash,
+        )
+        await rpc.send_transaction(setup_transaction)
+        thaw_account_instruction = thaw_account(
+            ThawAccountParams(
+                program_id=TOKEN_PROGRAM_ID,  # Token program to invoke.
+                account=token_account_address,  # Token account to thaw.
+                mint=mint.pubkey(),  # Mint for the token account being thawed.
+                authority=fee_payer.pubkey(),  # Freeze authority approving the thaw.
+            )
+        )
+        latest_blockhash = await rpc.get_latest_blockhash()
+        transaction = Transaction(
+            [fee_payer],
+            Message([thaw_account_instruction], fee_payer.pubkey()),
+            latest_blockhash.value.blockhash,
+        )
+        result = await rpc.send_transaction(transaction)
+
+        token_account_info = TokenAccount.from_bytes((await rpc.get_account_info(token_account_address)).value.data)
+        token_account = token_account_to_dict(token_account_info)
+
+        print("Mint Address:", mint.pubkey())
+        print("\nToken Account Address:", token_account_address)
+        print("Token Account:")
+        print(json.dumps(token_account, indent=2))
+        print("\nTransaction Signature:", result.value)
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### Web3.js (legacy)
+
+Ces exemples utilisent l'ancienne version 1.x de `@solana/web3.js` avec `@solana/spl-token`.
+
+<LegacyWeb3jsNotice />
+
+<CodeGroup>
+
+```ts title="Helper Function" highlight={80-91} expandable
+import { Connection, Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
+import {
+  createAssociatedTokenAccount,
+  freezeAccount,
+  createMint,
+  getAccount,
+  mintToChecked,
+  thawAccount,
+  TOKEN_PROGRAM_ID
+} from "@solana/spl-token";
+
+// Setup: create a mint, fund the payer's ATA, and freeze the token account first.
+const connection = new Connection("http://localhost:8899", "confirmed");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = Keypair.generate();
+
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const mintPubkey = await createMint(
+  connection,
+  feePayer,
+  feePayer.publicKey,
+  feePayer.publicKey,
+  2,
+  Keypair.generate(),
+  {
+    commitment: "confirmed"
+  },
+  TOKEN_PROGRAM_ID
+);
+
+const associatedTokenAccount = await createAssociatedTokenAccount(
+  connection,
+  feePayer,
+  mintPubkey,
+  feePayer.publicKey,
+  {
+    commitment: "confirmed"
+  },
+  TOKEN_PROGRAM_ID
+);
+
+await mintToChecked(
+  connection,
+  feePayer,
+  mintPubkey,
+  associatedTokenAccount,
+  feePayer,
+  100,
+  2,
+  [],
+  {
+    commitment: "confirmed"
+  },
+  TOKEN_PROGRAM_ID
+);
+
+await freezeAccount(
+  connection,
+  feePayer,
+  associatedTokenAccount,
+  mintPubkey,
+  feePayer,
+  [],
+  {
+    commitment: "confirmed"
+  },
+  TOKEN_PROGRAM_ID
+);
+
+const result = await thawAccount(
+  connection, // Connection to the local validator.
+  feePayer, // Account paying transaction fees.
+  associatedTokenAccount, // Token account to thaw.
+  mintPubkey, // Mint for the token account being thawed.
+  feePayer, // Freeze authority approving this change.
+  [], // Additional multisig signers.
+  {
+    commitment: "confirmed" // Confirmation options for the transaction.
+  },
+  TOKEN_PROGRAM_ID // Token program to invoke.
+);
+
+const tokenAccountData = await getAccount(
+  connection,
+  associatedTokenAccount,
+  "confirmed",
+  TOKEN_PROGRAM_ID
+);
+
+console.log("Mint Address:", mintPubkey.toBase58());
+console.log(
+  "\nAssociated Token Account Address:",
+  associatedTokenAccount.toBase58()
+);
+console.log("Associated Token Account:", tokenAccountData);
+console.log("\nTransaction Signature:", result);
+```
+
+```ts Instructions highlight={106-112} expandable
+import {
+  Connection,
+  Keypair,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction,
+  LAMPORTS_PER_SOL
+} from "@solana/web3.js";
+import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  createFreezeAccountInstruction,
+  createInitializeMintInstruction,
+  createMintToCheckedInstruction,
+  createThawAccountInstruction,
+  getAccount,
+  getAssociatedTokenAddressSync,
+  getMinimumBalanceForRentExemptMint,
+  MINT_SIZE,
+  TOKEN_PROGRAM_ID
+} from "@solana/spl-token";
+
+// Setup: create a mint, fund the payer's ATA, and freeze the token account first.
+const connection = new Connection("http://localhost:8899", "confirmed");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = Keypair.generate();
+
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const mint = Keypair.generate();
+const mintRent = await getMinimumBalanceForRentExemptMint(connection);
+const tokenAccount = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  feePayer.publicKey,
+  false,
+  TOKEN_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction({
+    feePayer: feePayer.publicKey,
+    blockhash: latestBlockhash.blockhash,
+    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight
+  }).add(
+    SystemProgram.createAccount({
+      fromPubkey: feePayer.publicKey,
+      newAccountPubkey: mint.publicKey,
+      space: MINT_SIZE,
+      lamports: mintRent,
+      programId: TOKEN_PROGRAM_ID
+    }),
+    createInitializeMintInstruction(
+      mint.publicKey,
+      2,
+      feePayer.publicKey,
+      feePayer.publicKey,
+      TOKEN_PROGRAM_ID
+    ),
+    createAssociatedTokenAccountInstruction(
+      feePayer.publicKey,
+      tokenAccount,
+      feePayer.publicKey,
+      mint.publicKey,
+      TOKEN_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createMintToCheckedInstruction(
+      mint.publicKey,
+      tokenAccount,
+      feePayer.publicKey,
+      100,
+      2,
+      [],
+      TOKEN_PROGRAM_ID
+    ),
+    createFreezeAccountInstruction(
+      tokenAccount,
+      mint.publicKey,
+      feePayer.publicKey,
+      [],
+      TOKEN_PROGRAM_ID
+    )
+  ),
+  [feePayer, mint]
+);
+
+const thawBlockhash = await connection.getLatestBlockhash();
+const result = await sendAndConfirmTransaction(
+  connection,
+  new Transaction({
+    feePayer: feePayer.publicKey,
+    blockhash: thawBlockhash.blockhash,
+    lastValidBlockHeight: thawBlockhash.lastValidBlockHeight
+  }).add(
+    createThawAccountInstruction(
+      tokenAccount, // Token account to thaw.
+      mint.publicKey, // Mint for the token account being thawed.
+      feePayer.publicKey, // Freeze authority approving this change.
+      [], // Additional multisig signers.
+      TOKEN_PROGRAM_ID // Token program to invoke.
+    )
+  ),
+  [feePayer]
+);
+
+const tokenAccountData = await getAccount(
+  connection,
+  tokenAccount,
+  "confirmed",
+  TOKEN_PROGRAM_ID
+);
+
+console.log("Mint Address:", mint.publicKey.toBase58());
+console.log("\nToken Account Address:", tokenAccount.toBase58());
+console.log("Token Account:", tokenAccountData);
+console.log("\nTransaction Signature:", result);
+```
+
+</CodeGroup>

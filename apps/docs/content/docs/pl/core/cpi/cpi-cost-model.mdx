@@ -1,0 +1,179 @@
+---
+title: Model kosztów CPI i synchronizacja danych
+sidebarTitle: "Model kosztów CPI i synchronizacja danych"
+description:
+  Koszty obliczeniowe CPI, synchronizacja danych kont między programem wywołującym a wywoływanym, mechanika podpisywania PDA oraz dane zwrotne w sieci Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **Podsumowanie**
+
+  Każde CPI kosztuje bazowo 946 CU plus koszty serializacji. Dane konta są
+  synchronizowane przed wykonaniem programu wywoływanego i po nim. Podpisywanie PDA
+  używa identyfikatora programu wywołującego. Dane zwrotne są ograniczone do 1024 bajtów.
+</Info>
+
+## Model kosztów CPI
+
+Koszty CPI są pobierane z tego samego budżetu obliczeniowego transakcji (wspólny licznik). Pełny
+wzór kosztu dla każdego wywołania `invoke` / `invoke_signed`:
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### Podział kosztów
+
+| Składnik kosztu                         | Wzór                                                                                                                                       | Źródło                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Wywołanie (stałe)                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU (1000 przed SIMD-0339) | Naliczane przy [wejściu do CPI](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)                                                                                                                                                                                       |
+| Serializacja instruction data         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250. Naliczane w [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).                                                |
+| Serializacja account meta (SIMD-0339) | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | Każdy `AccountMeta` ma 34 bajty (32 pubkey + 1 is_signer + 1 is_writable). Naliczane w [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567).                                                                                                |
+| Translacja account info (SIMD-0339)   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80 bajtów (32 key + 32 owner + 8 lamports + 8 data_len). Naliczane w [translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981). |
+| Dane poszczególnych kont                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | Naliczane dla każdego konta w [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374) oraz dla [kont wykonywalnych](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060).                               |
+| Wykonanie programu wywoływanego                       | Tyle CU, ile zużyje program wywoływany                                                                                                      | Odejmowane od wspólnego licznika podczas wykonywania programu wywoływanego.                                                                                                                                                                                                                                          |
+
+### Przykładowe obliczenie kosztu
+
+CPI ze 100 bajtami instruction data, 5 account meta i 5 account info (każde
+z 1000 bajtów danych):
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## Synchronizacja danych kont
+
+Stan konta jest synchronizowany między programem wywołującym a wywoływanym w dwóch momentach
+podczas CPI. Dzięki temu obie strony widzą spójny obraz danych konta.
+
+### Synchronizacja przed CPI (od wywołującego do wywoływanego)
+
+Zanim program wywoływany zacznie działać,
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+kopiuje bieżące modyfikacje programu wywołującego do widoku konta programu wywoływanego:
+
+| Pole        | Kierunek        | Kiedy                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | Wywołujący -> Wywoływany | Jeśli wartość różni się od bieżącego widoku programu wywoływanego                                                                |
+| Długość danych  | Wywołujący -> Wywoływany | Jeśli program wywołujący zmienił rozmiar konta. Nie może przekraczać `original_data_len + MAX_PERMITTED_DATA_INCREASE` (10 KiB). |
+| Zawartość danych | Wywołujący -> Wywoływany | Jeśli dane konta można modyfikować (`can_data_be_changed` przechodzi)                                                 |
+| Właściciel        | Wywołujący -> Wywoływany | Ustawiane na końcu, aby zmiany danych/lamport były dozwolone w ramach starego właściciela                                                |
+
+### Synchronizacja po CPI (od wywoływanego do wywołującego)
+
+Gdy program wywoływany zakończy działanie,
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+kopiuje jego modyfikacje z powrotem do widoku programu wywołującego. Działa to wyłącznie dla
+kont oznaczonych jako zapisywalne:
+
+| Pole        | Kierunek        | Kiedy                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | Wywoływany -> Wywołujący | Zawsze kopiowane z powrotem                                                                                                                                                                                                                       |
+| Właściciel        | Wywoływany -> Wywołujący | Zawsze kopiowany z powrotem                                                                                                                                                                                                                       |
+| Długość danych  | Wywoływany -> Wywołujący | Jeśli uległa zmianie. Wskaźnik na wycinek danych VM i pole zserializowanej długości są aktualizowane. Jeśli konto zostało zmniejszone, zwolniona pamięć jest zerowana. Jeśli nowa długość przekracza `original_data_len + MAX_PERMITTED_DATA_INCREASE`, zwracany jest błąd `InvalidRealloc`. |
+| Zawartość danych | Wywoływany -> Wywołujący | Kopiowana z bufora danych programu wywoływanego do zserializowanego regionu danych programu wywołującego                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  Środowisko uruchomieniowe synchronizuje bajty konta z powrotem do Twojego programu. Nie
+  aktualizuje struktury zdeserializowanej przed CPI. Kod, który odczytuje saldo,
+  wywołuje Token Program, a potem używa starej wartości, pracuje na nieaktualnych danych,
+  a zapisanie takiej struktury z powrotem może nadpisać zmiany wprowadzone przez program wywoływany.
+
+  Po CPI zdeserializuj dane ponownie (natywny Rust, Pinocchio) lub wywołaj
+  `ctx.accounts.vault.reload()?` (Anchor) przed odczytem lub zapisem
+  konta. Aby dowiedzieć się, co faktycznie przeniósł transfer tokenów, porównaj
+  salda sprzed CPI i po nim.
+</Security>
+
+### Limity realloc
+
+Rozmiar danych konta można zmienić podczas CPI maksymalnie o
+[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17)
+= 10 240 bajtów (10 KiB) względem długości danych konta na początku
+bieżącej instrukcji najwyższego poziomu. Limit ten jest egzekwowany zarówno w
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)
+(przed CPI), jak i w
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)
+(po CPI). Jego przekroczenie zwraca `InvalidRealloc`.
+
+## Podpisywanie PDA
+
+Gdy wywoływane jest `invoke_signed`, środowisko uruchomieniowe wyprowadza adresy PDA z
+podanych seeds oraz identyfikatora programu wywołującego. Dzieje się to w
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661):
+
+1. Tablica signer seeds jest walidowana: maksymalnie
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16) zestawów signer seeds.
+2. Każdy zestaw seeds jest walidowany: maksymalnie
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16) seeds na zestaw, a każdy seed ma maksymalnie
+   [`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)
+   (32) bajty.
+3. [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   jest wywoływane z seeds oraz **identyfikatorem programu wywołującego** (a nie wywoływanego).
+4. Jeśli seeds nie tworzą prawidłowego PDA (tzn. wynikowy punkt leży na
+   krzywej ed25519), CPI kończy się błędem
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+5. Wyprowadzone pubkeys PDA są zbierane i przekazywane do
+   `prepare_next_instruction` jako prawidłowi sygnatariusze. Podczas sprawdzania uprawnień, jeśli
+   konto programu wywoływanego jest oznaczone jako sygnatariusz, a jego pubkey pasuje do jednego z tych
+   wyprowadzonych PDA, kontrola sygnatariusza kończy się powodzeniem.
+
+<Note>
+  PDA jest wyprowadzane przy użyciu identyfikatora programu **wywołującego**, a nie wywoływanego. Oznacza
+  to, że tylko program będący właścicielem PDA (ten, którego identyfikator użyto do jego wyprowadzenia)
+  może podpisywać w jego imieniu. Program nie może podpisywać za PDA wyprowadzone z innych
+  programów.
+</Note>
+
+## Dane zwrotne
+
+Programy mogą przekazywać dane z powrotem do wywołujących za pomocą mechanizmu danych zwrotnych. Wykorzystuje
+on dwa syscalle:
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439):
+  Ustawia do
+  [`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)
+  (1024) bajtów danych zwrotnych dla bieżącej instrukcji. Koszt to
+  `data_len / cpi_bytes_per_unit + syscall_base_cost` CU.
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440):
+  Odczytuje dane zwrotne ustawione przez ostatnio wykonaną instrukcję. Zwraca
+  dane wraz z identyfikatorem programu, który je ustawił. Koszt to
+  `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` CU (32 bajty to
+  identyfikator programu).
+
+Dane zwrotne są przechowywane dla całej transakcji i nadpisywane przez każdą instrukcję,
+która wywołuje `sol_set_return_data`. Na początku każdego wywołania programu
+środowisko uruchomieniowe
+[zeruje dane zwrotne](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)
+do pustych. Po powrocie z CPI program wywołujący może odczytać dane zwrotne, które
+ostatnio ustawił program wywoływany (lub dowolny program, który on wywołał).
+
+<Note>
+  Dane zwrotne są ograniczone do 1024 bajtów. Tylko **ostatni** program, który wywołał
+  `sol_set_return_data` w łańcuchu wywołań, określa, co zobaczy program wywołujący. Jeśli
+  program wywoływany wykonuje kolejne CPI, które ustawiają dane zwrotne, jego własne dane zwrotne
+  zostają nadpisane.
+</Note>

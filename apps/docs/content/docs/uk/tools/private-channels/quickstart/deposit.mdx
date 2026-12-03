@@ -1,0 +1,117 @@
+---
+title: Внесення токенів
+description:
+  Внесення SPL-токенів в екземпляр ескроу Private Channels у devnet
+---
+
+## Огляд
+
+Інструкція `Deposit` переміщує SPL-токени з associated token account користувача до associated token account ескроу. Після внесення токени стають доступними для офчейн-переказів через шлюз. Необов’язковий параметр `recipient` дозволяє вкладнику зарахувати кошти на баланс каналу іншого користувача.
+
+## Передумови
+
+- Виконано встановлення та генерацію клієнта
+- Гаманець devnet із SOL (для оплати комісій за транзакції) і SPL-токеном, який ви хочете внести
+- Активний екземпляр Private Channels, у списку дозволених якого є ваш mint
+
+## Код
+
+<Note>
+  `payerSigner` має бути `TransactionSendingSigner`, наприклад підписантом гаманця з `@solana/kit-plugin-wallet`. Зі звичайним `KeyPairSigner` `assertIsTransactionMessageWithSingleSendingSigner` викидає помилку `No TransactionSendingSigner was identified`, і нічого не надсилається. Для скриптів із keypair замініть останні два виклики на `signTransactionMessageWithSigners` разом із `sendAndConfirmTransactionFactory` або скористайтеся `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## Перевірка
+
+Після підтвердження вашої транзакції в devnet індексатор виявляє подію внесення через Yellowstone gRPC, а оператор карбує еквівалентний баланс у каналі. Перед зарахуванням застосовується затримка для безпеки фіналізації, тому **очікуйте приблизно 15 секунд**, перш ніж баланс каналу стане доступним.
+
+Щоб підтвердити, запитайте свій баланс через шлюз (а не через devnet RPC):
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+Ненульовий баланс підтверджує, що внесення проіндексовано та зараховано. Якщо через 30 секунд баланс дорівнює нулю, переконайтеся, що `indexer-solana` і `operator-solana` запущені (`make docker-devnet-logs`).
+
+## Наступні кроки
+
+**[Надішліть переказ](/developers/docs/tools/private-channels/quickstart/transfer)** — надішліть свій перший офчейн-переказ

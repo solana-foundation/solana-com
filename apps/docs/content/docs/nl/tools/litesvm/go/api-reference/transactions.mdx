@@ -1,0 +1,256 @@
+---
+title: Transacties
+description: Voer transacties uit en simuleer ze met LiteSVM in Go
+---
+
+Methoden voor het verzenden, simuleren en beheren van transacties. Zowel legacy- als v0+
+geversioneerde transacties worden ondersteund.
+
+`litesvm-go` accepteert bincode-gecodeerde transactiebytes die worden geproduceerd door
+`(*solana.Transaction).MarshalBinary` uit
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go).
+
+## SendLegacyTransaction
+
+```go
+func (s *LiteSVM) SendLegacyTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Dien een bincode-gecodeerde legacy-`Transaction` in. Bij succes wordt de transactie
+vastgelegd in het in-memory grootboek.
+
+```go
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !out.IsOk() {
+    t.Fatalf("tx failed: %s\nlogs: %v", out.Error(), out.Logs())
+}
+
+t.Logf("signature: %s", out.Signature())
+t.Logf("compute:   %d CU", out.ComputeUnits())
+t.Logf("fee:       %d lamports", out.Fee())
+```
+
+<Warning>
+  De geretourneerde fout is alleen niet-nil wanneer de bytes niet konden worden gedecodeerd of er een
+  interne fout is opgetreden. Een transactie die *wordt uitgevoerd en mislukt* retourneert nog steeds
+  een `*TxOutcome` die niet nil is; controleer altijd `IsOk()` voordat je status gebruikt die alleen
+  bij succes beschikbaar is.
+</Warning>
+
+## SendVersionedTransaction
+
+```go
+func (s *LiteSVM) SendVersionedTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Dezelfde opzet als `SendLegacyTransaction`, maar voor v0+-berichten. De `MarshalBinary` van `solana-go`
+levert voor beide gevallen de juiste bytes op.
+
+## SimulateLegacyTransaction / SimulateVersionedTransaction
+
+```go
+func (s *LiteSVM) SimulateLegacyTransaction(txBytes []byte) (*TxOutcome, error)
+func (s *LiteSVM) SimulateVersionedTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Voer de transactie uit zonder de status vast te leggen. Dezelfde `*TxOutcome`-structuur wordt
+teruggegeven, en bovendien wordt `PostAccounts()` gevuld met de verwachte status na uitvoering
+van de beschrijfbare accounts.
+
+```go
+sim, err := svm.SimulateLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !sim.IsOk() {
+    t.Fatalf("sim failed: %s", sim.Error())
+}
+
+t.Logf("would use %d compute units", sim.ComputeUnits())
+t.Logf("logs: %v", sim.Logs())
+
+posts, err := sim.PostAccounts()
+if err != nil {
+    t.Fatal(err)
+}
+for _, p := range posts {
+    t.Logf("%s: %d lamports", p.Address, p.Account.Lamports)
+}
+```
+
+<Info>
+  Simulatie wijzigt de status niet. Gebruik het om compute-budgetten te bepalen of om beweringen te doen over
+  logs zonder je grootboek te vervuilen.
+</Info>
+
+## TxOutcome
+
+Elke send-/simulate-aanroep retourneert een `*TxOutcome` met dezelfde metadata,
+ongeacht succes of falen. Alle accessors accepteren een `nil`-receiver en
+retourneren nulwaarden.
+
+| Methode                | Retourneert                            | Beschrijving                                               |
+| --------------------- | ---------------------------------- | --------------------------------------------------------- |
+| `IsOk()`              | `bool`                             | Transactie geslaagd                                     |
+| `Error()`             | `string`                           | Agave wire-format JSON-fout, bijvoorbeeld `"BlockhashNotFound"` (leeg bij succes) |
+| `Signature()`         | `solana.Signature`                 | Transactiehandtekening                                     |
+| `ComputeUnits()`      | `uint64`                           | Verbruikte compute units                                    |
+| `Fee()`               | `uint64`                           | Berekende vergoeding                                               |
+| `Logs()`              | `[]string`                         | Programmalogs                                              |
+| `ReturnData()`        | `(solana.PublicKey, []byte, bool)` | Retourdata ingesteld via `set_return_data`; `ok=false` als er geen is |
+| `InnerInstructions()` | `InnerInstructionsList`            | CPI's gegroepeerd per instructie op het hoogste niveau                     |
+| `PostAccounts()`      | `([]PostAccount, error)`           | Status na uitvoering - alleen bij simulatie                      |
+
+### InnerInstruction
+
+```go
+type InnerInstruction struct {
+    Instruction solana.CompiledInstruction // indices point into the transaction's account table
+    StackHeight uint16                     // 1 for top-level, higher for deeper CPIs
+}
+
+type InnerInstructionsList [][]InnerInstruction
+```
+
+`InnerInstructions()` retourneert een slice die is geïndexeerd op de instructie op het hoogste niveau
+die elke batch CPI's heeft geactiveerd.
+
+### PostAccount
+
+```go
+type PostAccount struct {
+    Address solana.PublicKey
+    Account *solana.Account
+}
+```
+
+Wordt bij simulaties geretourneerd door `PostAccounts()`.
+
+## Blockhash-beheer
+
+### LatestBlockhash
+
+```go
+func (s *LiteSVM) LatestBlockhash() (solana.Hash, error)
+```
+
+Lees de huidige blockhash. Geef deze mee aan `solana.NewTransaction(...)` wanneer je
+transacties opbouwt.
+
+```go
+blockhash, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+
+tx, _ := solana.NewTransaction(
+    []solana.Instruction{ix},
+    blockhash,
+    solana.TransactionPayer(payer),
+)
+_ = tx // sign, marshal and send it
+```
+
+### ExpireBlockhash
+
+```go
+func (s *LiteSVM) ExpireBlockhash() error
+```
+
+Ga voorbij de huidige blockhash zodat de volgende `LatestBlockhash` een nieuwe
+waarde retourneert. Transacties die met een oudere blockhash zijn ondertekend, mislukken dan met
+`"BlockhashNotFound"`, wat handig is om randgevallen rond het verlopen van blockhashes te testen.
+
+```go
+bh1, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+if err := svm.ExpireBlockhash(); err != nil {
+    t.Fatal(err)
+}
+bh2, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+// bh1 != bh2
+_, _ = bh1, bh2
+```
+
+## Transactiegeschiedenis
+
+De transactiegeschiedenis staat standaard aan en wordt gebruikt om replays te detecteren: als je
+dezelfde ondertekende transactie twee keer verstuurt, krijg je een uitkomst met de fout
+`AlreadyProcessed`. Pas de capaciteit aan (of schakel deduplicatie uit) met
+`SetTransactionHistory`:
+
+```go
+// Cap history at 100 entries.
+if err := svm.SetTransactionHistory(100); err != nil {
+    t.Fatal(err)
+}
+
+// Disable dedup entirely (allows replaying identical transactions).
+if err := svm.SetTransactionHistory(0); err != nil {
+    t.Fatal(err)
+}
+```
+
+Zoek een eerdere transactie op via de handtekening (de geschiedenis bewaart standaard de 32 meest recente transacties, inclusief uitgevoerde maar mislukte transacties):
+
+```go
+prior := svm.GetTransaction(sig) // nil if unknown
+if prior != nil {
+    t.Logf("found: %s, fee=%d", prior.Signature(), prior.Fee())
+}
+```
+
+## BuildTransferTx (testhulpfunctie)
+
+```go
+func BuildTransferTx(
+    payerSeed [32]byte,
+    to solana.PublicKey,
+    lamports uint64,
+    blockhash solana.Hash,
+) ([]byte, error)
+```
+
+Produceert een bincode-gecodeerde, ondertekende legacy-`Transaction` die `lamports` overmaakt
+van het keypair dat is afgeleid van `payerSeed` naar `to`, met gebruik van `blockhash`. De
+geretourneerde bytes kun je direct aan `SendLegacyTransaction` doorgeven. De betaler is het
+keypair dat uit de seed is afgeleid, dus stort eerst geld op dat adres (bijvoorbeeld met
+`Airdrop`); anders mislukt de uitkomst met `"InsufficientFundsForFee"`.
+
+```go
+var seed [32]byte
+copy(seed[:], somePayerSeedBytes)
+
+bh, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+txBytes, err := litesvm.BuildTransferTx(seed, recipient, 1_000_000_000, bh)
+if err != nil {
+    t.Fatal(err)
+}
+
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+if !out.IsOk() {
+    t.Fatalf("tx failed: %s", out.Error())
+}
+```
+
+<Info>
+  Dit bestaat om tests op gang te brengen. Zodra je echte transacties bouwt, gebruik je liever het hierboven getoonde
+  `solana-go`-pad - dat schaalt mee naar transacties met meerdere instructies, v0-berichten
+  en willekeurige programma's.
+</Info>

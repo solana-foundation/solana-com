@@ -1,0 +1,3089 @@
+---
+date: 2023-02-01T00:00:00Z
+title: Cách sử dụng extension Transfer Hook
+sidebarTitle: "Cách sử dụng extension Transfer Hook"
+description:
+  "Extension Transfer Hook và Transfer Hook Interface cho phép tạo các Mint Account thực thi logic instruction tùy chỉnh trên mỗi lần chuyển token."
+keywords:
+  - token 2022
+  - token extensions
+  - token program
+difficulty: intermediate
+tags:
+  - token 2022
+  - token extensions
+"og:title": "Token Extensions: Transfer Hook"
+"twitter:title": "Token Extensions: Transfer Hook"
+anchorAliases:
+  fallback-instruction: instruction-discriminator
+  build-and-deploy-program: build-the-program
+---
+
+Điều này mở ra các trường hợp sử dụng mới cho việc chuyển token, chẳng hạn như:
+
+- Thực thi tiền bản quyền NFT
+- Đưa các ví vào danh sách đen hoặc danh sách trắng để kiểm soát ví nào được nhận token
+- Áp dụng phí tùy chỉnh cho các lần chuyển token
+- Tạo các sự kiện chuyển token tùy chỉnh
+- Theo dõi số liệu thống kê về các lần chuyển token của bạn
+- Và nhiều trường hợp khác
+
+Để làm được điều này, nhà phát triển phải xây dựng một chương trình triển khai
+[Transfer Hook Interface](https://www.solana-program.com/docs/transfer-hook-interface)
+và khởi tạo một Mint Account với extension Transfer Hook được bật.
+
+Với mỗi lần chuyển token liên quan đến token từ Mint Account, chương trình Token
+Extensions thực hiện một cross-program invocation (CPI) để thực thi một
+instruction trên chương trình Transfer Hook.
+
+<Info>
+
+Khi chương trình Token Extensions thực hiện CPI tới một chương trình Transfer Hook, tất cả các account
+từ lần chuyển ban đầu đều được chuyển thành account chỉ đọc. Điều này có nghĩa là
+quyền ký của người gửi không được mở rộng sang chương trình Transfer Hook.
+
+Quyết định thiết kế này nhằm ngăn chặn việc lạm dụng độc hại các chương trình Transfer Hook.
+
+</Info>
+
+Trong hướng dẫn này, chúng ta sẽ tạo các chương trình Transfer Hook bằng framework Anchor.
+Bạn cũng có thể triển khai Transfer Hook Interface trong một chương trình native. Tìm hiểu
+thêm về Anchor tại [anchor-lang.com](https://www.anchor-lang.com/).
+
+<Info>
+
+Các chương trình trong hướng dẫn này sử dụng Anchor 1.1.2 và chạy trên máy của bạn. Bạn xây dựng
+chúng trong một dự án Anchor, từng giai đoạn một: một hook hello-world, một bộ đếm,
+và một hook thu phí wSOL. Bài kiểm thử TypeScript của mỗi giai đoạn tạo một mint
+sử dụng hook và chuyển token trên validator cục bộ. Hãy bắt đầu với
+[Thiết lập dự án](#set-up-the-project).
+
+</Info>
+
+## Tổng quan về Transfer Hook Interface
+
+Transfer Hook Interface cung cấp cách để nhà phát triển triển khai logic
+instruction tùy chỉnh được thực thi trên mỗi lần chuyển token của một Mint
+Account cụ thể.
+
+Transfer Hook Interface quy định các
+[instruction](https://github.com/solana-program/transfer-hook/blob/main/interface/src/instruction.rs) sau:
+
+- `Execute`: Một instruction mà chương trình Token Extension gọi trên mỗi
+  lần chuyển token.
+- `InitializeExtraAccountMetaList` (tùy chọn): Tạo một account lưu trữ một
+  danh sách các account bổ sung mà instruction `Execute` tùy chỉnh yêu cầu.
+- `UpdateExtraAccountMetaList` (tùy chọn): Cập nhật danh sách các account
+  bổ sung bằng cách ghi đè danh sách hiện có.
+
+Về mặt kỹ thuật, không bắt buộc phải triển khai instruction `InitializeExtraAccountMetaList`
+thông qua interface. Account này có thể được tạo bởi bất kỳ instruction nào
+trên một chương trình Transfer Hook.
+
+Tuy nhiên, program-derived address (PDA) của account này phải được suy ra bằng
+các seeds sau:
+
+- Chuỗi được mã hóa cứng "extra-account-metas"
+- Địa chỉ Mint Account
+- ID của chương trình Transfer Hook
+
+<CodeGroup>
+
+```js title="Web3.js v3"
+const [pda] = await PublicKey.findProgramAddress(
+  [Buffer.from("extra-account-metas"), mint.publicKey.toBytes()],
+  program.programId // transfer hook program ID
+);
+```
+
+<LegacyWeb3jsNotice />
+
+```js title="Web3.js (legacy)"
+const [pda] = PublicKey.findProgramAddressSync(
+  [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+  program.programId // transfer hook program ID
+);
+```
+
+</CodeGroup>
+
+Bằng cách lưu các account bổ sung mà instruction `Execute` yêu cầu trong PDA
+được định nghĩa trước, các account này có thể được tự động thêm vào instruction
+chuyển token từ phía client.
+
+## Thiết lập dự án
+
+Cài đặt Rust, Solana CLI, Anchor CLI, Node.js và Yarn như trong
+[Quickstart](/developers/docs/quickstart). Hướng dẫn này đã được kiểm thử với Anchor CLI
+1.1.2 và Solana CLI 3.1.10, bản phát hành mà AVM cài đặt cùng Anchor 1.1.2.
+
+<Steps titleSize="h3">
+
+<Step title="Tạo dự án">
+
+Tạo một dự án Anchor với chương trình một tệp và bài kiểm thử Mocha:
+
+```bash Terminal
+anchor init transfer-hook --template single --test-template mocha --package-manager yarn
+cd transfer-hook
+```
+
+`--package-manager yarn` thiết lập dự án với Yarn, vốn đã đi kèm trong trình
+cài đặt. Nếu không có tùy chọn này, `anchor init` sẽ dùng công cụ đầu tiên mà nó
+tìm thấy trong số pnpm, Yarn và npm. Chương trình nằm ở `programs/transfer-hook/src/lib.rs` và bài kiểm thử nằm
+ở `tests/transfer-hook.ts`. Mỗi ví dụ trong hướng dẫn này thay thế một hoặc cả hai
+tệp đó.
+
+</Step>
+
+<Step title="Thêm các dependency Rust">
+
+Từ thư mục của chương trình, thêm `anchor-spl` và các crate cho Transfer Hook
+Interface. Các phiên bản này được build với cùng các crate Solana 3.x như Anchor
+1.1.2:
+
+```bash Terminal
+cd programs/transfer-hook
+cargo add anchor-spl@1.1.2 spl-transfer-hook-interface@2.1.0 spl-tlv-account-resolution@0.11.4 spl-discriminator@0.5.2
+cd ../..
+```
+
+Sau đó thêm `anchor-spl/idl-build` vào feature `idl-build` trong
+`programs/transfer-hook/Cargo.toml`. Nếu không, `anchor build` sẽ thất bại với
+lỗi `Building IDL failed`:
+
+```toml programs/transfer-hook/Cargo.toml
+[features]
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+```
+
+</Step>
+
+<Step title="Thêm các gói TypeScript">
+
+Các bài kiểm thử xây dựng instruction token bằng `@solana/spl-token`, chạy trên
+`@solana/web3.js` 1.x:
+
+```bash Terminal
+yarn add @solana/web3.js@1 @solana/spl-token@^0.4.15
+```
+
+</Step>
+
+</Steps>
+
+Chạy bài kiểm thử của từng ví dụ bằng lệnh:
+
+```bash Terminal
+anchor test --validator legacy
+```
+
+`anchor test` build chương trình, khởi động một validator cục bộ, triển khai chương trình
+lên đó, chạy `tests/transfer-hook.ts`, rồi dừng validator. Với
+`--validator legacy`, validator cục bộ là `solana-test-validator`. Nếu không có
+cờ này, Anchor 1.1.2 sẽ khởi động Surfpool, và trên Surfpool 1.7.0, lần chuyển token trong ví dụ phí wSOL
+sẽ thất bại với lỗi `Blockhash not found`.
+
+<Warning>
+
+Nếu `anchor build` hoặc `anchor test` dừng với lỗi
+`Platform tools v1.52 is incompatible with SBPFv3`, nghĩa là bạn đang dùng Solana CLI 4.3 hoặc
+mới hơn mà không có AVM (xem
+[Xây dựng chương trình đầu tiên của bạn](/developers/docs/programs/build-first-program#run-test)).
+Hãy build chương trình cho SBPF v0 mà không có IDL, build IDL và các kiểu TypeScript
+của nó riêng biệt, rồi chạy kiểm thử mà không build lại:
+
+```bash Terminal
+anchor build --no-idl -- --arch v0
+anchor idl build -o target/idl/transfer_hook.json -t target/types/transfer_hook.ts
+anchor test --skip-build --validator legacy
+```
+
+</Warning>
+
+## Transfer Hook Hello-world
+
+Ví dụ này là "hello world" của các transfer hook. Đây là một transfer hook đơn giản
+chỉ in ra một thông điệp trên mỗi lần chuyển token.
+
+Chương trình này có 2 instruction:
+
+1. `initialize_extra_account_meta_list`: Tạo một account lưu trữ danh sách
+   các account bổ sung mà instruction `transfer_hook` yêu cầu. Trong ví dụ hello
+   world này, chúng ta để trống danh sách.
+2. `transfer_hook`: Instruction này được gọi qua CPI trên mỗi lần chuyển token.
+   Trong ví dụ hello world, nó chỉ ghi log một thông điệp.
+
+Mỗi khi token được chuyển, hàm `transfer_hook` này sẽ được
+gọi bởi Token Program. Thuộc tính `#[instruction(discriminator = ...)]` của nó
+cung cấp cho hàm discriminator của instruction `Execute` trong interface,
+chính là instruction mà chương trình Token Extensions gọi.
+[Instruction discriminator](#instruction-discriminator) giải thích lý do.
+
+```rust
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(_ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    msg!("Hello Transfer Hook!");
+
+    Ok(())
+}
+```
+
+Để chạy ví dụ, thay thế `programs/transfer-hook/src/lib.rs` bằng chương trình
+hoàn chỉnh:
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::{
+    prelude::*,
+    system_program::{create_account, CreateAccount},
+};
+use anchor_spl::token_interface::{Mint, TokenAccount};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{account::ExtraAccountMeta, state::ExtraAccountMetaList};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("DrWbQtYJGtsoRwzKqAbHKHKsCJJfpysudF39GBVFSxub");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        // The hello world hook needs no extra accounts, so the list is empty
+        let account_metas: Vec<ExtraAccountMeta> = vec![];
+
+        // calculate account size
+        let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+        // calculate minimum required lamports
+        let lamports = Rent::get()?.minimum_balance(account_size as usize);
+
+        let mint = ctx.accounts.mint.key();
+        let signer_seeds: &[&[&[u8]]] = &[&[
+            b"extra-account-metas",
+            mint.as_ref(),
+            &[ctx.bumps.extra_account_meta_list],
+        ]];
+
+        // create ExtraAccountMetaList account
+        create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: ctx.accounts.extra_account_meta_list.to_account_info(),
+                },
+            )
+            .with_signer(signer_seeds),
+            lamports,
+            account_size,
+            ctx.program_id,
+        )?;
+
+        // initialize ExtraAccountMetaList account with extra accounts
+        ExtraAccountMetaList::init::<ExecuteInstruction>(
+            &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+            &account_metas,
+        )?;
+
+        Ok(())
+    }
+
+    // Token Extensions calls this instruction on every transfer, using the
+    // Transfer Hook Interface's `Execute` discriminator
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(_ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+        msg!("Hello Transfer Hook!");
+
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub system_program: Program<'info, System>,
+}
+
+// Order of accounts matters for this struct.
+// The first 4 accounts are the accounts required for token transfer (source, mint, destination, owner)
+// Remaining accounts are the extra accounts required from the ExtraAccountMetaList account
+// These accounts are provided via CPI to this program from the Token Extensions program
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+}
+```
+
+Sau đó trỏ `declare_id!` tới ID chương trình của dự án bạn:
+
+```bash Terminal
+anchor keys sync
+```
+
+Tiếp theo, thay thế `tests/transfer-hook.ts` bằng bài kiểm thử dưới đây. Bài kiểm thử tạo một mint
+với extension Transfer Hook trỏ tới chương trình của bạn, tạo hai token
+account và mint 100 token, tạo account ExtraAccountMetaList, sau đó
+chuyển một token và in ra các log của chương trình từ lần chuyển đó.
+
+<LegacyWeb3jsNotice />
+
+```ts tests/transfer-hook.ts expandable
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { TransferHook } from "../target/types/transfer_hook";
+import {
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+} from "@solana/web3.js";
+import {
+  ExtensionType,
+  TOKEN_2022_PROGRAM_ID,
+  getMintLen,
+  createInitializeMintInstruction,
+  createInitializeTransferHookInstruction,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  createMintToInstruction,
+  getAssociatedTokenAddressSync,
+  createTransferCheckedWithTransferHookInstruction,
+} from "@solana/spl-token";
+
+describe("transfer-hook", () => {
+  // Configure the client to use the local cluster.
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.transferHook as Program<TransferHook>;
+  const wallet = provider.wallet as anchor.Wallet;
+  const connection = provider.connection;
+
+  // Generate keypair to use as address for the transfer-hook enabled mint
+  const mint = new Keypair();
+  const decimals = 9;
+
+  // Sender token account address
+  const sourceTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    wallet.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // Recipient token account address
+  const recipient = Keypair.generate();
+  const destinationTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    recipient.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // ExtraAccountMetaList address
+  // Store extra accounts required by the custom transfer hook instruction
+  const [extraAccountMetaListPDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+    program.programId
+  );
+
+  it("Create Mint Account with Transfer Hook Extension", async () => {
+    const extensions = [ExtensionType.TransferHook];
+    const mintLen = getMintLen(extensions);
+    const lamports =
+      await provider.connection.getMinimumBalanceForRentExemption(mintLen);
+
+    const transaction = new Transaction().add(
+      SystemProgram.createAccount({
+        fromPubkey: wallet.publicKey,
+        newAccountPubkey: mint.publicKey,
+        space: mintLen,
+        lamports: lamports,
+        programId: TOKEN_2022_PROGRAM_ID,
+      }),
+      createInitializeTransferHookInstruction(
+        mint.publicKey,
+        wallet.publicKey,
+        program.programId, // Transfer Hook Program ID
+        TOKEN_2022_PROGRAM_ID
+      ),
+      createInitializeMintInstruction(
+        mint.publicKey,
+        decimals,
+        wallet.publicKey,
+        null,
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      provider.connection,
+      transaction,
+      [wallet.payer, mint],
+      { commitment: "confirmed" }
+    );
+    console.log(`Transaction Signature: ${txSig}`);
+  });
+
+  // Create the two token accounts for the transfer-hook enabled mint
+  // Fund the sender token account with 100 tokens
+  it("Create Token Accounts and Mint Tokens", async () => {
+    // 100 tokens
+    const amount = 100 * 10 ** decimals;
+
+    const transaction = new Transaction().add(
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        sourceTokenAccount,
+        wallet.publicKey,
+        mint.publicKey,
+        TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      ),
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        destinationTokenAccount,
+        recipient.publicKey,
+        mint.publicKey,
+        TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      ),
+      createMintToInstruction(
+        mint.publicKey,
+        sourceTokenAccount,
+        wallet.publicKey,
+        amount,
+        [],
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+
+    console.log(`Transaction Signature: ${txSig}`);
+  });
+
+  // Account to store extra accounts required by the transfer hook instruction
+  it("Create ExtraAccountMetaList Account", async () => {
+    const txSig = await program.methods
+      .initializeExtraAccountMetaList()
+      .accountsPartial({
+        mint: mint.publicKey,
+        extraAccountMetaList: extraAccountMetaListPDA,
+      })
+      .rpc({ commitment: "confirmed" });
+    console.log("Transaction Signature:", txSig);
+  });
+
+  it("Transfer Hook with Extra Account Meta", async () => {
+    // 1 token
+    const amount = 1 * 10 ** decimals;
+    const amountBigInt = BigInt(amount);
+
+    // Transfer instruction with the extra accounts the hook needs
+    const transferInstruction =
+      await createTransferCheckedWithTransferHookInstruction(
+        connection,
+        sourceTokenAccount,
+        mint.publicKey,
+        destinationTokenAccount,
+        wallet.publicKey,
+        amountBigInt,
+        decimals,
+        [],
+        "confirmed",
+        TOKEN_2022_PROGRAM_ID
+      );
+
+    const transaction = new Transaction().add(transferInstruction);
+
+    const txSig = await sendAndConfirmTransaction(
+      connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+    console.log("Transfer Signature:", txSig);
+
+    // Print the log lines the transfer hook program wrote
+    const tx = await connection.getTransaction(txSig, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    console.log(
+      tx?.meta?.logMessages?.filter((log) => log.startsWith("Program log:"))
+    );
+  });
+});
+```
+
+Chạy bài kiểm thử:
+
+```bash Terminal
+anchor test --validator legacy
+```
+
+Kết quả đầu ra trông như sau, với các chữ ký khác nhau. Các log cho thấy chương trình Token
+Extensions gọi hook của bạn trong quá trình chuyển token:
+
+```txt
+  transfer-hook
+Transaction Signature: 3c6S1wKHCUyLn3jhL12eSG2sh2KPgbm2LQ9nzTkNkEyqj9iZtpGpogqvA4VvHD2xXp15kfokEMQkKkJYh4J7xUuX
+    ✔ Create Mint Account with Transfer Hook Extension (391ms)
+Transaction Signature: 5cvRC6J5dq8BLYTJt6qzbmeChPxo5ozh2LWcT6yPU1ZJpvVAoVKeUwFFfGamFSxYFxAvW9xj9QiFBE4kYCGCMoKD
+    ✔ Create Token Accounts and Mint Tokens (438ms)
+Transaction Signature: 2QwKUSkhQRB26FU4gQzaCpQySp48M6Uo5Wzfjcc2cBhrJwj5cfkzUNuumWswHqdT8ZBb1NeEVDh2uMamnzVWACqX
+    ✔ Create ExtraAccountMetaList Account (463ms)
+Transfer Signature: YyJAExq7XeSQnDZfitH2Uv9pjbGyhPbjPS1EEBYBukpv9EauEGsN5zJrHggRhv5JpoZv4u5LUshPbLQD1QRAtaa
+[
+  'Program log: Instruction: TransferChecked',
+  'Program log: Instruction: TransferHook',
+  'Program log: Hello Transfer Hook!'
+]
+    ✔ Transfer Hook with Extra Account Meta (373ms)
+
+  4 passing (2s)
+```
+
+Trong hàm này, giờ bạn có thể thêm logic bổ sung. Ví dụ, bạn có thể
+cho lần chuyển thất bại bất cứ khi nào có hơn 50 token được chuyển. `amount` được tính
+theo đơn vị cơ sở, vì vậy hãy quy đổi giới hạn theo số thập phân (decimals) của mint: bài kiểm thử mint một token
+với 9 chữ số thập phân và chuyển `1 * 10 ** decimals` (một token), mà một phép kiểm tra
+`amount > 50` đơn thuần sẽ từ chối. Hãy đặt enum `MyError` bên ngoài
+module `#[program]`:
+
+```rust
+#[error_code]
+pub enum MyError {
+    #[msg("The amount is too big")]
+    AmountTooBig,
+}
+
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+    msg!("Hello Transfer Hook!");
+
+    // `amount` is in base units: 50 tokens = 50 * 10^decimals
+    let max_amount = 50 * 10u64.pow(ctx.accounts.mint.decimals as u32);
+    if amount > max_amount {
+        return err!(MyError::AmountTooBig);
+    }
+
+    Ok(())
+}
+```
+
+Với phép kiểm tra này, lần chuyển một token trong bài kiểm thử vẫn thành công, còn lần chuyển
+51 token sẽ thất bại với lỗi `AmountTooBig`.
+
+Để tạo một mint sử dụng hook của bạn từ dòng lệnh, ví dụ
+trên devnet sau khi bạn triển khai chương trình ở đó, hãy dùng CLI `spl-token`. Mint
+vẫn cần account ExtraAccountMetaList của nó, account mà
+`initialize_extra_account_meta_list` tạo ra.
+
+```shell
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --transfer-hook yourTransferHookProgramId
+```
+
+## Counter Transfer Hook
+
+Ví dụ tiếp theo tăng một bộ đếm mỗi khi token của bạn được chuyển.
+
+Nếu bạn muốn thêm logic vào transfer hook cần các account bổ sung,
+bạn phải thêm chúng vào account ExtraAccountMetaList. Trong trường hợp này, chúng ta
+cần một PDA lưu số lần token đã được chuyển.
+
+Điều này có thể thực hiện bằng cách thêm đoạn code sau vào instruction
+`initialize_extra_account_meta_list`:
+
+```rust
+let account_metas = vec![
+    ExtraAccountMeta::new_with_seeds(
+        &[Seed::Literal {
+            bytes: "counter".as_bytes().to_vec(),
+        }],
+        false, // is_signer
+        true,  // is_writable
+    )?,
+];
+```
+
+Chúng ta cũng cần tạo account này khi khởi tạo mint account mới
+và cần truyền nó vào mỗi khi chuyển token.
+
+```rust
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        init_if_needed,
+        seeds = [b"counter"],
+        bump,
+        payer = payer,
+        space = 16
+    )]
+    pub counter_account: Account<'info, CounterAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(
+        mut,
+        seeds = [b"counter"],
+        bump
+    )]
+    pub counter_account: Account<'info, CounterAccount>,
+}
+```
+
+`init_if_needed` tạo account bộ đếm nếu nó chưa tồn tại. Nó cần
+feature `init-if-needed` của Anchor, mà bạn sẽ bật ở bên dưới.
+
+Và account sẽ chứa một biến bộ đếm `u64` (`space = 16` là 8 byte
+discriminator của account cộng với `u64`):
+
+```rust
+#[account]
+pub struct CounterAccount {
+    counter: u64,
+}
+```
+
+Bây giờ trong hàm transfer hook, chúng ta chỉ cần tăng bộ đếm này lên một đơn vị mỗi
+lần hàm được gọi:
+
+```rust
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    ctx.accounts.counter_account.counter =
+        ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+    msg!(
+        "This token has been transferred {0} times",
+        ctx.accounts.counter_account.counter
+    );
+
+    Ok(())
+}
+```
+
+Ở phía client, các account bổ sung này được thêm tự động bởi một hàm
+trợ giúp: `getTransferCheckedWithTransferHookInstructionAsync` từ
+`@solana-program/token-2022` trên web3.js v3, hoặc
+`createTransferCheckedWithTransferHookInstruction` từ `@solana/spl-token` trên
+web3.js bản cũ. Hàm trợ giúp v3 nhận một Kit RPC, vì vậy hãy tạo một RPC cho cùng
+endpoint với `Connection` bằng `createSolanaRpc` từ `@solana/kit`.
+
+<CodeGroup>
+
+```js title="Web3.js v3"
+const rpc = createSolanaRpc(connection.rpcEndpoint);
+
+let transferInstructionWithHelper =
+  await getTransferCheckedWithTransferHookInstructionAsync(
+    { rpc },
+    {
+      source: sourceTokenAccount.toBase58(),
+      mint: mint.publicKey.toBase58(),
+      destination: destinationTokenAccount.toBase58(),
+      authority: wallet, // a v3 Keypair, passed as the transfer's signer
+      amount: amountBigInt,
+      decimals
+    }
+  );
+```
+
+<LegacyWeb3jsNotice />
+
+```js title="Web3.js (legacy)"
+let transferInstructionWithHelper =
+  await createTransferCheckedWithTransferHookInstruction(
+    connection,
+    sourceTokenAccount,
+    mint.publicKey,
+    destinationTokenAccount,
+    wallet.publicKey,
+    amountBigInt,
+    decimals,
+    [],
+    "confirmed",
+    TOKEN_2022_PROGRAM_ID
+  );
+```
+
+</CodeGroup>
+
+Để chạy ví dụ, bật feature `init-if-needed` từ thư mục của
+chương trình:
+
+```bash Terminal
+cd programs/transfer-hook
+cargo add anchor-lang@1.1.2 --features init-if-needed
+cd ../..
+```
+
+Thay thế `programs/transfer-hook/src/lib.rs` bằng chương trình bộ đếm hoàn chỉnh,
+sau đó chạy lại `anchor keys sync`:
+
+<Accordion title="Chương trình bộ đếm hoàn chỉnh">
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::{
+    prelude::*,
+    system_program::{create_account, CreateAccount},
+};
+use anchor_spl::token_interface::{Mint, TokenAccount};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{
+    account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
+};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("DrWbQtYJGtsoRwzKqAbHKHKsCJJfpysudF39GBVFSxub");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        let account_metas = vec![
+            ExtraAccountMeta::new_with_seeds(
+                &[Seed::Literal {
+                    bytes: "counter".as_bytes().to_vec(),
+                }],
+                false, // is_signer
+                true,  // is_writable
+            )?,
+        ];
+
+        // calculate account size
+        let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+        // calculate minimum required lamports
+        let lamports = Rent::get()?.minimum_balance(account_size as usize);
+
+        let mint = ctx.accounts.mint.key();
+        let signer_seeds: &[&[&[u8]]] = &[&[
+            b"extra-account-metas",
+            mint.as_ref(),
+            &[ctx.bumps.extra_account_meta_list],
+        ]];
+
+        // create ExtraAccountMetaList account
+        create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: ctx.accounts.extra_account_meta_list.to_account_info(),
+                },
+            )
+            .with_signer(signer_seeds),
+            lamports,
+            account_size,
+            ctx.program_id,
+        )?;
+
+        // initialize ExtraAccountMetaList account with extra accounts
+        ExtraAccountMetaList::init::<ExecuteInstruction>(
+            &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+            &account_metas,
+        )?;
+
+        Ok(())
+    }
+
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+        ctx.accounts.counter_account.counter =
+            ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+        msg!(
+            "This token has been transferred {0} times",
+            ctx.accounts.counter_account.counter
+        );
+
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        init_if_needed,
+        seeds = [b"counter"],
+        bump,
+        payer = payer,
+        space = 16
+    )]
+    pub counter_account: Account<'info, CounterAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(
+        mut,
+        seeds = [b"counter"],
+        bump
+    )]
+    pub counter_account: Account<'info, CounterAccount>,
+}
+
+#[account]
+pub struct CounterAccount {
+    counter: u64,
+}
+```
+
+</Accordion>
+
+Bài kiểm thử hello-world chạy chương trình này mà không cần thay đổi:
+`initializeExtraAccountMetaList()` điền `counterAccount` từ các seeds trong
+IDL của chương trình, và `createTransferCheckedWithTransferHookInstruction` thêm
+PDA bộ đếm vào lần chuyển. Để đọc thêm số đếm đã lưu, hãy thêm các dòng sau
+vào cuối bài kiểm thử `Transfer Hook with Extra Account Meta` trong
+`tests/transfer-hook.ts`:
+
+```ts
+    // Read the count that the hook saved
+    const [counterPDA] = PublicKey.findProgramAddressSync(
+      [Buffer.from("counter")],
+      program.programId
+    );
+    const counterAccount = await program.account.counterAccount.fetch(
+      counterPDA
+    );
+    console.log("Transfer count:", counterAccount.counter.toString());
+```
+
+Sau đó chạy `anchor test --validator legacy`. Các log của lần chuyển giờ bao gồm
+số đếm:
+
+```txt
+  transfer-hook
+Transaction Signature: kwSy3FANcR8T27yf17bwtGYtECcxhpmAEEURbmDrVRxnfUQEFVHEeTA8NTis7Y6ykq55gdvkdeabqAMutNDoKxs
+    ✔ Create Mint Account with Transfer Hook Extension (344ms)
+Transaction Signature: HAYM1PjM7FqZBqMFPz2wBMZu5JgV6KogNDtdk1ppjth6cmW9RbpGmL6RPcW6WMphgoZdBfrB3smWkQJP82cpWcP
+    ✔ Create Token Accounts and Mint Tokens (430ms)
+Transaction Signature: 4aVcgHYRj8Boyp54pwdsSqGMeNgoqcpLFPKLuPSsus5Ph8vP6EJqV7myhPeLRt52fCFm66PZMgw7iBaBAxf9NoDL
+    ✔ Create ExtraAccountMetaList Account (469ms)
+Transfer Signature: 4boZq3GvHJeLFyWYZo5qyTuGJejLPCPGRKC4Y9Z1jfBiAisFjCMjXkDV1VitRREAKeCeRG9A6DFTzcFCC2Sy5bHa
+[
+  'Program log: Instruction: TransferChecked',
+  'Program log: Instruction: TransferHook',
+  'Program log: This token has been transferred 1 times'
+]
+Transfer count: 1
+    ✔ Transfer Hook with Extra Account Meta (369ms)
+
+  4 passing (2s)
+```
+
+<Security title="Anyone can call your hook directly">
+
+Vì ở đây chúng ta tăng bộ đếm mỗi khi token được chuyển, chúng ta cần
+đảm bảo instruction transfer hook chỉ có thể được gọi trong một lần
+chuyển token, nếu không ai đó có thể gọi trực tiếp instruction transfer hook
+và làm sai lệch bộ đếm của chúng ta. Đây là phép kiểm tra bạn nên thêm vào bất kỳ
+transfer hook nào của mình.
+
+</Security>
+
+Token account nguồn mang một extension `TransferHookAccount` có cờ
+`transferring` mà Token-2022 chỉ đặt trong khi nó đang chạy một lần chuyển. Bạn có thể kiểm tra
+như sau (thêm các dòng `use` ở đầu `lib.rs`, còn enum lỗi và
+hàm đặt bên ngoài module `#[program]`):
+
+```rust
+use anchor_spl::token_2022::spl_token_2022::{
+    extension::{transfer_hook::TransferHookAccount, BaseStateWithExtensions, StateWithExtensions},
+    state::Account as Token2022Account,
+};
+
+#[error_code]
+pub enum TransferError {
+    #[msg("The token is not currently transferring")]
+    IsNotCurrentlyTransferring,
+}
+
+fn assert_is_transferring(ctx: &Context<TransferHook>) -> Result<()> {
+    let source_token_info = ctx.accounts.source_token.to_account_info();
+    let account_data = source_token_info.try_borrow_data()?;
+    let account = StateWithExtensions::<Token2022Account>::unpack(&account_data)?;
+    let account_extension = account.get_extension::<TransferHookAccount>()?;
+
+    if !bool::from(account_extension.transferring) {
+        return err!(TransferError::IsNotCurrentlyTransferring);
+    }
+
+    Ok(())
+}
+```
+
+Sau đó gọi nó ở đầu hàm `transfer_hook` của bạn:
+
+```rust
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+        // Fail this instruction if it is not called from within a transfer hook
+        assert_is_transferring(&ctx)?;
+
+        ctx.accounts.counter_account.counter =
+            ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+        msg!(
+            "This token has been transferred {0} times",
+            ctx.accounts.counter_account.counter
+        );
+
+        Ok(())
+    }
+```
+
+Một lời gọi trực tiếp tới hook (ngoài quá trình chuyển token) giờ sẽ thất bại với lỗi
+`IsNotCurrentlyTransferring`. Để thấy điều này, thêm bài kiểm thử sau vào cuối khối
+`describe` trong `tests/transfer-hook.ts`, rồi chạy lại
+`anchor test --validator legacy`:
+
+```ts
+  it("Rejects a direct call to the hook", async () => {
+    try {
+      await program.methods
+        .transferHook(new anchor.BN(1))
+        .accountsPartial({
+          sourceToken: sourceTokenAccount,
+          mint: mint.publicKey,
+          destinationToken: destinationTokenAccount,
+          owner: wallet.publicKey,
+          extraAccountMetaList: extraAccountMetaListPDA,
+        })
+        .rpc();
+    } catch (error) {
+      console.log((error as anchor.AnchorError).error.errorCode.code);
+      return;
+    }
+    throw new Error("The direct call should have failed");
+  });
+```
+
+Lần chuyển vẫn thành công, và bài kiểm thử mới in ra mã lỗi:
+
+```txt
+Transfer Signature: 3EvbtHtMgNu8WZgnaafxCgRrrzXujzWTU5aqe1PBf1u2ENELJoDkJWCV3t6kC4CgDEGw54TUCjdPgqJiVXdDxtCD
+[
+  'Program log: Instruction: TransferChecked',
+  'Program log: Instruction: TransferHook',
+  'Program log: This token has been transferred 1 times'
+]
+Transfer count: 1
+    ✔ Transfer Hook with Extra Account Meta (421ms)
+IsNotCurrentlyTransferring
+    ✔ Rejects a direct call to the hook
+
+  5 passing (2s)
+```
+
+## Transfer Hook với phí chuyển wSOL (ví dụ nâng cao)
+
+Trong phần tiếp theo của hướng dẫn này, chúng ta sẽ xây dựng một chương trình Transfer Hook
+nâng cao hơn bằng framework Anchor. Chương trình này sẽ yêu cầu người gửi trả
+phí wSOL cho mỗi lần chuyển token.
+
+Các lần chuyển wSOL sẽ được thực hiện bằng một delegate là PDA được suy ra từ
+chương trình Transfer Hook. Điều này là cần thiết vì chữ ký của người gửi
+ban đầu trong instruction chuyển token không thể truy cập được trong
+chương trình Transfer Hook.
+
+Chương trình này có 2 instruction:
+
+1. `initialize_extra_account_meta_list`: Tạo một account lưu trữ danh sách
+   các account bổ sung mà instruction `transfer_hook` yêu cầu.
+2. `transfer_hook`: Instruction này được gọi qua CPI trên mỗi lần chuyển token
+   để thực hiện một lần chuyển wrapped SOL token. Discriminator của nó khớp với
+   instruction `Execute` của interface, như trong các ví dụ trước.
+
+Chương trình này sẽ yêu cầu người gửi trả phí bằng wrapped SOL (wSOL) trên mỗi
+lần chuyển token. Chương trình hoàn chỉnh nằm ở phần
+[Xây dựng chương trình](#build-the-program).
+
+### Bắt đầu
+
+Tiếp tục trong cùng dự án. Thay thế `programs/transfer-hook/src/lib.rs` bằng
+mã khởi đầu dưới đây, được dựng sẵn khung cho chương trình mà chúng ta sắp tạo:
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::{
+    prelude::*,
+    system_program::{create_account, CreateAccount},
+};
+use anchor_spl::{
+    associated_token::AssociatedToken,
+    token_interface::{transfer_checked, Mint, TokenAccount, TokenInterface, TransferChecked},
+};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{
+    account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
+};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("E6wu6Nykdra8gXs57Zqo7hY6DLaWugTmD3uuuBmX2Vxt");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList {}
+
+#[derive(Accounts)]
+pub struct TransferHook {}
+```
+
+Trỏ `declare_id!` tới ID chương trình của bạn và build chương trình khởi đầu:
+
+```bash Terminal
+anchor keys sync
+anchor build
+```
+
+Quá trình build in ra các cảnh báo về import và biến không được sử dụng. Các bước tiếp theo
+sẽ dùng chúng.
+
+### Instruction khởi tạo account ExtraAccountMetas
+
+Ở bước này, chúng ta sẽ triển khai instruction `initialize_extra_account_meta_list`
+cho chương trình Transfer Hook. Instruction này tạo một account
+ExtraAccountMetas, nơi sẽ lưu trữ các account bổ sung mà instruction
+`transfer_hook` của chúng ta yêu cầu.
+
+Trong ví dụ này, instruction `initialize_extra_account_meta_list` yêu cầu 7
+account:
+
+- `payer`: Account dùng để trả chi phí tạo account
+  ExtraAccountMetas.
+- `extra_account_meta_list`: Account ExtraAccountMetas được tạo để lưu trữ
+  danh sách các account mà instruction `transfer_hook` của chúng ta yêu cầu.
+- `mint`: Mint Account trỏ tới chương trình Transfer Hook này. Địa chỉ mint
+  là một seed bắt buộc để suy ra PDA `extra_account_meta_list`.
+- `wsol_mint`: Mint của wrapped SOL.
+- `token_program`: ID của Token Program gốc
+- `associated_token_program`: ID của Associated Token Program.
+- `system_program`: System Program, là account bắt buộc khi
+  tạo các account mới.
+
+Các địa chỉ của `mint`, `wsol_mint` và `associated_token_program` sẽ được
+dùng để suy ra địa chỉ của các wSOL Associated Token Account. Các
+account này được instruction `transfer_hook` yêu cầu và sẽ được lưu trong
+account ExtraAccountMetas.
+
+Cập nhật struct `InitializeExtraAccountMetaList` bằng cách thay thế mã khởi đầu
+sau:
+
+```rust
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList {}
+```
+
+Bằng đoạn mã được cung cấp dưới đây:
+
+```rust
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub wsol_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+Tiếp theo, cập nhật instruction `initialize_extra_account_meta_list` bằng cách thay thế
+mã khởi đầu sau:
+
+```rust
+pub fn initialize_extra_account_meta_list(
+    ctx: Context<InitializeExtraAccountMetaList>,
+) -> Result<()> {
+    Ok(())
+}
+```
+
+Bằng đoạn mã dưới đây:
+
+```rust
+pub fn initialize_extra_account_meta_list(
+    ctx: Context<InitializeExtraAccountMetaList>,
+) -> Result<()> {
+    // index 0-3 are the accounts required for token transfer (source, mint, destination, owner)
+    // index 4 is address of ExtraAccountMetaList account
+    let account_metas = vec![
+        // index 5, wrapped SOL mint
+        ExtraAccountMeta::new_with_pubkey(&ctx.accounts.wsol_mint.key(), false, false)?,
+        // index 6, token program
+        ExtraAccountMeta::new_with_pubkey(&ctx.accounts.token_program.key(), false, false)?,
+        // index 7, associated token program
+        ExtraAccountMeta::new_with_pubkey(
+            &ctx.accounts.associated_token_program.key(),
+            false,
+            false,
+        )?,
+        // index 8, delegate PDA
+        ExtraAccountMeta::new_with_seeds(
+            &[Seed::Literal {
+                bytes: "delegate".as_bytes().to_vec(),
+            }],
+            false, // is_signer
+            true,  // is_writable
+        )?,
+        // index 9, delegate wrapped SOL token account
+        ExtraAccountMeta::new_external_pda_with_seeds(
+            7, // associated token program index
+            &[
+                Seed::AccountKey { index: 8 }, // owner index (delegate PDA)
+                Seed::AccountKey { index: 6 }, // token program index
+                Seed::AccountKey { index: 5 }, // wsol mint index
+            ],
+            false, // is_signer
+            true,  // is_writable
+        )?,
+        // index 10, sender wrapped SOL token account
+        ExtraAccountMeta::new_external_pda_with_seeds(
+            7, // associated token program index
+            &[
+                Seed::AccountKey { index: 3 }, // owner index
+                Seed::AccountKey { index: 6 }, // token program index
+                Seed::AccountKey { index: 5 }, // wsol mint index
+            ],
+            false, // is_signer
+            true,  // is_writable
+        )?,
+    ];
+
+    // calculate account size
+    let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+    // calculate minimum required lamports
+    let lamports = Rent::get()?.minimum_balance(account_size as usize);
+
+    let mint = ctx.accounts.mint.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"extra-account-metas",
+        mint.as_ref(),
+        &[ctx.bumps.extra_account_meta_list],
+    ]];
+
+    // create ExtraAccountMetaList account
+    create_account(
+        CpiContext::new(
+            ctx.accounts.system_program.key(),
+            CreateAccount {
+                from: ctx.accounts.payer.to_account_info(),
+                to: ctx.accounts.extra_account_meta_list.to_account_info(),
+            },
+        )
+        .with_signer(signer_seeds),
+        lamports,
+        account_size,
+        ctx.program_id,
+    )?;
+
+    // initialize ExtraAccountMetaList account with extra accounts
+    ExtraAccountMetaList::init::<ExecuteInstruction>(
+        &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+        &account_metas,
+    )?;
+
+    Ok(())
+}
+```
+
+Hãy cùng xem qua logic instruction đã cập nhật. Chúng ta bắt đầu bằng việc liệt kê các
+account bổ sung cần được lưu trong account ExtraAccountMetas.
+
+```rust
+// index 0-3 are the accounts required for token transfer (source, mint, destination, owner)
+// index 4 is address of ExtraAccountMetaList account
+let account_metas = vec![
+    // index 5, wrapped SOL mint
+    ExtraAccountMeta::new_with_pubkey(&ctx.accounts.wsol_mint.key(), false, false)?,
+    // index 6, token program
+    ExtraAccountMeta::new_with_pubkey(&ctx.accounts.token_program.key(), false, false)?,
+    // index 7, associated token program
+    ExtraAccountMeta::new_with_pubkey(
+        &ctx.accounts.associated_token_program.key(),
+        false,
+        false,
+    )?,
+    // index 8, delegate PDA
+    ExtraAccountMeta::new_with_seeds(
+        &[Seed::Literal {
+            bytes: "delegate".as_bytes().to_vec(),
+        }],
+        false, // is_signer
+        true,  // is_writable
+    )?,
+    // index 9, delegate wrapped SOL token account
+    ExtraAccountMeta::new_external_pda_with_seeds(
+        7, // associated token program index
+        &[
+            Seed::AccountKey { index: 8 }, // owner index (delegate PDA)
+            Seed::AccountKey { index: 6 }, // token program index
+            Seed::AccountKey { index: 5 }, // wsol mint index
+        ],
+        false, // is_signer
+        true,  // is_writable
+    )?,
+    // index 10, sender wrapped SOL token account
+    ExtraAccountMeta::new_external_pda_with_seeds(
+        7, // associated token program index
+        &[
+            Seed::AccountKey { index: 3 }, // owner index
+            Seed::AccountKey { index: 6 }, // token program index
+            Seed::AccountKey { index: 5 }, // wsol mint index
+        ],
+        false, // is_signer
+        true,  // is_writable
+    )?,
+];
+```
+
+Có ba phương pháp để lưu các account này:
+
+1. Lưu trực tiếp địa chỉ account:
+   - Địa chỉ mint của wrapped SOL
+   - ID của Token Program
+   - ID của Associated Token Program
+
+```rust
+// index 5, wrapped SOL mint
+ExtraAccountMeta::new_with_pubkey(&ctx.accounts.wsol_mint.key(), false, false)?,
+// index 6, token program
+ExtraAccountMeta::new_with_pubkey(&ctx.accounts.token_program.key(), false, false)?,
+// index 7, associated token program
+ExtraAccountMeta::new_with_pubkey(
+    &ctx.accounts.associated_token_program.key(),
+    false,
+    false,
+)?,
+
+```
+
+2. Lưu các seeds để suy ra một PDA cho chương trình Transfer Hook:
+   - PDA delegate
+
+```rust
+// index 8, delegate PDA
+ExtraAccountMeta::new_with_seeds(
+    &[Seed::Literal {
+        bytes: "delegate".as_bytes().to_vec(),
+    }],
+    false, // is_signer
+    true,  // is_writable
+)?,
+
+```
+
+3. Lưu các seeds để suy ra một PDA cho một chương trình khác với chương trình
+   Transfer Hook:
+   - wSOL Associated Token Account của delegate
+   - wSOL Associated Token Account của người gửi
+
+```rust
+// index 9, delegate wrapped SOL token account
+ExtraAccountMeta::new_external_pda_with_seeds(
+    7, // associated token program index
+    &[
+        Seed::AccountKey { index: 8 }, // owner index (delegate PDA)
+        Seed::AccountKey { index: 6 }, // token program index
+        Seed::AccountKey { index: 5 }, // wsol mint index
+    ],
+    false, // is_signer
+    true,  // is_writable
+)?,
+// index 10, sender wrapped SOL token account
+ExtraAccountMeta::new_external_pda_with_seeds(
+    7, // associated token program index
+    &[
+        Seed::AccountKey { index: 3 }, // owner index
+        Seed::AccountKey { index: 6 }, // token program index
+        Seed::AccountKey { index: 5 }, // wsol mint index
+    ],
+    false, // is_signer
+    true,  // is_writable
+)?,
+```
+
+Tiếp theo, chúng ta tính kích thước và rent cần thiết để lưu danh sách
+ExtraAccountMetas.
+
+```rust
+// calculate account size
+let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+// calculate minimum required lamports
+let lamports = Rent::get()?.minimum_balance(account_size as usize);
+```
+
+Tiếp theo, chúng ta thực hiện một CPI tới System Program để tạo một account và đặt
+chương trình Transfer Hook làm chủ sở hữu. Các seeds của PDA được đưa vào làm signer seeds
+trong CPI vì chúng ta dùng PDA làm địa chỉ của account mới. Trong
+Anchor 1.x, `CpiContext::new` nhận địa chỉ của chương trình được gọi,
+ở đây là `ctx.accounts.system_program.key()`.
+
+```rust
+let mint = ctx.accounts.mint.key();
+let signer_seeds: &[&[&[u8]]] = &[&[
+    b"extra-account-metas",
+    mint.as_ref(),
+    &[ctx.bumps.extra_account_meta_list],
+]];
+
+// create ExtraAccountMetaList account
+create_account(
+    CpiContext::new(
+        ctx.accounts.system_program.key(),
+        CreateAccount {
+            from: ctx.accounts.payer.to_account_info(),
+            to: ctx.accounts.extra_account_meta_list.to_account_info(),
+        },
+    )
+    .with_signer(signer_seeds),
+    lamports,
+    account_size,
+    ctx.program_id,
+)?;
+```
+
+Sau khi tạo account, chúng ta khởi tạo dữ liệu account để lưu danh sách
+ExtraAccountMetas.
+
+```rust
+// initialize ExtraAccountMetaList account with extra accounts
+ExtraAccountMetaList::init::<ExecuteInstruction>(
+    &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+    &account_metas,
+)?;
+```
+
+<Info>
+
+Trong ví dụ này, chúng ta không dùng Transfer Hook interface để tạo
+account ExtraAccountMetas.
+
+</Info>
+
+### Instruction Transfer Hook tùy chỉnh
+
+Tiếp theo, hãy triển khai instruction `transfer_hook` tùy chỉnh. Đây là
+instruction mà chương trình Token Extension sẽ gọi trên mỗi lần chuyển token.
+
+Trong ví dụ này, chúng ta sẽ yêu cầu một khoản phí trả bằng wSOL cho mỗi lần chuyển token.
+Để đơn giản, số phí bằng với số lượng token được chuyển.
+
+Cập nhật struct `TransferHook` bằng cách thay thế mã khởi đầu sau:
+
+```rust
+#[derive(Accounts)]
+pub struct TransferHook {}
+```
+
+Bằng đoạn mã đã cập nhật dưới đây:
+
+<Info>
+
+Lưu ý rằng thứ tự các account trong struct này rất quan trọng. Đây là thứ tự mà
+chương trình Token Extensions cung cấp các account này khi nó thực hiện CPI tới chương trình
+Transfer Hook này.
+
+</Info>
+
+```rust
+// Order of accounts matters for this struct.
+// The first 4 accounts are the accounts required for token transfer (source, mint, destination, owner)
+// Remaining accounts are the extra accounts required from the ExtraAccountMetaList account
+// These accounts are provided via CPI to this program from the Token Extensions program
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub wsol_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    #[account(
+        mut,
+        seeds = [b"delegate"],
+        bump
+    )]
+    pub delegate: SystemAccount<'info>,
+    #[account(
+        mut,
+        token::mint = wsol_mint,
+        token::authority = delegate,
+    )]
+    pub delegate_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(
+        mut,
+        token::mint = wsol_mint,
+        token::authority = owner,
+    )]
+    pub sender_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+}
+```
+
+4 account đầu tiên là các account mà lần chuyển token ban đầu yêu cầu.
+
+```rust
+#[account(
+    token::mint = mint,
+    token::authority = owner,
+)]
+pub source_token: InterfaceAccount<'info, TokenAccount>,
+pub mint: InterfaceAccount<'info, Mint>,
+#[account(
+    token::mint = mint,
+)]
+pub destination_token: InterfaceAccount<'info, TokenAccount>,
+/// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+pub owner: UncheckedAccount<'info>,
+```
+
+Account thứ 5 là địa chỉ của account ExtraAccountMeta lưu trữ
+danh sách các account bổ sung mà instruction `transfer_hook` của chúng ta yêu cầu.
+
+```rust
+/// CHECK: ExtraAccountMetaList Account
+#[account(
+    seeds = [b"extra-account-metas", mint.key().as_ref()],
+    bump
+)]
+pub extra_account_meta_list: UncheckedAccount<'info>,
+```
+
+Các account còn lại là những account được liệt kê trong account ExtraAccountMetas
+theo thứ tự mà chúng ta đã định nghĩa trong instruction
+`initialize_extra_account_meta_list`.
+
+```rust
+pub wsol_mint: InterfaceAccount<'info, Mint>,
+pub token_program: Interface<'info, TokenInterface>,
+pub associated_token_program: Program<'info, AssociatedToken>,
+#[account(
+    mut,
+    seeds = [b"delegate"],
+    bump
+)]
+pub delegate: SystemAccount<'info>,
+#[account(
+    mut,
+    token::mint = wsol_mint,
+    token::authority = delegate,
+)]
+pub delegate_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+#[account(
+    mut,
+    token::mint = wsol_mint,
+    token::authority = owner,
+)]
+pub sender_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+```
+
+Hai wSOL token account được đặt trong Box, giúp giữ chúng trên heap. Anchor
+deserialize toàn bộ 11 account trong một hàm (`try_accounts`). Nếu không dùng
+Box, stack frame của hàm đó sẽ vượt quá giới hạn 4.096 byte cho một
+hàm: `anchor build` in ra `Stack offset of ... exceeded max offset of
+4096`, và lần chuyển token thất bại với lỗi `Access violation in stack frame`.
+
+Tiếp theo, cập nhật instruction `transfer_hook` bằng cách thay thế mã khởi đầu
+sau:
+
+```rust
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+    Ok(())
+}
+```
+
+Bằng đoạn mã đã cập nhật dưới đây:
+
+```rust
+// Require SOL fee on transfer, lamport fee is equal to transfer amount
+// If this fails, the initial token transfer fails
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+    msg!("Transfer WSOL using delegate PDA");
+
+    let signer_seeds: &[&[&[u8]]] = &[&[b"delegate", &[ctx.bumps.delegate]]];
+
+    // transfer WSOL from sender to delegate token account using delegate PDA
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.sender_wsol_token_account.to_account_info(),
+                mint: ctx.accounts.wsol_mint.to_account_info(),
+                to: ctx.accounts.delegate_wsol_token_account.to_account_info(),
+                authority: ctx.accounts.delegate.to_account_info(),
+            },
+        )
+        .with_signer(signer_seeds),
+        amount,
+        ctx.accounts.wsol_mint.decimals,
+    )?;
+    Ok(())
+}
+```
+
+Trong logic của instruction, chúng ta thực hiện một CPI để chuyển wSOL từ
+wSOL token account của người gửi. Lần chuyển này được ký bằng PDA delegate. Với mỗi
+lần chuyển token, trước tiên người gửi phải phê duyệt delegate cho
+số lượng chuyển.
+
+### Instruction discriminator
+
+Mã khởi đầu đã đặt sẵn discriminator cho instruction `transfer_hook`.
+Dưới đây là lý do chương trình cần nó.
+
+Chương trình Token Extensions gọi hook bằng instruction `Execute` của Transfer Hook Interface.
+Instruction data của nó bắt đầu bằng một discriminator 8 byte,
+tức 8 byte đầu tiên của mã băm SHA-256 của `spl-transfer-hook-interface:execute`,
+tiếp theo là số lượng `u64`. Anchor suy ra discriminator của một instruction từ
+tên của nó (mã băm của `global:transfer_hook`), vì vậy nếu không ghi đè, CPI
+sẽ không khớp với instruction nào trong chương trình và mọi lần chuyển token đều thất bại với lỗi
+`InstructionFallbackNotFound`.
+
+Thuộc tính `#[instruction(discriminator = ...)]` thay thế discriminator
+được suy ra bằng discriminator của interface:
+
+```rust
+use spl_discriminator::SplDiscriminate;
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+    // ...
+}
+```
+
+Anchor sau đó đọc các byte đứng sau discriminator làm đối số `amount`.
+IDL ghi lại cùng discriminator đó, nên `program.methods.transferHook()` của
+client TypeScript sẽ gửi đúng các byte mà chương trình Token Extensions
+gửi. Các ví dụ viết cho Anchor 0.29 định tuyến `Execute` qua hàm `fallback`;
+trong Anchor 1.x, hãy đặt discriminator trên instruction.
+
+### Build chương trình
+
+Chương trình Transfer Hook giờ đã hoàn chỉnh:
+
+<Accordion title="Chương trình thu phí wSOL hoàn chỉnh">
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::{
+    prelude::*,
+    system_program::{create_account, CreateAccount},
+};
+use anchor_spl::{
+    associated_token::AssociatedToken,
+    token_interface::{transfer_checked, Mint, TokenAccount, TokenInterface, TransferChecked},
+};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{
+    account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
+};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("E6wu6Nykdra8gXs57Zqo7hY6DLaWugTmD3uuuBmX2Vxt");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        // index 0-3 are the accounts required for token transfer (source, mint, destination, owner)
+        // index 4 is address of ExtraAccountMetaList account
+        let account_metas = vec![
+            // index 5, wrapped SOL mint
+            ExtraAccountMeta::new_with_pubkey(&ctx.accounts.wsol_mint.key(), false, false)?,
+            // index 6, token program
+            ExtraAccountMeta::new_with_pubkey(&ctx.accounts.token_program.key(), false, false)?,
+            // index 7, associated token program
+            ExtraAccountMeta::new_with_pubkey(
+                &ctx.accounts.associated_token_program.key(),
+                false,
+                false,
+            )?,
+            // index 8, delegate PDA
+            ExtraAccountMeta::new_with_seeds(
+                &[Seed::Literal {
+                    bytes: "delegate".as_bytes().to_vec(),
+                }],
+                false, // is_signer
+                true,  // is_writable
+            )?,
+            // index 9, delegate wrapped SOL token account
+            ExtraAccountMeta::new_external_pda_with_seeds(
+                7, // associated token program index
+                &[
+                    Seed::AccountKey { index: 8 }, // owner index (delegate PDA)
+                    Seed::AccountKey { index: 6 }, // token program index
+                    Seed::AccountKey { index: 5 }, // wsol mint index
+                ],
+                false, // is_signer
+                true,  // is_writable
+            )?,
+            // index 10, sender wrapped SOL token account
+            ExtraAccountMeta::new_external_pda_with_seeds(
+                7, // associated token program index
+                &[
+                    Seed::AccountKey { index: 3 }, // owner index
+                    Seed::AccountKey { index: 6 }, // token program index
+                    Seed::AccountKey { index: 5 }, // wsol mint index
+                ],
+                false, // is_signer
+                true,  // is_writable
+            )?,
+        ];
+
+        // calculate account size
+        let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+        // calculate minimum required lamports
+        let lamports = Rent::get()?.minimum_balance(account_size as usize);
+
+        let mint = ctx.accounts.mint.key();
+        let signer_seeds: &[&[&[u8]]] = &[&[
+            b"extra-account-metas",
+            mint.as_ref(),
+            &[ctx.bumps.extra_account_meta_list],
+        ]];
+
+        // create ExtraAccountMetaList account
+        create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: ctx.accounts.extra_account_meta_list.to_account_info(),
+                },
+            )
+            .with_signer(signer_seeds),
+            lamports,
+            account_size,
+            ctx.program_id,
+        )?;
+
+        // initialize ExtraAccountMetaList account with extra accounts
+        ExtraAccountMetaList::init::<ExecuteInstruction>(
+            &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+            &account_metas,
+        )?;
+
+        Ok(())
+    }
+
+    // Require SOL fee on transfer, lamport fee is equal to transfer amount
+    // If this fails, the initial token transfer fails
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+        msg!("Transfer WSOL using delegate PDA");
+
+        let signer_seeds: &[&[&[u8]]] = &[&[b"delegate", &[ctx.bumps.delegate]]];
+
+        // transfer WSOL from sender to delegate token account using delegate PDA
+        transfer_checked(
+            CpiContext::new(
+                ctx.accounts.token_program.key(),
+                TransferChecked {
+                    from: ctx.accounts.sender_wsol_token_account.to_account_info(),
+                    mint: ctx.accounts.wsol_mint.to_account_info(),
+                    to: ctx.accounts.delegate_wsol_token_account.to_account_info(),
+                    authority: ctx.accounts.delegate.to_account_info(),
+                },
+            )
+            .with_signer(signer_seeds),
+            amount,
+            ctx.accounts.wsol_mint.decimals,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub wsol_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
+// Order of accounts matters for this struct.
+// The first 4 accounts are the accounts required for token transfer (source, mint, destination, owner)
+// Remaining accounts are the extra accounts required from the ExtraAccountMetaList account
+// These accounts are provided via CPI to this program from the Token Extensions program
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub wsol_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    #[account(
+        mut,
+        seeds = [b"delegate"],
+        bump
+    )]
+    pub delegate: SystemAccount<'info>,
+    #[account(
+        mut,
+        token::mint = wsol_mint,
+        token::authority = delegate,
+    )]
+    pub delegate_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(
+        mut,
+        token::mint = wsol_mint,
+        token::authority = owner,
+    )]
+    pub sender_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+}
+```
+
+</Accordion>
+
+Hãy build chương trình. Nếu bạn đã dán toàn bộ chương trình, trước tiên hãy chạy `anchor keys sync` để
+trỏ `declare_id!` tới program ID của dự án:
+
+```bash Terminal
+anchor keys sync
+anchor build
+```
+
+`anchor test` triển khai chương trình lên local validator mà lệnh này khởi động, nên
+bạn không cần triển khai chương trình để chạy test. Để triển khai lên devnet, xem
+[Triển khai chương trình](/developers/docs/programs/build-first-program#deploy-program).
+
+### Tổng quan về tệp test
+
+Tiếp theo, hãy kiểm thử chương trình. Thay thế `tests/transfer-hook.ts` bằng
+mã khởi đầu sau:
+
+<Info>
+  Tệp test bên dưới sử dụng web3.js bản cũ (`@solana/web3.js` v1) và
+  `@solana/spl-token`, vì client TypeScript của Anchor (`@anchor-lang/core`,
+  với `AnchorProvider`, `program.methods` và `Wallet` mà nó cung cấp) được
+  xây dựng trên các kiểu của web3.js bản cũ. Để xem cách gửi giao dịch phía client được viết với
+  web3.js v3 và `@solana-program/token-2022`, hãy xem [Hướng dẫn tích hợp Transfer Hook
+  ](/developers/docs/tokens/extensions/transfer-hook-integration#sending-a-transfer-hook-token).
+</Info>
+
+<LegacyWeb3jsNotice />
+
+```ts tests/transfer-hook.ts expandable
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { TransferHook } from "../target/types/transfer_hook";
+import {
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+} from "@solana/web3.js";
+import {
+  ExtensionType,
+  TOKEN_2022_PROGRAM_ID,
+  getMintLen,
+  createInitializeMintInstruction,
+  createInitializeTransferHookInstruction,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  createMintToInstruction,
+  getAssociatedTokenAddressSync,
+  createApproveInstruction,
+  createSyncNativeInstruction,
+  NATIVE_MINT,
+  TOKEN_PROGRAM_ID,
+  getAccount,
+  getOrCreateAssociatedTokenAccount,
+} from "@solana/spl-token";
+import assert from "assert";
+
+describe("transfer-hook", () => {
+  // Configure the client to use the local cluster.
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.transferHook as Program<TransferHook>;
+  const wallet = provider.wallet as anchor.Wallet;
+  const connection = provider.connection;
+
+  // Generate keypair to use as address for the transfer-hook enabled mint
+  const mint = new Keypair();
+  const decimals = 9;
+
+  // Sender token account address
+  const sourceTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    wallet.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // Recipient token account address
+  const recipient = Keypair.generate();
+  const destinationTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    recipient.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // ExtraAccountMetaList address
+  // Store extra accounts required by the custom transfer hook instruction
+  const [extraAccountMetaListPDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+    program.programId
+  );
+
+  // PDA delegate to transfer wSOL tokens from sender
+  const [delegatePDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("delegate")],
+    program.programId
+  );
+
+  // Sender wSOL token account address
+  const senderWSolTokenAccount = getAssociatedTokenAddressSync(
+    NATIVE_MINT, // mint
+    wallet.publicKey // owner
+  );
+
+  // Delegate PDA wSOL token account address, to receive wSOL tokens from sender
+  const delegateWSolTokenAccount = getAssociatedTokenAddressSync(
+    NATIVE_MINT, // mint
+    delegatePDA, // owner
+    true // allowOwnerOffCurve
+  );
+
+  // Create the two WSol token accounts as part of setup
+  before(async () => {
+    // WSol Token Account for sender
+    await getOrCreateAssociatedTokenAccount(
+      connection,
+      wallet.payer,
+      NATIVE_MINT,
+      wallet.publicKey
+    );
+
+    // WSol Token Account for delegate PDA
+    await getOrCreateAssociatedTokenAccount(
+      connection,
+      wallet.payer,
+      NATIVE_MINT,
+      delegatePDA,
+      true
+    );
+  });
+
+  it("Create Mint Account with Transfer Hook Extension", async () => {});
+
+  it("Create Token Accounts and Mint Tokens", async () => {});
+
+  it("Create ExtraAccountMetaList Account", async () => {});
+
+  it("Transfer Hook with Extra Account Meta", async () => {});
+});
+```
+
+Đầu tiên, chúng ta tạo một keypair để dùng làm địa chỉ cho Mint Account mới. Từ
+địa chỉ mint, chúng ta suy ra các địa chỉ Associated Token Account (ATA) sẽ
+dùng cho việc chuyển token.
+
+```js
+// Generate keypair to use as address for the transfer-hook enabled mint
+const mint = new Keypair();
+const decimals = 9;
+
+// Sender token account address
+const sourceTokenAccount = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  wallet.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+
+// Recipient token account address
+const recipient = Keypair.generate();
+const destinationTokenAccount = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  recipient.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+```
+
+Tiếp theo, chúng ta suy ra PDA cho tài khoản ExtraAccountMetas. Tài khoản này được
+tạo để lưu các tài khoản bổ sung mà instruction transfer hook tùy chỉnh yêu cầu.
+
+```js
+// ExtraAccountMetaList address
+// Store extra accounts required by the custom transfer hook instruction
+const [extraAccountMetaListPDA] = PublicKey.findProgramAddressSync(
+  [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+  program.programId
+);
+```
+
+Chúng ta cũng suy ra PDA sẽ được dùng làm delegate. Người gửi phải
+phê duyệt địa chỉ này làm delegate cho wSOL token account của họ. PDA delegate
+này được dùng để "ký" cho giao dịch chuyển wSOL trong instruction transfer hook
+tùy chỉnh.
+
+```js
+// PDA delegate to transfer wSOL tokens from sender
+const [delegatePDA] = PublicKey.findProgramAddressSync(
+  [Buffer.from("delegate")],
+  program.programId
+);
+```
+
+Ngoài ra, chúng ta suy ra địa chỉ của các wSOL token account. Địa chỉ đầu tiên
+là wSOL token account của người gửi, cần được nạp tiền để trả
+phí chuyển mà instruction transfer hook yêu cầu. Địa chỉ thứ hai
+là wSOL token account thuộc sở hữu của PDA delegate. Trong ví dụ này,
+toàn bộ phí wSOL được gửi vào tài khoản này.
+
+```js
+// Sender wSOL token account address
+const senderWSolTokenAccount = getAssociatedTokenAddressSync(
+  NATIVE_MINT, // mint
+  wallet.publicKey // owner
+);
+
+// Delegate PDA wSOL token account address, to receive wSOL tokens from sender
+const delegateWSolTokenAccount = getAssociatedTokenAddressSync(
+  NATIVE_MINT, // mint
+  delegatePDA, // owner
+  true // allowOwnerOffCurve
+);
+```
+
+Cuối cùng, trong phần thiết lập, chúng ta tạo các wSOL token account.
+
+```js
+// Create the two WSol token accounts as part of setup
+before(async () => {
+  // WSol Token Account for sender
+  await getOrCreateAssociatedTokenAccount(
+    connection,
+    wallet.payer,
+    NATIVE_MINT,
+    wallet.publicKey
+  );
+
+  // WSol Token Account for delegate PDA
+  await getOrCreateAssociatedTokenAccount(
+    connection,
+    wallet.payer,
+    NATIVE_MINT,
+    delegatePDA,
+    true
+  );
+});
+```
+
+### Tạo Mint Account
+
+Để bắt đầu, hãy xây dựng một giao dịch để tạo Mint Account mới với extension
+Transfer Hook được bật. Trong giao dịch này, hãy chắc chắn chỉ định chương trình của chúng ta là
+chương trình Transfer Hook được lưu trên extension.
+
+Việc bật extension Transfer Hook cho phép chương trình Transfer Extension
+xác định chương trình nào sẽ được gọi trong mỗi lần chuyển token.
+
+Thay thế test giữ chỗ:
+
+```js
+it("Create Mint Account with Transfer Hook Extension", async () => {});
+```
+
+Bằng test đã cập nhật bên dưới:
+
+```js
+it("Create Mint Account with Transfer Hook Extension", async () => {
+  const extensions = [ExtensionType.TransferHook];
+  const mintLen = getMintLen(extensions);
+  const lamports =
+    await provider.connection.getMinimumBalanceForRentExemption(mintLen);
+
+  const transaction = new Transaction().add(
+    SystemProgram.createAccount({
+      fromPubkey: wallet.publicKey,
+      newAccountPubkey: mint.publicKey,
+      space: mintLen,
+      lamports: lamports,
+      programId: TOKEN_2022_PROGRAM_ID,
+    }),
+    createInitializeTransferHookInstruction(
+      mint.publicKey,
+      wallet.publicKey,
+      program.programId, // Transfer Hook Program ID
+      TOKEN_2022_PROGRAM_ID
+    ),
+    createInitializeMintInstruction(
+      mint.publicKey,
+      decimals,
+      wallet.publicKey,
+      null,
+      TOKEN_2022_PROGRAM_ID
+    )
+  );
+
+  const txSig = await sendAndConfirmTransaction(
+    provider.connection,
+    transaction,
+    [wallet.payer, mint],
+    { commitment: "confirmed" }
+  );
+  console.log(`Transaction Signature: ${txSig}`);
+});
+```
+
+### Tạo Token Account
+
+Tiếp theo, trong phần thiết lập, hãy tạo các Associated Token Account cho cả
+người gửi và người nhận. Đồng thời, nạp một ít token vào tài khoản của người gửi.
+
+Thay thế test giữ chỗ:
+
+```js
+it("Create Token Accounts and Mint Tokens", async () => {});
+```
+
+Bằng test đã cập nhật bên dưới:
+
+```js
+// Create the two token accounts for the transfer-hook enabled mint
+// Fund the sender token account with 100 tokens
+it("Create Token Accounts and Mint Tokens", async () => {
+  // 100 tokens
+  const amount = 100 * 10 ** decimals;
+
+  const transaction = new Transaction().add(
+    createAssociatedTokenAccountInstruction(
+      wallet.publicKey,
+      sourceTokenAccount,
+      wallet.publicKey,
+      mint.publicKey,
+      TOKEN_2022_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createAssociatedTokenAccountInstruction(
+      wallet.publicKey,
+      destinationTokenAccount,
+      recipient.publicKey,
+      mint.publicKey,
+      TOKEN_2022_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createMintToInstruction(
+      mint.publicKey,
+      sourceTokenAccount,
+      wallet.publicKey,
+      amount,
+      [],
+      TOKEN_2022_PROGRAM_ID
+    )
+  );
+
+  const txSig = await sendAndConfirmTransaction(
+    connection,
+    transaction,
+    [wallet.payer],
+    { commitment: "confirmed" }
+  );
+
+  console.log(`Transaction Signature: ${txSig}`);
+});
+```
+
+### Tạo tài khoản ExtraAccountMeta
+
+Trước khi gửi giao dịch chuyển token, chúng ta cần tạo tài khoản ExtraAccountMetas
+để lưu tất cả các tài khoản bổ sung mà instruction transfer hook yêu cầu.
+
+Để tạo tài khoản này, chúng ta gọi instruction từ chương trình của mình.
+`accountsPartial` cho phép test truyền các tài khoản mà client cũng có thể suy ra
+từ IDL, chẳng hạn như PDA và các địa chỉ chương trình.
+
+Thay thế test giữ chỗ:
+
+```js
+it("Create ExtraAccountMetaList Account", async () => {});
+```
+
+Bằng test đã cập nhật bên dưới:
+
+```js
+// Account to store extra accounts required by the transfer hook instruction
+it("Create ExtraAccountMetaList Account", async () => {
+  const initializeExtraAccountMetaListInstruction = await program.methods
+    .initializeExtraAccountMetaList()
+    .accountsPartial({
+      payer: wallet.publicKey,
+      extraAccountMetaList: extraAccountMetaListPDA,
+      mint: mint.publicKey,
+      wsolMint: NATIVE_MINT,
+      tokenProgram: TOKEN_PROGRAM_ID,
+      associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+    })
+    .instruction();
+
+  const transaction = new Transaction().add(
+    initializeExtraAccountMetaListInstruction
+  );
+
+  const txSig = await sendAndConfirmTransaction(
+    provider.connection,
+    transaction,
+    [wallet.payer],
+    { commitment: "confirmed" }
+  );
+  console.log("Transaction Signature:", txSig);
+});
+```
+
+### Chuyển token
+
+Cuối cùng, chúng ta đã sẵn sàng gửi giao dịch chuyển token. Ngoài instruction
+chuyển token, cần đưa vào một số instruction bổ sung.
+
+- Người gửi phải chuyển SOL vào wSOL token account của mình để chi trả khoản phí
+  mà instruction transfer hook yêu cầu.
+- Người gửi phải phê duyệt PDA delegate với số lượng bằng phí wSOL.
+- Thêm một instruction để đồng bộ số dư wSOL.
+- Instruction chuyển token phải bao gồm tất cả các tài khoản bổ sung mà
+  instruction transfer hook yêu cầu.
+
+Test xây dựng giao dịch chuyển bằng
+`createTransferCheckedWithTransferHookInstruction`, hàm mà tệp khởi đầu
+chưa import. Hãy thêm nó vào phần import `@solana/spl-token` ở đầu tệp:
+
+```js
+import {
+  // ...the existing imports
+  createTransferCheckedWithTransferHookInstruction,
+} from "@solana/spl-token";
+```
+
+Sau đó thay thế test giữ chỗ:
+
+```js
+it("Transfer Hook with Extra Account Meta", async () => {});
+```
+
+Bằng test đã cập nhật bên dưới. Sau khi chuyển, test đọc wSOL token account của
+PDA delegate và kiểm tra xem tài khoản đó đã nhận được phí hay chưa:
+
+```js
+it("Transfer Hook with Extra Account Meta", async () => {
+  // 1 token
+  const amount = 1 * 10 ** decimals;
+  const amountBigInt = BigInt(amount);
+
+  // Instruction for sender to fund their WSol token account
+  const solTransferInstruction = SystemProgram.transfer({
+    fromPubkey: wallet.publicKey,
+    toPubkey: senderWSolTokenAccount,
+    lamports: amount,
+  });
+
+  // Approve delegate PDA to transfer WSol tokens from sender WSol token account
+  const approveInstruction = createApproveInstruction(
+    senderWSolTokenAccount,
+    delegatePDA,
+    wallet.publicKey,
+    amount,
+    [],
+    TOKEN_PROGRAM_ID
+  );
+
+  // Sync sender WSol token account
+  const syncWrappedSolInstruction = createSyncNativeInstruction(
+    senderWSolTokenAccount
+  );
+
+  // This helper function will automatically derive all the additional accounts that were defined in the ExtraAccountMetas account
+  const transferInstructionWithHelper =
+    await createTransferCheckedWithTransferHookInstruction(
+      connection,
+      sourceTokenAccount,
+      mint.publicKey,
+      destinationTokenAccount,
+      wallet.publicKey,
+      amountBigInt,
+      decimals,
+      [],
+      "confirmed",
+      TOKEN_2022_PROGRAM_ID
+    );
+
+  const transaction = new Transaction().add(
+    solTransferInstruction,
+    syncWrappedSolInstruction,
+    approveInstruction,
+    transferInstructionWithHelper
+  );
+
+  const txSig = await sendAndConfirmTransaction(
+    connection,
+    transaction,
+    [wallet.payer],
+    { commitment: "confirmed" }
+  );
+  console.log("Transfer Signature:", txSig);
+
+  // The hook moved the wSOL fee to the delegate PDA's wSOL token account
+  const delegateWSol = await getAccount(
+    connection,
+    delegateWSolTokenAccount,
+    "confirmed"
+  );
+  console.log("Fee collected (lamports):", delegateWSol.amount.toString());
+  assert.equal(Number(delegateWSol.amount), amount);
+});
+```
+
+Instruction chuyển phải bao gồm tất cả AccountMetas bổ sung, địa chỉ
+của tài khoản ExtraAccountMetas và địa chỉ của chương trình Transfer Hook.
+
+<Accordion title="Tệp test hoàn chỉnh">
+
+```ts tests/transfer-hook.ts
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { TransferHook } from "../target/types/transfer_hook";
+import {
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+} from "@solana/web3.js";
+import {
+  ExtensionType,
+  TOKEN_2022_PROGRAM_ID,
+  getMintLen,
+  createInitializeMintInstruction,
+  createInitializeTransferHookInstruction,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  createMintToInstruction,
+  getAssociatedTokenAddressSync,
+  createApproveInstruction,
+  createSyncNativeInstruction,
+  NATIVE_MINT,
+  TOKEN_PROGRAM_ID,
+  getAccount,
+  getOrCreateAssociatedTokenAccount,
+  createTransferCheckedWithTransferHookInstruction,
+} from "@solana/spl-token";
+import assert from "assert";
+
+describe("transfer-hook", () => {
+  // Configure the client to use the local cluster.
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.transferHook as Program<TransferHook>;
+  const wallet = provider.wallet as anchor.Wallet;
+  const connection = provider.connection;
+
+  // Generate keypair to use as address for the transfer-hook enabled mint
+  const mint = new Keypair();
+  const decimals = 9;
+
+  // Sender token account address
+  const sourceTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    wallet.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // Recipient token account address
+  const recipient = Keypair.generate();
+  const destinationTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    recipient.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // ExtraAccountMetaList address
+  // Store extra accounts required by the custom transfer hook instruction
+  const [extraAccountMetaListPDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+    program.programId
+  );
+
+  // PDA delegate to transfer wSOL tokens from sender
+  const [delegatePDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("delegate")],
+    program.programId
+  );
+
+  // Sender wSOL token account address
+  const senderWSolTokenAccount = getAssociatedTokenAddressSync(
+    NATIVE_MINT, // mint
+    wallet.publicKey // owner
+  );
+
+  // Delegate PDA wSOL token account address, to receive wSOL tokens from sender
+  const delegateWSolTokenAccount = getAssociatedTokenAddressSync(
+    NATIVE_MINT, // mint
+    delegatePDA, // owner
+    true // allowOwnerOffCurve
+  );
+
+  // Create the two WSol token accounts as part of setup
+  before(async () => {
+    // WSol Token Account for sender
+    await getOrCreateAssociatedTokenAccount(
+      connection,
+      wallet.payer,
+      NATIVE_MINT,
+      wallet.publicKey
+    );
+
+    // WSol Token Account for delegate PDA
+    await getOrCreateAssociatedTokenAccount(
+      connection,
+      wallet.payer,
+      NATIVE_MINT,
+      delegatePDA,
+      true
+    );
+  });
+
+  it("Create Mint Account with Transfer Hook Extension", async () => {
+    const extensions = [ExtensionType.TransferHook];
+    const mintLen = getMintLen(extensions);
+    const lamports =
+      await provider.connection.getMinimumBalanceForRentExemption(mintLen);
+
+    const transaction = new Transaction().add(
+      SystemProgram.createAccount({
+        fromPubkey: wallet.publicKey,
+        newAccountPubkey: mint.publicKey,
+        space: mintLen,
+        lamports: lamports,
+        programId: TOKEN_2022_PROGRAM_ID,
+      }),
+      createInitializeTransferHookInstruction(
+        mint.publicKey,
+        wallet.publicKey,
+        program.programId, // Transfer Hook Program ID
+        TOKEN_2022_PROGRAM_ID
+      ),
+      createInitializeMintInstruction(
+        mint.publicKey,
+        decimals,
+        wallet.publicKey,
+        null,
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      provider.connection,
+      transaction,
+      [wallet.payer, mint],
+      { commitment: "confirmed" }
+    );
+    console.log(`Transaction Signature: ${txSig}`);
+  });
+
+  // Create the two token accounts for the transfer-hook enabled mint
+  // Fund the sender token account with 100 tokens
+  it("Create Token Accounts and Mint Tokens", async () => {
+    // 100 tokens
+    const amount = 100 * 10 ** decimals;
+
+    const transaction = new Transaction().add(
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        sourceTokenAccount,
+        wallet.publicKey,
+        mint.publicKey,
+        TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      ),
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        destinationTokenAccount,
+        recipient.publicKey,
+        mint.publicKey,
+        TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      ),
+      createMintToInstruction(
+        mint.publicKey,
+        sourceTokenAccount,
+        wallet.publicKey,
+        amount,
+        [],
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+
+    console.log(`Transaction Signature: ${txSig}`);
+  });
+
+  // Account to store extra accounts required by the transfer hook instruction
+  it("Create ExtraAccountMetaList Account", async () => {
+    const initializeExtraAccountMetaListInstruction = await program.methods
+      .initializeExtraAccountMetaList()
+      .accountsPartial({
+        payer: wallet.publicKey,
+        extraAccountMetaList: extraAccountMetaListPDA,
+        mint: mint.publicKey,
+        wsolMint: NATIVE_MINT,
+        tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+      })
+      .instruction();
+
+    const transaction = new Transaction().add(
+      initializeExtraAccountMetaListInstruction
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      provider.connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+    console.log("Transaction Signature:", txSig);
+  });
+
+  it("Transfer Hook with Extra Account Meta", async () => {
+    // 1 token
+    const amount = 1 * 10 ** decimals;
+    const amountBigInt = BigInt(amount);
+
+    // Instruction for sender to fund their WSol token account
+    const solTransferInstruction = SystemProgram.transfer({
+      fromPubkey: wallet.publicKey,
+      toPubkey: senderWSolTokenAccount,
+      lamports: amount,
+    });
+
+    // Approve delegate PDA to transfer WSol tokens from sender WSol token account
+    const approveInstruction = createApproveInstruction(
+      senderWSolTokenAccount,
+      delegatePDA,
+      wallet.publicKey,
+      amount,
+      [],
+      TOKEN_PROGRAM_ID
+    );
+
+    // Sync sender WSol token account
+    const syncWrappedSolInstruction = createSyncNativeInstruction(
+      senderWSolTokenAccount
+    );
+
+    // This helper function will automatically derive all the additional accounts that were defined in the ExtraAccountMetas account
+    const transferInstructionWithHelper =
+      await createTransferCheckedWithTransferHookInstruction(
+        connection,
+        sourceTokenAccount,
+        mint.publicKey,
+        destinationTokenAccount,
+        wallet.publicKey,
+        amountBigInt,
+        decimals,
+        [],
+        "confirmed",
+        TOKEN_2022_PROGRAM_ID
+      );
+
+    const transaction = new Transaction().add(
+      solTransferInstruction,
+      syncWrappedSolInstruction,
+      approveInstruction,
+      transferInstructionWithHelper
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+    console.log("Transfer Signature:", txSig);
+
+    // The hook moved the wSOL fee to the delegate PDA's wSOL token account
+    const delegateWSol = await getAccount(
+      connection,
+      delegateWSolTokenAccount,
+      "confirmed"
+    );
+    console.log("Fee collected (lamports):", delegateWSol.amount.toString());
+    assert.equal(Number(delegateWSol.amount), amount);
+  });
+});
+```
+
+</Accordion>
+
+### Chạy tệp test
+
+Sau khi đã cập nhật tất cả các test, bước cuối cùng là chạy test:
+
+```bash Terminal
+anchor test --validator legacy
+```
+
+Bạn sẽ thấy kết quả tương tự như sau. Phí bằng với số lượng
+chuyển, tức 1 token với 9 chữ số thập phân, nên wSOL token account của delegate nhận được
+1,000,000,000 lamport (1 SOL):
+
+```txt
+  transfer-hook
+Transaction Signature: 65BFGvoSy4rpJYXouUHYzfG7GYJu8nMnZFbyh6tN7pBYbige4EThJVoY9qf6yMAz1MZbTaswR4ezocKurdZERMU6
+    ✔ Create Mint Account with Transfer Hook Extension (485ms)
+Transaction Signature: 5h1E1YcwuXWJ9TQ1jBYoQbkyLnWsQwAoZSc1qPdZcg3fCqo4ZV7nmnKBf7dnhdZ5wFnketBqYQSmgDUgqFNXqR3z
+    ✔ Create Token Accounts and Mint Tokens (370ms)
+Transaction Signature: 3AoqkfjGBvcnz1iUQeHvygncBhuJFbnfJVXdRno944orf9R9HxhA4U7mxufLCF4sm2Y8kM6zgiAUPm9zeH5Fa38T
+    ✔ Create ExtraAccountMetaList Account (418ms)
+Transfer Signature: 58ycVQxBVCYioDXWd8bg4LuwNp9ctLPU1izZYaaVuQzVvBjrrSPBEsEkDqFVxBfYx5brvb6aW8SCCwhdBJtf1JvY
+Fee collected (lamports): 1000000000
+    ✔ Transfer Hook with Extra Account Meta (413ms)
+
+  4 passing (2s)
+```
+
+### Sử dụng dữ liệu token account trong transfer hook
+
+Đôi khi bạn có thể muốn dùng dữ liệu tài khoản để suy ra các tài khoản bổ sung trong
+extra account metas. Điều này hữu ích nếu, chẳng hạn, bạn muốn dùng chủ sở hữu của
+token account làm seed cho một PDA.
+
+Khi tạo ExtraAccountMeta, bạn có thể dùng dữ liệu của bất kỳ tài khoản nào làm
+seed bổ sung. Trong trường hợp này, chúng ta muốn suy ra một tài khoản counter từ chủ sở hữu
+token account và chuỗi 'counter'. Điều này có nghĩa là chúng ta luôn có thể xem
+chủ sở hữu token account đó đã chuyển token bao nhiêu lần.
+
+Đây là cách bạn thiết lập trong hàm `extra_account_metas()`.
+
+```rust
+// Define extra account metas to store on extra_account_meta_list account
+impl<'info> InitializeExtraAccountMetaList<'info> {
+    pub fn extra_account_metas() -> Result<Vec<ExtraAccountMeta>> {
+        Ok(
+            vec![
+                ExtraAccountMeta::new_with_seeds(
+                    &[
+                        Seed::Literal {
+                            bytes: b"counter".to_vec(),
+                        },
+                        Seed::AccountData { account_index: 0, data_index: 32, length: 32 },
+                    ],
+                    false, // is_signer
+                    true // is_writable
+                )?
+            ]
+        )
+    }
+}
+```
+
+Hãy xem cấu trúc token account để hiểu dữ liệu tài khoản được
+lưu như thế nào. Dưới đây là ví dụ về cấu trúc token account. Chúng ta có thể lấy 32
+byte từ vị trí 32 đến 64 làm chủ sở hữu của token account, tại
+`account_index: 0`. `account_index` là chỉ mục của tài khoản trong mảng
+accounts. Với transfer hook, token account nguồn là phần tử
+đầu tiên trong mảng accounts. Tài khoản thứ hai luôn là mint và tài khoản thứ
+ba là token account đích. Thứ tự tài khoản này giống
+với Token Program cũ.
+
+```rust
+/// Account data.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Account {
+    /// The mint associated with this account
+    pub mint: Pubkey,
+    /// The owner of this account.
+    pub owner: Pubkey,
+    /// The amount of tokens this account holds.
+    pub amount: u64,
+    pub delegate: COption<Pubkey>,
+    pub state: AccountState,
+    pub is_native: COption<u64>,
+    pub delegated_amount: u64,
+    pub close_authority: COption<Pubkey>,
+}
+```
+
+Trong trường hợp của chúng ta, chúng ta muốn suy ra một tài khoản counter từ chủ sở hữu của
+token account người gửi, vì vậy khi tạo các tài khoản ExtraAccountMeta, chúng ta `init` PDA
+counter này, được suy ra từ chủ sở hữu token account người gửi và
+chuỗi 'counter'. Khi PDA counter được khởi tạo, chúng ta có thể
+dùng nó trong transfer hook để tăng giá trị ở mỗi lần chuyển.
+
+Thêm tài khoản counter vào struct `InitializeExtraAccountMetaList`. Struct
+này dùng `Program<'info, Token2022>`, vì vậy hãy import thêm `Token2022` từ
+`anchor_spl`:
+
+```rust
+use anchor_spl::token_2022::Token2022;
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        init,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump,
+        space = ExtraAccountMetaList::size_of(
+            InitializeExtraAccountMetaList::extra_account_metas()?.len()
+        )?,
+        payer = payer
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(init, seeds = [b"counter", payer.key().as_ref()], bump, payer = payer, space = 16)]
+    pub counter_account: Account<'info, CounterAccount>,
+    pub token_program: Program<'info, Token2022>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+Vì struct tạo tài khoản ExtraAccountMetaList bằng `init`, nên
+instruction chỉ cần ghi danh sách vào đó:
+
+```rust
+pub fn initialize_extra_account_meta_list(
+    ctx: Context<InitializeExtraAccountMetaList>,
+) -> Result<()> {
+    let extra_account_metas = InitializeExtraAccountMetaList::extra_account_metas()?;
+
+    // initialize ExtraAccountMetaList account with extra accounts
+    ExtraAccountMetaList::init::<ExecuteInstruction>(
+        &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+        &extra_account_metas,
+    )?;
+
+    Ok(())
+}
+```
+
+Chúng ta cũng cần định nghĩa tài khoản counter bổ sung này trong struct TransferHook.
+Đây là các tài khoản được truyền vào chương trình TransferHook của chúng ta mỗi khi
+thực hiện chuyển token. Client lấy các tài khoản bổ sung này từ PDA
+ExtraAccountsMetaList và đưa chúng vào instruction chuyển token, nhưng
+trong chương trình chúng ta vẫn cần định nghĩa nó. Hãy đánh dấu `counter_account` là `mut`:
+Anchor chỉ ghi lại các tài khoản được đánh dấu `mut`, nên nếu thiếu nó, giá trị đếm mới
+sẽ không bao giờ được lưu.
+
+```rust
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(token::mint = mint, token::authority = owner)]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(token::mint = mint)]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account,
+    #[account(seeds = [b"extra-account-metas", mint.key().as_ref()], bump)]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(mut, seeds = [b"counter", owner.key().as_ref()], bump)]
+    pub counter_account: Account<'info, CounterAccount>,
+}
+```
+
+Sau đó hook tăng counter của chủ sở hữu ở mỗi lần chuyển:
+
+```rust
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    ctx.accounts.counter_account.counter =
+        ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+    msg!(
+        "{0} has transferred this token {1} times",
+        ctx.accounts.owner.key(),
+        ctx.accounts.counter_account.counter
+    );
+    Ok(())
+}
+```
+
+Trong client, tài khoản này được tạo tự động và bạn có thể dùng như sau.
+
+```ts
+const transferInstructionWithHelper =
+  await createTransferCheckedWithTransferHookInstruction(
+    connection,
+    sourceTokenAccount,
+    mint.publicKey,
+    destinationTokenAccount,
+    wallet.publicKey,
+    amountBigInt,
+    decimals,
+    [],
+    "confirmed",
+    TOKEN_2022_PROGRAM_ID
+  );
+```
+
+Hàm trợ giúp tự động resolve tài khoản từ tài khoản dữ liệu
+ExtraAccounts. Cách tài khoản được resolve trong client
+như sau:
+
+<CodeGroup>
+
+```js title="Web3.js v3"
+const [counterPDA] = await PublicKey.findProgramAddress(
+  [Buffer.from("counter"), wallet.publicKey.toBytes()],
+  program.programId
+);
+```
+
+<LegacyWeb3jsNotice />
+
+```js title="Web3.js (legacy)"
+const [counterPDA] = PublicKey.findProgramAddressSync(
+  [Buffer.from("counter"), wallet.publicKey.toBuffer()],
+  program.programId
+);
+```
+
+</CodeGroup>
+
+Lưu ý rằng tài khoản counter được suy ra từ chủ sở hữu của token account và
+cần được khởi tạo trước khi thực hiện chuyển token. Trong ví dụ này, chúng ta
+khởi tạo tài khoản counter khi khởi tạo extra account metas. Vì vậy, chúng ta
+chỉ có PDA counter cho chủ sở hữu token account đã gọi hàm đó.
+Nếu bạn muốn có tài khoản counter cho mọi token account của
+mint, bạn sẽ cần có chức năng nào đó để tạo các PDA này
+trước. Có thể có một nút trên dapp của bạn để đăng ký counter,
+nút này tạo tài khoản PDA và từ đó người dùng có thể dùng token counter này.
+
+Để chạy phiên bản này, hãy thay thế `programs/transfer-hook/src/lib.rs` bằng
+chương trình hoàn chỉnh bên dưới và chạy `anchor keys sync`. Thay thế
+`tests/transfer-hook.ts` bằng [test hello-world](#hello-world-transfer-hook)
+một lần nữa, rồi chạy `anchor test --validator legacy`. Log của giao dịch chuyển hiển thị
+địa chỉ ví của người gửi:
+
+<Accordion title="Chương trình hoàn chỉnh với counter suy ra từ chủ sở hữu">
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::prelude::*;
+use anchor_spl::{
+    associated_token::AssociatedToken,
+    token_2022::Token2022,
+    token_interface::{Mint, TokenAccount},
+};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{
+    account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
+};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("DrWbQtYJGtsoRwzKqAbHKHKsCJJfpysudF39GBVFSxub");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        let extra_account_metas = InitializeExtraAccountMetaList::extra_account_metas()?;
+
+        // initialize ExtraAccountMetaList account with extra accounts
+        ExtraAccountMetaList::init::<ExecuteInstruction>(
+            &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+            &extra_account_metas,
+        )?;
+
+        Ok(())
+    }
+
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+        ctx.accounts.counter_account.counter =
+            ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+        msg!(
+            "{0} has transferred this token {1} times",
+            ctx.accounts.owner.key(),
+            ctx.accounts.counter_account.counter
+        );
+        Ok(())
+    }
+}
+
+// Define extra account metas to store on extra_account_meta_list account
+impl<'info> InitializeExtraAccountMetaList<'info> {
+    pub fn extra_account_metas() -> Result<Vec<ExtraAccountMeta>> {
+        Ok(
+            vec![
+                ExtraAccountMeta::new_with_seeds(
+                    &[
+                        Seed::Literal {
+                            bytes: b"counter".to_vec(),
+                        },
+                        Seed::AccountData { account_index: 0, data_index: 32, length: 32 },
+                    ],
+                    false, // is_signer
+                    true // is_writable
+                )?
+            ]
+        )
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        init,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump,
+        space = ExtraAccountMetaList::size_of(
+            InitializeExtraAccountMetaList::extra_account_metas()?.len()
+        )?,
+        payer = payer
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(init, seeds = [b"counter", payer.key().as_ref()], bump, payer = payer, space = 16)]
+    pub counter_account: Account<'info, CounterAccount>,
+    pub token_program: Program<'info, Token2022>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(token::mint = mint, token::authority = owner)]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(token::mint = mint)]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account,
+    #[account(seeds = [b"extra-account-metas", mint.key().as_ref()], bump)]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(mut, seeds = [b"counter", owner.key().as_ref()], bump)]
+    pub counter_account: Account<'info, CounterAccount>,
+}
+
+#[account]
+pub struct CounterAccount {
+    counter: u64,
+}
+```
+
+</Accordion>
+
+```txt
+Transfer Signature: 5dQkyLR4u6qjcFTwtUuigkMveZGkPV5ZeXzLnWrspe3zwxZ1U5SHVjun842zBgHRdYhqXc34ZH6eSjGH3P4V3Lz7
+[
+  'Program log: Instruction: TransferChecked',
+  'Program log: Instruction: TransferHook',
+  'Program log: 4kyEEzZpZwjto2KrrfGEyDrqEsVcr9jMnyWjEyj1YyVx has transferred this token 1 times'
+]
+    ✔ Transfer Hook with Extra Account Meta (420ms)
+
+  4 passing (2s)
+```
+
+### Kết luận
+
+Extension Transfer Hook và Transfer Hook Interface cho phép tạo
+các Mint Account thực thi logic instruction tùy chỉnh trong mỗi lần chuyển token.
+Hướng dẫn này là tài liệu tham khảo giúp bạn tạo các chương trình Transfer Hook
+riêng. Hãy dùng chúng để xây dựng các quy tắc chuyển mà token của bạn cần.

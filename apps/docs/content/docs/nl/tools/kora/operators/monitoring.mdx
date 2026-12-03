@@ -1,0 +1,247 @@
+---
+title: Monitoring en metrics
+description: Monitor je Kora-node met Prometheus en Grafana
+---
+
+_Laatst bijgewerkt: 2025-08-22_
+
+De
+[Kora Metrics Crate](https://github.com/solana-foundation/kora/tree/v2.0.5/crates/lib/src/metrics)
+biedt uitgebreide metricsverzameling en monitoring voor de Kora RPC-server.
+
+Kora stelt een `/metrics`-endpoint beschikbaar dat realtime prestatiegegevens levert in
+Prometheus-formaat. Stel `port` in `[metrics]` in op de RPC-poort om metrics op de RPC-server aan te bieden, of op een andere poort om een aparte metrics-listener te draaien. De
+voorbeelden op deze pagina gebruiken een aparte listener op `8081`, met de RPC-server op
+`8080`.
+
+## Configuratie
+
+Metrics worden geconfigureerd in de sectie `[metrics]` van je `kora.toml`. De
+sectie `[metrics]` configureert metricsverzameling en monitoring. Deze sectie
+is optioneel en metrics zijn standaard uitgeschakeld.
+
+```toml
+[metrics]
+enabled = true
+endpoint = "/metrics"
+port = 8081  # Separate listener; use the RPC port (8080 by default) to serve metrics there
+scrape_interval = 60
+
+[metrics.fee_payer_balance]
+enabled = true
+expiry_seconds = 30
+```
+
+| Optie            | Beschrijving                                                            | Vereist | Type    |
+| ----------------- | ---------------------------------------------------------------------- | -------- | ------- |
+| `enabled`         | Metricsverzameling inschakelen                                              | ✅       | boolean |
+| `endpoint`        | Aangepast pad voor het metrics-endpoint                                           | ✅       | string  |
+| `port`            | Metrics-poort: de RPC-poort om metrics daar aan te bieden, of een aparte poort | ✅       | number  |
+| `scrape_interval` | Frequentie van Prometheus-scrapes (seconden)                               | ✅       | number  |
+
+Wanneer `port` gelijk is aan de RPC-poort, logt Kora
+`Metrics endpoint enabled at /metrics on RPC server` en beantwoordt het `/metrics` op
+de RPC-poort. Bij een aparte poort beantwoordt alleen die poort `/metrics`.
+
+### Saldobewaking van de fee payer
+
+De sectie `[metrics.fee_payer_balance]` configureert de automatische monitoring van
+het SOL-saldo van je fee payer:
+
+Laat de sectie weg om saldobewaking uitgeschakeld te houden. Als je de sectie opneemt, stel dan beide
+sleutels in:
+
+| Optie           | Beschrijving                             | Vereist | Type    |
+| ---------------- | --------------------------------------- | -------- | ------- |
+| `enabled`        | Saldobewaking van de fee payer inschakelen       | ✅       | boolean |
+| `expiry_seconds` | Interval van de achtergrondbewaking in seconden | ✅       | number  |
+
+Wanneer deze optie is ingeschakeld, houdt Kora automatisch het SOL-saldo van je fee payer bij en stelt het
+beschikbaar via de Prometheus-gauge `signer_balance_lamports`, voorzien van de labels
+`signer_name` en `signer_pubkey`. Dit helpt bij
+capaciteitsplanning en waarschuwingen bij een laag saldo.
+
+## Snelstart
+
+**Metrics bekijken:**
+
+```bash
+curl http://localhost:8081/metrics
+```
+
+## Wat je te zien krijgt
+
+De metrics laten zien hoe je RPC-server presteert:
+
+```
+# Total requests by method and HTTP status
+kora_http_requests_total{method="signTransaction",status="200"} 42
+kora_http_requests_total{method="signTransaction",status="401"} 3
+
+# Request duration (in seconds) by method, as a Prometheus histogram
+kora_http_request_duration_seconds_bucket{method="signTransaction",le="0.05"} 40
+kora_http_request_duration_seconds_bucket{method="signTransaction",le="+Inf"} 45
+kora_http_request_duration_seconds_sum{method="signTransaction"} 1.9
+kora_http_request_duration_seconds_count{method="signTransaction"} 45
+
+# Signer balances (for multi-signer setups)
+signer_balance_lamports{signer_name="primary_signer",signer_pubkey="4gBe...xyz"} 500000000
+signer_balance_lamports{signer_name="backup_signer",signer_pubkey="7XyZ...abc"} 300000000
+```
+
+Als je de RPC-server nog niet hebt aangeroepen, zie je geen metrics. Je kunt
+een eenvoudige test uitvoeren door de methode `getConfig` aan te roepen:
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+en controleer vervolgens de metrics:
+
+```bash
+curl http://localhost:8081/metrics
+```
+
+## Belangrijkste metrics uitgelegd
+
+1. **`kora_http_requests_total`** - Hoeveel verzoeken je hebt afgehandeld
+   - `method`: Welke RPC-methode is aangeroepen
+   - `status`: HTTP-statuscode van het antwoord
+   - JSON-RPC-fouten, zoals een afgewezen transactie of een ontbrekende parameter,
+     worden geretourneerd met HTTP 200 en worden dus geteld onder `status="200"`.
+     Verzoeken waarvan de authenticatie mislukt, worden geteld onder `status="401"`.
+     Onbekende of uitgeschakelde methoden krijgen HTTP 405 voordat metrics worden verzameld,
+     dus die worden niet geteld.
+   - Gebruik dit om gebruikspatronen en authenticatiefouten te volgen
+
+2. **`kora_http_request_duration_seconds`** - Hoe snel je verzoeken zijn
+   - Een Prometheus-histogram met bucket-, sum- en count-reeksen; bereken p50-,
+     p95- en p99-responstijden met `histogram_quantile()`
+   - Gebruik dit om trage endpoints te identificeren
+
+3. **`signer_balance_lamports`** - Huidig SOL-saldo van elke signer
+   - Toont het saldo in lamports (1 SOL = 1.000.000.000 lamports) voor elke signer
+   - Labels: `signer_name` (leesbare naam) en `signer_pubkey` (publieke
+     sleutel)
+   - Wordt automatisch op de achtergrond bijgewerkt wanneer ingeschakeld
+   - Gebruik dit voor capaciteitsplanning en waarschuwingen bij een laag saldo voor alle signers
+
+## De gegevens gebruiken
+
+### Optie 1: Snelle health check
+
+```bash
+# See all metrics
+curl http://localhost:8081/metrics
+
+# Check specific method performance
+curl http://localhost:8081/metrics | grep signTransaction
+```
+
+### Optie 2: Prometheus + Grafana (aanbevolen)
+
+Voor grafieken en waarschuwingen draai je de volledige monitoringstack:
+
+```bash
+# from kora root directory
+make run-metrics   # on main or beta tags: just run-metrics
+```
+
+Ga vervolgens naar:
+
+- Prometheus: http://localhost:9090 (metrics opvragen)
+- Kant-en-klaar Kora-dashboard in Grafana: http://localhost:3000
+  - Standaardlogin: admin/admin (of gebruik de inloggegevens `GF_SECURITY_ADMIN_PASSWORD` en
+    `GF_SECURITY_ADMIN_USER` uit je `.env`-bestand)
+
+### Optie 3: Je eigen monitoring
+
+Richt een Prometheus-compatibele tool op `http://your-server:8081/metrics`:
+
+- Datadog
+- New Relic
+- CloudWatch
+- VictoriaMetrics
+
+## Voorbeeldqueries (Prometheus)
+
+```sh
+# Requests per second by method
+rate(kora_http_requests_total[1m])
+
+# 95th percentile response time
+histogram_quantile(0.95, sum by (le) (rate(kora_http_request_duration_seconds_bucket[5m])))
+
+# Authentication failures per second (JSON-RPC errors are counted as status 200)
+rate(kora_http_requests_total{status="401"}[5m])
+
+# Balance of specific signer by name
+signer_balance_lamports{signer_name="primary_signer"} / 1000000000
+
+# Balance of specific signer by public key
+signer_balance_lamports{signer_pubkey="4gBe...xyz"} / 1000000000
+
+# Total balance across all signers
+sum(signer_balance_lamports) / 1000000000
+
+# Minimum balance across all signers (useful for alerts)
+min(signer_balance_lamports) / 1000000000
+```
+
+## Monitoring met meerdere signers
+
+Wanneer je meerdere signers gebruikt, kun je elke signer afzonderlijk monitoren of
+geaggregeerde metrics bijhouden:
+
+### Metrics per signer
+
+```bash
+# Check balance of specific signer
+curl http://localhost:8081/metrics | grep 'signer_balance_lamports{signer_name="primary_signer"}'
+
+# View all signer balances
+curl http://localhost:8081/metrics | grep signer_balance_lamports
+```
+
+### Prometheus-queries voor opstellingen met meerdere signers
+
+```sh
+# Alert if any signer has low balance (< 0.05 SOL)
+min(signer_balance_lamports) < 50000000
+
+# Monitor balance distribution across signers
+signer_balance_lamports / on() group_left() sum(signer_balance_lamports)
+
+# Track signer with lowest balance
+min_over_time(signer_balance_lamports[1h])
+
+# Count number of healthy signers (> 0.01 SOL)
+count(signer_balance_lamports > 10000000)
+
+# Average balance across all signers
+avg(signer_balance_lamports) / 1000000000
+```
+
+## Beveiligingsopmerking
+
+Het `/metrics`-endpoint is standaard openbaar. Overweeg in productie het volgende:
+
+- Het achter een firewall plaatsen
+- Een aparte metrics-poort gebruiken
+- Authenticatie toevoegen via een reverse proxy
+
+## Hoe metricsverzameling werkt
+
+1. **HTTP-middlewarelaag** - Onderschept alle verzoeken en verzamelt:
+   - Aantal verzoeken per JSON-RPC-methode en status
+   - Duur van verzoeken per methode
+
+2. **Metrics-endpoint** - het `/metrics`-endpoint wordt automatisch beschikbaar gesteld wanneer de feature
+   is ingeschakeld
+   - Afgehandeld door `MetricsHandlerLayer`
+   - Retourneert metrics in Prometheus-formaat
+
+3. **Prometheus-scraping** - Geconfigureerd om Kora elke 60 seconden te scrapen (zie
+   [`crates/lib/src/metrics/prometheus.yml`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/metrics/prometheus.yml))

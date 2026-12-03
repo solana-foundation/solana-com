@@ -1,0 +1,97 @@
+---
+title: Освобождение средств
+description:
+  Освобождает токены из эскроу на кошелёк пользователя после проверки доказательства исключения SMT
+---
+
+Вызывается подключённым оператором для вывода токенов из эскроу на кошелёк пользователя в Mainnet
+при условии наличия корректного доказательства исключения Sparse Merkle Tree для
+нонса вывода.
+
+<Info>
+  На этой странице описан дизайн на основе Sparse Merkle Tree в коммите
+  `c9e2240` репозитория solana-private-channels, из которого собрана программа, развёрнутая в devnet (см.
+  [Установка](/developers/docs/tools/private-channels/quickstart/installation)).
+  Начиная с коммита `46a8e24` (2026-09-09) upstream `main` вместо этого использует ончейн-битовую карту
+  выводов, а клиенты, сгенерированные из `main`, не содержат
+  параметров SMT и `ResetSmtRoot`.
+</Info>
+
+## Аккаунты
+
+| Аккаунт                          | Изменяемый | Подписант | Описание                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | Плательщик комиссии                                                          |
+| `operator`                       |          | ✓      | Подписант-оператор                                                    |
+| `instance`                       | ✓        |        | PDA экземпляра эскроу (корень обновляется ончейн)                        |
+| `operator_pda`                   |          |        | PDA оператора, подтверждающий, что подписант подключён                     |
+| `mint`                           |          |        | Минт токена SPL                                                     |
+| `allowed_mint`                   |          |        | PDA AllowedMint — проверяет, что минт разрешён в этом экземпляре |
+| `user_ata`                       | ✓        |        | associated token account получателя (назначение)                 |
+| `instance_ata`                   | ✓        |        | associated token account эскроу (источник)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | PDA event authority для CPI `EmitEvent`                            |
+| `private_channel_escrow_program` |          |        | Программа эскроу (самоссылка для CPI)                            |
+
+## Параметры
+
+| Параметр             | Тип        | Описание                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | Количество токенов для вывода                                   |
+| `user`                | `Pubkey`    | Кошелёк получателя в Mainnet                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | Обновлённый корень SMT после включения нонса этого вывода      |
+| `transaction_nonce`   | `u64`       | Уникальный нонс, идентифицирующий лист этого вывода в SMT      |
+| `sibling_proofs`      | `[u8; 512]` | 16 соседних хешей (по 32 байта каждый) для доказательства исключения SMT |
+
+## Возвращаемое значение
+
+Возвращает `TransactionBuilder`, с помощью которого можно собрать и отправить
+транзакцию.
+
+## Пример
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## Важные замечания
+
+- Вызывающий должен быть подключённым оператором: `operator_pda` должен существовать (создаётся
+  через `AddOperator`); при недействительном PDA выбрасывается `InvalidOperatorPda`
+- `sibling_proofs` занимает ровно 512 байт (16 хешей по 32 байта, что соответствует
+  высоте дерева SMT, равной 16). Сгенерированный клиент типизирует `siblingProofs` и
+  `newWithdrawalRoot` как `number[]`, поэтому преобразуйте `Uint8Array` с помощью
+  `Array.from(...)`
+- `new_withdrawal_root` — это обновлённый корень SMT после включения нонса
+  этого вывода. Вычислите его офчейн перед вызовом
+- `transaction_nonce` должен быть допустимым для `Instance.current_tree_index`;
+  при недопустимом нонсе выбрасывается `InvalidTransactionNonceForCurrentTreeIndex`
+- Сначала программа выполняет `verify_smt_exclusion_proof`, доказывая, что нонса
+  ЕЩЁ НЕТ относительно текущего корня, затем выполняет отдельную проверку
+  `verify_smt_inclusion_proof`, доказывая, что нонс ЕСТЬ в переданном вызывающим
+  `new_withdrawal_root`. Если любая из проверок не пройдена, выбрасывается
+  `InvalidSmtProof`
+- Только после успешного прохождения обеих проверок `Instance.withdrawal_transactions_root` обновляется
+  атомарно; повторное использование нонса невозможно
+- Генерирует событие через CPI `EmitEvent`

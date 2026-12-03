@@ -1,0 +1,196 @@
+---
+title: x402とKoraの統合
+description:
+  Koraを、x402 V2ファシリテーターの背後で動作する、ポリシーが適用されるSolanaの署名者兼手数料支払者として使用します。
+---
+
+Koraは、[x402 V2ファシリテーター](/developers/docs/tools/x402-facilitator)の背後で、Solanaの署名、トランザクションポリシー、手数料スポンサーの各レイヤーを提供できます。ファシリテーターはx402 HTTP APIを実装し、Koraは受け付けた支払いトランザクションを検証、署名、送信します。
+
+このガイドでは、リファレンス用のKoraファシリテーターをSolana Devnet上で起動します。これは統合をテストするための開発環境であり、本番デプロイではありません。
+
+## アーキテクチャ
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">Koraを使ったx402</p>
+
+4つのアプリケーションロールは、それぞれ独立しています。
+
+- **クライアント**は、支払い要件を選択し、支払い承認に署名します。
+- **リソースサーバー**は、ルートの価格を設定し、検証と決済が正常に完了した後にのみ、リソースを提供します。
+- **ファシリテーター**は、x402の`/supported`、`/verify`、`/settle`エンドポイントを公開します。
+- **Kora**は、ポリシーで許可されたトランザクションにのみ署名し、そのSolanaネットワーク手数料をスポンサーできます。
+
+Koraはx402プロトコルを置き換えるものではありません。このファシリテーター実装で使用される、署名とポリシーの境界となります。
+
+## リファレンスファシリテーターを起動する
+
+Git、pnpmを含むNode.js(デモのスクリプトはpnpmを呼び出します)、および`kora` CLI([インストール](/developers/docs/tools/kora/getting-started/installation))が必要です。最新の安定版Koraリリースをクローンし、x402デモのディレクトリに移動します。
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+`pnpm run setup`は、Kora署名者のkeypair(`KORA_SIGNER_ADDRESS`と`KORA_SIGNER_PRIVATE_KEY`)と、支払者のkeypair(`PAYER_ADDRESS`と`PAYER_PRIVATE_KEY`)を生成し、`.env`に追記します。デモの`kora/signers.toml`は署名者のシークレットを`KORA_PRIVATE_KEY`から読み取るため、`KORA_SIGNER_PRIVATE_KEY`と同じ値でこの変数を`.env`に追加してください。
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+トランザクション手数料をスポンサーできるように、[Solana Faucet](https://faucet.solana.com)からDevnetのSOLをKora署名者アドレスに入金します。
+
+<Danger>
+  **使い捨てのDevnet署名者を使用してください**
+
+デモはKora署名者を環境変数から読み込みます。このデモに本番用の署名キーを入れたり、`.env`ファイルをコミットしたりしないでください。
+
+</Danger>
+
+Koraとファシリテーターを、それぞれ別のターミナルで起動します。
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **注:** x402デモには、`v2.0.5`時点で`docker-compose.yml`がありません。
+> 1コマンドの`docker compose up --build`フローは、`main`と
+> `v2.2.0-beta.8`プレリリースタグにのみ存在します。
+
+両方のサーバーが起動したら、別のターミナルからファシリテーターが公開している機能を確認します。
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+レスポンスには、x402バージョン`2`、`exact`スキーム、DevnetのCAIP-2ネットワーク識別子が含まれているはずです。
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+Koraはポート`8080`、ファシリテーターはポート`3000`で、すべてのネットワークインターフェースを待ち受けます。このページのコマンドは`127.0.0.1`経由でアクセスします。Kora署名者は実際のDevnet SOLで手数料を支払うため、デモの実行中は他のマシンから両方のポートにアクセスできないようファイアウォールで遮断してください。各プロセスは`Ctrl+C`で停止します。
+
+## リソースサーバーを接続する
+
+x402リソースサーバーが、ローカルのファシリテーターを使用し、Kora署名者の公開アドレスを受取人とするように設定します。
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+次に、[Solana上のx402](/developers/docs/payments/agentic-payments/x402)に従って、Expressルートにx402 V2ミドルウェアを追加します。未払いのリクエストには`PAYMENT-REQUIRED`が返され、再試行では`PAYMENT-SIGNATURE`を付与し、成功したレスポンスには`PAYMENT-RESPONSE`が含まれます。
+
+`X-PAYMENT`、`X-PAYMENT-RESPONSE`、または`solana-devnet`というネットワーク名を使用している例はコピーしないでください。これらのフィールドはx402 V1のものです。
+
+Koraリポジトリには、保護されたAPIと支払い対応クライアントも、同じ`examples/x402/demo`ディレクトリに含まれています。ローカルのフロー全体を試す場合は、これらのアプリケーションを使用してください。
+
+## Koraポリシーを設定する
+
+リファレンスの`kora/kora.toml`は、意図的に最小限に絞られています。その検証ポリシーでは、次の項目を制御します。
+
+- 署名者が許可するSolanaプログラム
+- 使用できるSPLトークンのミント
+- スポンサーされるlamportの最大数と署名数
+- 禁止される手数料支払者の操作
+- 拒否されるToken-2022拡張機能
+
+> **警告:** `v2.0.5`では、デモの`kora/kora.toml`は、ブロック対象の
+> Token-2022拡張機能を`[validation.token2022]`の下に記載しています。Kora 2.0.5は
+> `[validation.token_2022]`のみを読み取り、もう一方の名前は何も通知せず無視するため、デモでは
+> 拡張機能が一切ブロックされません。利用する前にセクション名を`[validation.token_2022]`に変更し、
+> `getConfig`レスポンスの`validation_config.token_2022`を確認してください。詳細は
+> [Token-2022拡張機能のブロック](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking)を参照してください。
+
+デモでは、ファシリテーターが必要とするKora RPCメソッドのみを有効にしています: `signTransaction`、`signAndSendTransaction`、`getBlockhash`、`getPayerSigner`、`getConfig`。
+
+ポリシーは、手数料支払者キーのセキュリティ境界として扱ってください。本番サービスでは次のようにします。
+
+1. x402スキームが生成するプログラム、トークンミント、トランザクション形式のみを許可リストに追加します。
+2. 送金、権限の変更、アカウントのクローズなど、Kora署名者から価値を移動できるinstructionsを拒否します。
+3. ファシリテーターの認証情報が侵害された場合の損失を抑えられるよう、トランザクションと使用量の上限を設定します。
+4. 環境変数に保持された秘密鍵ではなく、マネージド署名者バックエンドを使用します。
+
+## ファシリテーターとKora間の接続を保護する
+
+デモではKoraのAPIキー認証を有効にしています。ファシリテーターは`KORA_API_KEY`の値を送信し、この値は`kora.toml`の`[kora.auth].api_key`と一致している必要があります。
+
+本番環境では、さらに次のことを行ってください。
+
+- Koraをプライベートネットワーク内に置き、信頼できる境界でTLSを終端する。
+- API認証情報をシークレットマネージャーに保管し、ローテーションする。
+- 改ざんとリプレイ攻撃を防ぐため、KoraのHMACリクエスト認証の利用を検討する。
+- 会計モデルで必要な場合は、手数料支払者のキーと支払い受取人のキーを分離する。
+- ポリシーによる拒否、決済の失敗、手数料の消費、署名者の残高についてアラートを設定する。
+
+## 支払い決済を強化する
+
+KoraはSolanaトランザクションを検証しますが、x402プロトコルの正確性については、引き続きファシリテーターとリソースサーバーが責任を負います。リソースを提供する前に、次の点を必ず確認してください。
+
+- 選択されたx402のバージョン、スキーム、ネットワーク、アセット、金額、受取人
+- 承認の有効期間と、Solanaのinstructionレイアウトが正確であること
+- アトミックなリプレイ防止と冪等な決済
+- プロダクトで必要とされるコミットメントレベルでの確認
+- 購入、決済結果、提供の間の永続的な対応付け
+
+Koraが署名のためにトランザクションを受け付けたというだけで、有料コンテンツを返さないでください。ファシリテーターが成功した決済結果を返した後にのみ提供してください。
+
+## 関連リソース
+
+- [Koraリポジトリとx402デモ](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Koraオペレーター設定](/developers/docs/tools/kora/operators/configuration)
+- [Kora署名者バックエンド](/developers/docs/tools/kora/operators/signers)
+- [Koraセキュリティ監査](/developers/docs/tools/kora/security-audits)
+- [x402 V2仕様](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [エージェント型決済の概要](/developers/docs/payments/agentic-payments)

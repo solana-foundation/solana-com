@@ -1,0 +1,2410 @@
+---
+title: Структура програми на Rust
+description:
+  "Дізнайтеся, як структурувати програми Solana на Rust: точки входу, керування станом, обробка інструкцій і тестування."
+sidebarTitle: "Структура програми"
+---
+
+До програм Solana, написаних на Rust, висувається мінімум структурних вимог, тож
+код можна організувати досить гнучко. Єдина вимога — програма має мати
+`entrypoint`, який визначає, з чого починається її виконання.
+
+## Структура програми
+
+Хоча суворих правил щодо структури файлів немає, програми Solana зазвичай
+дотримуються поширеного шаблону:
+
+- `entrypoint.rs`: визначає точку входу, яка маршрутизує вхідні інструкції.
+- `state.rs`: визначає стан програми (дані акаунтів).
+- `instructions.rs`: визначає інструкції, які може виконувати програма.
+- `processor.rs`: визначає обробники інструкцій (функції), що реалізують
+  бізнес-логіку для кожної інструкції.
+- `error.rs`: визначає користувацькі помилки, які може повертати програма.
+
+Приклад — [Token Program](https://github.com/solana-program/token/tree/main/program/src).
+
+## Приклад програми
+
+Щоб показати, як створити нативну програму на Rust із кількома інструкціями,
+розглянемо просту програму-лічильник, яка реалізує дві інструкції:
+
+1. `InitializeCounter`: створює й ініціалізує новий акаунт із початковим
+   значенням.
+2. `IncrementCounter`: збільшує значення, що зберігається в наявному акаунті.
+
+Для простоти програму буде реалізовано в одному файлі `lib.rs`, хоча на
+pрактиці більші програми варто розділяти на кілька файлів.
+
+<AccordionGroup>
+<Accordion title="Повний код програми">
+
+<CodeGroup>
+
+```rs src/lib.rs
+use borsh::{BorshDeserialize, BorshSerialize};
+use solana_program::{
+    account_info::{next_account_info, AccountInfo},
+    entrypoint,
+    entrypoint::ProgramResult,
+    msg,
+    program::invoke,
+    program_error::ProgramError,
+    pubkey::Pubkey,
+    system_instruction,
+    sysvar::{rent::Rent, Sysvar},
+};
+
+// Program entrypoint
+entrypoint!(process_instruction);
+
+// Function to route instructions to the correct handler
+pub fn process_instruction(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    // Unpack instruction data
+    let instruction = CounterInstruction::try_from_slice(instruction_data)
+        .map_err(|_| ProgramError::InvalidInstructionData)?;
+
+    // Match instruction type
+    match instruction {
+        CounterInstruction::InitializeCounter { initial_value } => {
+            process_initialize_counter(program_id, accounts, initial_value)?
+        }
+        CounterInstruction::IncrementCounter => process_increment_counter(program_id, accounts)?,
+    };
+    Ok(())
+}
+
+// Instructions that our program can execute
+#[derive(BorshSerialize, BorshDeserialize, Debug)]
+pub enum CounterInstruction {
+    InitializeCounter { initial_value: u64 }, // variant 0
+    IncrementCounter,                         // variant 1
+}
+
+// Initialize a new counter account
+fn process_initialize_counter(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    initial_value: u64,
+) -> ProgramResult {
+    let accounts_iter = &mut accounts.iter();
+
+    let counter_account = next_account_info(accounts_iter)?;
+    let payer_account = next_account_info(accounts_iter)?;
+    let system_program = next_account_info(accounts_iter)?;
+
+    // Size of our counter account
+    let account_space = 8; // u64 requires 8 bytes
+
+    // Calculate minimum balance for rent exemption
+    let rent = Rent::get()?;
+    let required_lamports = rent.minimum_balance(account_space);
+
+    // Create the counter account
+    invoke(
+        &system_instruction::create_account(
+            payer_account.key,    // Account paying for the new account
+            counter_account.key,  // Account to be created
+            required_lamports,    // Amount of lamports to transfer to the new account
+            account_space as u64, // Size in bytes to allocate for the data field
+            program_id,           // Set program owner to our program
+        ),
+        &[
+            payer_account.clone(),
+            counter_account.clone(),
+            system_program.clone(),
+        ],
+    )?;
+
+    // Create a new CounterAccount struct with the initial value
+    let counter_data = CounterAccount {
+        count: initial_value,
+    };
+
+    // Get a mutable reference to the counter account's data
+    let mut account_data = &mut counter_account.data.borrow_mut()[..];
+
+    // Serialize the CounterAccount struct into the account's data
+    counter_data.serialize(&mut account_data)?;
+
+    msg!("Counter initialized with value: {}", initial_value);
+
+    Ok(())
+}
+
+// Update an existing counter's value
+fn process_increment_counter(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let accounts_iter = &mut accounts.iter();
+    let counter_account = next_account_info(accounts_iter)?;
+
+    // Verify account ownership
+    if counter_account.owner != program_id {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+
+    // Mutable borrow the account data
+    let mut data = counter_account.data.borrow_mut();
+
+    // Deserialize the account data into our CounterAccount struct
+    let mut counter_data: CounterAccount = CounterAccount::try_from_slice(&data)?;
+
+    // Increment the counter value
+    counter_data.count = counter_data
+        .count
+        .checked_add(1)
+        .ok_or(ProgramError::InvalidAccountData)?;
+
+    // Serialize the updated counter data back into the account
+    counter_data.serialize(&mut &mut data[..])?;
+
+    msg!("Counter incremented to: {}", counter_data.count);
+    Ok(())
+}
+
+// Struct representing our counter account's data
+#[derive(BorshSerialize, BorshDeserialize, Debug)]
+pub struct CounterAccount {
+    count: u64,
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use litesvm::LiteSVM;
+    use solana_sdk::{
+        account::ReadableAccount,
+        instruction::{AccountMeta, Instruction},
+        message::Message,
+        signature::{Keypair, Signer},
+        system_program,
+        transaction::Transaction,
+    };
+
+    #[test]
+    fn test_counter_program() {
+        // Create a new LiteSVM instance
+        let mut svm = LiteSVM::new();
+
+        // Create a keypair for the transaction payer
+        let payer = Keypair::new();
+
+        // Airdrop some lamports to the payer
+        svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+
+        // Load our program
+        let program_keypair = Keypair::new();
+        let program_id = program_keypair.pubkey();
+        svm.add_program_from_file(program_id, "target/deploy/counter_program.so")
+            .unwrap();
+
+        // Create a new keypair to use as the address for our counter account
+        let counter_keypair = Keypair::new();
+        let initial_value: u64 = 42;
+
+        // Step 1: Initialize the counter
+        println!("Testing counter initialization...");
+
+        // Use Borsh serialization for the instruction
+        let init_instruction_data =
+            borsh::to_vec(&CounterInstruction::InitializeCounter { initial_value })
+                .expect("Failed to serialize instruction");
+
+        let initialize_instruction = Instruction::new_with_bytes(
+            program_id,
+            &init_instruction_data,
+            vec![
+                AccountMeta::new(counter_keypair.pubkey(), true),
+                AccountMeta::new(payer.pubkey(), true),
+                AccountMeta::new_readonly(system_program::id(), false),
+            ],
+        );
+
+        // Create transaction
+        let message = Message::new(&[initialize_instruction], Some(&payer.pubkey()));
+        let transaction = Transaction::new(&[&payer, &counter_keypair], message, svm.latest_blockhash());
+
+        // Send transaction
+        let result = svm.send_transaction(transaction);
+        assert!(result.is_ok(), "Initialize transaction should succeed");
+
+        let logs = result.unwrap().logs;
+        println!("Transaction logs:\n{:#?}", logs);
+
+        // Check account data
+        let account = svm
+            .get_account(&counter_keypair.pubkey())
+            .expect("Failed to get counter account");
+
+        let counter: CounterAccount = CounterAccount::try_from_slice(account.data())
+            .expect("Failed to deserialize counter data");
+        assert_eq!(counter.count, 42);
+        println!(
+            "Counter initialized successfully with value: {}",
+            counter.count
+        );
+
+        // Step 2: Increment the counter
+        println!("Testing counter increment...");
+
+        // Use Borsh serialization for increment instruction
+        let increment_data = borsh::to_vec(&CounterInstruction::IncrementCounter)
+            .expect("Failed to serialize instruction");
+
+        let increment_instruction = Instruction::new_with_bytes(
+            program_id,
+            &increment_data,
+            vec![AccountMeta::new(counter_keypair.pubkey(), true)],
+        );
+
+        // Create transaction
+        let message = Message::new(&[increment_instruction], Some(&payer.pubkey()));
+        let transaction = Transaction::new(&[&payer, &counter_keypair], message, svm.latest_blockhash());
+
+        // Send transaction
+        let result = svm.send_transaction(transaction);
+        assert!(result.is_ok(), "Increment transaction should succeed");
+
+        let logs = result.unwrap().logs;
+        println!("Transaction logs:\n{:#?}", logs);
+
+        // Check account data
+        let account = svm
+            .get_account(&counter_keypair.pubkey())
+            .expect("Failed to get counter account");
+
+        let counter: CounterAccount = CounterAccount::try_from_slice(account.data())
+            .expect("Failed to deserialize counter data");
+        assert_eq!(counter.count, 43);
+        println!("Counter incremented successfully to: {}", counter.count);
+    }
+}
+```
+
+```rs examples/client.rs
+use counter_program::CounterInstruction;
+use solana_client::rpc_client::RpcClient;
+use solana_sdk::{
+    commitment_config::CommitmentConfig,
+    instruction::{AccountMeta, Instruction},
+    pubkey::Pubkey,
+    signature::{Keypair, Signer},
+    system_program,
+    transaction::Transaction,
+};
+use std::str::FromStr;
+
+#[tokio::main]
+async fn main() {
+    // Replace with your actual program ID from deployment
+    let program_id = Pubkey::from_str("AUia4JuToXDAB4gR2ZXWqJ6kDyCqn7WqunGAgw1KxdKU")
+        .expect("Invalid program ID");
+
+    // Connect to local cluster
+    let rpc_url = String::from("http://localhost:8899");
+    let client = RpcClient::new_with_commitment(rpc_url, CommitmentConfig::confirmed());
+
+    // Generate a new keypair for paying fees
+    let payer = Keypair::new();
+
+    // Request airdrop of 1 SOL for transaction fees
+    println!("Requesting airdrop...");
+    let airdrop_signature = client
+        .request_airdrop(&payer.pubkey(), 1_000_000_000)
+        .expect("Failed to request airdrop");
+
+    // Wait for airdrop confirmation
+    loop {
+        if client
+            .confirm_transaction(&airdrop_signature)
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    println!("Airdrop confirmed");
+
+    println!("\nInitializing counter...");
+    let counter_keypair = Keypair::new();
+    let initial_value = 100u64;
+
+    // Serialize the initialize instruction data
+    let instruction_data = borsh::to_vec(&CounterInstruction::InitializeCounter { initial_value })
+        .expect("Failed to serialize instruction");
+
+    let initialize_instruction = Instruction::new_with_bytes(
+        program_id,
+        &instruction_data,
+        vec![
+            AccountMeta::new(counter_keypair.pubkey(), true),
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new_readonly(system_program::id(), false),
+        ],
+    );
+
+    let mut transaction =
+        Transaction::new_with_payer(&[initialize_instruction], Some(&payer.pubkey()));
+
+    let blockhash = client
+        .get_latest_blockhash()
+        .expect("Failed to get blockhash");
+    transaction.sign(&[&payer, &counter_keypair], blockhash);
+
+    match client.send_and_confirm_transaction(&transaction) {
+        Ok(signature) => {
+            println!("Counter initialized!");
+            println!("Transaction: {}", signature);
+            println!("Counter address: {}", counter_keypair.pubkey());
+        }
+        Err(err) => {
+            eprintln!("Failed to initialize counter: {}", err);
+            return;
+        }
+    }
+
+    println!("\nIncrementing counter...");
+    // Serialize the increment instruction data
+    let increment_data = borsh::to_vec(&CounterInstruction::IncrementCounter)
+        .expect("Failed to serialize instruction");
+
+    let increment_instruction = Instruction::new_with_bytes(
+        program_id,
+        &increment_data,
+        vec![AccountMeta::new(counter_keypair.pubkey(), true)],
+    );
+
+    let mut transaction =
+        Transaction::new_with_payer(&[increment_instruction], Some(&payer.pubkey()));
+
+    transaction.sign(&[&payer, &counter_keypair], blockhash);
+
+    match client.send_and_confirm_transaction(&transaction) {
+        Ok(signature) => {
+            println!("Counter incremented!");
+            println!("Transaction: {}", signature);
+        }
+        Err(err) => {
+            eprintln!("Failed to increment counter: {}", err);
+        }
+    }
+}
+```
+
+```toml Cargo.toml
+[package]
+name = "counter_program"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+borsh = "1.5.7"
+solana-program = "2.2.0"
+
+[dev-dependencies]
+litesvm = "0.6.1"
+solana-client = "2.2.0"
+solana-sdk = "2.2.0"
+tokio = "1.47.1"
+
+[[example]]
+name = "client"
+path = "examples/client.rs"
+```
+
+</CodeGroup>
+
+</Accordion>
+</AccordionGroup>
+
+## Частина 1: написання програми
+
+Почнімо зі створення програми-лічильника. Вона зможе
+ініціалізувати лічильник початковим значенням і збільшувати його.
+
+<Steps codePanel>
+  <Step title="Створіть нову програму">
+    Спершу створімо новий проєкт Rust для нашої програми Solana.
+
+    ```bash Terminal
+    cargo new counter_program --lib
+    cd counter_program
+    ```
+
+    Ви маєте побачити типові файли `src/lib.rs` і `Cargo.toml`.
+
+    <Warning>
+      Змініть у `Cargo.toml` значення поля `edition` на 2021. Інакше під час
+      збірки програми може виникнути помилка.
+    </Warning>
+
+    ```toml Cargo.toml highlight={4} panel
+    [package]
+    name = "counter_program"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    ```
+
+    ```rs lib.rs panel
+    pub fn add(left: u64, right: u64) -> u64 {
+        left + right
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn it_works() {
+            let result = add(2, 2);
+            assert_eq!(result, 4);
+        }
+    }
+    ```
+  </Step>
+
+  <Step title="Додайте залежності">
+    Тепер додамо залежності, потрібні для створення програми Solana. Нам потрібні
+    `solana-program` для основного SDK і `borsh` для серіалізації.
+
+    ```bash Terminal
+    cargo add solana-program@2.2.0
+    cargo add borsh
+    ```
+
+    ```toml Cargo.toml focus={7-10} panel
+    [package]
+    name = "counter_program"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    # Borsh is used for serializing/deserializing
+    borsh = "1.5.7"
+    # The core Solana program SDK
+    solana-program = "2.2.0"
+    ```
+
+    <Info>
+      Використовувати Borsh необов’язково. Проте це поширена
+      бібліотека серіалізації для програм Solana.
+    </Info>
+  </Step>
+
+  <Step title="Налаштуйте crate-type">
+    Програми Solana потрібно компілювати як динамічні бібліотеки. Додайте секцію `[lib]`,
+    щоб налаштувати, як Cargo збирає програму.
+
+    ```toml Cargo.toml
+    [lib]
+    crate-type = ["cdylib", "lib"]
+    ```
+
+    ```toml Cargo.toml focus={6-7} panel
+    [package]
+    name = "counter_program"
+    version = "0.1.0"
+    edition = "2021"
+
+    [lib]
+    crate-type = ["cdylib", "lib"]
+
+    [dependencies]
+    borsh = "1.5.7"
+    solana-program = "2.2.0"
+    ```
+
+    <Warning>
+      Якщо не додати цю конфігурацію, каталог target/deploy не буде
+      створено під час збірки програми.
+    </Warning>
+  </Step>
+
+  <Step title="Налаштуйте точку входу програми">
+    Кожна програма Solana має точку входу (entrypoint) — функцію, яка викликається,
+    коли програму викликають. Почнімо з додавання імпортів, потрібних для
+    програми, і налаштування точки входу.
+
+    Додайте такий код до `lib.rs`:
+
+    ```rs lib.rs
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,
+        program::invoke,
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,
+        sysvar::{rent::Rent, Sysvar},
+    };
+
+    entrypoint!(process_instruction);
+
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        Ok(())
+    }
+    ```
+
+    Макрос
+    [entrypoint](https://github.com/anza-xyz/solana-sdk/blob/449d97c0ed164611dae538e2ee91ca0caaaec515/program-entrypoint/src/lib.rs#L126-L140)
+    виконує десеріалізацію даних `input` у параметри функції
+    `process_instruction`.
+
+    Точка входу `entrypoint` програми Solana має таку сигнатуру функції. Розробники
+    можуть вільно створювати власну реалізацію функції `entrypoint`.
+
+    ```rs
+    #[no_mangle]
+    pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64;
+    ```
+
+    ```rs lib.rs highlight={15} panel
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,
+        program::invoke,
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,
+        sysvar::{rent::Rent, Sysvar},
+    };
+
+    // This macro defines the program's entrypoint
+    entrypoint!(process_instruction);
+
+    // The main function that processes all incoming instructions
+    pub fn process_instruction(
+        program_id: &Pubkey,      // This program's public key
+        accounts: &[AccountInfo],  // Accounts passed to the instruction
+        instruction_data: &[u8],   // Raw instruction data as bytes
+    ) -> ProgramResult {
+        // Program logic will go here
+        Ok(())
+    }
+    ```
+  </Step>
+
+  <Step title="Визначте стан програми">
+    Тепер визначимо структуру даних, яка зберігатиметься в акаунтах-лічильниках.
+    Це дані, що зберігатимуться в полі `data` акаунта.
+
+    Додайте такий код до `lib.rs`:
+
+    ```rs lib.rs
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct CounterAccount {
+        pub count: u64,
+    }
+    ```
+
+    ```rs lib.rs focus={24-30} panel
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,
+        program::invoke,
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,
+        sysvar::{rent::Rent, Sysvar},
+    };
+
+    entrypoint!(process_instruction);
+
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        Ok(())
+    }
+
+    // Define the data structure for our counter account
+    // The derive macros enable automatic serialization/deserialization
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct CounterAccount {
+        // Store the counter value
+        pub count: u64,
+    }
+    ```
+  </Step>
+
+  <Step title="Визначте enum інструкцій">
+    Визначімо інструкції, які може виконувати наша програма. Використаємо enum, де
+    кожен варіант відповідає окремій інструкції.
+
+    Додайте такий код до `lib.rs`:
+
+    ```rs lib.rs
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub enum CounterInstruction {
+        InitializeCounter { initial_value: u64 },
+        IncrementCounter,
+    }
+    ```
+
+    ```rs lib.rs focus={24-31} panel
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,
+        program::invoke,
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,
+        sysvar::{rent::Rent, Sysvar},
+    };
+
+    entrypoint!(process_instruction);
+
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        Ok(())
+    }
+
+    // Define the instructions our program can execute
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub enum CounterInstruction {
+        // Variant 0: Initialize a counter with a starting value
+        InitializeCounter { initial_value: u64 },
+        // Variant 1: Increment an existing counter by 1
+        IncrementCounter,
+    }
+
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct CounterAccount {
+        pub count: u64,
+    }
+    ```
+  </Step>
+
+  <Step title="Реалізуйте десеріалізацію інструкцій">
+    Тепер потрібно десеріалізувати `instruction_data` (сирі байти) в один із варіантів
+    нашого enum `CounterInstruction`. Метод Borsh `try_from_slice` виконує
+    це перетворення автоматично.
+
+    Оновіть функцію `process_instruction`, щоб використовувати десеріалізацію Borsh:
+
+    ```rs lib.rs
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        let instruction = CounterInstruction::try_from_slice(instruction_data)
+            .map_err(|_| ProgramError::InvalidInstructionData)?;
+
+        Ok(())
+    }
+    ```
+
+    ```rs lib.rs focus={16-25,28-35} panel
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,
+        program::invoke,
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,
+        sysvar::{rent::Rent, Sysvar},
+    };
+
+    entrypoint!(process_instruction);
+
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        // Deserialize instruction data using Borsh
+        let instruction = CounterInstruction::try_from_slice(instruction_data)
+            .map_err(|_| ProgramError::InvalidInstructionData)?;
+
+        Ok(())
+    }
+
+    // Instructions are automatically serialized/deserialized by Borsh
+    // The enum variants are numbered 0, 1, etc. in order of declaration
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub enum CounterInstruction {
+        InitializeCounter { initial_value: u64 },  // Variant 0
+        IncrementCounter,                          // Variant 1
+    }
+
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct CounterAccount {
+        pub count: u64,
+    }
+    ```
+  </Step>
+
+  <Step title="Маршрутизуйте інструкції до обробників">
+    Тепер оновімо головну функцію `process_instruction`, щоб вона маршрутизувала інструкції
+    до відповідних функцій-обробників.
+
+    Цей шаблон маршрутизації поширений у програмах Solana. `instruction_data`
+    десеріалізується у варіант enum, що представляє інструкцію, після чого
+    викликається відповідна функція-обробник. Кожен обробник містить
+    реалізацію своєї інструкції.
+
+    Додайте такий код до `lib.rs`, оновивши функцію `process_instruction`
+    і додавши обробники для інструкцій `InitializeCounter` та `IncrementCounter`:
+
+    ```rs lib.rs
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        let instruction = CounterInstruction::try_from_slice(instruction_data)
+            .map_err(|_| ProgramError::InvalidInstructionData)?;
+
+        match instruction {
+            CounterInstruction::InitializeCounter { initial_value } => {
+                process_initialize_counter(program_id, accounts, initial_value)?
+            }
+            CounterInstruction::IncrementCounter => {
+                process_increment_counter(program_id, accounts)?
+            }
+        };
+        Ok(())
+    }
+
+    fn process_initialize_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        initial_value: u64,
+    ) -> ProgramResult {
+        Ok(())
+    }
+
+    fn process_increment_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        Ok(())
+    }
+    ```
+
+    ```rs lib.rs focus={16-55} expandable panel
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,
+        program::invoke,
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,
+        sysvar::{rent::Rent, Sysvar},
+    };
+
+    entrypoint!(process_instruction);
+
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        // Deserialize the instruction using Borsh
+        let instruction = CounterInstruction::try_from_slice(instruction_data)
+            .map_err(|_| ProgramError::InvalidInstructionData)?;
+
+        // Route to the appropriate handler based on the instruction
+        match instruction {
+            CounterInstruction::InitializeCounter { initial_value } => {
+                process_initialize_counter(program_id, accounts, initial_value)?
+            }
+            CounterInstruction::IncrementCounter => {
+                process_increment_counter(program_id, accounts)?
+            }
+        };
+
+        Ok(())
+    }
+
+    // Handler function for initializing a counter
+    fn process_initialize_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        initial_value: u64,
+    ) -> ProgramResult {
+        // Implementation coming next
+        Ok(())
+    }
+
+    // Handler function for incrementing a counter
+    fn process_increment_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        // Implementation coming next
+        Ok(())
+    }
+
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub enum CounterInstruction {
+        InitializeCounter { initial_value: u64 },
+        IncrementCounter,
+    }
+
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct CounterAccount {
+        pub count: u64,
+    }
+    ```
+  </Step>
+
+  <Step title="Реалізуйте обробник ініціалізації">
+    Реалізуймо обробник, який створює й ініціалізує новий акаунт-лічильник.
+    Оскільки створювати акаунти в Solana може лише System Program, ми використаємо Cross
+    Program Invocation (CPI) — по суті, виклик іншої програми з нашої програми.
+
+    Наша програма виконує CPI для виклику інструкції `create_account`
+    програми System Program. Новий акаунт створюється з нашою програмою як власником, що дає
+    нашій програмі змогу записувати в акаунт і ініціалізувати дані.
+
+    Додайте такий код до `lib.rs`, оновивши функцію `process_initialize_counter`:
+
+    ```rs lib.rs
+    fn process_initialize_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        initial_value: u64,
+    ) -> ProgramResult {
+        let accounts_iter = &mut accounts.iter();
+
+        let counter_account = next_account_info(accounts_iter)?;
+        let payer_account = next_account_info(accounts_iter)?;
+        let system_program = next_account_info(accounts_iter)?;
+
+        let account_space = 8;
+
+        let rent = Rent::get()?;
+        let required_lamports = rent.minimum_balance(account_space);
+
+        invoke(
+            &system_instruction::create_account(
+                payer_account.key,
+                counter_account.key,
+                required_lamports,
+                account_space as u64,
+                program_id,
+            ),
+            &[
+                payer_account.clone(),
+                counter_account.clone(),
+                system_program.clone(),
+            ],
+        )?;
+
+        let counter_data = CounterAccount {
+            count: initial_value,
+        };
+
+        let mut account_data = &mut counter_account.data.borrow_mut()[..];
+        counter_data.serialize(&mut account_data)?;
+
+        msg!("Counter initialized with value: {}", initial_value);
+
+        Ok(())
+    }
+    ```
+
+    <Warning>
+      Ця інструкція призначена лише для демонстрації. Вона не містить
+      перевірок безпеки та валідації, які потрібні для продакшн-програм.
+    </Warning>
+
+    ```rs lib.rs focus={36-85} expandable panel
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,                      // For logging messages
+        program::invoke,          // For Cross Program Invocations
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,       // System Program instructions
+        sysvar::{rent::Rent, Sysvar},  // For rent calculations
+    };
+
+    entrypoint!(process_instruction);
+
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        let instruction = CounterInstruction::try_from_slice(instruction_data)
+            .map_err(|_| ProgramError::InvalidInstructionData)?;
+
+        match instruction {
+            CounterInstruction::InitializeCounter { initial_value } => {
+                process_initialize_counter(program_id, accounts, initial_value)?
+            }
+            CounterInstruction::IncrementCounter => {
+                process_increment_counter(program_id, accounts)?
+            }
+        };
+
+        Ok(())
+    }
+
+    fn process_initialize_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        initial_value: u64,
+    ) -> ProgramResult {
+        // Create an iterator over the accounts
+        let accounts_iter = &mut accounts.iter();
+
+        // Extract the required accounts in order
+        let counter_account = next_account_info(accounts_iter)?;  // The new counter account
+        let payer_account = next_account_info(accounts_iter)?;    // Who pays for the account
+        let system_program = next_account_info(accounts_iter)?;   // System Program for CPI
+
+        // Calculate the space needed for our counter data
+        let account_space = 8; // 8 bytes for a u64
+
+        // Get the minimum balance required for rent exemption
+        let rent = Rent::get()?;
+        let required_lamports = rent.minimum_balance(account_space);
+
+        // Create the counter account via CPI to the System Program
+        invoke(
+            &system_instruction::create_account(
+                payer_account.key,    // Account paying for creation
+                counter_account.key,  // New account being created
+                required_lamports,    // Lamports to transfer
+                account_space as u64, // Space to allocate in bytes
+                program_id,          // Program that will own this account (our program)
+            ),
+            &[
+                payer_account.clone(),
+                counter_account.clone(),
+                system_program.clone(),
+            ],
+        )?;
+
+        // Initialize the counter data
+        let counter_data = CounterAccount {
+            count: initial_value,
+        };
+
+        // Serialize and write the data to the account
+        let mut account_data = &mut counter_account.data.borrow_mut()[..];
+        counter_data.serialize(&mut account_data)?;
+
+        msg!("Counter initialized with value: {}", initial_value);
+
+        Ok(())
+    }
+
+    fn process_increment_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        Ok(())
+    }
+
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub enum CounterInstruction {
+        InitializeCounter { initial_value: u64 },
+        IncrementCounter,
+    }
+
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct CounterAccount {
+        pub count: u64,
+    }
+    ```
+  </Step>
+
+  <Step title="Реалізуйте обробник збільшення">
+    Тепер реалізуймо обробник, який збільшує наявний лічильник. Ця
+    інструкція:
+
+    - Зчитує поле `data` акаунта `counter_account`
+    - Десеріалізує його в структуру `CounterAccount`
+    - Збільшує поле `count` на 1
+    - Серіалізує структуру `CounterAccount` назад у поле `data` акаунта
+
+    Додайте такий код до `lib.rs`, оновивши функцію `process_increment_counter`:
+
+    ```rs lib.rs
+    fn process_increment_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        let accounts_iter = &mut accounts.iter();
+
+        let counter_account = next_account_info(accounts_iter)?;
+
+        if counter_account.owner != program_id {
+            return Err(ProgramError::IncorrectProgramId);
+        }
+
+        let mut data = counter_account.data.borrow_mut();
+
+        let mut counter_data: CounterAccount = CounterAccount::try_from_slice(&data)?;
+
+        counter_data.count = counter_data
+            .count
+            .checked_add(1)
+            .ok_or(ProgramError::InvalidAccountData)?;
+
+        counter_data.serialize(&mut &mut data[..])?;
+
+        msg!("Counter incremented to: {}", counter_data.count);
+
+        Ok(())
+    }
+    ```
+
+    <Warning>
+      Ця інструкція призначена лише для демонстрації. Вона не містить
+      перевірок безпеки та валідації, які потрібні для продакшн-програм.
+    </Warning>
+
+    ```rs lib.rs focus={79-111} expandable panel
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,
+        program::invoke,
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,
+        sysvar::{rent::Rent, Sysvar},
+    };
+
+    entrypoint!(process_instruction);
+
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        let instruction = CounterInstruction::try_from_slice(instruction_data)
+            .map_err(|_| ProgramError::InvalidInstructionData)?;
+
+        match instruction {
+            CounterInstruction::InitializeCounter { initial_value } => {
+                process_initialize_counter(program_id, accounts, initial_value)?
+            }
+            CounterInstruction::IncrementCounter => {
+                process_increment_counter(program_id, accounts)?
+            }
+        };
+
+        Ok(())
+    }
+
+    fn process_initialize_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        initial_value: u64,
+    ) -> ProgramResult {
+        let accounts_iter = &mut accounts.iter();
+
+        let counter_account = next_account_info(accounts_iter)?;
+        let payer_account = next_account_info(accounts_iter)?;
+        let system_program = next_account_info(accounts_iter)?;
+
+        let account_space = 8;
+
+        let rent = Rent::get()?;
+        let required_lamports = rent.minimum_balance(account_space);
+
+        invoke(
+            &system_instruction::create_account(
+                payer_account.key,
+                counter_account.key,
+                required_lamports,
+                account_space as u64,
+                program_id,
+            ),
+            &[
+                payer_account.clone(),
+                counter_account.clone(),
+                system_program.clone(),
+            ],
+        )?;
+
+        let counter_data = CounterAccount {
+            count: initial_value,
+        };
+
+        let mut account_data = &mut counter_account.data.borrow_mut()[..];
+        counter_data.serialize(&mut account_data)?;
+
+        msg!("Counter initialized with value: {}", initial_value);
+
+        Ok(())
+    }
+
+    fn process_increment_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        let accounts_iter = &mut accounts.iter();
+
+        // Get the counter account to increment
+        let counter_account = next_account_info(accounts_iter)?;
+
+        // Security check: Verify this program owns the account
+        if counter_account.owner != program_id {
+            return Err(ProgramError::IncorrectProgramId);
+        }
+
+        // Get a mutable reference to the account's data
+        let mut data = counter_account.data.borrow_mut();
+
+        // Deserialize the current counter value
+        let mut counter_data: CounterAccount = CounterAccount::try_from_slice(&data)?;
+
+        // Increment the counter value
+        counter_data.count = counter_data
+            .count
+            .checked_add(1)
+            .ok_or(ProgramError::InvalidAccountData)?;
+
+        // Serialize the updated data back to the account
+        counter_data.serialize(&mut &mut data[..])?;
+
+        msg!("Counter incremented to: {}", counter_data.count);
+
+        Ok(())
+    }
+
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub enum CounterInstruction {
+        InitializeCounter { initial_value: u64 },
+        IncrementCounter,
+    }
+
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct CounterAccount {
+        pub count: u64,
+    }
+    ```
+  </Step>
+
+  <Step title="Готова програма">
+    Ви створили повноцінну програму Solana, яка демонструє
+    базову структуру, спільну для всіх програм Solana:
+
+    - **Точка входу**: визначає, з чого починається виконання програми, і маршрутизує всі вхідні
+      запити до відповідних обробників інструкцій
+    - **Обробка інструкцій**: визначає інструкції та пов’язані з ними функції-обробники
+    - **Керування станом**: визначає структури даних акаунтів і керує їхнім станом
+      в акаунтах, що належать програмі
+    - **Cross-program invocation (CPI)**: викликає System Program для створення нових
+      акаунтів, що належать програмі
+
+    Наступний крок — протестувати програму, щоб переконатися, що все працює правильно.
+
+    ```rs lib.rs expandable panel
+    use borsh::{BorshDeserialize, BorshSerialize};
+    use solana_program::{
+        account_info::{next_account_info, AccountInfo},
+        entrypoint,
+        entrypoint::ProgramResult,
+        msg,
+        program::invoke,
+        program_error::ProgramError,
+        pubkey::Pubkey,
+        system_instruction,
+        sysvar::{rent::Rent, Sysvar},
+    };
+
+    // Program entrypoint - this is where execution starts
+    entrypoint!(process_instruction);
+
+    /// Main instruction processing function
+    /// Routes incoming instructions to appropriate handlers
+    pub fn process_instruction(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        // Parse instruction data
+        let instruction = CounterInstruction::try_from_slice(instruction_data)
+            .map_err(|_| ProgramError::InvalidInstructionData)?;
+
+        // Route to appropriate handler
+        match instruction {
+            CounterInstruction::InitializeCounter { initial_value } => {
+                process_initialize_counter(program_id, accounts, initial_value)?
+            }
+            CounterInstruction::IncrementCounter => {
+                process_increment_counter(program_id, accounts)?
+            }
+        };
+
+        Ok(())
+    }
+
+    /// Instructions supported by the counter program
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub enum CounterInstruction {
+        /// Initialize a new counter with the given value
+        InitializeCounter { initial_value: u64 },
+
+        /// Increment an existing counter by 1
+        IncrementCounter,
+    }
+
+    /// Initialize a new counter account
+    ///
+    /// Accounts expected:
+    /// 1. `[signer, writable]` Counter account to create
+    /// 2. `[signer, writable]` Payer account
+    /// 3. `[]` System Program
+    fn process_initialize_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        initial_value: u64,
+    ) -> ProgramResult {
+        let accounts_iter = &mut accounts.iter();
+
+        let counter_account = next_account_info(accounts_iter)?;
+        let payer_account = next_account_info(accounts_iter)?;
+        let system_program = next_account_info(accounts_iter)?;
+
+        let account_space = 8;
+        let rent = Rent::get()?;
+        let required_lamports = rent.minimum_balance(account_space);
+
+        // Create account via CPI to System Program
+        invoke(
+            &system_instruction::create_account(
+                payer_account.key,
+                counter_account.key,
+                required_lamports,
+                account_space as u64,
+                program_id,
+            ),
+            &[
+                payer_account.clone(),
+                counter_account.clone(),
+                system_program.clone(),
+            ],
+        )?;
+
+        // Initialize counter data
+        let counter_data = CounterAccount {
+            count: initial_value,
+        };
+
+        let mut account_data = &mut counter_account.data.borrow_mut()[..];
+        counter_data.serialize(&mut account_data)?;
+
+        msg!("Counter initialized with value: {}", initial_value);
+
+        Ok(())
+    }
+
+    /// Increment an existing counter
+    ///
+    /// Accounts expected:
+    /// 1. `[writable]` Counter account to increment
+    fn process_increment_counter(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        let accounts_iter = &mut accounts.iter();
+        let counter_account = next_account_info(accounts_iter)?;
+
+        // Verify ownership
+        if counter_account.owner != program_id {
+            return Err(ProgramError::IncorrectProgramId);
+        }
+
+        // Read, update, write
+        let mut data = counter_account.data.borrow_mut();
+        let mut counter_data: CounterAccount = CounterAccount::try_from_slice(&data)?;
+
+        counter_data.count = counter_data
+            .count
+            .checked_add(1)
+            .ok_or(ProgramError::InvalidAccountData)?;
+
+        counter_data.serialize(&mut &mut data[..])?;
+
+        msg!("Counter incremented to: {}", counter_data.count);
+
+        Ok(())
+    }
+
+    /// Counter account data structure
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct CounterAccount {
+        /// Current counter value
+        pub count: u64,
+    }
+    ```
+  </Step>
+</Steps>
+
+## Частина 2: тестування програми
+
+Тепер протестуймо нашу програму-лічильник. Ми скористаємося
+[LiteSVM](https://github.com/LiteSVM/litesvm) — фреймворком для тестування, який дає змогу
+тестувати програми без розгортання в кластері.
+
+<Steps codePanel>
+  <Step title="Додайте залежності для тестування">
+    Спершу додамо залежності, потрібні для тестування. Ми використаємо `litesvm` для
+    тестування та `solana-sdk`.
+
+    ```bash Terminal
+    cargo add litesvm@0.6.1 --dev
+    cargo add solana-sdk@2.2.0 --dev
+    ```
+
+    ```toml Cargo.toml focus={13-15} panel
+    [package]
+    name = "counter_program"
+    version = "0.1.0"
+    edition = "2021"
+
+    [lib]
+    crate-type = ["cdylib", "lib"]
+
+    [dependencies]
+    borsh = "1.5.7"
+    solana-program = "2.2.0"
+
+    [dev-dependencies]
+    litesvm = "0.6.1"
+    solana-sdk = "2.2.0"
+    ```
+  </Step>
+
+  <Step title="Створіть тестовий модуль">
+    Тепер додамо до програми тестовий модуль. Почнемо з базового каркаса
+    та імпортів.
+
+    Додайте такий код до `lib.rs` безпосередньо під кодом програми:
+
+    ```rs lib.rs
+    #[cfg(test)]
+    mod test {
+        use super::*;
+        use litesvm::LiteSVM;
+        use solana_sdk::{
+            account::ReadableAccount,
+            instruction::{AccountMeta, Instruction},
+            message::Message,
+            signature::{Keypair, Signer},
+            system_program,
+            transaction::Transaction,
+        };
+
+        #[test]
+        fn test_counter_program() {
+            // Test implementation will go here
+        }
+    }
+    ```
+
+    ```rs lib.rs focus={3-21} panel
+    // ... (program code above) ...
+
+    // Test module - only compiled when running tests
+    #[cfg(test)]
+    mod test {
+        use super::*;  // Import everything from the parent module
+        use litesvm::LiteSVM;
+        use solana_sdk::{
+            account::ReadableAccount,
+            instruction::{AccountMeta, Instruction},
+            message::Message,
+            signature::{Keypair, Signer},
+            system_program,
+            transaction::Transaction,
+        };
+
+        #[test]
+        fn test_counter_program() {
+            // Test implementation will go here
+        }
+    }
+    ```
+
+    Атрибут `#[cfg(test)]` гарантує, що цей код компілюється лише під час запуску
+    тестів.
+  </Step>
+
+  <Step title="Ініціалізуйте тестове середовище">
+    Налаштуймо тестове середовище з LiteSVM і поповнимо акаунт платника.
+
+    LiteSVM симулює середовище виконання Solana, що дає змогу тестувати нашу
+    програму без розгортання в реальному кластері.
+
+    Додайте такий код до `lib.rs`, оновивши функцію `test_counter_program`:
+
+    ```rs lib.rs
+    let mut svm = LiteSVM::new();
+
+    let payer = Keypair::new();
+
+    svm.airdrop(&payer.pubkey(), 1_000_000_000)
+        .expect("Failed to airdrop");
+    ```
+
+    ```rs lib.rs focus={16-27} panel
+    #[cfg(test)]
+    mod test {
+        use super::*;
+        use litesvm::LiteSVM;
+        use solana_sdk::{
+            account::ReadableAccount,
+            instruction::{AccountMeta, Instruction},
+            message::Message,
+            signature::{Keypair, Signer},
+            system_program,
+            transaction::Transaction,
+        };
+
+        #[test]
+        fn test_counter_program() {
+            // Create a new instance of the Solana VM for testing
+            let mut svm = LiteSVM::new();
+
+            // Create a keypair for the transaction payer
+            let payer = Keypair::new();
+
+            // Fund the payer account with 1 SOL (1 billion lamports)
+            // This is needed to pay for transaction fees and account creation
+            svm.airdrop(&payer.pubkey(), 1_000_000_000)
+                .expect("Failed to airdrop");
+        }
+    }
+    ```
+  </Step>
+
+  <Step title="Завантажте програму">
+    Тепер потрібно зібрати й завантажити нашу програму в тестове середовище. Виконайте
+    команду `cargo build-sbf`, щоб зібрати програму. Вона створить
+    файл `counter_program.so` у каталозі `target/deploy`.
+
+    ```bash Terminal
+    cargo build-sbf --arch v0
+    ```
+
+    <Note>
+      Збирайте під архітектуру SBPF v0 за допомогою `--arch v0`. Solana CLI 4.3 і
+      новіших версій за замовчуванням збирають програми SBPF v3, а LiteSVM 0.6.1 не може їх
+      завантажити: без цього прапорця `add_program_from_file` завершується помилкою
+      `Instruction(InvalidAccountData)`. Старіші версії Solana CLI вже
+      за замовчуванням збирають v0 і приймають цей прапорець.
+    </Note>
+
+    <Warning>
+      Переконайтеся, що в `Cargo.toml` для `edition` встановлено `2021`.
+    </Warning>
+
+    Після збірки можна завантажити програму.
+
+    Оновіть функцію `test_counter_program`, щоб завантажити програму в тестове
+    середовище.
+
+    ```rs lib.rs
+    let program_keypair = Keypair::new();
+    let program_id = program_keypair.pubkey();
+
+    svm.add_program_from_file(
+        program_id,
+        "target/deploy/counter_program.so"
+    ).expect("Failed to load program");
+    ```
+
+    <Warning>
+      Перед запуском тестів потрібно виконати `cargo build-sbf --arch v0`, щоб згенерувати файл
+      `.so`. Тест завантажує скомпільовану програму.
+    </Warning>
+
+    ```rs lib.rs focus={22-32} panel
+    #[cfg(test)]
+    mod test {
+        use super::*;
+        use litesvm::LiteSVM;
+        use solana_sdk::{
+            account::ReadableAccount,
+            instruction::{AccountMeta, Instruction},
+            message::Message,
+            signature::{Keypair, Signer},
+            system_program,
+            transaction::Transaction,
+        };
+
+        #[test]
+        fn test_counter_program() {
+            let mut svm = LiteSVM::new();
+
+            let payer = Keypair::new();
+            svm.airdrop(&payer.pubkey(), 1_000_000_000)
+                .expect("Failed to airdrop");
+
+            // Load our compiled program into the test environment
+            let program_keypair = Keypair::new();
+            let program_id = program_keypair.pubkey();
+
+            // Load the compiled program
+            svm.add_program_from_file(
+                program_id,
+                "target/deploy/counter_program.so"
+            ).expect("Failed to load program");
+        }
+    }
+    ```
+  </Step>
+
+  <Step title="Протестуйте інструкцію ініціалізації">
+    Протестуймо інструкцію ініціалізації, створивши новий акаунт-лічильник із
+    початковим значенням.
+
+    Додайте такий код до `lib.rs`, оновивши функцію `test_counter_program`:
+
+    ```rs lib.rs
+    let counter_keypair = Keypair::new();
+    let initial_value: u64 = 42;
+
+    println!("Testing counter initialization...");
+
+    let init_instruction_data =
+        borsh::to_vec(&CounterInstruction::InitializeCounter { initial_value })
+            .expect("Failed to serialize instruction");
+
+    let initialize_instruction = Instruction::new_with_bytes(
+        program_id,
+        &init_instruction_data,
+        vec![
+            AccountMeta::new(counter_keypair.pubkey(), true),
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new_readonly(system_program::id(), false),
+        ],
+    );
+
+    let message = Message::new(&[initialize_instruction], Some(&payer.pubkey()));
+    let transaction = Transaction::new(
+        &[&payer, &counter_keypair],
+        message,
+        svm.latest_blockhash()
+    );
+
+    let result = svm.send_transaction(transaction);
+    assert!(result.is_ok(), "Initialize transaction should succeed");
+
+    let logs = result.unwrap().logs;
+    println!("Transaction logs:\n{:#?}", logs);
+    ```
+
+    ```rs lib.rs focus={29-66} expandable panel
+    #[cfg(test)]
+    mod test {
+        use super::*;
+        use litesvm::LiteSVM;
+        use solana_sdk::{
+            account::ReadableAccount,
+            instruction::{AccountMeta, Instruction},
+            message::Message,
+            signature::{Keypair, Signer},
+            system_program,
+            transaction::Transaction,
+        };
+
+        #[test]
+        fn test_counter_program() {
+            let mut svm = LiteSVM::new();
+
+            let payer = Keypair::new();
+            svm.airdrop(&payer.pubkey(), 1_000_000_000)
+                .expect("Failed to airdrop");
+
+            let program_keypair = Keypair::new();
+            let program_id = program_keypair.pubkey();
+            svm.add_program_from_file(
+                program_id,
+                "target/deploy/counter_program.so"
+            ).expect("Failed to load program");
+
+            // Step 1: Initialize the counter
+            let counter_keypair = Keypair::new();
+            let initial_value: u64 = 42;
+
+            println!("Testing counter initialization...");
+
+            // Use Borsh serialization for the instruction
+            let init_instruction_data =
+                borsh::to_vec(&CounterInstruction::InitializeCounter { initial_value })
+                    .expect("Failed to serialize instruction");
+
+            // Create the initialization instruction
+            let initialize_instruction = Instruction::new_with_bytes(
+                program_id,
+                &init_instruction_data,
+                vec![
+                    // Account 1: Counter account (signer, writable)
+                    AccountMeta::new(counter_keypair.pubkey(), true),
+                    // Account 2: Payer (signer, writable)
+                    AccountMeta::new(payer.pubkey(), true),
+                    // Account 3: System Program (not signer, not writable)
+                    AccountMeta::new_readonly(system_program::id(), false),
+                ],
+            );
+
+            // Build and send the transaction
+            let message = Message::new(&[initialize_instruction], Some(&payer.pubkey()));
+            let transaction = Transaction::new(
+                &[&payer, &counter_keypair],  // Signers
+                message,
+                svm.latest_blockhash()
+            );
+
+            let result = svm.send_transaction(transaction);
+            assert!(result.is_ok(), "Initialize transaction should succeed");
+
+            let logs = result.unwrap().logs;
+            println!("Transaction logs:\n{:#?}", logs);
+        }
+    }
+    ```
+  </Step>
+
+  <Step title="Перевірте ініціалізацію">
+    Після ініціалізації перевіримо, що акаунт-лічильник створено правильно
+    з очікуваним значенням.
+
+    Додайте такий код до `lib.rs`, оновивши функцію `test_counter_program`:
+
+    ```rs lib.rs
+    let account = svm
+        .get_account(&counter_keypair.pubkey())
+        .expect("Failed to get counter account");
+
+    let counter: CounterAccount = CounterAccount::try_from_slice(account.data())
+        .expect("Failed to deserialize counter data");
+
+    assert_eq!(counter.count, 42);
+    println!("Counter initialized successfully with value: {}", counter.count);
+    ```
+
+    ```rs lib.rs focus={60-72} expandable panel
+    #[cfg(test)]
+    mod test {
+        use super::*;
+        use litesvm::LiteSVM;
+        use solana_sdk::{
+            account::ReadableAccount,
+            instruction::{AccountMeta, Instruction},
+            message::Message,
+            signature::{Keypair, Signer},
+            system_program,
+            transaction::Transaction,
+        };
+
+        #[test]
+        fn test_counter_program() {
+            let mut svm = LiteSVM::new();
+
+            let payer = Keypair::new();
+            svm.airdrop(&payer.pubkey(), 1_000_000_000)
+                .expect("Failed to airdrop");
+
+            let program_keypair = Keypair::new();
+            let program_id = program_keypair.pubkey();
+            svm.add_program_from_file(program_id, "target/deploy/counter_program.so")
+                .unwrap();
+
+            let counter_keypair = Keypair::new();
+            let initial_value: u64 = 42;
+
+            println!("Testing counter initialization...");
+
+            // Use Borsh serialization for the instruction
+            let init_instruction_data =
+                borsh::to_vec(&CounterInstruction::InitializeCounter { initial_value })
+                    .expect("Failed to serialize instruction");
+
+            let initialize_instruction = Instruction::new_with_bytes(
+                program_id,
+                &init_instruction_data,
+                vec![
+                    AccountMeta::new(counter_keypair.pubkey(), true),
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new_readonly(system_program::id(), false),
+                ],
+            );
+
+            let message = Message::new(&[initialize_instruction], Some(&payer.pubkey()));
+            let transaction = Transaction::new(
+                &[&payer, &counter_keypair],
+                message,
+                svm.latest_blockhash()
+            );
+
+            let result = svm.send_transaction(transaction);
+            assert!(result.is_ok(), "Initialize transaction should succeed");
+
+            let logs = result.unwrap().logs;
+            println!("Transaction logs:\n{:#?}", logs);
+
+            // Check account data after initialization
+            let account = svm
+                .get_account(&counter_keypair.pubkey())
+                .expect("Failed to get counter account");
+
+            // Deserialize and verify the counter data
+            let counter: CounterAccount = CounterAccount::try_from_slice(account.data())
+                .expect("Failed to deserialize counter data");
+
+            assert_eq!(counter.count, 42);
+            println!("Counter initialized successfully with value: {}", counter.count);
+        }
+    }
+    ```
+  </Step>
+
+  <Step title="Протестуйте інструкцію збільшення">
+    Тепер протестуймо інструкцію збільшення, щоб переконатися, що вона правильно оновлює
+    значення лічильника.
+
+    Додайте такий код до `lib.rs`, оновивши функцію `test_counter_program`:
+
+    ```rs lib.rs
+    println!("Testing counter increment...");
+
+    let increment_instruction_data =
+        borsh::to_vec(&CounterInstruction::IncrementCounter)
+            .expect("Failed to serialize instruction");
+
+    let increment_instruction = Instruction::new_with_bytes(
+        program_id,
+        &increment_instruction_data,
+        vec![AccountMeta::new(counter_keypair.pubkey(), true)],
+    );
+
+    let message = Message::new(&[increment_instruction], Some(&payer.pubkey()));
+    let transaction = Transaction::new(
+        &[&payer, &counter_keypair],
+        message,
+        svm.latest_blockhash()
+    );
+
+    let result = svm.send_transaction(transaction);
+    assert!(result.is_ok(), "Increment transaction should succeed");
+
+    let logs = result.unwrap().logs;
+    println!("Transaction logs:\n{:#?}", logs);
+    ```
+
+    ```rs lib.rs focus={68-93} expandable panel
+    #[cfg(test)]
+    mod test {
+        use super::*;
+        use litesvm::LiteSVM;
+        use solana_sdk::{
+            account::ReadableAccount,
+            instruction::{AccountMeta, Instruction},
+            message::Message,
+            signature::{Keypair, Signer},
+            system_program,
+            transaction::Transaction,
+        };
+
+        #[test]
+        fn test_counter_program() {
+            let mut svm = LiteSVM::new();
+
+            let payer = Keypair::new();
+            svm.airdrop(&payer.pubkey(), 1_000_000_000)
+                .expect("Failed to airdrop");
+
+            let program_keypair = Keypair::new();
+            let program_id = program_keypair.pubkey();
+            svm.add_program_from_file(program_id, "target/deploy/counter_program.so")
+                .unwrap();
+
+            let counter_keypair = Keypair::new();
+            let initial_value: u64 = 42;
+
+            // Step 1: Initialize the counter
+            println!("Testing counter initialization...");
+
+            // Use Borsh serialization for the instruction
+            let init_instruction_data =
+                borsh::to_vec(&CounterInstruction::InitializeCounter { initial_value })
+                    .expect("Failed to serialize instruction");
+
+            let initialize_instruction = Instruction::new_with_bytes(
+                program_id,
+                &init_instruction_data,
+                vec![
+                    AccountMeta::new(counter_keypair.pubkey(), true),
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new_readonly(system_program::id(), false),
+                ],
+            );
+
+            let message = Message::new(&[initialize_instruction], Some(&payer.pubkey()));
+            let transaction = Transaction::new(
+                &[&payer, &counter_keypair],
+                message,
+                svm.latest_blockhash()
+            );
+
+            let result = svm.send_transaction(transaction);
+            assert!(result.is_ok(), "Initialize transaction should succeed");
+
+            // Check account data
+            let account = svm
+                .get_account(&counter_keypair.pubkey())
+                .expect("Failed to get counter account");
+
+            let counter: CounterAccount = CounterAccount::try_from_slice(account.data())
+                .expect("Failed to deserialize counter data");
+            assert_eq!(counter.count, 42);
+            println!("Counter initialized successfully with value: {}", counter.count);
+
+            // Step 2: Increment the counter
+            println!("Testing counter increment...");
+
+            // Use Borsh serialization for increment instruction
+            let increment_data = borsh::to_vec(&CounterInstruction::IncrementCounter)
+                .expect("Failed to serialize instruction");
+
+            let increment_instruction = Instruction::new_with_bytes(
+                program_id,
+                &increment_data,
+                vec![AccountMeta::new(counter_keypair.pubkey(), true)],
+            );
+
+            // Build and send increment transaction
+            let message = Message::new(&[increment_instruction], Some(&payer.pubkey()));
+            let transaction = Transaction::new(
+                &[&payer, &counter_keypair],
+                message,
+                svm.latest_blockhash()
+            );
+
+            let result = svm.send_transaction(transaction);
+            assert!(result.is_ok(), "Increment transaction should succeed");
+
+            let logs = result.unwrap().logs;
+            println!("Transaction logs:\n{:#?}", logs);
+        }
+    }
+    ```
+  </Step>
+
+  <Step title="Перевірте остаточні результати">
+    Нарешті перевіримо, що збільшення спрацювало правильно, звіривши
+    оновлене значення лічильника.
+
+    Додайте такий код до `lib.rs`, оновивши функцію `test_counter_program`:
+
+    ```rs lib.rs
+    let account = svm
+        .get_account(&counter_keypair.pubkey())
+        .expect("Failed to get counter account");
+
+    let counter: CounterAccount = CounterAccount::try_from_slice(account.data())
+        .expect("Failed to deserialize counter data");
+    assert_eq!(counter.count, 43);
+    println!("Counter incremented successfully to: {}", counter.count);
+    ```
+
+    ```rs lib.rs focus={95-105} expandable panel
+    #[cfg(test)]
+    mod test {
+        use super::*;
+        use litesvm::LiteSVM;
+        use solana_sdk::{
+            account::ReadableAccount,
+            instruction::{AccountMeta, Instruction},
+            message::Message,
+            signature::{Keypair, Signer},
+            system_program,
+            transaction::Transaction,
+        };
+
+        #[test]
+        fn test_counter_program() {
+            let mut svm = LiteSVM::new();
+
+            let payer = Keypair::new();
+            svm.airdrop(&payer.pubkey(), 1_000_000_000)
+                .expect("Failed to airdrop");
+
+            let program_keypair = Keypair::new();
+            let program_id = program_keypair.pubkey();
+            svm.add_program_from_file(program_id, "target/deploy/counter_program.so")
+                .unwrap();
+
+            let counter_keypair = Keypair::new();
+            let initial_value: u64 = 42;
+
+            // Step 1: Initialize the counter
+            println!("Testing counter initialization...");
+
+            // Use Borsh serialization for the instruction
+            let init_instruction_data =
+                borsh::to_vec(&CounterInstruction::InitializeCounter { initial_value })
+                    .expect("Failed to serialize instruction");
+
+            let initialize_instruction = Instruction::new_with_bytes(
+                program_id,
+                &init_instruction_data,
+                vec![
+                    AccountMeta::new(counter_keypair.pubkey(), true),
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new_readonly(system_program::id(), false),
+                ],
+            );
+
+            let message = Message::new(&[initialize_instruction], Some(&payer.pubkey()));
+            let transaction = Transaction::new(
+                &[&payer, &counter_keypair],
+                message,
+                svm.latest_blockhash()
+            );
+
+            let result = svm.send_transaction(transaction);
+            assert!(result.is_ok(), "Initialize transaction should succeed");
+
+            // Check account data
+            let account = svm
+                .get_account(&counter_keypair.pubkey())
+                .expect("Failed to get counter account");
+
+            let counter: CounterAccount = CounterAccount::try_from_slice(account.data())
+                .expect("Failed to deserialize counter data");
+            assert_eq!(counter.count, 42);
+            println!("Counter initialized successfully with value: {}", counter.count);
+
+            // Step 2: Increment the counter
+            println!("Testing counter increment...");
+
+            // Use Borsh serialization for increment instruction
+            let increment_data = borsh::to_vec(&CounterInstruction::IncrementCounter)
+                .expect("Failed to serialize instruction");
+
+            let increment_instruction = Instruction::new_with_bytes(
+                program_id,
+                &increment_data,
+                vec![AccountMeta::new(counter_keypair.pubkey(), true)],
+            );
+
+            // Build and send increment transaction
+            let message = Message::new(&[increment_instruction], Some(&payer.pubkey()));
+            let transaction = Transaction::new(
+                &[&payer, &counter_keypair],
+                message,
+                svm.latest_blockhash()
+            );
+
+            let result = svm.send_transaction(transaction);
+            assert!(result.is_ok(), "Increment transaction should succeed");
+
+            let logs = result.unwrap().logs;
+            println!("Transaction logs:\n{:#?}", logs);
+
+            // Check account data
+            let account = svm
+                .get_account(&counter_keypair.pubkey())
+                .expect("Failed to get counter account");
+
+            let counter: CounterAccount = CounterAccount::try_from_slice(account.data())
+                .expect("Failed to deserialize counter data");
+            assert_eq!(counter.count, 43);
+            println!("Counter incremented successfully to: {}", counter.count);
+        }
+    }
+    ```
+
+    Запустіть тести за допомогою такої команди. Прапорець `--nocapture` виводить
+    результат роботи тесту.
+
+    ```bash Terminal
+    cargo test -- --nocapture
+    ```
+
+    Очікуваний результат:
+
+    ```
+    Testing counter initialization...
+    Counter initialized successfully with value: 42
+    Testing counter increment...
+    Transaction logs:
+    [
+        "Program 3QpyHXhFtYY32iY7foF3EjkVdCDrUppADk9aDwSWn6Sq invoke [1]",
+        "Program log: Counter incremented to: 43",
+        "Program 3QpyHXhFtYY32iY7foF3EjkVdCDrUppADk9aDwSWn6Sq consumed 750 of 200000 compute units",
+        "Program 3QpyHXhFtYY32iY7foF3EjkVdCDrUppADk9aDwSWn6Sq success",
+    ]
+    Counter incremented successfully to: 43
+    ```
+  </Step>
+</Steps>
+
+## Частина 3: виклик програми
+
+Тепер додамо клієнтський скрипт для виклику програми.
+
+<Steps codePanel>
+  <Step title="Створіть приклад клієнта">
+    Створімо клієнт на Rust для взаємодії з нашою розгорнутою програмою.
+
+    ```bash Terminal
+    mkdir examples
+    touch examples/client.rs
+    ```
+
+    Додайте таку конфігурацію до `Cargo.toml`:
+
+    ```toml Cargo.toml
+    [[example]]
+    name = "client"
+    path = "examples/client.rs"
+    ```
+
+    ```toml Cargo.toml focus={16-17,19-21} panel
+    [package]
+    name = "counter_program"
+    version = "0.1.0"
+    edition = "2021"
+
+    [lib]
+    crate-type = ["cdylib", "lib"]
+
+    [dependencies]
+    borsh = "1.5.7"
+    solana-program = "2.2.0"
+
+    [dev-dependencies]
+    litesvm = "0.6.1"
+    solana-sdk = "2.2.0"
+    solana-client = "2.2.0"
+    tokio = "1.47.1"
+
+    [[example]]
+    name = "client"
+    path = "examples/client.rs"
+    ```
+
+    Установіть залежності клієнта:
+
+    ```bash Terminal
+    cargo add solana-client@2.2.0 --dev
+    cargo add tokio --dev
+    ```
+  </Step>
+
+  <Step title="Реалізуйте код клієнта">
+    Тепер реалізуймо клієнт, який викликатиме нашу розгорнуту програму.
+
+    Виконайте таку команду, щоб отримати ID програми з файлу keypair:
+
+    ```bash Terminal
+    solana address -k ./target/deploy/counter_program-keypair.json
+    ```
+
+    Додайте код клієнта до `examples/client.rs` і замініть `program_id` на
+    результат попередньої команди:
+
+    ```rs examples/client.rs highlight={1}
+    let program_id = Pubkey::from_str("BDLLezrtFEXVGYqG3aS7eAC7GVeojJ4JHhKJM6pAFCDH")
+        .expect("Invalid program ID");
+    ```
+
+    ```rs examples/client.rs highlight={16} expandable panel
+    use solana_client::rpc_client::RpcClient;
+    use solana_sdk::{
+        commitment_config::CommitmentConfig,
+        instruction::{AccountMeta, Instruction},
+        pubkey::Pubkey,
+        signature::{Keypair, Signer},
+        system_program,
+        transaction::Transaction,
+    };
+    use std::str::FromStr;
+    use counter_program::CounterInstruction;
+
+    #[tokio::main]
+    async fn main() {
+        // Replace with your actual program ID from deployment
+        let program_id = Pubkey::from_str("BDLLezrtFEXVGYqG3aS7eAC7GVeojJ4JHhKJM6pAFCDH")
+            .expect("Invalid program ID");
+
+        // Connect to local cluster
+        let rpc_url = String::from("http://localhost:8899");
+        let client = RpcClient::new_with_commitment(rpc_url, CommitmentConfig::confirmed());
+
+        // Generate a new keypair for paying fees
+        let payer = Keypair::new();
+
+        // Request airdrop of 1 SOL for transaction fees
+        println!("Requesting airdrop...");
+        let airdrop_signature = client
+            .request_airdrop(&payer.pubkey(), 1_000_000_000)
+            .expect("Failed to request airdrop");
+
+        // Wait for airdrop confirmation
+        loop {
+            if client
+                .confirm_transaction(&airdrop_signature)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        println!("Airdrop confirmed");
+
+        println!("\nInitializing counter...");
+        let counter_keypair = Keypair::new();
+        let initial_value = 100u64;
+
+        // Serialize the initialize instruction data
+        let instruction_data = borsh::to_vec(&CounterInstruction::InitializeCounter { initial_value })
+            .expect("Failed to serialize instruction");
+
+        let initialize_instruction = Instruction::new_with_bytes(
+            program_id,
+            &instruction_data,
+            vec![
+                AccountMeta::new(counter_keypair.pubkey(), true),
+                AccountMeta::new(payer.pubkey(), true),
+                AccountMeta::new_readonly(system_program::id(), false),
+            ],
+        );
+
+        let mut transaction =
+            Transaction::new_with_payer(&[initialize_instruction], Some(&payer.pubkey()));
+
+        let blockhash = client
+            .get_latest_blockhash()
+            .expect("Failed to get blockhash");
+        transaction.sign(&[&payer, &counter_keypair], blockhash);
+
+        match client.send_and_confirm_transaction(&transaction) {
+            Ok(signature) => {
+                println!("Counter initialized!");
+                println!("Transaction: {}", signature);
+                println!("Counter address: {}", counter_keypair.pubkey());
+            }
+            Err(err) => {
+                eprintln!("Failed to initialize counter: {}", err);
+                return;
+            }
+        }
+
+        println!("\nIncrementing counter...");
+        // Serialize the increment instruction data
+        let increment_data = borsh::to_vec(&CounterInstruction::IncrementCounter)
+            .expect("Failed to serialize instruction");
+
+        let increment_instruction = Instruction::new_with_bytes(
+            program_id,
+            &increment_data,
+            vec![AccountMeta::new(counter_keypair.pubkey(), true)],
+        );
+
+        let mut transaction =
+            Transaction::new_with_payer(&[increment_instruction], Some(&payer.pubkey()));
+
+        transaction.sign(&[&payer, &counter_keypair], blockhash);
+
+        match client.send_and_confirm_transaction(&transaction) {
+            Ok(signature) => {
+                println!("Counter incremented!");
+                println!("Transaction: {}", signature);
+            }
+            Err(err) => {
+                eprintln!("Failed to increment counter: {}", err);
+            }
+        }
+    }
+    ```
+  </Step>
+</Steps>
+
+## Частина 4: розгортання програми
+
+Тепер, коли програма та клієнт готові, зберімо, розгорнімо й викличмо
+програму.
+
+<Steps titleSize="h3">
+
+<Step title="Зберіть програму">
+
+Спершу зберімо програму з архітектурою за замовчуванням. У частині 2 її було зібрано
+з `--arch v0` для LiteSVM, але `solana-test-validator` 4.1 і новіших версій
+відхиляє програми SBPF v0, тож перезберіть її перед розгортанням:
+
+```bash Terminal
+cargo build-sbf
+```
+
+<Note>
+  За замовчуванням збірка має SBPF v3 у Solana CLI 4.3 і новіших та v0 у
+  Solana CLI 3.x, чий тестовий validator приймає програми v0. Solana CLI 4.1 і
+  4.2 також збирають v0 за замовчуванням, тож для цих версій натомість виконайте
+  `cargo build-sbf --arch v3`.
+</Note>
+
+Ця команда компілює програму та створює два важливі файли в
+`target/deploy/`:
+
+```txt
+counter_program.so              # The compiled program
+counter_program-keypair.json    # Keypair for the program ID
+```
+
+Переглянути ID програми можна за допомогою такої команди:
+
+```bash Terminal
+solana address -k ./target/deploy/counter_program-keypair.json
+```
+
+Приклад виводу:
+
+```
+HQ5Q2XXqbTKKQsWPtLzMn7rDhM8v9UPYPe7DfSoFQqJF
+```
+
+</Step>
+
+<Step title="Запустіть локальний validator">
+
+Для розробки ми використаємо локальний тестовий validator.
+
+Спершу налаштуйте Solana CLI на використання localhost:
+
+```bash Terminal
+solana config set -ul
+```
+
+Приклад виводу:
+
+```
+Config File: ~/.config/solana/cli/config.yml
+RPC URL: http://localhost:8899
+WebSocket URL: ws://localhost:8900/ (computed)
+Keypair Path: ~/.config/solana/id.json
+Commitment: confirmed
+```
+
+Тепер запустіть тестовий validator в окремому терміналі:
+
+```bash Terminal
+solana-test-validator
+```
+
+</Step>
+
+<Step title="Розгорніть програму">
+
+Коли validator запущено, розгорніть програму в локальному кластері:
+
+```bash Terminal
+solana program deploy ./target/deploy/counter_program.so
+```
+
+Приклад виводу:
+
+```
+Program Id: HQ5Q2XXqbTKKQsWPtLzMn7rDhM8v9UPYPe7DfSoFQqJF
+
+Signature: 5xKdnh3dDFnZXB5UevYYkFBpCVcuqo5SaUPLnryFWY7eQD2CJxaeVDKjQ4ezQVJfkGNqZGYqMZBNqymPKwCQQx5h
+```
+
+Перевірити розгортання можна за допомогою команди `solana program show` з ID
+вашої програми:
+
+```bash Terminal
+solana program show HQ5Q2XXqbTKKQsWPtLzMn7rDhM8v9UPYPe7DfSoFQqJF
+```
+
+Приклад виводу:
+
+```
+Program Id: HQ5Q2XXqbTKKQsWPtLzMn7rDhM8v9UPYPe7DfSoFQqJF
+Owner: BPFLoaderUpgradeab1e11111111111111111111111
+ProgramData Address: 47MVf5tRZ4zWXQMX7ydrkgcFQr8XTk1QBjohwsUzaiuM
+Authority: 4kh6HxYZiAebF8HWLsUWod2EaQQ6iWHpHYCz8UcmFbM1
+Last Deployed In Slot: 16
+Data Length: 82696 (0x14308) bytes
+Balance: 0.57676824 SOL
+```
+
+</Step>
+
+<Step title="Запустіть клієнт">
+
+Поки локальний validator усе ще працює, запустіть клієнт:
+
+```bash Terminal
+cargo run --example client
+```
+
+Очікуваний результат:
+
+```
+Requesting airdrop...
+Airdrop confirmed
+
+Initializing counter...
+Counter initialized!
+Transaction: 2uenChtqNeLC1fitqoVE2LBeygSBTDchMZ4gGqs7AiDvZZVJguLDE5PfxsfkgY7xs6zFWnYsbEtb82dWv9tDT14k
+Counter address: EppPAmwqD42u4SCPWpPT7wmWKdFad5VnM9J4R9Zfofcy
+
+Incrementing counter...
+Counter incremented!
+Transaction: 4qv1Rx6FHu1M3woVgDQ6KtYUaJgBzGcHnhej76ZpaKGCgsTorbcHnPKxoH916UENw7X5ppnQ8PkPnhXxEwrYuUxS
+```
+
+Поки локальний validator працює, ви можете переглянути транзакції в
+[Solana Explorer](https://explorer.solana.com/?cluster=custom) за підписами транзакцій з виводу.
+Зверніть увагу: у Solana Explorer кластер має бути встановлено на
+"Custom RPC URL", який за замовчуванням має значення `http://localhost:8899` — на цій адресі
+працює `solana-test-validator`.
+
+</Step>
+
+</Steps>

@@ -1,0 +1,333 @@
+---
+title: Indeksointi
+description:
+  Tuotantotason transaktioseuranta suuren volyymin maksujärjestelmille
+---
+
+RPC-metodit, kuten `getSignaturesForAddress` ja `getTransaction`, toimivat
+vähäisen volyymin varmennukseen, mutta tuotantotason maksujärjestelmät
+tarvitsevat vankemman infrastruktuurin. Tämä opas käsittelee keskeiset työkalut
+ja toimintamallit reaaliaikaiseen transaktiovirtaan, historiatietojen käyttöön
+ja instruction-tason jäsennykseen.
+
+## Miksi indeksointi on tärkeää
+
+Tavallisella RPC:llä on rajoituksia, kun maksuja käsitellään suuressa mittakaavassa:
+
+- **Käyttörajat:** Julkisilla ja jopa maksullisilla RPC-päätepisteillä on kyselyrajoituksia
+- **Ei pysyvyyttä:** RPC antaa vain nykytilan, ei historiallista analytiikkaa
+- **Pollauksen kuormitus:** `getSignaturesForAddress`-kutsun toistaminen on
+  tehotonta
+- **Karkea tarkkuus:** Saldot ennen ja jälkeen eivät paljasta yksittäisiä siirtoja
+  monimutkaisten transaktioiden sisällä
+
+Indeksointiratkaisut ratkaisevat nämä ongelmat keräämällä lohkoketjun dataa
+lähteellä ja tarjoamalla sen tarkoitukseen rakennettujen rajapintojen kautta.
+
+## Raaka vs. jäsennelty transaktiodata
+
+Ennen indeksointitavan valintaa kannattaa ymmärtää, mitä Solana-transaktiot
+sisältävät. Raaka transaktiodata käyttää tiivistä binäärikoodausta: tileihin
+viitataan indeksien avulla, ja instruction data näkyy läpinäkymättöminä
+Base58-koodattuina tavuina:
+
+```typescript
+// Raw: Requires manual decoding
+{ "programIdIndex": 6, "accounts": [2, 3, 4], "data": "3DfbZhE3qCnV" }
+
+// Parsed: Ready for business logic
+{
+  "type": "TRANSFER",
+  "tokenTransfers": [{
+    "fromUserAccount": "8PLd...9Nt8w3",
+    "toUserAccount": "7GLg...k487Ma",
+    "tokenAmount": 100.50,
+    "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"  // USDC
+  }]
+}
+```
+
+**Jäsennys on välttämätöntä** maksujärjestelmille – tarvitset desimaalikorjatut
+määrät, selvitetyt lompakko-osoitteet ja eriteltyt memo-kentät.
+
+## Yellowstone gRPC
+
+Geyser on Solanan liitännäisrajapinta, jolla tili- ja transaktiodataa
+suoratoistetaan reaaliajassa suoraan validator-solmuista. Pollaamisen sijaan
+tilaat virran, joka työntää päivitykset heti niiden käsittelyn jälkeen, ja
+saavutat **alle 100 ms:n viiveen** verrattuna WebSocket-tilausten noin
+200–400 ms:iin.
+[Yellowstone gRPC](https://github.com/rpcpool/yellowstone-grpc) on yksi
+yleisimmin käytetyistä Geyser-liitännäisrajapinnan toteutuksista. Yellowstone on
+reaaliaikainen suoratoistoratkaisu seuraaville:
+
+- Tilipäivitykset
+- Transaktiot
+- Entryt
+- Lohkoilmoitukset
+- Slot-ilmoitukset
+
+Yellowstonen käyttöön tarvitset gRPC-päätepisteen RPC-palveluntarjoajalta.
+Vaihtoehtoja ovat esimerkiksi:
+
+- [Triton](https://docs.triton.one/project-yellowstone/dragons-mouth-grpc-subscriptions)
+- [Helius](https://www.helius.dev/docs/grpc)
+- [QuickNode](https://marketplace.quicknode.com/add-on/yellowstone-grpc-geyser-plugin)
+- [Alchemy](https://www.alchemy.com/docs/reference/yellowstone-grpc-overview)
+- [Carbium](https://carbium.sh/docs/stream)
+
+<CodeGroup>
+
+```rust Rust
+use std::collections::HashMap;
+
+use futures::{SinkExt, StreamExt};
+use yellowstone_grpc_client::GeyserGrpcClient;
+use yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof;
+use yellowstone_grpc_proto::prelude::*;
+
+let mut client = GeyserGrpcClient::build_from_shared("https://grpc-endpoint:10000")?
+    .x_token(Some("YOUR_TOKEN".to_string()))?
+    .connect()
+    .await?;
+
+let (mut tx, mut rx) = client.subscribe().await?;
+
+let mut filter = HashMap::new();
+filter.insert("payments".to_string(), SubscribeRequestFilterTransactions {
+    account_include: vec!["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".to_string()],
+    vote: Some(false),
+    failed: Some(false),
+    ..Default::default()
+});
+
+tx.send(SubscribeRequest {
+    transactions: filter,
+    commitment: Some(CommitmentLevel::Confirmed as i32),
+    ..Default::default()
+}).await?;
+
+while let Some(msg) = rx.next().await {
+    if let Some(UpdateOneof::Transaction(tx)) = msg?.update_oneof {
+        // Raw protobuf data - requires parsing
+        println!("Transaction: {:?}", tx.transaction);
+    }
+}
+```
+
+```typescript TypeScript
+import Client, { CommitmentLevel } from "@triton-one/yellowstone-grpc";
+import { getBase58Decoder } from "@solana/kit";
+
+const client = new Client("https://grpc-endpoint:10000", "YOUR_TOKEN", undefined);
+await client.connect();
+const stream = await client.subscribe();
+
+stream.write({
+  transactions: {
+    payments: {
+      accountInclude: ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
+      vote: false,
+      failed: false
+    }
+  },
+  commitment: CommitmentLevel.CONFIRMED
+});
+
+stream.on("data", (update) => {
+  if (update.transaction) {
+    // Raw protobuf data - the signature arrives as 64 raw bytes
+    const signature = update.transaction.transaction?.signature;
+    if (signature) {
+      console.log("Transaction:", getBase58Decoder().decode(signature));
+    }
+  }
+});
+```
+
+</CodeGroup>
+
+Rust-esimerkki käyttää kirjastoja `yellowstone-grpc-client` 17 ja
+`yellowstone-grpc-proto` 14 sekä `futures` ja `tokio`; TypeScript-esimerkki
+käyttää kirjastoa `@triton-one/yellowstone-grpc` 10.
+
+<Note>
+  Yellowstone palauttaa raakaa Protocol Buffer -dataa, ei JSONia. Binäärimuotoinen
+  instruction data täytyy purkaa ohjelmien IDL-kuvausten tai jäsennyskirjastojen
+  avulla. Tutustutaan muutamaan vaihtoehtoon Yellowstone-datan jäsentämiseksi.
+</Note>
+
+**Resurssit:**
+
+- [Yellowstone gRPC -repositorio](https://github.com/rpcpool/yellowstone-grpc)
+- [Tritonin suoratoistodokumentaatio](https://docs.triton.one/chains/solana/streaming)
+
+### Carbon
+
+[Carbon](https://github.com/sevenlabs-hq/carbon) on Rust-kehys
+tuotantotason indeksoijien rakentamiseen Yellowstone gRPC:n päälle. Sen
+putkiarkkitehtuuri yhdistää datalähteet dekoodereihin ja mukautettuihin
+prosessoreihin:
+
+```rust
+use carbon_core::pipeline::Pipeline;
+
+Pipeline::builder()
+    .datasource(yellowstone_grpc_source)
+    .instruction(TokenProgramDecoder, PaymentProcessor)
+    .metrics(Arc::new(PrometheusMetrics::new()))
+    .build()?
+    .run()
+    .await?;
+```
+
+Carbon sisältää **yli 40 valmista dekooderia** suosituille ohjelmille.
+Maksujärjestelmissä Token Program -dekooderi hoitaa kaikki siirtovariantit,
+kun taas oma prosessorisi toteuttaa liiketoimintalogiikan. Tämä prosessori
+käyttää kirjastoja `carbon-core` ja `carbon-token-program-decoder` 2.0:
+
+```rust
+use carbon_core::{
+    error::CarbonResult, instruction::InstructionProcessorInputType, processor::Processor,
+};
+use carbon_token_program_decoder::instructions::TokenProgramInstruction;
+
+impl Processor<InstructionProcessorInputType<'_, TokenProgramInstruction>> for PaymentProcessor {
+    async fn process(
+        &mut self,
+        input: &InstructionProcessorInputType<'_, TokenProgramInstruction>,
+    ) -> CarbonResult<()> {
+        // The decoder has already matched each account to its role
+        let (destination, amount) = match input.decoded_instruction {
+            TokenProgramInstruction::Transfer { data, accounts, .. } => {
+                (accounts.destination, data.amount)
+            }
+            TokenProgramInstruction::TransferChecked { data, accounts, .. } => {
+                (accounts.destination, data.amount)
+            }
+            _ => return Ok(()),
+        };
+
+        // `destination` is a token account, so watch your token accounts
+        if self.watched_token_accounts.contains(&destination) {
+            let signature = input.metadata.transaction_metadata.signature;
+            notify_payment(signature, destination, amount).await;
+        }
+        Ok(())
+    }
+}
+```
+
+**Resurssit:**
+
+- [Carbon GitHubissa](https://github.com/sevenlabs-hq/carbon)
+- [Yellowstone ja Carbon: Jäsennä Solana-ohjelmien dataa reaaliajassa](https://www.quicknode.com/guides/solana-development/tooling/geyser/yellowstone-carbon)
+
+### Vixen
+
+[Yellowstone Vixen](https://github.com/rpcpool/yellowstone-vixen) on
+avoimen lähdekoodin Rust-kehys, joka muuntaa raakoja Yellowstone-tapahtumia
+jäsennellyksi, tyypitetyksi dataksi. Se käyttää **Parser + Handler**
+-arkkitehtuuria:
+
+- **Parserit** deserialisoivat raakoja Solana-tapahtumia tyypitetyiksi rakenteiksi
+- **Handlerit** suorittavat liiketoimintalogiikkasi jäsennellylle datalle
+- **Pipelinet** yhdistävät parserit handlereihin määritettävissä virroissa
+
+Nämä koodinpätkät käyttävät Vixen 0.7:ää. Se ei käänny uusimpien
+Yellowstone-kirjastojen kanssa, joten kiinnitä `yellowstone-grpc-client` ja
+`yellowstone-grpc-proto` niihin versioihin, joiden kanssa se julkaistiin:
+
+```toml Cargo.toml
+[dependencies]
+yellowstone-vixen = "0.7"
+yellowstone-vixen-spl-token-parser = "0.7"
+yellowstone-vixen-yellowstone-grpc-source = "0.7"
+yellowstone-grpc-client = "=13.2.1"
+yellowstone-grpc-proto = "=12.5.0"
+```
+
+`config` on `VixenConfig`, jonka luet TOML-tiedostosta, joka sisältää gRPC-päätepisteesi
+ja tokenin:
+
+```rust
+use yellowstone_vixen::{Pipeline, Runtime};
+use yellowstone_vixen_spl_token_parser::AccountParser;
+use yellowstone_vixen_yellowstone_grpc_source::YellowstoneGrpcSource;
+
+// Build a pipeline that parses Token Program accounts. run() starts its own
+// Tokio runtime, so call it from a synchronous main (or use run_async().await).
+Runtime::<YellowstoneGrpcSource>::builder()
+    .account(Pipeline::new(AccountParser, [payment_handler]))
+    .build(config)
+    .run();
+```
+
+Vixen sisältää sisäänrakennetut parserit **SPL Tokenille** ja **Token-2022:lle**,
+ja tukee parserien generointia mistä tahansa Solanan IDL-kuvauksesta.
+Maksuseurantaa varten token-parseri antaa tyypitetyn pääsyn siirtoihin,
+mintteihin ja tilojen tiloihin:
+
+```rust
+use std::collections::HashSet;
+
+use yellowstone_vixen::{vixen_core::AccountUpdate, Handler, HandlerResult};
+use yellowstone_vixen_spl_token_parser::{account::Account, Pubkey, TokenProgramState};
+
+// Pipelines require handlers to implement Debug
+#[derive(Debug)]
+pub struct PaymentHandler {
+    watched_wallets: HashSet<Pubkey>,
+}
+
+impl Handler<TokenProgramState, AccountUpdate> for PaymentHandler {
+    async fn handle(&self, state: &TokenProgramState, _raw: &AccountUpdate) -> HandlerResult<()> {
+        if let Some(Account::TokenAccount(account)) = &state.account {
+            if self.watched_wallets.contains(&account.owner) {
+                process_balance_change(account).await;
+            }
+        }
+        Ok(())
+    }
+}
+```
+
+**Resurssit:**
+
+- [Yellowstone Vixen GitHubissa](https://github.com/rpcpool/yellowstone-vixen)
+- [Vixen Streams](https://blog.triton.one/introducing-vixen-streams-real-time-parsed-solana-program-streaming/) -
+  Tritonin Vixenin päälle rakentama isännöity palvelu
+
+## Firehose ja Substreams
+
+Firehose on toinen lähestymistapa samaan ongelmaan: se ottaa lohkot ketjusta ja
+tallentaa ne tasatiedostomuodossa sen sijaan, että suoratoistaisi niitä
+validator-liitännäisestä. Tämän ansiosta sama putki palvelee sekä
+reaaliaikaista että historiallista lukua, joten maksujärjestelmä voi täyttää
+historiaa ja seurata uusia lohkoja yhdellä integraatiolla sen sijaan, että
+yhdistäisi gRPC-virran ja eräkohtaiset RPC-kyselyt.
+
+[Substreams](https://docs.substreams.dev/) toimii Firehosen päällä. Kirjoitat
+moduuleja Rustilla, paketoit ne ja ajat ne rinnakkain lohkovirtaa vasten.
+Tulosteen voi kirjoittaa PostgreSQLään tai ClickHouseen, suoratoistaa
+kuluttajalle tai käyttää subgraphin datalähteenä. Maksujen kannalta tässä
+sijaitsee instruction-tason jäsennys: moduuli dekoodaa SPL-siirrot tai
+DEX-vaihdot kerran, ja jokainen kuluttaja lukee dekoodatun tuloksen sen sijaan,
+että jäsentäisi raakaa instruction dataa uudelleen.
+
+Substreams tukee Solanan mainnetiä ja devnetiä. Isännöityjä päätepisteitä
+tarjoavat [Pinax](https://app.pinax.network/docs/substreams), joka ylläpitää
+Firehose- ja Substreams-projekteja StreamingFastin rinnalla, sekä
+[StreamingFast](https://substreams.dev/).
+
+## Aloittaminen
+
+Useat RPC-palveluntarjoajat tarjoavat isännöityä indeksointi-infrastruktuuria.
+Ajantasaisen luettelon palveluntarjoajista, jotka tarjoavat webhookeja,
+parannettuja rajapintoja ja gRPC-suoratoistoa, löydät osoitteesta
+[solana.com/rpc](https://solana.com/rpc).
+
+Firehose- ja Substreams-polulla käytä yllä kohdassa
+[Firehose ja Substreams](#firehose-and-substreams) lueteltuja isännöityjä päätepisteitä. Nämä ovat
+suoratoistodatapalveluita eivätkä RPC-palveluntarjoajia, joten ne eivät kuulu
+solana.com/rpc-luetteloon.

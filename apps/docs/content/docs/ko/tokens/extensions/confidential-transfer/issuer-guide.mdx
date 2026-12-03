@@ -1,0 +1,373 @@
+---
+title: Confidential Balances 발행자 가이드
+sidebarTitle: "Confidential Balances 발행자 가이드"
+description:
+  승인 정책, 감사자, 수수료, 기밀 민트 및 소각을 포함해 Confidential Balances를 사용하는 토큰을 발행하고 운영하는 방법을 알아보세요.
+---
+
+이 가이드는 Confidential Balances를 사용하는 Token-2022 민트를 생성하고 운영하는 팀, 즉 **발행자**를 위한 문서입니다. 민트 생성 시 내려야 하는 결정과 민트 수명 주기 동안 수행하는 작업을 다룹니다. 홀더 측 흐름(예치, 적용, 전송, 출금)은 단계별 페이지를, 제품에서 이러한 토큰을 지원하는 방법은 [통합 가이드](/developers/docs/tokens/extensions/confidential-transfer/integration-guide)를 참고하세요.
+
+Confidential Balances는 전송 금액과 계정 잔액을 암호화된 상태로 유지하면서 계정 주소, 민트, 소유자는 공개 상태로 둡니다. 이 확장 기능은 온체인 증명 검증에 ZK ElGamal Proof Program을 사용하므로, 해당 프로그램이 활성화된 클러스터에서 민트를 사용할 수 있습니다.
+
+## 생성 시 내려야 하는 결정
+
+Confidential Balances 확장 기능은 민트가 초기화되기 전에 초기화해야 하며 나중에 추가할 수 없습니다. 생성 시 다음을 결정합니다:
+
+- **승인 정책(Approve policy)**: 계정이 Confidential Balances를 허가 없이 직접 활성화할 수 있는지(`auto`), 아니면 민트의 Confidential Balances 권한자의 승인을 받아야 하는지(`manual`)를 정합니다.
+- **감사자(Auditor)**: 글로벌 감사자 ElGamal 공개 키를 설정하여, 지정된 주체가 해당 민트의 모든 전송 금액을 복호화할 수 있도록 할지 여부입니다. 선택 사항이며 나중에 변경할 수 있습니다.
+- **선택적 부가 확장 기능**: 기밀 전송 수수료(전송 수수료 확장 기능과 함께 사용)와 기밀 민트/소각이 있으며, 둘 다 아래에서 다룹니다. 이들 역시 생성 시 초기화해야 합니다.
+
+## 기밀 민트 생성
+
+CLI는 `--enable-confidential-transfers auto` 또는 `manual`로 승인 정책을 설정합니다. `auto`는 모든 홀더가 자신의 계정을 직접 구성할 수 있게 하고, `manual`은 Confidential Balances 권한자(기본값은 민트 권한자)의 승인을 받아야 하도록 제한합니다. 클라이언트 경로에서는 `ConfidentialTransferMint` 파라미터(권한자, 자동 승인 플래그, 선택적 감사자 키)를 통해 동일한 설정을 지정합니다. 승인 정책과 감사자는 나중에 변경할 수 있으며([감사자 구성](#configure-an-auditor) 참고), 생성 시 고정되는 것은 확장 기능의 존재 여부뿐입니다.
+
+<CodeGroup>
+
+```bash create-confidential-mint.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --enable-confidential-transfers auto
+```
+
+```rust create-confidential-mint.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+let extensions = vec![ExtensionInitializationParams::ConfidentialTransferMint {
+    authority: Some(authority.pubkey().into()),
+    auto_approve_new_accounts: true, // false for a manual approve policy
+    auditor_elgamal_pubkey: None,    // Some(pubkey) to set a global auditor
+}];
+
+token
+    .create_mint(&mint_authority, freeze_authority.as_ref(), extensions, &[&mint_keypair])
+    .await?;
+```
+
+```ts create-confidential-mint.ts
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  getMintSize,
+  getInitializeConfidentialTransferMintInstruction,
+  getInitializeMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Size the mint account to include the Confidential Balances extension.
+const space = BigInt(
+  getMintSize([
+    extension("ConfidentialTransferMint", {
+      authority: authority.address,
+      autoApproveNewAccounts: true, // false for a manual approve policy
+      auditorElgamalPubkey: null // an ElGamal pubkey Address to set an auditor
+    })
+  ])
+);
+const rent = await rpc.getMinimumBalanceForRentExemption(space).send();
+
+// Create the account, initialize the extension, then initialize the mint, in one
+// transaction. The extension instruction must come before InitializeMint.
+const instructions = [
+  getCreateAccountInstruction({
+    payer,
+    newAccount: mint, // mint keypair signer
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  }),
+  getInitializeConfidentialTransferMintInstruction({
+    mint: mint.address,
+    authority: authority.address,
+    autoApproveNewAccounts: true,
+    auditorElgamalPubkey: null
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address,
+    decimals,
+    mintAuthority: mintAuthority.address,
+    freezeAuthority: null
+  })
+];
+// Sign with the payer and mint keypair, then send.
+```
+
+</CodeGroup>
+
+## 감사자 구성
+
+글로벌 감사자는 민트에 저장되는 ElGamal 공개 키입니다. 이 키를 설정하면 모든 기밀 전송이 금액을 이 키로도 추가로 암호화하므로, 대응하는 비밀 키를 가진 주체는 해당 민트의 모든 전송 금액을 복호화할 수 있습니다. 이것이 Confidential Balances가 감사 및 규정 준수 요건과 호환되는 방식입니다. 일반 대중에게는 아무것도 보이지 않고, 감사자에게는 모든 것이 보입니다.
+
+Confidential Balances 권한자는 언제든지 감사자를 설정, 교체 또는 해제할 수 있습니다. 같은 작업으로 승인 정책도 업데이트됩니다. CLI에서 감사자 키는 ElGamal 공개 키의 base64 인코딩 값이며, 제거하려면 `--auditor-pubkey none`을, 정책을 변경하려면 `--approve-policy auto|manual`을 전달하세요.
+
+교체는 이후 전송에만 영향을 줍니다. 이미 온체인에 있는 트랜잭션의 금액은 실행 당시 활성화되어 있던 감사자 키로 암호화된 상태로 유지되므로, 과거 활동을 복호화해야 한다면 이전 감사자 키를 보관하세요.
+
+<CodeGroup>
+
+```bash update-confidential-settings.sh
+spl-token update-confidential-transfer-settings <MINT_PUBKEY> --auditor-pubkey <AUDITOR_ELGAMAL_PUBKEY>
+```
+
+```rust update-confidential-settings.rs
+token
+    .confidential_transfer_update_mint(
+        &authority,
+        true,                         // auto_approve_new_account
+        Some(auditor_elgamal_pubkey), // None to clear the auditor
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts update-confidential-settings.ts
+import { getUpdateConfidentialTransferMintInstruction } from "@solana-program/token-2022";
+
+const ix = getUpdateConfidentialTransferMintInstruction({
+  mint,
+  authority, // Confidential Balances authority (signer)
+  autoApproveNewAccounts: true,
+  auditorElgamalPubkey // an ElGamal pubkey Address, or null to clear
+});
+```
+
+</CodeGroup>
+
+<Warning>
+  감사자 비밀 키는 해당 민트의 모든 전송 금액을 복호화할 수 있습니다. 서명 키와 동일한 수준으로 엄격하게 보관하고 교체 계획을 세우세요. 감사자를 `None`으로 설정하면 계정 소유자 본인을 제외한 모든 사람에게 금액 가시성이 비활성화됩니다.
+</Warning>
+
+## 계정 승인 (manual 정책)
+
+manual 승인 정책에서는 Confidential Balances용으로 구성된 계정이 Confidential Balances 권한자의 승인을 받기 전까지 기밀 거래를 할 수 없습니다. 이를 통해 발행자는 허용 목록(allowlist)에 등록되었거나 KYC를 마친 참여자만 허용하는 관문을 둘 수 있습니다. spl-token-cli 5.7 이상에는 Confidential Balances 권한자가 서명하는 `approve-confidential-transfer-account` 명령이 있습니다(`--confidential-transfer-authority`를 전달하지 않으면 CLI keypair가 서명합니다). 이전 버전의 CLI에는 승인 명령이 없으므로 클라이언트를 통해 승인하세요.
+
+<CodeGroup>
+
+```bash approve-account.sh
+# Requires spl-token-cli 5.7 or later.
+spl-token approve-confidential-transfer-account --address <TOKEN_ACCOUNT_ADDRESS>
+```
+
+```rust approve-account.rs
+token
+    .confidential_transfer_approve_account(
+        &token_account,
+        &authority,
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts approve-account.ts
+import { getApproveConfidentialTransferAccountInstruction } from "@solana-program/token-2022";
+
+const ix = getApproveConfidentialTransferAccountInstruction({
+  token, // the token account to approve
+  mint,
+  authority // Confidential Balances authority (signer)
+});
+```
+
+</CodeGroup>
+
+## 기밀 전송 수수료
+
+민트가 [전송 수수료](/developers/docs/tokens/extensions/transfer-fees)를 부과하고 전송이 기밀로 이루어진다면, 수수료도 기밀로 보류(withheld)되어야 합니다. `ConfidentialTransferFeeConfig` 확장 기능이 이를 처리하며, 민트 생성 시 전송 수수료 및 Confidential Balances 확장 기능과 함께 초기화됩니다.
+
+보류된 수수료는 수신 계정에 암호화된 상태로 누적되고, 민트로 수거(harvest)된 뒤 보류 수수료 인출 권한자가 인출합니다. 모든 수수료 금액은 전 과정에서 암호화된 상태로 유지됩니다. CLI에서는 `create-token`이 수수료 설정을 구성하며, spl-token-cli 5.7 이상에서는 기밀 수수료의 수거와 인출도 가능하고 이전 버전에서는 불가능합니다. 보류 수수료 인출 권한자의 ElGamal 비밀 키는 보류된 수수료 금액을 복호화할 수 있으며, 공개된 수수료 파라미터와 결합하면 전송 금액에 대한 정보가 드러날 수 있으므로 이 키는 민감한 정보로 취급하세요.
+
+### 수수료 설정 초기화
+
+민트 생성 시 `ConfidentialTransferMint` 및 전송 수수료 설정과 함께 이를 포함하세요. CLI에서는 전송 수수료와 `--enable-confidential-transfers`를 함께 전달하면 `create-token`이 `ConfidentialTransferFeeConfig`를 추가하고, CLI keypair에서 보류 수수료 인출용 ElGamal 키를 파생합니다.
+
+<CodeGroup>
+
+```bash init-confidential-fee.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-fee-basis-points 100 --transfer-fee-maximum-fee 50 \
+  --enable-confidential-transfers auto
+```
+
+```rust init-confidential-fee.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+ExtensionInitializationParams::ConfidentialTransferFeeConfig {
+    authority: Some(authority.pubkey().into()),
+    withdraw_withheld_authority_elgamal_pubkey: withdraw_withheld_elgamal_pubkey,
+};
+```
+
+```ts init-confidential-fee.ts
+import { getInitializeConfidentialTransferFeeInstruction } from "@solana-program/token-2022";
+
+const ix = getInitializeConfidentialTransferFeeInstruction({
+  mint,
+  authority, // authority allowed to change the withdraw withheld ElGamal key
+  withdrawWithheldAuthorityElGamalPubkey // ElGamal pubkey Address
+});
+```
+
+</CodeGroup>
+
+### 보류 수수료 수거 및 인출
+
+수거(harvest)는 계정에 암호화되어 보류된 수수료를 민트로 옮기는 것이고, 인출(withdraw)은 이를 민트에서 지정한 계정으로 옮기는 것입니다. 두 개의 권한자가 관여하며, 둘 다 민트 권한자와 다를 수 있습니다:
+
+- **기밀 전송 수수료 권한자**(`ConfidentialTransferFeeConfig`에 설정된 `authority`)는 수거를 활성화하거나 비활성화합니다.
+- **보류 수수료 인출 권한자**(전송 수수료 확장 기능의 `TransferFeeConfig`에 지정됨)는 수거된 수수료를 민트에서 인출합니다.
+
+인출에는 동등성(equality) 증명과 범위(range) 증명이 필요하며, 인라인으로 제공하거나 컨텍스트 상태 계정에 검증해 둘 수 있습니다.
+
+CLI에서 전송 수수료가 있는 민트의 기밀 전송에는 `--expected-fee <AMOUNT>`가 필요합니다. 이를 생략하면 CLI는 일반 기밀 `Transfer`를 전송하며, 프로그램은 이를 `InvalidInstructionData`로 거부합니다.
+
+<CodeGroup>
+
+```bash harvest-withdraw-fees.sh
+# Requires spl-token-cli 5.7 or later.
+
+# Confidential transfer fee authority: allow (or stop) harvesting to the mint.
+spl-token enable-confidential-fee-harvesting <MINT_ADDRESS>
+
+# Permissionless: move withheld fees from accounts into the mint.
+spl-token harvest-withheld-confidential-tokens <MINT_ADDRESS> <TOKEN_ACCOUNT_ADDRESS>
+
+# Withdraw withheld authority: move the harvested fees into a token account
+# configured for Confidential Balances (--owner signs for that account if it
+# isn't the CLI keypair).
+spl-token withdraw-withheld-tokens <RECIPIENT_TOKEN_ACCOUNT> --include-mint --confidential
+```
+
+```rust harvest-withdraw-fees.rs
+// Permissionless: move withheld fees from accounts into the mint.
+token
+    .confidential_transfer_harvest_withheld_tokens_to_mint(&[&source_account])
+    .await?;
+
+// Withdraw withheld fees from the mint (requires the withdraw withheld authority).
+token
+    .confidential_transfer_withdraw_withheld_tokens_from_mint(
+        &destination_account,
+        &withdraw_withheld_authority,
+        None, // proof context state account, supplied inline if None
+        None, // withheld tokens info, fetched if None
+        &withdraw_withheld_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        &new_decryptable_available_balance,
+        &[&withdraw_withheld_authority_keypair],
+    )
+    .await?;
+```
+
+```ts harvest-withdraw-fees.ts
+import {
+  getEnableHarvestToMintInstruction,
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction
+} from "@solana-program/token-2022";
+
+// Allow accounts to harvest their withheld fees to the mint, signed by the
+// confidential transfer fee authority.
+const enableIx = getEnableHarvestToMintInstruction({ mint, authority });
+
+// Permissionless: move withheld fees from accounts into the mint.
+const harvestIx =
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction({
+    mint,
+    sources: [sourceAccount]
+  });
+```
+
+</CodeGroup>
+
+JS 클라이언트에서 수거된 수수료를 민트에서 인출하려면(`getWithdrawWithheldTokensFromMintForConfidentialTransferFeeInstruction`) 컨텍스트 상태 계정에 검증된 동등성 증명과 범위 증명이 추가로 필요하므로, 기밀 전송과 동일한 증명 계정 패턴을 따릅니다.
+
+## 기밀 민트 및 소각
+
+`ConfidentialMintBurn` 확장 기능을 사용하면 민트 권한자가 기밀 잔액에 직접 공급량을 발행하고 소각할 수 있으며, 총 공급량은 암호화된 상태로 유지됩니다. 이 확장 기능이 있는 민트는 토큰이 항상 기밀 상태로만 존재하므로 공개 예치 및 인출 경로를 비활성화합니다. 전체 모델은 [프로토콜 문서](https://www.solana-program.com/docs/confidential-balances)를 참고하세요.
+
+<Info>
+  기밀 민트/소각은 Rust `spl-token-client` 또는 spl-token-cli 5.7 이상에서 가장 쉽게 사용할 수 있으며, 필요한 증명을 생성하고 트랜잭션 순서를 대신 처리해 줍니다. `@solana-program/token-2022` JS 클라이언트는 저수준 인스트럭션 빌더(`getConfidentialMintInstruction`, `getConfidentialBurnInstruction` 등)를 제공하지만 증명을 생성하는 고수준 헬퍼는 없으므로, 아래 예제는 CLI와 Rust만 다룹니다.
+</Info>
+
+민트 생성 시 확장 기능을 초기화한 뒤, 시간이 지남에 따라 발행, 소각하고 공급량을 조정(reconcile)합니다. 발행은 암호화된 금액을 수신자의 기밀 잔액에 발행하고, 소각은 암호화된 금액을 대기 중인 소각(pending burn)으로 이동시키며 이는 나중에 공급량에 반영됩니다. 둘 다 기밀 전송과 마찬가지로 증명을 생성합니다.
+
+<CodeGroup>
+
+```bash confidential-mint-burn.sh
+# Requires spl-token-cli 5.7 or later. The CLI derives the supply encryption
+# keys from the CLI keypair, so create the mint, mint, and apply the pending
+# burn with the same keypair (here it is also the holder).
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --enable-confidential-transfers auto --enable-confidential-mint-burn
+
+# The holder configures an account, as for any confidential mint.
+spl-token create-account <MINT_ADDRESS>
+spl-token configure-confidential-transfer-account <MINT_ADDRESS>
+
+# Mint into the account's pending balance, then apply it.
+spl-token mint <MINT_ADDRESS> 100
+spl-token apply-pending-balance <MINT_ADDRESS>
+
+# Burn from the available balance into the mint's pending burn, then fold the
+# pending burn into the confidential supply.
+spl-token burn <TOKEN_ACCOUNT_ADDRESS> 10
+spl-token apply-pending-burn <MINT_ADDRESS>
+```
+
+```rust confidential-mint-burn.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+// 1. Initialize at creation (alongside ConfidentialTransferMint).
+ExtensionInitializationParams::ConfidentialMintBurn {
+    supply_elgamal_pubkey, // encrypts the confidential supply
+    decryptable_supply,    // AES ciphertext of the initial supply (zero)
+};
+
+// 2. Mint an encrypted amount into a recipient's confidential balance.
+token
+    .confidential_transfer_mint(
+        &mint_authority,
+        &destination_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        mint_amount,
+        &supply_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &supply_aes_key,
+        None, // supply account info, fetched if None
+        &[&mint_authority_keypair],
+    )
+    .await?;
+
+// 3. Burn an encrypted amount from a holder's confidential balance into the
+//    mint's pending burn. Generates proofs like a confidential transfer.
+token
+    .confidential_transfer_burn(
+        &owner,
+        &source_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        burn_amount,
+        &source_elgamal_keypair,
+        &supply_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &source_aes_key,
+        None, // burn account info, fetched if None
+        &[&owner_keypair],
+    )
+    .await?;
+
+// 4. Fold the accumulated pending burn into the confidential supply.
+token
+    .confidential_transfer_apply_pending_burn(&mint_authority, &[&mint_authority_keypair])
+    .await?;
+```
+
+</CodeGroup>
+
+공급량 암호화 키는 `confidential_transfer_rotate_supply_elgamal_pubkey`로 교체하고(먼저 대기 중인 소각이 0이어야 함), 읽을 수 있는 공급량 암호문은 `confidential_transfer_update_decrypt_supply`로 갱신합니다.
+
+## 운영 및 규정 준수 고려 사항
+
+- **감사자 키 보관.** 감사자를 설정하면 감사자 비밀 키는 가치가 매우 높은 복호화 키가 됩니다. 신중하게 보관하고 교체하며, 조직 내 누가(또는 어떤 규제 기관이) 이를 보유할지 결정하세요.
+- **규정 준수 방침.** 주소는 공개 상태로 유지되므로 주소 스크리닝과 거래 상대방 그래프 분석은 계속 작동합니다. 금액 기반 모니터링은 감사자 키 또는 계정 소유자의 선택적 공개에 의존합니다. 출시 전에 접근 방식을 결정하세요.
+- **홀더 온보딩.** 기밀 계정을 구성하려면 소유자의 서명이 필요합니다. 사용자를 위해 계정을 원활하게 프로비저닝하려면 ElGamal 키를 한 번 등록하게 하고 [통합 가이드](/developers/docs/tokens/extensions/confidential-transfer/integration-guide#creating-and-configuring-accounts)에 설명된 레지스트리 경로를 사용하세요.
+- **트랜잭션 수.** 현재 기밀 전송은 증명이 레거시 트랜잭션 크기 제한을 초과하기 때문에 서로 의존하는 여러 트랜잭션에 걸쳐 이루어집니다. 트랜잭션 v1 형식은 이 제한을 높여 단일 온체인 트랜잭션을 허용합니다.

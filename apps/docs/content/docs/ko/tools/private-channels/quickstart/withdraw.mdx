@@ -1,0 +1,207 @@
+---
+title: 자금 출금
+description:
+  Private Channels 인스턴스에서 Solana 지갑으로 토큰 출금하기
+---
+
+<Info>
+  이 페이지는 solana-private-channels 커밋 `c9e2240`의 Sparse Merkle Tree 설계를 설명합니다.
+  이 커밋은 devnet에 배포된 프로그램의 소스입니다([설치](/developers/docs/tools/private-channels/quickstart/installation) 참조).
+  커밋 `46a8e24`(2026-09-09) 이후 업스트림 `main`은 대신 온체인
+  출금 비트맵을 사용하며, `main`에서 생성된 클라이언트에는
+  SMT 매개변수나 `ResetSmtRoot`가 포함되어 있지 않습니다.
+</Info>
+
+## 개요
+
+Private Channels에서의 출금은 두 단계로 진행됩니다. 먼저 사용자가
+Withdraw 프로그램의 `WithdrawFunds`를 호출하여 채널 내 토큰 잔액을 소각합니다. 그다음 운영자가
+Escrow 프로그램(이 안내에서는 devnet)의 `ReleaseFunds`를 유효한 Sparse Merkle Tree 비포함 증명(exclusion proof)과 함께
+호출하여 자금을 해제합니다. SMT 증명은 각 출금 nonce가 한 번만 사용될 수 있도록 보장하여
+이중 지불을 방지합니다.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## 1단계: 채널에서 출금 시작하기
+
+Withdraw 프로그램의 `WithdrawFunds`를 호출하여 채널 내 잔액을 소각합니다.
+`tokenAccount` PDA를 자동으로 도출하며 프로덕션 환경에서 권장되는 형식인
+`Async` 변형을 사용하세요:
+
+<Note>
+  `userSigner`는 `@solana/kit-plugin-wallet`의 지갑 서명자와 같은
+  `TransactionSendingSigner`여야 합니다. 일반 `KeyPairSigner`를 사용하면
+  `assertIsTransactionMessageWithSingleSendingSigner`가 `No
+  TransactionSendingSigner was identified` 오류를 발생시키고 아무것도 전송되지 않습니다. keypair
+  스크립트의 경우 마지막 두 호출을 `signTransactionMessageWithSigners`와
+  `sendAndConfirmTransactionFactory`로 대체하거나 `client.sendTransaction([...])`을 사용하세요.
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- Withdraw 프로그램 ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- 이 트랜잭션은 공용 Solana RPC가 아닌 게이트웨이(`http://localhost:8899`)로
+  제출하세요
+- `destination`을 지정하면 해제된 자금이 서명자의 지갑이 아닌 해당 지갑으로
+  전송됩니다
+
+## 진행 과정 안내
+
+`WithdrawFunds`를 호출한 후에는 추가 작업이 필요하지 않습니다. 운영자
+서비스가 정산을 자동으로 처리합니다:
+
+1. `indexer-private-channel`은 1초마다 채널에서 소각 이벤트를 폴링하며,
+   사용자의 소각이 감지되면 대기 중인 출금 기록을 작성합니다
+2. `operator-private-channel`은 1초마다 데이터베이스에서 대기 중인
+   기록을 폴링하고, 필요한 SMT 비포함 증명과 함께 Solana devnet의 Escrow 프로그램에
+   `ReleaseFunds`를 제출합니다. 재시도하기 전에 400ms 간격으로 최대
+   5회까지 devnet 확인 여부를 폴링합니다
+
+일반적인 상황에서는 보통 몇 초 이내에 devnet 지갑에 자금이 표시됩니다.
+
+## 운영자의 정산 방식(참고)
+
+채널 내 소각이 끝나면, 프로비저닝된 운영자가 유효한 SMT 비포함 증명과 함께 Escrow 프로그램의
+`ReleaseFunds`를 호출해야 합니다. 운영자는 출금 nonce가 이전에 사용되지 않았음을 증명하지 않고서는
+자금을 해제할 수 없습니다. 이 단계는
+`operator-private-channel`이 자동으로 처리하므로 직접 호출할 필요가 없습니다.
+
+운영자가 제공하는 항목:
+
+- `amount`: 소각된 금액과 일치해야 합니다
+- `user`: devnet의 수신자 지갑
+- `new_withdrawal_root`: 이번 출금 이후 업데이트된 SMT 루트
+- `transaction_nonce`: 이 리프의 고유 nonce
+- `sibling_proofs`: 512바이트(트리 증명을 위한 32바이트 형제 해시 16개)
+
+## 확인
+
+운영자 호출이 확인되면 devnet 토큰 잔액을 확인하세요:
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+또는 RPC를 통해 확인할 수도 있습니다:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## 퀵스타트를 완료했습니다
+
+devnet에서 Private Channels의 전체 주기를 실행했습니다. SPL 토큰을 에스크로에 예치하고,
+게이트웨이를 통해 오프체인 전송을 수행했으며, 자금을
+devnet 지갑으로 다시 출금했습니다.
+
+<Columns cols={2}>
+  <Card
+    title="채널 수명 주기"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    참여자와 입금부터 출금까지의 전체 흐름을 자세히 알아보세요.
+  </Card>
+  <Card
+    title="인증 및 역할"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    통합에 JWT 인증을 추가하세요.
+  </Card>
+  <Card
+    title="Release Funds 레퍼런스"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    운영자 도구를 위한 ReleaseFunds 명령어 전체 레퍼런스입니다.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    출금 증명이 이중 지불을 방지하는 방식을 알아보세요.
+  </Card>
+</Columns>

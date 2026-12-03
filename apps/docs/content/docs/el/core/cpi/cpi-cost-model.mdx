@@ -1,0 +1,180 @@
+---
+title: Μοντέλο κόστους CPI και συγχρονισμός δεδομένων
+sidebarTitle: "Μοντέλο κόστους CPI και συγχρονισμός δεδομένων"
+description:
+  Κόστος υπολογισμού CPI, συγχρονισμός δεδομένων λογαριασμών μεταξύ καλούντος και καλούμενου, μηχανισμός υπογραφής PDA και δεδομένα επιστροφής στο Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **Περίληψη**
+
+  Κάθε CPI κοστίζει βασικά 946 CUs συν το κόστος σειριοποίησης. Τα δεδομένα
+  των λογαριασμών συγχρονίζονται πριν και μετά την εκτέλεση του καλούμενου.
+  Η υπογραφή PDA χρησιμοποιεί το program ID του καλούντος. Τα δεδομένα
+  επιστροφής περιορίζονται στα 1.024 bytes.
+</Info>
+
+## Μοντέλο κόστους CPI
+
+Το κόστος των CPI αφαιρείται από τον ίδιο προϋπολογισμό υπολογισμού της συναλλαγής (κοινός μετρητής). Ο
+πλήρης τύπος κόστους για κάθε κλήση `invoke` / `invoke_signed`:
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### Ανάλυση κόστους
+
+| Συνιστώσα κόστους                         | Τύπος                                                                                                                                       | Πηγή                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Κλήση (σταθερό)                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CUs (1.000 πριν από το SIMD-0339) | Χρεώνεται κατά την [είσοδο στο CPI](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)                                                                                                                                                                                       |
+| Σειριοποίηση instruction data         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250. Χρεώνεται στη [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).                                                |
+| Σειριοποίηση account meta (SIMD-0339) | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | Κάθε `AccountMeta` είναι 34 bytes (32 pubkey + 1 is_signer + 1 is_writable). Χρεώνεται στη [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567).                                                                                                |
+| Μετάφραση account info (SIMD-0339)   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80 bytes (32 key + 32 owner + 8 lamports + 8 data_len). Χρεώνεται στη [translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981). |
+| Δεδομένα ανά λογαριασμό                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | Χρεώνεται ανά λογαριασμό στη [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374) και για [εκτελέσιμους λογαριασμούς](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060).                               |
+| Εκτέλεση καλούμενου                       | Όσες CUs καταναλώσει το πρόγραμμα του καλούμενου                                                                                                      | Αφαιρούνται από τον κοινό μετρητή κατά την εκτέλεση του καλούμενου.                                                                                                                                                                                                                                          |
+
+### Παράδειγμα υπολογισμού κόστους
+
+Ένα CPI με 100 bytes instruction data, 5 account metas και 5 account infos (το καθένα
+με 1.000 bytes δεδομένων):
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## Συγχρονισμός δεδομένων λογαριασμών
+
+Η κατάσταση των λογαριασμών συγχρονίζεται μεταξύ καλούντος και καλούμενου σε δύο σημεία κατά τη
+διάρκεια ενός CPI. Έτσι διασφαλίζεται ότι και οι δύο πλευρές βλέπουν συνεπή εικόνα των δεδομένων των λογαριασμών.
+
+### Συγχρονισμός πριν από το CPI (από τον καλούντα στο καλούμενο)
+
+Πριν εκτελεστεί το καλούμενο, η
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+αντιγράφει τις τροποποιήσεις του καλούντος που βρίσκονται σε εξέλιξη στην εικόνα του λογαριασμού του καλούμενου:
+
+| Πεδίο        | Κατεύθυνση        | Πότε                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | Καλούν -> Καλούμενο | Αν η τιμή διαφέρει από την τρέχουσα εικόνα του καλούμενου                                                                |
+| Μήκος δεδομένων  | Καλούν -> Καλούμενο | Αν το καλούν έχει αλλάξει το μέγεθος του λογαριασμού. Δεν πρέπει να υπερβαίνει το `original_data_len + MAX_PERMITTED_DATA_INCREASE` (10 KiB). |
+| Περιεχόμενο δεδομένων | Καλούν -> Καλούμενο | Αν τα δεδομένα του λογαριασμού είναι τροποποιήσιμα (το `can_data_be_changed` επιτυγχάνει)                                                 |
+| Ιδιοκτήτης        | Καλούν -> Καλούμενο | Ορίζεται τελευταίο, ώστε οι αλλαγές δεδομένων/lamports να επιτρέπονται υπό τον παλιό ιδιοκτήτη                                                |
+
+### Συγχρονισμός μετά το CPI (από το καλούμενο στον καλούντα)
+
+Αφού επιστρέψει το καλούμενο, η
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+αντιγράφει τις τροποποιήσεις του καλούμενου πίσω στην εικόνα του καλούντος. Εκτελείται μόνο για
+λογαριασμούς που έχουν επισημανθεί ως εγγράψιμοι:
+
+| Πεδίο        | Κατεύθυνση        | Πότε                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | Καλούμενο -> Καλούν | Αντιγράφονται πάντα πίσω                                                                                                                                                                                                                       |
+| Ιδιοκτήτης        | Καλούμενο -> Καλούν | Αντιγράφεται πάντα πίσω                                                                                                                                                                                                                       |
+| Μήκος δεδομένων  | Καλούμενο -> Καλούν | Αν έχει αλλάξει. Ενημερώνονται ο δείκτης του τμήματος δεδομένων της VM και το πεδίο σειριοποιημένου μήκους. Αν ο λογαριασμός έχει συρρικνωθεί, η μνήμη που ελευθερώθηκε μηδενίζεται. Αν το νέο μήκος υπερβαίνει το `original_data_len + MAX_PERMITTED_DATA_INCREASE`, επιστρέφεται `InvalidRealloc`. |
+| Περιεχόμενο δεδομένων | Καλούμενο -> Καλούν | Αντιγράφεται από το buffer δεδομένων του καλούμενου στην περιοχή σειριοποιημένων δεδομένων του καλούντος                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  Το runtime συγχρονίζει τα bytes του λογαριασμού πίσω στο πρόγραμμά σας. Δεν
+  ενημερώνει μια δομή (struct) που έχετε αποσειριοποιήσει πριν από το CPI. Κώδικας που διαβάζει ένα υπόλοιπο,
+  καλεί το Token Program και στη συνέχεια χρησιμοποιεί την παλιά τιμή δουλεύει με παλαιωμένα δεδομένα, και
+  η εγγραφή αυτής της δομής πίσω μπορεί να αντικαταστήσει τις αλλαγές του καλούμενου.
+
+  Μετά το CPI, αποσειριοποιήστε ξανά (native Rust, Pinocchio) ή καλέστε
+  `ctx.accounts.vault.reload()?` (Anchor) πριν διαβάσετε ή γράψετε στον
+  λογαριασμό. Για να μάθετε τι μετακίνησε πραγματικά μια μεταφορά token, συγκρίνετε τα
+  υπόλοιπα πριν και μετά το CPI.
+</Security>
+
+### Όρια realloc
+
+Το μέγεθος των δεδομένων ενός λογαριασμού μπορεί να αλλάξει κατά το CPI έως
+[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17)
+= 10.240 bytes (10 KiB) πέρα από το μήκος των δεδομένων του λογαριασμού στην αρχή της
+τρέχουσας εντολής ανώτατου επιπέδου. Το όριο αυτό επιβάλλεται τόσο στην
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)
+(πριν από το CPI) όσο και στην
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)
+(μετά το CPI). Η υπέρβασή του επιστρέφει `InvalidRealloc`.
+
+## Υπογραφή PDA
+
+Όταν καλείται η `invoke_signed`, το runtime παράγει τις διευθύνσεις PDA από τα
+παρεχόμενα seeds και το program ID του καλούντος. Αυτό συμβαίνει στη
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661):
+
+1. Ο πίνακας των signer seeds επικυρώνεται: το πολύ
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16) σύνολα signer seeds.
+2. Κάθε σύνολο seeds επικυρώνεται: το πολύ
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16) seeds ανά σύνολο, με κάθε seed να έχει το πολύ
+   [`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)
+   (32) bytes.
+3. Η [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   καλείται με τα seeds και το **program ID του καλούντος** (όχι του καλούμενου).
+4. Αν τα seeds δεν παράγουν έγκυρο PDA (δηλαδή το σημείο που προκύπτει βρίσκεται πάνω στην
+   καμπύλη ed25519), το CPI αποτυγχάνει με
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+5. Τα pubkeys των PDA που παράγονται συλλέγονται και μεταβιβάζονται στη
+   `prepare_next_instruction` ως έγκυροι signers. Κατά τον έλεγχο προνομίων, αν ένας
+   λογαριασμός του καλούμενου έχει επισημανθεί ως signer και το pubkey του ταιριάζει με ένα από αυτά τα
+   παραγόμενα PDA, ο έλεγχος του signer επιτυγχάνει.
+
+<Note>
+  Το PDA παράγεται με το program ID του **καλούντος**, όχι του καλούμενου. Αυτό
+  σημαίνει ότι μόνο το πρόγραμμα που κατέχει το PDA (αυτό του οποίου το ID χρησιμοποιήθηκε για την παραγωγή
+  του) μπορεί να υπογράψει εκ μέρους του. Ένα πρόγραμμα δεν μπορεί να υπογράψει για PDA που έχουν παραχθεί από άλλα
+  προγράμματα.
+</Note>
+
+## Δεδομένα επιστροφής
+
+Τα προγράμματα μπορούν να στέλνουν δεδομένα πίσω στους καλούντες μέσω του μηχανισμού δεδομένων επιστροφής. Ο
+μηχανισμός αυτός χρησιμοποιεί δύο syscalls:
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439):
+  Ορίζει έως
+  [`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)
+  (1.024) bytes δεδομένων επιστροφής για την τρέχουσα εντολή. Το κόστος είναι
+  `data_len / cpi_bytes_per_unit + syscall_base_cost` CUs.
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440):
+  Διαβάζει τα δεδομένα επιστροφής που όρισε η εντολή που εκτελέστηκε πιο πρόσφατα. Επιστρέφει
+  τα δεδομένα μαζί με το program ID που τα όρισε. Το κόστος είναι
+  `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` CUs (32 bytes για
+  το program ID).
+
+Τα δεδομένα επιστροφής αποθηκεύονται ανά συναλλαγή και αντικαθίστανται από κάθε εντολή
+που καλεί τη `sol_set_return_data`. Στην αρχή κάθε κλήσης προγράμματος, το
+runtime
+[επαναφέρει τα δεδομένα επιστροφής](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)
+σε κενά. Αφού επιστρέψει ένα CPI, ο καλών μπορεί να διαβάσει τα δεδομένα επιστροφής που όρισε τελευταίο το
+καλούμενο (ή οποιοδήποτε πρόγραμμα κάλεσε το καλούμενο).
+
+<Note>
+  Τα δεδομένα επιστροφής περιορίζονται στα 1.024 bytes. Μόνο το **τελευταίο** πρόγραμμα που καλεί
+  τη `sol_set_return_data` στην αλυσίδα κλήσεων καθορίζει τι βλέπει ο καλών. Αν
+  ένα καλούμενο κάνει περαιτέρω CPI που ορίζουν δεδομένα επιστροφής, τα δικά του δεδομένα επιστροφής
+  αντικαθίστανται.
+</Note>

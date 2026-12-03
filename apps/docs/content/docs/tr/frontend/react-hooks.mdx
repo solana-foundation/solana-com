@@ -1,0 +1,235 @@
+---
+title: React
+description:
+  "@solana/react ve cüzdan eklentisi hook'larıyla React uygulamanız genelinde bir Kit istemcisini paylaşın."
+---
+
+`@solana/react`, bir Kit istemcisini tek bir provider aracılığıyla bileşen ağacınıza sunar; hook'lar da RPC verilerini, abonelikleri ve cüzdan durumunu bu istemciden okur. Tarayıcı cüzdanı hook'ları `@solana/kit-plugin-wallet/react` içinde bulunur ve aynı provider'ı okur; ayrı bir cüzdan provider'ı yoktur.
+
+## Kurulum
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+`@solana/kit-plugin-wallet` 0.23, React 19.3.1 veya daha yenisini gerektirir; bu nedenle komut React'i de günceller. Aksi halde eski bir React sürümüyle oluşturulmuş bir proje `ERESOLVE` hatasıyla başarısız olur. `@solana-program/system`, [İşlem gönderme](#send-a-transaction) bölümünde kullanılan transfer talimatını sağlar.
+
+## İstemciyi oluşturma
+
+İstemciyi React ağacının dışında, modül kapsamında yalnızca bir kez oluşturun. Tarayıcıda `walletSigner`, bağlı cüzdanı hem ücreti ödeyen hem de kimlik olarak kullanır.
+
+```tsx client.ts
+import { createClient } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { walletSigner } from "@solana/kit-plugin-wallet";
+
+export const client = createClient()
+  .use(walletSigner({ chain: "solana:devnet" }))
+  .use(solanaRpc({ rpcUrl: "https://api.devnet.solana.com" }));
+
+export type AppClient = Awaited<typeof client>;
+```
+
+`walletSigner`, `client.wallet` değerini (Wallet Standard keşfi ve bağlantısı) ekler; `solanaRpc` ise `client.rpc` ile birlikte `client.sendTransaction` yardımcısını ekler. İstemci tipini `Awaited<>` ile sarmalayarak dışa aktarın; böylece daha sonra eşzamansız çözümlenen bir eklenti eklerseniz tip doğru kalır. Ardından bu `AppClient` tipini her `useClient` çağrısına geçirin.
+
+## Ağacınızı bir kez sarmalayın
+
+`ClientProvider` istemciyi sunar. Veri hook'ları (`useRequest`, `useSubscription`, `useTrackedData`) istemciyi `useClient` aracılığıyla okur. Aşağıdaki cüzdan hook'ları ise aynı istemcinin ilk argüman olarak açıkça geçirilmesini gerektirir.
+
+```tsx providers.tsx
+"use client";
+
+import { ClientProvider } from "@solana/react";
+import { client } from "./client";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <ClientProvider client={client}>{children}</ClientProvider>;
+}
+```
+
+## Cüzdan hook'ları
+
+Cüzdan hook'ları, bir cüzdan eklentisinin (ör. `walletSigner`) kurulu olduğu bir istemci gerektirir. İstemciyi `useClient<AppClient>()` ile alın ve her hook'a ilk argüman olarak geçirin; bu, bağlam aramalarına güvenmek yerine uygulamayı uçtan uca tam tipli tutar.
+
+- `useWallets(client)` — istemcinin zinciri için keşfedilen Wallet Standard cüzdanları.
+- `useWalletStatus(client)` —
+  `"pending" | "disconnected" | "connecting" | "connected" | "disconnecting" | "reconnecting"`.
+- `useConnectedWallet(client)` — `{ account, signer, wallet }` veya `null`.
+  Salt okunur cüzdanlarda `signer` değeri `null` olur.
+- `useConnect(client)` / `useDisconnect(client)` — bir `ActionResult` döndürür.
+  Bunun `dispatch` (ve `dispatchAsync`) işlevi eylemi çalıştırır; `isRunning`,
+  `status`, `data`, `error` ve `reset` ise sonucunu izler.
+
+```tsx
+"use client";
+
+import {
+  useConnect,
+  useConnectedWallet,
+  useDisconnect,
+  useWallets,
+  useWalletStatus
+} from "@solana/kit-plugin-wallet/react";
+import { useClient } from "@solana/react";
+import type { AppClient } from "./client";
+
+function WalletPanel() {
+  const client = useClient<AppClient>();
+  const status = useWalletStatus(client);
+  const wallets = useWallets(client);
+  const connected = useConnectedWallet(client);
+  const connect = useConnect(client);
+  const disconnect = useDisconnect(client);
+
+  if (status === "pending") return null; // wait out auto-reconnect
+
+  if (connected) {
+    return (
+      <div>
+        <p>{connected.account.address}</p>
+        <button onClick={() => disconnect.dispatch()}>Disconnect</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {wallets.map((wallet) => (
+        <button
+          key={wallet.name}
+          disabled={connect.isRunning}
+          onClick={() => connect.dispatch(wallet)}
+        >
+          Connect {wallet.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+
+<Security title="A connected wallet isn't a signed-in user">
+  `useConnectedWallet`, cüzdanın bu sayfaya bildirdiği adresi döndürür.
+  Sunucunuz bu bağlantıyı hiçbir zaman görmez ve herhangi bir istemci ona
+  istediği adresi gönderebilir. Sunucunuz bir kullanıcının verilerini döndürmeden
+  veya kullanıcı adına işlem yapmadan önce, cüzdana bir challenge imzalatın ve
+  imzayı sunucuda doğrulayın. Bkz.
+  [Mesajları İmzalama ve Kullanıcıların Kimliğini Doğrulama](/developers/docs/frontend/messages-and-auth).
+</Security>
+
+## İşlem gönderme
+
+`useClient`, yayımladığınız istemciyi aynen döndürür. Talimatları oluşturulmuş bir program istemcisiyle hazırlayın ve `client.sendTransaction` aracılığıyla gönderin.
+
+```tsx
+"use client";
+
+import { address, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { useClient } from "@solana/react";
+import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+import type { AppClient } from "./client";
+
+function SendSol({ destination }: { destination: string }) {
+  const client = useClient<AppClient>();
+  const connected = useConnectedWallet(client);
+
+  async function handleSend() {
+    if (!connected?.signer) return;
+    const transfer = getTransferSolInstruction({
+      source: connected.signer,
+      destination: address(destination),
+      amount: lamports(10_000_000n) // 0.01 SOL
+    });
+    const result = await client.sendTransaction([transfer]);
+    console.log("sent", result.context.signature);
+  }
+
+  return (
+    <button disabled={!connected?.signer} onClick={handleSend}>
+      Send 0.01 SOL
+    </button>
+  );
+}
+```
+
+Dışa aktarılan `AppClient` tipini `useClient`'a geçirmek, hook'a eklentilerle genişletilmiş tam istemciyi verir; böylece `client.rpc` ve `client.sendTransaction` tipli olur.
+
+<Security title="Build only what the user asked for">
+  Çoğu cüzdan, kullanıcıya arayüzünüzün vaat ettiğini değil, işlemin bir simülasyonunu
+  gösterir. İkisini uyumlu tutun:
+
+  - İşlemi ekrandaki değerlerden oluşturun: alıcı, tutar ve kullanıcının
+    görebildiği token.
+  - Yalnızca kullanıcının eyleminin gerektirdiği talimatları ekleyin. Birçok
+    cüzdan kullanıcıları token onayları ve yetki değişiklikleri konusunda
+    uyardığından, eylem gerektirmedikçe bunları eklemeyin.
+  - Girdiyi, hatalı biçimlendirilmiş bir adreste hata fırlatan `address()` ile
+    ayrıştırın ve göndermeden önce alıcının ne tür bir hesap olduğunu kontrol
+    edin (bkz. [Adresi Doğrulama](/developers/docs/payments/send-payments/verify-address)).
+  - Sunucunuzun veya üçüncü taraf bir API'nin döndürdüğü her işlemin kodunu
+    çözün; cüzdana iletmeden önce ücreti ödeyeni, programları ve talimatları
+    kontrol edin.
+</Security>
+
+## Veri okuma
+
+`@solana/react`, istemci üzerinden okuma yapan hook'larla birlikte gelir:
+
+- `useRequest(source)` — tek seferlik RPC okuması; `{ data, error, status, refresh }`
+  döndürür.
+- `useSubscription(source)` — canlı bir abonelik; `{ data, error, reconnect, status }`
+  döndürür.
+- `useTrackedData(spec)` — RPC ile başlatılan ve bir abonelikle güncel tutulan bir değer.
+
+```tsx
+"use client";
+
+import { address } from "@solana/kit";
+import { useClient, useRequest } from "@solana/react";
+import { useMemo } from "react";
+import type { AppClient } from "./client";
+
+function Balance({ owner }: { owner: string }) {
+  const client = useClient<AppClient>();
+  const source = useMemo(
+    () => client.rpc.getBalance(address(owner)),
+    [client, owner]
+  );
+  const { data, status, refresh } = useRequest(source);
+
+  if (status === "fetching") return <p>Loading…</p>;
+  if (status === "error") return <p role="alert">RPC error</p>;
+
+  return (
+    <div>
+      <p>Lamports: {data?.value.toString()}</p>
+      <button onClick={() => refresh()}>Refresh</button>
+    </div>
+  );
+}
+```
+
+Kaynağı memoize edin (`useMemo` ile veya bir işlev için `useCallback` ile); böylece hook her render'da değil, yalnızca girdileri değiştiğinde yeniden veri çeker.
+
+Önbellekleme ve yeniden doğrulama için `@solana/react/swr` ve `@solana/react/query` alt yolları, aynı hook'ları [SWR](https://swr.vercel.app) ve [TanStack Query](https://tanstack.com/query) için sarmalar.
+
+## Solana geliştiricileri için yaygın kalıplar
+
+- **Tek provider**: İhtiyacınız olan tek provider `ClientProvider`'dır; istemciyi
+  `useClient<AppClient>()` ile alın ve cüzdan hook'larına geçirin.
+- **Sunucu bileşenleriyle uyumlu**: `"use client"` ifadesini yalnızca hook çağıran uç bileşenlere ekleyin;
+  sunucu tarafındaki okumalar cüzdansız, sade bir Kit RPC istemcisi kullanabilir.
+- **Test**: Cüzdanları ve RPC yanıtlarını simüle etmek için `ClientProvider` aracılığıyla sahte (mock) bir istemci yayımlayın.
+
+<Warning>
+  **Aynı adlara sahip iki hook ailesi**
+
+  `useSignIn` ve `useSignMessage` hem `@solana/react` içinde (bir
+  `UiWalletAccount` argümanı alırlar) hem de `@solana/kit-plugin-wallet/react`
+  içinde (bunun yerine `client` alırlar ve bir `ActionResult` döndürürler)
+  bulunur. Yukarıdaki istemci kalıbıyla `@solana/kit-plugin-wallet/react`
+  sürümlerini kullanın; eski `@solana/react` cüzdan hook'larının yerini yenileri alıyor.
+</Warning>
+
+Her hook'un okuduğu istemciyi anlamak için bu kılavuzu [Kit istemcisine genel bakış](/developers/docs/frontend/client) ile birlikte okuyun.

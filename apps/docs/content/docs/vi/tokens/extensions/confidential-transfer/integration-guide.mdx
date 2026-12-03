@@ -1,0 +1,604 @@
+---
+title: Hướng dẫn tích hợp Confidential Balances
+sidebarTitle: "Hướng dẫn tích hợp Confidential Balances"
+description:
+  Tìm hiểu cách tích hợp các token sử dụng Confidential Balances vào ví, trình khám phá, sàn giao dịch và các ứng dụng khác.
+---
+
+## Bối cảnh
+
+Extension Confidential Balances cho phép các mint Token-2022 giữ số tiền chuyển
+và số dư tài khoản được mã hóa trên chuỗi (onchain). Vì số dư được mã hóa nên việc
+hiển thị chúng cần có khóa giải mã của chủ sở hữu, và việc gửi đòi hỏi tạo
+bằng chứng zero-knowledge ngay trên máy khách.
+
+Hướng dẫn này dành cho các nhóm **tích hợp** token Confidential Balances (ví,
+trình khám phá, sàn giao dịch, đơn vị lưu ký, indexer) chứ không phải cho nhà phát hành
+đang cấu hình mint. Nếu bạn đang xây dựng luồng nền tảng từ đầu, hãy bắt đầu với
+các trang hướng dẫn từng bước được liên kết bên dưới; hướng dẫn này tập trung vào những gì sản phẩm của bạn cần
+làm để hỗ trợ tốt các token này.
+
+Địa chỉ tài khoản, mint và chủ sở hữu của mỗi tài khoản vẫn được **công khai**. Chỉ
+số tiền và số dư được mã hóa, nên mọi thứ còn lại, bao gồm việc ai giao dịch
+với ai, vẫn hiển thị. Điều này mang lại tính bảo mật trước những người quan sát công khai,
+chứ không phải tính ẩn danh.
+
+### Tài nguyên
+
+- [Tổng quan về Confidential Balances và các hướng dẫn từng bước](/developers/docs/tokens/extensions/confidential-transfer)
+- [Mã Rust của extension](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [Client JS `@solana-program/token-2022`](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (instruction, phân tích trạng thái tài khoản, dẫn xuất khóa và các hàm hỗ trợ
+  chuyển khoản bí mật ở mức cao)
+- [WASM SDK `@solana/zk-sdk`](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (các nguyên thủy mã hóa và tạo dữ liệu bằng chứng)
+- [Client JS `@solana-program/zk-elgamal-proof`](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (các instruction xác minh bằng chứng)
+- [Crate Rust `spl-token-client`](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (các hàm hỗ trợ đầu cuối ở mức cao bằng Rust)
+
+## Tóm tắt nhanh
+
+- Mỗi token account bí mật vẫn có một **số dư công khai** cùng với số dư
+  **chờ xử lý** và **khả dụng** được mã hóa. Token có thể chuyển đổi tự do
+  giữa trạng thái công khai và bí mật.
+- Để **hiển thị** số dư bí mật, bạn cần khóa của chủ sở hữu. Cách được
+  khuyến nghị là dẫn xuất chúng từ ví của chủ sở hữu, giải mã số dư khả dụng
+  bằng khóa AES (nhanh), và giải mã các khoản chờ xử lý bằng khóa ElGamal khi
+  cần.
+- Để **gửi** một cách bí mật, bạn tạo các bằng chứng ZK trên máy khách (bằng chứng về
+  tính bằng nhau, tính hợp lệ của bản mã, phạm vi), thường được đặt trong các
+  **tài khoản proof context state** tạm thời, rồi gửi giao dịch chuyển. Cả `@solana-program/token-2022` (JS)
+  và `spl-token-client` (Rust) đều cung cấp các hàm hỗ trợ cấp cao để tạo bằng chứng
+  và sắp xếp thứ tự các giao dịch cho bạn.
+- Trước đây, các giao dịch chuyển bí mật phải trải qua vài giao dịch phụ thuộc nhau
+  vì bằng chứng vượt quá giới hạn kích thước giao dịch. Định dạng giao dịch v1
+  nâng giới hạn đó lên, cho phép một giao dịch chuyển bí mật được thực thi trong
+  một giao dịch onchain duy nhất.
+- Một ví không bổ sung hỗ trợ vẫn hoạt động bình thường: ví hiển thị số dư công khai
+  và các giao dịch chuyển tiêu chuẩn vẫn hoạt động. Tiền bí mật vẫn có thể truy cập được bởi bất kỳ
+  client nào hỗ trợ tính năng bí mật khi có khóa của chủ sở hữu.
+
+## Thuật ngữ
+
+- **ElGamal keypair**: keypair khóa công khai của chủ sở hữu dùng để mã hóa số dư
+  và xây dựng các bằng chứng ZK. Khóa công khai được lưu trên mỗi tài khoản đã cấu hình.
+- **Khóa AES**: khóa đối xứng của chủ sở hữu dùng để mã hóa "số dư khả dụng
+  có thể giải mã" để chủ sở hữu đọc được số dư khả dụng của mình trong
+  thời gian không đổi, mà không cần giải logarit rời rạc.
+- **Số dư chờ xử lý**: số dư được mã hóa của các khoản tiền nhận được qua nạp tiền hoặc
+  giao dịch chuyển đến nhưng chưa được áp dụng. Không thể chi tiêu trực tiếp.
+- **Số dư khả dụng**: số dư được mã hóa có thể được chuyển hoặc rút.
+- **Áp dụng (Apply)**: bước chuyển số dư chờ xử lý sang số dư khả dụng.
+- **Tài khoản proof context state**: một tài khoản onchain tạm thời chứa
+  bằng chứng ZK đã được xác minh trước, được một instruction bí mật tham chiếu rồi
+  đóng lại để thu hồi rent.
+- **Auditor (kiểm toán viên)**: một khóa ElGamal toàn cục tùy chọn trên mint; khi được thiết lập, mọi
+  giao dịch chuyển sẽ mã hóa thêm số tiền của nó bằng khóa này để một bên được chỉ định
+  có thể giải mã.
+
+## Mô hình tài khoản và số dư
+
+Khi một tài khoản được cấu hình cho Confidential Balances, extension
+`ConfidentialTransferAccount` lưu (cùng với các trường khác):
+
+- `elgamal_pubkey`: khóa công khai ElGamal của tài khoản.
+- `pending_balance_lo` / `pending_balance_hi`: các bản mã ElGamal của số dư
+  chờ xử lý, được chia thành các bit thấp và cao (việc giải mã các bit cao
+  tốn kém hơn nên chúng được tách riêng).
+- `available_balance`: bản mã ElGamal của số dư có thể chi tiêu.
+- `decryptable_available_balance`: bản mã **AES** của cùng số dư khả dụng đó
+  mà chủ sở hữu có thể giải mã ngay lập tức. Đây là trường nên dùng để
+  hiển thị.
+- `allow_confidential_credits` / `allow_non_confidential_credits`: cho biết tài khoản
+  hiện có chấp nhận các khoản ghi có bí mật hoặc công khai đến hay không.
+- `pending_balance_credit_counter` và `maximum_pending_balance_credit_counter`:
+  số khoản ghi có đã cộng dồn vào số dư chờ xử lý và mức tối đa trước khi bắt buộc
+  phải áp dụng.
+
+Tất cả các trường này đều được trả về trong trạng thái tài khoản đã phân tích qua RPC tiêu chuẩn.
+Ai cũng có thể đọc các bản mã, nhưng chỉ người nắm giữ khóa mới khôi phục được
+số tiền gốc.
+
+## Quản lý khóa
+
+Mỗi tài khoản bí mật dùng hai khóa: một **ElGamal keypair** để mã hóa
+và tạo bằng chứng, và một **khóa AES** để giải mã số dư nhanh. Cách bạn tạo và
+lưu trữ các khóa đó là lựa chọn của quá trình tích hợp. Một vài tùy chọn phổ biến:
+
+- **Dẫn xuất từ chữ ký của ví (mặc định được khuyến nghị).** Chủ sở hữu ký một
+  thông điệp chuẩn, có phân tách miền (domain-separated) và các khóa được dẫn xuất từ chữ ký
+  đó, nên có thể tái tạo chỉ từ ví và bạn không cần
+  lưu trữ chúng. Cách dẫn xuất tiêu chuẩn chỉ gắn khóa với ví chính
+  và hoàn toàn không dùng seed, nên các client không thể vô tình dẫn xuất ra các
+  khóa khác nhau: một ví ứng với một ElGamal keypair và một khóa AES trên mọi mint
+  và token account.
+- **Dẫn xuất từ nguyên liệu khóa độc lập.** Với passkey, secure enclave hoặc
+  thiết lập MPC, hãy dẫn xuất khóa từ đầu ra WebAuthn PRF hoặc nguyên liệu khóa đầu vào khác
+  để các khóa bí mật không bị gắn với khóa ký của tài khoản. `@solana/zk-sdk` cung cấp `ConfidentialKeys.fromIkm` và
+  `ConfidentialKeys.fromPrf` cho việc này.
+- **Tự tạo và quản lý trực tiếp.** Các nhà cung cấp dịch vụ lưu ký và MPC có thể muốn
+  tự tạo khóa và quản lý chúng như mọi nguyên liệu khóa nhạy cảm khác.
+
+Client `@solana-program/token-2022` đi kèm các hàm hỗ trợ cho hướng được khuyến nghị:
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  Khóa bí mật là khóa giải mã. Hãy coi yêu cầu ký thông điệp dẫn xuất
+  giống như việc mở khóa chế độ xem riêng tư số dư của người dùng. Nên dẫn xuất
+  theo yêu cầu thay vì lưu trữ; nếu bạn có lưu trữ (ví dụ trong một dịch vụ
+  lưu ký), hãy bảo vệ chúng nghiêm ngặt như các khóa ký. Ví nên
+  cung cấp chữ ký này thông qua một luồng dẫn xuất riêng và từ chối các yêu cầu
+  signMessage chung đối với thông điệp bắt đầu bằng `solana-conf-bal/v1`, vì
+  chữ ký đó là nguyên liệu khóa đầu vào cho các khóa giải mã của người dùng.
+</Warning>
+
+Các hàm hỗ trợ dẫn xuất trả về nguyên liệu khóa đã được tuần tự hóa. Các hàm hỗ trợ thao tác
+cấp cao (được trình bày sau) nhận các đối tượng WASM `ElGamalKeypair` và `AeKey`, vì vậy hãy dựng lại
+chúng từ các byte khi cần:
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## Tạo và cấu hình tài khoản
+
+Trước khi một tài khoản có thể giữ số dư bí mật, nó cần extension
+`ConfidentialTransferAccount`, extension này thêm khoảng 295 byte vào
+token account (khoảng 0,0015 SOL rent bổ sung). Việc thiết lập gồm hai bước:
+tạo token account, rồi cấu hình extension.
+
+Việc cấu hình thông thường yêu cầu **chủ sở hữu tài khoản** ký và cung cấp bằng chứng
+rằng họ sở hữu khóa công khai ElGamal đang được thiết lập trên tài khoản. Một ví hoặc
+sàn giao dịch có thể tạo và nạp tiền cho token account trống cho người dùng, nhưng không thể
+cấu hình extension bí mật thay mặt người dùng nếu không có chữ ký đó.
+
+Vì vậy, hãy tránh cấp phát âm thầm các tài khoản bí mật cho mọi
+người dùng: việc này tốn thêm rent và vẫn cần chủ sở hữu tham gia. Hãy cấu hình khi dùng lần đầu,
+hoặc khi người dùng chọn tham gia Confidential Balances.
+
+**ElGamal registry** loại bỏ bước của chủ sở hữu cho từng tài khoản. Người dùng đăng ký
+khóa công khai ElGamal của mình một lần (ký một bằng chứng khi đăng ký), và
+mục đăng ký có thể tái sử dụng trên mọi mint. Sau đó, bên thứ ba có thể
+cấu hình các tài khoản bí mật cho người dùng bằng
+`ConfigureAccountWithRegistry`, không cần chữ ký hay bằng chứng của chủ sở hữu tại
+thời điểm cấu hình, chỉ cần một bên thanh toán rent. Đây là cơ chế nên dùng nếu bạn
+muốn cấp phát tài khoản bí mật cho người dùng một cách suôn sẻ.
+
+Chương trình ElGamal registry (`spl-elgamal-registry`) được triển khai tại
+`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg` trên mainnet và devnet.
+
+<Info>
+  `spl-token-client` của Rust có một hàm hỗ trợ cấu hình token account từ
+  registry (`confidential_transfer_configure_token_account_with_registry`).
+  Client JS `@solana-program/token-2022` chỉ có trình dựng cấp thấp
+  `getConfigureConfidentialTransferAccountWithRegistryInstruction`: nó
+  không có client cho chương trình registry và không có hàm hỗ trợ nào dựng
+  bằng chứng đăng ký. Hãy tạo và cập nhật các tài khoản registry từ Rust bằng
+  các instruction `create_registry` và `update_registry` trong
+  `spl-elgamal-registry-interface`.
+</Info>
+
+## Hiển thị số dư
+
+Một tích hợp vững chắc hiển thị số dư công khai bằng số dư token tiêu chuẩn,
+phát hiện extension bí mật, và khi người dùng đã mở khóa khóa của mình,
+giải mã và hiển thị số dư khả dụng.
+
+Cách tốt nhất là đọc số dư khả dụng từ `decryptable_available_balance` bằng
+khóa AES, với thời gian không đổi. Giải mã trực tiếp `available_balance` ElGamal
+đòi hỏi giải logarit rời rạc và nên tránh dùng cho việc hiển thị
+thường xuyên.
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+Khi người dùng chưa mở khóa khóa của mình, hãy hiển thị số dư công khai và cho biết
+rằng có một số dư bí mật nhưng đang bị khóa, thay vì hiển thị bằng 0.
+
+## Nhận giao dịch chuyển
+
+Các khoản nạp và chuyển đến sẽ vào số dư **chờ xử lý** và không thể
+chi tiêu cho đến khi được áp dụng. Mỗi khoản ghi có làm tăng
+`pending_balance_credit_counter`; khi nó đạt
+`maximum_pending_balance_credit_counter`, tài khoản không thể nhận thêm
+các khoản ghi có bí mật cho đến khi chủ sở hữu áp dụng số dư chờ xử lý.
+
+Các tích hợp giữ tiền thay mặt người dùng nên:
+
+- Hiển thị riêng số dư chờ xử lý và số dư khả dụng để người dùng hiểu vì sao một
+  khoản vừa nhận chưa thể chi tiêu.
+- Áp dụng số dư chờ xử lý thay mặt người dùng vào những thời điểm hợp lý (ví dụ
+  trước khi gửi) để số dư không bị kẹt.
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Xem trang
+[Áp dụng số dư chờ xử lý](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance)
+để biết toàn bộ luồng.
+
+## Gửi giao dịch chuyển
+
+Một giao dịch chuyển bí mật yêu cầu ba bằng chứng zero-knowledge được tạo trên
+máy khách:
+
+- **Bằng chứng về tính bằng nhau** cho thấy bản mã số dư mới của người gửi mã hóa cùng
+  một giá trị với một cam kết mới mà người gửi có thể mở.
+- **Bằng chứng về tính hợp lệ của bản mã** cho thấy các bản mã số tiền chuyển
+  được tạo đúng dạng dưới khóa của nguồn, đích và (nếu có) auditor.
+- **Bằng chứng phạm vi (range proof)** cho thấy số tiền và số dư còn lại của người gửi là các
+  số nguyên không âm hợp lệ, điều này ngăn việc tạo ra giá trị từ hư không.
+
+Các bằng chứng này lớn hơn mức giới hạn kích thước giao dịch legacy và v0 cho phép
+nhúng trực tiếp, nên mô hình thông thường là tạo các **tài khoản proof context state**,
+xác minh từng bằng chứng vào đó, tham chiếu chúng từ instruction chuyển, rồi
+đóng chúng để thu hồi rent. Việc này trải qua vài giao dịch phụ thuộc nhau. Định dạng
+giao dịch v1 nâng giới hạn đó lên, cho phép một giao dịch chuyển bí mật chạy
+trong một giao dịch onchain duy nhất và đơn giản hóa luồng này.
+
+Bạn không cần tự ráp các bằng chứng thủ công. Cả hai client đều cung cấp một
+hàm hỗ trợ cấp cao để tạo bằng chứng và sinh ra các instruction cần
+gửi:
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Nếu cần kiểm soát chi tiết hơn, các khối xây dựng cấp thấp hơn cũng có sẵn:
+`@solana/zk-sdk` tạo dữ liệu cho từng bằng chứng
+(`CiphertextCommitmentEqualityProofData`,
+`BatchedGroupedCiphertext3HandlesValidityProofData`,
+`BatchedRangeProofU128Data`), `@solana-program/zk-elgamal-proof` cung cấp các
+instruction xác minh bằng chứng, và `@solana-program/token-2022` cung cấp các
+instruction `confidentialTransfer` và instruction cho tài khoản context state.
+
+Xem trang
+[Chuyển token](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens)
+để biết trình tự instruction chi tiết.
+
+## Rút tiền
+
+Rút tiền chuyển tiền từ số dư khả dụng bí mật về số dư
+công khai, sau đó chúng hoạt động như bất kỳ số dư token thông thường nào.
+Việc rút cũng yêu cầu bằng chứng (bằng chứng về tính bằng nhau và bằng chứng phạm vi), được cung cấp qua
+`getConfidentialWithdrawInstructionPlan` trong client JS và
+`confidential_transfer_withdraw` trong client Rust. Hãy áp dụng mọi số dư chờ xử lý
+trước để toàn bộ số tiền khả dụng. Xem
+[Rút token](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens).
+
+## Các extension bí mật liên quan
+
+Hai extension tùy chọn được xây dựng dựa trên Confidential Balances. Cả hai chủ yếu là trách nhiệm của
+nhà phát hành, nhưng mỗi extension thay đổi một điều mà đơn vị tích hợp cần xử lý:
+
+- **Phí chuyển bí mật.** Khi một mint kết hợp giao dịch chuyển bí mật với
+  một [phí chuyển](/developers/docs/tokens/extensions/transfer-fees), việc gửi dùng đường dẫn chuyển có phí
+  (`confidential_transfer_transfer_with_fee` trong client Rust),
+  và khoản phí bị giữ lại được mã hóa giống như số tiền. Việc thu các khoản phí bị giữ lại
+  (harvest và withdraw) là nhiệm vụ của fee authority, không phải của đơn vị tích hợp.
+- **Mint và burn bí mật.** Một mint có extension này phát hành và đốt
+  nguồn cung một cách bí mật, điều này vô hiệu hóa đường dẫn nạp và rút công khai.
+  Token không thể di chuyển giữa số dư công khai và số dư bí mật trên một
+  mint như vậy, vì vậy đừng hiển thị chức năng nạp hay rút cho nó.
+
+Để biết chi tiết ở cấp giao thức của cả hai, xem
+[tài liệu về confidential balances](https://www.solana-program.com/docs/confidential-balances).
+
+## Phân tích giao dịch chuyển bí mật
+
+Các trình khám phá và indexer cần nhận biết và gắn nhãn hoạt động chuyển bí mật
+mà không đọc được số tiền. Client
+`@solana-program/token-2022` cung cấp `identifyToken2022Instruction` để
+phân loại từng instruction Token-2022, cùng các trình phân tích theo từng instruction (ví dụ
+`parseConfidentialTransferInstruction`) để giải mã các tài khoản và các trường
+không bí mật. Các số tiền được mã hóa vẫn là bản mã: hãy hiển thị chúng là bí mật
+thay vì hiển thị các byte như một con số.
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+Các hạn chế khi lập chỉ mục cần lên kế hoạch:
+
+- **Không có số tiền cho các giao dịch chuyển bí mật.** Một `ConfidentialTransfer` mang
+  số tiền được mã hóa, nên không thể tính các phân tích về khối lượng, dòng tiền và quy mô giao dịch
+  từ nó. Hãy đánh dấu các giao dịch chuyển này là bí mật thay vì ghi
+  số không hoặc bản mã thô.
+- **Không có chênh lệch số dư.** Các giao dịch bí mật không làm thay đổi số dư
+  token công khai, nên cách so sánh số dư token trước/sau vốn là cơ sở của hầu hết
+  việc lập chỉ mục giao dịch chuyển sẽ không ghi nhận được chúng. Số dư chờ xử lý và khả dụng
+  đều là bản mã.
+- **Nạp và rút được hiển thị rõ.** `ConfidentialDeposit` và
+  `ConfidentialWithdraw` mang số tiền dạng văn bản rõ, nên bạn vẫn có thể lập chỉ mục
+  dòng tiền vào và ra khỏi nhóm bí mật, chỉ không lập được các giao dịch chuyển bên trong nhóm.
+- **Hiện nay một giao dịch chuyển trải qua nhiều giao dịch.** Các tài khoản proof context state
+  được tạo, sử dụng và đóng xung quanh giao dịch chuyển, vì vậy hãy đối chiếu các
+  giao dịch liên quan thay vì xem xét từng giao dịch riêng lẻ. Điều này sẽ được rút gọn
+  khi các giao dịch chuyển bí mật trong một giao dịch duy nhất ra mắt (xem ở trên).
+- **Các mint có auditor có thể giải mã được.** Nếu một mint có auditor toàn cục và bạn nắm giữ
+  khóa auditor, bạn có thể giải mã số tiền chuyển của mint đó (xem bên dưới).
+
+## Auditor và tuân thủ
+
+Một mint có thể cấu hình khóa công khai ElGamal của **auditor toàn cục**. Khi được thiết lập, mọi
+giao dịch chuyển bí mật phải bao gồm số tiền được mã hóa dưới khóa auditor,
+nên người nắm giữ khóa bí mật của auditor có thể giải mã mọi số tiền chuyển của
+mint đó. Bằng chứng hợp lệ bao phủ cả bản mã của auditor, nên với vai trò đơn vị tích hợp
+bạn không phải làm gì đặc biệt ở đường dẫn gửi ngoài việc truyền khóa auditor
+từ cấu hình mint (các hàm hỗ trợ cấp cao sẽ đọc giúp bạn).
+
+Nếu sản phẩm của bạn là auditor (ví dụ một nhà phát hành được quản lý hoặc một nhà cung cấp
+tuân thủ), bạn giải mã số tiền chuyển bằng khóa bí mật của auditor giống như
+cách chủ sở hữu giải mã số dư của chính họ. Chủ sở hữu cũng có thể chia sẻ có chọn lọc
+khóa của mình với một bên cụ thể mà không công khai chúng — tuy nhiên với cách
+dẫn xuất tiêu chuẩn gắn với ví, cùng các khóa đó bao phủ mọi số dư bí mật của chủ sở hữu,
+nên việc chia sẻ chúng sẽ tiết lộ mọi tài khoản bí mật, không
+chỉ một.
+
+### Giám sát giao dịch (KYT)
+
+Với các nhà cung cấp know-your-transaction và AML, các giao dịch chuyển bí mật thay đổi những gì
+có thể quan sát được, chứ không thay đổi mô hình tổng thể:
+
+- **Phân tích địa chỉ và đồ thị không bị ảnh hưởng.** Người gửi, người nhận, mint và
+  chủ sở hữu tài khoản vẫn công khai, nên việc sàng lọc địa chỉ, đối chiếu danh sách trừng phạt và
+  phân tích đồ thị đối tác hoạt động giống như với bất kỳ token nào.
+- **Các phương pháp heuristic dựa trên số tiền cần khóa auditor.** Việc phát hiện chia nhỏ giao dịch (structuring), báo cáo theo ngưỡng
+  và chấm điểm rủi ro dựa trên khối lượng không thể tự đọc số tiền
+  chuyển bí mật. Số tiền nạp và rút vẫn ở dạng rõ, nên
+  quy mô dòng tiền vào và ra khỏi nhóm bí mật vẫn nhìn thấy được.
+- **Phạm vi bao phủ đến từ mô hình auditor.** Trên các mint cấu hình auditor
+  toàn cục, một nhà cung cấp hoạt động với khóa auditor (hoặc nhận được
+  tiết lộ có chọn lọc từ người dùng hoặc nhà phát hành) có thể khôi phục số tiền chuyển. Các nhà phát hành trong
+  bối cảnh được quản lý nên lên kế hoạch cấu hình auditor hoặc hỗ trợ tiết lộ có chọn lọc
+  để việc giám sát khả thi.
+
+## Khả năng tương thích ngược
+
+- Một token account bí mật luôn có số dư công khai. Các ví và ứng dụng
+  không hỗ trợ extension vẫn hoạt động và hiển thị số dư công khai.
+- Các giao dịch chuyển tiêu chuẩn vẫn hoạt động với số dư công khai miễn là
+  đích đến cho phép các khoản ghi có không bí mật.
+- Số dư bí mật không hiển thị với các công cụ không hỗ trợ, nhưng tiền
+  không bị mất: mọi client hỗ trợ tính năng bí mật đều có thể truy cập chúng bằng khóa
+  của chủ sở hữu.
+- Vì số tiền được mã hóa, các phân tích ở cấp nguồn cung và khối lượng dựa vào
+  việc đọc số tiền chuyển sẽ không thấy hoạt động bí mật. Hãy lên kế hoạch cho
+  bảng điều khiển và kế toán dựa trên điều này.
+
+## Ưu tiên tích hợp được khuyến nghị cho từng nền tảng
+
+### Yêu cầu chung
+
+| Yêu cầu                   | Mô tả                                                                                                                                                     | Mức ưu tiên |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Phát hiện extension          | Nhận biết Confidential Balances trên các mint và tài khoản, và xử lý các token này một cách rõ ràng thay vì giả định mô hình chỉ có công khai.                              | **P0**   |
+| Không bao giờ làm mất tiền bí mật | Ngay cả khi chưa hỗ trợ đầy đủ, hãy hiển thị rằng có tồn tại số dư bí mật để người dùng không nhầm tưởng tài khoản của mình trống.                                            | **P0**   |
+| Quản lý khóa an toàn          | Chọn chiến lược quản lý khóa cho khóa ElGamal và AES. Nên mặc định dẫn xuất khóa từ ví của chủ sở hữu; nếu bạn lưu trữ khóa, hãy bảo vệ chúng như khóa ký. | **P0**   |
+
+---
+
+### Ví
+
+| Yêu cầu                          | Mô tả                                                                                                          | Mức ưu tiên |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| Hiển thị số dư công khai               | Luôn hiển thị số dư công khai bằng các thao tác đọc số dư token tiêu chuẩn.                                                   | **P0**   |
+| Mở khóa và hiển thị số dư khả dụng | Cho phép người dùng mở khóa thông qua chữ ký và hiển thị số dư khả dụng đã giải mã (thông qua số dư có thể giải mã bằng AES). | **P0**   |
+| Hiển thị số dư chờ xử lý và khả dụng            | Hiển thị riêng số dư chờ xử lý và nhắc người dùng áp dụng khi nhận được tiền.                                     | **P1**   |
+| Tự động áp dụng số dư chờ xử lý          | Áp dụng số dư chờ xử lý vào những thời điểm hợp lý (ví dụ: trước khi gửi) để tiền không bị kẹt.                           | **P1**   |
+| Gửi bí mật                  | Hỗ trợ các luồng nạp, chuyển và rút với việc tạo bằng chứng phía máy khách.                                     | **P1**   |
+| Trải nghiệm người dùng ở trạng thái khóa                      | Khi khóa chưa được mở, hãy thể hiện rõ rằng có số dư bí mật thay vì hiển thị bằng 0.                 | **P1**   |
+| Hướng dẫn làm quen / giáo dục               | Giúp người dùng hiểu những gì được giữ kín (số tiền và số dư) cũng như bước mở khóa.                             | **P2**   |
+
+---
+
+### Trình khám phá và trình lập chỉ mục
+
+| Yêu cầu                                 | Mô tả                                                                                                     | Mức ưu tiên |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| Gắn nhãn tài khoản và mint bí mật       | Đánh dấu rõ các tài khoản và mint sử dụng phần mở rộng này, đồng thời hiển thị số dư công khai.                            | **P0**   |
+| Phân tích các lệnh bí mật             | Giải mã các lệnh configure, deposit, apply, transfer và withdraw và hiển thị loại lệnh (không hiển thị số tiền). | **P0**   |
+| Không hiển thị số tiền đã mã hóa dưới dạng số | Tuyệt đối không hiển thị các trường bản mã như thể chúng là số dư dạng văn bản thuần; hãy hiển thị chúng là bí mật.                   | **P0**   |
+| Lập chỉ mục các luồng nạp/rút công khai         | Ghi lại số tiền dạng văn bản thuần khi nạp và rút để theo dõi dòng tiền vào và ra khỏi nhóm bí mật.         | **P1**   |
+| Đối chiếu các giao dịch chuyển gồm nhiều giao dịch       | Nhóm các giao dịch thiết lập bằng chứng, chuyển và dọn dẹp cấu thành một lần chuyển bí mật.               | **P1**   |
+| Hiển thị cấu hình auditor                  | Hiển thị việc mint có được cấu hình auditor toàn cục hay không.                                                         | **P1**   |
+| Vòng đời tài khoản bằng chứng                     | Nhận diện việc tạo và đóng tài khoản trạng thái ngữ cảnh bằng chứng để các giao dịch được hiển thị dễ hiểu.                       | **P2**   |
+
+---
+
+### Sàn giao dịch và đơn vị lưu ký
+
+| Yêu cầu                         | Mô tả                                                                                                                                                            | Mức ưu tiên |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Theo dõi trạng thái công khai và bí mật | Tính đến cả số dư công khai và số dư bí mật khi ghi có các khoản nạp và tính toán tài sản nắm giữ.                                                                      | **P0**   |
+| Áp dụng số dư chờ xử lý khi nạp           | Áp dụng số dư chờ xử lý khi các khoản nạp bí mật được gửi đến để số tiền được ghi có chính xác.                                                                             | **P0**   |
+| Xử lý khóa an toàn                 | Nếu lưu ký các khoản tiền bí mật, hãy quản lý khóa ElGamal/AES với mức độ nghiêm ngặt như đối với khóa ký.                                                                | **P0**   |
+| Cấp phát tài khoản thông qua registry   | Để thiết lập tài khoản bí mật cho người dùng, hãy yêu cầu người dùng đăng ký khóa ElGamal một lần và cấp phát theo luồng registry thay vì yêu cầu chữ ký cho từng tài khoản. | **P1**   |
+| Rút tiền cho người dùng                | Hỗ trợ rút tiền bí mật hoặc công khai tùy theo cấu hình của tài khoản đích.                                                                         | **P1**   |
+| Hỗ trợ tuân thủ / auditor        | Khi được yêu cầu, hãy sử dụng khóa auditor hoặc tiết lộ có chọn lọc để đáp ứng các nghĩa vụ báo cáo.                                                                                | **P1**   |
+| Kế toán nội bộ dựa trên số tiền gốc  | Đối soát với số tiền đã giải mã ở biên hệ thống và lưu trữ chúng; không cố gắng cộng gộp các bản mã.                                                               | **P1**   |
+
+---
+
+### Nhà cung cấp dịch vụ tuân thủ và KYT
+
+| Yêu cầu                   | Mô tả                                                                                                      | Mức ưu tiên |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| Sàng lọc địa chỉ và đồ thị   | Sàng lọc người gửi, người nhận, mint và chủ sở hữu, đồng thời phân tích đồ thị đối tác giao dịch; những thông tin này vẫn công khai.            | **P0**   |
+| Theo dõi nạp/rút công khai | Giám sát số tiền nạp và rút dạng văn bản thuần vì đây là các điểm vào và ra có thể quan sát của nhóm bí mật. | **P0**   |
+| Khả năng xem số tiền bằng khóa auditor | Với các mint có bật auditor, hãy giải mã số tiền chuyển bằng khóa auditor để hỗ trợ phát hiện dựa trên số tiền.     | **P1**   |
+| Tiếp nhận tiết lộ có chọn lọc   | Hỗ trợ các bản tiết lộ số tiền do người dùng hoặc đơn vị phát hành chia sẻ thông qua khóa của chủ sở hữu.                                      | **P2**   |

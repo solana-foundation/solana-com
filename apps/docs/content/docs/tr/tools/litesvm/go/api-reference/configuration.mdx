@@ -1,0 +1,274 @@
+---
+title: Yapılandırma
+description: Go'da LiteSVM'i yapılandırmak için setter metotları
+---
+
+Her setter, Rust `LiteSVM` tipindeki ilgili builder metodunu yansıtır.
+Çağrılar hemen etki eder ve bir `error` döndürür. Yeni oluşturulmuş bir handle'da
+varsayılan sysvar'lar, builtin'ler, varsayılan program kümesi, imza doğrulama ve
+blockhash denetimi açıktır; işlem geçmişi ise 32 kayıttan oluşur.
+
+## Tipik Test Kurulumu
+
+```go
+svm, err := litesvm.New()
+if err != nil {
+    t.Fatal(err)
+}
+defer svm.Close()
+
+// Each setter returns an error. The calls below are infallible in practice,
+// so the docs use _ = ... for brevity; check the error in production code.
+_ = svm.SetSigverify(false)        // skip signature verification (faster)
+_ = svm.SetBlockhashCheck(false)   // skip blockhash validation (simpler)
+_ = svm.SetSysvars()               // reset Clock, Rent, etc. to defaults
+_ = svm.SetBuiltins()              // reload built-in programs
+_ = svm.SetTransactionHistory(100) // keep the last 100 transactions
+```
+
+## İmza ve Blockhash
+
+### SetSigverify
+
+```go
+func (s *LiteSVM) SetSigverify(enabled bool) error
+```
+
+İşlem imzası doğrulamasını açar veya kapatır.
+
+```go
+if err := svm.SetSigverify(false); err != nil { // accept unsigned / badly-signed txs
+    t.Fatal(err)
+}
+if err := svm.SetSigverify(true); err != nil {  // restore production-like behavior
+    t.Fatal(err)
+}
+```
+
+<Info>
+  İmza doğrulamasını devre dışı bırakmak testleri hızlandırır, ancak gerçeğe uygunluğu azaltır.
+</Info>
+
+### Sigverify
+
+```go
+func (s *LiteSVM) Sigverify() (bool, error)
+```
+
+Geçerli ayarı okur.
+
+### SetBlockhashCheck
+
+```go
+func (s *LiteSVM) SetBlockhashCheck(enabled bool) error
+```
+
+Gönderilen işlemlerde güncel blockhash denetimini açar veya kapatır.
+
+```go
+if err := svm.SetBlockhashCheck(false); err != nil { // accept any blockhash
+    t.Fatal(err)
+}
+```
+
+## Programlar ve Sysvar'lar
+
+### SetSysvars
+
+```go
+func (s *LiteSVM) SetSysvars() error
+```
+
+Yerleşik sysvar'ları (Clock, Rent, EpochSchedule, ...) varsayılan değerlerine
+yeniden başlatır.
+
+### SetBuiltins
+
+```go
+func (s *LiteSVM) SetBuiltins() error
+```
+
+Varsayılan yerleşik program kümesini yükler.
+
+### SetDefaultPrograms
+
+```go
+func (s *LiteSVM) SetDefaultPrograms() error
+```
+
+Standart SPL programlarını (System Program, SPL Token, Memo, ...) yükler.
+
+### SetPrecompiles
+
+```go
+func (s *LiteSVM) SetPrecompiles() error
+```
+
+ed25519 / secp256k1 önceden derlenmiş programlarını etkinleştirir.
+
+### WithNativeMints
+
+```go
+func (s *LiteSVM) WithNativeMints() error
+```
+
+SPL Token / Token-2022 yerel mint hesaplarını (wrapped SOL) başlangıç verisiyle oluşturur. Yerel mint'ler
+isteğe bağlıdır. Eşleşen token program account yüklü değilse ilgili mint atlanır;
+yeni bir handle'da böyle bir durum söz konusu değildir.
+
+## Kaynak Sınırları
+
+### SetLamports
+
+```go
+func (s *LiteSVM) SetLamports(lamports uint64) error
+```
+
+`Airdrop` işleminin çekim yaptığı dahili airdrop havuzu hesabının bakiyesini
+sıfırlar (yeni bir handle'da yaklaşık 1.000.000 SOL; havuz hesabının rent-exempt
+kalması gerektiğinden bu miktar biraz daha azdır).
+
+```go
+if err := svm.SetLamports(1 << 40); err != nil { // airdrop pool of ~1.1 trillion lamports (~1,100 SOL)
+    t.Fatal(err)
+}
+```
+
+### SetLogBytesLimit
+
+```go
+func (s *LiteSVM) SetLogBytesLimit(limit int) error
+```
+
+İşlem başına yakalanan toplam log baytını sınırlar. Sınırı kaldırmak için negatif
+bir değer verin.
+
+```go
+if err := svm.SetLogBytesLimit(10_000); err != nil { // 10 KB cap
+    t.Fatal(err)
+}
+if err := svm.SetLogBytesLimit(-1); err != nil {     // unlimited
+    t.Fatal(err)
+}
+```
+
+### SetTransactionHistory
+
+```go
+func (s *LiteSVM) SetTransactionHistory(capacity int) error
+```
+
+Bellek içi işlem geçmişinin kapasitesini belirler. Tekrarlı işlem denetimini
+kapatmak ve aynı işlemlerin yeniden oynatılmasına izin vermek için `0` verin.
+
+```go
+if err := svm.SetTransactionHistory(100); err != nil { // cap at 100 entries
+    t.Fatal(err)
+}
+if err := svm.SetTransactionHistory(0); err != nil {   // disable dedup entirely
+    t.Fatal(err)
+}
+```
+
+## Compute Budget
+
+```go
+type ComputeBudget struct {
+    // Only ComputeUnitLimit and HeapSize can differ from the defaults.
+    // usize fields are normalized to uint64; HeapSize stays uint32.
+    ComputeUnitLimit uint64
+    HeapSize         uint32
+    // ... VM cost constants, see DefaultComputeBudget()
+}
+
+func DefaultComputeBudget() ComputeBudget
+```
+
+### ComputeBudget
+
+```go
+func (s *LiteSVM) ComputeBudget() (ComputeBudget, bool, error)
+```
+
+Geçerli compute budget'ı okur. İkinci dönüş değeri, bir budget'ın açıkça
+ayarlanıp ayarlanmadığını bildirir; `false` ise struct sıfır değerdedir
+(varsayılanlar değil) ve çalışma zamanı varsayılanları geçerlidir. Tek bir alanı
+değiştirmek istediğinizde `litesvm.DefaultComputeBudget()` ile başlayın.
+
+```go
+budget, set, err := svm.ComputeBudget()
+if err != nil {
+    t.Fatal(err)
+}
+if !set {
+    // No custom budget yet: budget is the zero value, so start from the
+    // defaults before changing a field.
+    budget = litesvm.DefaultComputeBudget()
+}
+budget.ComputeUnitLimit = 200_000
+if err := svm.SetComputeBudget(budget); err != nil {
+    t.Fatal(err)
+}
+```
+
+### SetComputeBudget
+
+```go
+func (s *LiteSVM) SetComputeBudget(b ComputeBudget) error
+```
+
+Sonraki işlemler için bir compute budget yükler. Yalnızca `ComputeUnitLimit`
+(en fazla 1.400.000) ve `HeapSize` (32 KiB ile 256 KiB arasında 1024'ün katı)
+`DefaultComputeBudget()` değerinden farklı olabilir; varsayılan dışı değere sahip
+diğer herhangi bir alan, alanın adını belirten bir hata döndürür. Limit, kendine
+ait compute-budget talimatı içermeyen işlemlere uygulanır.
+
+## Özellik Kümeleri
+
+`FeatureSet` sade bir Go değeridir; onu oluşturun, `Activate` / `Deactivate` ile
+değiştirin, ardından `SetFeatureSet` ile yükleyin. (`Close` hâlâ mevcuttur, ancak
+kullanımdan kaldırılmış, hiçbir şey yapmayan bir metottur.)
+
+```go
+// Start with all features off, then activate what you care about.
+fs, err := litesvm.NewFeatureSet()
+if err != nil {
+    t.Fatal(err)
+}
+if err := fs.Activate(featureID, 0); err != nil {
+    t.Fatal(err)
+}
+
+// Or start from "everything enabled" and flip specific features off.
+fs2, err := litesvm.NewFeatureSetAllEnabled()
+if err != nil {
+    t.Fatal(err)
+}
+if err := fs2.Deactivate(featureID); err != nil {
+    t.Fatal(err)
+}
+
+if err := svm.SetFeatureSet(fs); err != nil {
+    t.Fatal(err)
+}
+```
+
+| Metot                                                   | Açıklama                       |
+| -------------------------------------------------------- | --------------------------------- |
+| `litesvm.NewFeatureSet() (*FeatureSet, error)`           | Boş küme (tüm özellikler etkin değil) |
+| `litesvm.NewFeatureSetAllEnabled() (*FeatureSet, error)` | Tüm özellikler etkin               |
+| `fs.Activate(featureID, slot) error`                     | Özelliği slot'ta etkin olarak işaretler       |
+| `fs.Deactivate(featureID) error`                         | Özelliği etkin değil olarak işaretler             |
+| `fs.IsActive(featureID) bool`                            | Etkinlik denetimi                      |
+| `fs.ActivatedSlot(featureID) (uint64, bool)`             | Bir özelliğin etkinleştirildiği slot   |
+| `fs.ActiveCount() int`                                   | Etkin özellik sayısı              |
+| `fs.InactiveCount() int`                                 | Etkin olmayan özellik sayısı            |
+| `fs.ActiveFeatures() []solana.PublicKey`                 | Etkin özellik kimliklerini listeler           |
+| `fs.InactiveFeatures() []solana.PublicKey`               | Etkin olmayan özellik kimliklerini listeler         |
+| `svm.SetFeatureSet(*FeatureSet) error`                   | SVM'e yükler                |
+
+<Info>
+  Programların belirli bir Solana sürümünde nasıl davrandığını test etmek için özellik kapılamayı (feature gating) kullanın
+  - hedeflediğiniz sürümle birlikte gelen özellikleri etkinleştirin, ardından
+  daha sonra eklenenleri devre dışı bırakın.
+</Info>

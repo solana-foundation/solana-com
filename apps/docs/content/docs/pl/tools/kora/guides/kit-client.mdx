@@ -1,0 +1,239 @@
+---
+title: Integracja klienta Kit
+description:
+  Twórz transakcje bez opłat gas za pomocą createKitKoraClient i architektury wtyczek Kit z automatyczną obsługą opłat.
+date: 2026-03-09
+---
+
+_Ostatnia aktualizacja: 2026-03-09_
+
+## Co zbudujesz
+
+Klient Kit (`createKitKoraClient`) to zalecany sposób integracji Kora
+z aplikacjami Solana. Opakowuje abstrakcję opłat Kora w architekturę wtyczek
+Kit, dzięki czemu otrzymujesz klienta, który automatycznie obsługuje:
+
+- Zarządzanie blockhashem
+- Szacowanie opłat i wstawianie instrukcji płatności
+- Podpisywanie transakcji przez Kora
+- Wysyłanie i potwierdzanie transakcji
+- Optymalizację budżetu obliczeniowego (szacowanie CU oparte na symulacji)
+
+Oznacza to, że możesz korzystać z wtyczek programów Kit, takich jak `tokenProgram()`, a Kora
+zajmie się całą złożonością opłat gas w tle.
+
+## Wymagania wstępne
+
+- Ukończony
+  [Przewodnik szybkiego startu Kora](/developers/docs/tools/kora/getting-started/quick-start) —
+  uruchomiony serwer Kora i lokalny validator
+- Znajomość [Solana Kit](https://www.solanakit.com/) i jego systemu
+  wtyczek
+
+## Instalacja
+
+```bash
+npm install @solana/kora @solana/kit@^6.1 @solana-program/token@^0.12 \
+  @solana-program/compute-budget@^0.13 \
+  @solana/kit-plugin-instruction-plan@^0.6 @solana/kit-plugin-payer@^0.6 \
+  @solana/kit-plugin-rpc@^0.6
+```
+
+Przypnij zależności peer (`@solana/kit`, `@solana-program/token`,
+`@solana-program/compute-budget`, `@solana/kit-plugin-*`) do tych wersji.
+`@solana/kora` 0.2.x wymaga Kit 6.1 lub nowszej wersji z linii 6.x. **Kit 7 i
+nowsze nie są obsługiwane.** Projekt, który ma już Kit 7 lub nowszy, kończy
+instalację błędem konfliktu `ERESOLVE`, a instalacje pomijające sprawdzanie zależności peer
+(`--legacy-peer-deps` lub pnpm bez przypiętych wersji) pobierają najnowszy Kit,
+którego `@solana/kora` 0.2.x nie potrafi załadować. Dokładne błędy znajdziesz w sekcji
+[Instalacja](/developers/docs/tools/kora/getting-started/installation#peer-dependencies).
+
+## Tworzenie klienta
+
+`createKitKoraClient` łączy wiele wtyczek Kit w jednego klienta, który
+spełnia wymagania `ClientWithPayer`, `ClientWithTransactionPlanning` oraz
+`ClientWithTransactionSending`.
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080", // Kora RPC endpoint
+  rpcUrl: "http://127.0.0.1:8899", // Solana RPC for CU estimation
+  feeToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), // USDC mint
+  feePayerWallet: userSigner, // TransactionSigner for fee payment
+});
+```
+
+`feePayerWallet` musi być typu `TransactionSigner` — to portfel, który
+autoryzuje płatność opłaty w tokenie SPL na rzecz operatora Kora. Operator Kora
+pokrywa opłaty sieciowe w SOL.
+
+### Opcje konfiguracji
+
+| Opcja             | Wymagana | Opis                                                                                                |
+| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `endpoint`         | Tak      | Adres URL endpointu Kora RPC                                                                                      |
+| `rpcUrl`           | Tak      | Adres URL Solana RPC (nie endpointu Kora) — używany do symulacji jednostek obliczeniowych i zapewnienia zgodności z wtyczkami programów |
+| `feeToken`         | Tak      | Adres mint SPL używany do płatności opłat (np. USDC)                                                              |
+| `feePayerWallet`   | Tak      | `TransactionSigner`, który autoryzuje płatność opłaty w SPL                                                    |
+| `apiKey`           | Nie       | Klucz API do uwierzytelniania w Kora                                                                            |
+| `hmacSecret`       | Nie       | Sekret HMAC do uwierzytelniania opartego na podpisie                                                             |
+| `computeUnitLimit` | Nie       | Stały limit CU. Jeśli go pominiesz, Kora zasymuluje transakcję, aby oszacować optymalną wartość CU (zalecane)            |
+| `computeUnitPrice` | Nie       | Opłata priorytetowa w mikro-lamportach                                                                             |
+| `tokenProgramId`   | Nie       | Domyślnie Token Program. Dla tokenów opłat Token-2022 ustaw `TOKEN_2022_PROGRAM_ADDRESS`                   |
+
+## Korzystanie z wtyczek programów Kit
+
+Klient Kit można łączyć z wtyczkami programów Kit. Na przykład z
+`tokenProgram()`:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import {
+  findAssociatedTokenPda,
+  tokenProgram,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+import { address } from "@solana/kit";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+const koraClient = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: usdcMint,
+  feePayerWallet: userSigner,
+});
+
+// Derive the sender's and recipient's associated token accounts
+const [senderAta] = await findAssociatedTokenPda({
+  owner: userSigner.address,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [recipientAta] = await findAssociatedTokenPda({
+  owner: recipientAddress,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+// Compose with the token program plugin
+const client = koraClient.use(tokenProgram());
+
+// Use token program methods — Kora handles all fee abstraction
+await client.token.instructions
+  .transferToATA({
+    source: senderAta,
+    destination: recipientAta, // the recipient's ATA, not their wallet address
+    recipient: recipientAddress, // wallet that owns the destination ATA
+    mint: usdcMint,
+    decimals: 6,
+    amount: 1_000_000n, // 1 USDC
+    authority: userSigner,
+  })
+  .sendTransaction();
+```
+
+`transferToATA` wymaga `mint`, `decimals` i `recipient` oprócz
+źródła, miejsca docelowego, kwoty i authority. `destination` musi być
+associated token account odbiorcy (jest tworzony idempotentnie, jeśli nie istnieje),
+a nie adresem portfela odbiorcy.
+
+W tle klient Kit:
+
+1. Planuje transakcję z blockhashem zarządzanym przez Kora oraz instrukcjami
+   budżetu obliczeniowego
+2. Szacuje opłatę i wstawia (lub aktualizuje) instrukcję płatności SPL dla
+   operatora Kora
+3. Częściowo podpisuje transakcję portfelem użytkownika
+4. Wysyła transakcję do Kora w celu współpodpisania i przesłania do Solana
+
+## Dostęp do metod Kora RPC
+
+Klient Kit udostępnia również pełne API Kora w przestrzeni nazw `.kora` (z
+`koraPlugin`):
+
+```typescript
+// Get server configuration
+const config = await client.kora.getConfig();
+
+// Get supported fee tokens
+const { tokens } = await client.kora.getSupportedTokens();
+
+// Estimate fees for an arbitrary transaction
+const estimate = await client.kora.estimateTransactionFee({
+  transaction: base64EncodedTx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+});
+```
+
+Wszystkie odpowiedzi metod `.kora` używają wartości typów Kit (`Address`, `Blockhash`,
+`Signature`) zamiast surowych ciągów znaków.
+
+## Obsługa Token-2022
+
+Aby płacić opłaty tokenem Token-2022, przekaż adres programu Token-2022 jako
+opcję `tokenProgramId`:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+// Token-2022 program address
+const TOKEN_2022_PROGRAM_ADDRESS = address(
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+);
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: address("your-token-2022-mint"),
+  feePayerWallet: userSigner,
+  tokenProgramId: TOKEN_2022_PROGRAM_ADDRESS,
+});
+```
+
+Przykład sam definiuje adres zamiast importować
+`TOKEN_2022_PROGRAM_ADDRESS` z `@solana-program/token-2022`: każde wydanie
+tego pakietu, które działa z Kit 6, deklaruje zależność peer od
+`@solana/sysvars` 5, co powoduje konflikt z Kit 6 (`npm install` kończy się błędem
+`ERESOLVE`).
+
+## Budżet obliczeniowy
+
+Domyślnie klient Kit symuluje transakcję w Solana RPC, aby
+ustalić optymalny limit jednostek obliczeniowych. Dzięki temu przydział CU jest bardziej precyzyjny,
+a opłaty niższe.
+
+Aby zastąpić go stałą wartością:
+
+```typescript
+import type { MicroLamports } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  // ...
+  computeUnitLimit: 200_000,
+  computeUnitPrice: 1_000_000n as MicroLamports, // priority fee in micro-lamports
+});
+```
+
+`computeUnitPrice` ma typ brandowany `MicroLamports` z Kit, więc zwykły
+`bigint` nie przejdzie sprawdzania typów; rzutuj go za pomocą `as MicroLamports`.
+
+## Kiedy używać którego klienta
+
+| Klient                | Zastosowanie                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `createKitKoraClient` | **Zalecany.** Pełna integracja z Kit z automatyczną obsługą opłat. Najlepszy dla aplikacji korzystających z wtyczek programów Kit. |
+| `KoraClient`          | Bezpośredni dostęp do RPC, gdy potrzebujesz pełnej kontroli nad tworzeniem, podpisywaniem i wysyłaniem transakcji.                |
+| `koraPlugin`          | Dodawanie metod Kora do istniejącego klienta Kit, który został już złożony z innych wtyczek.                           |
+
+## Kolejne kroki
+
+- [Pełny przebieg transakcji](/developers/docs/tools/kora/guides/full-demo) — Bardziej szczegółowy
+  przewodnik z bezpośrednim użyciem `KoraClient`
+- [Dokumentacja API](/developers/docs/tools/kora/json-rpc-api) — Wszystkie dostępne metody RPC
+- [Konfiguracja Kora](/developers/docs/tools/kora/operators/configuration) — Opcje konfiguracji
+  po stronie serwera

@@ -1,0 +1,295 @@
+---
+title: Ikhtisar
+description: Arsitektur dan alur data protokol Private Channels
+---
+
+<Warning>
+  OtterSec mengaudit Private Channels (tiga laporan bertanggal 2 September 2026, pada
+  commit `977327b` dan `d2a25b3`) dan Cantina meninjaunya kembali (19 Oktober
+  2026, pada commit `641a5f1b`); laporan tersebut ada di folder
+  [`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits)
+  pada repositori. Dokumentasi ini mengacu pada commit `c9e2240`, yaitu sumber program devnet,
+  dan banyak perbaikan atas temuan audit baru masuk setelahnya. Pastikan commit
+  dan konfigurasi persis yang Anda deploy telah ditinjau sebelum digunakan dengan dana sungguhan.
+</Warning>
+
+<Info>
+  **Men-deploy sebuah instance?** Buka [panduan
+  Operator](/developers/docs/tools/private-channels/operators). **Mengintegrasikan dengan instance
+  yang sudah ada?** Buka
+  [Quickstart](/developers/docs/tools/private-channels/quickstart/installation). Halaman ini
+  adalah referensi arsitektur untuk kedua kalangan tersebut.
+</Info>
+
+## Arsitektur
+
+Private Channels terdiri dari empat komponen: dua program Solana onchain
+(Escrow dan Withdraw) dan dua layanan offchain (Gateway dan Auth Service).
+Bersama-sama, keempatnya membentuk protokol state channel di mana dana berada di Mainnet tetapi
+transfer diselesaikan secara offchain.
+
+### Program Escrow
+
+Program Escrow adalah program Solana onchain yang menyimpan token SPL yang
+disetorkan. Program ini merupakan jangkar kepercayaan sistem: semua dana pada akhirnya berada di
+escrow hingga operator menyediakan bukti eksklusi Sparse Merkle Tree yang valid untuk
+mencairkannya.
+
+- Program ID: `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- ID ini dikompilasi ke dalam binary program melalui `declare_id!()`. Layanan offchain
+  membaca ID yang sama saat kompilasi dari crate klien yang dihasilkan, bukan
+  dari variabel lingkungan.
+- Mengelola PDA `Instance`, `AllowedMint`, dan `Operator`
+- Instruksi: `CreateInstance`, `AllowMint`, `BlockMint`, `AddOperator`,
+  `RemoveOperator`, `SetNewAdmin`, `Deposit`, `ReleaseFunds`, `ResetSmtRoot`
+
+### Program Withdraw
+
+Program Withdraw berjalan di jaringan private channel, bukan di Solana Mainnet.
+Pengguna memanggil `WithdrawFunds` untuk membakar saldo token mereka di sisi channel. Pembakaran ini
+tidak otomatis mencairkan dana; ini memberi sinyal kepada operator bahwa
+penarikan sedang menunggu. Operator kemudian memanggil `ReleaseFunds` pada Program
+Escrow dengan bukti SMT yang valid untuk menyelesaikan settlement.
+
+- Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- ID ini dikompilasi ke dalam binary program. Layanan offchain membaca ID
+  yang sama saat kompilasi dari crate klien yang dihasilkan, bukan dari variabel
+  lingkungan.
+
+### Gateway
+
+Gateway adalah proxy yang kompatibel dengan Solana JSON-RPC yang merutekan permintaan klien ke
+node tulis (untuk pengiriman transaksi) dan node baca (untuk
+kueri) milik jaringan channel. Gateway dikonfigurasi melalui variabel lingkungan: `GATEWAY_PORT`,
+`GATEWAY_WRITE_URL`, `GATEWAY_READ_URL`.
+
+Endpoint kesehatan (tanpa autentikasi):
+
+- `GET /health` - pemeriksaan liveness; mengembalikan `200 {"status":"ok"}`
+- `GET /ready` - pemeriksaan kesiapan menyeluruh, memeriksa node tulis + baca; mengembalikan
+  `200 {"status":"ready"}` atau `503 {"status":"degraded"}`
+
+#### Perutean dan Akses Metode RPC
+
+Gateway merutekan `sendTransaction` ke node tulis dan semua metode lainnya ke
+node baca. Permintaan yang lebih besar dari 64 KB ditolak dengan HTTP 413. Saat
+autentikasi diaktifkan, akses metode dibatasi berdasarkan peran JWT. Lihat
+**[Autentikasi & Peran](/developers/docs/tools/private-channels/concepts/auth)** untuk
+matriks metode lengkap.
+
+### Auth Service
+
+Auth Service adalah komponen opsional yang menerbitkan JWT HS256 (kedaluwarsa dalam 24 jam)
+untuk kontrol akses gateway. Layanan ini aktif saat variabel lingkungan `JWT_SECRET`
+diatur. Tanpa variabel tersebut, gateway menerima semua koneksi.
+
+Klaim JWT: `sub` (UUID pengguna), `role` (`"user"` atau `"operator"`), `iss`
+(`"private-channel-auth"`), `aud` (`"private-channel-gateway"`), `exp` (timestamp
+Unix). `iss` dan `aud` divalidasi oleh konfigurasi JWT gateway,
+bukan dideserialisasi ke dalam struct klaim aplikasi: hanya `sub`, `role`, dan
+`exp` yang tersedia bagi kode pada lapisan aplikasi.
+
+Peran:
+
+- `user` - akses dibatasi pada wallet miliknya yang terverifikasi; tidak dapat memanggil `getBlock`,
+  `getTransaction`, atau `simulateTransaction`
+- `operator` - melewati semua pemeriksaan kepemilikan; akses penuh ke metode RPC; harus
+  disediakan di database (tanpa eskalasi mandiri)
+
+### Streamer
+
+Streamer adalah server WebSocket yang mendorong pembaruan status channel ke
+klien yang terhubung secara real time, sehingga tidak perlu melakukan polling RPC. Streamer melakukan polling
+PostgreSQL untuk perubahan status. Streamer merupakan bagian dari stack Docker Compose dasar, bukan
+stack devnet yang di-deploy dalam panduan ini; lihat
+[Referensi konfigurasi](/developers/docs/tools/private-channels/operators/configuration#service-port-reference).
+
+- Port: `8902`, dapat dikonfigurasi melalui `STREAMER_PORT`
+- Koneksi: `ws://localhost:8902`
+- Endpoint kesehatan: `GET /health` - mengembalikan `503` jika ada loop polling internal
+  yang macet lebih dari 30 detik
+
+<Warning>
+  Skema event WebSocket belum didokumentasikan secara publik. Lihat
+  [`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs)
+  untuk detail implementasi hingga dokumentasi formal tersedia.
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## Pipeline Transaksi
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+Transaksi yang dikirim ke Gateway melewati pipeline lima tahap sebelum
+statusnya di-commit:
+
+1. **Dedup** - menyaring transaksi duplikat sebelum masuk ke pipeline
+2. **SigVerify** - memvalidasi tanda tangan transaksi terhadap kunci publik
+   penanda tangan
+3. **Sequencer** - mengurutkan transaksi valid secara deterministik untuk membentuk
+   riwayat kanonis
+4. **Executor** - mengeksekusi transaksi pada lapisan akun channel
+   (BOB Cache + AccountsDB), memperbarui saldo secara offchain
+5. **Settler** - meng-commit hasil transaksi yang terakumulasi ke PostgreSQL dan
+   memperbarui cache Redis; menghasilkan blockhash baru untuk siklus blok berikutnya.
+   Settlement di Mainnet (pemanggilan `ReleaseFunds`) ditangani secara terpisah oleh
+   layanan `operator-private-channel`
+
+## Fitur Utama
+
+### Privasi
+
+Transfer antar peserta channel tidak dicatat di Solana Mainnet. Hanya
+setoran (masuk ke channel) dan penarikan akhir (keluar dari channel)
+yang muncul secara onchain. Identitas pihak lawan dan jumlah transfer tidak terlihat oleh
+pengamat luar selama channel beroperasi.
+
+### Performa
+
+Pipeline offchain menghilangkan waktu blok Solana dari jalur kritis.
+Transfer terkonfirmasi saat sequencer memprosesnya, bukan saat blok Solana
+terkonfirmasi. Hal ini memungkinkan finalitas di bawah satu detik dan throughput melampaui TPS
+native Solana untuk transfer pada lapisan aplikasi.
+
+### Settlement
+
+Setiap penarikan dilindungi oleh bukti Sparse Merkle Tree onchain. Root SMT
+disimpan di `Instance.withdrawal_transactions_root` pada Program Escrow.
+Saat `ReleaseFunds` dipanggil, program pertama-tama memverifikasi bukti eksklusi untuk
+nonce yang belum pernah terlihat terhadap root onchain saat ini, lalu memverifikasi bukti
+inklusi terpisah untuk nonce tersebut terhadap root baru yang diberikan pemanggil. Hanya setelah
+kedua pemeriksaan lolos, program menyimpan root baru, sehingga double-spend mustahil terjadi
+bahkan jika kunci operator disusupi.
+
+## Model Keamanan
+
+**Kunci admin** - mengontrol pembuatan instance (`CreateInstance`) dan penyediaan
+operator (`AddOperator` / `RemoveOperator`). Jika kunci admin disusupi, penyediaan
+operator secara sembarangan menjadi mungkin. `SetNewAdmin` mengalihkan otoritas admin
+secara permanen dalam satu langkah; lindungi kunci admin dengan semestinya.
+
+**Kunci operator** - dapat memanggil `ReleaseFunds` dan `ResetSmtRoot`. Kunci ini tidak dapat
+mencairkan dana tanpa bukti eksklusi SMT yang valid terhadap root onchain
+saat ini. Pemeriksaan `verify_smt_exclusion_proof` onchain adalah lapisan pertahanan
+terakhir terhadap penarikan tidak sah: kunci operator yang disusupi saja
+tidak cukup untuk menguras escrow.
+
+**Root SMT** - disimpan onchain di `Instance.withdrawal_transactions_root`.
+Diperbarui secara atomik pada setiap pemanggilan `ReleaseFunds`. Karena setiap bukti harus
+merujuk nonce yang belum pernah terlihat, double-spend atas saldo channel yang sama
+mustahil terjadi bahkan jika kunci operator disusupi.
+
+**Rotasi pohon** - `Instance.current_tree_index` melacak periode pohon. Saat
+`ResetSmtRoot` dipanggil, fungsi ini menaikkan indeks pohon dan membatalkan semua
+nonce dari periode pohon sebelumnya, sehingga menyediakan awal yang bersih untuk siklus
+settlement baru.
+
+## Keamanan Kunci Operasional
+
+<Warning>
+  Layanan offchain menggunakan istilah signer tersendiri, yang tidak terkait dengan
+  otoritas admin/operator onchain yang dijelaskan pada Model Keamanan di atas.
+  `ADMIN_PRIVATE_KEY` diperlukan oleh setiap layanan operator dan membayar
+  biaya transaksi; `OPERATOR_PRIVATE_KEY` yang terpisah dan opsional menyediakan tanda tangan
+  Operator onchain untuk `ReleaseFunds` dan `ResetSmtRoot`, dan akan memakai nilai
+  `ADMIN_PRIVATE_KEY` jika tidak diatur. Jangan pernah memasukkan kunci admin instance
+  tingkat protokol (digunakan untuk `CreateInstance` / `AddOperator` / `SetNewAdmin`)
+  ke dalam salah satu variabel tersebut atau mengeksposnya saat runtime; simpan kunci itu secara cold dan offline.
+</Warning>
+
+`ReleaseFunds` dan `ResetSmtRoot` memerlukan dua tanda tangan onchain: pembayar biaya
+(dari `ADMIN_PRIVATE_KEY`) dan otoritas PDA Operator (dari
+`OPERATOR_PRIVATE_KEY`, atau `ADMIN_PRIVATE_KEY` jika tidak diatur). Panduan
+deployment ini pada walkthrough devnet memasukkan keypair operator yang dihasilkan ke dalam
+`ADMIN_PRIVATE_KEY` dan membiarkan `OPERATOR_PRIVATE_KEY` tidak diatur, sehingga keypair yang sama
+mengisi kedua peran signer. Perlakukan kunci apa pun yang berakhir di `ADMIN_PRIVATE_KEY` dengan
+kontrol yang sama seperti kunci privat hot wallet:
+
+- Simpan hanya di file `.env` yang di-gitignore, jangan pernah di `.env.devnet` atau konfigurasi
+  apa pun yang di-commit
+- Untuk deployment produksi, pertimbangkan secrets manager (AWS Secrets Manager,
+  HashiCorp Vault) daripada variabel lingkungan plaintext
+- Keypair admin instance tingkat protokol (digunakan untuk memanggil `AddOperator` /
+  `SetNewAdmin`) harus disimpan secara cold; keypair ini hanya diperlukan saat penyiapan instance
+  dan penyediaan operator, bukan saat runtime
+
+`SetNewAdmin` mengalihkan hak admin **secara permanen dalam satu transaksi**:
+admin saat ini tidak memiliki jalur pemulihan tanpa kerja sama admin baru. Jangan
+memanggilnya tanpa memverifikasi alamat tujuan.
+
+## Langkah Berikutnya
+
+<Columns cols={2}>
+  <Card
+    title="Quickstart"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Siapkan lingkungan Anda dan hasilkan klien TypeScript.
+  </Card>
+  <Card title="Channel" href="/developers/docs/tools/private-channels/concepts/channels">
+    Pahami peserta dan siklus hidup channel.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Pahami cara bukti penarikan diverifikasi secara onchain.
+  </Card>
+  <Card
+    title="Instruksi"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    Referensi instruksi lengkap untuk semua program.
+  </Card>
+</Columns>

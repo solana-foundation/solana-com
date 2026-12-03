@@ -1,0 +1,325 @@
+---
+title: Todennus ja roolit
+description:
+  JWT-todennus ja roolipohjainen pääsynhallinta Private Channels -tuotteessa
+---
+
+## Yleiskatsaus
+
+Private Channels sisältää valinnaisen Auth Service -palvelun, joka rajaa gatewayn käyttöä
+JWT-todennuksella ja roolipohjaisella pääsynhallinnalla (RBAC). Kun
+todennus on poissa käytöstä, gateway hyväksyy kaikki yhteydet. Kun se on käytössä,
+asiakkaiden on esitettävä voimassa oleva JWT jokaisessa pyynnössä.
+
+Tämä sivu palvelee molempia kohderyhmiä:
+
+- **Kehittäjät** - rekisteröityminen, kirjautuminen, lompakon vahvistus ja
+  todennettujen pyyntöjen tekeminen
+- **Operaattorit** - auth-palvelun käyttöönotto, `JWT_SECRET`-arvon määrittäminen ja
+  `operator`-roolin myöntäminen
+
+## Todennuksen käyttöönotto
+
+Todennus otetaan käyttöön asettamalla `JWT_SECRET` (ei tyhjä) sekä
+gatewayssa että Auth Service -palvelussa. Auth Service vaatii lisäksi
+`AUTH_DATABASE_URL`-arvon.
+
+Kun `JWT_SECRET`-arvoa ei ole asetettu, gateway toimii avoimessa tilassa; tokenia ei
+vaadita.
+
+> **Docker Compose:** Auth-palvelu on Docker Composen profiili, eikä sitä **käynnistetä
+> oletuksena**. Jos haluat sisällyttää sen, anna `docker compose` -komennolle `--profile auth`
+> ja lisää `--env-file .env`, jotta salaisuudet kuten
+> `JWT_SECRET` ja `POSTGRES_PASSWORD` varmasti ratkeavat (Compose poistaa
+> automaattisen `.env`-tiedoston latauksen käytöstä heti, kun mikä tahansa `--env-file`-lippu annetaan):
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## Auth Service API
+
+Kaikki päätepisteet sijaitsevat polun `/auth` alla. Auth-palvelu kuuntelee porttia `AUTH_PORT`
+(oletus `8903`).
+
+### `POST /auth/register`
+
+Luo uusi tili. Kaikki käyttäjät rekisteröidään `user`-roolilla.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- Käyttäjänimi: 5–32 merkkiä, aakkosnumeerisia sekä `_` ja `-`
+- Salasana: 6–128 merkkiä
+- Palauttaa luodun käyttäjän; salasanaa ei koskaan palauteta
+
+### `POST /auth/login`
+
+Todenna ja vastaanota allekirjoitettu JWT, joka on voimassa 24 tuntia.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+Palauttaa `{ "token": "<jwt>" }`. Sekä väärä käyttäjänimi että väärä salasana palauttavat
+`401`, jotta käyttäjänimien selvittäminen estetään.
+
+### `POST /auth/challenge-wallet`
+
+Pyydä allekirjoitushaaste Solana-lompakon omistuksen todistamiseksi. Vaatii
+voimassa olevan JWT:n; pyynnöllä ei ole runkoa.
+
+Palauttaa viestin, noncen ja vanhenemisajan. Haaste vanhenee 10 minuutissa. Allekirjoita
+`message` täsmälleen sellaisena kuin se palautetaan; se sisältää käyttäjän tunnuksen ja noncen:
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+Lähetä allekirjoitettu haaste lompakon rekisteröimiseksi vahvistetuksi. Vaatii voimassa olevan
+JWT:n.
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+Palvelu muodostaa haasteviestin uudelleen, tarkistaa Ed25519-allekirjoituksen
+ja tallentaa lompakon. Jokainen nonce voidaan käyttää vain kerran; uudelleentoistot
+hylätään vastauksella `400 invalid or expired challenge`.
+
+Palauttaa `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`.
+
+### `GET /auth/wallets`
+
+Listaa kaikki todennetun käyttäjän vahvistetut lompakot. Vaatii voimassa olevan JWT:n.
+
+### `DELETE /auth/wallets/{pubkey}`
+
+Poistaa vahvistetun lompakon todennetun käyttäjän tililtä. Vaatii voimassa olevan
+JWT:n. Palauttaa onnistuessaan `204` tai `400 wallet not associated with this user`, jos
+lompakkoa ei ole liitetty käyttäjään.
+
+### `GET /health`
+
+Elossaolotarkistus. Palauttaa `200` ja tyhjän rungon. Todennusta ei vaadita.
+
+## JWT:n rakenne
+
+Tokenit käyttävät HS256-algoritmia ja vanhenevat 24 tuntia myöntämisen jälkeen.
+
+| Claim  | Arvo                           |
+| ------ | ------------------------------- |
+| `sub`  | Käyttäjän UUID                       |
+| `role` | `"user"` tai `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | Unix-aikaleima (24 h myöntämisestä) |
+
+> `iss` ja `aud` ovat JWT:n hyötykuormassa, mutta gatewayn JWT-määritykset
+> validoivat ne, eikä niitä deserialisoida sovelluksen claims-structiin.
+> Sovelluskerroksen koodilla on käytössään vain `sub`, `role` ja `exp`.
+
+Välitä token `Authorization`-otsikossa:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## Roolit
+
+### user
+
+Oletusrooli rekisteröitymisen yhteydessä.
+
+- Pääsy rajataan käyttäjän omiin vahvistettuihin lompakoihin
+- Estetty: `getBlock`, `getTransaction`, `simulateTransaction`
+- Voi: kutsua Escrow Programin `Deposit`-metodia, aloittaa nostot
+  `WithdrawFunds`-metodilla
+
+### operator
+
+Korotettu rooli. Se on myönnettävä suoraan; `user`-roolista ei ole
+itsepalvelupolkua `operator`-rooliin.
+
+**Myönnä rooli** Admin CLI:llä (`auth-admin`, asennettu palveluiden
+Docker-imageen). Se lukee auth-tietokannan URL-osoitteen muuttujasta `AUTH_DATABASE_URL` ja
+tunnistaa käyttäjät käyttäjänimen perusteella:
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+Suora SQL toimii myös:
+
+<Warning>
+  Tämä on etuoikeutettu tietokantaoperaatio. Rajoita Auth Service -tietokannan
+  käyttöä vastaavasti ja auditoi kaikki roolimuutokset.
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**Rekisteröi lompakko ohittamalla itsevahvistuskulku (Admin CLI, `auth-admin`,
+samat ympäristömuuttujat kuin yllä):**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+Tämä lisää vahvistetun lompakon suoraan `verified_wallets`-tauluun ohittaen
+challenge/verify-kulun. Pakottaa yksilöllisyysrajoitteen kohteelle
+`(user_id, pubkey)`. Se **ei** myönnä `operator`-roolia yksinään; käytä siihen
+`set-role`-komentoa tai yllä olevaa SQL-päivitystä. Tämä komento on tarkoitettu
+lompakon liittämiseen tiliin (esimerkiksi palvelutiliin) ilman interaktiivista
+challenge/verify-kulkua.
+
+**Ominaisuudet:**
+
+- Ohittaa kaikki lompakon omistuksen tarkistukset
+- Täysi pääsy kaikkiin gatewayn RPC-metodeihin, mukaan lukien `getBlock`,
+  `getTransaction`, `simulateTransaction`
+- Vaaditaan: `ReleaseFunds`, `ResetSmtRoot` (`RotateBitmap` upstreamin `main`-haarassa)
+
+## Täysi todennuskulku
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## Todennettujen pyyntöjen tekeminen
+
+Lähetä token jokaisen gateway-pyynnön mukana. Tämä esimerkki lukee käyttäjän kanavan
+token account -tilin saldon, jota `user`-rooli saa kysellä, koska
+tilin omistaja on yksi käyttäjän vahvistetuista lompakoista:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+Kanavan RPC palvelee vain alla olevan
+[käyttöoikeusmatriisin](#rpc-method-access-matrix) metodeja. Siinä ei ole `getBalance`-metodia, joten
+lue token-saldot `getTokenAccountBalance`-metodilla.
+
+## Gateway-päätepisteet
+
+Nämä päätepisteet eivät vaadi todennusta:
+
+| Päätepiste  | Metodi | Kuvaus                               | Onnistuminen                  | Epäonnistuminen                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | Elossaolotarkistus                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | Syvä valmiustarkistus; luotaa kirjoitus- ja lukusolmut | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+`JWT_SECRET`-arvon ja gatewayn ympäristömuuttujien viitteen löydät kohdasta
+[Konfiguraatioviite](/developers/docs/tools/private-channels/operators/configuration).
+
+## RPC-metodien käyttöoikeusmatriisi
+
+Gateway tunnistaa seuraavat metodit. Kun `JWT_SECRET` on asetettu,
+pääsy riippuu JWT-roolista:
+
+| Metodi                        | Reitti      | Ei JWT:tä | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | Kirjoitussolmu | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getSlot`                     | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getSupply`                   | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | Lukusolmu  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | Lukusolmu  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | Lukusolmu  | 401    | omistukseen sidottu¹ | ✓          |
+| `getTokenAccountBalance`      | Lukusolmu  | 401    | omistukseen sidottu¹ | ✓          |
+| `getSignaturesForAddress`     | Lukusolmu  | 401    | omistukseen sidottu¹ | ✓          |
+| `getBlock`                    | Lukusolmu  | 401    | 403              | ✓          |
+| `getTransaction`              | Lukusolmu  | 401    | 403              | ✓          |
+| `simulateTransaction`         | Lukusolmu  | 401    | 403              | ✓          |
+
+¹ **Omistukseen sidottu**: SPL Token account -tilin kohdalla (owner-kenttä on `TokenkegQ...`
+tai `TokenzQ...`, data vähintään 165 tavua) gateway tarkistaa, että
+`owner`- tai `delegate`-kenttä vastaa jotakin todennetun käyttäjän vahvistetuista
+lompakoista. Muiden tilityyppien kohdalla (System Program -lompakko tai tuntematon
+PDA) se tarkistaa sen sijaan, onko kysytty pubkey itse yksi käyttäjän
+vahvistetuista lompakoista, koska tällaisilla tileillä ei ole tarkastettavaa owner/delegate-kenttää.
+Jos jompikumpi tarkistus epäonnistuu, palautetaan 403.
+
+² Ei palvella commitissa `c9e2240`, johon nämä dokumentit perustuvat; upstreamin
+`main` lisää sen.

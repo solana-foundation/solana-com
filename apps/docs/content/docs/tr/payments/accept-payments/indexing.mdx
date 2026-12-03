@@ -1,0 +1,322 @@
+---
+title: İndeksleme
+description:
+  Yüksek hacimli ödeme sistemleri için üretim seviyesinde işlem izleme
+---
+
+`getSignaturesForAddress` ve `getTransaction` gibi RPC yöntemleri düşük hacimli
+doğrulama için işe yarar, ancak üretim ortamındaki ödeme sistemleri daha sağlam
+bir altyapıya ihtiyaç duyar. Bu rehber; gerçek zamanlı işlem akışı, geçmiş verilere
+erişim ve instruction düzeyinde ayrıştırma için temel araçları ve kalıpları kapsar.
+
+## İndekslemenin Önemi
+
+Standart RPC'nin geniş ölçekte ödeme işleme için sınırlamaları vardır:
+
+- **Hız sınırları:** Herkese açık ve hatta ücretli RPC uç noktalarında bile sorgu sınırları vardır
+- **Kalıcılık yok:** RPC size yalnızca mevcut durumu verir, geçmişe dönük analitik sunmaz
+- **Polling yükü:** `getSignaturesForAddress` yöntemini tekrar tekrar çağırmak
+  verimsizdir
+- **Düşük ayrıntı düzeyi:** İşlem öncesi/sonrası bakiyeler, karmaşık işlemler
+  içindeki tekil transferleri göstermez
+
+İndeksleme çözümleri, blockchain verilerini kaynağında alıp amaca özel API'ler
+aracılığıyla sunarak bu sorunları çözer.
+
+## Ham ve Ayrıştırılmış İşlem Verisi
+
+Bir indeksleme yaklaşımı seçmeden önce Solana işlemlerinin neler içerdiğini
+anlayın. Ham işlem verisi kompakt ikili kodlama kullanır—hesaplara indekslerle
+başvurulur ve instruction data, Base58 kodlu anlaşılmaz baytlar olarak görünür:
+
+```typescript
+// Raw: Requires manual decoding
+{ "programIdIndex": 6, "accounts": [2, 3, 4], "data": "3DfbZhE3qCnV" }
+
+// Parsed: Ready for business logic
+{
+  "type": "TRANSFER",
+  "tokenTransfers": [{
+    "fromUserAccount": "8PLd...9Nt8w3",
+    "toUserAccount": "7GLg...k487Ma",
+    "tokenAmount": 100.50,
+    "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"  // USDC
+  }]
+}
+```
+
+Ödeme sistemleri için **ayrıştırma şarttır**—ondalık değere göre ayarlanmış
+tutarlara, çözümlenmiş cüzdan adreslerine ve çıkarılmış memo alanlarına ihtiyacınız vardır.
+
+## Yellowstone gRPC
+
+Geyser, Solana'nın gerçek zamanlı hesap ve işlem verilerini doğrudan validator'lardan
+akıtmak için kullanılan eklenti arayüzüdür. RPC'yi sürekli sorgulamak (polling) yerine,
+güncellemeler işlendikçe ileten bir akışa abone olursunuz—bu da WebSocket
+aboneliklerindeki ~200-400 ms'ye kıyasla **100 ms'nin altında gecikme** sağlar.
+[Yellowstone gRPC](https://github.com/rpcpool/yellowstone-grpc), Geyser eklenti arayüzünün en yaygın kullanılan
+uygulamalarından biridir. Yellowstone şunlar için gerçek zamanlı bir akış çözümüdür:
+
+- Hesap güncellemeleri
+- İşlemler
+- Girdiler
+- Blok bildirimleri
+- Slot bildirimleri
+
+Yellowstone'u kullanmak için bir RPC hizmet sağlayıcısından gRPC uç noktası almanız
+gerekir. Bazı seçenekler:
+
+- [Triton](https://docs.triton.one/project-yellowstone/dragons-mouth-grpc-subscriptions)
+- [Helius](https://www.helius.dev/docs/grpc)
+- [QuickNode](https://marketplace.quicknode.com/add-on/yellowstone-grpc-geyser-plugin)
+- [Alchemy](https://www.alchemy.com/docs/reference/yellowstone-grpc-overview)
+- [Carbium](https://carbium.sh/docs/stream)
+
+<CodeGroup>
+
+```rust Rust
+use std::collections::HashMap;
+
+use futures::{SinkExt, StreamExt};
+use yellowstone_grpc_client::GeyserGrpcClient;
+use yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof;
+use yellowstone_grpc_proto::prelude::*;
+
+let mut client = GeyserGrpcClient::build_from_shared("https://grpc-endpoint:10000")?
+    .x_token(Some("YOUR_TOKEN".to_string()))?
+    .connect()
+    .await?;
+
+let (mut tx, mut rx) = client.subscribe().await?;
+
+let mut filter = HashMap::new();
+filter.insert("payments".to_string(), SubscribeRequestFilterTransactions {
+    account_include: vec!["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".to_string()],
+    vote: Some(false),
+    failed: Some(false),
+    ..Default::default()
+});
+
+tx.send(SubscribeRequest {
+    transactions: filter,
+    commitment: Some(CommitmentLevel::Confirmed as i32),
+    ..Default::default()
+}).await?;
+
+while let Some(msg) = rx.next().await {
+    if let Some(UpdateOneof::Transaction(tx)) = msg?.update_oneof {
+        // Raw protobuf data - requires parsing
+        println!("Transaction: {:?}", tx.transaction);
+    }
+}
+```
+
+```typescript TypeScript
+import Client, { CommitmentLevel } from "@triton-one/yellowstone-grpc";
+import { getBase58Decoder } from "@solana/kit";
+
+const client = new Client("https://grpc-endpoint:10000", "YOUR_TOKEN", undefined);
+await client.connect();
+const stream = await client.subscribe();
+
+stream.write({
+  transactions: {
+    payments: {
+      accountInclude: ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
+      vote: false,
+      failed: false
+    }
+  },
+  commitment: CommitmentLevel.CONFIRMED
+});
+
+stream.on("data", (update) => {
+  if (update.transaction) {
+    // Raw protobuf data - the signature arrives as 64 raw bytes
+    const signature = update.transaction.transaction?.signature;
+    if (signature) {
+      console.log("Transaction:", getBase58Decoder().decode(signature));
+    }
+  }
+});
+```
+
+</CodeGroup>
+
+Rust örneği, `futures` ve `tokio` ile birlikte `yellowstone-grpc-client` 17 ve
+`yellowstone-grpc-proto` 14 sürümlerini kullanır; TypeScript örneği ise
+`@triton-one/yellowstone-grpc` 10 sürümünü kullanır.
+
+<Note>
+  Yellowstone, JSON değil ham Protocol Buffer verisi döndürür. İkili instruction data'yı
+  program IDL'leri veya ayrıştırma kütüphaneleriyle çözmeniz gerekir. Yellowstone
+  verilerini ayrıştırmaya yönelik bazı seçenekleri inceleyelim.
+</Note>
+
+**Kaynaklar:**
+
+- [Yellowstone gRPC deposu](https://github.com/rpcpool/yellowstone-grpc)
+- [Triton akış dokümanları](https://docs.triton.one/chains/solana/streaming)
+
+### Carbon
+
+[Carbon](https://github.com/sevenlabs-hq/carbon), Yellowstone gRPC üzerine kurulu, üretim seviyesinde indexer'lar
+geliştirmek için bir Rust framework'üdür. Pipeline mimarisi veri kaynaklarını
+decoder'lara, onları da özel işlemcilere bağlar:
+
+```rust
+use carbon_core::pipeline::Pipeline;
+
+Pipeline::builder()
+    .datasource(yellowstone_grpc_source)
+    .instruction(TokenProgramDecoder, PaymentProcessor)
+    .metrics(Arc::new(PrometheusMetrics::new()))
+    .build()?
+    .run()
+    .await?;
+```
+
+Carbon, popüler programlar için **40'tan fazla hazır decoder** içerir. Ödeme
+sistemlerinde Token Program decoder'ı tüm transfer varyantlarını işlerken, sizin
+işlemciniz iş mantığını uygular. Bu işlemci `carbon-core` ve
+`carbon-token-program-decoder` 2.0 kullanır:
+
+```rust
+use carbon_core::{
+    error::CarbonResult, instruction::InstructionProcessorInputType, processor::Processor,
+};
+use carbon_token_program_decoder::instructions::TokenProgramInstruction;
+
+impl Processor<InstructionProcessorInputType<'_, TokenProgramInstruction>> for PaymentProcessor {
+    async fn process(
+        &mut self,
+        input: &InstructionProcessorInputType<'_, TokenProgramInstruction>,
+    ) -> CarbonResult<()> {
+        // The decoder has already matched each account to its role
+        let (destination, amount) = match input.decoded_instruction {
+            TokenProgramInstruction::Transfer { data, accounts, .. } => {
+                (accounts.destination, data.amount)
+            }
+            TokenProgramInstruction::TransferChecked { data, accounts, .. } => {
+                (accounts.destination, data.amount)
+            }
+            _ => return Ok(()),
+        };
+
+        // `destination` is a token account, so watch your token accounts
+        if self.watched_token_accounts.contains(&destination) {
+            let signature = input.metadata.transaction_metadata.signature;
+            notify_payment(signature, destination, amount).await;
+        }
+        Ok(())
+    }
+}
+```
+
+**Kaynaklar:**
+
+- [Carbon GitHub](https://github.com/sevenlabs-hq/carbon)
+- [Yellowstone ve Carbon: Solana Program Verilerini Gerçek Zamanlı Ayrıştırma](https://www.quicknode.com/guides/solana-development/tooling/geyser/yellowstone-carbon)
+
+### Vixen
+
+[Yellowstone Vixen](https://github.com/rpcpool/yellowstone-vixen), ham Yellowstone olaylarını yapılandırılmış, tipli
+verilere dönüştürmek için açık kaynaklı bir Rust framework'üdür. **Parser + Handler**
+mimarisini kullanır:
+
+- **Parser'lar** ham Solana olaylarını tipli yapılara dönüştürür (deserialize)
+- **Handler'lar** ayrıştırılmış veriler üzerinde iş mantığınızı yürütür
+- **Pipeline'lar** parser'ları handler'lara yapılandırılabilir akışlarla bağlar
+
+Bu kod parçaları Vixen 0.7 kullanır. En yeni Yellowstone crate'leriyle derlenmez;
+bu yüzden `yellowstone-grpc-client` ve `yellowstone-grpc-proto` sürümlerini
+Vixen'in yayımlandığı sürümlere sabitleyin:
+
+```toml Cargo.toml
+[dependencies]
+yellowstone-vixen = "0.7"
+yellowstone-vixen-spl-token-parser = "0.7"
+yellowstone-vixen-yellowstone-grpc-source = "0.7"
+yellowstone-grpc-client = "=13.2.1"
+yellowstone-grpc-proto = "=12.5.0"
+```
+
+`config`, gRPC uç noktanızı ve token'ınızı içeren bir TOML dosyasından okuduğunuz
+`VixenConfig` nesnesidir:
+
+```rust
+use yellowstone_vixen::{Pipeline, Runtime};
+use yellowstone_vixen_spl_token_parser::AccountParser;
+use yellowstone_vixen_yellowstone_grpc_source::YellowstoneGrpcSource;
+
+// Build a pipeline that parses Token Program accounts. run() starts its own
+// Tokio runtime, so call it from a synchronous main (or use run_async().await).
+Runtime::<YellowstoneGrpcSource>::builder()
+    .account(Pipeline::new(AccountParser, [payment_handler]))
+    .build(config)
+    .run();
+```
+
+Vixen, **SPL Token** ve **Token-2022** için yerleşik parser'lar içerir ve herhangi
+bir Solana IDL'sinden parser üretmeyi destekler. Ödeme izleme için token parser'ı;
+transferlere, mint'lere ve hesap durumlarına tipli erişim sağlar:
+
+```rust
+use std::collections::HashSet;
+
+use yellowstone_vixen::{vixen_core::AccountUpdate, Handler, HandlerResult};
+use yellowstone_vixen_spl_token_parser::{account::Account, Pubkey, TokenProgramState};
+
+// Pipelines require handlers to implement Debug
+#[derive(Debug)]
+pub struct PaymentHandler {
+    watched_wallets: HashSet<Pubkey>,
+}
+
+impl Handler<TokenProgramState, AccountUpdate> for PaymentHandler {
+    async fn handle(&self, state: &TokenProgramState, _raw: &AccountUpdate) -> HandlerResult<()> {
+        if let Some(Account::TokenAccount(account)) = &state.account {
+            if self.watched_wallets.contains(&account.owner) {
+                process_balance_change(account).await;
+            }
+        }
+        Ok(())
+    }
+}
+```
+
+**Kaynaklar:**
+
+- [Yellowstone Vixen GitHub](https://github.com/rpcpool/yellowstone-vixen)
+- [Vixen Streams](https://blog.triton.one/introducing-vixen-streams-real-time-parsed-solana-program-streaming/) -
+  Triton'ın Vixen üzerine kurulu barındırılan hizmeti
+
+## Firehose ve Substreams
+
+Firehose, aynı soruna ikinci bir yaklaşımdır: blokları zincirden alır ve bir
+validator eklentisinden akıtmak yerine düz dosya (flat-file) formatında kalıcı hale
+getirir. Bu sayede aynı pipeline hem gerçek zamanlı hem de geçmiş okumalara hizmet
+eder; böylece bir ödeme sistemi, bir gRPC akışını toplu RPC sorgularıyla eşleştirmek
+yerine tek bir entegrasyonla hem geçmişi doldurabilir (backfill) hem de akışı
+takip edebilir (tail).
+
+[Substreams](https://docs.substreams.dev/), Firehose'un üzerinde çalışır. Modülleri Rust ile yazar,
+paketler ve blok akışına karşı paralel olarak çalıştırırsınız. Çıktı PostgreSQL veya
+ClickHouse'a yazılabilir, bir tüketiciye akıtılabilir ya da subgraph veri kaynağı
+olarak kullanılabilir. Ödemelerde instruction düzeyinde ayrıştırma burada yer alır:
+bir modül SPL transferlerini veya DEX swap'lerini bir kez çözer ve her tüketici ham
+instruction data'yı yeniden ayrıştırmak yerine çözülmüş sonucu okur.
+
+Substreams, Solana mainnet ve devnet'i destekler. Barındırılan uç noktalar,
+Firehose ve Substreams projelerini StreamingFast ile birlikte sürdüren
+[Pinax](https://app.pinax.network/docs/substreams) ve [StreamingFast](https://substreams.dev/) tarafından sunulur.
+
+## Başlarken
+
+Birçok RPC sağlayıcısı barındırılan indeksleme altyapısı sunar. Webhook'lar,
+gelişmiş API'ler ve gRPC akışı sunan sağlayıcıların güncel listesi için
+[solana.com/rpc](https://solana.com/rpc) adresine bakın.
+
+Firehose ve Substreams yolu için yukarıda [Firehose ve Substreams](#firehose-and-substreams) altında
+listelenen barındırılan uç noktaları kullanın. Bunlar RPC sağlayıcısı değil, akış
+veri hizmetleridir; bu nedenle solana.com/rpc listesinde yer almazlar.

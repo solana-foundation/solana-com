@@ -1,0 +1,97 @@
+---
+title: تحرير الأموال
+description:
+  تحرر الرموز من الضمان (escrow) إلى محفظة المستخدم بعد التحقق من إثبات استبعاد SMT
+---
+
+يستدعيها مشغّل مُهيّأ لتحرير الرموز المحتجزة في الضمان إلى محفظة المستخدم على Mainnet،
+بشرط وجود إثبات استبعاد صالح في Sparse Merkle Tree لرقم nonce الخاص
+بالسحب.
+
+<Info>
+  توثّق هذه الصفحة تصميم Sparse Merkle Tree في solana-private-channels
+  عند الإيداع `c9e2240`، وهو مصدر البرنامج المنشور على devnet (راجع
+  [التثبيت](/developers/docs/tools/private-channels/quickstart/installation)).
+  منذ الإيداع `46a8e24` (2026-09-09)، يستخدم الفرع الرئيسي `main` في المستودع الأصلي
+  خريطة بتات للسحب على السلسلة بدلًا من ذلك، ولا تتضمن العملاء المولَّدون من `main`
+  معاملات SMT ولا `ResetSmtRoot`.
+</Info>
+
+## الحسابات
+
+| الحساب                          | قابل للكتابة | موقّع | الوصف                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | دافع الرسوم                                                          |
+| `operator`                       |          | ✓      | موقّع المشغّل                                                    |
+| `instance`                       | ✓        |        | PDA لنسخة الضمان (يتم تحديث الجذر على السلسلة)                        |
+| `operator_pda`                   |          |        | PDA للمشغّل يثبت أن الموقّع مُهيّأ                     |
+| `mint`                           |          |        | mint الخاص برمز SPL                                                     |
+| `allowed_mint`                   |          |        | AllowedMint PDA - يتحقق من أن mint مسموح به في هذه النسخة |
+| `user_ata`                       | ✓        |        | associated token account الخاص بالمستلم (الوجهة)                 |
+| `instance_ata`                   | ✓        |        | associated token account الخاص بالضمان (المصدر)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | PDA لجهة إصدار الأحداث من أجل CPI الخاص بـ `EmitEvent`                            |
+| `private_channel_escrow_program` |          |        | برنامج الضمان (إشارة ذاتية من أجل CPI)                            |
+
+## المعاملات
+
+| المعامل             | النوع        | الوصف                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | كمية الرموز المراد تحريرها                                   |
+| `user`                | `Pubkey`    | محفظة المستلم على Mainnet                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | جذر SMT المحدّث بعد تضمين nonce الخاص بهذا السحب      |
+| `transaction_nonce`   | `u64`       | nonce فريد يعرّف ورقة هذا السحب في SMT      |
+| `sibling_proofs`      | `[u8; 512]` | 16 تجزئة شقيقة (32 بايت لكل منها) لإثبات استبعاد SMT |
+
+## القيمة المُرجَعة
+
+تُرجِع `TransactionBuilder` يمكن استخدامه لبناء المعاملة
+وإرسالها.
+
+## مثال
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## ملاحظات مهمة
+
+- يجب أن يكون المستدعي مشغّلًا مُهيّأً: يجب أن يكون `operator_pda` موجودًا (يتم إنشاؤه عبر
+  `AddOperator`)؛ ويؤدي PDA غير صالح إلى إطلاق الخطأ `InvalidOperatorPda`
+- يبلغ حجم `sibling_proofs` بالضبط 512 بايت (16 × تجزئة بحجم 32 بايت، بما يطابق ارتفاع
+  شجرة SMT البالغ 16). يعرّف العميل المولَّد النوعين `siblingProofs` و
+  `newWithdrawalRoot` على أنهما `number[]`، لذا حوّل `Uint8Array` باستخدام
+  `Array.from(...)`
+- `new_withdrawal_root` هو جذر SMT المحدّث بعد تضمين nonce الخاص بهذا
+  السحب. احسبه خارج السلسلة قبل الاستدعاء
+- يجب أن يكون `transaction_nonce` صالحًا لـ `Instance.current_tree_index`؛ ويؤدي
+  nonce غير صالح إلى إطلاق الخطأ `InvalidTransactionNonceForCurrentTreeIndex`
+- يشغّل البرنامج أولًا `verify_smt_exclusion_proof` لإثبات أن nonce
+  غير موجود بعد في الجذر الحالي، ثم يشغّل `verify_smt_inclusion_proof` منفصلًا يثبت أن nonce
+  موجود في `new_withdrawal_root` الذي يوفّره
+  المستدعي. وفشل أيٍّ من الفحصين يؤدي إلى إطلاق الخطأ
+  `InvalidSmtProof`
+- لا يتم تحديث `Instance.withdrawal_transactions_root` بشكل ذري إلا بعد نجاح كلا الفحصين؛
+  ولا يمكن إعادة استخدام nonce
+- يُصدر حدثًا عبر CPI الخاص بـ `EmitEvent`

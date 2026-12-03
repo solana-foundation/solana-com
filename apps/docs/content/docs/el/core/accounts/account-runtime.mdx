@@ -1,0 +1,136 @@
+---
+title: Runtime λογαριασμών
+sidebarTitle: "Runtime λογαριασμών"
+description:
+  Πώς το runtime της Solana φορτώνει και επικυρώνει τους λογαριασμούς πριν από την εκτέλεση, και η μορφή σειριοποίησης που χρησιμοποιείται για τη μεταβίβαση των δεδομένων λογαριασμών στα προγράμματα.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/constants-reference
+---
+
+<Info>
+  **Σύνοψη**
+
+  Πριν από την εκτέλεση, το runtime φορτώνει τους λογαριασμούς, επικυρώνει τον πληρωτή των τελών, ελέγχει
+  την απαλλαγή από rent και σειριοποιεί τα δεδομένα των λογαριασμών σε μια διάταξη μνήμης στην οποία τα προγράμματα
+  μπορούν να έχουν πρόσβαση.
+</Info>
+
+<Note>
+  Αυτή η σελίδα καλύπτει εσωτερικά στοιχεία του runtime. Οι περισσότεροι προγραμματιστές δεν χρειάζονται αυτές τις
+  πληροφορίες για τη δημιουργία προγραμμάτων. Δείτε τη σελίδα [Δομή
+  λογαριασμού](/developers/docs/core/accounts/account-structure) για την οπτική
+  γωνία του προγραμματιστή.
+</Note>
+
+## Φόρτωση λογαριασμών
+
+Πριν εκτελεστεί μια συναλλαγή, το runtime φορτώνει όλους τους λογαριασμούς στους οποίους γίνεται αναφορά μέσω της
+[`load_transaction_accounts()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L489-L519).
+Η διαδικασία αυτή εκτελεί διάφορους ελέγχους επικύρωσης:
+
+1. **Επικύρωση του πληρωτή των τελών**: Ο πληρωτής των τελών (ο πρώτος λογαριασμός) πρέπει να υπάρχει, να είναι
+   λογαριασμός συστήματος ή λογαριασμός nonce και να διαθέτει αρκετά lamports για την κάλυψη των τελών
+   ([`validate_fee_payer()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)).
+   Μετά την πληρωμή των τελών, ο λογαριασμός πρέπει είτε να παραμένει απαλλαγμένος από rent είτε να καταλήγει
+   σε ακριβώς 0 lamports. Δεν μπορεί να καταλήξει μεταξύ 0 και του ελάχιστου ορίου απαλλαγής από rent.
+   Οι λογαριασμοί nonce πρέπει πάντα να διατηρούν αρκετά lamports ώστε να παραμένουν απαλλαγμένοι από rent. Αν
+   ο πληρωτής δεν είναι ούτε λογαριασμός συστήματος ούτε λογαριασμός nonce, η συναλλαγή
+   αποτυγχάνει με `TransactionError::InvalidAccountForFee`.
+
+2. **Όριο μεγέθους φορτωμένων δεδομένων**: Το συνολικό μέγεθος όλων των φορτωμένων λογαριασμών (συμπεριλαμβανομένου
+   ενός
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   64 byte ανά λογαριασμό) δεν πρέπει να υπερβαίνει το
+   [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (64 MiB). Η υπέρβαση αυτού του ορίου προκαλεί
+   `TransactionError::MaxLoadedAccountsDataSizeExceeded`.
+
+3. **Επικύρωση program account**: Κάθε πρόγραμμα που καλείται από μια εντολή πρέπει να
+   υπάρχει και να ανήκει σε έναν έγκυρο loader: ένα από τα
+   [`PROGRAM_OWNERS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account/src/lib.rs#L802)
+   (BPF Loader Upgradeable, BPF Loader, BPF Loader Deprecated, Loader V4) ή τον
+   native loader. Αν το program account δεν υπάρχει, η συναλλαγή αποτυγχάνει
+   με `TransactionError::ProgramAccountNotFound`. Αν υπάρχει αλλά έχει
+   μη έγκυρο κάτοχο, η συναλλαγή αποτυγχάνει με
+   `TransactionError::InvalidProgramForExecution`.
+
+4. **Ανύπαρκτοι λογαριασμοί**: Οι λογαριασμοί που δεν υπάρχουν onchain φορτώνονται ως
+   προεπιλεγμένοι λογαριασμοί (0 lamports, κενά δεδομένα, με κάτοχο το System Program) με
+   το `rent_epoch` ορισμένο σε `u64::MAX`.
+
+## Μορφή σειριοποίησης BPF
+
+Όταν καλείται ένα πρόγραμμα, το runtime σειριοποιεί τους λογαριασμούς σε ένα συνεχόμενο
+buffer μνήμης και το μεταβιβάζει στο BPF VM. Η μορφή σειριοποίησης (για την
+τυπική στοιχισμένη μορφή που χρησιμοποιούν όλοι οι loaders εκτός από τον παρωχημένο loader-v1) ορίζεται στη
+[`serialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L474-L578).
+
+Το buffer ξεκινά με ένα `u64` (8 byte, little-endian) που περιέχει τον αριθμό των
+λογαριασμών. Στη συνέχεια, για κάθε λογαριασμό της εντολής, το buffer περιέχει:
+
+| Μετατόπιση        | Μέγεθος            | Πεδίο                                  | Τύπος                                                                                                      |
+| ------------- | --------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 0             | 1               | δείκτης διπλότυπου                       | `u8` (`0xFF` = μοναδικός, index = διπλότυπο αυτού του λογαριασμού)                                                 |
+| 1             | 1               | is_signer                              | `u8` (0 ή 1)                                                                                             |
+| 2             | 1               | is_writable                            | `u8` (0 ή 1)                                                                                             |
+| 3             | 1               | executable                             | `u8` (0 ή 1)                                                                                             |
+| 4             | 4               | original_data_len (δεσμευμένο, πάντα 0) | `[0u8; 4]`                                                                                                |
+| 8             | 32              | key                                    | `Pubkey`                                                                                                  |
+| 40            | 32              | owner                                  | `Pubkey`                                                                                                  |
+| 72            | 8               | lamports                               | `u64` (little-endian)                                                                                     |
+| 80            | 8               | data_len                               | `u64` (little-endian)                                                                                     |
+| 88            | data_len        | data                                   | `[u8]`                                                                                                    |
+| 88 + data_len | 10240 + padding | χώρος realloc + στοίχιση              | Γεμισμένο με μηδενικά έως το `MAX_PERMITTED_DATA_INCREASE` (10 KiB) + padding για στοίχιση στο `BPF_ALIGN_OF_U128` (8 byte) |
+| ...           | 8               | rent_epoch                             | `u64` (little-endian)                                                                                     |
+
+Μετά από όλους τους λογαριασμούς, το buffer προσαρτά:
+
+| Μέγεθος                 | Πεδίο                                       |
+| -------------------- | ------------------------------------------- |
+| 8                    | instruction_data_len (`u64`, little-endian) |
+| instruction_data_len | instruction_data                            |
+| 32                   | program_id (`Pubkey`)                       |
+
+Για τους διπλότυπους λογαριασμούς, γράφεται μόνο 1 byte (ο δείκτης διπλότυπου με το index του
+πρωτότυπου) συν 7 byte padding.
+
+## Αποδιπλασιασμός λογαριασμών
+
+Όταν το ίδιο δημόσιο κλειδί λογαριασμού εμφανίζεται πολλές φορές στον πίνακα `accounts`
+μιας εντολής, το runtime
+τα [αποδιπλασιάζει](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607-L623).
+Κάθε καταχώριση στη λίστα λογαριασμών της εντολής αποκτά τη δική της δομή
+[`InstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L75),
+αλλά οι καταχωρίσεις που αναφέρονται στον ίδιο λογαριασμό επιπέδου συναλλαγής δείχνουν
+στα ίδια υποκείμενα δεδομένα.
+
+Η μέθοδος
+[`is_instruction_account_duplicate`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607)
+καθορίζει αν ένας δεδομένος δείκτης λογαριασμού εντολής είναι η πρώτη
+εμφάνιση ή διπλότυπο, αναζητώντας τον δείκτη λογαριασμού επιπέδου συναλλαγής και
+βρίσκοντας τον πρώτο δείκτη επιπέδου εντολής που αντιστοιχεί σε αυτόν:
+
+- Αν ο τρέχων δείκτης λογαριασμού εντολής ισούται με τον πρώτο αντιστοιχισμένο δείκτη, δεν είναι
+  διπλότυπο (επιστρέφει `None`).
+- Διαφορετικά, επιστρέφει `Some(first_index)`, όπου το `first_index` είναι ο δείκτης
+  της πρώτης εμφάνισης.
+
+Επειδή όλες οι αναφορές στον ίδιο λογαριασμό μοιράζονται το ίδιο υποκείμενο
+`AccountSharedData`, οι τροποποιήσεις μέσω οποιασδήποτε αναφοράς είναι άμεσα
+ορατές μέσω όλων των άλλων αναφορών. Ωστόσο, μπορεί να διατηρηθεί μόνο ένα mutable borrow
+την ίδια στιγμή. Η προσπάθεια mutable borrow του ίδιου λογαριασμού μέσω δύο
+διαφορετικών δεικτών λογαριασμών εντολής ταυτόχρονα επιστρέφει
+`InstructionError::AccountBorrowFailed`. Τα προγράμματα πρέπει να απελευθερώσουν ένα borrow
+πριν αποκτήσουν άλλο στον ίδιο υποκείμενο λογαριασμό.
+
+Αφού εκτελεστεί το πρόγραμμα, το runtime αποσειριοποιεί ξανά το buffer
+([`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L580-L667))
+και εφαρμόζει τυχόν αλλαγές στα `lamports`, `data` (συμπεριλαμβανομένων των αλλαγών μήκους έως
+`MAX_PERMITTED_DATA_INCREASE`) και `owner`.

@@ -1,0 +1,303 @@
+---
+title: نشر البرامج
+description: تعرّف على كيفية نشر البرامج على نسخة اختبار LiteSVM
+---
+
+## البدء
+
+```rust
+let mut svm = LiteSVM::new();
+```
+
+يُنشئ هذا نسخة اختبار litesvm الأساسية، التي تفعّل ميزات وقت التشغيل المفعّلة حاليًا على mainnet-beta،
+وsysvars الافتراضية، وبرامج spl، وsigverify، وجميع البرامج المدمجة مثل system program.
+تُضمَّن البرامج المُترجمة مسبقًا (ed25519 وsecp256k1 وsecp256r1) عند تفعيل الميزة `precompiles` في
+`litesvm`. لإجراء الاختبار مقابل مجموعة ميزات أخرى، مثل `FeatureSet::all_enabled()`، أنشئ البيئة انطلاقًا من `LiteSVM::default()`
+كما هو موضح في [البدء السريع](/developers/docs/tools/litesvm/testing-your-program).
+
+للتفاعل مع أي برنامج آخر في اختباراتك، يجب عليك نشر ذلك البرنامج
+على بيئة الاختبار الخاصة بك.
+
+1. ابنِ البرنامج الذي تريد اختباره وانشره
+
+2. ابحث عن جميع البرامج التي يُجري البرنامج أعلاه استدعاءات CPI إليها وانشر تلك
+   البرامج
+
+<Info>
+  **مثال:** إذا كان برنامجك يستخدم موجزات البيانات من Pyth، فستحتاج إلى
+  نشر برنامج Pyth على نسخة الاختبار الخاصة بك.
+</Info>
+
+## النشر الأساسي للبرامج
+
+### الطريقة 1: النشر من البايتات
+
+انشر البرامج مباشرةً من مصفوفات البايتات لتحقيق أسرع تنفيذ للاختبارات:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read the program's keypair to get correct ID
+let program_keypair = read_keypair_file("target/deploy/my_program-keypair.json")
+    .expect("Program keypair file not found");
+let program_id = program_keypair.pubkey();
+
+// Include bytes at compile time
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+// Deploy from bytes
+svm.add_program(program_id, program_bytes)
+    .expect("Failed to deploy program");
+
+// Verify deployment
+assert!(svm.get_account(&program_id).is_some(), "Program account not created");
+assert!(svm.get_account(&program_id).unwrap().executable, "Program not executable");
+```
+
+تضمّن `include_bytes!` الملف الثنائي مباشرةً في ملف الاختبار التنفيذي أثناء
+التجميع، مما يلغي عمليات الإدخال/الإخراج أثناء تنفيذ الاختبار.
+
+<Columns cols={2}>
+  <Card title="المزايا" icon="check">
+    - أسرع أثناء التشغيل (دون قراءة من القرص)
+    - ملف اختبار ثنائي مكتفٍ ذاتيًا
+    - يعمل حتى لو حُذف ملف .so بعد التجميع
+  </Card>
+
+  <Card title="العيوب" icon="x">
+    - حجم أكبر للملف الثنائي للاختبار
+    - يجب إعادة تجميع الاختبارات عند تغيّر ملف .so
+  </Card>
+</Columns>
+
+### الطريقة 2: النشر من ملف (.so)
+
+حمّل البرامج من نظام الملفات عندما تتغير بشكل متكرر:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read keypair for correct program ID
+let program_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = program_keypair.pubkey();
+
+// Deploy from file
+svm.add_program_from_file(program_id, "target/deploy/program.so")
+    .expect("Failed to deploy program from file");
+
+// Always verify
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+<Columns cols={2}>
+  <Card title="المزايا" icon="check">
+    - ملف اختبار ثنائي أصغر
+    - يمكنه التقاط تغييرات ملف .so دون إعادة تجميع الاختبارات
+    - أكثر مرونة لمسارات CI/CD
+  </Card>
+
+  <Card title="العيوب" icon="x">
+    - أبطأ (إدخال/إخراج من القرص أثناء التشغيل)
+    - يتطلب وجود ملف .so وقت تنفيذ الاختبار
+    - يجب أن يكون مسار الملف صحيحًا بالنسبة إلى مجلد تنفيذ الاختبار
+  </Card>
+</Columns>
+
+## سحب البرامج من Mainnet/Devnet
+
+عندما تحتاج إلى برنامج لا تملك الشيفرة الخاصة به، استخدم Solana CLI
+لاستخراج البرامج من المجموعات (clusters) الحية واستخدامها في الاختبارات:
+
+```bash
+# Dump a program from mainnet
+solana program dump gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s pyth.so --url mainnet-beta
+
+# Dump from devnet
+solana program dump YourProgramID program.so --url devnet
+```
+
+ثم حمّله في اختباراتك:
+
+```rust
+use solana_sdk::pubkey;
+
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+```
+
+## أفضل الممارسات
+
+### 1. اختر طريقة النشر المناسبة
+
+- **استخدم `add_program()`** عندما:
+  - تكون البرامج مضمّنة في الملف الثنائي للاختبار أثناء التجميع
+  - تريد تنفيذًا أسرع للاختبارات (دون إدخال/إخراج وقت التشغيل)
+  - اختبارات مكتفية ذاتيًا
+
+- **استخدم `add_program_from_file()`** عندما:
+  - تُبنى البرامج بشكل منفصل (مثل السحب من devnet)
+  - يتغير البرنامج بشكل متكرر أثناء التطوير (يمكنك إعادة تشغيل الاختبارات دون
+    إعادة التجميع)
+  - لديك بيئات CI/CD تكون فيها ملفات .so عناصر ناتجة (artifacts)
+
+### فهم keypair البرنامج
+
+عند بناء برنامج Solana:
+
+1. يُنشئ **Anchor** الملف `target/deploy/program-keypair.json`
+2. تُنشئ عمليات البناء **الأصلية (Native)** ملف keypair بجانب ملف `.so`
+3. **العنوان على السلسلة** للبرنامج هو المفتاح العام لهذا الـ keypair، ويُعرف
+   أيضًا بمعرّف البرنامج (program ID).
+4. بالنسبة إلى **PDAs**، تتطلب `find_program_address()` معرّف البرنامج بوصفه seed
+5. بالنسبة إلى **CPIs**، يُستخدم معرّف البرنامج لاستدعاء برامج أخرى
+
+## المشكلات الشائعة وحلولها
+
+### إخفاقات النشر الصامتة
+
+**المشكلة**: يبدو أن البرنامج قد نُشر لكن المعاملات تفشل مع الخطأ
+"InvalidProgramForExecution".
+
+**السبب**: معرّف البرنامج لا يطابق الـ keypair.
+
+**الحل**:
+
+```rust
+// Always use the keypair-derived ID
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// Verify with detailed checks
+let account = svm.get_account(&program_id)
+    .expect("Program account doesn't exist");
+
+assert!(account.executable, "Program not executable");
+// LiteSVM deploys programs through the upgradeable loader
+// (add it with `cargo add --dev solana-sdk-ids`)
+assert_eq!(
+    account.owner,
+    solana_sdk_ids::bpf_loader_upgradeable::id(),
+    "Wrong owner"
+);
+assert!(!account.data.is_empty(), "Program data is empty");
+
+println!("✅ Program verified at {}", program_id);
+```
+
+### خطأ عدم العثور على البرنامج
+
+**الخطأ**: `TransactionError::InvalidProgramForExecution`
+
+**الأسباب الشائعة**:
+
+1. البرنامج غير منشور
+2. استخدام معرّف برنامج خاطئ في التعليمة
+3. عدم تطابق معرّف البرنامج مع الـ keypair
+
+**خطوات تصحيح الأخطاء**:
+
+```rust
+// Step 1: Check if program exists
+if let Some(account) = svm.get_account(&program_id) {
+    println!("Program exists");
+    println!("  Executable: {}", account.executable);
+    println!("  Owner: {}", account.owner);
+    println!("  Data length: {}", account.data.len());
+} else {
+    println!("Program does not exist at {}", program_id);
+}
+
+// Step 2: Verify the ID matches keypair
+let expected_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let expected_id = expected_keypair.pubkey();
+
+if program_id != expected_id {
+    println!("  ID mismatch!");
+    println!("  Used: {}", program_id);
+    println!("  Expected: {}", expected_id);
+}
+
+// Step 3: Check instruction program ID
+println!("Instruction program_id: {}", instruction.program_id);
+assert_eq!(instruction.program_id, program_id, "Instruction uses wrong program ID");
+```
+
+### CPI إلى برامج غير منشورة
+
+**المشكلة**: يُجري برنامجك استدعاء CPI إلى برنامج غير منشور.
+
+**الحل**: انشر جميع البرامج التي يعتمد عليها:
+
+```rust
+use solana_sdk::pubkey;
+
+// Find all dependency programs and make sure they are deployed
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+
+```
+
+إذا كنت بحاجة إلى سحب البرنامج من مجموعة (cluster)، فراجع
+[هذا القسم](#pulling-programs-from-mainnet/devnet).
+
+### lamports غير كافية للنشر
+
+**ملاحظة**: تتولى LiteSVM تلقائيًا إدارة الرصيد المعفى من الإيجار للبرامج.
+
+```rust
+// No need to manually fund - LiteSVM handles this
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// But you can check the rent if needed
+let program_len = program_bytes.len();
+let required_lamports = svm.minimum_balance_for_rent_exemption(program_len);
+println!("Program requires {} lamports for rent exemption", required_lamports);
+```
+
+## قائمة التحقق من النشر
+
+<Steps>
+<Step title="اقرأ keypair البرنامج">
+```rust
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+```
+
+</Step>
+
+<Step title="انشر بالمعرّف المطابق">
+```rust
+svm.add_program(program_id, &program_bytes).unwrap();
+```
+
+</Step>
+
+<Step title="تحقق من النشر">
+```rust
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+</Step>
+
+<Step>
+انشر أي برامج يستدعيها برنامجك عبر CPI على نسخة اختبار litesvm
+
+</Step>
+</Steps>
+
+## الخطوات التالية
+
+في القسم التالي، سنتعلم كيفية تنفيذ تعليمات البرنامج والتعامل مع
+أنماط المعاملات المعقدة.

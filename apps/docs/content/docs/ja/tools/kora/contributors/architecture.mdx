@@ -1,0 +1,91 @@
+---
+title: アーキテクチャ
+description:
+  リクエストが Kora ノード内をどのように流れるのか、そして各ステージがクレート内のどこにあるのかを説明します。最初の変更を加える前に、まずここから読み始めてください。
+---
+
+Kora は3つのクレートで構成される Rust ワークスペースです。
+
+- `kora-lib` は、コアロジックと RPC サーバーを含みます。
+- `kora-cli` は、オペレーターが実行する `kora` バイナリをビルドします。
+- `kora-deploy` は、別途バージョン管理される特化型のプログラムデプロイツールです。
+  特に記載がない限り、以下はすべて `crates/lib/src` 配下にあります。
+
+## リクエストのライフサイクル
+
+以下の図は、Kora を通るトランザクションの一般的なフローを示しています。
+コールパスを理解することは、Kora ノードの設定や新機能の追加において重要です。
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/tools/kora/request-lifecycle-light.svg" alt="A transaction travels from the client app through the gateway, validation, plugins, and signing, before Kora either returns it or broadcasts it. Each stage is governed by a matching section of kora.toml or signers.toml." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/tools/kora/request-lifecycle.svg" alt="A transaction travels from the client app through the gateway, validation, plugins, and signing, before Kora either returns it or broadcasts it. Each stage is governed by a matching section of kora.toml or signers.toml." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/tools/kora/request-lifecycle-sm-light.svg" alt="A transaction travels from the client app through the gateway, validation, plugins, and signing, before Kora either returns it or broadcasts it. Each stage is governed by a matching section of kora.toml or signers.toml." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/tools/kora/request-lifecycle-sm.svg" alt="A transaction travels from the client app through the gateway, validation, plugins, and signing, before Kora either returns it or broadcasts it. Each stage is governed by a matching section of kora.toml or signers.toml." />
+</Frame>
+
+## 各ステージの場所
+
+| 図中のステージ | ソース                               | エントリポイント                           |
+| -------------------- | ------------------------------------ | ------------------------------------- |
+| ゲートウェイ              | `rpc_server/server.rs`               | `run_rpc_server`                      |
+| ディスパッチ             | `rpc_server/rpc.rs`                  | `KoraRpc`                             |
+| メソッドごとのロジック     | `rpc_server/method/`                 | JSON-RPC メソッドごとに1ファイル          |
+| 検証           | `validator/transaction_validator.rs` | `TransactionValidator`                |
+| プラグイン              | `plugin/mod.rs`                      | `TransactionPluginRunner`             |
+| 署名              | `signer/`                            | `solana-keychain` クレートを基盤としています |
+
+他に押さえておきたいファイルが2つあります。`config.rs` は `kora.toml` のスキーマ全体を定義し、
+`state.rs` はデシリアライズされた設定をプロセスグローバルな状態として保持します。
+
+### RPC サーバーを読む
+
+`rpc.rs` は薄いディスパッチ層で、JSON-RPC のエンドポイントごとに1つのメソッドを持ち、API 全体を
+最も手早く把握できるファイルです。各メソッドのロジックは、`rpc_server/method/` 配下のそれぞれのファイルにあります。
+`sign_transaction.rs` は最初から最後まで通して読んでください。他の署名メソッドはそのバリエーションです。
+
+### バリデーターを読む
+
+`transaction_validator.rs` と `transaction/instruction_util/` モジュールには、
+トランザクションと instructions を検証するロジックがあります。さらに、fee-payer-policy の安全性プロパティテストは、
+ゲート対象のプログラムごとに1ファイルずつ、`validator/transaction_validator/fee_payer_policy_props/` 配下に置かれています。
+
+## 知っておきたい規約
+
+**デフォルトの検証。** `[validation.fee_payer_policy]` 配下のすべてのフラグは
+デフォルトで `false` となっており、ポリシー構造体には `#[serde(default)]` が付いています。
+この組み合わせは意図的なものです。新たにゲート対象となる instruction を追加しても、
+既存のオペレーターの設定が壊れてはならず、また、意図せず許可されるのではなく拒否として扱われなければなりません。
+フラグを追加するときは、この両方を維持してください。
+
+**検証するのは生のトランザクションではなく、解決済みのトランザクションです。** 生の
+`VersionedTransaction` は静的なアカウントキーしか公開しないため、そこから V0 トランザクションを検証したり
+手数料を算出したりすると、ルックアップテーブルのアカウントが暗黙のうちにスキップされ、
+手数料が過小になります。`VersionedTransactionResolved::from_transaction` はこれらのアドレスを
+事前に解決するため、後続のすべてのステージは解決済みの型を受け取ります。
+
+## トランザクションプラグインを追加する
+
+プラグインは、`plugin/mod.rs` の `TransactionPlugin` トレイトを実装します。このトレイトには2つのメソッドがあります。
+`validate` は署名フロー中にトランザクションごとに実行され、`validate_config` は起動時に1回だけ実行されて、
+オペレーター向けにエラーと警告を返します。`PluginExecutionContext` は、4つの署名メソッドのうち
+どれがプラグインを呼び出したかをプラグインに伝えます。
+
+`TransactionPluginRunner::from_config` は、`config.rs` で定義されている `TransactionPluginType` に対してマッチングを行います。
+新しい組み込みプラグインを追加するには、そこに新しいバリアントを加え、ランナーに新しい
+match アームを追加します。現在同梱されているプラグインは `gas_swap` と `deploy_authority` の2つです。
+
+## テスト
+
+Kora は設定をプロセスグローバルな状態として保持するため、`tests/` ではフェーズごとに1つの
+`[[test]]` ターゲットを宣言しており、各ターゲットは、それぞれ独自の組み込み surfnet と
+Kora ノードをゼロから起動します。バイナリごとに設定は1つです。新しいフェーズには、既存のモジュールへの追加ではなく、新しいターゲットが必要です。
+
+```bash
+cargo test -p tests --test <target>
+```
+
+それ以外はすべて `justfile` 経由で構成されています。コマンドを手作業で組み立て直すのではなく、
+まず `justfile` を読んでください。

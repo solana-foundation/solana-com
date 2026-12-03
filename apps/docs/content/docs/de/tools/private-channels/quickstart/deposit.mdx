@@ -1,0 +1,130 @@
+---
+title: Tokens einzahlen
+description:
+  SPL-Tokens in eine Private-Channels-Escrow-Instanz auf Devnet einzahlen
+---
+
+## Überblick
+
+Die `Deposit`-Anweisung überträgt SPL-Tokens vom associated token
+account eines Nutzers auf den associated token account des Escrows. Nach der Einzahlung stehen die Tokens für Offchain-Transfers über das Gateway zur Verfügung. Mit dem optionalen Parameter `recipient` kann ein Einzahler das Kanalguthaben eines anderen Nutzers gutschreiben.
+
+## Voraussetzungen
+
+- Installation und Client-Generierung abgeschlossen
+- Ein Devnet-Wallet mit SOL (für Transaktions-Fees) und dem SPL-Token, den du
+  einzahlen möchtest
+- Eine aktive Private-Channels-Instanz, in der dein Mint auf der Allowlist steht
+
+## Code
+
+<Note>
+  `payerSigner` muss ein `TransactionSendingSigner` sein, z. B. ein Wallet-Signer aus
+  `@solana/kit-plugin-wallet`. Bei einem gewöhnlichen `KeyPairSigner` wirft
+  `assertIsTransactionMessageWithSingleSendingSigner` den Fehler `No
+  TransactionSendingSigner was identified`, und es wird nichts gesendet. Ersetze für keypair-Skripte
+  die letzten beiden Aufrufe durch `signTransactionMessageWithSigners`
+  plus `sendAndConfirmTransactionFactory`, oder verwende `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## Überprüfen
+
+Nachdem deine Devnet-Transaktion bestätigt wurde, erkennt der Indexer das Deposit-Event
+über Yellowstone gRPC, und der Operator mintet das entsprechende Guthaben im
+Channel. Vor der Gutschrift wird eine Finality-Sicherheitsverzögerung angewendet, daher musst du mit **~15
+Sekunden** rechnen, bis das Kanalguthaben verfügbar ist.
+
+Frage dein Guthaben zur Bestätigung über das Gateway ab (nicht über den Devnet-RPC):
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+Ein Guthaben ungleich null bestätigt, dass die Einzahlung indexiert und gutgeschrieben wurde. Wenn das Guthaben
+nach 30 Sekunden null ist, prüfe, ob `indexer-solana` und `operator-solana`
+laufen (`make docker-devnet-logs`).
+
+## Nächste Schritte
+
+**[Transfer senden](/developers/docs/tools/private-channels/quickstart/transfer)** – sende
+deinen ersten Offchain-Transfer

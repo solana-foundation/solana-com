@@ -1,0 +1,82 @@
+---
+title: Durable nonce -arvot
+sidebarTitle: "Durable nonce -arvot"
+description:
+  Miten durable nonce -arvot toimivat Solanassa offline-allekirjoituksessa ja viivästetyssä tapahtumien lähettämisessä, mukaan lukien noncen elinkaari, tunnistus, validointi ja virhetilanteiden käyttäytyminen.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **Yhteenveto**
+
+  Durable nonce -tapahtumat korvaavat tuoreen blockhashin tallennetulla nonce-arvolla, mikä poistaa tapahtuman vanhenemisikkunan (150 slot). Tämä mahdollistaa offline-allekirjoituksen ja viivästetyn lähettämisen.
+</Info>
+
+<Warning>
+  Durable nonce -arvot voidaan poistaa käytöstä tulevassa julkaisussa. Lisätietoja: [SIMD-keskustelu](https://github.com/solana-foundation/solana-improvement-documents/discussions/415).
+</Warning>
+
+## Durable nonce -arvot
+
+Durable nonce -tapahtuma korvaa tuoreen blockhashin tallennetulla nonce-arvolla ja poistaa vanhenemisikkunan (150 slot). Tämä mahdollistaa offline-allekirjoituksen ja viivästetyn lähettämisen.
+
+### Miten nonce-tapahtumat toimivat
+
+Nonce-tili on System Program -ohjelman omistama tili, joka tallentaa `State::Initialized`-arvon, jossa on kolme kenttää: **valtuutetun** pubkey (se, joka voi edistää noncea), **durable nonce** -arvo (tuoreesta blockhashista johdettu tiiviste) ja **lamports per signature** (maksutaso hetkellä, jolloin nonce edistettiin viimeksi).
+
+Durable noncen käyttö:
+
+1. Luo ja alusta nonce-tili käyttämällä `CreateAccount`- ja
+   `InitializeNonceAccount`-instruktioita
+2. Rakenna tapahtuma niin, että `AdvanceNonceAccount` on **ensimmäinen
+   instruktio** ja nonce-arvo on `recent_blockhash`
+3. Allekirjoita tapahtuma (voidaan tehdä offline-tilassa, koska nonce ei vanhene)
+4. Lähetä, kun olet valmis
+
+### Nonce-tilin luominen ja käyttö
+
+Tämä esimerkki luo nonce-tilin, lukee sen tallennetun noncen ja käyttää kyseistä noncea SOL-siirron lähettämiseen. Esimerkki käyttää paikallista validator-solmua, jotta maksajan tili voidaan rahoittaa automaattisesti.
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce` asettaa tallennetun noncen tapahtuman voimassaoloajaksi ja lisää tapahtuman alkuun vaadittavan
+`AdvanceNonceAccount`-instruktion. Lisää tapahtuman muut instruktiot vasta durable nonce -voimassaoloajan asettamisen jälkeen, jotta advance-instruktio pysyy ensimmäisenä.
+
+Kun tämä tapahtuma on käsitelty, nonce-tilillä on uusi arvo. Hae tili uudelleen ennen seuraavan tapahtuman rakentamista; edellisellä noncella allekirjoitettua tapahtumaa ei voi lähettää uudelleen.
+
+### Noncen tunnistus
+
+Ajonaikainen ympäristö tunnistaa nonce-tapahtumat tarkistamalla, onko ensimmäinen instruktio
+(indeksi
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0) kutsu System Program -ohjelmaan `AdvanceNonceAccount`-instruktiolla. Nonce-tilin on oltava kyseisen instruktion ensimmäinen tili, ja sen on oltava kirjoitettavissa. Katso
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121).
+
+### Noncen validointiprosessi
+
+Kun tapahtuman `recent_blockhash`-arvoa ei löydy `BlockhashQueue`-jonosta, validator tarkistaa funktiolla [`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180), onko kyseessä kelvollinen nonce-tapahtuma:
+
+1. Noncen tallennetun `durable_nonce`-arvon on poikettava seuraavasta durable nonce -arvosta
+   (joka johdetaan nykyisestä blockhashista). Näin varmistetaan, ettei noncea ole jo
+   käytetty tässä lohkossa
+2. Nonce-tili on pystyttävä lataamaan, ja se on pystyttävä jäsentämään muodossa `State::Initialized`
+3. Tallennetun `durable_nonce`-arvon on vastattava tapahtuman `recent_blockhash`-arvoa
+
+Noncen valtuutetun allekirjoituksen tarkistus tehdään myöhemmin
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)).
+
+Jos kaikki tarkistukset läpäistään, nonce edistetään seuraavaan durable nonce -arvoon ennen suorituksen alkua. Jos suoritus epäonnistuu, edistetty nonce ja maksun vähennyksen jälkeinen maksajan tili tallennetaan silti (mikä estää toiston, mutta maksut peritään).
+
+### Noncen virhetilanteiden käyttäytyminen
+
+Jos nonce-tapahtuma **epäonnistuu validoinnissa** (nonce on jo käytetty, valtuutettu ei ole allekirjoittanut, tiliä ei löydy), koko tapahtuma hylätään. Maksuja ei peritä, eikä tilaan tehdä muutoksia.
+
+Jos nonce-tapahtuma **läpäisee validoinnin mutta suoritus epäonnistuu** (jokin instruktio palauttaa virheen), nonce edistetään silti ja maksut peritään. Tämä estää tapahtuman toiston ja varmistaa, että validator saa korvauksen.

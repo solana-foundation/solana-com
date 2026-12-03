@@ -1,0 +1,274 @@
+---
+title: 索引
+description:
+  面向高吞吐量支付系统的生产级交易监控
+---
+
+`getSignaturesForAddress` 和 `getTransaction` 等 RPC 方法适用于低流量的验证场景，但生产级支付系统需要更强大的基础设施。本指南介绍用于实时交易流式传输、历史数据访问以及指令级解析的核心工具和模式。
+
+## 为什么索引很重要
+
+标准 RPC 在大规模支付处理中存在以下局限：
+
+- **速率限制：** 公共甚至付费的 RPC 端点都有查询次数限制
+- **无持久化：** RPC 只能提供当前状态，无法提供历史分析数据
+- **轮询开销：** 反复调用 `getSignaturesForAddress` 效率低下
+- **粒度较粗：** 交易前后的余额无法体现复杂交易中的单笔转账
+
+索引方案通过在源头摄取区块链数据，并借助专门构建的 API 对外提供数据，从而解决上述问题。
+
+## 原始交易数据与解析后的交易数据
+
+在选择索引方案之前，请先了解 Solana 交易包含哪些内容。原始交易数据采用紧凑的二进制编码——账户通过索引引用，而 instruction data 则以不透明的 Base58 编码字节形式呈现：
+
+```typescript
+// Raw: Requires manual decoding
+{ "programIdIndex": 6, "accounts": [2, 3, 4], "data": "3DfbZhE3qCnV" }
+
+// Parsed: Ready for business logic
+{
+  "type": "TRANSFER",
+  "tokenTransfers": [{
+    "fromUserAccount": "8PLd...9Nt8w3",
+    "toUserAccount": "7GLg...k487Ma",
+    "tokenAmount": 100.50,
+    "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"  // USDC
+  }]
+}
+```
+
+**解析对支付系统至关重要**——您需要经过小数位调整的金额、已解析的钱包地址以及提取出的备注字段。
+
+## Yellowstone gRPC
+
+Geyser 是 Solana 的插件接口，用于直接从 validator 流式传输实时账户和交易数据。您无需轮询 RPC，只需订阅一个数据流，更新在处理完成后即会被推送——延迟**低于 100 毫秒**，而 WebSocket 订阅的延迟约为 200-400 毫秒。[Yellowstone gRPC](https://github.com/rpcpool/yellowstone-grpc) 是 Geyser 插件接口中使用最广泛的实现之一。Yellowstone 是一个实时流式传输解决方案，支持：
+
+- 账户更新
+- 交易
+- 条目（Entries）
+- 区块通知
+- slot 通知
+
+要使用 Yellowstone，您需要从 RPC 服务提供商处获取 gRPC 端点。可选的提供商包括：
+
+- [Triton](https://docs.triton.one/project-yellowstone/dragons-mouth-grpc-subscriptions)
+- [Helius](https://www.helius.dev/docs/grpc)
+- [QuickNode](https://marketplace.quicknode.com/add-on/yellowstone-grpc-geyser-plugin)
+- [Alchemy](https://www.alchemy.com/docs/reference/yellowstone-grpc-overview)
+- [Carbium](https://carbium.sh/docs/stream)
+
+<CodeGroup>
+
+```rust Rust
+use std::collections::HashMap;
+
+use futures::{SinkExt, StreamExt};
+use yellowstone_grpc_client::GeyserGrpcClient;
+use yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof;
+use yellowstone_grpc_proto::prelude::*;
+
+let mut client = GeyserGrpcClient::build_from_shared("https://grpc-endpoint:10000")?
+    .x_token(Some("YOUR_TOKEN".to_string()))?
+    .connect()
+    .await?;
+
+let (mut tx, mut rx) = client.subscribe().await?;
+
+let mut filter = HashMap::new();
+filter.insert("payments".to_string(), SubscribeRequestFilterTransactions {
+    account_include: vec!["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".to_string()],
+    vote: Some(false),
+    failed: Some(false),
+    ..Default::default()
+});
+
+tx.send(SubscribeRequest {
+    transactions: filter,
+    commitment: Some(CommitmentLevel::Confirmed as i32),
+    ..Default::default()
+}).await?;
+
+while let Some(msg) = rx.next().await {
+    if let Some(UpdateOneof::Transaction(tx)) = msg?.update_oneof {
+        // Raw protobuf data - requires parsing
+        println!("Transaction: {:?}", tx.transaction);
+    }
+}
+```
+
+```typescript TypeScript
+import Client, { CommitmentLevel } from "@triton-one/yellowstone-grpc";
+import { getBase58Decoder } from "@solana/kit";
+
+const client = new Client("https://grpc-endpoint:10000", "YOUR_TOKEN", undefined);
+await client.connect();
+const stream = await client.subscribe();
+
+stream.write({
+  transactions: {
+    payments: {
+      accountInclude: ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
+      vote: false,
+      failed: false
+    }
+  },
+  commitment: CommitmentLevel.CONFIRMED
+});
+
+stream.on("data", (update) => {
+  if (update.transaction) {
+    // Raw protobuf data - the signature arrives as 64 raw bytes
+    const signature = update.transaction.transaction?.signature;
+    if (signature) {
+      console.log("Transaction:", getBase58Decoder().decode(signature));
+    }
+  }
+});
+```
+
+</CodeGroup>
+
+Rust 示例使用 `yellowstone-grpc-client` 17 和 `yellowstone-grpc-proto` 14，并搭配 `futures` 和 `tokio`；TypeScript 示例使用 `@triton-one/yellowstone-grpc` 10。
+
+<Note>
+  Yellowstone 返回的是原始 Protocol Buffer 数据，而非 JSON。您需要借助程序 IDL 或解析库来解码二进制 instruction data。下面我们来看看解析 Yellowstone 数据的几种方案。
+</Note>
+
+**资源：**
+
+- [Yellowstone gRPC 代码仓库](https://github.com/rpcpool/yellowstone-grpc)
+- [Triton 流式传输文档](https://docs.triton.one/chains/solana/streaming)
+
+### Carbon
+
+[Carbon](https://github.com/sevenlabs-hq/carbon) 是一个基于 Yellowstone gRPC 构建的 Rust 框架，用于搭建生产级索引器。其管道架构将数据源、解码器与自定义处理器连接起来：
+
+```rust
+use carbon_core::pipeline::Pipeline;
+
+Pipeline::builder()
+    .datasource(yellowstone_grpc_source)
+    .instruction(TokenProgramDecoder, PaymentProcessor)
+    .metrics(Arc::new(PrometheusMetrics::new()))
+    .build()?
+    .run()
+    .await?;
+```
+
+Carbon 内置 **40 多个预构建解码器**，覆盖常用程序。对于支付系统，Token Program 解码器可处理所有转账变体，而您的处理器则负责实现业务逻辑。此处理器使用 `carbon-core` 和 `carbon-token-program-decoder` 2.0：
+
+```rust
+use carbon_core::{
+    error::CarbonResult, instruction::InstructionProcessorInputType, processor::Processor,
+};
+use carbon_token_program_decoder::instructions::TokenProgramInstruction;
+
+impl Processor<InstructionProcessorInputType<'_, TokenProgramInstruction>> for PaymentProcessor {
+    async fn process(
+        &mut self,
+        input: &InstructionProcessorInputType<'_, TokenProgramInstruction>,
+    ) -> CarbonResult<()> {
+        // The decoder has already matched each account to its role
+        let (destination, amount) = match input.decoded_instruction {
+            TokenProgramInstruction::Transfer { data, accounts, .. } => {
+                (accounts.destination, data.amount)
+            }
+            TokenProgramInstruction::TransferChecked { data, accounts, .. } => {
+                (accounts.destination, data.amount)
+            }
+            _ => return Ok(()),
+        };
+
+        // `destination` is a token account, so watch your token accounts
+        if self.watched_token_accounts.contains(&destination) {
+            let signature = input.metadata.transaction_metadata.signature;
+            notify_payment(signature, destination, amount).await;
+        }
+        Ok(())
+    }
+}
+```
+
+**资源：**
+
+- [Carbon GitHub](https://github.com/sevenlabs-hq/carbon)
+- [Yellowstone 与 Carbon：解析实时 Solana 程序数据](https://www.quicknode.com/guides/solana-development/tooling/geyser/yellowstone-carbon)
+
+### Vixen
+
+[Yellowstone Vixen](https://github.com/rpcpool/yellowstone-vixen) 是一个开源 Rust 框架，用于将原始 Yellowstone 事件转换为结构化的强类型数据。它采用 **Parser + Handler** 架构：
+
+- **Parser（解析器）** 将原始 Solana 事件反序列化为强类型结构
+- **Handler（处理器）** 对解析后的数据执行您的业务逻辑
+- **Pipeline（管道）** 以可配置的流程将解析器与处理器连接起来
+
+这些代码片段使用 Vixen 0.7。它无法与最新的 Yellowstone crate 一起编译，因此请将 `yellowstone-grpc-client` 和 `yellowstone-grpc-proto` 固定为其发布时对应的版本：
+
+```toml Cargo.toml
+[dependencies]
+yellowstone-vixen = "0.7"
+yellowstone-vixen-spl-token-parser = "0.7"
+yellowstone-vixen-yellowstone-grpc-source = "0.7"
+yellowstone-grpc-client = "=13.2.1"
+yellowstone-grpc-proto = "=12.5.0"
+```
+
+`config` 是一个 `VixenConfig`，您可以从包含 gRPC 端点和令牌的 TOML 文件中读取它：
+
+```rust
+use yellowstone_vixen::{Pipeline, Runtime};
+use yellowstone_vixen_spl_token_parser::AccountParser;
+use yellowstone_vixen_yellowstone_grpc_source::YellowstoneGrpcSource;
+
+// Build a pipeline that parses Token Program accounts. run() starts its own
+// Tokio runtime, so call it from a synchronous main (or use run_async().await).
+Runtime::<YellowstoneGrpcSource>::builder()
+    .account(Pipeline::new(AccountParser, [payment_handler]))
+    .build(config)
+    .run();
+```
+
+Vixen 内置了适用于 **SPL Token** 和 **Token-2022** 的解析器，并支持根据任意 Solana IDL 生成解析器。对于支付监控，Token 解析器可为您提供对转账、铸造和账户状态的强类型访问：
+
+```rust
+use std::collections::HashSet;
+
+use yellowstone_vixen::{vixen_core::AccountUpdate, Handler, HandlerResult};
+use yellowstone_vixen_spl_token_parser::{account::Account, Pubkey, TokenProgramState};
+
+// Pipelines require handlers to implement Debug
+#[derive(Debug)]
+pub struct PaymentHandler {
+    watched_wallets: HashSet<Pubkey>,
+}
+
+impl Handler<TokenProgramState, AccountUpdate> for PaymentHandler {
+    async fn handle(&self, state: &TokenProgramState, _raw: &AccountUpdate) -> HandlerResult<()> {
+        if let Some(Account::TokenAccount(account)) = &state.account {
+            if self.watched_wallets.contains(&account.owner) {
+                process_balance_change(account).await;
+            }
+        }
+        Ok(())
+    }
+}
+```
+
+**资源：**
+
+- [Yellowstone Vixen GitHub](https://github.com/rpcpool/yellowstone-vixen)
+- [Vixen Streams](https://blog.triton.one/introducing-vixen-streams-real-time-parsed-solana-program-streaming/) - Triton 基于 Vixen 构建的托管服务
+
+## Firehose 和 Substreams
+
+Firehose 是解决同一问题的另一种方案：它从链上获取区块，并以平面文件格式持久化存储，而不是通过 validator 插件进行流式传输。这样，同一条管道即可同时满足实时读取和历史读取的需求，因此支付系统只需一次集成即可完成回填和实时追踪，而无需将 gRPC 流与批量 RPC 查询搭配使用。
+
+[Substreams](https://docs.substreams.dev/) 运行在 Firehose 之上。您使用 Rust 编写模块，将其打包，然后针对区块流并行运行。输出可以写入 PostgreSQL 或 ClickHouse，也可以流式传输给消费者，或用作子图数据源。对于支付场景，指令级解析正是在这里完成的：模块只需解码一次 SPL 转账或 DEX 兑换，所有消费者即可直接读取解码结果，而无需重新解析原始 instruction data。
+
+Substreams 支持 Solana 主网和开发网。托管端点由 [Pinax](https://app.pinax.network/docs/substreams) 和 [StreamingFast](https://substreams.dev/) 提供，其中 Pinax 与 StreamingFast 共同维护 Firehose 和 Substreams 项目。
+
+## 快速开始
+
+多家 RPC 提供商提供托管的索引基础设施。请访问 [solana.com/rpc](https://solana.com/rpc) 查看当前提供 Webhook、增强型 API 和 gRPC 流式传输的提供商列表。
+
+对于 Firehose 和 Substreams 方案，请使用上文 [Firehose 和 Substreams](#firehose-and-substreams) 部分列出的托管端点。它们属于流式数据服务，而非 RPC 提供商，因此不在 solana.com/rpc 的列表中。

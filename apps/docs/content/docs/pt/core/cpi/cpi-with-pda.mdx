@@ -1,0 +1,498 @@
+---
+title: CPIs com signatários PDA
+sidebarTitle: "CPIs com signatários PDA"
+description:
+  Como usar a função invoke_signed para Cross-Program Invocations na Solana quando o programa chamador precisa assinar como um PDA, com exemplos de Anchor CpiContext e Rust nativo.
+type: tutorial
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/pda/pda-derivation
+related:
+  - /developers/docs/core/cpi/cpi-without-pda
+  - /developers/docs/core/cpi/cpi-execution
+  - /developers/docs/core/pda/pda-accounts
+---
+
+<Info>
+  **Resumo**
+
+  Use `invoke_signed` quando o programa chamador precisar assinar em nome de um
+  PDA que lhe pertence. O runtime deriva os pubkeys dos PDAs a partir das signer seeds
+  fornecidas e os adiciona ao conjunto de signatários válidos antes da verificação de privilégios.
+</Info>
+
+## CPIs com signatários PDA
+
+Quando uma CPI exige um signatário PDA, use
+[`invoke_signed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L51)
+com as signer seeds usadas para derivar o
+[PDA](/developers/docs/core/pda). Para saber como o runtime verifica assinaturas de PDA,
+consulte [Assinatura de PDA](/developers/docs/core/cpi/cpi-cost-model#pda-signing).
+
+```rust title="Invoke signed"
+pub fn invoke_signed(
+    instruction: &Instruction,
+    account_infos: &[AccountInfo],
+    signers_seeds: &[&[&[u8]]],
+) -> ProgramResult {
+    // --snip--
+    invoke_signed_unchecked(instruction, account_infos, signers_seeds)
+}
+```
+
+<Security title="Your program decides what its PDAs sign">
+  `invoke_signed` assina por qualquer PDA que o seu programa consiga derivar a partir das seeds
+  que você passar. Construa `signers_seeds` a partir de contas que você validou e de
+  valores armazenados no estado do programa, como o bump armazenado. Se as seeds vierem
+  de instruction data, quem faz a chamada escolhe qual dos seus PDAs assina e
+  pode retirar fundos de um cofre que não é seu. Consulte
+  [Controlar o que uma assinatura de PDA autoriza](/developers/docs/core/pda/pda-accounts).
+</Security>
+
+Os exemplos abaixo fazem uma CPI com signatários PDA usando Anchor e Rust nativo.
+Cada exemplo inclui uma única instrução para transferir SOL de um PDA para uma
+conta de destino, usando uma CPI assinada pelo PDA.
+
+### Anchor
+
+Os exemplos a seguir mostram duas abordagens para implementar CPIs em um
+programa [Anchor](https://www.anchor-lang.com/docs). Os exemplos são
+funcionalmente equivalentes, mas demonstram diferentes níveis de abstração.
+
+- **Exemplo 1**: Usa o `CpiContext` do Anchor e a função auxiliar.
+- **Exemplo 2**: Usa a função `system_instruction::transfer` do crate
+  `solana_program`. (O Exemplo 1 é uma abstração dessa
+  implementação.)
+- **Exemplo 3**: Constrói a instrução da CPI manualmente. Essa abordagem é
+  útil quando não há nenhum crate disponível para ajudar a construir a instrução que você deseja
+  invocar.
+
+Para executar um desses exemplos localmente com a CLI do Anchor:
+
+1. Crie um projeto com um programa de arquivo único e um teste Mocha:
+
+   ```bash Terminal
+   anchor init cpi --template single --test-template mocha
+   cd cpi
+   ```
+
+2. Substitua `programs/cpi/src/lib.rs` pelo programa abaixo e
+   `tests/cpi.ts` pelo teste.
+3. Aponte o `declare_id!` do programa para o ID de programa do seu projeto:
+
+   ```bash Terminal
+   anchor keys sync
+   ```
+
+   Sem essa etapa, `anchor build` apenas emite o aviso
+   `Program ID mismatch detected`, e `anchor test` falha com um erro como
+   `DeclaredProgramIdMismatch` (Anchor 1.1.2) ou
+   `This program may not be used for executing instructions`.
+
+4. Compile o programa e execute o teste:
+
+   ```bash Terminal
+   anchor test
+   ```
+
+<CodeGroup>
+
+```rs title="Example 1"
+use anchor_lang::prelude::*;
+use anchor_lang::system_program::{transfer, Transfer};
+
+declare_id!("BrcdB9sV7z9DvF9rDHG263HUxXgJM3iCQdF36TcxbFEn");
+
+#[program]
+pub mod cpi {
+    use super::*;
+
+    pub fn sol_transfer(ctx: Context<SolTransfer>, amount: u64) -> Result<()> {
+        let from_pubkey = ctx.accounts.pda_account.to_account_info();
+        let to_pubkey = ctx.accounts.recipient.to_account_info();
+        let program_id = ctx.accounts.system_program.key();
+
+        let seed = to_pubkey.key();
+        let bump_seed = ctx.bumps.pda_account;
+        let signer_seeds: &[&[&[u8]]] = &[&[b"pda", seed.as_ref(), &[bump_seed]]];
+
+        let cpi_context = CpiContext::new(
+            program_id,
+            Transfer {
+                from: from_pubkey,
+                to: to_pubkey,
+            },
+        )
+        .with_signer(signer_seeds);
+
+        transfer(cpi_context, amount)?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct SolTransfer<'info> {
+    #[account(
+        mut,
+        seeds = [b"pda", recipient.key().as_ref()],
+        bump,
+    )]
+    pda_account: SystemAccount<'info>,
+    #[account(mut)]
+    recipient: SystemAccount<'info>,
+    system_program: Program<'info, System>,
+}
+```
+
+```rs title="Example 2"
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::{program::invoke_signed, system_instruction};
+
+declare_id!("BrcdB9sV7z9DvF9rDHG263HUxXgJM3iCQdF36TcxbFEn");
+
+#[program]
+pub mod cpi {
+    use super::*;
+
+    pub fn sol_transfer(ctx: Context<SolTransfer>, amount: u64) -> Result<()> {
+        let from_pubkey = ctx.accounts.pda_account.to_account_info();
+        let to_pubkey = ctx.accounts.recipient.to_account_info();
+        let program_id = ctx.accounts.system_program.to_account_info();
+
+        let seed = to_pubkey.key();
+        let bump_seed = ctx.bumps.pda_account;
+
+        let signer_seeds: &[&[&[u8]]] = &[&[b"pda", seed.as_ref(), &[bump_seed]]];
+
+        let instruction =
+            &system_instruction::transfer(&from_pubkey.key(), &to_pubkey.key(), amount);
+
+        invoke_signed(instruction, &[from_pubkey, to_pubkey, program_id], signer_seeds)?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct SolTransfer<'info> {
+    #[account(
+        mut,
+        seeds = [b"pda", recipient.key().as_ref()],
+        bump,
+    )]
+    pda_account: SystemAccount<'info>,
+    #[account(mut)]
+    recipient: SystemAccount<'info>,
+    system_program: Program<'info, System>,
+}
+```
+
+```rs title="Example 3"
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::{program::invoke_signed, instruction::{Instruction, AccountMeta}};
+
+declare_id!("BrcdB9sV7z9DvF9rDHG263HUxXgJM3iCQdF36TcxbFEn");
+
+#[program]
+pub mod cpi {
+    use super::*;
+
+    pub fn sol_transfer(ctx: Context<SolTransfer>, amount: u64) -> Result<()> {
+        let from_pubkey = ctx.accounts.pda_account.to_account_info();
+        let to_pubkey = ctx.accounts.recipient.to_account_info();
+        let program_id = ctx.accounts.system_program.to_account_info();
+
+        // Get PDA signer seeds
+        let seed = to_pubkey.key();
+        let bump_seed = ctx.bumps.pda_account;
+        let signer_seeds: &[&[&[u8]]] = &[&[b"pda", seed.as_ref(), &[bump_seed]]];
+
+        // Prepare instruction AccountMetas
+        let account_metas = vec![
+            AccountMeta::new(from_pubkey.key(), true),
+            AccountMeta::new(to_pubkey.key(), false),
+        ];
+
+        // SOL transfer instruction discriminator
+        let instruction_discriminator: u32 = 2;
+
+        // Prepare instruction data
+        let mut instruction_data = Vec::with_capacity(4 + 8);
+        instruction_data.extend_from_slice(&instruction_discriminator.to_le_bytes());
+        instruction_data.extend_from_slice(&amount.to_le_bytes());
+
+        // Create instruction
+        let instruction = Instruction {
+            program_id: program_id.key(),
+            accounts: account_metas,
+            data: instruction_data,
+        };
+
+        // Invoke instruction with PDA signer
+        invoke_signed(&instruction, &[from_pubkey, to_pubkey, program_id], signer_seeds)?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct SolTransfer<'info> {
+    #[account(
+        mut,
+        seeds = [b"pda", recipient.key().as_ref()],
+        bump,
+    )]
+    pda_account: SystemAccount<'info>,
+    #[account(mut)]
+    recipient: SystemAccount<'info>,
+    system_program: Program<'info, System>,
+}
+```
+
+```ts Test
+import * as anchor from "@anchor-lang/core";
+
+import { BN, Program } from "@anchor-lang/core";
+import { LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
+
+import { Cpi } from "../target/types/cpi";
+
+describe("cpi", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.Cpi as Program<Cpi>;
+  const connection = program.provider.connection;
+  const wallet = provider.wallet as anchor.Wallet;
+
+  const [PDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("pda"), wallet.publicKey.toBuffer()],
+    program.programId
+  );
+
+  const transferAmount = 0.1 * LAMPORTS_PER_SOL;
+
+  before(async () => {
+    // Request airdrop to fund PDA
+    const signature = await connection.requestAirdrop(PDA, transferAmount);
+
+    const { blockhash, lastValidBlockHeight } =
+      await connection.getLatestBlockhash();
+
+    await connection.confirmTransaction({
+      signature,
+      blockhash,
+      lastValidBlockHeight
+    });
+  });
+
+  it("SOL Transfer with PDA signer", async () => {
+    const transactionSignature = await program.methods
+      .solTransfer(new BN(transferAmount))
+      .accounts({
+        recipient: wallet.publicKey
+      })
+      .rpc();
+
+    console.log(`\nTransaction Signature: ${transactionSignature}`);
+  });
+});
+```
+
+</CodeGroup>
+
+### Rust
+
+O exemplo abaixo faz uma CPI com signatários PDA a partir de um programa escrito em Rust
+nativo. Ele inclui uma única instrução que transfere SOL de uma conta PDA para
+outra. A CPI é assinada pela conta PDA. (O arquivo de teste usa o
+[LiteSVM](https://github.com/LiteSVM/litesvm) para testar o programa.)
+
+<Note>
+O teste usa `litesvm` com a API Kit e é executado com o
+[Vitest](https://vitest.dev). Instale as dependências de teste com
+`npm i -D vitest litesvm @solana/kit @solana-program/system`. Compile o programa
+com `cargo build-sbf`, copie o arquivo `.so` de `target/deploy` para junto do
+arquivo de teste como `program.so` e execute o teste com `npx vitest run`. O
+`Cargo.toml` do programa precisa destas dependências:
+
+```toml
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.2"
+borsh = "1"
+```
+
+</Note>
+
+<CodeGroup>
+
+```rs Example
+use borsh::BorshDeserialize;
+use solana_program::{
+    account_info::AccountInfo,
+    entrypoint,
+    entrypoint::ProgramResult,
+    program::invoke_signed,
+    program_error::ProgramError,
+    pubkey::Pubkey,
+    system_instruction,
+};
+
+// Declare program entrypoint
+entrypoint!(process_instruction);
+
+// Define program instructions
+#[derive(BorshDeserialize)]
+enum ProgramInstruction {
+    SolTransfer { amount: u64 },
+}
+
+impl ProgramInstruction {
+    fn unpack(input: &[u8]) -> Result<Self, ProgramError> {
+        Self::try_from_slice(input).map_err(|_| ProgramError::InvalidInstructionData)
+    }
+}
+
+pub fn process_instruction(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    // Deserialize instruction data
+    let instruction = ProgramInstruction::unpack(instruction_data)?;
+
+    // Process instruction
+    match instruction {
+        ProgramInstruction::SolTransfer { amount } => {
+            // Parse accounts
+            let [pda_account_info, recipient_info, system_program_info] = accounts else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+
+            // Derive PDA and verify it matches the account provided by client
+            let recipient_pubkey = recipient_info.key;
+            let seeds = &[b"pda", recipient_pubkey.as_ref()];
+            let (expected_pda, bump_seed) = Pubkey::find_program_address(seeds, program_id);
+
+            if expected_pda != *pda_account_info.key {
+                return Err(ProgramError::InvalidArgument);
+            }
+
+            // Create the transfer instruction
+            let transfer_ix = system_instruction::transfer(
+                pda_account_info.key,
+                recipient_info.key,
+                amount,
+            );
+
+            // Create signer seeds for PDA
+            let signer_seeds: &[&[&[u8]]] = &[&[b"pda", recipient_pubkey.as_ref(), &[bump_seed]]];
+
+            // Invoke the transfer instruction with PDA as signer
+            invoke_signed(
+                &transfer_ix,
+                &[
+                    pda_account_info.clone(),
+                    recipient_info.clone(),
+                    system_program_info.clone(),
+                ],
+                signer_seeds,
+            )?;
+
+            Ok(())
+        }
+    }
+}
+```
+
+```ts Test
+import { expect, test } from "vitest";
+import * as path from "path";
+import {
+  AccountRole,
+  appendTransactionMessageInstruction,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  getAddressEncoder,
+  getProgramDerivedAddress,
+  getStructEncoder,
+  getU64Encoder,
+  getU8Encoder,
+  lamports,
+  pipe,
+  setTransactionMessageFeePayerSigner,
+  signTransactionMessageWithSigners,
+  type Instruction
+} from "@solana/kit";
+import { SYSTEM_PROGRAM_ADDRESS } from "@solana-program/system";
+import { FailedTransactionMetadata, LiteSVM } from "litesvm";
+
+test("sol transfer cpi with pda signer", async () => {
+  const svm = new LiteSVM();
+
+  const programId = (await generateKeyPairSigner()).address;
+  const programPath = path.join(__dirname, "program.so");
+  svm.addProgramFromFile(programId, programPath);
+
+  // Create recipient
+  const recipient = await generateKeyPairSigner();
+
+  // Derive PDA that will hold and send funds
+  const [pdaAddress] = await getProgramDerivedAddress({
+    programAddress: programId,
+    seeds: ["pda", getAddressEncoder().encode(recipient.address)]
+  });
+
+  // Fund accounts
+  const amount = lamports(1_000_000_000n);
+  svm.airdrop(recipient.address, amount); // 1 SOL
+  svm.airdrop(pdaAddress, amount); // 1 SOL
+
+  // Create instruction data
+  const transferAmount = amount / 2n; // 0.5 SOL
+  const instructionIndex = 0; // instruction index 0 for SolTransfer enum
+
+  const data = getStructEncoder([
+    ["instructionIndex", getU8Encoder()], // 1 byte identifies the instruction
+    ["amount", getU64Encoder()] // 8 bytes for the u64 argument
+  ]).encode({ instructionIndex, amount: transferAmount });
+
+  // Create instruction
+  const instruction: Instruction = {
+    programAddress: programId,
+    accounts: [
+      { address: pdaAddress, role: AccountRole.WRITABLE },
+      { address: recipient.address, role: AccountRole.WRITABLE },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY }
+    ],
+    data
+  };
+
+  // Create and send transaction (recipient pays the fee)
+  const transaction = await pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(recipient, tx),
+    (tx) => svm.setTransactionMessageLifetimeUsingLatestBlockhash(tx),
+    (tx) => appendTransactionMessageInstruction(instruction, tx),
+    (tx) => signTransactionMessageWithSigners(tx)
+  );
+
+  const result = svm.sendTransaction(transaction);
+  if (result instanceof FailedTransactionMetadata) {
+    throw new Error(`Transaction failed: ${result.err()}`);
+  }
+
+  // Check balances
+  const recipientBalance = svm.getBalance(recipient.address);
+  const pdaBalance = svm.getBalance(pdaAddress);
+
+  const transactionFee = 5000n;
+  // Recipient starts with 1 SOL, receives 0.5 SOL, pays tx fee
+  expect(recipientBalance).toBe(amount + transferAmount - transactionFee);
+  // PDA starts with 1 SOL, sends 0.5 SOL
+  expect(pdaBalance).toBe(amount - transferAmount);
+});
+```
+
+</CodeGroup>

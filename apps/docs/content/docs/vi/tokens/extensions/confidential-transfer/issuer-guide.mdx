@@ -1,0 +1,466 @@
+---
+title: Hướng dẫn dành cho nhà phát hành Confidential Balances
+sidebarTitle: "Hướng dẫn dành cho nhà phát hành Confidential Balances"
+description:
+  Tìm hiểu cách phát hành và vận hành token sử dụng Confidential Balances, bao gồm chính sách phê duyệt, auditor, phí, cùng mint và burn bảo mật.
+---
+
+Hướng dẫn này dành cho **nhà phát hành**: những nhóm tạo và vận hành mint Token-2022
+sử dụng Confidential Balances. Hướng dẫn bao gồm các quyết định bạn đưa ra khi tạo
+mint và các thao tác bạn thực hiện trong suốt vòng đời của mint. Về quy trình
+dành cho người nắm giữ (deposit, apply, transfer, withdraw), hãy xem các trang
+hướng dẫn từng bước; còn để hỗ trợ các token này trong sản phẩm, hãy xem
+[Hướng dẫn tích hợp](/developers/docs/tokens/extensions/confidential-transfer/integration-guide).
+
+Confidential Balances giữ cho số tiền chuyển và số dư tài khoản được mã hóa,
+đồng thời vẫn để công khai địa chỉ tài khoản, mint và chủ sở hữu. Tiện ích mở rộng
+này dựa vào ZK ElGamal Proof Program để xác minh bằng chứng onchain, vì vậy
+mint có thể sử dụng trên các cluster đã bật chương trình đó.
+
+## Các quyết định bạn đưa ra khi tạo mint
+
+Tiện ích mở rộng Confidential Balances phải được khởi tạo trước khi khởi tạo
+mint và không thể thêm vào sau. Khi tạo mint, bạn quyết định:
+
+- **Chính sách phê duyệt**: tài khoản có thể tự do tham gia Confidential Balances
+  mà không cần cấp phép (`auto`) hay phải được authority của Confidential
+  Balances thuộc mint phê duyệt (`manual`).
+- **Auditor**: có đặt khóa công khai ElGamal của auditor toàn cục hay không để một
+  bên được chỉ định có thể giải mã mọi số tiền chuyển của mint. Tùy chọn, và
+  có thể thay đổi sau.
+- **Các tiện ích mở rộng đi kèm (tùy chọn)**: phí chuyển bảo mật (kết hợp với tiện ích
+  mở rộng phí chuyển) và mint/burn bảo mật, cả hai đều được trình bày bên dưới. Các
+  tiện ích này cũng phải được khởi tạo khi tạo mint.
+
+## Tạo mint bảo mật
+
+CLI đặt chính sách phê duyệt bằng `--enable-confidential-transfers auto` hoặc
+`manual`; `auto` cho phép bất kỳ người nắm giữ nào tự cấu hình tài khoản của mình, còn `manual`
+yêu cầu phải được authority của Confidential Balances phê duyệt (mặc định là
+mint authority). Các client nhận cùng những thiết lập này thông qua
+các tham số `ConfidentialTransferMint`: một authority, cờ tự động phê duyệt,
+và khóa auditor tùy chọn. Cả chính sách phê duyệt và auditor đều có thể
+thay đổi sau (xem [Cấu hình auditor](#configure-an-auditor)); chỉ có
+việc tiện ích mở rộng tồn tại là cố định ngay từ khi tạo mint.
+
+<CodeGroup>
+
+```bash create-confidential-mint.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --enable-confidential-transfers auto
+```
+
+```rust create-confidential-mint.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+let extensions = vec![ExtensionInitializationParams::ConfidentialTransferMint {
+    authority: Some(authority.pubkey().into()),
+    auto_approve_new_accounts: true, // false for a manual approve policy
+    auditor_elgamal_pubkey: None,    // Some(pubkey) to set a global auditor
+}];
+
+token
+    .create_mint(&mint_authority, freeze_authority.as_ref(), extensions, &[&mint_keypair])
+    .await?;
+```
+
+```ts create-confidential-mint.ts
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  getMintSize,
+  getInitializeConfidentialTransferMintInstruction,
+  getInitializeMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Size the mint account to include the Confidential Balances extension.
+const space = BigInt(
+  getMintSize([
+    extension("ConfidentialTransferMint", {
+      authority: authority.address,
+      autoApproveNewAccounts: true, // false for a manual approve policy
+      auditorElgamalPubkey: null // an ElGamal pubkey Address to set an auditor
+    })
+  ])
+);
+const rent = await rpc.getMinimumBalanceForRentExemption(space).send();
+
+// Create the account, initialize the extension, then initialize the mint, in one
+// transaction. The extension instruction must come before InitializeMint.
+const instructions = [
+  getCreateAccountInstruction({
+    payer,
+    newAccount: mint, // mint keypair signer
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  }),
+  getInitializeConfidentialTransferMintInstruction({
+    mint: mint.address,
+    authority: authority.address,
+    autoApproveNewAccounts: true,
+    auditorElgamalPubkey: null
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address,
+    decimals,
+    mintAuthority: mintAuthority.address,
+    freezeAuthority: null
+  })
+];
+// Sign with the payer and mint keypair, then send.
+```
+
+</CodeGroup>
+
+## Cấu hình auditor
+
+Auditor toàn cục là một khóa công khai ElGamal được lưu trên mint. Khi được đặt, mọi
+giao dịch chuyển bảo mật sẽ mã hóa thêm số tiền của nó dưới khóa này, nên
+bất kỳ ai nắm giữ khóa bí mật tương ứng đều có thể giải mã tất cả số tiền chuyển của
+mint. Đây là cách Confidential Balances vẫn tương thích với các yêu cầu kiểm toán và
+tuân thủ: công chúng không thấy gì, còn auditor thấy tất cả.
+
+Authority của Confidential Balances có thể đặt, xoay vòng hoặc xóa auditor bất cứ lúc nào.
+Cùng thao tác này cũng cập nhật chính sách phê duyệt. Trên CLI, khóa auditor
+là bản mã hóa base64 của khóa công khai ElGamal; hãy truyền `--auditor-pubkey none`
+để gỡ bỏ và `--approve-policy auto|manual` để thay đổi chính sách.
+
+Việc xoay vòng khóa chỉ ảnh hưởng đến các giao dịch chuyển trong tương lai. Số tiền trong các giao dịch đã có onchain
+vẫn được mã hóa theo khóa auditor đang hoạt động khi chúng được thực thi, vì vậy hãy
+giữ lại các khóa auditor cũ nếu bạn cần giải mã hoạt động trong quá khứ.
+
+<CodeGroup>
+
+```bash update-confidential-settings.sh
+spl-token update-confidential-transfer-settings <MINT_PUBKEY> --auditor-pubkey <AUDITOR_ELGAMAL_PUBKEY>
+```
+
+```rust update-confidential-settings.rs
+token
+    .confidential_transfer_update_mint(
+        &authority,
+        true,                         // auto_approve_new_account
+        Some(auditor_elgamal_pubkey), // None to clear the auditor
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts update-confidential-settings.ts
+import { getUpdateConfidentialTransferMintInstruction } from "@solana-program/token-2022";
+
+const ix = getUpdateConfidentialTransferMintInstruction({
+  mint,
+  authority, // Confidential Balances authority (signer)
+  autoApproveNewAccounts: true,
+  auditorElgamalPubkey // an ElGamal pubkey Address, or null to clear
+});
+```
+
+</CodeGroup>
+
+<Warning>
+  Khóa bí mật của auditor có thể giải mã mọi số tiền chuyển của mint. Hãy bảo quản
+  nó nghiêm ngặt như khóa ký, và lên kế hoạch xoay vòng khóa. Đặt
+  auditor thành `None` sẽ vô hiệu hóa khả năng xem số tiền đối với tất cả mọi người, trừ
+  chính các chủ sở hữu tài khoản.
+</Warning>
+
+## Phê duyệt tài khoản (chính sách manual)
+
+Với chính sách phê duyệt manual, tài khoản được cấu hình cho Confidential Balances
+không thể giao dịch bảo mật cho đến khi authority của Confidential Balances
+phê duyệt. Điều này giúp nhà phát hành có cơ chế kiểm soát đối với những người tham gia nằm trong danh sách cho phép hoặc đã qua KYC.
+spl-token-cli 5.7 trở lên có lệnh `approve-confidential-transfer-account`,
+do authority của Confidential Balances ký (là keypair của CLI trừ khi
+bạn truyền `--confidential-transfer-authority`). Các phiên bản CLI cũ hơn không có lệnh
+phê duyệt, nên hãy phê duyệt thông qua client.
+
+<CodeGroup>
+
+```bash approve-account.sh
+# Requires spl-token-cli 5.7 or later.
+spl-token approve-confidential-transfer-account --address <TOKEN_ACCOUNT_ADDRESS>
+```
+
+```rust approve-account.rs
+token
+    .confidential_transfer_approve_account(
+        &token_account,
+        &authority,
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts approve-account.ts
+import { getApproveConfidentialTransferAccountInstruction } from "@solana-program/token-2022";
+
+const ix = getApproveConfidentialTransferAccountInstruction({
+  token, // the token account to approve
+  mint,
+  authority // Confidential Balances authority (signer)
+});
+```
+
+</CodeGroup>
+
+## Phí chuyển bảo mật
+
+Nếu mint của bạn thu [phí chuyển](/developers/docs/tokens/extensions/transfer-fees) và
+các giao dịch chuyển là bảo mật, thì phí cũng phải được giữ lại một cách bảo mật.
+Tiện ích mở rộng `ConfidentialTransferFeeConfig` xử lý việc này, và được khởi tạo khi
+tạo mint cùng với cả tiện ích mở rộng phí chuyển và Confidential Balances.
+
+Phí bị giữ lại được cộng dồn ở dạng mã hóa trên các tài khoản nhận, được thu gom về mint,
+rồi được withdraw withheld authority rút ra. Mọi khoản phí đều được giữ
+mã hóa trong suốt quá trình. Trên CLI, `create-token` thiết lập cấu hình phí, và
+spl-token-cli 5.7 trở lên cũng có thể thu gom và rút phí bảo mật;
+các phiên bản cũ hơn thì không. Khóa bí mật ElGamal của withdraw
+withheld authority có thể giải mã số phí bị giữ lại, mà khi
+kết hợp với các tham số phí công khai có thể làm lộ thông tin về số tiền
+chuyển, vì vậy hãy coi khóa đó là thông tin nhạy cảm.
+
+### Khởi tạo cấu hình phí
+
+Hãy đưa phần này vào cùng với `ConfidentialTransferMint` và cấu hình phí chuyển trong
+cùng một lần tạo mint. Trên CLI, `create-token` thêm
+`ConfidentialTransferFeeConfig` bất cứ khi nào bạn truyền phí chuyển cùng với
+`--enable-confidential-transfers`, và lấy khóa ElGamal của withdraw withheld
+từ keypair của CLI.
+
+<CodeGroup>
+
+```bash init-confidential-fee.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-fee-basis-points 100 --transfer-fee-maximum-fee 50 \
+  --enable-confidential-transfers auto
+```
+
+```rust init-confidential-fee.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+ExtensionInitializationParams::ConfidentialTransferFeeConfig {
+    authority: Some(authority.pubkey().into()),
+    withdraw_withheld_authority_elgamal_pubkey: withdraw_withheld_elgamal_pubkey,
+};
+```
+
+```ts init-confidential-fee.ts
+import { getInitializeConfidentialTransferFeeInstruction } from "@solana-program/token-2022";
+
+const ix = getInitializeConfidentialTransferFeeInstruction({
+  mint,
+  authority, // authority allowed to change the withdraw withheld ElGamal key
+  withdrawWithheldAuthorityElGamalPubkey // ElGamal pubkey Address
+});
+```
+
+</CodeGroup>
+
+### Thu gom và rút phí bị giữ lại
+
+Thu gom sẽ chuyển các khoản phí bị giữ lại đã mã hóa từ các tài khoản vào mint;
+rút phí sẽ chuyển chúng ra khỏi mint đến một tài khoản được chọn. Có hai authority
+liên quan, và mỗi authority có thể khác với mint authority:
+
+- **Confidential transfer fee authority** (`authority` được đặt trong
+  `ConfidentialTransferFeeConfig`) bật hoặc tắt việc thu gom.
+- **Withdraw withheld authority** (từ `TransferFeeConfig` của tiện ích mở rộng
+  phí chuyển) rút các khoản phí đã thu gom ra khỏi mint.
+
+Việc rút phí yêu cầu một bằng chứng bằng nhau (equality) và một bằng chứng phạm vi (range), được cung cấp trực tiếp hoặc được xác minh
+vào các tài khoản context state.
+
+Trên CLI, một giao dịch chuyển bảo mật trên mint có phí chuyển cần
+`--expected-fee <AMOUNT>`. Nếu không có, CLI sẽ gửi một `Transfer` bảo mật thông thường,
+và chương trình sẽ từ chối với lỗi `InvalidInstructionData`.
+
+<CodeGroup>
+
+```bash harvest-withdraw-fees.sh
+# Requires spl-token-cli 5.7 or later.
+
+# Confidential transfer fee authority: allow (or stop) harvesting to the mint.
+spl-token enable-confidential-fee-harvesting <MINT_ADDRESS>
+
+# Permissionless: move withheld fees from accounts into the mint.
+spl-token harvest-withheld-confidential-tokens <MINT_ADDRESS> <TOKEN_ACCOUNT_ADDRESS>
+
+# Withdraw withheld authority: move the harvested fees into a token account
+# configured for Confidential Balances (--owner signs for that account if it
+# isn't the CLI keypair).
+spl-token withdraw-withheld-tokens <RECIPIENT_TOKEN_ACCOUNT> --include-mint --confidential
+```
+
+```rust harvest-withdraw-fees.rs
+// Permissionless: move withheld fees from accounts into the mint.
+token
+    .confidential_transfer_harvest_withheld_tokens_to_mint(&[&source_account])
+    .await?;
+
+// Withdraw withheld fees from the mint (requires the withdraw withheld authority).
+token
+    .confidential_transfer_withdraw_withheld_tokens_from_mint(
+        &destination_account,
+        &withdraw_withheld_authority,
+        None, // proof context state account, supplied inline if None
+        None, // withheld tokens info, fetched if None
+        &withdraw_withheld_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        &new_decryptable_available_balance,
+        &[&withdraw_withheld_authority_keypair],
+    )
+    .await?;
+```
+
+```ts harvest-withdraw-fees.ts
+import {
+  getEnableHarvestToMintInstruction,
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction
+} from "@solana-program/token-2022";
+
+// Allow accounts to harvest their withheld fees to the mint, signed by the
+// confidential transfer fee authority.
+const enableIx = getEnableHarvestToMintInstruction({ mint, authority });
+
+// Permissionless: move withheld fees from accounts into the mint.
+const harvestIx =
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction({
+    mint,
+    sources: [sourceAccount]
+  });
+```
+
+</CodeGroup>
+
+Trong JS client, việc rút các khoản phí đã thu gom ra khỏi mint
+(`getWithdrawWithheldTokensFromMintForConfidentialTransferFeeInstruction`)
+yêu cầu thêm một bằng chứng bằng nhau (equality) và một bằng chứng phạm vi (range) được xác minh vào các tài khoản context state,
+vì vậy nó tuân theo cùng mô hình tài khoản bằng chứng như một giao dịch chuyển
+bảo mật.
+
+## Mint và burn bảo mật
+
+Tiện ích mở rộng `ConfidentialMintBurn` cho phép mint authority phát hành và đốt
+nguồn cung trực tiếp trên các số dư bảo mật, giữ tổng cung
+được mã hóa. Mint có tiện ích mở rộng này sẽ vô hiệu hóa đường deposit và withdraw
+công khai, vì token chỉ tồn tại ở dạng bảo mật. Xem
+[tài liệu giao thức](https://www.solana-program.com/docs/confidential-balances)
+để biết mô hình đầy đủ.
+
+<Info>
+  Mint/burn bảo mật dễ thực hiện nhất thông qua `spl-token-client` của Rust hoặc
+  spl-token-cli 5.7 trở lên, vốn tạo các bằng chứng cần thiết và sắp xếp thứ tự
+  các giao dịch cho bạn. JS client `@solana-program/token-2022` cung cấp
+  các trình xây dựng instruction cấp thấp (`getConfidentialMintInstruction`,
+  `getConfidentialBurnInstruction` và các hàm tương tự) nhưng không có hàm hỗ trợ cấp cao nào
+  tạo bằng chứng, vì vậy các ví dụ bên dưới chỉ dùng CLI và Rust.
+</Info>
+
+Khởi tạo tiện ích mở rộng khi tạo mint, sau đó mint, burn và đối soát
+nguồn cung theo thời gian. Mint sẽ phát hành một số tiền đã mã hóa vào số dư
+bảo mật của người nhận; burn sẽ loại bỏ một số tiền đã mã hóa vào một khoản burn
+đang chờ xử lý, sau đó được gộp vào nguồn cung. Cả hai đều tạo bằng chứng giống như một giao dịch chuyển
+bảo mật.
+
+<CodeGroup>
+
+```bash confidential-mint-burn.sh
+# Requires spl-token-cli 5.7 or later. The CLI derives the supply encryption
+# keys from the CLI keypair, so create the mint, mint, and apply the pending
+# burn with the same keypair (here it is also the holder).
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --enable-confidential-transfers auto --enable-confidential-mint-burn
+
+# The holder configures an account, as for any confidential mint.
+spl-token create-account <MINT_ADDRESS>
+spl-token configure-confidential-transfer-account <MINT_ADDRESS>
+
+# Mint into the account's pending balance, then apply it.
+spl-token mint <MINT_ADDRESS> 100
+spl-token apply-pending-balance <MINT_ADDRESS>
+
+# Burn from the available balance into the mint's pending burn, then fold the
+# pending burn into the confidential supply.
+spl-token burn <TOKEN_ACCOUNT_ADDRESS> 10
+spl-token apply-pending-burn <MINT_ADDRESS>
+```
+
+```rust confidential-mint-burn.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+// 1. Initialize at creation (alongside ConfidentialTransferMint).
+ExtensionInitializationParams::ConfidentialMintBurn {
+    supply_elgamal_pubkey, // encrypts the confidential supply
+    decryptable_supply,    // AES ciphertext of the initial supply (zero)
+};
+
+// 2. Mint an encrypted amount into a recipient's confidential balance.
+token
+    .confidential_transfer_mint(
+        &mint_authority,
+        &destination_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        mint_amount,
+        &supply_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &supply_aes_key,
+        None, // supply account info, fetched if None
+        &[&mint_authority_keypair],
+    )
+    .await?;
+
+// 3. Burn an encrypted amount from a holder's confidential balance into the
+//    mint's pending burn. Generates proofs like a confidential transfer.
+token
+    .confidential_transfer_burn(
+        &owner,
+        &source_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        burn_amount,
+        &source_elgamal_keypair,
+        &supply_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &source_aes_key,
+        None, // burn account info, fetched if None
+        &[&owner_keypair],
+    )
+    .await?;
+
+// 4. Fold the accumulated pending burn into the confidential supply.
+token
+    .confidential_transfer_apply_pending_burn(&mint_authority, &[&mint_authority_keypair])
+    .await?;
+```
+
+</CodeGroup>
+
+Xoay vòng khóa mã hóa nguồn cung bằng
+`confidential_transfer_rotate_supply_elgamal_pubkey` (khoản burn đang chờ xử lý phải
+bằng không trước), và làm mới ciphertext nguồn cung có thể đọc được bằng
+`confidential_transfer_update_decrypt_supply`.
+
+## Các cân nhắc về vận hành và tuân thủ
+
+- **Bảo quản khóa auditor.** Nếu bạn đặt auditor, khóa bí mật của auditor là một
+  khóa giải mã có giá trị cao. Hãy lưu trữ và xoay vòng cẩn thận, và quyết định ai
+  trong tổ chức của bạn (hoặc cơ quan quản lý nào) sẽ nắm giữ khóa này.
+- **Lập trường tuân thủ.** Việc sàng lọc địa chỉ và phân tích đồ thị đối tác vẫn
+  hoạt động vì địa chỉ được giữ công khai. Việc giám sát dựa trên số tiền phụ thuộc vào
+  khóa auditor hoặc vào việc chủ sở hữu tài khoản tiết lộ có chọn lọc. Hãy quyết định
+  cách tiếp cận của bạn trước khi ra mắt.
+- **Tiếp nhận người nắm giữ.** Việc cấu hình tài khoản bảo mật cần có chữ ký
+  của chủ sở hữu. Để cấp tài khoản cho người dùng một cách suôn sẻ, hãy để họ đăng ký
+  một khóa ElGamal một lần và dùng đường registry, được mô tả trong
+  [Hướng dẫn tích hợp](/developers/docs/tokens/extensions/confidential-transfer/integration-guide#creating-and-configuring-accounts).
+- **Số lượng giao dịch.** Hiện tại, một giao dịch chuyển bảo mật trải dài qua một vài giao dịch phụ thuộc nhau
+  vì các bằng chứng vượt quá giới hạn kích thước giao dịch legacy. Định dạng
+  giao dịch v1 nâng giới hạn đó và cho phép một giao dịch onchain
+  duy nhất.

@@ -1,0 +1,182 @@
+---
+title: Bắt đầu nhanh
+description:
+  Tìm hiểu cách sử dụng crate litesvm-utils để kiểm thử chương trình Solana hiệu quả hơn
+---
+
+[Xem `litesvm-utils` trên crates.io](https://crates.io/crates/litesvm-utils)
+
+## Cài đặt
+
+Hãy đảm bảo bạn đã có đầy đủ các dependency cần thiết:
+
+```bash
+cargo add --dev litesvm-utils solana-sdk@3 spl-token
+cargo add --dev solana-system-interface@2 --features bincode
+```
+
+<Warning>
+  `litesvm-utils` ghim phiên bản `litesvm` riêng và re-export lại crate này. Hãy import
+  `LiteSVM` từ `litesvm_utils` (như các ví dụ bên dưới) và không thêm một
+  dependency `litesvm` riêng, nếu không bạn sẽ có hai bản sao không tương thích
+  của crate này.
+</Warning>
+
+## litesvm-utils là gì?
+
+Crate `litesvm-utils` cung cấp các trait và tiện ích hỗ trợ thiết yếu giúp
+đơn giản hóa việc kiểm thử chương trình Solana. Nhờ các API thân thiện, crate này rút gọn đoạn mã boilerplate kiểm thử thông thường từ hơn 30
+dòng xuống còn mã tối giản, dễ đọc.
+
+<Steps>
+<Step title="Trait TestHelpers">
+- Tạo các account đã nạp tiền chỉ với một lệnh gọi phương thức
+- Dễ dàng thiết lập token mint và token account
+- Derive PDA mà không cần boilerplate
+- Quản lý slot để kiểm thử theo thời gian
+</Step>
+
+<Step title="Trait AssertionHelpers">
+- Xác nhận trạng thái account (tồn tại, đã đóng, owner)
+- Xác minh số dư token và tổng cung mint
+- Kiểm tra số dư SOL
+- Kiểm tra độ dài dữ liệu của account
+</Step>
+
+<Step title="Trait TransactionHelpers">
+- Thực thi instruction với khả năng xử lý kết quả chi tiết
+- Xác nhận giao dịch thành công hoặc thất bại
+- Kiểm tra các lỗi cụ thể
+- Kiểm tra log giao dịch và compute unit
+</Step>
+
+<Step title="LiteSVMBuilder">
+- Mẫu builder dạng fluent để thiết lập môi trường kiểm thử
+- Triển khai chương trình bằng method chaining
+- Các factory method tĩnh tiện lợi
+</Step>
+</Steps>
+
+## Ví dụ nhanh
+
+Dưới đây là một ví dụ hoàn chỉnh cho thấy sức mạnh của litesvm-utils:
+
+```rust
+use litesvm_utils::{AssertionHelpers, LiteSVM, Signer, TestHelpers, TransactionHelpers};
+use solana_sdk::native_token::LAMPORTS_PER_SOL;
+use solana_system_interface::instruction as system_instruction;
+
+#[test]
+fn test_with_utils() {
+    let mut svm = LiteSVM::new();
+
+    // Create funded accounts in one line
+    let alice = svm.create_funded_account(10 * LAMPORTS_PER_SOL).unwrap();
+    let bob = svm.create_funded_account(0).unwrap();
+
+    // Create a token mint easily
+    let mint = svm.create_token_mint(&alice, 9).unwrap();
+
+    // Create an associated token account (returns Pubkey)
+    let alice_ata = svm.create_associated_token_account(&mint.pubkey(), &alice).unwrap();
+
+    // Mint tokens
+    svm.mint_to(&mint.pubkey(), &alice_ata, &alice, 1000).unwrap();
+
+    // Assert balances
+    svm.assert_token_balance(&alice_ata, 1000);
+
+    // Execute a SOL transfer with rich result handling
+    let transfer_ix = system_instruction::transfer(
+        &alice.pubkey(),
+        &bob.pubkey(),
+        LAMPORTS_PER_SOL,
+    );
+
+    let result = svm.send_instruction(transfer_ix, &[&alice]).unwrap();
+    result.assert_success();
+
+    // Verify the transfer
+    svm.assert_sol_balance(&bob.pubkey(), LAMPORTS_PER_SOL);
+
+    // Bob now has SOL, so he can pay for his own associated token account
+    let bob_ata = svm.create_associated_token_account(&mint.pubkey(), &bob).unwrap();
+    svm.assert_token_balance(&bob_ata, 0);
+}
+```
+
+## Lợi ích chính
+
+### Trước khi có litesvm-utils
+
+```rust
+// Creating a funded account manually
+let keypair = Keypair::new();
+let airdrop_tx = Transaction::new_signed_with_payer(
+    &[system_instruction::transfer(
+        &payer.pubkey(),
+        &keypair.pubkey(),
+        lamports,
+    )],
+    Some(&payer.pubkey()),
+    &[&payer],
+    svm.latest_blockhash(),
+);
+svm.send_transaction(airdrop_tx).unwrap();
+```
+
+### Sau khi có litesvm-utils
+
+```rust
+// One line to create a funded account
+let keypair = svm.create_funded_account(lamports).unwrap();
+```
+
+## Tổng quan về các trait
+
+### TestHelpers
+
+| Phương thức                                         | Giá trị trả về                | Mô tả                         |
+| ---------------------------------------------- | ---------------------- | ----------------------------------- |
+| `create_funded_account(lamports)`              | `Result<Keypair>`      | Tạo một keypair và nạp tiền cho keypair đó      |
+| `create_funded_accounts(count, lamports)`      | `Result<Vec<Keypair>>` | Tạo nhiều keypair đã được nạp tiền    |
+| `create_token_mint(authority, decimals)`       | `Result<Keypair>`      | Tạo một SPL token mint           |
+| `create_token_account(mint, owner)`            | `Result<Keypair>`      | Tạo một token account thông thường     |
+| `create_associated_token_account(mint, owner)` | `Result<Pubkey>`       | Tạo một ATA và trả về địa chỉ của nó |
+| `mint_to(mint, account, authority, amount)`    | `Result<()>`           | Mint token vào một account          |
+| `derive_pda(seeds, program_id)`                | `(Pubkey, u8)`         | Derive một PDA cùng với bump seed        |
+| `get_pda(seeds, program_id)`                   | `Pubkey`               | Chỉ lấy địa chỉ PDA           |
+| `get_pda_with_bump(seeds, program_id)`         | `(Pubkey, u8)`         | Bí danh của `derive_pda`              |
+| `get_current_slot()`                           | `u64`                  | Trả về slot hiện tại                |
+| `advance_slot(slots)`                          | `()`                   | Tiến thời gian lên N slot            |
+
+### AssertionHelpers
+
+| Phương thức                                  | Mô tả                                                            |
+| --------------------------------------- | ---------------------------------------------------------------------- |
+| `assert_account_exists(pubkey)`         | Gây panic nếu account không tồn tại                                       |
+| `assert_account_closed(pubkey)`         | Gây panic trừ khi account không tồn tại, hoặc có 0 lamport và không có dữ liệu |
+| `assert_token_balance(account, amount)` | Xác minh số dư token                                                 |
+| `assert_sol_balance(pubkey, lamports)`  | Xác minh số dư SOL                                                   |
+| `assert_mint_supply(mint, supply)`      | Xác minh tổng cung của mint                                             |
+| `assert_account_owner(pubkey, owner)`   | Xác minh owner của account                                                 |
+| `assert_account_data_len(pubkey, len)`  | Xác minh độ dài dữ liệu                                                   |
+
+### TransactionHelpers
+
+| Phương thức                            | Giá trị trả về                                       | Mô tả                           |
+| --------------------------------- | --------------------------------------------- | ------------------------------------- |
+| `send_instruction(ix, signers)`   | `Result<TransactionResult, TransactionError>` | Gửi một instruction đơn lẻ            |
+| `send_instructions(ixs, signers)` | `Result<TransactionResult, TransactionError>` | Gửi nhiều instruction trong một giao dịch |
+| `send_transaction_result(tx)`     | `Result<TransactionResult, TransactionError>` | Gửi một `Transaction` thô             |
+
+## Khắc phục sự cố
+
+### Các lỗi thường gặp
+
+| Lỗi               | Nguyên nhân                                       | Giải pháp                          |
+| ------------------- | ------------------------------------------- | --------------------------------- |
+| `AccountNotFound`   | Cố gắng sử dụng một account không tồn tại | Hãy dùng `create_funded_account` trước |
+| `InsufficientFunds` | Không đủ lamport cho giao dịch         | Tăng số tiền nạp ban đầu   |
+| `OwnerMismatch`     | Account thuộc sở hữu của chương trình sai              | Xác minh program ID chính xác         |
+| `AssertionFailed`   | Số dư hoặc trạng thái không khớp với kỳ vọng     | Kiểm tra lại logic kiểm thử của bạn             |

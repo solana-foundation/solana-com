@@ -1,0 +1,222 @@
+---
+title: Ikhtisar
+description: Ikhtisar program langganan Solana.
+anchorAliases:
+  on-chain-events: onchain-events
+---
+
+Subscriptions Delegation Program memungkinkan developer mengizinkan pengguna mengotorisasi
+transfer token di masa mendatang dari wallet mereka dengan batas yang jelas. Program ini dirancang untuk
+pembayaran berulang, langganan, penagihan merchant, dan alur lain ketika
+pengguna tidak perlu menandatangani setiap transfer secara manual.
+
+## Tujuan
+
+Token account Solana dapat menyetujui otoritas lain untuk memindahkan token, tetapi setiap
+token account hanya dapat memiliki satu otoritas yang disetujui dalam satu waktu. Hal itu menyulitkan
+satu wallet untuk mendukung beberapa pengaturan pembelanjaan secara aman untuk token yang sama,
+seperti langganan bulanan, tunjangan belanja tetap, dan
+perjanjian penagihan merchant.
+
+Program ini menyelesaikannya dengan memberi setiap pasangan `(user, token mint)` sebuah
+**Subscription Authority** yang dikendalikan program. Token account pengguna menyetujui
+otoritas tersebut satu kali. Program kemudian memeriksa setiap transfer yang diminta terhadap
+catatan terpisah yang menentukan siapa yang dapat menarik dana, berapa banyak yang dapat mereka tarik, dan
+kapan otorisasi berakhir atau direset.
+
+Subscription Authority tidak dapat memindahkan dana sendiri. Transfer hanya berhasil
+jika cocok dengan salah satu otorisasi aktif pengguna.
+
+<Info>
+  Untuk menempatkan API HTTP di balik paket langganan dengan gateway command-line, lihat
+  [panduan Pay.sh](/developers/docs/payments/pay-sh).
+</Info>
+
+## ID Program
+
+```text
+De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44
+```
+
+ID program dideklarasikan di `program/src/lib.rs`. Alur kerja Surfpool lokal
+menginstal program di alamat kanonis ini.
+
+## Menyiapkan Lingkungan Lokal
+
+Panduan di bagian ini dibangun di atas beberapa nilai bersama: pengguna yang membayar, penerima delegasi atau merchant yang menagih, token mint, dan token account yang didanai.
+Penyiapan ini membuatnya di jaringan lokal, sehingga Anda dapat menjalankan setiap cuplikan
+kode tanpa dana sungguhan.
+
+Buat proyek dan instal TypeScript SDK dengan versi `@solana/kit`
+yang didukungnya. `"type": "module"` memungkinkan skrip menggunakan
+`await` tingkat atas:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+npm install --save-dev tsx
+```
+
+Instal [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+dan mulai jaringan lokal yang melakukan fork dari mainnet, sehingga program Subscriptions dan
+mint USDC dimuat dari mainnet saat pertama kali digunakan. Biarkan tetap berjalan di terminal
+tersendiri:
+
+```bash
+surfpool start --network mainnet
+```
+
+Kemudian buat signer dan danai mereka. Metode RPC `surfnet_setTokenAccount`
+milik Surfpool menulis token account dengan saldo apa pun, sehingga Anda tidak memerlukan faucet
+atau otoritas mint. Simpan ini sebagai `setup.ts`:
+
+```ts setup.ts
+import { address, generateKeyPairSigner } from '@solana/kit';
+import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+const RPC_URL = 'http://127.0.0.1:8899';
+
+// Mainnet USDC, which Surfpool clones on first use
+const usdcMint = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+export const userSigner = await generateKeyPairSigner(); // grants delegations and pays
+export const subscriberSigner = userSigner; // the same user, in the subscription plan guide
+export const delegateeSigner = await generateKeyPairSigner(); // pulls from fixed and recurring delegations
+export const merchantSigner = await generateKeyPairSigner(); // publishes plans and receives payments
+
+async function surfnet(method: string, params: unknown[]) {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const { error } = await response.json();
+  if (error) throw new Error(`${method}: ${error.message}`);
+}
+
+// 1 SOL each for transaction fees and rent
+for (const wallet of [userSigner, delegateeSigner, merchantSigner]) {
+  await surfnet('requestAirdrop', [wallet.address, 1_000_000_000]);
+}
+
+// 100 USDC for the user, and an empty USDC account for the merchant
+await surfnet('surfnet_setTokenAccount', [
+  userSigner.address,
+  usdcMint,
+  { amount: 100_000_000, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+await surfnet('surfnet_setTokenAccount', [
+  merchantSigner.address,
+  usdcMint,
+  { amount: 0, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+
+// The merchant's USDC account, which receives payments
+export const [merchantTokenAccount] = await findAssociatedTokenPda({
+  mint: usdcMint,
+  owner: merchantSigner.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+```
+
+Jalankan setiap panduan dalam filenya sendiri di sebelah `setup.ts`, seperti `fixed.ts`. Mulai
+file dengan import ini. Ini menjalankan `setup.ts` terlebih dahulu, sehingga setiap proses dimulai dengan
+wallet baru yang telah didanai:
+
+```ts
+import {
+  delegateeSigner,
+  merchantSigner,
+  merchantTokenAccount,
+  subscriberSigner,
+  userSigner,
+} from './setup';
+```
+
+Tempelkan cuplikan TypeScript panduan di bawahnya secara berurutan. Pindahkan import-nya ke
+bagian atas file dan impor setiap nama satu kali. Lalu isi placeholder:
+
+| Di panduan                                                                                                                     | Gunakan                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `TOKEN_MINT_ADDRESS_HERE`                                                                                                        | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (USDC) |
+| `address('DELEGATEE_WALLET_ADDRESS_HERE')`, `address('PULLER_WALLET_ADDRESS_HERE')`, `address('NEW_PULLER_WALLET_ADDRESS_HERE')` | `delegateeSigner.address`                             |
+| `address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE')`, `address('MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE')`                               | `merchantTokenAccount`                                |
+| `merchantOrPullerSigner`                                                                                                         | `merchantSigner`                                      |
+
+Jalankan file dengan `npx tsx fixed.ts`. Mulai dengan
+[Create Subscription Authority](/developers/docs/payments/subscriptions/create-subscription-authority).
+[Close Subscription Authority](/developers/docs/payments/subscriptions/close-subscription-authority)
+menutup otoritas yang dibuat oleh panduan lain. Tambahkan cuplikannya ke akhir
+file panduan tersebut, hapus deklarasi `client`, `tokenMint`, dan
+`subscriptionAuthorityPda` karena file sudah memilikinya, dan jangan sertakan
+`receiver`, karena tidak ada sponsor yang mendanai otoritas tersebut.
+
+## Model Delegasi
+
+Program ini mendukung tiga model otorisasi:
+
+| Model                | Tujuan                                                                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Delegasi tetap     | Mengizinkan wallet atau layanan lain membelanjakan hingga total jumlah tetap, opsional hingga waktu kedaluwarsa.                                      |
+| Delegasi berulang | Mengizinkan wallet atau layanan lain membelanjakan hingga batas yang direset setiap periode, seperti harian, mingguan, atau bulanan.                        |
+| Paket langganan    | Mengizinkan merchant menerbitkan ketentuan penagihan yang dapat diterima pengguna, lalu memungkinkan penagih yang disetujui menagih pelanggan setiap periode penagihan. |
+
+## Token yang Didukung
+
+Mendukung semua mint dari SPL Token dan Token-2022.
+
+Untuk mint Token-2022 dengan `TransferHook` yang dikonfigurasi, program meneruskan
+akun hook milik mint (program hook, PDA `ExtraAccountMetaList`, ekstra) ke
+CPI `TransferChecked` pada setiap transfer yang didelegasikan, sehingga kebijakan hook
+ditegakkan. SDK menyelesaikannya untuk Anda:
+
+- Klien plugin (`transferFixed`, `transferRecurring`, `transferSubscription`) —
+  ditambahkan secara otomatis.
+- Membangun secara manual — panggil `resolveTransferHookAccounts`, teruskan
+  `transferHookAccounts`.
+
+## Peristiwa Onchain
+
+Program memancarkan peristiwa onchain melalui self-CPI sehingga pengindeks dan aplikasi dapat
+melacak aktivitas. Semua peristiwa terdaftar dalam IDL yang dipublikasikan, sehingga klien yang
+dihasilkan dapat mendekodenya. Peristiwa yang dipancarkan adalah:
+
+- `FixedTransferEvent`, `RecurringTransferEvent`, dan
+  `SubscriptionTransferEvent` — satu untuk setiap transfer yang didelegasikan. Masing-masing membawa
+  `receiverTokenAccount` yang dikreditkan; `SubscriptionTransferEvent` juga membawa
+  `puller`.
+- `SubscriptionCreatedEvent`, `SubscriptionCancelledEvent`, dan
+  `SubscriptionResumedEvent` — siklus hidup langganan.
+  `SubscriptionCreatedEvent` membawa `payer`. Pembatalan langsung dengan dua tanda tangan
+  juga memancarkan `SubscriptionCancelledEvent`, dengan `expiresAtTs` diatur
+  ke waktu pembatalan alih-alih akhir periode penagihan.
+- `PlanUpdatedEvent` — dipancarkan ketika paket diperbarui.
+
+## Pembuatan Versi
+
+Catatan milik program menyertakan field versi. Ini memberi program jalur untuk
+meningkatkan data akun seiring waktu tanpa merusak pengguna yang ada. Strategi migrasi
+mendukung:
+
+- Pembaruan lazy di tempat
+- Instruksi migrasi eksplisit
+- Fallback cabut dan buat ulang
+
+## Kontributor
+
+Proyek ini dikelola oleh para kontributor untuk
+[repositori `solana-program/subscriptions`](https://github.com/solana-program/subscriptions).
+
+## Status Audit
+
+Program telah diaudit oleh Cantina. Status audit, commit baseline,
+commit perbaikan yang diverifikasi, dan delta saat ini yang belum diaudit dilacak di
+[direktori `audits/` repositori](https://github.com/solana-program/subscriptions/tree/main/audits).
+
+## Aplikasi Demo
+
+Jika Anda ingin mencoba program ini sendiri, Anda dapat melihat
+[contoh aplikasi di sini](https://solana-subscriptions-program.vercel.app/) untuk
+melihat implementasi end-to-end dari konsep yang dibahas di bagian ini.

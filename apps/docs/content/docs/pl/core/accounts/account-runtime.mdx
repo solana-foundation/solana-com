@@ -1,0 +1,135 @@
+---
+title: Account Runtime
+sidebarTitle: "Account runtime"
+description:
+  Jak środowisko uruchomieniowe Solana ładuje i waliduje konta przed wykonaniem oraz jaki format serializacji służy do przekazywania danych kont do programów.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/constants-reference
+---
+
+<Info>
+  **Podsumowanie**
+
+  Przed wykonaniem środowisko uruchomieniowe ładuje konta, waliduje płatnika opłat, sprawdza
+  zwolnienie z rent i serializuje dane kont do układu pamięci, do którego programy
+  mają dostęp.
+</Info>
+
+<Note>
+  Ta strona opisuje wewnętrzne mechanizmy środowiska uruchomieniowego. Większość deweloperów nie potrzebuje tych
+  informacji do tworzenia programów. Zobacz [Account
+  Structure](/developers/docs/core/accounts/account-structure), aby poznać widok z perspektywy
+  dewelopera.
+</Note>
+
+## Ładowanie kont
+
+Zanim transakcja zostanie wykonana, środowisko uruchomieniowe ładuje wszystkie wskazane konta za pomocą
+[`load_transaction_accounts()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L489-L519).
+W ramach tego procesu przeprowadzanych jest kilka walidacji:
+
+1. **Walidacja płatnika opłat**: Płatnik opłat (pierwsze konto) musi istnieć, być
+   kontem systemowym lub kontem nonce oraz mieć wystarczającą liczbę lamports na pokrycie opłat
+   ([`validate_fee_payer()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)).
+   Po zapłaceniu opłat konto musi albo pozostać zwolnione z rent, albo zejść do
+   dokładnie 0 lamports. Nie może zakończyć z saldem pomiędzy 0 a minimum zwolnienia z rent.
+   Konta nonce muszą zawsze zachować wystarczającą liczbę lamports, aby pozostać zwolnione z rent. Jeśli
+   płatnik nie jest ani kontem systemowym, ani kontem nonce, transakcja
+   kończy się błędem `TransactionError::InvalidAccountForFee`.
+
+2. **Limit rozmiaru załadowanych danych**: Łączny rozmiar wszystkich załadowanych kont (wliczając
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   wynoszący 64 bajty na konto) nie może przekraczać
+   [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (64 MiB). Przekroczenie tego limitu powoduje błąd
+   `TransactionError::MaxLoadedAccountsDataSizeExceeded`.
+
+3. **Walidacja program account**: Każdy program wywoływany przez instrukcję musi
+   istnieć i należeć do prawidłowego loadera: jednego z
+   [`PROGRAM_OWNERS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account/src/lib.rs#L802)
+   (BPF Loader Upgradeable, BPF Loader, BPF Loader Deprecated, Loader V4) lub do
+   natywnego loadera. Jeśli program account nie istnieje, transakcja kończy się błędem
+   `TransactionError::ProgramAccountNotFound`. Jeśli istnieje, ale ma
+   nieprawidłowego właściciela, transakcja kończy się błędem
+   `TransactionError::InvalidProgramForExecution`.
+
+4. **Nieistniejące konta**: Konta, które nie istnieją onchain, są ładowane jako
+   konta domyślne (0 lamports, puste dane, należące do System Program) z
+   `rent_epoch` ustawionym na `u64::MAX`.
+
+## Format serializacji BPF
+
+Gdy program jest wywoływany, środowisko uruchomieniowe serializuje konta do ciągłego
+bufora pamięci i przekazuje go do maszyny wirtualnej BPF. Format serializacji (dla
+standardowego formatu z wyrównaniem, używanego przez wszystkie loadery z wyjątkiem przestarzałego loader-v1) jest
+zdefiniowany w
+[`serialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L474-L578).
+
+Bufor rozpoczyna się od `u64` (8 bajtów, little-endian) zawierającego liczbę
+kont. Następnie dla każdego konta w instrukcji bufor zawiera:
+
+| Offset        | Rozmiar            | Pole                                  | Typ                                                                                                      |
+| ------------- | --------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 0             | 1               | znacznik duplikatu                       | `u8` (`0xFF` = unikalne, indeks = duplikat tego konta)                                                 |
+| 1             | 1               | is_signer                              | `u8` (0 lub 1)                                                                                             |
+| 2             | 1               | is_writable                            | `u8` (0 lub 1)                                                                                             |
+| 3             | 1               | executable                             | `u8` (0 lub 1)                                                                                             |
+| 4             | 4               | original_data_len (zarezerwowane, zawsze 0) | `[0u8; 4]`                                                                                                |
+| 8             | 32              | key                                    | `Pubkey`                                                                                                  |
+| 40            | 32              | owner                                  | `Pubkey`                                                                                                  |
+| 72            | 8               | lamports                               | `u64` (little-endian)                                                                                     |
+| 80            | 8               | data_len                               | `u64` (little-endian)                                                                                     |
+| 88            | data_len        | data                                   | `[u8]`                                                                                                    |
+| 88 + data_len | 10240 + dopełnienie | przestrzeń realloc + wyrównanie              | Wypełnione zerami do `MAX_PERMITTED_DATA_INCREASE` (10 KiB) + dopełnienie do wyrównania do `BPF_ALIGN_OF_U128` (8 bajtów) |
+| ...           | 8               | rent_epoch                             | `u64` (little-endian)                                                                                     |
+
+Po wszystkich kontach do bufora dołączane są:
+
+| Rozmiar                 | Pole                                       |
+| -------------------- | ------------------------------------------- |
+| 8                    | instruction_data_len (`u64`, little-endian) |
+| instruction_data_len | instruction_data                            |
+| 32                   | program_id (`Pubkey`)                       |
+
+W przypadku zduplikowanych kont zapisywany jest tylko 1 bajt (znacznik duplikatu z indeksem
+oryginału) oraz 7 bajtów dopełnienia.
+
+## Deduplikacja kont
+
+Gdy ten sam klucz publiczny konta pojawia się wielokrotnie w tablicy
+`accounts` instrukcji, środowisko uruchomieniowe
+[deduplikuje](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607-L623)
+je. Każdy wpis na liście kont instrukcji otrzymuje własną strukturę
+[`InstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L75),
+ale wpisy odnoszące się do tego samego konta na poziomie transakcji wskazują na
+te same dane bazowe.
+
+Metoda
+[`is_instruction_account_duplicate`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607)
+określa, czy dany indeks konta instrukcji jest pierwszym wystąpieniem, czy duplikatem, wyszukując indeks konta na poziomie transakcji
+i znajdując pierwszy indeks na poziomie instrukcji, który się do niego odwzorowuje:
+
+- Jeśli bieżący indeks konta instrukcji jest równy pierwszemu zmapowanemu indeksowi, to
+  **nie** jest duplikat (zwraca `None`).
+- W przeciwnym razie zwraca `Some(first_index)`, gdzie `first_index` to indeks
+  pierwszego wystąpienia.
+
+Ponieważ wszystkie odwołania do tego samego konta współdzielą to samo bazowe
+`AccountSharedData`, modyfikacje wykonane przez dowolne odwołanie są natychmiast
+widoczne przez wszystkie pozostałe odwołania. Jednak w danym momencie można
+utrzymywać tylko jedno mutowalne pożyczenie (borrow). Próba jednoczesnego mutowalnego pożyczenia tego samego konta przez dwa
+różne indeksy kont instrukcji zwraca
+`InstructionError::AccountBorrowFailed`. Programy muszą zwolnić jedno pożyczenie
+przed uzyskaniem kolejnego dla tego samego konta bazowego.
+
+Po wykonaniu programu środowisko uruchomieniowe deserializuje bufor z powrotem
+([`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L580-L667))
+i stosuje wszelkie zmiany w `lamports`, `data` (w tym zmiany długości do
+`MAX_PERMITTED_DATA_INCREASE`) oraz `owner`.

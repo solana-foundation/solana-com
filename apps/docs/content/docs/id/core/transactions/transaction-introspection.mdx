@@ -1,0 +1,217 @@
+---
+title: Introspeksi Transaksi
+sidebarTitle: "Introspeksi transaksi"
+description:
+  Dekode dan periksa transaksi Solana yang telah dikonfirmasi dengan @solana/transaction-introspection - petakan indeks akun dan alamat lookup table, telusuri instruksi luar dan dalam (CPI), lalu parsing dengan klien program.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions/transaction-structure
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/rpc/http/gettransaction
+---
+
+<Info>
+  **Ringkasan**
+
+  `@solana/transaction-introspection` mengubah respons RPC `getTransaction` menjadi
+  daftar instruksi dengan alamat sebenarnya. Paket ini memetakan indeks akun
+  (termasuk alamat lookup table), mendekode instruksi CPI dalam, dan menelusuri
+  seluruh pohon instruksi dengan urutan seperti di explorer.
+</Info>
+
+<Info>
+  Mencari tahu bagaimana sebuah program memeriksa instruksi sibling secara _onchain_ saat runtime?
+  Itu adalah sysvar Instructions - lihat [Introspeksi
+  Instruksi](/developers/docs/core/instructions/instruction-introspection). Halaman ini
+  membahas cara mendekode transaksi secara _offchain_ dari respons RPC.
+</Info>
+
+Respons [`getTransaction`](/developers/docs/rpc/http/gettransaction) tidak langsung memberi Anda
+daftar instruksi yang siap pakai. Akun disimpan sebagai indeks numerik,
+[transaksi berversi](/developers/docs/core/transactions/versioned-transactions) membagi
+akun tersebut menjadi kunci statis ditambah alamat yang dimuat dari
+[Address Lookup Table](/developers/docs/core/transactions/versioned-transactions), dan
+instruksi dalam dari cross-program invocations (CPIs) tiba sebagai blob terenkode
+di metadata transaksi.
+
+`@solana/transaction-introspection` menangani proses pemetaan ini untuk Anda. Paket ini mendekode
+wire transaction, memetakan setiap indeks akun kembali ke `Address`-nya, menormalkan
+instruksi dalam, dan mengembalikan instruksi dengan urutan luar-lalu-dalam yang sama
+seperti yang ditampilkan block explorer. Instruksi yang dikembalikan dapat langsung dipakai dengan
+helper `parseXInstruction` dari klien yang dihasilkan codama
+(mis., `@solana-program/*`).
+
+```shell Terminal
+npm install @solana/transaction-introspection @solana/kit @solana/instructions @solana-program/token
+```
+
+## Dekode respons
+
+Ambil transaksi dengan encoding wire-format lalu teruskan respons ke
+`decodeTransactionFromRpcResponse`.
+
+```ts title="Decode a transaction"
+import { createSolanaRpc, signature } from "@solana/kit";
+import { decodeTransactionFromRpcResponse } from "@solana/transaction-introspection";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const txid =
+  "4UFK4rGHADtybYjMhpk7y5Dq3V95SjM1tvD2WkBGjZUtPKxgmj6yxiHDy1V969NusK1XXpYP7H6HhdjWAn5hDxMf";
+
+const rpcTx = await rpc
+  .getTransaction(signature(txid), {
+    commitment: "confirmed",
+    encoding: "base64",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+if (!rpcTx) throw new Error(`Transaction ${txid} not found`);
+
+const { compiledMessage, loadedAddresses } =
+  decodeTransactionFromRpcResponse(rpcTx);
+```
+
+Cuplikan berikutnya memakai ulang `rpcTx`, `compiledMessage`, dan `loadedAddresses`
+dari langkah ini.
+
+<Info>
+  **Persiapan untuk transaksi v1**
+
+  [Format v1](/developers/docs/core/transactions/versioned-transactions#v1-format) sudah
+  aktif, jadi teruskan `maxSupportedTransactionVersion: 1` atau pengambilan gagal pada
+  transaksi v1. `decodeTransactionFromRpcResponse` menangani `legacy`, `0`, dan
+  `1` sekaligus (mulai `@solana/kit` 7.0). Perhatikan bahwa pesan v1 membawa
+  batas resource-nya dalam objek `transactionConfig`, bukan dalam instruksi
+  ComputeBudget, sehingga kode yang memulihkan batas compute atau biaya prioritas
+  dengan memindai instruksi yang didekode tidak akan menemukan apa pun pada v1.
+</Info>
+
+<Warning>
+  Ambil dengan encoding `base64`, `base58`, atau `json`.
+  `decodeTransactionFromRpcResponse` menolak respons `jsonParsed` - encoding tersebut
+  meminta node RPC mem-parsing instruksi di sisi server, sehingga
+  tidak ada lagi yang perlu didekode di klien.
+</Warning>
+
+## Telusuri instruksi
+
+`walkInstructions` mengembalikan setiap instruksi - luar dan dalam - sebagai array dengan
+urutan yang ditampilkan block explorer: setiap instruksi luar diikuti langsung oleh
+instruksi dalam yang dihasilkan CPI-nya. Setiap instruksi memiliki field `trace`
+yang menjelaskan posisinya dalam hierarki pemanggilan.
+
+```ts title="Walk every instruction"
+import { walkInstructions } from "@solana/transaction-introspection";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  const location =
+    ix.trace.kind === "outer"
+      ? `outer[${ix.trace.index}]`
+      : `inner[${ix.trace.outerIndex}/${ix.trace.innerIndex}]`;
+  console.log(location, ix.programAddress, ix.accounts?.length ?? 0);
+}
+```
+
+`trace` adalah discriminated union: `{ kind: "outer", index }` untuk instruksi
+tingkat atas, atau `{ kind: "inner", outerIndex, innerIndex, stackHeight? }` untuk
+instruksi CPI yang bersarang di bawah instruksi luar.
+
+`meta` bersifat opsional - teruskan `rpcTx.meta` secara langsung meskipun nilainya mungkin `null`. Tanpa
+meta, `walkInstructions` hanya mengembalikan instruksi luar.
+
+## Parsing dengan klien program
+
+Setiap instruksi dari `walkInstructions` adalah `ResolvedInstruction`, sehingga dapat langsung
+dipakai dengan predikat dari `@solana/instructions` dan helper
+`identifyXInstruction` / `parseXInstruction` yang dihasilkan oleh klien
+`@solana-program/*` - tanpa langkah konversi.
+
+Contoh ini mengaudit setiap instruksi `SyncNative` dari Token Program dalam sebuah
+transaksi, baik yang dijalankan di tingkat atas maupun di dalam CPI.
+
+```ts title="Find and parse SyncNative instructions"
+import {
+  isInstructionForProgram,
+  isInstructionWithAccounts,
+  isInstructionWithData
+} from "@solana/instructions";
+import { walkInstructions } from "@solana/transaction-introspection";
+import {
+  identifyTokenInstruction,
+  parseSyncNativeInstruction,
+  TOKEN_PROGRAM_ADDRESS,
+  TokenInstruction
+} from "@solana-program/token";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  if (!isInstructionForProgram(ix, TOKEN_PROGRAM_ADDRESS)) continue;
+  if (!isInstructionWithData(ix) || !isInstructionWithAccounts(ix)) continue;
+  if (identifyTokenInstruction(ix) !== TokenInstruction.SyncNative) continue;
+
+  const parsed = parseSyncNativeInstruction(ix);
+  console.log(ix.trace, parsed);
+}
+```
+
+## Helper tingkat rendah
+
+`walkInstructions` memenuhi sebagian besar kebutuhan, tetapi paket ini juga menyediakan komponen yang
+menjadi dasarnya:
+
+- `getInstructionsFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  hanya mengembalikan instruksi luar, dengan akun yang sudah dipetakan dan data yang sudah didekode.
+- `getInnerInstructionsFromMeta(meta, accountMetas)` mendekode instruksi CPI
+  dalam dari metadata transaksi.
+- `getAccountMetasFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  mengembalikan daftar akun lengkap dalam urutan transaksi - input yang dibutuhkan helper
+  sebelumnya untuk memetakan indeks akun instruksi dalam.
+
+```ts title="Resolve outer and inner instructions separately"
+import {
+  getAccountMetasFromCompiledTransactionMessage,
+  getInnerInstructionsFromMeta,
+  getInstructionsFromCompiledTransactionMessage
+} from "@solana/transaction-introspection";
+
+const outer = getInstructionsFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+const accountMetas = getAccountMetasFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+if (!rpcTx.meta) throw new Error("Transaction metadata missing");
+const inner = getInnerInstructionsFromMeta(rpcTx.meta, accountMetas);
+```
+
+<Info>
+  **Menggunakan Rust?**
+
+  Tidak ada padanan paket ini di Rust. Untuk mendapatkan instruksi yang sudah di-parsing dari
+  Rust, minta `UiTransactionEncoding::JsonParsed` dari
+  [`getTransaction`](/developers/docs/rpc/http/gettransaction) dan biarkan node RPC memetakan
+  akun dan instruksi dalam untuk Anda.
+</Info>
+
+## Lihat juga
+
+- [Struktur Transaksi](/developers/docs/core/transactions/transaction-structure) - anatomi
+  respons yang didekode paket ini
+- [Transaksi Berversi](/developers/docs/core/transactions/versioned-transactions) - cara
+  Address Lookup Table membagi akun menjadi grup statis dan grup yang dimuat
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction) - metode RPC yang
+  mengembalikan transaksi

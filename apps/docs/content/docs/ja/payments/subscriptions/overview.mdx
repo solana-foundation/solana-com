@@ -1,0 +1,169 @@
+---
+title: 概要
+description: Solana サブスクリプションプログラムの概要。
+anchorAliases:
+  on-chain-events: onchain-events
+---
+
+Subscriptions Delegation Program により、開発者は、明確な上限を設けたうえで、ユーザーが自分のウォレットからの将来のトークン転送を承認できるようにできます。定期支払い、サブスクリプション、加盟店への課金など、ユーザーが転送のたびに手動で署名する必要がないフローを想定して設計されています。
+
+## 目的
+
+Solana の token account は別の権限者にトークンの移動を承認できますが、各 token account が同時に持てる承認済み権限者は 1 つだけです。そのため、1 つのウォレットで同じトークンに対する複数の支出設定(月額サブスクリプション、固定の支出許可額、加盟店との課金契約など)を安全にサポートするのは困難です。
+
+このプログラムは、`(user, token mint)` の組ごとに、プログラムが制御する **Subscription Authority** を割り当てることでこの問題を解決します。ユーザーの token account は、この権限者を一度承認するだけです。その後プログラムは、リクエストされた転送ごとに、誰が資金を引き出せるか、いくらまで引き出せるか、承認がいつ失効またはリセットされるかを定義した別のレコードと照合します。
+
+Subscription Authority 自体は資金を移動できません。転送は、ユーザーの有効な承認のいずれかに一致する場合にのみ成功します。
+
+<Info>
+  コマンドラインゲートウェイを使って HTTP API をサブスクリプションプランの背後に配置するには、[Pay.sh ガイド](/developers/docs/payments/pay-sh)をご覧ください。
+</Info>
+
+## プログラム ID
+
+```text
+De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44
+```
+
+プログラム ID は `program/src/lib.rs` で宣言されています。ローカルの Surfpool ワークフローでは、このカノニカルアドレスにプログラムがインストールされます。
+
+## ローカル環境のセットアップ
+
+このセクションのガイドは、支払うユーザー、受け取る委任先(delegatee)または加盟店、トークン mint、資金のある token account といった共通の値を前提にしています。このセットアップではそれらをローカルネットワーク上に作成するため、実際の資金なしですべてのスニペットを実行できます。
+
+プロジェクトを作成し、サポートされているバージョンの `@solana/kit` とともに TypeScript SDK をインストールします。`"type": "module"` を指定すると、スクリプトでトップレベルの `await` を使用できます:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+npm install --save-dev tsx
+```
+
+[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) をインストールし、mainnet をフォークするローカルネットワークを起動します。これにより、Subscriptions プログラムと USDC mint は初回使用時に mainnet から読み込まれます。専用のターミナルで実行したままにしてください:
+
+```bash
+surfpool start --network mainnet
+```
+
+次に、署名者を作成して資金を入れます。Surfpool の `surfnet_setTokenAccount` RPC メソッドは任意の残高で token account を書き込むため、faucet や mint authority は不要です。これを `setup.ts` として保存します:
+
+```ts setup.ts
+import { address, generateKeyPairSigner } from '@solana/kit';
+import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+const RPC_URL = 'http://127.0.0.1:8899';
+
+// Mainnet USDC, which Surfpool clones on first use
+const usdcMint = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+export const userSigner = await generateKeyPairSigner(); // grants delegations and pays
+export const subscriberSigner = userSigner; // the same user, in the subscription plan guide
+export const delegateeSigner = await generateKeyPairSigner(); // pulls from fixed and recurring delegations
+export const merchantSigner = await generateKeyPairSigner(); // publishes plans and receives payments
+
+async function surfnet(method: string, params: unknown[]) {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const { error } = await response.json();
+  if (error) throw new Error(`${method}: ${error.message}`);
+}
+
+// 1 SOL each for transaction fees and rent
+for (const wallet of [userSigner, delegateeSigner, merchantSigner]) {
+  await surfnet('requestAirdrop', [wallet.address, 1_000_000_000]);
+}
+
+// 100 USDC for the user, and an empty USDC account for the merchant
+await surfnet('surfnet_setTokenAccount', [
+  userSigner.address,
+  usdcMint,
+  { amount: 100_000_000, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+await surfnet('surfnet_setTokenAccount', [
+  merchantSigner.address,
+  usdcMint,
+  { amount: 0, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+
+// The merchant's USDC account, which receives payments
+export const [merchantTokenAccount] = await findAssociatedTokenPda({
+  mint: usdcMint,
+  owner: merchantSigner.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+```
+
+各ガイドは、`setup.ts` の隣に `fixed.ts` のような個別のファイルとして実行します。ファイルの先頭に次の import を記述します。これは最初に `setup.ts` を実行するため、毎回、新しく資金が入ったウォレットで開始されます:
+
+```ts
+import {
+  delegateeSigner,
+  merchantSigner,
+  merchantTokenAccount,
+  subscriberSigner,
+  userSigner,
+} from './setup';
+```
+
+ガイドの TypeScript スニペットを、順番にその下に貼り付けます。import はファイルの先頭にまとめ、各名前は一度だけ import してください。その後、プレースホルダーを置き換えます:
+
+| ガイド内の記述                                                                                                                     | 使用する値                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `TOKEN_MINT_ADDRESS_HERE`                                                                                                        | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (USDC) |
+| `address('DELEGATEE_WALLET_ADDRESS_HERE')`, `address('PULLER_WALLET_ADDRESS_HERE')`, `address('NEW_PULLER_WALLET_ADDRESS_HERE')` | `delegateeSigner.address`                             |
+| `address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE')`, `address('MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE')`                               | `merchantTokenAccount`                                |
+| `merchantOrPullerSigner`                                                                                                         | `merchantSigner`                                      |
+
+ファイルは `npx tsx fixed.ts` で実行します。まずは [Subscription Authority の作成](/developers/docs/payments/subscriptions/create-subscription-authority)から始めてください。[Subscription Authority のクローズ](/developers/docs/payments/subscriptions/close-subscription-authority)は、別のガイドで作成された権限者をクローズします。そのスニペットは、そのガイドのファイルの末尾に追加し、ファイルにすでにある `client`、`tokenMint`、`subscriptionAuthorityPda` の宣言は削除してください。スポンサーが権限者に資金を提供していないため、`receiver` も省略します。
+
+## 委任モデル
+
+このプログラムは 3 つの承認モデルをサポートしています:
+
+| モデル                | 目的                                                                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| 固定委任     | 別のウォレットやサービスが、固定の合計額まで(任意で有効期限まで)支出できるようにします。                                      |
+| 定期委任 | 別のウォレットやサービスが、日次・週次・月次など、期間ごとにリセットされる上限まで支出できるようにします。                        |
+| サブスクリプションプラン    | 加盟店が、ユーザーが承諾できる課金条件を公開し、承認された徴収者が各課金期間ごとに購読者へ請求できるようにします。 |
+
+## サポートされるトークン
+
+SPL Token と Token-2022 の両方のすべての mint をサポートしています。
+
+`TransferHook` が設定された Token-2022 mint の場合、プログラムは委任された転送のたびに、mint のフック関連アカウント(フックプログラム、`ExtraAccountMetaList` PDA、追加アカウント)を `TransferChecked` CPI に転送するため、フックポリシーが適用されます。SDK がこれらを自動的に解決します:
+
+- プラグインクライアント(`transferFixed`、`transferRecurring`、`transferSubscription`)— 自動的に追加されます。
+- 手動で構築する場合 — `resolveTransferHookAccounts` を呼び出し、`transferHookAccounts` を渡します。
+
+## オンチェーンイベント
+
+プログラムは self-CPI を介してオンチェーンイベントを発行するため、インデクサーやアプリケーションがアクティビティを追跡できます。すべてのイベントは公開された IDL に登録されているため、生成されたクライアントでデコードできます。発行されるイベントは次のとおりです:
+
+- `FixedTransferEvent`、`RecurringTransferEvent`、`SubscriptionTransferEvent` — 委任された転送ごとに 1 つ発行されます。いずれも入金先の `receiverTokenAccount` を含み、`SubscriptionTransferEvent` には `puller` も含まれます。
+- `SubscriptionCreatedEvent`、`SubscriptionCancelledEvent`、`SubscriptionResumedEvent` — サブスクリプションのライフサイクルを表します。`SubscriptionCreatedEvent` には `payer` が含まれます。両者の署名による即時キャンセルでも `SubscriptionCancelledEvent` が発行され、`expiresAtTs` には課金期間の終了時刻ではなくキャンセル時刻が設定されます。
+- `PlanUpdatedEvent` — プランが更新されたときに発行されます。
+
+## バージョニング
+
+プログラムが所有するレコードにはバージョンフィールドが含まれます。これにより、既存のユーザーに影響を与えることなく、時間をかけてアカウントデータをアップグレードできます。移行戦略では次をサポートします:
+
+- 遅延型のインプレース更新
+- 明示的な migrate instruction
+- revoke して再作成するフォールバック
+
+## コントリビューター
+
+このプロジェクトは、[`solana-program/subscriptions` リポジトリ](https://github.com/solana-program/subscriptions)のコントリビューターによってメンテナンスされています。
+
+## 監査ステータス
+
+このプログラムは Cantina による監査を受けています。監査ステータス、ベースラインコミット、修正検証済みコミット、現在の未監査の差分は、リポジトリの [`audits/` ディレクトリ](https://github.com/solana-program/subscriptions/tree/main/audits)で管理されています。
+
+## デモアプリケーション
+
+プログラムを実際に試してみたい場合は、[こちらのサンプルアプリケーション](https://solana-subscriptions-program.vercel.app/)をご覧ください。このセクションで取り上げた概念のエンドツーエンドの実装を確認できます。

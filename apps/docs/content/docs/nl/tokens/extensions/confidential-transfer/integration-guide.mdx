@@ -1,0 +1,634 @@
+---
+title: Integratiegids voor Confidential Balances
+sidebarTitle: "Integratiegids voor Confidential Balances"
+description:
+  Leer hoe je tokens met Confidential Balances integreert in wallets, explorers, exchanges en andere applicaties.
+---
+
+## Achtergrond
+
+Met de Confidential Balances-extensie kunnen Token-2022 mints transferbedragen
+en accountsaldo's onchain versleuteld houden. Saldo's zijn versleuteld, dus om
+ze weer te geven zijn de decryptiesleutels van de eigenaar nodig, en voor het
+verzenden moeten op de client zero-knowledge proofs worden gegenereerd.
+
+Deze gids is bedoeld voor teams die Confidential Balances-tokens **integreren**
+(wallets, explorers, exchanges, bewaarders, indexers) en niet voor uitgevers die
+een mint configureren. Als je de onderliggende flow helemaal zelf bouwt, begin
+dan met de hieronder gelinkte stapsgewijze pagina's; deze gids richt zich op wat
+jouw product moet doen om deze tokens goed te ondersteunen.
+
+Accountadressen, de mint en de eigenaar van elk account blijven **openbaar**.
+Alleen bedragen en saldo's worden versleuteld, dus al het andere, inclusief wie
+met wie transacteert, blijft zichtbaar. Dit biedt vertrouwelijkheid ten opzichte
+van openbare waarnemers, geen anonimiteit.
+
+### Bronnen
+
+- [Overzicht van Confidential Balances en stapsgewijze gidsen](/developers/docs/tokens/extensions/confidential-transfer)
+- [Rust-code van de extensie](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [`@solana-program/token-2022` JS-client](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (instructies, het parsen van accountstatus, sleutelafleiding en high-level
+  helpers voor vertrouwelijke transfers)
+- [`@solana/zk-sdk` WASM-SDK](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (encryptieprimitieven en het genereren van proof-data)
+- [`@solana-program/zk-elgamal-proof` JS-client](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (instructies voor proofverificatie)
+- [`spl-token-client` Rust-crate](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (high-level end-to-end helpers in Rust)
+
+## Kort samengevat
+
+- Elk vertrouwelijk token account heeft nog steeds een **openbaar saldo** plus een
+  versleuteld **pending** en **beschikbaar** saldo. Een token kan vrij heen en
+  weer bewegen tussen openbare en vertrouwelijke toestand.
+- Om een vertrouwelijk saldo **weer te geven** heb je de sleutels van de eigenaar
+  nodig. De aanbevolen aanpak is om ze af te leiden van de wallet van de
+  eigenaar, het beschikbare saldo te decrypteren met de AES-sleutel (snel) en
+  pending bedragen indien nodig te decrypteren met de ElGamal-sleutel.
+- Om vertrouwelijk te **verzenden** genereer je ZK-proofs op de client (gelijkheid,
+  geldigheid van het cijfertekstblok, bereik), meestal geplaatst in tijdelijke
+  **proof context state accounts**, en dien je daarna de transfer in. Zowel
+  `@solana-program/token-2022` (JS) als `spl-token-client` (Rust) bieden
+  high-level helpers die de proofs bouwen en de transacties voor je in de juiste
+  volgorde zetten.
+- Vertrouwelijke transfers omvatten tot nu toe een paar afhankelijke transacties,
+  omdat de proofs de limiet voor de transactiegrootte overschreden. Het
+  transactieformaat v1 verhoogt die limiet, waardoor een vertrouwelijke transfer
+  in één onchain transactie kan worden uitgevoerd.
+- Een wallet die geen ondersteuning toevoegt, werkt nog steeds: hij toont het
+  openbare saldo en standaardtransfers blijven functioneren. Vertrouwelijke
+  tegoeden blijven toegankelijk voor elke client die vertrouwelijke saldo's
+  ondersteunt en over de sleutels van de eigenaar beschikt.
+
+## Begrippen
+
+- **ElGamal keypair**: het publieke-sleutelpaar van de eigenaar waarmee saldo's
+  worden versleuteld en ZK-proofs worden opgebouwd. De publieke sleutel wordt
+  opgeslagen op elk geconfigureerd account.
+- **AES-sleutel**: de symmetrische sleutel van de eigenaar waarmee het
+  "decrypteerbare beschikbare saldo" wordt versleuteld, zodat de eigenaar zijn
+  beschikbare saldo in constante tijd kan lezen, zonder een discreet logaritme
+  te hoeven oplossen.
+- **Pending saldo**: versleuteld saldo van tegoeden die zijn ontvangen via
+  stortingen of inkomende transfers en nog niet zijn toegepast. Kan niet direct
+  worden uitgegeven.
+- **Beschikbaar saldo**: versleuteld saldo dat kan worden overgemaakt of
+  opgenomen.
+- **Toepassen (apply)**: de stap die het pending saldo naar het beschikbare saldo
+  verplaatst.
+- **Proof context state account**: een tijdelijk onchain account dat een
+  vooraf geverifieerde ZK-proof bevat, waarnaar een vertrouwelijke instructie
+  verwijst en dat daarna wordt gesloten om rent terug te vorderen.
+- **Auditor**: een optionele globale ElGamal-sleutel op de mint; als deze is
+  ingesteld, versleutelt elke transfer het bedrag aanvullend met deze sleutel,
+  zodat een aangewezen partij het kan decrypteren.
+
+## Accountmodel en saldo's
+
+Wanneer een account is geconfigureerd voor Confidential Balances, slaat de
+`ConfidentialTransferAccount`-extensie (onder andere) het volgende op:
+
+- `elgamal_pubkey`: de publieke ElGamal-sleutel van het account.
+- `pending_balance_lo` / `pending_balance_hi`: ElGamal-cijferteksten van het
+  pending saldo, opgesplitst in lage en hoge bits (het decrypteren van de hoge
+  bits is duurder, daarom worden ze apart bewaard).
+- `available_balance`: ElGamal-cijfertekst van het uitgeefbare saldo.
+- `decryptable_available_balance`: een **AES**-cijfertekst van hetzelfde
+  beschikbare saldo die de eigenaar direct kan decrypteren. Dit is het veld dat
+  je voor weergave gebruikt.
+- `allow_confidential_credits` / `allow_non_confidential_credits`: of het account
+  op dit moment inkomende vertrouwelijke of openbare tegoeden accepteert.
+- `pending_balance_credit_counter` en `maximum_pending_balance_credit_counter`:
+  hoeveel tegoeden zich in het pending saldo hebben opgebouwd en het maximum
+  voordat een apply vereist is.
+
+Al deze velden worden teruggegeven in de geparste accountstatus via standaard
+RPC. Iedereen kan de cijferteksten lezen, maar alleen sleutelhouders kunnen de
+onderliggende bedragen achterhalen.
+
+## Sleutelbeheer
+
+Elk vertrouwelijk account gebruikt twee sleutels: een **ElGamal keypair** voor
+versleuteling en proofs, en een **AES-sleutel** voor snelle saldodecryptie. Hoe
+je die sleutels aanmaakt en opslaat is een integratiekeuze. Enkele gangbare
+opties:
+
+- **Afleiden van een walletsignatuur (aanbevolen standaard).** De eigenaar
+  ondertekent een canoniek, domeingescheiden bericht en de sleutels worden van
+  die signatuur afgeleid, zodat ze alleen met de wallet reproduceerbaar zijn en
+  je ze niet hoeft op te slaan. De standaardafleiding bindt de sleutels alleen
+  aan de hoofdwallet en gebruikt helemaal geen seed, zodat clients niet per
+  ongeluk verschillende sleutels kunnen afleiden: één wallet komt overeen met
+  één ElGamal keypair en één AES-sleutel voor alle mints en token accounts.
+- **Afleiden van onafhankelijk sleutelmateriaal.** Leid voor passkeys, secure
+  enclaves of MPC-opstellingen de sleutels af van een WebAuthn PRF-uitvoer of
+  ander invoersleutelmateriaal, zodat de vertrouwelijke sleutels niet aan de
+  ondertekeningssleutel van het account zijn gekoppeld. `@solana/zk-sdk` biedt
+  hiervoor `ConfidentialKeys.fromIkm` en `ConfidentialKeys.fromPrf`.
+- **Zelf genereren en beheren.** Bewaar- en MPC-providers genereren de sleutels
+  misschien liever zelf en beheren ze als elk ander gevoelig sleutelmateriaal.
+
+De `@solana-program/token-2022`-client bevat helpers voor het aanbevolen pad:
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  Vertrouwelijke sleutels zijn decryptiesleutels. Behandel een verzoek om het
+  afleidingsbericht te ondertekenen alsof je een privéoverzicht van de saldo's
+  van de gebruiker ontgrendelt. Leid sleutels liever op aanvraag af dan ze op te
+  slaan; als je ze toch opslaat (bijvoorbeeld in een bewaardienst), bescherm ze
+  dan met dezelfde striktheid als ondertekeningssleutels. Wallets moeten deze
+  signatuur beschikbaar stellen via een speciale afleidingsflow en generieke
+  signMessage-verzoeken weigeren voor berichten die beginnen met
+  `solana-conf-bal/v1`, omdat die signatuur het invoersleutelmateriaal is voor
+  de decryptiesleutels van de gebruiker.
+</Warning>
+
+De afleidingshelpers geven geserialiseerd sleutelmateriaal terug. De
+high-level operatiehelpers (verderop getoond) verwachten WASM
+`ElGamalKeypair`- en `AeKey`-objecten, dus bouw ze opnieuw op uit de bytes
+wanneer je ze nodig hebt:
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## Accounts aanmaken en configureren
+
+Voordat een account een vertrouwelijk saldo kan bevatten, heeft het de
+`ConfidentialTransferAccount`-extensie nodig, die ongeveer 295 bytes aan het
+token account toevoegt (in de orde van 0,0015 SOL aan extra rent). De setup
+bestaat uit twee stappen: maak het token account aan en configureer daarna de
+extensie.
+
+Voor het configureren moet normaal gesproken de **accounteigenaar** ondertekenen
+en een proof aanleveren dat hij de ElGamal-publieke sleutel bezit die op het
+account wordt ingesteld. Een wallet of exchange kan het kale token account voor
+een gebruiker aanmaken en financieren, maar kan de vertrouwelijke extensie niet
+namens de gebruiker configureren zonder die signatuur.
+
+Vermijd daarom om stilzwijgend vertrouwelijke accounts voor elke gebruiker aan
+te maken: het kost extra rent en vereist nog steeds betrokkenheid van de
+eigenaar. Configureer bij eerste gebruik, of wanneer de gebruiker kiest voor
+Confidential Balances.
+
+Het **ElGamal-register** neemt de stap per account voor de eigenaar weg. Een
+gebruiker registreert zijn publieke ElGamal-sleutel één keer (waarbij hij bij
+registratie een proof ondertekent), en de registervermelding is herbruikbaar
+voor alle mints. Daarna kan een derde partij vertrouwelijke accounts voor de
+gebruiker configureren met `ConfigureAccountWithRegistry`, wat op het moment van
+configuratie geen signatuur of proof van de eigenaar nodig heeft, alleen een
+betaler voor de rent. Dit is het mechanisme om te gebruiken als je soepel
+vertrouwelijke accounts voor gebruikers wilt aanmaken.
+
+Het ElGamal-registerprogramma (`spl-elgamal-registry`) is gedeployed op
+`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg` op mainnet en devnet.
+
+<Info>
+  De Rust `spl-token-client` heeft een helper die een token account configureert
+  vanuit het register (`confidential_transfer_configure_token_account_with_registry`).
+  De `@solana-program/token-2022` JS-client heeft alleen de low-level builder
+  `getConfigureConfidentialTransferAccountWithRegistryInstruction`: hij heeft
+  geen client voor het registerprogramma en geen helper die de registratieproof
+  bouwt. Maak en update registeraccounts vanuit Rust met de instructies
+  `create_registry` en `update_registry` in `spl-elgamal-registry-interface`.
+</Info>
+
+## Saldo's weergeven
+
+Een robuuste integratie toont het openbare saldo via het standaard tokensaldo,
+detecteert de vertrouwelijke extensie en decrypteert en toont, wanneer de
+gebruiker zijn sleutels heeft ontgrendeld, het beschikbare saldo.
+
+Het beschikbare saldo wordt het best gelezen uit
+`decryptable_available_balance` met de AES-sleutel, wat in constante tijd gaat.
+Het rechtstreeks decrypteren van het ElGamal `available_balance` vereist het
+oplossen van een discreet logaritme en moet worden vermeden voor routineweergave.
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+Als de gebruiker zijn sleutels niet heeft ontgrendeld, toon dan het openbare
+saldo en geef aan dat er een vertrouwelijk saldo bestaat maar vergrendeld is,
+in plaats van nul te tonen.
+
+## Transfers ontvangen
+
+Inkomende stortingen en transfers komen in het **pending** saldo terecht en zijn
+niet uitgeefbaar totdat ze zijn toegepast. Elk tegoed verhoogt
+`pending_balance_credit_counter`; zodra die
+`maximum_pending_balance_credit_counter` bereikt, kan het account geen
+vertrouwelijke tegoeden meer ontvangen totdat de eigenaar het pending saldo
+toepast.
+
+Integraties die tegoeden namens gebruikers beheren, moeten:
+
+- Pending en beschikbaar apart tonen, zodat gebruikers begrijpen waarom een
+  zojuist ontvangen bedrag nog niet uitgeefbaar is.
+- Het pending saldo namens de gebruiker op zinvolle momenten toepassen
+  (bijvoorbeeld vóór een verzending), zodat saldo's niet vastlopen.
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Zie de pagina
+[Apply Pending Balance](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance)
+voor de volledige flow.
+
+## Transfers verzenden
+
+Voor een vertrouwelijke transfer zijn drie zero-knowledge proofs nodig die op de
+client worden gegenereerd:
+
+- **Gelijkheidsproof** dat de cijfertekst van het nieuwe saldo van de afzender
+  dezelfde waarde versleutelt als een verse commitment die de afzender kan
+  openen.
+- **Geldigheidsproof van de cijfertekst** dat de cijferteksten van het
+  transferbedrag correct zijn opgebouwd onder de sleutels van de bron, de
+  bestemming en (indien ingesteld) de auditor.
+- **Bereikproof** dat het bedrag en het resterende saldo van de afzender geldige
+  niet-negatieve gehele getallen zijn, wat voorkomt dat er waarde uit het niets
+  wordt gecreëerd.
+
+Deze proofs zijn groter dan de limiet voor de transactiegrootte van legacy en v0
+inline toestaat, dus het gebruikelijke patroon is om **proof context state
+accounts** aan te maken, elke proof daarin te verifiëren, er vanuit de
+transferinstructie naar te verwijzen en ze daarna te sluiten om rent terug te
+vorderen. Dat omvat een paar afhankelijke transacties. Het transactieformaat v1
+verhoogt die limiet, waardoor een vertrouwelijke transfer in één onchain
+transactie kan worden uitgevoerd en deze flow eenvoudiger wordt.
+
+Je hoeft de proofs niet met de hand samen te stellen. Beide clients bieden een
+high-level helper die de proofs bouwt en de in te dienen instructies produceert:
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Als je fijnmaziger controle nodig hebt, zijn ook de low-level bouwstenen
+beschikbaar: `@solana/zk-sdk` genereert de data van elke proof
+(`CiphertextCommitmentEqualityProofData`,
+`BatchedGroupedCiphertext3HandlesValidityProofData`,
+`BatchedRangeProofU128Data`), `@solana-program/zk-elgamal-proof` levert de
+instructies voor proofverificatie en `@solana-program/token-2022` levert de
+instructies `confidentialTransfer` en die voor context state accounts.
+
+Zie de pagina
+[Transfer Tokens](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens)
+voor de gedetailleerde instructievolgorde.
+
+## Opnemen
+
+Bij opnemen gaan tegoeden van het vertrouwelijke beschikbare saldo terug naar
+het openbare saldo, waarna ze zich gedragen als elk normaal tokensaldo.
+Opnemen vereist ook proofs (een gelijkheids- en een bereikproof), beschikbaar
+als `getConfidentialWithdrawInstructionPlan` in de JS-client en
+`confidential_transfer_withdraw` in de Rust-client. Pas eerst eventueel pending
+saldo toe, zodat het volledige bedrag beschikbaar is. Zie
+[Withdraw Tokens](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens).
+
+## Gerelateerde vertrouwelijke extensies
+
+Twee optionele extensies bouwen voort op Confidential Balances. Beide zijn
+vooral de verantwoordelijkheid van de uitgever, maar elk verandert iets wat een
+integrator moet afhandelen:
+
+- **Vertrouwelijke transfervergoedingen.** Wanneer een mint vertrouwelijke
+  transfers combineert met een [transfervergoeding](/developers/docs/tokens/extensions/transfer-fees), gebruiken
+  verzendingen een transferpad met vergoeding
+  (`confidential_transfer_transfer_with_fee` in de Rust-client), en wordt de
+  ingehouden vergoeding net als het bedrag versleuteld. Het innen van ingehouden
+  vergoedingen (harvest en withdraw) is de taak van de fee authority, niet van
+  de integrator.
+- **Vertrouwelijke mint en burn.** Een mint met deze extensie geeft aanbod uit en
+  verbrandt het vertrouwelijk, waardoor het openbare stort- en opnamepad wordt
+  uitgeschakeld. Tokens kunnen op zo'n mint niet tussen het openbare en het
+  vertrouwelijke saldo bewegen, dus toon hiervoor geen stort- of opnameopties.
+
+Zie voor de protocolgegevens van beide de
+[documentatie over confidential balances](https://www.solana-program.com/docs/confidential-balances).
+
+## Vertrouwelijke transfertransacties parsen
+
+Explorers en indexers moeten vertrouwelijke transferactiviteit herkennen en
+labelen zonder de bedragen te kunnen lezen. De `@solana-program/token-2022`-client
+biedt `identifyToken2022Instruction` om elke Token-2022-instructie te
+classificeren, plus parsers per instructie (bijvoorbeeld
+`parseConfidentialTransferInstruction`) om accounts en niet-geheime velden te
+decoderen. De versleutelde bedragen blijven cijferteksten: toon ze als
+vertrouwelijk in plaats van de bytes als getal weer te geven.
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+Beperkingen bij het indexeren waarmee je rekening moet houden:
+
+- **Geen bedragen bij vertrouwelijke transfers.** Een `ConfidentialTransfer`
+  bevat versleutelde bedragen, dus analyses van volume, stromen en transfergrootte
+  kunnen er niet uit worden berekend. Markeer deze transfers als vertrouwelijk
+  in plaats van een nul of ruwe cijfertekst vast te leggen.
+- **Geen saldowijzigingen.** Vertrouwelijke verplaatsingen veranderen het
+  openbare tokensaldo niet, dus de vergelijking van tokensaldo's vóór en na de
+  transactie, waarop de meeste transferindexering draait, legt ze niet vast. De
+  pending en beschikbare saldo's zijn cijferteksten.
+- **Stortingen en opnames zijn openbaar.** `ConfidentialDeposit` en
+  `ConfidentialWithdraw` bevatten bedragen in leesbare tekst, dus je kunt de
+  stroom naar en uit de vertrouwelijke pool nog steeds indexeren, alleen niet de
+  transfers binnen die pool.
+- **Eén transfer omvat momenteel meerdere transacties.** Proof context state
+  accounts worden rond de transfer aangemaakt, gebruikt en gesloten, dus
+  correleer de gerelateerde transacties in plaats van elke afzonderlijk te
+  behandelen. Dit verdwijnt zodra vertrouwelijke transfers in één transactie
+  beschikbaar zijn (zie hierboven).
+- **Mints met een auditor zijn decrypteerbaar.** Als een mint een globale auditor
+  heeft en je de auditorsleutel bezit, kun je de transferbedragen voor die mint
+  decrypteren (zie hieronder).
+
+## Auditors en compliance
+
+Een mint kan een publieke ElGamal-sleutel van een **globale auditor**
+configureren. Als die is ingesteld, moet elke vertrouwelijke transfer het bedrag
+versleuteld met de auditorsleutel bevatten, zodat de houder van de geheime
+sleutel van de auditor alle transferbedragen voor die mint kan decrypteren. De
+geldigheidsproof dekt de cijfertekst van de auditor, dus als integrator hoef je
+op het verzendpad niets bijzonders te doen behalve de auditorsleutel uit de
+mintconfiguratie door te geven (de high-level helpers lezen die voor je uit).
+
+Als jouw product de auditor is (bijvoorbeeld een gereguleerde uitgever of een
+compliance-provider), decrypteer je transferbedragen met de geheime sleutel van
+de auditor op dezelfde manier als een eigenaar zijn eigen saldo decrypteert.
+Eigenaren kunnen hun sleutels ook selectief delen met een specifieke partij
+zonder ze openbaar te maken — maar bij de standaard aan de wallet gebonden
+afleiding dekken dezelfde sleutels alle vertrouwelijke saldo's van de eigenaar,
+dus het delen ervan maakt elk vertrouwelijk account zichtbaar, niet slechts één.
+
+### Transactiemonitoring (KYT)
+
+Voor know-your-transaction- en AML-providers veranderen vertrouwelijke
+transfers wat waarneembaar is, niet het algemene model:
+
+- **Adres- en grafanalyse blijft ongewijzigd.** Afzenders, ontvangers, mints en
+  accounteigenaren blijven openbaar, dus adresscreening, sanctiematching en
+  analyse van de tegenpartijgraaf werken hetzelfde als voor elk ander token.
+- **Heuristieken op basis van bedragen hebben de auditorsleutel nodig.**
+  Structurering, drempelrapportage en volumegebaseerde risicoscores kunnen
+  vertrouwelijke transferbedragen niet zelf lezen. Stortings- en opnamebedragen
+  blijven leesbaar, dus de omvang van de stromen die de vertrouwelijke pool in-
+  en uitgaan blijft zichtbaar.
+- **Dekking komt van het auditormodel.** Op mints die een globale auditor
+  configureren, kan een provider die met de auditorsleutel werkt (of selectieve
+  openbaarmaking van de gebruiker of uitgever ontvangt) transferbedragen
+  achterhalen. Uitgevers in gereguleerde contexten moeten plannen een auditor te
+  configureren of selectieve openbaarmaking te ondersteunen, zodat monitoring
+  mogelijk is.
+
+## Achterwaartse compatibiliteit
+
+- Een vertrouwelijk token account heeft altijd een openbaar saldo. Wallets en
+  apps die de extensie niet ondersteunen, blijven werken en tonen het openbare
+  saldo.
+- Standaardtransfers blijven functioneren voor het openbare saldo zolang de
+  bestemming niet-vertrouwelijke tegoeden toestaat.
+- Vertrouwelijke saldo's zijn niet zichtbaar voor tooling die ze niet
+  ondersteunt, maar de tegoeden gaan niet verloren: elke client die
+  vertrouwelijke saldo's ondersteunt, kan er met de sleutels van de eigenaar bij.
+- Omdat bedragen zijn versleuteld, zien analyses op aanbod- en volumeniveau die
+  afhankelijk zijn van het lezen van transferbedragen de vertrouwelijke
+  activiteit niet. Houd hiermee rekening bij dashboards en boekhouding.
+
+## Aanbevolen integratieprioriteiten per platform
+
+### Algemene vereisten
+
+| Vereiste                   | Beschrijving                                                                                                                                                     | Prioriteit |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| De extensie detecteren          | Herken Confidential Balances op mints en accounts en behandel deze tokens expliciet in plaats van uit te gaan van een model met uitsluitend openbare saldo's.                              | **P0**   |
+| Verlies nooit vertrouwelijke tegoeden | Toon, ook zonder volledige ondersteuning, dat er een vertrouwelijk saldo bestaat, zodat gebruikers niet denken dat hun account leeg is.                                            | **P0**   |
+| Degelijk sleutelbeheer          | Kies een sleutelstrategie voor ElGamal- en AES-sleutels. Afleiden van de wallet van de eigenaar is de aanbevolen standaard; als je sleutels opslaat, beveilig ze dan zoals ondertekeningssleutels. | **P0**   |
+
+---
+
+### Wallets
+
+| Vereiste                          | Beschrijving                                                                                                          | Prioriteit |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| Openbaar saldo weergeven               | Toon het openbare saldo altijd via standaard token-saldoquery's.                                                   | **P0**   |
+| Beschikbaar saldo ontgrendelen en weergeven | Laat de gebruiker sleutels ontgrendelen via een handtekening en toon het ontsleutelde beschikbare saldo (via het AES-ontsleutelbare saldo). | **P0**   |
+| Openstaand en beschikbaar tonen            | Toon openstaande saldi apart en vraag de gebruiker deze toe te passen wanneer er geld is ontvangen.                                     | **P1**   |
+| Openstaand saldo automatisch toepassen          | Pas openstaande saldi toe op geschikte momenten (bijv. vóór een verzending) zodat geld niet vastloopt.                           | **P1**   |
+| Vertrouwelijk verzenden                  | Ondersteun stortings-, overdrachts- en opnameflows met proofgeneratie aan de clientzijde.                                     | **P1**   |
+| UX voor vergrendelde status                      | Geef duidelijk aan dat er een vertrouwelijk saldo bestaat wanneer sleutels niet zijn ontgrendeld, in plaats van nul te tonen.                 | **P1**   |
+| Onboarding / educatie               | Help gebruikers begrijpen wat privé blijft (bedragen en saldi) en wat de stap om sleutels te ontgrendelen inhoudt.                             | **P2**   |
+
+---
+
+### Explorers en indexers
+
+| Vereiste                                 | Beschrijving                                                                                                     | Prioriteit |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| Vertrouwelijke accounts en mints labelen       | Markeer duidelijk accounts en mints die de extensie gebruiken en toon het openbare saldo.                            | **P0**   |
+| Vertrouwelijke instructies parsen             | Decodeer configure-, deposit-, apply-, transfer- en withdraw-instructies en toon hun type (niet de bedragen). | **P0**   |
+| Versleutelde bedragen niet als getallen weergeven | Geef ciphertext-velden nooit weer alsof het saldi in leesbare tekst zijn; toon ze als vertrouwelijk.                   | **P0**   |
+| Openbare stortings-/opnameflows indexeren         | Leg de onversleutelde bedragen bij stortingen en opnames vast om de stroom van en naar de vertrouwelijke pool te volgen.         | **P1**   |
+| Overdrachten met meerdere transacties correleren       | Groepeer de proof-setup-, overdrachts- en opruimtransacties die samen één vertrouwelijke overdracht vormen.               | **P1**   |
+| Auditorconfiguratie tonen                  | Toon of een mint een globale auditor geconfigureerd heeft.                                                         | **P1**   |
+| Levenscyclus van proof-accounts                     | Herken het aanmaken en sluiten van proof-contextstate-accounts, zodat transacties begrijpelijk worden weergegeven.                       | **P2**   |
+
+---
+
+### Exchanges en bewaarders
+
+| Vereiste                         | Beschrijving                                                                                                                                                            | Prioriteit |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Openbare en vertrouwelijke status bijhouden | Houd rekening met zowel openbare als vertrouwelijke saldi bij het bijschrijven van stortingen en het berekenen van holdings.                                                                      | **P0**   |
+| Openstaand saldo toepassen bij stortingen           | Pas openstaande saldi toe wanneer vertrouwelijke stortingen binnenkomen, zodat de bijgeschreven bedragen kloppen.                                                                             | **P0**   |
+| Veilige omgang met sleutels                 | Beheer ElGamal-/AES-sleutels met dezelfde striktheid als ondertekeningssleutels als je vertrouwelijke fondsen in bewaring houdt.                                                                | **P0**   |
+| Accounts aanmaken via het register   | Laat gebruikers om vertrouwelijke accounts voor hen in te stellen eenmalig een ElGamal-sleutel registreren en maak accounts aan via het registerpad, in plaats van per account een handtekening te vereisen. | **P1**   |
+| Opnames naar gebruikers                | Ondersteun vertrouwelijke of openbare opnames, afhankelijk van de configuratie van het bestemmingsaccount.                                                                         | **P1**   |
+| Ondersteuning voor compliance / auditors        | Gebruik waar vereist auditorsleutels of selectieve openbaarmaking om aan rapportageverplichtingen te voldoen.                                                                                | **P1**   |
+| Interne boekhouding op basis van ruwe bedragen  | Reconcilieer aan de rand met ontsleutelde bedragen en sla deze op; probeer niet om ciphertexts te aggregeren.                                                               | **P1**   |
+
+---
+
+### Compliance- en KYT-providers
+
+| Vereiste                   | Beschrijving                                                                                                      | Prioriteit |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| Adres- en grafscreening   | Screen afzenders, ontvangers, mints en eigenaren en voer grafanalyse van tegenpartijen uit; deze blijven openbaar.            | **P0**   |
+| Openbare stortingen/opnames volgen | Monitor onversleutelde stortings- en opnamebedragen als de waarneembare in- en uitgangspunten van de vertrouwelijke pool. | **P0**   |
+| Inzicht in bedragen via auditorsleutel | Ontsleutel bij mints met auditor de overdrachtsbedragen met de auditorsleutel om detectie op basis van bedragen mogelijk te maken.     | **P1**   |
+| Intake van selectieve openbaarmaking   | Ondersteun bedragen die gebruikers of uitgevers via de sleutels van de eigenaar bekendmaken.                                      | **P2**   |

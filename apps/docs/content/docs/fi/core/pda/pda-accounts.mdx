@@ -1,0 +1,220 @@
+---
+title: PDA-tilit
+sidebarTitle: "PDA-tilit"
+description:
+  Luo onchain-tilejä Solanan PDA-osoitteisiin käyttämällä invoke_signed-kutsua ja Anchorin init-rajoitetta. invoke_signed-vahvistuksen kulku ja Anchorin PDA-tilin luontimallit koodiesimerkkeineen.
+type: tutorial
+prerequisites:
+  - /developers/docs/core/pda
+  - /developers/docs/core/pda/pda-derivation
+  - /developers/docs/core/cpi
+related:
+  - /developers/docs/core/cpi/cpi-with-pda
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/program-deployment
+---
+
+{/* TOC: PDA Signing via invoke_signed, Create a PDA Account */}
+
+<Info>
+  **Yhteenveto**
+
+  Luo PDA-tilejä `invoke_signed`-kutsulla käyttäen PDA:n seed-arvoja. Vain
+  omistajaohjelma voi allekirjoittaa PDA:n puolesta. Anchorin `init`-rajoite
+  automatisoi PDA-tilin luonnin.
+</Info>
+
+## PDA:n allekirjoitus `invoke_signed`-kutsulla
+
+Kun ohjelman täytyy allekirjoittaa PDA:n puolesta CPI-kutsun aikana, se käyttää
+`invoke_signed`-kutsua PDA:n seed-arvojen kanssa. Runtime varmistaa, että seed-arvoista
+johdetaan odotettu PDA **kutsuvan ohjelman ID:llä**, jolloin vain omistajaohjelma
+voi allekirjoittaa. Koko vahvistuksen kulku on kuvattu kohdassa
+[PDA-allekirjoitus](/developers/docs/core/cpi/cpi-cost-model#pda-signing).
+
+<Security title="Control what a PDA signature authorizes">
+  Runtime tarkistaa, että ohjelmasi omistaa PDA:n. Se ei tarkista, mihin
+  allekirjoitusta käytetään. `invoke_signed`-kutsun sisällä kutsuttava ohjelma voi tehdä
+  mitä tahansa, minkä PDA:n allekirjoitus sallii, joten:
+
+  - Muodosta allekirjoittajien seed-arvot validoiduista tileistä ja tallennetusta tilasta, älä koskaan
+    raa'asta instruction data -sisällöstä. Kutsujan antamat seed-arvot antavat kutsujan valita, mikä
+    PDA:istasi allekirjoittaa.
+  - Varmista kutsuttavan ohjelman ID ennen allekirjoitusta (katso
+    [CPI](/developers/docs/core/cpi)).
+  - Johda PDA uudelleen ja vertaa sitä annettuun tiliin, jotta
+    allekirjoitus kattaa tilin, jonka tarkoitat.
+</Security>
+
+## PDA-tilin luonti
+
+PDA:n johtaminen ja tilin luominen PDA-osoitteeseen ovat erillisiä toimintoja.
+Tili on luotava erikseen osoitteen johtamisen jälkeen.
+
+Luodakseen tilin PDA-osoitteeseen johtava ohjelma kutsuu System Programin
+`create_account`-instruktiota [`invoke_signed`](/developers/docs/core/cpi)-kutsulla ja antaa
+PDA:n seed-arvot, jotta runtime voi varmistaa ohjelman oikeudet kyseiseen
+osoitteeseen.
+
+Alla oleva esimerkki käyttää [Anchor-kehystä](https://www.anchor-lang.com/docs)
+uuden tilin luomiseen Program Derived Address -osoitteella. Ohjelmassa on
+yksi `initialize`-instruktio uuden tilin luomiseen,
+joka tallentaa käyttäjän osoitteen ja
+PDA:n johtamisessa käytetyn bump seedin.
+
+Voit ajaa tämän esimerkin paikallisesti Anchor CLI:llä seuraavasti:
+
+1. Luo projekti, jossa on yhden tiedoston ohjelma ja Mocha-testi:
+
+   ```bash Terminal
+   anchor init pda-account --template single --test-template mocha
+   cd pda-account
+   ```
+
+2. Korvaa `programs/pda-account/src/lib.rs` alla olevalla ohjelmalla ja
+   `tests/pda-account.ts` testillä.
+3. Osoita ohjelman `declare_id!` projektisi ohjelma-ID:hen:
+
+   ```bash Terminal
+   anchor keys sync
+   ```
+
+   Ilman tätä vaihetta `anchor build` antaa vain varoituksen
+   `Program ID mismatch detected`, ja `anchor test` epäonnistuu virheeseen, kuten
+   `DeclaredProgramIdMismatch` (Anchor 1.1.2) tai
+   `This program may not be used for executing instructions`.
+
+4. Rakenna ohjelma ja aja testi:
+
+   ```bash Terminal
+   anchor test
+   ```
+
+```rs Program highlight={12,14,27,29,40-41}
+use anchor_lang::prelude::*;
+
+declare_id!("75GJVCJNhaukaa2vCCqhreY31gaphv7XTScBChmr1ueR");
+
+#[program]
+pub mod pda_account {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let account_data = &mut ctx.accounts.pda_account;
+        // store the address of the `user`
+        account_data.user = *ctx.accounts.user.key;
+        // store the canonical bump
+        account_data.bump = ctx.bumps.pda_account;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        // define the seeds to derive the PDA
+        seeds = [b"data", user.key().as_ref()],
+        // use the canonical bump
+        bump,
+        payer = user,
+        space = 8 + DataAccount::INIT_SPACE // 8 bytes for Anchor account discriminator
+    )]
+    pub pda_account: Account<'info, DataAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct DataAccount {
+    pub user: Pubkey,
+    pub bump: u8,
+}
+```
+
+`init`-rajoite käskee Anchoria
+[kutsumaan System Programia](/developers/docs/core/programs/builtin-programs#the-system-program)
+luomaan uuden tilin käyttäen PDA:ta osoitteena. PDA:n luontiin
+käytetyt seed-arvot ovat:
+
+- Kiinteä merkkijono: "data"
+- Instruktiossa annetun käyttäjätilin osoite
+- Kanoninen bump seed
+
+Tässä esimerkissä bump-rajoitteelle ei anneta arvoa, joten Anchor käyttää
+`find_program_address`-funktiota PDA:n johtamiseen ja bumpin löytämiseen.
+
+```rust pda_account
+#[account(
+    init,
+    seeds = [b"data", user.key().as_ref()],
+    bump,
+    payer = user,
+    space = 8 + DataAccount::INIT_SPACE // 8 bytes for Anchor account discriminator
+)]
+pub pda_account: Account<'info, DataAccount>,
+```
+
+Alla oleva testitiedosto sisältää transaktion, joka kutsuu
+`initialize`-instruktiota uuden tilin luomiseksi
+Program Derived Address -osoitteella. Tiedosto sisältää koodin
+PDA:n johtamiseen.
+
+Esimerkki näyttää myös, miten luotava uusi tili
+noudetaan.
+
+```ts Test
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { PdaAccount } from "../target/types/pda_account";
+import { PublicKey } from "@solana/web3.js";
+
+describe("pda-account", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.PdaAccount as Program<PdaAccount>;
+  const user = provider.wallet as anchor.Wallet;
+
+  // Derive the PDA address using the seeds specified on the program
+  const [PDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("data"), user.publicKey.toBuffer()],
+    program.programId
+  );
+
+  it("Is initialized!", async () => {
+    const transactionSignature = await program.methods
+      .initialize()
+      .accounts({
+        user: user.publicKey
+      })
+      .rpc();
+
+    console.log("Transaction Signature:", transactionSignature);
+  });
+
+  it("Fetch Account", async () => {
+    const pdaAccount = await program.account.dataAccount.fetch(PDA);
+    console.log(JSON.stringify(pdaAccount, null, 2));
+  });
+});
+```
+
+<Warning>
+  Jos kutsut `initialize`-instruktiota uudelleen samalla `user`-osoitteen
+  seed-arvolla, transaktio epäonnistuu. Tämä johtuu siitä, että johdetussa osoitteessa
+  on jo tili.
+</Warning>
+
+<Security title="Reinitialization with init_if_needed">
+  Anchorin `init` epäonnistuu, kun tili on olemassa, mikä on yllä kuvattu
+  toiminta. `init_if_needed` onnistuu molemmissa tapauksissa ja suorittaa käsittelijäsi
+  olemassa olevalle tilille. Jos käsittelijä kirjoittaa alkutilan ehdoitta,
+  kutsuja voi nollata käytössä olevan tilin, esimerkiksi ylikirjoittaa sen tallennetun
+  `user`-arvon tai nollata saldon. Käytä `init`-rajoitetta aina kun mahdollista;
+  `init_if_needed`-rajoitteen kanssa tarkista, onko tili jo alustettu,
+  ennen kuin kirjoitat siihen.
+</Security>

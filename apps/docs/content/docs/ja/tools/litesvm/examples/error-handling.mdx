@@ -1,0 +1,114 @@
+---
+title: エラー処理
+description: エラー条件とエッジケースをテストする方法
+---
+
+<Note>
+  `cargo add --dev litesvm solana-sdk@4`、`cargo add --dev
+  solana-system-interface --features bincode`、および `cargo add --dev
+  solana-transaction-error@3` が必要です
+</Note>
+
+## 完全なテスト
+
+```rust tests/error_test.rs
+use litesvm::LiteSVM;
+use solana_sdk::{
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::instruction as system_instruction;
+use solana_transaction_error::TransactionError;
+
+#[test]
+fn test_insufficient_funds_error() {
+    let mut svm = LiteSVM::new();
+
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+
+    // Give Alice only 0.5 SOL
+    svm.airdrop(&alice.pubkey(), 500_000_000).unwrap();
+
+    // Try to transfer 1 SOL (should fail)
+    let transfer_ix = system_instruction::transfer(
+        &alice.pubkey(),
+        &bob.pubkey(),
+        1_000_000_000, // More than Alice has
+    );
+
+    let tx = Transaction::new_signed_with_payer(
+        &[transfer_ix],
+        Some(&alice.pubkey()),
+        &[&alice],
+        svm.latest_blockhash(),
+    );
+
+    // Verify it fails with expected error
+    let result = svm.send_transaction(tx);
+    assert!(result.is_err());
+
+    let err = result.unwrap_err();
+    match err.err {
+        TransactionError::InstructionError(0, _) => {
+            println!("Got expected error: InstructionError (insufficient funds)");
+        }
+        _ => panic!("Got unexpected error: {:?}", err.err),
+    }
+
+    // Verify no funds were transferred
+    assert_eq!(svm.get_balance(&bob.pubkey()).unwrap_or(0), 0);
+}
+```
+
+## さまざまなエラータイプのテスト
+
+### 無効なアカウント
+
+```rust
+use solana_sdk::pubkey::Pubkey;
+
+#[test]
+fn test_account_not_found() {
+    let mut svm = LiteSVM::new();
+    let non_existent = Pubkey::new_unique();
+
+    // This should return None
+    assert!(svm.get_account(&non_existent).is_none());
+}
+```
+
+### カスタムプログラムエラー
+
+```rust
+use solana_sdk::instruction::InstructionError;
+use solana_transaction_error::TransactionError;
+
+const YOUR_ERROR_CODE: u32 = 6000; // your program's custom error code
+
+#[test]
+fn test_custom_program_error() {
+    let mut svm = LiteSVM::new();
+
+    // Deploy program and trigger custom error
+    let result = svm.send_transaction(tx);
+
+    if let Err(e) = result {
+        match e.err {
+            TransactionError::InstructionError(_, InstructionError::Custom(code)) => {
+                assert_eq!(code, YOUR_ERROR_CODE);
+            }
+            _ => panic!("Expected custom error"),
+        }
+    }
+}
+```
+
+## 重要なポイント
+
+1. **エラーアサーション**: `assert!(result.is_err())` を使用して、エラーが発生することを検証します
+2. **エラーマッチング**: 特定のエラータイプでマッチングを行い、エラー処理が正しく
+   行われることを確認します
+3. **ステート検証**: エラー発生時にステートが変更されていないことを検証します
+4. **カスタムエラー**: プログラムのカスタムエラーコードをテストします
+5. **エッジケース**: 境界条件と無効な入力をテストします

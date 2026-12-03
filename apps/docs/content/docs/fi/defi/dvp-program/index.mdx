@@ -1,0 +1,290 @@
+---
+title: Toimitus maksua vastaan (DvP) -ohjelma
+sidebarTitle: "Toimitus maksua vastaan (DvP) -ohjelma"
+description:
+  Solana Foundationin DvP-ohjelma pitää omaisuusosuutta ja käteisosuutta ohjelman omistamalla escrow-tilillä, kunnes kaupassa nimetty selvitysvaltuus selvittää molemmat yhdessä transaktiossa. Sisältää ohjelman ID:n, roolit, tilirakenteen, virheet, tuetut tokenit sekä vaiheittaiset oppaat TypeScriptillä ja Rustilla.
+type: reference
+related:
+  - /developers/docs/defi/dvp-program/create-a-trade
+  - /developers/docs/tokenization/dvp
+  - /developers/docs/tokenization/token-acl
+"og:title": Solana DvP Program for Atomic Delivery versus Payment
+"twitter:title": Solana DvP Program for Atomic Delivery versus Payment
+---
+
+DvP-ohjelma on Solanan vakioratkaisu toimitukselle maksua vastaan (delivery versus payment). Sitä ylläpitää Solana Foundation, ja Cantina on auditoinut sen. Kaksi osapuolta sopii kaupasta, kumpikin lähettää osuutensa escrow-tilille tavallisella token-siirrolla, ja selvitysvaltuus selvittää molemmat osuudet yhdessä transaktiossa, joten joko molemmat siirtyvät tai kumpikaan ei siirry. Selvitysvaltuus on kaupassa nimetty kolmas osoite, kuten kaupan järjestänyt kauppapaikka tai agentti. Kumpikaan osapuoli ei kirjoita tai julkaise ohjelmaa, ja lompakko tai säilyttäjä, joka pystyy lähettämään tavallisen token-siirron (`TransferChecked`), voi rahoittaa osuuden ilman DvP-kohtaista integraatiota. Ennen selvitystä kumpikin osapuoli voi ottaa oman osuutensa takaisin tai purkaa kaupan.
+
+<Warning>
+
+**Lue tietue ennen kuin toimit sen perusteella**
+
+Kauppatietueen luominen on luvatonta, joten tietue ei todista sopimuksesta. Kunkin osapuolen on luettava tallennetut ehdot ennen rahoitusta ja selvitysvaltuuden ennen selvitystä (ks. [varmennus](#verification-before-funding-and-settlement)).
+
+</Warning>
+
+## Näin se toimii
+
+Jokaiselle kaupalle luodaan ohjelman omistama tietue ja kaksi escrow-tiliä, yksi kumpaakin osuutta varten. Omaisuusosuuden osapuoli (`user_a`) ja käteisosuuden osapuoli (`user_b`) rahoittavat kumpikin oman osuutensa siirtämällä tokeneita kyseisen osuuden escrow-tilille. Selvitysvaltuus on ainoa allekirjoittaja, joka voi suorittaa selvityksen. Selvityksessä kunkin osuuden sovittu määrä siirretään vastapuolelle, mahdollinen ylijäämä palautetaan osuuden omistavalle osapuolelle ja tietue sekä molemmat escrow-tilit suljetaan. Atomisuus tulee Solanan [transaktioista](/developers/docs/core/transactions): molemmat siirrot tehdään samassa transaktiossa, joten joko molemmat tulevat voimaan tai kumpikaan ei.
+
+Jokainen palautus, takaisinotto ja ylijäämän palautus menee osapuolen omalle associated token account -tilille: `user_a`:n tilille `mint_a`:lle ja `user_b`:n tilille `mint_b`:lle. Säilyttäjä tai treasury-järjestelmä voi rahoittaa osuuden omalta tililtään, mutta kaikki palautettava päätyy osapuolen tilille, ei takaisin säilyttäjälle. Jokainen kauppa jättää lisäksi pysyvän merkkitilin (ks. [Tila](#state)).
+
+## Oppaat
+
+Vaihesivuilla yksi kauppa viedään luomisesta selvitykseen, ja jokaisesta instruktiosta on TypeScript- ja Rust-esimerkit.
+
+<Columns cols={2}>
+  <Card title="Luo kauppa" href="/developers/docs/defi/dvp-program/create-a-trade">
+    Asenna asiakasohjelmat ja tallenna kaupan ehdot CreateDvp:llä
+  </Card>
+  <Card title="Rahoita osuudet" href="/developers/docs/defi/dvp-program/fund-the-legs">
+    Tarkista tallennetut ehdot ja rahoita sitten kumpikin osuus tavallisella siirrolla
+  </Card>
+  <Card title="Selvitä kauppa" href="/developers/docs/defi/dvp-program/settle-the-trade">
+    Selvitä molemmat osuudet yhdessä transaktiossa selvitysvaltuuden haltijana
+  </Card>
+  <Card title="Pura kauppa" href="/developers/docs/defi/dvp-program/unwind-a-trade">
+    Ota osuus takaisin, peruuta tai hylkää kauppa ja palauta myöhästyneet talletukset
+  </Card>
+</Columns>
+
+[Devnet-demo](https://solana.com/delivery-vs-payment/demo) suorittaa kaupan alusta loppuun: se luo kaupan, rahoittaa molemmat escrow-tilit tavallisilla token-siirroilla ja selvittää molemmat osuudet yhdessä transaktiossa.
+
+## Valinta ohjelman ja delegoinnin välillä
+
+[Delivery vs Payment (DvP) delegoinnilla](/developers/docs/tokenization/dvp) selvittää saman vaihdon ilman ohjelmaa: kumpikin osapuoli delegoi positionsa selvitysagentille, joka siirtää molemmat osuudet yhdessä transaktiossa.
+
+- **Ohjelma** ei vaadi delegointia, joten rajoitus yksi delegaatti token account -tiliä kohden ei koske sitä, eikä selvitysvaltuus voi ohjata tuottoja muualle. Jokainen kauppa riippuu päivitettävästä ohjelmasta ja sen päivitysvaltuudesta.
+- **Delegointimalli** ei riipu ohjelmasta ja toimii mintien kanssa, joilla on Scaled UI Amount. Ohjelma hylkää tällaiset mintit, mikä sulkee pois kaikki Mosaicin `tokenized-security`-mallista luodut mintit (ks. [mint-asetusten rajoitukset](#mint-configuration-constraints)).
+
+## Roolit
+
+Ohjelma on symmetrinen. Sen rajapinnassa osapuolet ovat `user_a`, joka toimittaa tokenin `mint_a`, ja `user_b`, joka toimittaa tokenin `mint_b`. README ja generoidut asiakasohjelmat kutsuvat osuutta `mint_a` omaisuusosuudeksi ja osuutta `mint_b` käteisosuudeksi, ja nämä sivut noudattavat tätä käytäntöä, mutta ohjelma ei vaadi, että käteisosuus on käteisvaline. Kaksi omaisuuserää tai kaksi stablecoinia selvitetään samalla tavalla.
+
+| Rooli                 | Kuka                               | Allekirjoittaa                                              | Huomiot                                                                                                                                                                                                     |
+| -------------------- | --------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Omaisuusosuuden osapuoli      | `user_a`, toimittaa tokenin `mint_a`       | Oman rahoitussiirtonsa; Reclaim, Reject, Recover | Keypair-lompakko tai PDA-pohjainen älylompakko, kuten multisig-holvi. SPL Token multisig -tili tai program account -tili ei voi olla osapuoli: Create epäonnistuu virheeseen `PartyNotSignerCapable`                   |
+| Käteisosuuden osapuoli       | `user_b`, toimittaa tokenin `mint_b`       | Oman rahoitussiirtonsa; Reclaim, Reject, Recover | Sama vaatimus                                                                                                                                                                                          |
+| Selvitysvaltuus | Luomisen yhteydessä nimetty kolmas osoite | Settle, Cancel                                     | Ainoa allekirjoittaja, joka voi selvittää kaupan. Se ei voi ohjata tuottoja muualle, sillä ne on lukittu luomisvaiheessa. Se saa suljettujen tilien rent-summan, kun se selvittää tai peruuttaa kaupan                                         |
+| Rent-maksaja           | Se, joka allekirjoittaa instruktion `CreateDvp`         | Create                                             | Rahoittaa tietueen, nonce-tombstonen ja molempien escrow-tilien rent-summan (SOL-talletus, joka pitää tilin avoinna). Sitä ei tallenneta rentin saajaksi: suljettujen tilien rent menee sille, joka sulkee kaupan |
+
+## Ohjelman ID
+
+```text
+dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq
+```
+
+| Cluster      | Ohjelma                                       | Päivitysvaltuus                              | Viimeksi julkaistu slot |
+| ------------ | --------------------------------------------- | ---------------------------------------------- | ------------------ |
+| mainnet      | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `DXtFpbPjcn2hxPnw79x1Pfoj35vXh5AsWBkS37YnXMVv` | 452 058 374        |
+| devnet       | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `5EX1zFeJWj4rGYZv432WnYw8CbaSUeTdxPx4r573UgYU` | 479 376 863        |
+
+Ohjelma on päivitettävissä molemmissa klustereissa. Yllä olevat luvut ovat sen, mitä `solana program show` raportoi 2. lokakuuta 2026; hae ajantasaiset arvot suorittamalla sama komento. Devnet-versio on vanhempi kuin commit, jota vasten vaihesivut on kirjoitettu (ks. [Asennus](/developers/docs/defi/dvp-program/create-a-trade#install)), mutta instruktio- ja virhejoukko ovat samat.
+
+## Elinkaari
+
+```mermaid
+flowchart TD
+  accTitle: DvP trade lifecycle
+  accDescr: CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open.
+  C["CreateDvp<br/>anyone; the rent payer signs"] --> FA["Fund escrow A<br/>asset-leg party, TransferChecked"]
+  C --> FB["Fund escrow B<br/>cash-leg party, TransferChecked"]
+  FA --> G{Both legs<br/>funded?}
+  FB --> G
+  G -->|settlement authority| S["SettleDvp<br/>cash to A, asset to B;<br/>surplus refunded;<br/>accounts closed"]
+  G -->|settlement authority| X["CancelDvp<br/>both legs refunded;<br/>accounts closed"]
+  G -->|either party| R["RejectDvp<br/>both legs refunded;<br/>accounts closed"]
+  FA -.->|asset-leg party, while open| L["ReclaimDvp<br/>own leg back;<br/>trade stays open"]
+  S -.->|escrow recreated after close| V["RecoverDvp<br/>drain the recreated escrow"]
+  class S focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7ac83b34b476">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+</div>
+
+Kauppa on avoinna instruktiosta `CreateDvp` alkaen, kunnes Settle, Cancel tai Reject sulkee sen. Rahoituksella ei ole omaa instruktiotaan: osuus on rahoitettu, kun sen escrow-tili sisältää vähintään sovitun määrän. Reclaim toimii osuuskohtaisesti ja jättää kaupan avoimeksi, joten yhden osuuden ongelma ei pakota toista osapuolta peruuttamaan koko kauppaa.
+
+## Tila
+
+Jokaisella kaupalla on yksi 458 tavun `SwapDvp`-tili, jonka omistaa ohjelma. Sen osoite johdetaan selvitysvaltuudesta, molemmista osapuolista, molemmista minteistä ja nonce-arvosta (seedit `["dvp", settlement_authority, user_a, user_b, mint_a, mint_b, nonce]`). Määrät ja ajat tallennetaan tilin sisälle eivätkä ne vaikuta osoitteeseen, minkä vuoksi ne on luettava eikä päätellä. Pieni merkkitili, nonce-tombstone osoitteessa `["nonce", swap_dvp]`, luodaan kaupan mukana eikä sitä koskaan suljeta, joten kutakin osapuolten, mintien, valtuuden ja noncen yhdistelmää voi käyttää vain yhteen kauppaan.
+
+```mermaid
+flowchart TD
+  accTitle: Accounts of one DvP trade
+  accDescr: The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed.
+  R["SwapDvp record, 458 bytes<br/>PDA of #quot;dvp#quot;, settlement_authority,<br/>user_a, user_b, mint_a, mint_b, nonce"]
+  R -->|token account owner| EA["Escrow A<br/>ATA of the record for mint_a"]
+  R -->|token account owner| EB["Escrow B<br/>ATA of the record for mint_b"]
+  R -.->|created with the trade| N["Nonce tombstone<br/>PDA of #quot;nonce#quot;, the record<br/>no data, never closed"]
+  class R focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="ca23f17b3234">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+</div>
+
+| Kenttä                                  | Tyyppi          | Merkitys                                                                                                 |
+| -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `bump`                                 | `u8`          | PDA:n bump                                                                                                |
+| `user_a`, `user_b`                     | `Pubkey`      | Kaksi osapuolta                                                                                         |
+| `mint_a`, `mint_b`                     | `Pubkey`      | Omaisuusosuuden ja käteisosuuden mintit                                                                        |
+| `settlement_authority`                 | `Pubkey`      | Ainoa allekirjoittaja, joka voi selvittää tai peruuttaa kaupan                                                               |
+| `token_program_a`, `token_program_b`   | `Pubkey`      | Kunkin mintin omistava token program; kauppa voi yhdistää SPL Token- ja Token-2022-osuuksia                    |
+| `amount_a`, `amount_b`                 | `u64`         | Kunkin osuuden sovittu määrä mintin pienimmässä yksikössä (perusyksiköinä)                                 |
+| `expiry_timestamp`                     | `i64`         | Tämän verkon ajan (ketjun kellon) jälkeen Settle hylätään. Reclaim, Cancel ja Reject toimivat edelleen |
+| `nonce`                                | `u64`         | Erottaa toisistaan kaupat, joilla on samat muut seedit. Kertakäyttöinen                                             |
+| `ref_string`                           | `[u8; 64]`    | Läpinäkymätön asiakasviite, täytetty nollilla; ohjelma ei koskaan lue sitä                                     |
+| `user_a_settlement_destination`        | `Pubkey`      | Vastaanottaa käteisosuuden Settlessä; oletuksena `user_a`                                                   |
+| `user_b_settlement_destination`        | `Pubkey`      | Vastaanottaa omaisuusosuuden Settlessä; oletuksena `user_b`                                                  |
+| `mint_a_authority`, `mint_b_authority` | `Pubkey`      | Luomishetkellä tallennetut mint-valtuudet; Settle epäonnistuu, jos jompikumpi on muuttunut                           |
+| `earliest_settlement_timestamp`        | `Option<i64>` | Jos asetettu, Settle hylätään ennen tätä verkon aikaa                                                     |
+
+Kenttäluettelo on otettu ohjelman IDL:stä siitä commitista, joka mainitaan kohdassa [Luo kauppa](/developers/docs/defi/dvp-program/create-a-trade#install).
+
+## Instruktiot
+
+| Instruktio  | Allekirjoittaja               | Vaikutus                                                                                                                                                              |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CreateDvp`  | Kuka tahansa maksaja            | Luo `SwapDvp`-tietueen, sen nonce-tombstonen ja molemmat escrow-tilit. Ei siirrä tokeneita                                                                        |
+| `ReclaimDvp` | `user_a` tai `user_b` | Palauttaa allekirjoittajan oman osuuden escrow-tililtä. Kauppa pysyy avoimena ja osuuden voi rahoittaa uudelleen                                                                      |
+| `SettleDvp`  | Selvitysvaltuus | Siirtää määrän `amount_a` osapuolen `user_b` kohdetilille ja määrän `amount_b` osapuolen `user_a` kohdetilille, palauttaa mahdollisen ylijäämän osuuden osapuolelle ja sulkee tietueen sekä molemmat escrow-tilit |
+| `CancelDvp`  | Selvitysvaltuus | Palauttaa escrow A:n sisällön osapuolelle `user_a` ja escrow B:n sisällön osapuolelle `user_b` sekä sulkee tietueen ja molemmat escrow-tilit                                                            |
+| `RejectDvp`  | `user_a` tai `user_b` | Sama vaikutus kuin Cancelilla, mutta osapuoli allekirjoittaa                                                                                                                            |
+| `RecoverDvp` | `user_a` tai `user_b` | Kun kauppa on suljettu: tyhjentää uudelleen luodun escrow-tilin allekirjoittajan omalle token account -tilille ja sulkee sen. Kattaa talletuksen, joka saapui Settlen, Cancelin tai Rejectin jälkeen  |
+
+Jokainen palautus menee osapuolen omalle associated token account -tilille kyseisen osuuden mintille riippumatta siitä, kuka escrow-tilin rahoitti.
+
+Kunkin instruktion tilit ja argumentit löytyvät kyseisen vaiheen sivulta.
+
+## Virheet
+
+| Koodi | Virhe                            | Milloin                                                                                                   |
+| ---- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 0    | `SignerNotParty`                 | Reclaim, Reject tai Recover allekirjoitettu osoitteella, joka ei ole `user_a` tai `user_b`                      |
+| 1    | `DvpExpired`                     | Settle `expiry_timestamp`-ajan jälkeen                                                                        |
+| 2    | `SettlementAuthorityMismatch`    | Settle tai Cancel allekirjoitettu muulla osoitteella kuin selvitysvaltuudella                              |
+| 3    | `SettlementTooEarly`             | Settle ennen `earliest_settlement_timestamp`-aikaa                                                          |
+| 4    | `LegNotFunded`                   | Settle, kun jonkin escrow-tilin saldo on pienempi kuin sovittu määrä                                               |
+| 5    | `ExpiryNotInFuture`              | Create vanhenemisajalla, joka on nykyinen verkon aika tai sitä aiempi                                            |
+| 6    | `EarliestAfterExpiry`            | Create aikaisimmalla selvitysajalla, joka on vanhenemisajan jälkeen                                               |
+| 7    | `SelfDvp`                        | Create, kun `user_a` on sama kuin `user_b`                                                                 |
+| 8    | `SameMint`                       | Create, kun `mint_a` on sama kuin `mint_b`                                                                 |
+| 9    | `ZeroAmount`                     | Create nollamäärällä jommallakummalla osuudella                                                                |
+| 10   | `BlockedMintExtension`           | Create tai Settle mintillä, jolla on TransferFee, InterestBearing, ScaledUiAmount tai NonTransferable |
+| 11   | `SettlementAuthorityIsParty`     | Create, kun selvitysvaltuus on sama kuin jokin osapuoli                                                  |
+| 12   | `SettlementAuthorityExecutable`  | Create suoritettavalla (executable) selvitysvaltuudella                                                         |
+| 13   | `NonceAlreadyUsed`               | Create, joka käyttää uudelleen `(seeds, nonce)`-yhdistelmää, jolla on jo tombstone                                         |
+| 14   | `ExpiryTooFarInFuture`           | Create vanhenemisajalla, joka on yli vuoden päässä                                                         |
+| 15   | `RefStringTooLong`               | Create yli 64 tavun viitteellä                                                           |
+| 16   | `DvpStillOpen`                   | Recover, kun kauppa on yhä avoin; käytä Reclaimia                                                     |
+| 17   | `DvpNeverCreated`                | Recover seedeillä, joilla ei ole tombstonea                                                              |
+| 18   | `EscrowPreloadedWithLamports`    | Create, kun ei-natiivin escrow-tilin lamportsit ylittävät sen rent-vapaan vähimmäismäärän                           |
+| 19   | `SettlementDestinationIsSwapDvp` | Create selvityksen määränpäällä, joka on sama kuin kauppatietue                                         |
+| 20   | `SwapDvpPreloadedWithLamports`   | Create, kun tietueen osoitteen lamportsit ylittävät sen rent-reservin                                   |
+| 21   | `RecipientAtaMismatch`           | Vastaanottajan tai palautuksen token account ei enää kuulu odotetulle lompakolle ja mintille                  |
+| 22   | `PartyNotSignerCapable`          | Create osapuolella, joka ei ole järjestelmän omistama, ei-suoritettava tili                                 |
+| 23   | `MintAuthorityChanged`           | Settle, kun osuuden mint-valtuus poikkeaa luomishetkellä tallennetusta arvosta                         |
+
+## Tapahtumat ja indeksointi
+
+Ohjelma ei lähetä ketjun sisäisiä tapahtumia. Indeksoija tai täsmäytysjärjestelmä lukee `SwapDvp`-tilin tilan ja molempien escrow-tilien token-saldot ja käyttää `ref_string`-kenttää kaupan yhdistämiseen sen ketjun ulkopuoliseen toimeksiantoon. Koska tietue suljetaan selvityksessä, järjestelmän, joka tarvitsee ehdot jälkikäteen, on tallennettava ne lukiessaan tai muodostettava ne uudelleen kaupan luoneesta transaktiosta.
+
+## Tuetut tokenit
+
+Kauppa voi yhdistää SPL Token -osuuden ja Token-2022-osuuden; jokaisella osuudella on oma token program. Wrapped SOL -osuudet ovat tuettuja.
+
+| Osuuden mintin Token-2022-laajennus                                                     | Ohjelman toiminta                                                  |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| TransferFee, InterestBearing, ScaledUiAmount, NonTransferable                            | Hylätään Createssa ja Settlessä virheellä `BlockedMintExtension`         |
+| PermanentDelegate, Pausable, DefaultAccountState, jäädytysvaltuus, MintCloseAuthority | Hyväksytään; kukin valtuus voi toimia escrow-tilillä olevilla tokeneilla           |
+| ConfidentialTransfer                                                                     | Hyväksytään; kyseisen osuuden määrät ovat julkisia                          |
+| TransferHook                                                                             | Tuettu, enintään 32 lisätiliä osuutta kohden                        |
+| MemoTransfer määränpää- tai palautustilillä                                          | Hyväksytään; ohjelma lähettää vaaditun memon ennen siirtoa |
+
+Siirtomaksu jättäisi vastaanottavan puolen alle sovitun määrän. Interest Bearing ja Scaled UI Amount eivät muuta raakamääriä, mutta niiden korko tai kerroin voi muuttua kaupan luomisen ja selvityksen välillä, mikä muuttaa sitä, miten sovitut määrät näytetään. NonTransferable jumittaisi molemmat osuudet.
+
+Hyväksytyt valtuudet voivat siirtää, jäädyttää tai pysäyttää escrow-tilillä olevat tokenit kaupan koko eliniän ajan (ks. alla). Escrow-tiliä ei voi määrittää vastaanottamaan luottamuksellisia siirtoja, joten luottamuksellisen osuuden escrow-tilillä olevat ja selvitetyt määrät ovat julkisia.
+
+Hook-mintillä asiakasohjelma selvittää hookin lisätilit ja liittää ne Settle-, Cancel-, Reject-, Reclaim- ja Recover-instruktioihin. Osuuskohtainen 32 tilin raja sisältää hook-ohjelman ja sen validointitilin. Jos hook-valtuus kasvattaa hookin tililuetteloa tämän rajan yli, jokainen siirto kyseisellä osuudella epäonnistuu, mukaan lukien Reclaim, Cancel, Reject ja Recover, kunnes valtuus kumoaa muutoksen. Transaktion tilirajoitus voi tulla vastaan ennen osuuskohtaista rajaa, kun molemmilla osuuksilla on hookit.
+
+Kun määränpää- tai palautustili vaatii memot, ohjelma kutsuu Memo-ohjelmaa ennen siirtoa, minkä vuoksi jokainen instruktio, joka siirtää tokeneita pois escrow-tililtä, ottaa `memo_program`-tilin.
+
+### Mint-asetusten rajoitukset
+
+**Scaled UI Amount.** Solana Foundationin liikkeeseenlaskutyökalupaketin [Mosaicin](https://github.com/solana-foundation/mosaic) `tokenized-security`-malli lisää aina Scaled UI Amountin, joten ohjelma ei hyväksy kyseisestä mallista luotua mintiä osuudeksi. Tätä ohjelmaa varten tarkoitettu mint voidaan luoda ilman laajennusta (ks. [Token Extensions](/developers/docs/tokens/extensions)); [DvP delegoinnilla](/developers/docs/tokenization/dvp) selvittää delegoidun valtuuden kautta eikä sovella tätä tarkistusta.
+
+**Oletuksena jäädytetyt mintit.** Kunkin kaupan escrow-tili on associated token account -tili, jonka omistaa kyseistä kauppaa varten luotu uusi program-derived address. Mintillä, jonka Default Account State on asetettu tilaan frozen, escrow-tili luodaan jäädytettynä, ja siihen tehty rahoitussiirto epäonnistuu, kunnes jäädytys puretaan. [Token ACL](/developers/docs/tokenization/token-acl) -mallissa tämä tarkoittaa, että liikkeeseenlaskija tai sen siirtoagentti hyväksyy kaupan escrow-tilin ennen rahoitusta: joko lisäämällä kauppatietueen osoitteen (escrow-tilin omistajan) sallittujen luetteloon, jolloin kuka tahansa voi purkaa escrow-tilin jäädytyksen, jos mintin Token ACL -konfiguraatio sallii luvattoman jäädytyksen purkamisen, tai antamalla jäädytysvaltuuden purkaa jäädytyksen suoraan. Jäädytetty escrow-tili estää myös Settlen, Reclaimin, Cancelin, Rejectin ja Recoverin kyseisellä osuudella, joten jäädytysvaltuus ja hook-mintillä hook-valtuus on luotettu taho kaupan koko eliniän ajan. Jäädytetyn escrow-tilin polku kuvataan tässä, eikä sitä käytetä devnet-koodiesimerkeissä.
+
+## Rajoitukset
+
+- Ei toimeksiantojen kohdistamista, hinnanmuodostusta eikä tilauskirjaa. Osapuolet sopivat ehdoista ketjun ulkopuolella, ja toinen niistä tallentaa ne.
+- Ei netotusta, ja vain kahdenvälinen: yksi tietue on yksi kauppa kahden osapuolen välillä.
+- Ei osatoteutuksia. Settle siirtää täsmälleen kunkin osuuden sovitun määrän ja palauttaa mahdollisen ylijäämän osuuden osapuolelle.
+- Ei ketjun ulkopuolista osuutta. Molemmat osuudet ovat Solanan token account -tilejä; olemassa olevia väyliä käyttävä käteisosuus selvitetään erikseen ja täsmäytetään.
+- Ei kelpoisuustarkistusta, sallittujen luetteloa eikä KYC:tä. Mintin omat kontrollit valvovat haltijoiden kelpoisuutta.
+- Ei automaattista selvitystä. Selvitysvaltuuden on allekirjoitettava.
+- Ei tapahtumia eikä protokollamaksua transaktiomaksujen ja rentin lisäksi.
+
+Ohjelma poistaa osapuolten välisen pääomariskin: kumpikaan osuus ei siirry, ellei myös toinen siirry. Se ei poista kummankaan tokenin liikkeeseenlaskijan luotto- tai lunastusriskiä, sitä että mintin jäädytys-, keskeytys- tai pysyvän delegaatin valtuus voi toimia escrow-tilillä olevilla tokeneilla (ks. [tuetut tokenit](#supported-tokens)), eikä riippuvuutta siitä, että selvitysvaltuus on saatavilla allekirjoittamaan.
+
+## Varmennus ennen rahoitusta ja selvitystä
+
+`CreateDvp` on luvaton: vain maksaja allekirjoittaa, eivät osapuolet eivätkä selvitysvaltuus. Kuka tahansa voi siis luoda tietueen, jossa on mitkä tahansa osapuolet ja ehdot. Lue `SwapDvp`-tili ennen rahoitusta ja uudelleen ennen selvitystä ja varmista, että:
+
+1. Tilin omistaa DvP-ohjelma ja se on täsmälleen 458 tavun kokoinen. Tili, jota ohjelma ei omista, voidaan täyttää tavuilla, jotka purkautuvat kuin oikea tietue.
+2. `user_a`, `user_b`, `mint_a`, `mint_b` ja `settlement_authority` vastaavat sovittua kauppaa.
+3. `amount_a`, `amount_b`, `expiry_timestamp` ja `earliest_settlement_timestamp` vastaavat sovittuja ehtoja.
+4. Molemmat selvityksen määränpäät ovat sovitut osoitteet. Väärennetty tietue voi ohjata tuotot muualle.
+
+Sivulla [Rahoita osuudet](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms) luetellaan generoitujen asiakasohjelmien tarkistavat lukijat ja näytetään tarkistus koodina.
+
+Katso kaupan olevan selvitetty, kun Settle-transaktio saavuttaa tilan
+[`finalized`](/developers/docs/rpc#configuring-state-commitment). Se on verkon
+vahvistustaso; se, merkitseekö se myös selvityksen lopullisuutta oikeudellisessa mielessä,
+riippuu osapuolten sopimuksista ja sovellettavista sääntelyjärjestelmistä.
+[Selvitys ja lopullisuus](/developers/docs/defi/finality) käsittelee molempia.
+
+## Versiointi
+
+`SwapDvp`-tilillä ei ole versiokenttää. Sen rakenne on kiinteä, 458 tavua
+(`SwapDvp::LEN`), ja tarkistavat lukufunktiot hylkäävät minkä tahansa muun pituisen tilin.
+IDL:llä on oma versionsa, `0.1.0` 2.10.2026 tilanteen mukaan.
+
+Ohjelma on päivitettävissä molemmissa klustereissa (katso [Ohjelman tunnus](#program-id)). Kauppatietue
+on olemassa vain siihen asti, kunnes kauppa selvitetään, peruutetaan tai hylätään, joten tarkista
+tietovarastosta, miten päivitys käsittelee avoimia kauppoja, ja luo asiakasohjelmat
+uudelleen käyttöön otetun version IDL:stä.
+
+## Tietovarasto ja auditointi
+
+Lähdekoodi, IDL, generoidut asiakasohjelmat ja testit ovat osoitteessa
+[`solana-foundation/dvp`](https://github.com/solana-foundation/dvp) MIT-lisenssillä. Ohjelma on `no_std`-tyyppinen Pinocchio-ohjelma; asiakasohjelmat
+generoidaan IDL:stä Codamalla. Haavoittuvuusilmoitukset tehdään
+tietovaraston tietoturvailmoituslinkin kautta `SECURITY.md`-tiedoston mukaisesti.
+
+Ohjelman on auditoinut
+[Cantina](https://cantina.xyz/portfolio/fe870bb4-d96d-4902-8aec-9dfcfa2d6a79).
+
+## Aiheeseen liittyvää
+
+- [Käteisosuuden valinta](/developers/docs/defi/cash-leg): mikä rahavälineen
+  instrumentti selvitetään omaisuuserää vastaan ja miten se toimii yhdessä mintin
+  hallintamekanismien kanssa
+- [Toimitus maksua vastaan (DvP) delegoinnin avulla](/developers/docs/tokenization/dvp): delegointimalli
+  ilman ohjelmaa
+- [Token ACL](/developers/docs/tokenization/token-acl): miten rajattu mint toimii
+  escrow-tilien kanssa
+- [Selvitys ja lopullisuus](/developers/docs/defi/finality): milloin kauppa
+  on selvitetty

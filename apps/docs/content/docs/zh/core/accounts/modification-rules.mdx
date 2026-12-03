@@ -1,0 +1,108 @@
+---
+title: 修改规则
+sidebarTitle: "修改规则"
+description:
+  运行时强制执行的规则，用于约束对 Solana 账户的 lamports、数据、所有者、可执行标志及借用语义的修改。
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+<Info>
+  **摘要**
+
+  每条指令执行后，运行时都会进行检查：只有所有者可以扣减 lamports 或修改数据；每条指令的数据最多可增长 10 KiB；更改所有者要求数据已零初始化；可执行标志一旦设置便不可撤销。
+</Info>
+
+Solana 运行时会在每条指令执行后，通过
+[`BorrowedInstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L722-L727)
+的各个方法强制执行这些规则。每条规则都会在修改发生时进行检查，只要有任何一项检查失败，交易就会回滚。
+
+## Lamports 规则
+
+| 规则                                                  | 执行方式                                                                                                                                                                                                                          | 错误                         |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| 只有所有者可以扣减 lamports                     | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L785)：当 `lamports < current` 时，检查 `is_owned_by_current_program()`                                                         | `ExternalAccountLamportSpend` |
+| 只读账户的 lamports 不可更改       | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L788-L789)：检查 `is_writable()`                                                                                                   | `ReadonlyLamportChange`       |
+| 任何程序都可以向可写账户增加 lamports | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L789)：仅当新余额小于当前余额时才会进行所有权检查；可写检查仍然适用 | `ReadonlyLamportChange`       |
+| 一条指令前后的 lamports 必须保持平衡           | [`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)：验证 `get_lamports_delta() == 0`                                                                          | `UnbalancedInstruction`       |
+
+## 数据规则
+
+| 规则                                         | 执行方式                                                                                                                                                                                                                          | 错误                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| 只有所有者可以修改数据               | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1013-L1023)：检查 `is_owned_by_current_program()`                                                                          | `ExternalAccountDataModified`        |
+| 只读账户的数据不可修改 | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1015-L1016)：检查 `is_writable()`                                                                                          | `ReadonlyDataModified`               |
+| 只有所有者可以调整数据大小               | [`can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1027-L1037)：当 `new_len != old_len` 时，检查 `is_owned_by_current_program()`                                                | `AccountDataSizeChanged`             |
+| 数据大小上限：10 MiB                        | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L315-L332)：检查 `new_len <= MAX_ACCOUNT_DATA_LEN`                                    | `InvalidRealloc`                     |
+| 每条指令的增长上限：10 KiB           | 在 [`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L626-L629) 中反序列化时：检查 `post_len - pre_len <= MAX_PERMITTED_DATA_INCREASE`                    | `InvalidRealloc`                     |
+| 每笔交易的增长上限：20 MiB           | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L324-L330)：检查累计的 `resize_delta <= MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` | `MaxAccountsDataAllocationsExceeded` |
+
+## 所有者规则
+
+| 规则                                          | 执行方式                                                                                                                                     | 错误               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| 只有当前所有者可以重新分配所有者 | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L753-L755)：检查 `is_owned_by_current_program()` | `ModifiedProgramId` |
+| 账户必须可写                      | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L757-L759)：检查 `is_writable()`                 | `ModifiedProgramId` |
+| 数据必须已零初始化                 | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L761-L763)：检查 `is_zeroed(data)`               | `ModifiedProgramId` |
+
+<Security title="These rules limit writes, not reads">
+  任何程序都可以读取传入的任何账户。如果程序在反序列化账户时不检查其所有者，就可能读取到攻击者用自己的程序在任意地址创建的数据。在信任数据之前，请先检查所有者：
+
+  ```rust title="Native Rust"
+  if config_account.owner != program_id {
+      return Err(ProgramError::IncorrectProgramId);
+  }
+  ```
+
+  在 Anchor 中，`Account<'info, T>` 会同时检查所有者和账户鉴别器（discriminator）。`UncheckedAccount` 和 `AccountInfo` 则两者都不检查。
+</Security>
+
+## 可执行标志规则
+
+| 规则                            | 执行方式                                                                                                                                               | 错误                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| 账户必须满足 rent 豁免条件     | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L961-L967)：检查 `rent.is_exempt(lamports, data_len)` | `ExecutableAccountNotRentExempt` |
+| 只有所有者可以设置该标志 | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L969-L971)：检查 `is_owned_by_current_program()`      | `ExecutableModified`             |
+| 账户必须可写        | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L973-L975)：检查 `is_writable()`                      | `ExecutableModified`             |
+
+## rent 状态转换
+
+账户处于以下三种
+[`RentState`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L19-L30)
+值之一：`Uninitialized`（0 lamports）、`RentPaying`（大于 0 但低于 rent 豁免最低额）以及 `RentExempt`（达到或超过最低额）。
+不被允许的状态转换会产生 `TransactionError::InsufficientFundsForRent`。
+
+运行时通过
+[`transition_allowed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L107-L126)
+强制执行这些规则：
+
+- 任何账户都可以转换为 `Uninitialized`（关闭）或 `RentExempt`。
+- 任何账户都不能从 `Uninitialized` 或
+  `RentExempt` 进入 `RentPaying`。所有新账户都必须满足 rent 豁免条件。
+
+<Security title="Close accounts completely">
+  运行时只会在交易结束后才移除 lamports 为零的账户。在此之前，同一笔交易中后续的指令可以将 lamports 转回该账户，并继续使用其中的旧数据。关闭账户时：
+
+  1. 将所有 lamports 转移到目标账户。
+  2. 将数据长度缩减为零，或将数据清零。
+  3. 将账户的所有者重新分配给 System Program。
+
+  Anchor 的 `close = destination` 约束会完成以上三步。手动关闭账户的程序还应拒绝已被标记为关闭的账户。
+</Security>
+
+## 账户借用规则
+
+在指令执行期间，运行时对账户强制执行单写入者借用语义。程序可以获取对某个账户的一个可变引用，或多个不可变引用，但不能同时拥有两者。如果程序尝试借用已被可变借用的账户（或可变借用已被不可变借用的账户），指令将通过
+[`try_borrow()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L498-L508)
+和
+[`try_borrow_mut()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L512-L520)
+失败并返回 `AccountBorrowFailed`。
+如果指令完成时仍有未归还的借用，运行时会在
+[`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L374-L385)
+中返回 `AccountBorrowOutstanding`。

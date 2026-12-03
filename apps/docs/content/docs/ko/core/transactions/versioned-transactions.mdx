@@ -1,0 +1,215 @@
+---
+title: 버전 트랜잭션
+sidebarTitle: "버전 트랜잭션"
+description:
+  "Solana의 legacy, v0, v1 트랜잭션 형식: 주소 조회 테이블(ALT), 버전 감지, v1 트랜잭션 구성, 리소스 한도를 다룹니다."
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **요약**
+
+  Solana에는 legacy, v0, v1의 세 가지 트랜잭션 형식이 있습니다. **v0**는 주소 조회 테이블(ALT)을 추가하여 1바이트 인덱스로 계정을 참조할 수 있게 합니다. **v1**은 크기 제한을 4,096바이트로 늘리고, 리소스 한도를 메시지 자체로 옮기며, ALT를 제거합니다.
+</Info>
+
+Solana는 **legacy**, **v0**, **v1**의 세 가지 트랜잭션 형식을 지원합니다. 각 형식은 아래에서 동일한 세 가지 관점, 즉 와이어(wire)상의 바이트 배치 방식, 계정을 참조하는 방식, 리소스 한도가 정해지는 위치를 기준으로 설명합니다.
+
+<Warning>
+  **v1 활성화 현황**
+
+  [v1 형식](https://solana.com/upgrades/larger-transaction-sizes)은 메인넷, 데브넷, 테스트넷에서 활성화되어 있습니다. 트랜잭션 읽기 방식이 달라지는 호환성 변경(breaking change)이므로, 옵트인하지 않은 클라이언트는 v1 트랜잭션을 처리할 때 실패합니다. 기존 앱은 [v1 준비하기](#preparing-for-v1)를 확인하세요.
+</Warning>
+
+## 형식 비교
+
+| 항목                 | legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| 최대 트랜잭션 크기  | 1,232바이트                | 1,232바이트                | **4,096바이트**                                                                    |
+| 계정 주소     | 약 32개 (크기 제한)            | 64개 (조회 테이블 사용)      | **64개, 인라인** ([SIMD-0596](https://solana.com/upgrades/v1-account-limit) 적용 시 96개) |
+| 주소 조회 테이블 | 지원 안 함              | 지원                  | **지원 안 함**                                                                  |
+| 리소스 한도       | ComputeBudget 명령어 | ComputeBudget 명령어 | **메시지 config**                                                                 |
+
+바로가기: [Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Legacy 형식
+
+가장 처음 도입된 형식으로, 대부분의 도구에서 여전히 기본값으로 사용됩니다. 버전 접두사가 전혀 없습니다. 트랜잭션의 첫 바이트는 서명 배열 개수를 나타내는 compact-u16이고, 메시지의 첫 바이트는 `num_required_signatures`이며 이 값의 최상위 비트는 항상 설정되지 않습니다.
+
+### Legacy 와이어 레이아웃
+
+| 필드              | 크기                          | 설명                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | 서명 개수                             |
+| `signatures`       | `num_signatures` x 64바이트   | Ed25519 서명                               |
+| `header`           | 3바이트                       | MessageHeader — 첫 바이트의 버전 비트가 설정되지 않음 |
+| `num_account_keys` | compact-u16                   | 계정 키 개수                           |
+| `account_keys`     | `num_account_keys` x 32바이트 | 공개 키(모두 인라인)                          |
+| `recent_blockhash` | 32바이트                      | 수명 지정자                               |
+| `num_instructions` | compact-u16                   | 명령어 개수                           |
+| `instructions`     | 가변                      | 각 명령어가 연속으로 직렬화됨         |
+
+모든 가변 길이 배열 앞에는 compact-u16 길이가 붙습니다. 값이 0–127이면 1바이트, 그보다 크면 2–3바이트입니다. 명령어별 레이아웃과 크기 계산 예시는 [트랜잭션 바이너리 형식](/developers/docs/core/transactions/transaction-structure#transaction-binary-format)을 참고하세요.
+
+### Legacy의 계정
+
+모든 계정은 `account_keys`에 32바이트 전체 공개 키로 기록되며, 명령어는 이 배열의 1바이트 인덱스로 계정을 참조합니다. 트랜잭션에 명시되지 않은 계정은 참조할 방법이 없으며, 이 때문에 legacy 트랜잭션은 1,232바이트를 다 쓰기 전까지 대략 32개 계정으로 제한됩니다.
+
+### Legacy의 리소스 한도
+
+컴퓨트 유닛 한도, 로드된 계정 데이터 크기 한도, 힙 크기, 우선순위 수수료는 모두 트랜잭션에 [ComputeBudget 프로그램 명령어](/developers/docs/core/fees/compute-budget)를 포함하여 요청합니다. 각 명령어는 명령어 한도 1개와 150 컴퓨트 유닛을 소모합니다. 생략해도 안전합니다. 런타임이 기본값인 명령어당 200,000 CU(최대 1.4M), 64 MiB 데이터 크기 한도, 32 KiB 힙, 우선순위 수수료 0을 적용합니다.
+
+## V0 형식
+
+v0는 legacy 메시지에 두 가지를 더한 형식입니다. `0x80` 버전 접두사 바이트와, 명령어 뒤에 덧붙는 `address_table_lookups` 배열입니다. 그 앞부분은 legacy와 바이트 단위로 동일합니다.
+
+### V0 와이어 레이아웃
+
+| 필드                   | 크기                          | 설명                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | 서명 개수                            |
+| `signatures`            | `num_signatures` x 64바이트   | Ed25519 서명                              |
+| `0x80`                  | 1바이트                        | 버전 접두사 바이트 — 메시지의 첫 바이트 |
+| `header`                | 3바이트                       | MessageHeader (legacy와 동일)                  |
+| `num_account_keys`      | compact-u16                   | 정적 계정 키 개수                   |
+| `static_account_keys`   | `num_account_keys` x 32바이트 | 트랜잭션에 그대로 포함되는 키   |
+| `recent_blockhash`      | 32바이트                      | 수명 지정자                              |
+| `num_instructions`      | compact-u16                   | 명령어 개수                          |
+| `instructions`          | 가변                      | legacy와 동일한 형식                           |
+| `address_table_lookups` | compact-u16 + 가변        | ALT 참조 (아래 참고)                      |
+
+각 주소 테이블 조회 항목은 다음으로 구성됩니다.
+
+| 필드              | 크기                     | 설명                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32바이트                 | ALT 계정의 공개 키                |
+| `writable_indexes` | compact-u16 + N x 1바이트 | 쓰기 가능 계정에 해당하는 ALT 내 인덱스  |
+| `readonly_indexes` | compact-u16 + N x 1바이트 | 읽기 전용 계정에 해당하는 ALT 내 인덱스 |
+
+### 주소 조회 테이블
+
+ALT는 최대 256개의 공개 키를 저장하는 온체인 계정입니다. 트랜잭션은 ALT를 참조함으로써 32바이트 공개 키 대신 1바이트 인덱스로 추가 계정을 포함할 수 있으며, 계정당 오버헤드를 크게 줄입니다.
+
+실행이 시작되기 전, 런타임에서 validator는 모든 ALT 참조를 전체 공개 키로 확인(resolve)합니다. 확인된 주소는 정적 계정 키 뒤에 덧붙여 전체 계정 키 목록을 구성합니다. ALT로 확인된 계정도 정적 계정과 같은 순서를 따르며, 쓰기 가능 조회가 읽기 전용 조회보다 먼저 옵니다.
+
+<Note>
+  주소 조회 테이블은 와이어상의 트랜잭션에서 계정을 참조하는 방식에만 영향을 줍니다. 실행 시점에 런타임은 모든 인덱스를 전체 계정 주소로 확인합니다. ALT로 확인된 계정은 쓰기 가능 또는 읽기 전용(서명자가 아님)만 될 수 있으며, 서명자가 될 수 없습니다.
+</Note>
+
+### 주소 조회 테이블 생성 및 사용
+
+이 예제는 조회 테이블을 생성하고 주소를 추가한 다음, 해당 테이블을 사용해 v0 트랜잭션을 컴파일하고 전송합니다.
+
+<VersionedTransactionAlt />
+
+조회 테이블에서 로드할 수 있는 계정은 서명자가 아닌 계정뿐입니다. 수수료 지불자와 모든 필수 서명자는 메시지의 정적 계정 목록에 남아 있어야 합니다. 또한 주소는 추가된 것과 같은 slot에서는 조회할 수 없으므로, 이 예제는 v0 메시지를 컴파일하기 전에 다음 확정된 slot을 기다립니다.
+
+### V0의 리소스 한도
+
+legacy와 동일합니다. ComputeBudget 명령어를 사용하며, 생략했을 때의 기본값도 같습니다.
+
+## V1 형식
+
+v1은 크기 제한을 4,096바이트로 늘리고, 메시지를 **트랜잭션 config** 중심으로 재구성합니다. 리소스 한도가 ComputeBudget 명령어에서 빠져나와 메시지 자체의 고정 위치 필드로 들어갑니다. 덕분에 네트워크는 명령어 목록을 스캔하고 역직렬화하지 않고도, 고정 오프셋 한 번의 읽기만으로 우선순위 수수료에 따라 트랜잭션의 순위를 정할 수 있습니다.
+
+### V1 와이어 레이아웃
+
+| 필드                  | 크기         | 설명                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1바이트       | 버전 접두사 바이트 — 트랜잭션의 첫 바이트                            |
+| `header`               | 3바이트      | MessageHeader (legacy와 동일)                                                     |
+| `config_mask`          | 4바이트      | 어떤 config 값이 존재하는지 표시하는 `u32` 리틀 엔디언 비트마스크                           |
+| `recent_blockhash`     | 32바이트     | 수명 지정자                                                                 |
+| `num_instructions`     | 1바이트       | 고정 너비 개수, 최대 64                                                          |
+| `num_addresses`        | 1바이트       | 고정 너비 개수, 최대 64 (SIMD-0596 적용 시 96)                                      |
+| `addresses`            | N x 32바이트 | 계정 주소(모두 인라인) — 조회 테이블 참조 없음                         |
+| `config_values`        | 0–20바이트   | 설정된 마스크 비트마다 값 하나씩, 비트 순서대로 (아래 참고)                               |
+| `instruction_headers`  | N x 4바이트  | 명령어별: `program_id_index` (u8), `num_accounts` (u8), `data_len` (u16 리틀 엔디언) |
+| `instruction_payloads` | 가변     | 명령어별: 계정 인덱스, 이어서 instruction data                            |
+| `signatures`           | N x 64바이트 | 맨 끝에 위치하며 길이 접두사 없음 — 개수는 헤더에서 결정됨               |
+
+디코더를 작성할 때 legacy 및 v0와 구조적으로 다른 두 가지 점에 유의하세요. 개수는 compact-u16이 아닌 고정 너비 `u8` 필드이며, 명령어는 각 명령어가 연속으로 배치되는 대신 두 구간으로 나뉩니다. 먼저 고정 크기의 헤더가 모두 오고, 그다음 가변 길이 페이로드가 모두 옵니다.
+
+### V1의 계정: 주소 조회 테이블 없음
+
+v1은 의도적으로 ALT 지원을 제거했습니다. 원본 주소 64개는 2,048바이트이고 [SIMD-0596](https://solana.com/upgrades/v1-account-limit) 이후 허용되는 96개 주소는 3,072바이트로, 둘 다 4,096바이트 한도 안에 넉넉히 들어가므로 legacy와 마찬가지로 모든 주소가 인라인으로 들어갑니다. 애플리케이션이 조회 테이블에 의존한다면, v1으로 옮길 때 해당 주소들을 인라인으로 바꿔야 합니다.
+
+### V1의 리소스 한도: 트랜잭션 config
+
+config는 `u32` 비트마스크 뒤에, 비트가 설정된 각 필드의 고정 너비 값이 이어지는 구조입니다.
+
+| 비트 | 필드                           | 너비 | 비고                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | 우선순위 수수료                    | u64   | **총 lamport** — 두 비트를 함께 설정 |
+| 2      | 컴퓨트 유닛 한도              | u32   |                                             |
+| 3      | 로드된 계정 데이터 크기 한도 | u32   |                                             |
+| 4      | 요청 힙 크기             | u32   |                                             |
+
+알 수 없는 비트는 거부됩니다. 메시지에 서명이 되어 있으므로, 인식되지 않는 config 필드를 조용히 무시할 수 없습니다.
+
+<Warning>
+  **우선순위 수수료는 가격이 아니라 총 lamport입니다**
+
+  legacy와 v0에서는 `SetComputeUnitPrice`로 우선순위 수수료를 **컴퓨트 유닛당 micro-lamport**로 설정하고, 여기에 컴퓨트 유닛 한도를 곱합니다. v1에서는 곱셈이나 반올림 없이 **lamport 단위의 절대 총액**입니다. CU당 계산 방식을 그대로 가져오지 마세요. 그 외 총 수수료 공식은 변하지 않습니다: `(signatures × lamports_per_signature) + priority_fee`.
+</Warning>
+
+#### V1에서 ComputeBudget 명령어는 no-op입니다
+
+v1 트랜잭션은 ComputeBudget 명령어를 거부하지 않고, 구성용으로는 **무시**합니다. 이 명령어들은 여전히 성공한 no-op으로 실행되어 150 컴퓨트 유닛과 64개 명령어 한도 중 하나를 소모하지만, 예산에는 아무런 영향을 주지 않습니다. v1 트랜잭션을 구성할 때는 이 명령어를 제거하고, v1 트랜잭션을 읽을 때는 이를 찾는 스캔을 중단하세요. 값은 메시지 config에 있습니다.
+
+#### Config 필드는 명시적으로 설정해야 합니다
+
+전송하는 쪽에서 가장 중요한 동작 변화입니다. legacy 및 v0와 달리, v1 트랜잭션은 컴퓨트 유닛 한도와 로드된 계정 데이터 크기 한도를 명시적으로 설정해야 하며, 그렇지 않으면 트랜잭션이 실패합니다.
+
+| 미설정 필드               | legacy / v0                    | v1          | 생략 시 증상                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| 컴퓨트 유닛 한도        | 명령어당 200k, 최대 1.4M | **0 CU**    | 예산 부족으로 즉시 실패                                |
+| 로드된 계정 데이터 크기 | 64 MiB                         | **0바이트** | 첫 번째 계정을 로드할 때 `MaxLoadedAccountsDataSizeExceeded` 발생 |
+| 우선순위 수수료              | 0                              | 0           | —                                                               |
+| 힙 크기                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+권장 방법은 두 한도를 모두 최대로 설정해 한 번 시뮬레이션한 뒤, 반환된 `unitsConsumed`와 `loadedAccountsDataSize`를 config에 다시 기록하는 것입니다. 이때 데이터 크기는 여유를 두기 위해 다음 32 KiB 페이지 단위로 올림하세요(블록 비용 모델은 32 KiB 페이지 단위로 과금하므로, 다음 페이지 경계 이하의 여유분은 무료입니다).
+
+### v1 트랜잭션 빌드
+
+v1 메시지는 legacy나 v0와 동일한 파이프라인으로 조립됩니다. 차이점은 `setTransactionMessageConfig`입니다. 리소스 한도가 메시지의 속성이므로 명령어 목록에는 프로그램 명령어만 들어갑니다.
+
+<V1TransactionsBuild />
+
+Kit은 config 필드별 setter도 제공하여 하나씩 설정할 수 있습니다: `setTransactionMessagePriorityFeeLamports`, `setTransactionMessageComputeUnitLimit`, `setTransactionMessageLoadedAccountsDataSizeLimit`, `setTransactionMessageHeapSize`.
+
+### 시뮬레이션으로 한도 산정하기
+
+필수 한도 두 가지를 추측하지 말고 직접 측정하세요. 시뮬레이션은 두 한도를 런타임 최댓값으로 높여 실행하므로, 측정 대상인 리소스가 부족해서 실패하는 일이 없습니다. 반환된 수치는 시뮬레이션 1회 실행의 정확한 비용이므로, 사용하기 전에 여유분을 더하세요.
+
+<V1TransactionsEstimate />
+
+## v1 준비하기
+
+v1은 트랜잭션 전송뿐 아니라 **읽기** 방식도 바꿉니다. 옵트인하지 않고 `getTransaction` 또는 `getBlock`을 호출하는 클라이언트는 v1 트랜잭션에서 실패합니다.
+
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction)과 [`getBlock`](/developers/docs/rpc/http/getblock)에 `maxSupportedTransactionVersion: 1`을 전달하세요. 문자열 `"1"`이 아닌 JSON **정수** `1`이어야 합니다. `0`을 전달하면 매개변수를 생략했을 때와 똑같이 v1 트랜잭션에서 실패하므로, v0 롤아웃 때 업데이트한 코드베이스도 값을 바꿔야 합니다.
+- `getTransaction`은 v1 트랜잭션에서 오류 `-32015`로 실패하며, v1 트랜잭션이 하나라도 있으면 같은 오류로 `getBlock` 응답 **전체**가 실패합니다. 부분 결과는 제공되지 않습니다.
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe)는 `block: null`을 내보내고 진행을 멈춥니다. 따라서 이를 빈 블록으로 해석하는 소비자는 첫 v1 slot부터 아무 알림 없이 뒤처지게 됩니다.
+- `getSignaturesForAddress`는 트랜잭션 본문을 확인하지 않으므로, v1 서명도 정상적으로 나열됩니다.
+- 옵트인한 응답에서는 v1 트랜잭션의 메시지에 `transactionConfig` 객체가 포함됩니다(legacy와 v0에는 전혀 없음). ComputeBudget 명령어를 스캔해 우선순위 수수료나 컴퓨트 한도를 구하는 파이프라인은 모든 v1 트랜잭션에 대해 아무 경고 없이 **0**을 보고합니다.
+- 클라이언트 측에서 트랜잭션을 디코딩할 때, 그리고 1,232바이트를 넘는 트랜잭션으로 `sendTransaction`/`simulateTransaction`을 호출할 때는 `encoding: 'base64'`를 사용하세요. base58 인코딩은 여전히 이전 크기로 제한됩니다.
+- 클라이언트 라이브러리는 최신 버전이 필요합니다: `@solana/kit` 8.0 이상, Agave 4.2.x 세대의 Rust crate, 또는 web3.js v3. web3.js v1은 1.99.0부터 v1을 읽을 수 있지만 빌드하거나 전송할 수는 없습니다.
+
+### v1 트랜잭션 읽기
+
+옵트인하려면 JSON 정수 `1`을 사용합니다. 반환된 바이트를 디코딩하면 버전과 config를 얻을 수 있으며, 리소스 한도는 바로 이 config에 있습니다. 명령어 목록에서 ComputeBudget 명령어를 스캔해도 아무것도 찾을 수 없습니다.
+
+<V1TransactionsRead />
+
+클라이언트 라이브러리 지원, 스트리밍(Geyser/gRPC) 버전 감지, 시뮬레이션 동작을 포함한 전체 마이그레이션 가이드는 [트랜잭션 형식 v1 업그레이드 페이지](https://solana.com/upgrades/larger-transaction-sizes)를 참고하세요. TypeScript, Rust, Python, Go로 작성된 실행 가능한 예제는 [solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1)에서 확인할 수 있습니다.

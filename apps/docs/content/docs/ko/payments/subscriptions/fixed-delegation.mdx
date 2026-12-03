@@ -1,0 +1,282 @@
+---
+title: 고정 위임
+sidebarTitle: "고정 위임"
+description: 고정 위임 트랜잭션을 설정하는 방법을 안내하는 가이드입니다.
+---
+
+고정 위임을 사용하면 사용자가 다른 지갑이나 서비스가 정해진 토큰 수량까지
+인출할 수 있도록 승인할 수 있습니다. 전송이 성공할 때마다 남은 허용량이 줄어듭니다.
+만료 없이 사용하려면 `expiryTs = 0`을 사용하세요.
+
+이 가이드는 전체 흐름을 그대로 보여 줍니다. 각 스니펫은 SDK 함수를 직접 사용하므로
+어떤 계정이 파생되는지, 어떤 인스트럭션이 전송되는지, 그리고 어떤 서명자가
+각 단계의 비용을 지불하거나 승인하는지 확인할 수 있습니다.
+
+이 스니펫을 로컬 네트워크에서 실행하려면 먼저
+[로컬 환경을 설정하세요](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
+
+## 설치
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```bash
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+    ```
+  </Tab>
+
+  <Tab title="Rust">
+    ```toml
+    [dependencies]
+    subscriptions = "0.5.0"
+    solana-instruction = "^3"
+    solana-address = { version = "^2", features = ["curve25519"] }
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  `@solana/subscriptions` 0.5.0은 `@solana/kit` 7에 대한 피어 의존성을 선언하므로,
+  설치 명령어에서는 이에 맞는 `@solana/kit`, 플러그인 및 token program 버전을 고정합니다.
+  각각 최신 버전을 설치하면 `@solana/kit` 8이 함께 설치되어 npm에서
+  `ERESOLVE` 오류가 발생합니다.
+</Note>
+
+## 위임 생성하기
+
+설정은 네 단계로 이루어집니다.
+
+1. 사용자 서명자와 subscriptions 플러그인으로 클라이언트를 생성합니다.
+2. 사용자의 token account와 Subscription Authority PDA를 파생합니다.
+3. Subscription Authority가 아직 없다면 초기화합니다.
+4. 고정 위임을 생성하고, 이후 전송에 사용할 PDA를 파생합니다.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+    import {
+      fetchMaybeSubscriptionAuthority,
+      findFixedDelegationPda,
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const delegatee = address('DELEGATEE_WALLET_ADDRESS_HERE');
+    const nonce = 0n;
+    const amount = 1_000_000n;
+    const expiryTs = BigInt(Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30);
+
+    const [userAta] = await findAssociatedTokenPda({
+      mint: tokenMint,
+      owner: userSigner.address,
+      tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    });
+
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    const subscriptionAuthority = await fetchMaybeSubscriptionAuthority(
+      client.rpc,
+      subscriptionAuthorityPda,
+    );
+
+    if (!subscriptionAuthority.exists) {
+      await client.subscriptions.instructions
+        .initSubscriptionAuthority({
+          tokenMint,
+          tokenProgram: TOKEN_PROGRAM_ADDRESS,
+          userAta,
+        })
+        .sendTransaction();
+    }
+
+    await client.subscriptions.instructions
+      .createFixedDelegation({
+        tokenMint,
+        delegatee,
+        nonce,
+        amount,
+        expiryTs,
+      })
+      .sendTransaction();
+
+    const [delegationPda] = await findFixedDelegationPda({
+      subscriptionAuthority: subscriptionAuthorityPda,
+      delegator: userSigner.address,
+      delegatee,
+      nonce,
+    });
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use solana_address::{address, Address};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
+
+    const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
+    let nonce = 0u64;
+    let amount = 1_000_000u64;
+    // Expire 30 days from now. A past expiry fails with FixedDelegationExpiryInPast.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let expiry_ts = now + 60 * 60 * 24 * 30;
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let (delegation_pda, _) = Address::find_program_address(
+        &[
+            b"delegation",
+            subscription_authority.as_ref(),
+            user.as_ref(),
+            delegatee.as_ref(),
+            &nonce.to_le_bytes(),
+        ],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let init_ix = InitSubscriptionAuthorityBuilder::new()
+        .owner(user)
+        .subscription_authority(subscription_authority)
+        .token_mint(token_mint)
+        .user_ata(user_ata)
+        .system_program(SYSTEM_PROGRAM_ID)
+        .token_program(TOKEN_PROGRAM_ID)
+        .instruction();
+
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
+    let create_ix = CreateFixedDelegationBuilder::new()
+        .delegator(user)
+        .subscription_authority(subscription_authority)
+        .delegation_account(delegation_pda)
+        .delegatee(delegatee)
+        .fixed_delegation(CreateFixedDelegationData {
+            nonce,
+            amount,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 위임에서 전송하기
+
+전송은 위임받는 쪽(delegatee)이 서명합니다. SDK에는 동일한 위임 PDA,
+사용자의 token account, 그리고 수신자의 token account가 필요합니다.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
+
+    await client.subscriptions.instructions
+      .transferFixed({
+        delegatee: delegateeSigner,
+        delegator: userSigner.address,
+        delegatorAta: userAta,
+        tokenMint,
+        delegationPda,
+        amount: 100_000n,
+        receiverAta,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::generated::{instructions::TransferFixedBuilder, types::TransferData};
+
+    let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
+
+    let transfer_ix = TransferFixedBuilder::new()
+        .delegation_pda(delegation_pda)
+        .subscription_authority(subscription_authority)
+        .delegator_ata(user_ata)
+        .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .delegatee(delegatee)
+        .event_authority(event_authority)
+        .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 위임 취소하기
+
+위임자는 언제든지 위임을 취소할 수 있습니다. 취소하면 위임 PDA가 닫히고
+rent가 서명자에게 반환됩니다.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    await client.subscriptions.instructions
+      .revokeDelegation({
+        authority: userSigner,
+        delegationAccount: delegationPda,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::generated::instructions::*;
+
+    let revoke_ix = RevokeDelegationBuilder::new()
+        .authority(user)
+        .delegation_account(delegation_pda)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 참고 사항
+
+- 초기화하기 전에 사용자의 token account가 존재해야 합니다.
+- 금액은 기본 단위로 표시됩니다. 소수점 6자리 토큰의 경우 `1_000_000`은 토큰 `1`개를 의미합니다.
+- `initSubscriptionAuthority`는 Subscription Authority 계정이
+  아직 존재하지 않을 때만 실행하세요.
+- `expiryTs`는 엄격한 만료 시점입니다. 이 시점이 지나면 전송이 실패하며 스폰서가
+  rent를 회수할 수 있습니다. 사용 시점에 적용되는 유예 기간은 없습니다.
+- 사용자는 설정 및 취소 트랜잭션에 서명하고, 위임받는 쪽(delegatee)은 전송에 서명합니다.

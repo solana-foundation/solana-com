@@ -1,0 +1,118 @@
+---
+title: إيداع الرموز
+description:
+  إيداع رموز SPL في نسخة escrow من Private Channels على devnet
+---
+
+## نظرة عامة
+
+تنقل تعليمة `Deposit` رموز SPL من associated token account الخاص بالمستخدم إلى associated token account الخاص بحساب escrow. بعد الإيداع، تصبح الرموز متاحة للتحويلات خارج السلسلة عبر البوابة. وتتيح المعلمة الاختيارية `recipient` للمودِع إضافة رصيد إلى قناة مستخدم آخر.
+
+## المتطلبات الأساسية
+
+- إكمال التثبيت وتوليد العميل
+- محفظة devnet تحتوي على SOL (لرسوم المعاملات) ورمز SPL الذي تريد إيداعه
+- نسخة Private Channels نشطة مع إدراج mint الخاص بك في قائمة السماح
+
+## الشيفرة البرمجية
+
+<Note>
+  يجب أن يكون `payerSigner` من النوع `TransactionSendingSigner`، مثل موقّع المحفظة من `@solana/kit-plugin-wallet`. عند استخدام `KeyPairSigner` العادي، يُطلق `assertIsTransactionMessageWithSingleSendingSigner` الخطأ `No
+  TransactionSendingSigner was identified` ولا يُرسَل شيء. أما في نصوص keypair البرمجية، فاستبدل الاستدعاءين الأخيرين بـ `signTransactionMessageWithSigners` مع `sendAndConfirmTransactionFactory`، أو استخدم `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## التحقق
+
+بعد تأكيد معاملتك على devnet، يرصد المفهرس (indexer) حدث الإيداع عبر Yellowstone gRPC، ويسكّ المشغّل (operator) الرصيد المكافئ على القناة. يُطبَّق تأخير أمان للنهائية قبل إضافة الرصيد، لذا **توقّع نحو 15 ثانية** قبل أن يصبح رصيد القناة متاحًا.
+
+استعلم عن رصيدك عبر البوابة (وليس عبر devnet RPC) للتأكد:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+يؤكد الرصيد الأكبر من الصفر أنه تمت فهرسة الإيداع وإضافته إلى الرصيد. وإذا ظل الرصيد صفرًا بعد 30 ثانية، فتحقق من أن `indexer-solana` و`operator-solana` قيد التشغيل (`make docker-devnet-logs`).
+
+## الخطوات التالية
+
+**[إرسال تحويل](/developers/docs/tools/private-channels/quickstart/transfer)** - أرسل أول تحويل لك خارج السلسلة

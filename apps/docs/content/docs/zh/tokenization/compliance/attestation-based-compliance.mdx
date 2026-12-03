@@ -1,0 +1,126 @@
+---
+title: 基于证明的合规
+sidebarTitle: "基于证明的合规"
+description:
+  在不将个人数据上链的前提下,证明已完成 KYC、制裁或旅行规则检查,并将该证明接入代币的门控。
+type: conceptual
+prerequisites:
+  - /developers/docs/tokenization/design/choosing-controls
+related:
+  - /developers/docs/tools/attestations
+  - /developers/docs/tools/attestations/overview
+  - /developers/docs/tokenization/token-acl
+  - /developers/docs/tokenization/compliance/privacy-and-transfer-controls
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+"og:title": Privacy-Preserving KYC and Sanctions Compliance on Solana
+"twitter:title": Privacy-Preserving KYC and Sanctions Compliance on Solana
+---
+
+<Info>
+KYC、制裁和旅行规则检查仍像现在一样在链下运行。只将检查的*结果*以证明的形式发布到链上,并且只断言一个范围狭窄的结论:“该地址已通过制裁筛查,有效期至某日期。”代币的门控会读取该证明,而结论背后的证据则保留在您自己的系统或您的服务提供商的系统中。
+</Info>
+
+## 个人数据与公共账本
+
+受门控的代币需要一个链上的答案来回答“该地址是否可以持有此代币?”。得出这一答案所需的输入(身份证件、筛查命中记录以及受益所有权记录)属于个人数据,数据保护义务可能不允许将其放在公共账本上。
+
+证明将检查与其证据分离开来。检查仍在原来的地方运行,即您的合规部门或供应商内部。上链的只是一份签名声明,说明检查已经执行以及得出了什么结论。
+
+<Warning>
+证明数据存储在链上,是公开且永久的。只有当您选择仅证明一个范围狭窄的结论时,这种模式才能保护个人数据。如果把姓名、证件号码、出生日期、居住地址或原始筛查数据放入证明中,就会将其永久公开。请只证明布尔值和粗粒度的类别,切勿包含输入数据。
+</Warning>
+
+## 三类对象
+
+[Solana Attestations](/developers/docs/tools/attestations) 由三类链上对象构成。以下是它们在一次签发过程中与各方归属的对应关系:
+
+| 对象          | 含义                                                        | 实际由谁持有                                                                                    |
+| --------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **凭证(Credential)**  | 一个证明机构,附带一份授权签名者列表       | 为检查背书的机构:您本身或您的 KYC 提供商                                       |
+| **模式(Schema)**      | 有效证明必须遵循的结构和字段类型 | 归属于一个凭证:由其证明机构创建模式,且只有该凭证的签名者才能依据它出具证明 |
+| **证明(Attestation)** | 针对某个主体、符合某一模式的已签名声明            | 由凭证的授权签名者创建,每个地址每项声明对应一份                               |
+
+证明带有过期时间戳和唯一的 nonce,还可以选择以代币化形式签发,存放在接收者的 token account 中。有关具体机制,请参阅[凭证](/developers/docs/tools/attestations/credentials)、[模式](/developers/docs/tools/attestations/schemas)和[证明](/developers/docs/tools/attestations/attestations)。
+
+### 谁来签名
+
+凭证的授权签名者列表属于合规决策。一个模式只属于创建它时所用的那个凭证,而证明必须使用拥有其模式的凭证:来自其他凭证的签名者无法依据该模式出具证明(程序会以 `InvalidCredential` 拒绝)。常见的三种安排如下:
+
+- **由您自己出具证明。** 由您的合规部门持有凭证并签名,您断言的是自己的结论。
+- **由您的提供商按您的格式出具证明。** 您持有凭证及其模式,并将您的 KYC 或筛查供应商的签名密钥添加到该凭证的授权签名者中。所有证明都使用同一种格式,合作结束时您可以移除该供应商的密钥。
+- **由您的提供商以其自有凭证出具证明。** 由您的供应商持有凭证和自己的模式并签名。您依赖的是对方的声明和对方的格式。
+
+一个代币可以同时存在多个凭证,例如制裁证明方和合格投资者证明方,各自拥有自己的模式。
+
+## 设计模式
+
+模式的设计决定了这种做法会暴露多少信息。请让每个字段都只包含能够支撑门控决策的最小信息。
+
+合理的字段包括:
+
+- 布尔值:筛查通过、合格投资者身份已确认、满足资格要求。
+- 粗粒度的司法管辖区代码,适用于规则因司法管辖区而异的情形。
+- 等级或类别,适用于持仓上限因投资者类别而异的情形。
+- 有效期窗口,这已经由过期时间戳提供。
+- 指向您自己案件档案的不透明引用,仅在您的系统内部有意义,无法从链上数据推导出来。
+
+应排除的字段:任何能识别个人身份的信息、任何描述证据的信息,以及任何精确到组合后可重新识别某人的信息。出生日期加上邮政编码就可能识别出一个人,即使这两个字段都不是姓名。
+
+从一开始就为模式做好版本管理。规则会变化,如果一个模式无法在不使所有现有证明失效的情况下被取代,就不得不进行迁移。
+
+## 将证明接入门控
+
+这项声明可以在两个位置强制执行,二者成本不同。
+
+|                   | 驱动允许列表                                                                                          | 在转账钩子中检查                                                                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 工作方式      | 由一个服务将已获证明的地址添加到允许列表,持有者据此解冻                                  | [转账钩子](/developers/docs/tokens/extensions/transfer-hook)在转账时读取证明账户,如果证明缺失、已过期或已撤销,则拒绝该转账 |
+| 每笔转账的成本 | 无;检查在任何转账之前完成                                                                  | 每笔转账都要消耗计算资源,另外发送方还必须提供额外的账户                                                                                                           |
+| 撤销        | 移除该地址可阻止新的解冻,但**不会冻结已经解冻的账户**;需要显式冻结 | 在下一笔转账时生效,该转账会失败                                                                                                                                  |
+| 运维        | 需要持续运行并监控的链下服务,且从证明出具到列表更新之间存在延迟    | 需要审计和维护的钩子程序                                                                                                                                        |
+| 适用场景           | 关于持有者的资格声明                                                                          | 需要在转账时确认当前声明的规则                                                                                                                                |
+
+有关允许列表的机制,请参阅[对持有者设置门控](/developers/docs/tokenization/tutorials/issuing/gate-the-holders)。
+
+```mermaid
+flowchart LR
+  accTitle: From a credential to an enforced claim
+  accDescr: An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time.
+  C["Credential<br/>Authority with authorized signers<br/>You, or your KYC provider"] -->|an authorized signer creates| A["Attestation<br/>Signed claim about a subject<br/>One per address per claim"]
+  A -->|conforms to| S["Schema<br/>Structure and field types<br/>Belongs to one credential"]
+  A --> W1["Drive the allowlist<br/>A service adds attested addresses<br/>Removal stops new thaws only"]
+  A --> W2["Check inside a transfer hook<br/>Reads the attestation at transfer time<br/>Rejects if missing, expired, or revoked"]
+  class A focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="8c178ccdf59d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/8c178ccdf59d-light.svg" alt="From a credential to an enforced claim. An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/8c178ccdf59d.svg" alt="From a credential to an enforced claim. An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/8c178ccdf59d-sm-light.svg" alt="From a credential to an enforced claim. An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/8c178ccdf59d-sm.svg" alt="From a credential to an enforced claim. An authorized signer of a credential creates an attestation that conforms to a schema. The attestation is enforced either by a service that adds attested addresses to the allowlist, or by a transfer hook that reads it at transfer time." />
+</div>
+
+## 生命周期
+
+证明记录的是某一时间点的检查结果。请在上线前确定以下事项:
+
+- **有效期。** 设置与您的重新筛查周期相匹配的过期时间。
+- **重新证明。** 由谁重新执行检查、按什么周期执行,持有者是否需要做任何操作?与其等到转账时才发现证明已失效,不如优先采用无需持有者操作即可完成的续期方式。
+- **撤销。** 为现有持有者命中制裁名单的情况做好预案;关于每种模式如何处理该情况,请参阅[将证明接入门控](#wiring-an-attestation-to-the-gate)。
+- **证明失效但仍持有余额的持有者。** 他们仍然持有该资产。证明失效本身不会改变账户的状态;可选的做法包括冻结、仅允许为赎回而转账,或设置宽限期。
+
+## 局限
+
+- **它并不证明检查做得好。** 证明只是对一项声明的签名,其价值取决于签名者的信誉。
+- **它不承载旅行规则数据。** 在适用旅行规则的地方,发起人和受益人的信息在机构之间传递,且各监管制度可能有所不同。这些属于个人数据,应保留在链下,通过您现有的渠道传递。证明能做的是断言交易对手是与您达成旅行规则安排的机构。
+- **它不会隐藏谁持有该代币。** 地址、余额以及某个地址带有证明这一事实都是公开的。如果持有者之间的关系需要保密,请参阅[隐私与转账控制](/developers/docs/tokenization/compliance/privacy-and-transfer-controls)。
+- **它不能跨链或跨机构解析身份。** 证明针对的是地址,而不是个人。由同一提供商证明的两个地址不会因证明本身而相互关联,但签发模式仍可能支持推断,而在两者中重复使用的案件档案引用则会直接将它们关联起来。
+
+## 相关内容
+
+- [对持有者设置门控](/developers/docs/tokenization/tutorials/issuing/gate-the-holders):端到端的允许列表
+- [Token ACL](/developers/docs/tokenization/token-acl):允许列表路径据以解冻的门控
+- [Attestations](/developers/docs/tools/attestations):程序参考

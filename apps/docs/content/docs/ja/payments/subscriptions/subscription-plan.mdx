@@ -1,0 +1,537 @@
+---
+title: サブスクリプションプラン
+sidebarTitle: "サブスクリプションプラン"
+description: サブスクリプションプランのトランザクションを設定するためのガイドです。
+---
+
+サブスクリプションプランを使うと、マーチャントはユーザーが承諾できる課金条件を公開できます。ユーザーがサブスクライブすると、マーチャントまたは承認済みの puller が、課金期間ごとにプラン金額を上限として回収できます。
+
+このガイドでは、一連のフロー全体をビルディングブロックとして紹介します。マーチャントがプランを作成し、サブスクライバーがそれを承諾し、マーチャントまたは puller が、その結果作成されたサブスクリプション PDA から支払いを回収します。
+
+これらのスニペットをローカルネットワークで実行するには、まず[ローカル環境をセットアップ](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment)してください。
+
+## インストール
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```bash
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+    ```
+  </Tab>
+
+  <Tab title="Rust">
+    ```toml
+    [dependencies]
+    subscriptions = "0.5.0"
+    solana-instruction = "^3"
+    solana-address = { version = "^2", features = ["curve25519"] }
+    ```
+  </Tab>
+</Tabs>
+
+## プランの作成
+
+プランの所有者はマーチャントです。プラン PDA は、マーチャントのアドレスと `planId` から導出されます。
+
+スポンサーは、オプションの `payer` を渡すことでプランの rent を負担できます。その場合でも、プランの所有者はマーチャントのままです。プランを削除すると返金されるのは payer ではなく所有者であるため、スポンサーシップの制御はオフチェーンで行ってください。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import { findPlanPda, subscriptionsProgram } from '@solana/subscriptions';
+
+    const merchantClient = createClient()
+      .use(signer(merchantSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const planId = 1n;
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const amount = 5_000_000n;
+    const periodHours = 720n;
+    const metadataUri = 'https://example.com/plan.json';
+    const destinations = [merchantSigner.address];
+    const pullers = [address('PULLER_WALLET_ADDRESS_HERE')];
+
+    await merchantClient.subscriptions.instructions
+      .createPlan({
+        planId,
+        mint: tokenMint,
+        amount,
+        periodHours,
+        endTs: 0n,
+        destinations,
+        pullers,
+        metadataUri,
+      })
+      .sendTransaction();
+
+    const [planPda] = await findPlanPda({
+      owner: merchantSigner.address,
+      planId,
+    });
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let merchant: Address = address!("MERCHANT_WALLET_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let merchant_token_account: Address = address!("MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let puller: Address = address!("PULLER_WALLET_ADDRESS_HERE");
+    let plan_id = 1u64;
+    let amount = 5_000_000u64;
+    let period_hours = 720u64;
+
+    let (plan_pda, _) = Address::find_program_address(
+        &[b"plan", merchant.as_ref(), &plan_id.to_le_bytes()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let mut metadata_uri = [0u8; 128];
+    let metadata_bytes = b"https://example.com/plan.json";
+    metadata_uri[..metadata_bytes.len()].copy_from_slice(metadata_bytes);
+
+    let mut destinations = [Address::default(); 4];
+    destinations[0] = merchant;
+
+    let mut pullers = [Address::default(); 4];
+    pullers[0] = puller;
+
+    let create_plan_ix = CreatePlanBuilder::new()
+        .merchant(merchant)
+        .plan_pda(plan_pda)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .plan_data(PlanData {
+            plan_id,
+            mint: token_mint,
+            terms: PlanTerms { amount, period_hours, created_at: 0 },
+            end_ts: 0,
+            destinations,
+            pullers,
+            metadata_uri,
+        })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## プランの更新
+
+マーチャントは、作成後に変更可能なプランのフィールドを更新できます。既存のサブスクライバーは承諾済みの条件を維持し、新規のサブスクライバーは現在のプラン条件を承諾します。
+
+いくつかのルールがあります。
+
+- 有限の `endTs` は短縮のみ可能で、延長やクリアはできません(`PlanEndTsCannotExtend`)。
+- `Sunset` プランでは、侵害された puller を無効化するために puller を削除できます(新しいセットは現在のセットのサブセットである必要があります)。ステータス、`endTs`、メタデータは固定されたままです。
+- `endTs` が変更されない限り、プランの最終課金期間中でも編集できます。
+- この instruction には、署名時に確認したプランの状態(`expectedCreatedAt`、`expectedEndTs`、`expectedPullers`、`expectedMetadataUri`)が含まれます。現在のプランがこれと一致しない場合、更新は拒否されます(`StalePlanApproval`)。そのため、古い署名済み更新によって、削除された puller が復活したり、後からの編集が元に戻されたりすることはありません。プラグインクライアントの `updatePlan` は最新の状態を自動的に取得します。手動で構築する場合は、プランを取得して各フィールドを自分で渡してください。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { PlanStatus } from '@solana/subscriptions';
+
+    const updatedMetadataUri = 'https://example.com/updated-plan.json';
+    const updatedPullers = [address('NEW_PULLER_WALLET_ADDRESS_HERE')];
+
+    await merchantClient.subscriptions.instructions
+      .updatePlan({
+        owner: merchantSigner,
+        planPda,
+        status: PlanStatus.Active,
+        endTs: 0n,
+        pullers: updatedPullers,
+        metadataUri: updatedMetadataUri,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    let new_puller: Address = address!("NEW_PULLER_WALLET_ADDRESS_HERE");
+    let mut updated_pullers = [Address::default(); 4];
+    updated_pullers[0] = new_puller;
+
+    let mut updated_metadata_uri = [0u8; 128];
+    let updated_metadata_bytes = b"https://example.com/updated-plan.json";
+    updated_metadata_uri[..updated_metadata_bytes.len()].copy_from_slice(updated_metadata_bytes);
+
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
+
+    // Fetch and decode the live plan account before building UpdatePlanData.
+    let fetched_plan: Plan = fetched_plan;
+
+    let update_plan_ix = UpdatePlanBuilder::new()
+        .owner(merchant)
+        .plan_pda(plan_pda)
+        .event_authority(event_authority)
+        .update_plan_data(UpdatePlanData {
+            status: PlanStatus::Active as u8,
+            end_ts: 0,
+            pullers: updated_pullers,
+            metadata_uri: updated_metadata_uri,
+            expected_created_at: fetched_plan.data.terms.created_at,
+            expected_end_ts: fetched_plan.data.end_ts,
+            expected_pullers: fetched_plan.data.pullers,
+            expected_metadata_uri: fetched_plan.data.metadata_uri,
+        })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## サブスクライブ
+
+サブスクライバーは現在のプラン条件を承諾します。サブスクリプション PDA は、プラン PDA とサブスクライバーのアドレスから導出されます。
+
+権限の初期化とサブスクライブを1つのトランザクションにまとめるには、センチネル値 `UNKNOWN_INIT_ID`(TypeScript SDK からエクスポートされます)を `expectedSubscriptionAuthorityInitId` として渡します。プログラムは、現在の slot で作成された権限のみを受け付けるため、このセンチネル値は新規登録に有効です。それ以前の slot で権限が作成された既存ユーザーは、実際の `initId` を渡す必要があります(プラグインクライアントが自動で取得します)。渡さない場合、呼び出しは `StaleSubscriptionAuthority` で失敗します。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+    import {
+      fetchMaybeSubscriptionAuthority,
+      findSubscriptionAuthorityPda,
+      findSubscriptionDelegationPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const subscriberClient = createClient()
+      .use(signer(subscriberSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const [subscriberAta] = await findAssociatedTokenPda({
+      mint: tokenMint,
+      owner: subscriberSigner.address,
+      tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    });
+
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: subscriberSigner.address,
+      tokenMint,
+    });
+
+    const subscriptionAuthority = await fetchMaybeSubscriptionAuthority(
+      subscriberClient.rpc,
+      subscriptionAuthorityPda,
+    );
+
+    if (!subscriptionAuthority.exists) {
+      await subscriberClient.subscriptions.instructions
+        .initSubscriptionAuthority({
+          tokenMint,
+          tokenProgram: TOKEN_PROGRAM_ADDRESS,
+          userAta: subscriberAta,
+        })
+        .sendTransaction();
+    }
+
+    await subscriberClient.subscriptions.instructions
+      .subscribe({
+        merchant: merchantSigner.address,
+        planId,
+        tokenMint,
+      })
+      .sendTransaction();
+
+    const [subscriptionPda] = await findSubscriptionDelegationPda({
+      planPda,
+      subscriber: subscriberSigner.address,
+    });
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::{
+        accounts::{Plan, SubscriptionAuthority},
+        generated::{instructions::*, types::*},
+    };
+
+    const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
+
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
+
+    let subscriber: Address = address!("SUBSCRIBER_WALLET_ADDRESS_HERE");
+    let subscriber_ata: Address = address!("SUBSCRIBER_TOKEN_ACCOUNT_ADDRESS_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", subscriber.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let (subscription_pda, _) = Address::find_program_address(
+        &[b"subscription", plan_pda.as_ref(), subscriber.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let (_, plan_bump) = Address::find_program_address(
+        &[b"plan", merchant.as_ref(), &plan_id.to_le_bytes()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let init_ix = InitSubscriptionAuthorityBuilder::new()
+        .owner(subscriber)
+        .subscription_authority(subscription_authority)
+        .token_mint(token_mint)
+        .user_ata(subscriber_ata)
+        .system_program(SYSTEM_PROGRAM_ID)
+        .token_program(TOKEN_PROGRAM_ID)
+        .instruction();
+
+    // Fetch and decode the plan account before building SubscribeData.
+    let fetched_plan: Plan = fetched_plan;
+
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
+    let subscribe_ix = SubscribeBuilder::new()
+        .subscriber(subscriber)
+        .merchant(merchant)
+        .plan_pda(plan_pda)
+        .subscription_pda(subscription_pda)
+        .subscription_authority_pda(subscription_authority)
+        .event_authority(event_authority)
+        .subscribe_data(SubscribeData {
+            plan_id,
+            plan_bump,
+            expected_mint: fetched_plan.data.mint,
+            expected_amount: fetched_plan.data.terms.amount,
+            expected_period_hours: fetched_plan.data.terms.period_hours,
+            expected_created_at: fetched_plan.data.terms.created_at,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 支払いの回収
+
+回収の署名は、マーチャントまたはホワイトリストに登録された puller が行います。プランで宛先の許可リストを使用している場合、受取側の token account の所有者が `destinations` に登録されている必要があります。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    const receiverAta = address('MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE');
+
+    await merchantClient.subscriptions.instructions
+      .transferSubscription({
+        caller: merchantOrPullerSigner,
+        delegator: subscriberSigner.address,
+        tokenMint,
+        subscriptionPda,
+        planPda,
+        amount: 200_000n,
+        receiverAta,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::generated::{instructions::TransferSubscriptionBuilder, types::TransferData};
+
+    let merchant_or_puller: Address = merchant;
+    let receiver_ata: Address = merchant_token_account;
+
+    let collect_ix = TransferSubscriptionBuilder::new()
+        .subscription_pda(subscription_pda)
+        .plan_pda(plan_pda)
+        .subscription_authority(subscription_authority)
+        .delegator_ata(subscriber_ata)
+        .receiver_ata(receiver_ata)
+        .caller(merchant_or_puller)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .event_authority(event_authority)
+        .transfer_data(TransferData { amount: 200_000, delegator: subscriber, mint: token_mint })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## キャンセルと取り消し
+
+キャンセルすると、サブスクリプションは終了予定としてマークされます。取り消しでは、キャンセルの有効期限が経過した後にサブスクリプション PDA がクローズされます。どちらのトランザクションもサブスクライバーが署名します。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    await subscriberClient.subscriptions.instructions
+      .cancelSubscription({
+        subscriber: subscriberSigner,
+        planPda,
+        subscriptionPda,
+      })
+      .sendTransaction();
+
+    // Run this after the cancelled subscription's expiresAtTs has elapsed.
+    await subscriberClient.subscriptions.instructions
+      .revokeSubscription({
+        authority: subscriberSigner,
+        planPda,
+        subscriptionPda,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_instruction::AccountMeta;
+    use subscriptions::generated::instructions::*;
+
+    let cancel_ix = CancelSubscriptionBuilder::new()
+        .subscriber(subscriber)
+        .plan_pda(plan_pda)
+        .subscription_pda(subscription_pda)
+        .event_authority(event_authority)
+        .instruction();
+
+    // Send this after the cancelled subscription's expires_at_ts has elapsed.
+    let revoke_ix = RevokeDelegationBuilder::new()
+        .authority(subscriber)
+        .delegation_account(subscription_pda)
+        .add_remaining_account(AccountMeta::new_readonly(plan_pda, false))
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 即時キャンセル
+
+サブスクライバーと現在のプラン所有者の両方が署名すると、`cancelSubscriptionNow` により、課金期間の終了時ではなくキャンセル時点でサブスクリプションが失効します。保留中の猶予期間付きキャンセルを短縮することもできます。この承認は署名時に確認した期間の開始時刻に紐づいており、それ以降にサブスクリプションが変更された場合、トランザクションは拒否されます(`StaleSubscriptionApproval`)。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { fetchSubscriptionDelegation } from '@solana/subscriptions';
+
+    const subscription = await fetchSubscriptionDelegation(
+      subscriberClient.rpc,
+      subscriptionPda,
+    );
+
+    await subscriberClient.subscriptions.instructions
+      .cancelSubscriptionNow({
+        subscriber: subscriberSigner,
+        merchant: merchantSigner,
+        planPda,
+        expectedCurrentPeriodStartTs: subscription.data.currentPeriodStartTs,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::{accounts::SubscriptionDelegation, generated::{instructions::*, types::*}};
+
+    // Fetch and decode the subscription account before building the data.
+    let fetched_subscription: SubscriptionDelegation = fetched_subscription;
+
+    let cancel_now_ix = CancelSubscriptionNowBuilder::new()
+        .subscriber(subscriber)
+        .merchant(merchant)
+        .plan_pda(plan_pda)
+        .subscription_pda(subscription_pda)
+        .event_authority(event_authority)
+        .cancel_subscription_now_data(CancelSubscriptionNowData {
+            expected_current_period_start_ts: fetched_subscription.current_period_start_ts,
+        })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## サブスクリプションの再開
+
+キャンセルされたサブスクリプションは、取り消される前であれば再有効化できます。取り消されるとサブスクリプションアカウントはクローズされ、サブスクライバーは再度[サブスクライブ](#subscribe)する必要があります。再開には、プランの mint に対するサブスクライバーの `SubscriptionAuthority` が必要です。プログラムはこれを検証(所有者、mint、`init_id`)し、古い場合や再初期化されている場合は拒否します。
+
+この instruction には、署名時にサブスクライバーが確認した有効期限(`expectedExpiresAtTs`)が含まれます。一致しない場合は拒否されます(`StaleSubscriptionApproval`)。そのため、古い署名済みの再開リクエストによって、サブスクライバーが承認していない後続のキャンセルが取り消されることはありません。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { fetchSubscriptionDelegation } from '@solana/subscriptions';
+
+    const subscription = await fetchSubscriptionDelegation(
+      subscriberClient.rpc,
+      subscriptionPda,
+    );
+
+    await subscriberClient.subscriptions.instructions
+      .resumeSubscription({
+        subscriber: subscriberSigner,
+        planPda,
+        tokenMint,
+        expectedExpiresAtTs: subscription.data.expiresAtTs,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::generated::instructions::*;
+
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
+
+    let resume_ix = ResumeSubscriptionBuilder::new()
+        .subscriber(subscriber)
+        .plan_pda(plan_pda)
+        .subscription_pda(subscription_pda)
+        .subscription_authority(subscription_authority)
+        .event_authority(event_authority)
+        .resume_data(ResumeData {
+            expected_expires_at_ts: fetched_subscription.expires_at_ts,
+        })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 注意事項
+
+- `amount` は基本単位で指定します。小数点以下6桁のトークンの場合、`5_000_000` は `5` トークンを意味します。
+- TypeScript SDK では、`subscribe` 時にプラン条件を省略すると、最新のプラン条件が取得されます。
+- Rust の `SubscribeBuilder` には、想定されるプラン条件が必要です。まずプランアカウントを取得してデコードし、そのフィールドを `SubscribeData` 経由で渡してください。
+- 支払いを回収できるのは、マーチャントまたは `pullers` に登録されたウォレットのみです。
+- セットアップ、キャンセル、取り消しのトランザクションにはサブスクライバーが署名します。回収トランザクションには、マーチャントまたは承認済みの puller が署名します。

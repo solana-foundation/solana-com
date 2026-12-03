@@ -1,0 +1,763 @@
+---
+title: Scaled UI Amount 統合ガイド
+sidebarTitle: "Scaled UI Amount 統合ガイド"
+description:
+  アプリケーションで Scaled UI Amount 拡張機能を使用するトークンを統合する方法を学びます。
+---
+
+## 背景
+
+Scaled UI Amount 拡張機能を使用すると、トークン発行者は、ユーザーのトークン残高の UI 金額を計算する際に使用する乗数を指定できます。これにより、発行者はリベーストークンを作成したり、株式分割のような仕組みを実現したりできます。この拡張機能は、利息付きトークン拡張機能と同様に、純粋に表示上の UI 金額を提供します。そのため、優れたユーザー体験を提供するには、チーム側で追加の対応が必要です。内部の計算や転送は、すべてプログラム内の raw amount(生の金額)で行われます。
+
+### リソース:
+
+- [開発者向けドキュメント](https://www.solana-program.com/docs/token-2022/extensions#scaled-ui-amount)
+- [拡張機能の Rust コード](https://github.com/solana-program/token-2022/tree/program%40v11.1.0/program/src/extension/scaled_ui_amount)
+- [Amount から UI Amount への変換の Rust コード](https://github.com/solana-program/token-2022/blob/program%40v11.1.0/program/src/processor.rs#L1547-L1571)
+
+## 要点まとめ
+
+- エンドユーザーには、トークン価格、トークン残高、トークン数量のいずれも、可能な限り UIAmount(raw amount \* 乗数)で操作してもらってください
+- dApp とサービスプロバイダーは、すべての計算に raw amount とスケーリングされていない価格を使用し、ユーザーに表示する直前の段階で変換してください
+- 統合を容易にするため、過去の価格フィードは、スケーリング後とスケーリングなしの両方の金額で提供する必要があります
+- 正確な過去データを得るには、過去の乗数の値にアクセスできる必要があります
+
+## 用語の定義
+
+- Multiplier: UI Amount の計算に使用される、更新可能な固定の乗数
+- UIAmount:乗数 \* raw amount(スケーリング後の金額とも呼ばれます)
+- Raw Amount:金額(スケーリングなしの金額とも呼ばれます)
+
+## 現在の残高
+
+### 表示用の現在の金額
+
+- Scaled UI Amount 拡張機能を使用するトークンの金額をエンドユーザーに表示する場合は、次のいずれかを使用してください:
+  - UIAmount/UIAmountString(**_推奨_**)
+  - raw amount \* 乗数 を手動で計算した値
+  - この値は、トークンの小数桁数に合わせて切り捨てることをおすすめします。
+    - 例: yUSD の小数桁数が 6 で、ユーザーの UIAmount が 1.123456789 の場合は、“1.123456” と表示します
+
+### このデータの取得方法:
+
+- ユーザーのリアルタイムの残高については、getTokenAccountBalance または getAccountInfo を呼び出すことで、上記の金額の最新情報を取得できます
+- 任意の金額に対する UI Amount が必要な場合は、[`amountToUiAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L287-L333) 関数を呼び出すか、amountToUiAmount を使ってトランザクションをシミュレートすることで計算できます。同じ関数が `@solana-program/token-2022`(Kit RPC を受け取ります)と `@solana/spl-token`(従来の web3.js の `Connection` を受け取ります)からエクスポートされています。
+  - 注意: amountToUiAmount にはトランザクションのシミュレーションが必要なため、残高のある有効な手数料支払者も必要になります。このため、残高を取得する標準的な方法として使用すべきではありません。
+
+#### RPC 呼び出し
+
+このページの例では、devnet の token account(`2uuv…`)とそのミント(`BZCd…`)を照会しています。サンプル出力はこのページの執筆時に取得したものであるため、実際に得られる金額、乗数、slot は異なります。
+
+- `getTokenAccountBalance`
+  - token account の残高とミント情報を返します
+
+<CodeGroup>
+
+```txt curl-getTokenAccountBalance.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getTokenAccountBalance", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381130751
+    },
+    "value": {
+      "amount": "10000000",
+      "decimals": 6,
+      "uiAmount": 20.0,
+      "uiAmountString": "20"
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+let tokenAddress = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+
+let tokenBalance = await rpc.getTokenAccountBalance(tokenAddress).send();
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711 },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+</CodeGroup>
+
+- `getAccountInfo`
+  - アカウント情報とミント情報を返します
+
+<CodeGroup>
+
+```console curl-getAccountInfo.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk", {"encoding": "jsonParsed"}]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381131001
+    },
+    "value": {
+      "data": {
+        "parsed": {
+          "info": {
+            "extensions": [
+              {
+                "extension": "immutableOwner"
+              },
+              {
+                "extension": "pausableAccount"
+              }
+            ],
+            "isNative": false,
+            "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+            "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+            "state": "initialized",
+            "tokenAmount": {
+              "amount": "10000000",
+              "decimals": 6,
+              "uiAmount": 20.0,
+              "uiAmountString": "20"
+            }
+          },
+          "type": "account"
+        },
+        "program": "spl-token-2022",
+        "space": 174
+      },
+      "executable": false,
+      "lamports": 2101920,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "rentEpoch": 18446744073709551615,
+      "space": 174
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log("Account Info:", JSON.stringify(accountInfo, null, 2));
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": 511356960
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": 174
+    },
+    "executable": false,
+    "lamports": 2101920,
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": 18446744073709552000,
+    "space": 174
+  }
+} */
+```
+
+</CodeGroup>
+
+### 現在の金額の更新
+
+発行者はいつでも乗数を更新できるため、アカウント残高を最新の状態に保つために、定期的なポーリングを検討することをおすすめします。発行者が乗数を 1 日に複数回更新する可能性は低いです。将来の日付に乗数が設定されている場合は、その更新時刻に合わせて自動的にポーリングできます
+
+## トランザクションでのトークン金額(転送・スワップなど)
+
+- ユーザーが入力する金額は、スケーリング後の「UIAmount」として解釈されるようにしてください。これを処理するアプリは、トランザクション用に raw のトークン金額へ変換する必要があります。
+  - 丸めの問題が発生する場合は切り捨て、トランザクション失敗のリスクを冒すよりも、ごくわずかなダストを残す方を選んでください
+  - この変換には、[`uiAmountToAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L415-L460) 関数(Kit 向けには `@solana-program/token-2022`、それ以外は `@solana/spl-token` からエクスポートされています)を使用するか、amountToUiAmount を使ってトランザクションをシミュレートします。web3.js v3 では、デコードしたミントから乗数を読み取り、クラスターの Clock sysvar のタイムスタンプを使って有効な乗数を選び、以下のように `uiAmountToAmountForScaledUiAmountMintWithoutSimulation` でローカルに変換することもできます。
+
+<Note>
+  このページのコードは、`@solana/sysvars` から Clock sysvar のヘルパーをインポートしています。これらは `@solana/kit` から再エクスポートされていないため、明示的にインストールしてください:`npm i @solana/sysvars`。
+</Note>
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana-program/token-2022";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  rpc,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import {
+  getMintDecoder,
+  uiAmountToAmountForScaledUiAmountMintWithoutSimulation
+} from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+if (!scaledUiAmountConfig) {
+  throw new Error("ScaledUiAmountConfig not found");
+}
+
+const multiplier =
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig.multiplier;
+
+const rawAmount = uiAmountToAmountForScaledUiAmountMintWithoutSimulation(
+  uiAmount,
+  mintAccount.decimals,
+  multiplier
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana/spl-token";
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  connection as unknown as Connection,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+</CodeGroup>
+
+- ユーザーが残高の「最大」または「すべて」を使ってアクションを実行しようとする場合、アプリは raw amount の合計を使用してください。これにより、ダストが残らなくなります。
+  - 任意:「最大」が使用されたときにアカウントを自動的にクローズし、ストレージのデポジットをユーザーに返金することも検討できます
+
+<Security title="Keep program logic on raw amounts">
+
+オンチェーンプログラムは、残高、シェア、価格を raw の `amount` から計算してください。乗数は発行者が更新すると変わるため、UI Amount から計算した値は、トランザクションが反映される時点では誤っている可能性があります。UI Amount への変換は表示のためだけに行い、ユーザー入力を raw amount に変換する際は切り捨ててください。
+
+</Security>
+
+## トークン価格
+
+- トークン価格は、可能な限り常にスケーリング後の価格で表示してください。
+- オラクルなどの価格フィードサービスプロバイダーは、スケーリング後とスケーリングなしの両方の価格を公開してください。
+  - 可能な限り、Scaled UI Amount 拡張機能の複雑さを抽象化する SDK/API を提供してください。
+
+## 現在の乗数
+
+- 現在の乗数は、`getAccountInfo` を呼び出すことで、いつでもトークンミントから読み取れます。また、将来の乗数が設定されている場合、その情報もトークンミントから取得できます。この乗数は UX を混乱させる可能性があるため、表示しないことをおすすめします。
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchSysvarClock } from "@solana/sysvars";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+const { unixTimestamp } = await fetchSysvarClock(rpc);
+
+const mintData = accountInfo.value?.data as Readonly<{
+  parsed: {
+    info?: {
+      extensions: {
+        extension: string;
+        state: object;
+      }[];
+    };
+    type: string;
+  };
+  program: string;
+  space: bigint;
+}>;
+
+const scaledUiAmountConfig = mintData.parsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000n
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import { getMintDecoder } from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+
+const currentMultiplier =
+  scaledUiAmountConfig &&
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig?.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  __kind: 'ScaledUiAmountConfig',
+  authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+  multiplier: 2,
+  newMultiplierEffectiveTimestamp: 1743000000n,
+  newMultiplier: 2
+}
+Current Multiplier: 2
+*/
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  type AccountInfo,
+  Connection,
+  type ParsedAccountData,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const accountInfo = await connection.getParsedAccountInfo(mint);
+const clockAccountInfo =
+  await connection.getParsedAccountInfo(SYSVAR_CLOCK_PUBKEY);
+const { unixTimestamp } = (clockAccountInfo.value?.data as ParsedAccountData)
+  .parsed.info as { unixTimestamp: number };
+const mintData = accountInfo?.value as AccountInfo<ParsedAccountData>;
+const mintDataParsed = mintData?.data.parsed as Readonly<{
+  info?: {
+    extensions: {
+      extension: string;
+      state: object;
+    }[];
+  };
+  type: string;
+}>;
+
+const scaledUiAmountConfig = mintDataParsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+</CodeGroup>
+
+## 履歴データ
+
+### 価格フィードの履歴データ
+
+- 履歴データを提供するサービスは、**Scaled UI Amount 拡張機能について、スケーリング後とスケーリングなしの両方の価格を保存し、公開**してください。
+- 株式分割があったトークンに関するチャートを従来の金融の世界で扱う方法と一致するため、スケーリング後の金額が最も頻繁に使用されると想定しています。
+- 乗数の更新には、過去のタイムスタンプが含まれている場合があります。履歴データにはブロックのタイムスタンプを使用することをおすすめします。
+- 有効な乗数は、現在のタイムスタンプと、新しい乗数が有効になるよう設定された時刻に応じて、"multiplier" の場合も "newMultiplier" の場合もあります。
+
+### 金額の履歴データ
+
+- 過去に転送された残高を表示したい場合は、その slot 時点の乗数にアクセスできる必要があります。また、トランザクションを処理する際に転送の UiAmount を保存しておくことで、将来この計算を行わずに済みます。
+
+## 後方互換性
+
+- デフォルトでは、Scaled UI Amount 拡張機能に対応していないウォレットやアプリケーションでも、スケーリングなしの価格 \* raw amount を計算することで、アクティビティの正しい合計価格が表示されます。
+- ただし、スケーリングなしの価格が表示されるため、ユーザーが混乱する可能性があります。
+- これにより、各チームが dApp を Scaled UI Amount 拡張機能を使用するトークンに対応するよう更新することが促されることを期待しており、その過程でのサポートも喜んで提供します。
+
+## プラットフォーム別の推奨統合優先度
+
+### **一般要件**
+
+| 要件                         | 説明                                                                                                                                                                              | 優先度 |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| UiAmount を使用したユーザーアクションのサポート | アプリ全体で UiAmount が有効な場合、すべてのユーザーアクションは UiAmount で入力されるようにする必要があります。アプリ内で UiAmount が表示されない場合は、アプリが更新されるまで raw amount を使用してください。 | **P0**   |
+
+---
+
+### **ウォレット**
+
+| 要件                                    | 説明                                                                                                        | 優先度 |
+| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :------- |
+| スケーリング後の残高を表示                         | スケーリング後の金額(uiAmount)を主要な残高として表示します。                                                          | **P0**   |
+| トークン転送のサポート                    | エンドユーザーは、スケーリング後の残高(raw amount \* 乗数)で転送金額を入力する必要があります。                     | **P0**   |
+| スポット価格を表示                             | ユーザーにスケーリング後のスポット価格を表示します                                                                            | **P0**   |
+| トランザクション履歴のメタデータ                   | 可能な限り、各転送についてスケーリング後の金額(UIAmount)を表示します。                                             | **P1**   |
+| トランザクション履歴に乗数の更新を表示 | 乗数の更新が発生した場合は、増加した金額を含めて、ユーザーのトランザクション履歴にイベントとして表示します | **P2**   |
+| 価格履歴グラフを表示                    | 価格グラフにスケーリング後の価格を反映します                                                                       | **P1**   |
+| オンボーディング/ツールチップ                            | Scaled UI Amount 拡張機能を使用するトークンについてユーザーに説明するため、ツールチップやオンボーディングを提供します                 | **P2**   |
+
+---
+
+### **エクスプローラー**
+
+| 要件                                               | 説明                                                                          | 優先度 |
+| :-------------------------------------------------------- | :----------------------------------------------------------------------------------- | :------- |
+| トークン詳細ページの機能強化                           | スケーリング後の時価総額合計や現在の乗数などのメタデータを表示します              | **P0**   |
+| 残高にスケーリング後の残高を表示                       | 現在の残高には、スケーリング後の残高(UiAmount)を表示します。                             | **P0**   |
+| トランザクションにスケーリング後の残高を表示                   | 過去のトランザクションの転送金額には、スケーリング後の残高(UiAmount)を表示します。 | **P0**   |
+| トランザクションにスケーリング後の価格を表示                     | 過去のトランザクションには、スケーリング後の価格を表示します                                      | **P1**   |
+| 乗数更新トランザクションを正しく解析して表示 | 乗数の更新に関する詳細を正しく表示します                                    | **P2**   |
+
+---
+
+### **マーケットデータアグリゲーター(例: CoinGecko、Birdeye)**
+
+| 要件                         | 説明                                                                                                                                                                                                                                                                    | 優先度 |
+| :---------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| スケーリングデータに対応した API の更新         | スケーリング後の価格フィードに加えて、時間の経過に伴う乗数の変更も含めるよう API の機能を拡張します。                                                                                                                                                                             | **P0**   |
+| スケーリング調整後の総供給量 | 総供給量と時価総額の合計を表示する際は、スケーリング後の残高を考慮します                                                                                                                                                                                       | **P0**   |
+| 過去の価格の追跡           | スケーリング後の価格の推移を示す過去の価格チャートを提供します。                                                                                                                                                                                                         | **P1**   |
+| 過去の乗数の追跡      | Scaled UI Amount トークンの乗数更新の履歴マーカーを提供します。乗数の更新には過去のタイムスタンプが含まれている場合があります。履歴データには、乗数の更新に示されたタイムスタンプではなく、ブロックのタイムスタンプを使用することをおすすめします。 | **P2**   |
+| 教育コンテンツまたは解説 | スケーリングされたトークンの仕組みを説明する簡単な説明文やツールチップを含めます。                                                                                                                                                                                                      | **P2**   |
+
+---
+
+### **価格フィードプロバイダー**
+
+| 要件                     | 説明                                                                                                                                                                                                                                     | 優先度 |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| スケーリング後およびスケーリングなしの価格フィード | スケーリング後の価格とスケーリングなしの価格の両方について、価格フィードを提供します。                                                                                                                                                                                      | **P0**   |
+| 過去の乗数データ      | 過去の乗数の変更を取得できる API を提供します。乗数の更新には過去のタイムスタンプが含まれている場合があります。履歴データには、乗数の更新に示されたタイムスタンプではなく、ブロックのタイムスタンプを使用することをおすすめします。 | **P0**   |
+| 過去の価格データ           | スケーリング後とスケーリングなしの両方の金額に基づく過去の価格を取得できる API を提供します。                                                                                                                                                                  | **P0**   |
+
+---
+
+### **DEX**
+
+| 要件                    | 説明                                                                                            | 優先度 |
+| :----------------------------- | :----------------------------------------------------------------------------------------------------- | :------- |
+| リベース後のトークン残高を表示 | UI 上で、取引や流動性提供のためにスケーリング後の残高を表示します。(バックエンドでは引き続き raw amount を使用できます) | **P0**   |
+| トークンアクションのサポート      | エンドユーザーは、UiAmount の残高(乗数 \* raw amount)でアクション金額を入力する必要があります。         | **P0**   |
+| 価格フィードへの対応          | 現在の価格を表示するために価格フィードを使用するすべての箇所で、エンドユーザーにスケーリング後の価格を提供します。         | **P1**   |
+| 価格履歴グラフを表示    | 価格グラフにスケーリング後の価格を反映します                                                           | **P1**   |
+
+---
+
+### **CEX**
+
+| 要件                               | 説明                                                                                                                               | 優先度 |
+| :---------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 乗数の更新を追跡                  | Scaled UI Amount 拡張機能を使用するトークンの乗数の更新を追跡します。                                                              | **P0**   |
+| リベース後のトークン残高を表示            | UI 上で、取引や流動性提供のためにスケーリング後の残高を表示します。(バックエンドでは引き続き raw amount を使用できます)                                    | **P0**   |
+| トークンアクションのサポート                 | エンドユーザーは、UiAmount の残高(乗数 \* raw amount)でアクション金額を入力する必要があります。                                            | **P0**   |
+| 過去のアクションは再スケーリングしない | 取引などの過去のアクションは、アクション時点の正確なスケーリング後の金額と価格を使用して表示する必要があります。                       | **P1**   |
+| raw 残高を内部で追跡             | オンチェーントランザクションについては、スケーリング後の残高ではなく raw 残高を追跡します。これにより、長期的により正確で管理しやすくなります。 | **P1**   |
+| 価格フィードへの対応                     | 現在の価格を表示するために価格フィードを使用するすべての箇所で、エンドユーザーにスケーリング後の価格を提供します。                                            | **P1**   |
+| 価格履歴グラフを表示               | 価格グラフにスケーリング後の価格を反映します。これには、過去の価格を現在の乗数に合わせて再スケーリングすることが含まれます。                        | **P1**   |
+| 取得原価のスケーリング                          | 1 株あたりの取得原価は、現在の乗数に合わせてスケーリングする必要があります。                                                                                | **P1**   |

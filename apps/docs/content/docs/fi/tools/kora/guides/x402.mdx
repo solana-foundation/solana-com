@@ -1,0 +1,235 @@
+---
+title: x402-integraatio Koran kanssa
+description:
+  Käytä Koraa käytäntöjä valvovana Solana-allekirjoittajana ja kulujen maksajana x402 V2 -facilitatorin takana.
+---
+
+Kora voi tarjota Solanan allekirjoitus-, tapahtumakäytäntö- ja kulusponsorointikerroksen
+[x402 V2 -facilitatorin](/developers/docs/tools/x402-facilitator) takana. Facilitator toteuttaa x402 HTTP API:n; Kora validoi, allekirjoittaa ja lähettää
+hyväksymänsä maksutapahtumat.
+
+Tämä opas käynnistää Koran referenssifacilitatorin Solana Devnetissä. Se on
+kehitysympäristö integraation testaamiseen, ei tuotantokäyttöönotto.
+
+## Arkkitehtuuri
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 Koran kanssa</p>
+
+Neljä sovellusroolia pysyvät erillisinä:
+
+- **Asiakas** valitsee maksuvaatimuksen ja allekirjoittaa maksuvaltuutuksen.
+- **Resurssipalvelin** hinnoittelee reitin ja toimittaa sisällön vasta onnistuneen
+  varmennuksen ja selvityksen jälkeen.
+- **Facilitator** tarjoaa x402:n `/supported`-, `/verify`- ja `/settle`-
+  päätepisteet.
+- **Kora** allekirjoittaa vain käytäntönsä sallimat tapahtumat ja voi sponsoroida niiden
+  Solana-verkkokulut.
+
+Kora ei korvaa x402-protokollaa. Se on tämän facilitator-toteutuksen käyttämä
+allekirjoitus- ja käytäntörajapinta.
+
+## Käynnistä referenssifacilitator
+
+Tarvitset Gitin, Node.js:n ja pnpm:n (demon skriptit kutsuvat pnpm:ää) sekä `kora`-komentorivityökalun
+([asennus](/developers/docs/tools/kora/getting-started/installation)). Kloonaa
+uusin vakaa Kora-julkaisu ja siirry x402-demoon:
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+`pnpm run setup` luo Kora-allekirjoittajan keypairin (`KORA_SIGNER_ADDRESS` ja
+`KORA_SIGNER_PRIVATE_KEY`) sekä maksajan keypairin (`PAYER_ADDRESS` ja
+`PAYER_PRIVATE_KEY`) ja lisää ne `.env`-tiedostoon. Demon `kora/signers.toml`
+lukee allekirjoittajan salaisuuden muuttujasta `KORA_PRIVATE_KEY`, joten lisää tämä muuttuja `.env`-tiedostoon
+samalla arvolla kuin `KORA_SIGNER_PRIVATE_KEY`:
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+Rahoita Kora-allekirjoittajan osoite Devnet-SOLilla
+[Solana Faucetista](https://faucet.solana.com), jotta se voi sponsoroida tapahtumakuluja.
+
+<Danger>
+  **Käytä kertakäyttöistä Devnet-allekirjoittajaa**
+
+Demo lataa Kora-allekirjoittajan ympäristömuuttujasta. Älä aseta
+tuotannon allekirjoitusavainta tähän demoon äläkä commitoi `.env`-tiedostoa.
+
+</Danger>
+
+Käynnistä Kora ja facilitator erillisissä päätteissä:
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **Huomautus:** x402-demossa ei ole `docker-compose.yml`-tiedostoa versiossa `v2.0.5`.
+> Yhden komennon `docker compose up --build` -toimintatapa on olemassa vain `main`-haarassa ja
+> `v2.2.0-beta.8`-esijulkaisutagissa.
+
+Kun molemmat palvelimet ovat käynnissä, tarkista facilitatorin ilmoittamat ominaisuudet toisesta päätteestä:
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+Vastauksen pitäisi ilmoittaa x402-versio `2`, `exact`-skeema ja
+Devnetin CAIP-2-verkkotunniste:
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+Kora kuuntelee porttia `8080` ja facilitator porttia `3000` kaikissa verkkoliitännöissä;
+tämän sivun komennot tavoittavat ne osoitteessa `127.0.0.1`. Kora-allekirjoittaja
+maksaa kulut oikealla Devnet-SOLilla, joten estä molempien porttien käyttö muilta
+koneilta palomuurilla demon ollessa käynnissä. Pysäytä kukin prosessi komennolla `Ctrl+C`.
+
+## Yhdistä resurssipalvelin
+
+Määritä x402-resurssipalvelin käyttämään paikallista facilitatoria ja Kora-allekirjoittajan
+julkista osoitetta vastaanottajanaan:
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+Lisää sen jälkeen x402
+V2 -middleware Express-reittiin ohjeen [x402 on Solana](/developers/docs/payments/agentic-payments/x402) mukaisesti. Maksamaton pyyntö saa vastaukseksi
+`PAYMENT-REQUIRED`, uudelleenyritys sisältää `PAYMENT-SIGNATURE`-otsakkeen ja onnistunut
+vastaus sisältää `PAYMENT-RESPONSE`-otsakkeen.
+
+Älä kopioi esimerkkejä, jotka käyttävät `X-PAYMENT`-, `X-PAYMENT-RESPONSE`- tai
+`solana-devnet`-verkkonimeä. Nämä kentät kuuluvat x402 V1:een.
+
+Kora-repositorio sisältää myös suojatun API:n ja maksutietoisen asiakasohjelman
+samassa `examples/x402/demo`-hakemistossa. Käytä näitä sovelluksia, kun haluat
+kokeilla koko paikallisen kulun.
+
+## Määritä Kora-käytäntö
+
+Referenssi-`kora/kora.toml` on tarkoituksella suppea. Sen validointikäytäntö
+määrittää:
+
+- mitkä Solana-ohjelmat allekirjoittaja sallii;
+- mitä SPL-token-mintejä voi käyttää;
+- sponsoroitujen lamport-yksiköiden ja allekirjoitusten enimmäismäärän;
+- mitkä kulujen maksajan toiminnot on kielletty; ja
+- mitkä Token-2022-laajennukset hylätään.
+
+> **Varoitus:** Versiossa `v2.0.5` demon `kora/kora.toml` luettelee estetyt
+> Token-2022-laajennukset kohdassa `[validation.token2022]`. Kora 2.0.5 lukee vain
+> kohdan `[validation.token_2022]` ja ohittaa toisen nimen hiljaisesti, joten demo
+> ei estä yhtään laajennusta. Nimeä osio uudelleen muotoon `[validation.token_2022]`, ennen kuin
+> luotat siihen, ja tarkista `validation_config.token_2022` `getConfig`-
+> vastauksesta. Katso
+> [Token-2022-laajennusten esto](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking).
+
+Demo ottaa käyttöön vain ne Kora RPC -metodit, joita sen facilitator tarvitsee:
+`signTransaction`, `signAndSendTransaction`, `getBlockhash`, `getPayerSigner`
+ja `getConfig`.
+
+Käsittele käytäntöä kulujen maksajan avaimen turvarajana. Tuotantopalvelussa:
+
+1. Salli vain ne ohjelmat, token-mintit ja tapahtumamuodot, joita x402-skeemasi
+   tuottaa.
+2. Estä siirrot, valtuuksien muutokset, tilien sulkeminen ja muut ohjeet,
+   jotka voivat siirtää arvoa pois Kora-allekirjoittajalta.
+3. Aseta tapahtuma- ja käyttörajat, jotka rajoittavat vaarantuneen
+   facilitator-tunnuksen aiheuttamaa tappiota.
+4. Käytä hallinnoitua allekirjoittajan taustajärjestelmää ympäristömuuttujassa pidettävän yksityisen avaimen sijaan.
+
+## Suojaa facilitatorin ja Koran välinen yhteys
+
+Demo ottaa käyttöön Koran API-avaimen todennuksen. Facilitator lähettää
+`KORA_API_KEY`-arvon, jonka on vastattava `kora.toml`-tiedoston kohtaa `[kora.auth].api_key`.
+
+Tuotannossa tee myös seuraavat:
+
+- pidä Kora yksityisessä verkossa ja päätä TLS luotetulla rajalla;
+- säilytä API-tunnukset salaisuuksienhallinnassa ja vaihda niitä säännöllisesti;
+- harkitse Koran HMAC-pyyntötodennusta muokkauksen ja toistohyökkäysten estämiseksi;
+- erota kulujen maksajan ja maksun vastaanottajan avaimet, jos kirjanpitomallisi
+  sitä edellyttää; ja
+- hälytä käytäntöhylkäyksistä, selvitysvirheistä, kulujen kulutuksesta ja allekirjoittajan
+  saldosta.
+
+## Vahvista maksun selvitystä
+
+Kora validoi Solana-tapahtuman, mutta facilitator ja resurssipalvelin
+vastaavat edelleen x402-protokollan oikeellisuudesta. Varmista ennen resurssin toimittamista seuraavat:
+
+- valittu x402-versio, skeema, verkko, omaisuuserä, summa ja vastaanottaja;
+- valtuutuksen voimassaoloaika ja tarkka Solana-ohjeiden rakenne;
+- atominen toistosuoja ja idempotentti selvitys;
+- vahvistus tuotteen vaatimalla commitment-tasolla; ja
+- pysyvä yhteys oston, selvityksen tuloksen ja toimituksen välillä.
+
+Älä palauta maksullista sisältöä pelkästään siksi, että Kora hyväksyi tapahtuman
+allekirjoitettavaksi. Toimita sisältö vasta, kun facilitator palauttaa onnistuneen selvityksen
+tuloksen.
+
+## Aiheeseen liittyvät resurssit
+
+- [Kora-repositorio ja x402-demo](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Koran operaattorin määritykset](/developers/docs/tools/kora/operators/configuration)
+- [Koran allekirjoittajien taustajärjestelmät](/developers/docs/tools/kora/operators/signers)
+- [Koran tietoturvatarkastukset](/developers/docs/tools/kora/security-audits)
+- [x402 V2 -määrittely](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [Agenttipohjaisten maksujen yleiskatsaus](/developers/docs/payments/agentic-payments)

@@ -1,0 +1,305 @@
+---
+title: Развертывание программ
+description: Узнайте, как развертывать программы в тестовом экземпляре LiteSVM
+---
+
+## Начало работы
+
+```rust
+let mut svm = LiteSVM::new();
+```
+
+Это создает базовый тестовый экземпляр litesvm, в котором включены функции
+рантайма, действующие сейчас в mainnet-beta, sysvar по умолчанию, программы spl,
+sigverify и все встроенные программы, например system program. Прекомпилированные
+программы (ed25519, secp256k1, secp256r1) включаются, когда активна функция
+`precompiles` в `litesvm`. Чтобы тестировать с другим набором функций, например
+`FeatureSet::all_enabled()`, создайте окружение через `LiteSVM::default()`,
+как показано в разделе [Быстрый старт](/developers/docs/tools/litesvm/testing-your-program).
+
+Чтобы взаимодействовать в тестах с любой другой программой, нужно развернуть эту программу
+в тестовом окружении.
+
+1. Соберите и разверните программу, которую хотите протестировать
+
+2. Найдите все программы, к которым эта программа обращается через CPI, и разверните
+   их
+
+<Info>
+  **Пример:** если ваша программа использует потоки данных от Pyth, в тестовом экземпляре
+  должна быть развернута программа Pyth.
+</Info>
+
+## Базовое развертывание программ
+
+### Способ 1: развертывание из байтов
+
+Разворачивайте программы напрямую из массивов байтов для максимально быстрого выполнения тестов:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read the program's keypair to get correct ID
+let program_keypair = read_keypair_file("target/deploy/my_program-keypair.json")
+    .expect("Program keypair file not found");
+let program_id = program_keypair.pubkey();
+
+// Include bytes at compile time
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+// Deploy from bytes
+svm.add_program(program_id, program_bytes)
+    .expect("Failed to deploy program");
+
+// Verify deployment
+assert!(svm.get_account(&program_id).is_some(), "Program account not created");
+assert!(svm.get_account(&program_id).unwrap().executable, "Program not executable");
+```
+
+`include_bytes!` встраивает бинарный файл прямо в исполняемый файл теста во время
+компиляции, что исключает операции ввода-вывода при выполнении тестов.
+
+<Columns cols={2}>
+  <Card title="Плюсы" icon="check">
+    - Быстрее во время выполнения (без чтения с диска)
+    - Самодостаточный тестовый бинарный файл
+    - Работает, даже если файл .so удален после компиляции
+  </Card>
+
+  <Card title="Минусы" icon="x">
+    - Больший размер тестового бинарного файла
+    - Тесты нужно перекомпилировать при изменении .so
+  </Card>
+</Columns>
+
+### Способ 2: развертывание из файла (.so)
+
+Загружайте программы из файловой системы, если они часто меняются:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read keypair for correct program ID
+let program_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = program_keypair.pubkey();
+
+// Deploy from file
+svm.add_program_from_file(program_id, "target/deploy/program.so")
+    .expect("Failed to deploy program from file");
+
+// Always verify
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+<Columns cols={2}>
+  <Card title="Плюсы" icon="check">
+    - Меньший размер тестового бинарного файла
+    - Изменения в .so подхватываются без перекомпиляции тестов
+    - Больше гибкости для CI/CD-конвейеров
+  </Card>
+
+  <Card title="Минусы" icon="x">
+    - Медленнее (дисковый ввод-вывод во время выполнения)
+    - Файл .so должен существовать на момент выполнения теста
+    - Путь к файлу должен быть корректным относительно каталога, из которого выполняется тест
+  </Card>
+</Columns>
+
+## Загрузка программ из Mainnet/Devnet
+
+Если вам нужна программа, исходного кода которой у вас нет, используйте Solana CLI,
+чтобы выгрузить программы из работающих кластеров и использовать их в тестах:
+
+```bash
+# Dump a program from mainnet
+solana program dump gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s pyth.so --url mainnet-beta
+
+# Dump from devnet
+solana program dump YourProgramID program.so --url devnet
+```
+
+Затем загрузите ее в тестах:
+
+```rust
+use solana_sdk::pubkey;
+
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+```
+
+## Лучшие практики
+
+### 1. Выберите подходящий способ развертывания
+
+- **Используйте `add_program()`**, когда:
+  - Программы встраиваются в тестовый бинарный файл во время компиляции
+  - Вам нужно более быстрое выполнение тестов (без ввода-вывода во время выполнения)
+  - Тесты самодостаточны
+
+- **Используйте `add_program_from_file()`**, когда:
+  - Программы собираются отдельно (например, загружаются из devnet)
+  - Программа часто меняется во время разработки (можно перезапускать тесты без
+    перекомпиляции)
+  - У вас CI/CD-окружения, где файлы .so являются артефактами
+
+### Что нужно знать о keypair программ
+
+Когда вы собираете программу Solana:
+
+1. **Anchor** создает `target/deploy/program-keypair.json`
+2. **Нативные** сборки создают файл keypair рядом с файлом `.so`
+3. **Ончейн-адрес** программы — это публичный ключ этого keypair, который
+   также называется ID программы.
+4. Для **PDA** функции `find_program_address()` требуется ID программы в качестве seed
+5. Для **CPI** ID программы используется для вызова других программ
+
+## Частые проблемы и их решения
+
+### Тихие сбои развертывания
+
+**Проблема**: программа, судя по всему, развертывается, но транзакции завершаются ошибкой
+"InvalidProgramForExecution".
+
+**Причина**: ID программы не совпадает с keypair.
+
+**Решение**:
+
+```rust
+// Always use the keypair-derived ID
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// Verify with detailed checks
+let account = svm.get_account(&program_id)
+    .expect("Program account doesn't exist");
+
+assert!(account.executable, "Program not executable");
+// LiteSVM deploys programs through the upgradeable loader
+// (add it with `cargo add --dev solana-sdk-ids`)
+assert_eq!(
+    account.owner,
+    solana_sdk_ids::bpf_loader_upgradeable::id(),
+    "Wrong owner"
+);
+assert!(!account.data.is_empty(), "Program data is empty");
+
+println!("✅ Program verified at {}", program_id);
+```
+
+### Ошибка «Программа не найдена»
+
+**Ошибка**: `TransactionError::InvalidProgramForExecution`
+
+**Частые причины**:
+
+1. Программа не развернута
+2. В инструкции использован неверный ID программы
+3. ID программы не совпадает с keypair
+
+**Шаги отладки**:
+
+```rust
+// Step 1: Check if program exists
+if let Some(account) = svm.get_account(&program_id) {
+    println!("Program exists");
+    println!("  Executable: {}", account.executable);
+    println!("  Owner: {}", account.owner);
+    println!("  Data length: {}", account.data.len());
+} else {
+    println!("Program does not exist at {}", program_id);
+}
+
+// Step 2: Verify the ID matches keypair
+let expected_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let expected_id = expected_keypair.pubkey();
+
+if program_id != expected_id {
+    println!("  ID mismatch!");
+    println!("  Used: {}", program_id);
+    println!("  Expected: {}", expected_id);
+}
+
+// Step 3: Check instruction program ID
+println!("Instruction program_id: {}", instruction.program_id);
+assert_eq!(instruction.program_id, program_id, "Instruction uses wrong program ID");
+```
+
+### CPI к неразвернутым программам
+
+**Проблема**: ваша программа делает CPI-вызов к программе, которая не развернута.
+
+**Решение**: разверните все программы-зависимости:
+
+```rust
+use solana_sdk::pubkey;
+
+// Find all dependency programs and make sure they are deployed
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+
+```
+
+Если нужно загрузить программу из кластера, ознакомьтесь с
+[этим разделом](#pulling-programs-from-mainnet/devnet).
+
+### Недостаточно lamport для развертывания
+
+**Примечание**: LiteSVM автоматически обрабатывает баланс, освобождающий программы от арендной платы.
+
+```rust
+// No need to manually fund - LiteSVM handles this
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// But you can check the rent if needed
+let program_len = program_bytes.len();
+let required_lamports = svm.minimum_balance_for_rent_exemption(program_len);
+println!("Program requires {} lamports for rent exemption", required_lamports);
+```
+
+## Контрольный список проверки развертывания
+
+<Steps>
+<Step title="Прочитайте keypair программы">
+```rust
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+```
+
+</Step>
+
+<Step title="Разверните с соответствующим ID">
+```rust
+svm.add_program(program_id, &program_bytes).unwrap();
+```
+
+</Step>
+
+<Step title="Проверьте развертывание">
+```rust
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+</Step>
+
+<Step>
+Разверните в тестовом экземпляре litesvm все программы, которые ваша программа вызывает через CPI
+
+</Step>
+</Steps>
+
+## Дальнейшие шаги
+
+В следующем разделе мы узнаем, как выполнять инструкции программ и работать
+со сложными паттернами транзакций.

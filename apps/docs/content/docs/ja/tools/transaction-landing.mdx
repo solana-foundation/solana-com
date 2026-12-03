@@ -1,0 +1,327 @@
+---
+title: トランザクションのランディング
+sidebarTitle: "トランザクションのランディング"
+description:
+  "メインネットでトランザクションを取り込ませる方法: RPCプロバイダー、送信設定、優先手数料、コンピュート制限、リトライ、コンファメーションレベル、エラー処理。"
+---
+
+## RPCインフラストラクチャ
+
+[パブリックエンドポイント](/developers/docs/references/clusters#solana-public-rpc-endpoints)(`api.mainnet.solana.com`)にはレート制限があり、SLAもありません。開発用途には適していますが、本番ワークロード向けではありません。本番環境では[プライベートRPCプロバイダー](https://solana.com/rpc)を使用してください。
+
+RPCプロバイダーを選ぶ際は、次の点を比較してください。
+
+- **信頼性**: 稼働率を保証するSLAがあること
+- **レイテンシー**: ユーザーやサーバーとの地理的な近さ
+- **メソッドの対応範囲**: ワークロードに必要なRPCメソッドと、照合期間をカバーできる履歴データの深さ
+- **トランザクションのランディング**: ワークロードで必要な場合は、ステーク済み接続、優先手数料API、バンドルのサポート
+- **認証情報の管理**: 環境ごとに別々のキーを使用でき、ローテーションできること
+
+RPCプロバイダーの一覧については、[RPCインフラストラクチャプロバイダー](https://solana.com/rpc)ガイドを参照してください。
+
+### 冗長なRPC構成
+
+他のネットワークサービスプロバイダーと同様に、RPCプロバイダーでもダウンタイムやパフォーマンス低下が発生することがあります。アプリケーションの耐障害性を確保するため、複数のRPCプロバイダーを使用するようにアプリケーションを構成してください。
+
+[Solana Kit](https://github.com/anza-xyz/kit/tree/main/packages/rpc-transport-http)には、RPCトランスポートをカスタマイズするためのライブラリが用意されており、独自の冗長RPCクライアントを構築できます。以下は、これを使って冗長RPCクライアントを構築する例です。
+
+```ts
+import { RpcTransport } from "@solana/rpc-spec";
+import { RpcResponse } from "@solana/rpc-spec-types";
+import { createHttpTransport } from "@solana/rpc-transport-http";
+
+// Create a transport for each RPC server
+const transports = [
+  createHttpTransport({ url: "https://mainnet-beta.my-server-1.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-2.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-3.com" })
+];
+
+// Create a wrapper transport that distributes requests to them
+let nextTransport = 0;
+async function roundRobinTransport<TResponse>(
+  ...args: Parameters<RpcTransport>
+): Promise<RpcResponse<TResponse>> {
+  const transport = transports[nextTransport];
+  nextTransport = (nextTransport + 1) % transports.length;
+  return await transport(...args);
+}
+```
+
+独自のルーティングツールを構築したくない場合は、[Iron Forge](https://www.ironforge.sanctum.so/)のようなサードパーティサービスを利用して、ルーティングを任せることもできます。
+
+## トランザクションのランディング
+
+Devnetではトランザクションは比較的簡単にランディングします。Mainnetでは、ブロックスペースを巡って競争することになります。トランザクションがブロックに取り込まれる可能性を高めるには、トランザクションを適切に組み立てる必要があります。具体的には次のとおりです。
+
+- トランザクションを送信する前に、最新のブロックハッシュを含める
+- 競争力のある優先手数料を設定した、優先手数料のinstructionsをトランザクションに含める
+- トランザクションに必要と見積もられたコンピュートユニット数に基づくコンピュートユニット制限のinstructionsを、トランザクションに含める
+
+さらに、トランザクションがブロックに取り込まれる可能性を高めるために、Jito Bundlesなどの他のツールも検討してください。これらのツールについて詳しく見ていきましょう。
+
+### トランザクション送信の設定
+
+Mainnetでトランザクションを送信する際は、ランディング率を最適化するために次のパラメーターを設定してください。
+
+**ブロックハッシュの管理:**
+
+- `confirmed`コミットメントで取得する
+- `getLatestBlockhash`が返す`lastValidBlockHeight`を保存しておく。これはトランザクションがいつ期限切れになるかを示します
+- ブロックハッシュは150ブロックの間有効で、200msのslotでは約30秒です。slotを実時間に換算する方法については、[決済とファイナリティ](/developers/docs/defi/finality)を参照してください
+
+**送信オプション:**
+
+- `maxRetries: 0` — RPCの自動リトライを無効にします。必要に応じてブロックハッシュを更新できるよう、リトライは自分で処理してください。
+- `skipPreflight: true` — 送信前のシミュレーションをスキップします。コンピュートユニットの見積もりなどのために、トランザクションがすでにシミュレーション済みの場合にのみ使用してください。それ以外の場合は`false`のままにして、手数料が消費される前にシミュレーションでエラーを検出できるようにします。
+
+```typescript
+import { createSolanaRpc } from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+
+// 1. Get blockhash with confirmed commitment
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// 2. Build and sign your transaction with the blockhash
+// ... (transaction building code)
+
+// 3. Send with production settings
+const signature = await rpc
+  .sendTransaction(encodedTransaction, {
+    encoding: "base64",
+    maxRetries: 0n, // Handle retries yourself
+    skipPreflight: true, // Only after the transaction has been simulated
+    preflightCommitment: "confirmed"
+  })
+  .send();
+
+// 4. Track expiration using lastValidBlockHeight
+const { lastValidBlockHeight } = latestBlockhash;
+// Stop retrying when current block height exceeds lastValidBlockHeight
+```
+
+### 優先手数料を使用する
+
+Solanaのトランザクションにはすべて、SOLで支払うトランザクション手数料が必要です。トランザクション手数料は、ベース手数料と優先手数料の2つに分かれます。ベース手数料の半分はバーンされ、残りの半分はトランザクションを処理するvalidatorに支払われます。優先手数料は任意の手数料で、現在のリーダーがトランザクションを処理する可能性を高めます。
+
+**手数料の仕組み:**
+
+```
+Total fee = Base fee (5,000 lamports per signature) + Priority fee
+Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
+Priority fee (v1 only) = Absolute total in lamports set in the message config
+```
+
+ベース手数料はプロトコルの定数です。[トランザクション手数料](/developers/docs/core/fees)を参照してください。優先手数料の水準は需要に応じて変動するため、ドキュメントではなく、[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)またはプロバイダーの手数料APIから現在の分布を確認してください。
+
+**実装例:**
+
+[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)パッケージには、コンピュートユニット価格(マイクロラムポート単位)のinstructionsをトランザクションに簡単に更新または追加できるヘルパー関数が用意されています。
+
+```typescript
+import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
+
+const tx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([myInstructions], m),
+  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+);
+```
+
+**手数料の見積もりを取得する:** ほとんどのRPCプロバイダーが優先手数料APIを提供しています。
+
+- [Carbium Priority Fee API](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
+- [Helius Priority Fee API](https://docs.helius.dev/solana-apis/priority-fee-api)
+- [QuickNode Priority Fee Add-on](https://marketplace.quicknode.com/add-on/solana-priority-fee)
+- [Triton Priority Fees API](https://docs.triton.one/chains/solana/improved-priority-fees-api)
+
+手数料の仕組みの詳細については、[トランザクション手数料](/developers/docs/core/fees)と、ガイド[トランザクションに優先手数料を追加する方法](/developers/cookbook/transactions/add-priority-fees)を参照してください。
+
+### コンピュートユニットの最適化
+
+Solanaにおけるコンピュートは、プログラムが行う作業量を表す指標です。1つのトランザクションで使用できるコンピュートユニットは最大140万で、固定の上限です。ブロックごとおよび書き込み可能アカウントごとの上限はフィーチャーゲートで制御されており([SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md)、[SIMD-0306](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0306-raise-account-cu-limits.md))、[SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md)に基づいてslot時間に応じて変動します。現在の200msターゲットでは、ブロックあたり5,000万コンピュートユニット、書き込み可能アカウントあたり1ブロックにつき2,000万コンピュートユニットです。現在の値は有効なフィーチャーゲートで確認してください。[コンピュートバジェット](/developers/docs/core/fees/compute-budget)で仕組みを説明しています。
+
+トランザクションを送信する際は、使用されるコンピュート量を見積もり、それに応じてコンピュートユニット制限を設定する必要があります。これは実質的に、全体の処理能力のうちどれだけをトランザクション用に確保するかをリクエストすることを意味します。実際には、トランザクションに必要なコンピュートユニットを適切に見積もることが、トランザクションをブロックに取り込ませるうえで重要であり(優先手数料の管理にも重要です)。
+
+Solana JSON RPC APIには、トランザクションに必要なコンピュートユニットを見積もるために使用できる[`simulatetransaction`](/developers/docs/rpc/http/simulatetransaction)メソッドがあり、使用されるコンピュートユニットの見積もりが含まれます。[`@solana/kit`](https://github.com/anza-xyz/kit)には、トランザクションのリソース制限を見積もり、1ステップでメッセージに設定するヘルパー関数が用意されています(内部では`simulatetransaction`メソッドを使用)。バージョン1のトランザクションでは、これらのヘルパーはロードされるアカウントデータサイズの上限も見積もります。
+
+```ts
+import {
+  estimateResourceLimitsFactory,
+  estimateAndSetResourceLimitsFactory
+} from "@solana/kit";
+
+const estimateResourceLimits = estimateResourceLimitsFactory({ rpc });
+const estimateAndSetResourceLimits = estimateAndSetResourceLimitsFactory(
+  estimateResourceLimits
+);
+const txWithResourceLimits = await estimateAndSetResourceLimits(tx);
+```
+
+<Info>
+  kitプラグインクライアントでトランザクションを構築して送信する場合、通常この手順は不要です。クライアントが送信時(`.sendTransaction()`)にコンピュートバジェットのinstructionsを自動的に追加します。上記の手動フローは、`@solana/kit`で直接トランザクションを組み立てる場合のものです。
+</Info>
+
+本番環境で同じ種類のトランザクションを繰り返し送信する場合は、そのトランザクションの種類ごとにコンピュートの見積もりをキャッシュし、毎回コンピュートユニットを見積もるオーバーヘッドを避けることを検討してください。
+
+### Jito Bundles
+
+Jito Bundlesは、複数のトランザクションをまとめて、Jito接続のリーダーが取り込んだ際にアトミックかつ順番どおりに実行されるようにします。バンドルはチップ付きでJitoネットワークに送信されます。チップは取り込みを促すインセンティブであり、取り込みを保証するものではありません。
+
+**リソース:**
+
+- [Jitoドキュメント](https://docs.jito.wtf/lowlatencytxnsend/)
+- [🎥 動画: Jito Bundles](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
+- [QuickNodeによるJito Bundlesのガイド](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+
+### リトライ戦略
+
+トランザクションはさまざまな理由で失敗する可能性があります。成功か失敗かをすぐに返す従来の決済APIとは異なり、Solanaのトランザクションではコンファメーションの追跡が必要です。
+
+**重要な概念:**
+
+- **ブロックハッシュの有効期限**: トランザクションは、そのブロックハッシュから150ブロックの間有効で、200msのslotでは約30秒です。この時間はブロック生成の状況によって変わるため、ブロックハッシュが期限切れになったかどうかは`lastValidBlockHeight`で判断してください
+- **冪等性**: 同じ署名済みトランザクションを再送信しても安全です。署名が同じため、実行されるのは多くても1回です。新しいブロックハッシュで再構築したトランザクションは新しいトランザクションとなるため、元のブロックハッシュが期限切れになってから再構築してください
+- **指数バックオフ**: 短い間隔でのリトライを繰り返してネットワークに負荷をかけないようにします
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  sendAndConfirmTransactionFactory,
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED
+} from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+const rpcSubscriptions = createSolanaRpcSubscriptions(process.env.RPC_WSS_URL!);
+
+const sendAndConfirmTransaction = sendAndConfirmTransactionFactory({
+  rpc,
+  rpcSubscriptions
+});
+
+// Send with automatic confirmation tracking and block height monitoring
+try {
+  await sendAndConfirmTransaction(signedTransaction, {
+    commitment: "confirmed",
+    // Optional: abort after 45 seconds
+    abortSignal: AbortSignal.timeout(45_000)
+  });
+} catch (e) {
+  if (isSolanaError(e, SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED)) {
+    // Blockhash expired—rebuild transaction with fresh blockhash and retry
+    rebuildAndRetryTransaction(); // implement your own logic for rebuilding and retrying the transaction
+  }
+  throw e;
+}
+```
+
+`@solana/kit`の`sendAndConfirmTransactionFactory`は、コンファメーションのポーリングとブロック高の追跡を自動的に処理します。トランザクションのブロックハッシュが期限切れになると`SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED`がスローされます。これは、新しいブロックハッシュでトランザクションを再構築する必要があることを示します。
+
+### 追加リソース
+
+- [コンファメーションとファイナリティ](/developers/docs/core/transactions/confirmation)
+- [Helius: How to Land Transactions on Solana](https://www.helius.dev/blog/how-to-land-transactions-on-solana)
+- [QuickNode: Strategies to Optimize Solana Transactions](https://www.quicknode.com/docs/solana/transactions)
+
+## コンファメーションレベルを理解する
+
+Solanaには3つのコミットメントレベルがあります。
+
+| レベル       | 定義                | ユースケース                             |
+| ----------- | ------------------------- | ------------------------------------ |
+| `processed` | ブロックに含まれているが、まだ投票されていない | 即時のUIフィードバックのみ    |
+| `confirmed` | `finalized`と同じ       | 既存コード向け。削除予定   |
+| `finalized` | validatorによって承認済み   | ユーザー向けの表示および記録      |
+
+ブロックは生成から約150ミリ秒後にファイナライズされ、`confirmed`も同じブロックを報告するため、`finalized`を待っても余分なコストはかかりません。正式な記録に反映されるものには`finalized`を使用してください。数秒の待機を前提に設定したタイムアウト、リトライ、UIの遅延は、すべて短くしてください。[決済とファイナリティ](/developers/docs/defi/finality)では、ファイナリティの仕組み、ブロックハッシュと結果それぞれにどのレベルを使うべきか、そしてプロトコル上のファイナリティが法的なファイナリティではない理由を説明しています。
+
+トランザクションのステータス確認の詳細については、[Solanaとのやり取り](/developers/docs/payments/interacting-with-solana)を参照してください。
+
+## エラー処理
+
+Solana Kitは`isSolanaError()`による型付きエラーを提供します。文字列マッチングではなく、特定のエラーコードを使用してください。
+
+```typescript
+import {
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE,
+  SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+  SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND,
+  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  type SolanaErrorCode
+} from "@solana/kit";
+
+function handlePaymentError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  // Errors arrive wrapped, sometimes several levels deep (for example
+  // "Transaction simulation failed" from client.sendTransaction), with the
+  // specific code further down the `cause` chain. Check every level.
+  const chain: unknown[] = [];
+  for (let c: unknown = error; c; c = isSolanaError(c) ? c.cause : undefined) {
+    chain.push(c);
+  }
+  const has = (code: SolanaErrorCode) =>
+    chain.some((c) => isSolanaError(c, code));
+
+  // Blockhash expired—rebuild and retry
+  if (
+    has(SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED) ||
+    has(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+  ) {
+    return { message: "Transaction expired—rebuilding", retryable: true };
+  }
+
+  // Insufficient SOL for fees
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE)) {
+    return { message: "Not enough SOL for fees", retryable: false };
+  }
+
+  // Fee payer account has never been funded ("no record of a prior credit")
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND)) {
+    return { message: "Fee payer account is not funded", retryable: false };
+  }
+
+  // Insufficient SOL or token balance: the System Program and the Token
+  // programs both return custom error 1. Other programs use code 1 for
+  // other errors, so check `context.index` if your transaction calls them.
+  if (
+    chain.some(
+      (c) =>
+        isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) &&
+        c.context.code === 1
+    )
+  ) {
+    return { message: "Insufficient balance", retryable: false };
+  }
+
+  // Unknown error
+  console.error("Payment error:", error);
+  return { message: "Payment failed—please retry", retryable: true };
+}
+```
+
+プリフライトシミュレーションのエラーは、最上位の`Transaction simulation failed`エラーとして拒否され、具体的なコードは`cause`チェーンのさらに下の階層に格納されています。そのため、ハンドラーはすべての階層を確認します。`BLOCK_HEIGHT_EXCEEDED`は最上位でスローされます。
+
+**主なエラーコード:**
+
+| エラーコード                   | 原因                 | 対処方法                                                                                                 |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `BLOCK_HEIGHT_EXCEEDED`      | ブロックハッシュの期限切れ     | 新しいブロックハッシュで再構築する                                                                             |
+| `BLOCKHASH_NOT_FOUND`        | ブロックハッシュが見つからない   | 新しいブロックハッシュで再構築する                                                                             |
+| `INSUFFICIENT_FUNDS_FOR_FEE` | SOLが不足している        | 手数料支払者に資金を補充するか、[手数料の抽象化](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)を使用する |
+| `INSTRUCTION_ERROR__CUSTOM`(コード1) | 送金に必要なSOLまたはトークンが不足している | ユーザーの残高を増やす必要がある                                                          |
+| `ACCOUNT_NOT_FOUND`          | アカウントが存在しない、または手数料支払者に資金がない | 手数料支払者に資金を補充するか、トランザクション内でATAを作成する |
+
+## ガスレストランザクション
+
+ユーザーはネットワーク手数料のためにSOLを入手するのではなく、ステーブルコインで支払うことを期待しています。ガスレストランザクションはこの問題を解決します。Venmoのユーザーが ACH手数料を意識しないのと同じです。完全な実装については、[手数料の抽象化](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)を参照してください。

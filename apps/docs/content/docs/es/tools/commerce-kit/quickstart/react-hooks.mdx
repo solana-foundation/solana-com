@@ -1,0 +1,569 @@
+---
+title: React Hooks
+description: Crea interfaces de pago personalizadas con los hooks de React de Solana Commerce
+---
+
+<Warning>
+  **Commerce Kit ya no recibe mantenimiento**
+
+  Los paquetes de Commerce Kit ya no reciben actualizaciones ni correcciones. Para nuevas integraciones de pago, usa [Solana Pay](/developers/docs/tools/solana-pay).
+</Warning>
+
+El paquete `@solana-commerce/sdk` ofrece hooks de React para crear experiencias de pago personalizadas en Solana. Estos hooks ofrecen control total sobre las transferencias de SOL y de tokens SPL, con gestión de estado integrada, lógica de reintento automática, manejo de errores y utilidades para la interfaz.
+
+Internamente, el SDK usa [TanStack Query](https://tanstack.com/query) para el almacenamiento en caché y la gestión de estado, [@solana/kit](https://github.com/anza-xyz/kit) para las primitivas de Solana, y funciona con `@solana-commerce/connector` para la conexión de la billetera.
+
+## Instalación
+
+```bash
+npm install @solana-commerce/sdk
+```
+
+## Configuración del proveedor
+
+### `ArcProvider`
+
+`ArcProvider` es el proveedor raíz que inicializa el cliente RPC de Solana, gestiona la configuración de red y proporciona conectividad con la blockchain a todos los hooks. Debe envolver cualquier componente que use los hooks del SDK.
+
+#### Props
+
+- **`config`** (`ArcWebClientConfig`) - Objeto de configuración del cliente Arc
+- **`children`** (`ReactNode`) - Componentes hijos que tendrán acceso a los
+  hooks
+- **`queryClient`** (`QueryClient`, opcional) - Cliente personalizado de TanStack Query. Si
+  no se proporciona, se crea una instancia predeterminada internamente.
+
+#### `ArcWebClientConfig`
+
+Configuración del cliente Arc que controla la conectividad RPC y los niveles de
+commitment.
+
+##### Campos obligatorios
+
+El proveedor se integra automáticamente con `@solana-commerce/connector` a través del hook `useConnectorClient`, por lo que no se necesita una configuración explícita del conector cuando se usa dentro de un `ConnectorProvider`.
+
+##### Campos opcionales
+
+- **`network`** (`'mainnet' | 'devnet' | 'testnet'`) - Red de Solana a la que
+  conectarse. Valor predeterminado: `'mainnet'`.
+
+- **`rpcUrl`** (`string`) - URL personalizada del endpoint RPC. Si no se proporciona, usa
+  los endpoints públicos de la red seleccionada.
+
+- **`commitment`** (`'processed' | 'confirmed' | 'finalized'`) - Nivel de
+  confirmación de la transacción. Valor predeterminado: `'confirmed'`.
+
+- **`debug`** (`boolean`) - Habilita el registro detallado en la consola para depuración.
+  Valor predeterminado: `false`.
+
+- **`autoConnect`** (`boolean`) - Conecta automáticamente con la billetera cuando el
+  componente se monta. Valor predeterminado: `true`.
+
+- **`storage`** (`Storage`) - Adaptador de almacenamiento personalizado para conservar las
+  preferencias de la billetera. Debe implementar:
+  - `getItem(key: string): string | null`
+  - `setItem(key: string, value: string): void`
+  - `removeItem(key: string): void`
+
+  Valor predeterminado: `window.localStorage` cuando está disponible (solo en navegador). Úsalo
+  para React Native (`AsyncStorage`) o para un almacenamiento personalizado compatible con SSR.
+
+#### Integración con `ConnectorProvider`
+
+El proveedor se integra con `ConnectorProvider` de `@solana-commerce/connector`. Envuelve siempre tu aplicación con `ConnectorProvider` antes que con `ArcProvider`:
+
+```tsx
+import { ConnectorProvider } from "@solana-commerce/connector";
+import { ArcProvider } from "@solana-commerce/sdk";
+
+function App() {
+  return (
+    <ConnectorProvider config={{ autoConnect: true }}>
+      <ArcProvider config={{ network: "mainnet", commitment: "confirmed" }}>
+        <YourApp />
+      </ArcProvider>
+    </ConnectorProvider>
+  );
+}
+```
+
+## Hooks principales
+
+### `useTransferSOL`
+
+Hook para transferir SOL con lógica de reintento automática, gestión de estado y funciones auxiliares para la interfaz. Está construido sobre TanStack Query para el almacenamiento en caché y la deduplicación de solicitudes.
+
+#### Firma
+
+```typescript
+function useTransferSOL(
+  initialToInput?: string,
+  initialAmountInput?: string
+): UseTransferSOLReturn;
+```
+
+#### Parámetros
+
+- **`initialToInput`** (`string`, opcional) - Valor inicial del campo de
+  dirección del destinatario. Útil para rellenar formularios previamente.
+- **`initialAmountInput`** (`string`, opcional) - Valor inicial del campo de
+  importe en SOL. Útil para rellenar formularios previamente.
+
+#### Valor de retorno
+
+```typescript
+interface UseTransferSOLReturn {
+  // Core transfer function
+  transferSOL: (options: TransferSOLOptions) => Promise<TransferSOLResult>;
+
+  // State
+  isLoading: boolean;
+  error: Error | null;
+  data: TransferSOLResult | null;
+  reset: () => void;
+
+  // UI Helpers
+  toInput: string;
+  amountInput: string;
+  setToInput: (value: string) => void;
+  setAmountInput: (value: string) => void;
+  handleToInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleAmountInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleSubmit: (event?: {
+    preventDefault?: () => void;
+  }) => Promise<TransferSOLResult | undefined>;
+  transferFromInputs: () => Promise<TransferSOLResult | undefined>;
+}
+```
+
+##### Función principal
+
+- **`transferSOL`** - Inicia una transferencia de SOL. Devuelve una promesa que se resuelve
+  cuando la transacción se confirma en la cadena.
+
+##### Propiedades de estado
+
+- **`isLoading`** (`boolean`) - `true` mientras se procesa la transacción
+  (firma, envío, confirmación). Úsalo para indicadores de carga y estados de
+  botones.
+
+- **`error`** (`Error | null`) - Objeto de error si la transacción falló en cualquier
+  etapa. `null` cuando no hay error. Los errores incluyen rechazos de la billetera, saldo
+  insuficiente, fallos de red, etc.
+
+- **`data`** (`TransferSOLResult | null`) - Objeto de resultado cuando la transacción
+  se realiza correctamente. Contiene la firma, las direcciones, los importes y los metadatos de la blockchain.
+  `null` antes de la primera transferencia exitosa.
+
+- **`reset`** (`() => void`) - Restablece el estado de la mutación y borra `error` y
+  `data`. Útil para flujos de reintento o para restablecer formularios al finalizar.
+
+##### Propiedades y métodos auxiliares para la interfaz
+
+El hook ofrece gestión de estado integrada para los campos de formulario:
+
+- **`toInput`** / **`setToInput`** - Estado controlado para el campo de
+  dirección del destinatario
+
+- **`amountInput`** / **`setAmountInput`** - Estado controlado para el campo de
+  importe (en SOL, no en lamports)
+
+- **`handleToInputChange`** - Manejador onChange preenlazado para el campo del destinatario:
+  `<input onChange={handleToInputChange} />`
+
+- **`handleAmountInputChange`** - Manejador onChange preenlazado para el campo del importe:
+  `<input onChange={handleAmountInputChange} />`
+
+- **`transferFromInputs`** - Método de conveniencia que transfiere SOL usando los
+  valores actuales de `toInput` y `amountInput`. Convierte automáticamente el importe de
+  SOL a lamports.
+
+- **`handleSubmit`** - Manejador de envío de formulario que llama a `transferFromInputs()`
+  y evita el comportamiento predeterminado del formulario. Úsalo con `<form onSubmit={handleSubmit}>`.
+
+#### Opciones
+
+```typescript
+interface TransferSOLOptions {
+  to: string | Address; // Recipient wallet address
+  amount: bigint; // Amount in lamports (1 SOL = 1,000,000,000 lamports)
+  from?: string | Address; // Optional sender address (defaults to connected wallet)
+}
+```
+
+- **`to`** (obligatorio) - Dirección de Solana del destinatario. Puede ser un string o un tipo `Address`
+  de `@solana/kit`.
+
+- **`amount`** (obligatorio) - Importe de la transferencia en **lamports** (no en SOL). Debe ser un
+  `bigint`. Usa `BigInt()` o la notación literal: `1_000_000_000n` = 1 SOL.
+
+- **`from`** (opcional) - Dirección del remitente. Si no se proporciona, usa la dirección de
+  la billetera conectada. Solo es necesario en casos de uso avanzados (p. ej., firmar en nombre de
+  otra cuenta).
+
+#### Resultado
+
+El resultado incluye los metadatos de la transacción, entre ellos los detalles de la transferencia y la
+firma de la transacción:
+
+```typescript
+interface TransferSOLResult {
+  signature: string; // Transaction signature (base58)
+  amount: bigint; // Amount transferred in lamports
+  from: Address; // Sender address
+  to: Address; // Recipient address
+  blockTime?: number; // Unix timestamp when transaction was processed
+  slot?: number; // Slot number where transaction was confirmed
+}
+```
+
+#### Arquitectura interna
+
+**Constructor de transacciones:** El hook usa un constructor de transacciones compartido que:
+
+- Obtiene blockhashes nuevos para cada transacción
+- Construye mensajes de transacción optimizados con comisiones mínimas
+- Firma las transacciones con la billetera conectada
+- Envía y confirma las transacciones en un solo flujo
+
+**Invalidación de caché:** Tras una transferencia exitosa, el hook invalida automáticamente
+las cachés de TanStack Query de:
+
+- Saldo del remitente (dirección `from`)
+- Saldo del destinatario (dirección `to`)
+
+Esto garantiza que cualquier componente que muestre saldos (p. ej., mediante `useArcClient`) se vuelva a consultar y actualice automáticamente sin intervención manual.
+
+**Conversión precisa de importes:** Al usar `transferFromInputs()`, el importe se
+convierte de SOL a lamports mediante aritmética basada en cadenas de texto para evitar errores de
+precisión de coma flotante. La conversión:
+
+- Valida el formato de entrada (rechaza números negativos o no válidos)
+- Admite hasta 9 decimales (1 lamport = 0.000000001 SOL)
+- Trunca o completa los valores fraccionarios según sea necesario
+- Lanza errores descriptivos ante entradas no válidas
+
+---
+
+### `useTransferToken`
+
+Al igual que `useTransferSOL`, este hook se usa para transferir tokens SPL. Además de gestionar las transferencias, el hook también se encarga de la creación automática de Associated Token
+Account (ATA) cuando es necesario.
+
+#### Firma
+
+```typescript
+function useTransferToken(
+  initialMintInput?: string,
+  initialToInput?: string,
+  initialAmountInput?: string
+): UseTransferTokenReturn;
+```
+
+#### Parámetros
+
+- **`initialMintInput`** (`string`, opcional) - Dirección inicial del mint del token.
+  Útil para transferencias de un token fijo.
+- **`initialToInput`** (`string`, opcional) - Dirección inicial del destinatario.
+- **`initialAmountInput`** (`string`, opcional) - Importe inicial en las unidades base
+  del token (teniendo en cuenta los decimales).
+
+#### Valor de retorno
+
+```typescript
+interface UseTransferTokenReturn {
+  // Core transfer function
+  transferToken: (
+    options: TransferTokenOptions
+  ) => Promise<TransferTokenResult>;
+
+  // State
+  isLoading: boolean;
+  error: Error | null;
+  data: TransferTokenResult | null;
+  reset: () => void;
+
+  // UI Helpers
+  mintInput: string;
+  toInput: string;
+  amountInput: string;
+  setMintInput: (value: string) => void;
+  setToInput: (value: string) => void;
+  setAmountInput: (value: string) => void;
+  handleMintInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleToInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleAmountInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleSubmit: (event?: {
+    preventDefault?: () => void;
+  }) => Promise<TransferTokenResult | undefined>;
+  transferFromInputs: () => Promise<TransferTokenResult | undefined>;
+}
+```
+
+El valor de retorno es similar al de `useTransferSOL`, pero incluye un estado adicional
+`mintInput` para la selección del token.
+
+#### Opciones
+
+```typescript
+interface TransferTokenOptions {
+  mint: string | Address; // Token mint address
+  to: string | Address; // Recipient wallet address
+  amount: bigint; // Amount in token's smallest unit
+  from?: string | Address; // Optional sender (defaults to connected wallet)
+  createAccountIfNeeded?: boolean; // Auto-create recipient's ATA (default: true)
+  retryConfig?: TransferRetryConfig; // Optional retry configuration
+}
+```
+
+##### Campos obligatorios
+
+- **`mint`** - Dirección del mint del token SPL. Por ejemplo:
+  - USDC: `'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'`
+  - USDT: `'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'`
+
+- **`to`** - Dirección de la billetera del destinatario (no su token account). El hook
+  deriva automáticamente la Associated Token Account correcta.
+
+- **`amount`** - Importe de la transferencia en la **unidad más pequeña** del token. Debe tener en cuenta
+  los decimales del token:
+  - USDC (6 decimales): `1_000_000n` = 1 USDC
+  - Tokens envueltos de SOL (9 decimales): `1_000_000_000n` = 1 token
+
+##### Campos opcionales
+
+- **`from`** - Dirección de la billetera del remitente. Por defecto, la billetera conectada.
+
+- **`createAccountIfNeeded`** (valor predeterminado: `true`) - Si el destinatario no tiene
+  una token account para este mint, se crea automáticamente como parte de la
+  transacción. Si es `false`, la transferencia fallará si la cuenta del destinatario
+  no existe.
+
+  _Nota:_ Crear una token account tiene un depósito de rent reembolsable de aproximadamente
+  0.0015 SOL en mainnet (a octubre de 2026). Lo paga el remitente.
+
+- **`retryConfig`** - Configuración del reintento automático por expiración del blockhash.
+  Consulta [Configuración de reintentos](#retry-configuration).
+
+#### Resultado
+
+El resultado incluye los metadatos de la transacción, entre ellos los detalles de la transferencia y la
+firma de la transacción:
+
+```typescript
+interface TransferTokenResult {
+  signature: string; // Transaction signature
+  mint: Address; // Token mint address
+  amount: bigint; // Amount transferred
+  from: Address; // Sender wallet address
+  to: Address; // Recipient wallet address
+  fromTokenAccount: Address; // Sender's token account
+  toTokenAccount: Address; // Recipient's token account
+  createdAccount?: boolean; // Whether recipient's ATA was created
+  blockTime?: number; // Transaction timestamp
+  slot?: number; // Block slot number
+}
+```
+
+#### Configuración de reintentos
+
+El hook incluye una lógica de reintento sofisticada para gestionar la expiración del blockhash,
+que ocurre con frecuencia durante la congestión de la red.
+
+```typescript
+interface TransferRetryConfig {
+  maxAttempts?: number; // Max retry attempts (default: 3)
+  baseDelay?: number; // Base delay in ms (default: 1000)
+  backoffMultiplier?: number; // Backoff multiplier (default: 1)
+}
+```
+
+- **`maxAttempts`** - Número máximo de intentos de transacción. Cada intento
+  obtiene un blockhash nuevo. Valor predeterminado: `3`.
+
+- **`baseDelay`** - Retraso en milisegundos antes del primer reintento. Valor predeterminado:
+  `1000` (1 segundo).
+
+- **`backoffMultiplier`** - Multiplicador del backoff exponencial. Cada reintento espera
+  `baseDelay * (backoffMultiplier ^ attemptNumber)` milisegundos.
+  - `1` = backoff lineal (1s, 1s, 1s)
+  - `1.5` = backoff exponencial (1s, 1.5s, 2.25s)
+  - `2` = backoff exponencial agresivo (1s, 2s, 4s)
+
+**Cómo funciona el reintento:**
+
+1. **Primer intento:** La transacción se construye con el blockhash actual y se envía
+2. **El blockhash expira:** Si el blockhash caduca antes de la confirmación,
+   Solana rechaza la transacción
+3. **Reintento automático:** El hook detecta la expiración, obtiene un blockhash nuevo,
+   reconstruye la transacción y la vuelve a enviar
+4. **Backoff exponencial:** Cada reintento espera más tiempo para evitar la congestión de la red
+5. **Fallo final:** Tras `maxAttempts`, lanza `BlockhashExpirationError`
+   con contexto
+
+**Cuándo no se activan los reintentos:**
+
+- Los errores que no se deben al blockhash (fondos insuficientes, cuentas no válidas, etc.) se lanzan
+  de inmediato sin reintentar
+- Solo los errores de expiración del blockhash activan el mecanismo de reintento
+
+#### Arquitectura interna
+
+**Gestión de ATA:**
+
+- Deriva las Associated Token Accounts de forma determinista con
+  `findAssociatedTokenPda` (_Nota: por ahora solo se admite el Token Program_)
+- Comprueba si el remitente tiene una token account (falla rápido si el remitente no tiene
+  el token)
+- Comprueba si el destinatario tiene una token account (la crea si es necesario y
+  `createAccountIfNeeded: true`)
+- Las comprobaciones de cuentas solo se ejecutan en el primer intento para evitar llamadas RPC redundantes
+  durante los reintentos
+
+**Invalidación de caché:** Si la operación es exitosa, invalida las cachés de TanStack Query de:
+
+- Saldo de tokens del remitente para este mint
+- Saldo de tokens del destinatario para este mint
+- Datos de cuentas relacionados
+
+Esto mantiene sincronizados automáticamente todos los componentes de la interfaz que muestran saldos.
+
+### `useArcClient`
+
+Hook para acceder al cliente RPC de Solana subyacente, al estado de la billetera y a la configuración de red. Es un hook de bajo nivel para casos de uso avanzados que necesitan
+acceso RPC directo.
+
+#### Firma
+
+```typescript
+function useArcClient(): ArcClientSnapshot;
+```
+
+#### Valor de retorno
+
+```typescript
+interface ArcClientSnapshot {
+  // Wallet State
+  wallet: {
+    wallets: StandardWalletInfo[];
+    selectedWallet: Wallet | null;
+    connected: boolean;
+    connecting: boolean;
+    address: Address | null;
+    signer: TransactionSigner | null;
+    accounts?: Array<{ address: Address; icon?: string; raw?: unknown }>;
+    selectedAccount?: Address | null;
+    capabilities?: { walletSupportsVersioned: boolean };
+    connectors?: Array<{
+      id: string;
+      name: string;
+      icon?: string;
+      available: () => boolean;
+      connect: () => Promise<void>;
+    }>;
+  };
+
+  // Network Configuration
+  network: {
+    rpcUrl: string;
+    isMainnet: boolean;
+    isDevnet: boolean;
+    isTestnet: boolean;
+    canAirdrop: boolean;
+    clusterInfo: ClusterInfo; // { name, rpcUrl, wsUrl?, ... }
+  };
+
+  // Client Configuration
+  config: ArcWebClientConfig;
+
+  // Actions
+  select: (walletName: string) => Promise<void>;
+  disconnect: () => Promise<void>;
+  selectAccount: (accountAddress: Address) => Promise<void>;
+}
+```
+
+##### Estado
+
+`ArcClientSnapshot` extiende `ArcWebClient`, que proporciona acceso a:
+
+- estado de la billetera (dirección, firmante, billeteras disponibles, funciones y estado de la billetera)
+- configuración de red (endpoint RPC, `isMainnet`/`isDevnet`/`isTestnet`,
+  `canAirdrop` y `clusterInfo.name`)
+
+#### Casos de uso
+
+**Consultas RPC directas:**
+
+```tsx
+import { useState, useEffect } from "react";
+import { useArcClient } from "@solana-commerce/sdk";
+import { createSolanaRpc } from "@solana/kit";
+
+function AccountBalance() {
+  const { network, wallet } = useArcClient();
+  const [balance, setBalance] = useState<bigint | null>(null);
+
+  useEffect(() => {
+    if (!wallet.address) return;
+
+    const rpc = createSolanaRpc(network.rpcUrl);
+
+    async function fetchBalance() {
+      // getBalance resolves to { context, value }
+      const { value } = await rpc.getBalance(wallet.address!).send();
+      setBalance(value);
+    }
+
+    fetchBalance();
+  }, [wallet.address, network.rpcUrl]);
+
+  if (!wallet.address) return <div>Connect wallet to see balance</div>;
+
+  if (balance === null) return <div>Loading balance...</div>;
+
+  return <div>Balance: {(Number(balance) / 1e9).toFixed(4)} SOL</div>;
+}
+```
+
+**Componentes con reconocimiento de red:**
+
+```tsx
+function NetworkIndicator() {
+  const { network } = useArcClient();
+
+  return (
+    <div>
+      <span>Network: {network.clusterInfo.name}</span>
+      {network.canAirdrop && <button onClick={handleAirdrop}>Airdrop</button>}
+    </div>
+  );
+}
+```
+
+**Renderizado condicional según la billetera:**
+
+```tsx
+function SendButton() {
+  const { wallet } = useArcClient();
+  const { transferSOL, isLoading } = useTransferSOL();
+
+  if (!wallet.address) {
+    return <div>Connect wallet to send SOL</div>;
+  }
+
+  return (
+    <button
+      onClick={() =>
+        transferSOL({
+          to: "recipient-address",
+          amount: BigInt(1_000_000_000)
+        })
+      }
+      disabled={isLoading}
+    >
+      {isLoading ? "Sending..." : "Send 1 SOL"}
+    </button>
+  );
+}
+```

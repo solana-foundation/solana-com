@@ -1,0 +1,258 @@
+---
+title: React
+description:
+  Bagikan klien Kit ke seluruh aplikasi React Anda dengan @solana/react dan hook plugin wallet.
+---
+
+`@solana/react` memublikasikan klien Kit ke pohon komponen Anda melalui satu
+provider, lalu hook membaca data RPC, subscription, dan status wallet darinya. Hook
+wallet browser ada di `@solana/kit-plugin-wallet/react` dan membaca provider yang
+sama — tidak ada provider wallet terpisah.
+
+## Instal
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+`@solana/kit-plugin-wallet` 0.23 membutuhkan React 19.3.1 atau yang lebih baru, sehingga perintah
+tersebut juga memperbarui React; proyek yang dibuat dengan React versi lama akan gagal dengan
+`ERESOLVE`. `@solana-program/system` menyediakan instruksi transfer yang digunakan di
+[Kirim transaksi](#send-a-transaction).
+
+## Bangun klien
+
+Bangun klien satu kali, pada cakupan modul, di luar pohon React. Di browser,
+`walletSigner` menjadikan wallet yang terhubung sebagai fee payer sekaligus identitas.
+
+```tsx client.ts
+import { createClient } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { walletSigner } from "@solana/kit-plugin-wallet";
+
+export const client = createClient()
+  .use(walletSigner({ chain: "solana:devnet" }))
+  .use(solanaRpc({ rpcUrl: "https://api.devnet.solana.com" }));
+
+export type AppClient = Awaited<typeof client>;
+```
+
+`walletSigner` menambahkan `client.wallet` (penemuan dan koneksi Wallet Standard),
+dan `solanaRpc` menambahkan `client.rpc` beserta helper `client.sendTransaction`.
+Ekspor tipe klien yang dibungkus dengan `Awaited<>` agar tetap benar jika Anda nantinya
+menambahkan plugin yang diselesaikan secara asinkron, lalu teruskan `AppClient` tersebut ke setiap
+pemanggilan `useClient`.
+
+## Bungkus pohon Anda satu kali
+
+`ClientProvider` memublikasikan klien. Hook data (`useRequest`,
+`useSubscription`, `useTrackedData`) membacanya melalui `useClient`. Hook wallet
+di bawah memerlukan klien yang sama untuk diteruskan secara eksplisit sebagai argumen pertamanya.
+
+```tsx providers.tsx
+"use client";
+
+import { ClientProvider } from "@solana/react";
+import { client } from "./client";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <ClientProvider client={client}>{children}</ClientProvider>;
+}
+```
+
+## Hook wallet
+
+Hook wallet memerlukan klien dengan plugin wallet yang terpasang (misalnya
+`walletSigner`). Dapatkan dari `useClient<AppClient>()` dan teruskan sebagai argumen
+pertama setiap hook — ini menjaga aplikasi bertipe penuh dari ujung ke ujung, alih-alih bergantung pada
+pencarian context.
+
+- `useWallets(client)` — wallet Wallet Standard yang ditemukan untuk chain
+  milik klien.
+- `useWalletStatus(client)` —
+  `"pending" | "disconnected" | "connecting" | "connected" | "disconnecting" | "reconnecting"`.
+- `useConnectedWallet(client)` — `{ account, signer, wallet }` atau `null`.
+  `signer` bernilai `null` untuk wallet read-only.
+- `useConnect(client)` / `useDisconnect(client)` — mengembalikan `ActionResult`
+  yang `dispatch` (dan `dispatchAsync`)-nya menjalankan aksi, sedangkan `isRunning`,
+  `status`, `data`, `error`, dan `reset` melacak hasilnya.
+
+```tsx
+"use client";
+
+import {
+  useConnect,
+  useConnectedWallet,
+  useDisconnect,
+  useWallets,
+  useWalletStatus
+} from "@solana/kit-plugin-wallet/react";
+import { useClient } from "@solana/react";
+import type { AppClient } from "./client";
+
+function WalletPanel() {
+  const client = useClient<AppClient>();
+  const status = useWalletStatus(client);
+  const wallets = useWallets(client);
+  const connected = useConnectedWallet(client);
+  const connect = useConnect(client);
+  const disconnect = useDisconnect(client);
+
+  if (status === "pending") return null; // wait out auto-reconnect
+
+  if (connected) {
+    return (
+      <div>
+        <p>{connected.account.address}</p>
+        <button onClick={() => disconnect.dispatch()}>Disconnect</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {wallets.map((wallet) => (
+        <button
+          key={wallet.name}
+          disabled={connect.isRunning}
+          onClick={() => connect.dispatch(wallet)}
+        >
+          Connect {wallet.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+
+<Security title="A connected wallet isn't a signed-in user">
+  `useConnectedWallet` mengembalikan alamat yang dilaporkan wallet ke halaman ini.
+  Server Anda tidak pernah melihat koneksi tersebut, dan klien mana pun dapat mengirimkan alamat
+  apa pun. Sebelum server Anda mengembalikan data pengguna atau bertindak atas nama mereka, minta
+  wallet menandatangani challenge dan verifikasi tanda tangan di server. Lihat
+  [Tandatangani Pesan & Autentikasi Pengguna](/developers/docs/frontend/messages-and-auth).
+</Security>
+
+## Kirim transaksi
+
+`useClient` mengembalikan klien yang sama dengan yang Anda publikasikan. Bangun instruksi dengan
+klien program yang dihasilkan dan kirim melalui `client.sendTransaction`.
+
+```tsx
+"use client";
+
+import { address, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { useClient } from "@solana/react";
+import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+import type { AppClient } from "./client";
+
+function SendSol({ destination }: { destination: string }) {
+  const client = useClient<AppClient>();
+  const connected = useConnectedWallet(client);
+
+  async function handleSend() {
+    if (!connected?.signer) return;
+    const transfer = getTransferSolInstruction({
+      source: connected.signer,
+      destination: address(destination),
+      amount: lamports(10_000_000n) // 0.01 SOL
+    });
+    const result = await client.sendTransaction([transfer]);
+    console.log("sent", result.context.signature);
+  }
+
+  return (
+    <button disabled={!connected?.signer} onClick={handleSend}>
+      Send 0.01 SOL
+    </button>
+  );
+}
+```
+
+Meneruskan tipe `AppClient` yang diekspor ke `useClient` memberi hook klien lengkap
+yang diperluas plugin sehingga `client.rpc` dan `client.sendTransaction` memiliki tipe.
+
+<Security title="Build only what the user asked for">
+  Sebagian besar wallet menampilkan simulasi transaksi kepada pengguna, bukan apa yang dijanjikan
+  UI Anda. Jaga agar keduanya tetap selaras:
+
+  - Bangun transaksi dari nilai yang ada di layar: penerima, jumlah,
+    dan token yang dapat dilihat pengguna.
+  - Tambahkan hanya instruksi yang dibutuhkan oleh aksi pengguna. Banyak wallet memperingatkan pengguna
+    tentang persetujuan token dan perubahan otoritas, jadi jangan menambahkannya kecuali
+    aksi tersebut memerlukannya.
+  - Parse input dengan `address()`, yang melemparkan error pada alamat yang salah format, dan
+    periksa jenis akun penerima sebelum mengirim (lihat
+    [Verifikasi Alamat](/developers/docs/payments/send-payments/verify-address)).
+  - Dekode setiap transaksi yang dikembalikan server Anda atau API pihak ketiga, dan periksa
+    fee payer, program, dan instruksinya sebelum Anda meneruskannya ke
+    wallet.
+</Security>
+
+## Baca data
+
+`@solana/react` menyediakan hook yang membaca melalui klien:
+
+- `useRequest(source)` — pembacaan RPC satu kali; mengembalikan
+  `{ data, error, status, refresh }`.
+- `useSubscription(source)` — subscription langsung; mengembalikan
+  `{ data, error, reconnect, status }`.
+- `useTrackedData(spec)` — nilai awal dari RPC yang dijaga tetap segar oleh subscription.
+
+```tsx
+"use client";
+
+import { address } from "@solana/kit";
+import { useClient, useRequest } from "@solana/react";
+import { useMemo } from "react";
+import type { AppClient } from "./client";
+
+function Balance({ owner }: { owner: string }) {
+  const client = useClient<AppClient>();
+  const source = useMemo(
+    () => client.rpc.getBalance(address(owner)),
+    [client, owner]
+  );
+  const { data, status, refresh } = useRequest(source);
+
+  if (status === "fetching") return <p>Loading…</p>;
+  if (status === "error") return <p role="alert">RPC error</p>;
+
+  return (
+    <div>
+      <p>Lamports: {data?.value.toString()}</p>
+      <button onClick={() => refresh()}>Refresh</button>
+    </div>
+  );
+}
+```
+
+Memoize source (dengan `useMemo`, atau `useCallback` untuk fungsi) agar hook
+mengambil ulang data hanya ketika inputnya berubah, bukan pada setiap render.
+
+Untuk caching dan revalidasi, subpath `@solana/react/swr` dan `@solana/react/query`
+membungkus hook yang sama untuk [SWR](https://swr.vercel.app) dan
+[TanStack Query](https://tanstack.com/query).
+
+## Pola umum untuk developer Solana
+
+- **Satu provider**: `ClientProvider` adalah satu-satunya provider yang Anda butuhkan; dapatkan
+  klien dengan `useClient<AppClient>()` dan teruskan ke hook wallet.
+- **Sadar server component**: Tandai hanya komponen leaf yang memanggil hook dengan
+  `"use client"`; pembacaan di server dapat menggunakan klien Kit RPC biasa tanpa wallet.
+- **Pengujian**: Publikasikan klien tiruan (mock) melalui `ClientProvider` untuk mensimulasikan
+  wallet dan respons RPC.
+
+<Warning>
+  **Dua keluarga hook, nama sama**
+
+  `useSignIn` dan `useSignMessage` ada di `@solana/react` (menerima argumen
+  `UiWalletAccount`) maupun `@solana/kit-plugin-wallet/react` (menerima
+  `client` sebagai gantinya, mengembalikan `ActionResult`). Gunakan versi
+  `@solana/kit-plugin-wallet/react` dengan pola klien di atas; hook wallet
+  `@solana/react` yang lama sedang digantikan.
+</Warning>
+
+Padukan panduan ini dengan [ringkasan klien Kit](/developers/docs/frontend/client) untuk
+memahami klien tempat setiap hook membaca.

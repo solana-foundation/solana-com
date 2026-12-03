@@ -1,0 +1,188 @@
+---
+title: Railway へのデプロイ
+description: Railway へのワンクリックデプロイ
+---
+
+[Railway](https://railway.com/) は、自動 SSL、ドメイン管理、組み込みのモニタリングを備え、Kora ノードを簡単にデプロイできる環境を提供します。このガイドでは、シンプルな Docker イメージと Railway CLI を使用して、Railway 上に Kora ノードをセットアップする手順を説明します。
+
+## 前提条件
+
+- [Railway アカウント](https://railway.app)
+- [Railway CLI](https://docs.railway.com/cli) がインストール済みであること
+- 秘密鍵の作成に使用する [Solana CLI](/developers/docs/quickstart)
+- [Solana RPC エンドポイント](https://solana.com/rpc)
+
+## ステップ 1: デプロイ用ファイルを準備する
+
+Kora ノード用の新しいディレクトリを作成します。
+
+```bash
+mkdir my-kora-node
+cd my-kora-node
+```
+
+サンプルの設定ファイルをディレクトリに追加します。
+
+- [kora.toml](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/deploy/kora.toml)
+- [signers.toml](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/deploy/signers.toml)
+
+次に、公式の Kora v2.0.5 イメージをベースに、設定ファイルを追加する `Dockerfile` を作成します。
+
+```dockerfile title="Dockerfile"
+FROM ghcr.io/solana-foundation/kora:v2.0.5
+
+WORKDIR /app
+COPY kora.toml signers.toml ./
+
+# kora reads RPC_URL and KORA_PRIVATE_KEY from the environment; Railway sets PORT
+CMD kora --config kora.toml rpc start --signers-config signers.toml --port ${PORT:-8080}
+```
+
+> **注意:** リポジトリの
+> [サンプル Dockerfile](https://github.com/solana-foundation/kora/blob/v2.0.5/examples/deploy/Dockerfile)
+> は使用しないでください。このファイルは `rust:1.88` 上で `cargo install kora-cli` を実行しますが、現在の依存関係のリリースは Rust 1.89 を必要とするため、このビルドは失敗します。イメージ内で
+> Kora をコンパイルしたい場合は、`FROM rust:1.89`（またはそれ以降）と
+> `RUN cargo install kora-cli@2.0.5 --locked` を使用してください。
+
+ディレクトリは次のような構成になっているはずです。
+
+```bash
+my-kora-node/
+├── kora.toml
+├── signers.toml
+└── Dockerfile
+```
+
+## ステップ 2: Railway にデプロイする
+
+プロジェクトのディレクトリから Railway にログインします。
+
+```bash
+# Login to Railway
+railway login
+```
+
+画面に表示される instructions に従って、アカウントでログインします。
+
+ディレクトリ内で Railway プロジェクトを初期化します。
+
+```bash
+railway init
+```
+
+Railway から次の操作を求められます。
+
+1. 新しいプロジェクトを作成するか、既存のプロジェクトを選択する
+2. プロジェクト名を選択する（例:「my-kora-node」）
+
+### アプリケーションをデプロイする
+
+```bash
+# Deploy the application
+railway up
+```
+
+これにより、次の処理が行われます。
+
+- ファイルを Railway にアップロードする
+- Docker イメージをビルドする
+- アプリケーションをデプロイする
+
+**期待される出力:**
+
+```
+Deploy complete
+Starting Container
+```
+
+コンテナはすぐに停止し、デプロイログには `Environment variable 'KORA_PRIVATE_KEY' required for signer 'main_signer' is not set` と表示されます。環境変数がまだ設定されていないため、これは想定どおりの動作です。次の手順で環境変数を設定します。
+
+## ステップ 3: 環境変数を設定する
+
+[railway.app](https://railway.app) で Railway ダッシュボードを開き、プロジェクトに移動します。プロジェクト内で「Settings」>「Variables」をクリックします。
+
+<Frame caption="Kora 用の Railway 環境変数">
+  ![Kora 用の Railway 環境変数](/docs-assets/assets/docs/tools/kora/deploy/railway-variables.jpg)
+</Frame>
+
+次の環境変数を追加します。
+
+| 変数           | 値                            | 説明                                                                  |
+| ------------------ | -------------------------------- | ---------------------------------------------------------------------------- |
+| `RPC_URL`          | `https://api.mainnet.solana.com` | Solana RPC エンドポイント                                                          |
+| `KORA_PRIVATE_KEY` | `[12,34,...]` または base58 文字列 | Solana の秘密鍵: keypair ファイルのバイト配列、または base58 形式      |
+| `RUST_LOG`         | `info`                           | デバッグ用のログレベル                                                      |
+
+> **セキュリティ警告**: この秘密鍵は、手数料の支払いに使われる SOL にアクセスできます。
+> Kora ノード専用の keypair を使用し、トランザクション手数料として使ってもよい分の SOL だけをチャージしてください。
+> 署名者の詳細については、[署名者ガイド](/developers/docs/tools/kora/operators/signers)をご覧ください。
+
+### 秘密鍵の取得方法
+
+新しい keypair を作成する必要がある場合は、次のコマンドを実行します。
+
+```bash
+# Generate new keypair
+solana-keygen new --outfile ~/.config/solana/kora-keypair.json
+
+# Print the private key as a byte array to paste into KORA_PRIVATE_KEY
+cat ~/.config/solana/kora-keypair.json
+
+# Print the public key (the fee payer address to fund)
+solana-keygen pubkey ~/.config/solana/kora-keypair.json
+```
+
+`solana-keygen` は、キーを 64 個の数値からなる JSON 配列として書き出します。Kora は、その配列、base58 エンコードされた秘密鍵、または keypair ファイルへのパス（[Signers](/developers/docs/tools/kora/operators/signers#private-key-signer) を参照）を受け付けます。ノードがスポンサーするトランザクション手数料を支払えるだけの SOL を、公開鍵にチャージしてください。
+
+## ステップ 4: 再デプロイする
+
+変数を保存すると、サーバーの再デプロイを促されるので、再デプロイを実行してください。
+
+## ステップ 5: デプロイをテストする
+
+### 公開エンドポイントを生成する
+
+エンドポイントにリクエストを送信するには、公開ドメインを生成する必要があります。デプロイの画面から「Settings」&gt;「Generate domain」に進みます。
+
+<Frame caption="Railway のドメイン設定">
+  ![Railway のドメイン設定](/docs-assets/assets/docs/tools/kora/deploy/railway-domain.jpg)
+</Frame>
+
+デフォルトのポート「8080」を使用し、「Generate Domain」をクリックします。
+
+`https://my-kora-node.railway.app/` のようなドメインが発行されます。
+
+### 設定エンドポイントをテストする
+
+```bash
+curl -X POST https://my-kora-node.railway.app \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getConfig","params":[]}' | jq
+```
+
+**期待されるレスポンス:**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "fee_payers": ["YourPublicKeyHere..."],
+    "validation_config": {
+      "max_allowed_lamports": 1000000,
+      "allowed_programs": [...],
+      "allowed_spl_paid_tokens": [...]
+      // ...
+    }
+  }
+}
+```
+
+これで Kora ノードが稼働しました。
+
+**お困りですか？**
+
+- **[Kora ノードオペレーターガイド](/developers/docs/tools/kora/operators)** - よくある問題と解決方法
+- **[Railway ドキュメント](https://docs.railway.app/)** - プラットフォーム固有のヘルプ
+- **[GitHub Issues](https://github.com/solana-foundation/kora/issues)** - バグの報告やサポートの依頼
+- **[Solana Stack Exchange](https://solana.stackexchange.com/)** - 質問や知見の共有（必ず `kora` タグを使用してください）

@@ -1,0 +1,169 @@
+---
+title: 保有者をゲートで制限する
+sidebarTitle: "2. 保有者をゲートで制限する"
+description:
+  アドレスをオンチェーンの許可リストに追加し、ゲートを通じてそのtoken accountのフリーズを解除できるようにします。また、リストにないアドレスがトークンを保有できないことを確認します。
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/create-the-mint
+related:
+  - /developers/docs/tokenization/token-acl
+  - /developers/docs/tokens/extensions/default-state
+  - /developers/docs/tokenization/tutorials/issuing/operate-the-token
+"og:title": Allowlist Token Holders with Token ACL on Solana
+"twitter:title": Allowlist Token Holders with Token ACL on Solana
+---
+
+import WireGate from "/snippets/examples/paths/assets/gated-token/wire-gate.mdx";
+import AllowlistAdd from "/snippets/examples/paths/assets/gated-token/allowlist-add.mdx";
+import FetchList from "/snippets/examples/paths/assets/gated-token/fetch-list.mdx";
+import Mint from "/snippets/examples/paths/assets/gated-token/mint.mdx";
+import TransferBlocked from "/snippets/examples/paths/assets/gated-token/transfer-blocked.mdx";
+
+このミントは、すべてのtoken accountをフリーズ状態で作成します。このステップではゲートを使用します。承認したアドレスはオンチェーンのリストに基づいてアカウントのフリーズを解除でき、承認していないアドレスは解除できません。
+
+## 仕組みの全体像
+
+3つのプログラムが連携して動作します。
+
+1. **Token-2022**はミントを保持し、新しいアカウントをすべてフリーズ状態で作成します。
+2. **Token ACLプログラム**は、ミントごとのconfigアカウントを通じて委任されたフリーズ権限を保持し、パーミッションレスなフリーズ解除(thaw)を提供します。誰が資格を満たすかは判断しません。
+3. **ゲートプログラム**がその判断を行います。アドレスベースのリストをゲートとして使う場合、資格を満たすとはリストに載っていることを意味します。
+
+発行者には3つの操作権限が残っています。アカウントを直接フリーズまたはフリーズ解除すること、ゲートプログラムを入れ替えること、Token ACLからフリーズ権限を取り戻すことです。
+
+```mermaid
+flowchart TD
+  accTitle: How Token ACL thaws a holder's account
+  accDescr: A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations.
+  H["New holder account<br/>Opens frozen"] -->|permissionless thaw| ACL["Token ACL program<br/>Holds the freeze authority<br/>Does not decide who qualifies"]
+  CA["Token ACL config authority<br/>Fee payer in this tutorial<br/>Can freeze or thaw directly, swap the gate, or reclaim the freeze authority"] -.-> ACL
+  ACL -->|asks| G["Gate program<br/>Does the wallet qualify?"]
+  ACL -.->|or asks| CG["Custom gate<br/>Issuer-written logic, for example<br/>onchain identity checks"]
+  G -.-> L["List, one entry per wallet<br/>Allowlist mode: listed wallets qualify<br/>Blocklist mode: unlisted wallets qualify"]
+  K["Offchain checks<br/>KYC and sanctions screening<br/>Attestations"] --> LO["List operator<br/>Issuer, transfer agent, or provider"]
+  LO -->|adds and removes wallets| L
+  G -->|yes| OK["Account thawed<br/>Later transfers are ordinary transfers"]
+  G -->|no| NO["Account stays frozen<br/>The transaction fails"]
+  class G focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2b7f15c6b6bf">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2b7f15c6b6bf-light.svg" alt="How Token ACL thaws a holder's account. A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2b7f15c6b6bf.svg" alt="How Token ACL thaws a holder's account. A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2b7f15c6b6bf-sm-light.svg" alt="How Token ACL thaws a holder's account. A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2b7f15c6b6bf-sm.svg" alt="How Token ACL thaws a holder's account. A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations." />
+</div>
+
+<Steps titleSize="h3">
+
+<Step title="ゲートが設定されていることを確認する">
+
+前のステップの作成トランザクションで、フリーズ権限のToken ACLミントconfigへの委譲、許可リストの作成、ゲートのリストへの紐付け、パーミッションレスなフリーズ解除の有効化がすでに完了しています。[inspect-mintの出力](/developers/docs/tokenization/tutorials/issuing/create-the-mint#confirm-what-you-built)で確認できます。フリーズ権限は`$MINT_CONFIG`で、これはToken ACLプログラム(`TACLkU6CiCdkQN2MjoyDkVg2yAH9zkxiHDsiztQ52TP`)のprogram-derived addressであり、プログラムID自体ではありません。
+
+フリーズ権限がそれ以外の場合、ミントはToken ACLなしで作成されており、ゲートを通じてアカウントのフリーズを解除することはできません。修正できるかどうかは、フリーズ権限が何であるかによって決まります。
+
+<Accordion title="ゲートなしで作成されたミントにゲートを設定する">
+
+`inspect-mint`の出力にあるフリーズ権限から確認します。
+
+- **自分のキー**:復旧可能です。そのキーで署名したToken ACLのcreate config instructionにより、フリーズ権限を引き継ぎます。以下のスクリプトを実行してください。
+- **なし**:一度解除されたフリーズ権限は復元できません。どのアカウントのフリーズも解除できないため、このミントにゲートを設定することはできません。新しいミントを作成してください。
+- **その他のアドレス**:そのキーを保有する人がcreate config instructionに署名する必要があります。誰も署名できない場合は、新しいミントを作成してください。
+
+このスクリプトは、作成時の`enableSrfc37: true`と同じ処理を、現在のフリーズ権限である手数料支払者が署名する1つのトランザクションで実行します。[始める前に](/developers/docs/tokenization/tutorials/issuing#before-you-start)で用意したMosaic SDKプロジェクト向けに書かれています。`wire-gate.ts`として保存し、`$MINT`をexportした状態で実行してください。
+
+<WireGate />
+
+出力された2つのアドレスをexportし、もう一度`inspect-mint`を実行して、フリーズ権限がToken ACLミントconfigになっていることを確認します。
+
+```bash Terminal
+export LIST=<the allowlist>
+export MINT_CONFIG=<the freeze authority>
+```
+
+<Warning>
+先に`spl-token authorize $MINT freeze <address>`などでフリーズ権限を手動で移さないでください。Token ACLのcreate config instructionは現在のフリーズ権限による署名が必要で、権限の移行もこのinstruction自身が行います。フリーズ権限をToken ACLプログラムやミントconfigのアドレスに手動で設定すると、そのアドレスは署名できないため、create configはカスタムプログラムエラー`0x0`(`InvalidAuthority`)で失敗します。その後はフリーズ権限を動かせなくなり、ミントにゲートを設定できなくなります。
+</Warning>
+
+</Accordion>
+
+</Step>
+
+<Step title="承認する保有者を作成する">
+
+オンボード済みクライアント用のキーを生成し、自身でトランザクション手数料を支払えるように、手数料支払者から資金を送ります。`${RPC_URL:-devnet}`により、Solana CLIはスクリプトと同じネットワークを参照します。
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-holder.json
+export HOLDER=$(solana-keygen pubkey ~/.config/solana/demo-holder.json)
+solana transfer $HOLDER 0.1 --allow-unfunded-recipient \
+  --keypair ~/.config/solana/tokenization-demo.json --url ${RPC_URL:-devnet}
+```
+
+</Step>
+
+<Step title="保有者を許可リストに追加する">
+
+これはオンボーディングの判断を記録するものです。`allowlist-add.ts`(Rustの場合は`src/bin/allowlist-add.rs`)として保存し、`$HOLDER`を指定して実行してください。
+
+<AllowlistAdd />
+
+リストを読み戻して確認します。スクリプトは`$LIST`からリストを取得します。これは`create-the-mint`が出力した許可リストのアドレスです。
+
+<FetchList />
+
+</Step>
+
+<Step title="保有者にミントする">
+
+ミントすると、保有者のtoken accountの作成とフリーズ解除が同じトランザクション内で行われます。スクリプトは、アカウント作成とミントの間にToken ACLのパーミッションレスなフリーズ解除を挿入し、保有者がリストに載っているため、ゲートプログラムがそれを承認します。保有者がリストに載っていない場合はトランザクション全体が失敗するため、一部だけミントされた状態にはなりません。`mint.ts`(Rustの場合は`src/bin/mint.rs`)として保存し、`$HOLDER 1000`を指定して実行してください。
+
+<Mint />
+
+このミントでは手数料支払者がミント権限を持っているため、手数料支払者が署名します。ミント権限が専用のキーにある場合は、このスクリプトがそのキーを使用し、他のキーでは供給量を作成できません。
+
+Mosaic SDKの出力は、デコードされたToken ACLミントconfigとアドレスから始まります。`@solana/token-acl-sdk` 0.4.0がパーミッションレスなフリーズ解除を構築する際に出力するもので、トランザクションの一部ではありません。
+
+</Step>
+
+<Step title="ゲートが保有者以外を拒否することを確認する">
+
+3つ目のキーを生成してリストには追加せず、保有者からそのキーへトークンを送信します。`transfer.ts`(Rustの場合は`src/bin/transfer.rs`)として保存し、`$OUTSIDER 1`を指定して実行してください。
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-outsider.json
+export OUTSIDER=$(solana-keygen pubkey ~/.config/solana/demo-outsider.json)
+```
+
+<TransferBlocked />
+
+失敗します。転送処理は部外者のtoken accountを作成し、そのためのパーミッションレスなフリーズ解除を挿入します。Token ACLは判断をゲートプログラムに委ね、ゲートはリストにないウォレットをカスタムプログラムエラー`0x1002`(4098)で拒否します。転送instructionは実行されません。また、RPCノードがシミュレーションの段階でトランザクションを拒否するため、トランザクションはチェーンに載らず、手数料も発生しません。
+
+次に、`allowlist-add`で部外者をリストに追加し、同じ転送をもう一度実行します。
+
+```bash Terminal
+npx tsx allowlist-add.ts $OUTSIDER
+npx tsx transfer.ts $OUTSIDER 1
+```
+
+Rustでは、`cargo run --release --bin allowlist-add -- $OUTSIDER`を実行してから、`cargo run --release --bin transfer -- $OUTSIDER 1`を実行します。転送は成功し、署名が出力されます。変わったのは、リストに記録されたオンボーディングの判断だけです。
+
+この部外者はリストに残しておいてください。ウォレットの削除は、次のページの最後にある[オフボーディングのステップ](/developers/docs/tokenization/tutorials/issuing/operate-the-token#offboard-a-holder)で行います。これは追加の取り消しにとどまらず、そのウォレットの既存のtoken accountもフリーズします。
+
+</Step>
+
+</Steps>
+
+## ブロックリスト
+
+同じゲートプログラムは、許可リストの代わりにブロックリストにも対応しています。ブロックリストでは、指定したアドレス以外のすべてのアドレスが資格を満たします。許可リストはフェイルクローズです。アドレスは追加されて初めてトークンを保有できます。ブロックリストはフェイルオープンです。アドレスは指定されない限りトークンを保有できます。ブロックリストは、誰でも自由に保有できることを前提とした設計で、リストを制裁対象のオーバーレイとして使う場合に適しています。作成方法は[Token ACL](/developers/docs/tokenization/token-acl)を参照してください。
+
+## 次のステップ
+
+- [トークンを運用する](/developers/docs/tokenization/tutorials/issuing/operate-the-token):フリーズ、一時停止、強制転送、バーン、保有者のオフボーディング

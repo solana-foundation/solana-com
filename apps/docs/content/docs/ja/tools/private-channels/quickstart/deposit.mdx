@@ -1,0 +1,123 @@
+---
+title: トークンの入金
+description:
+  devnet 上の Private Channels エスクローインスタンスに SPL トークンを入金します
+---
+
+## 概要
+
+`Deposit` instruction は、ユーザーの associated token account からエスクローの associated token account へ SPL トークンを移動します。入金されたトークンは、
+ゲートウェイを通じたオフチェーン転送に利用できるようになります。オプションの `recipient`
+パラメータを使用すると、入金者は別のユーザーのチャネル残高に入金額を反映できます。
+
+## 前提条件
+
+- インストールとクライアント生成が完了していること
+- SOL(トランザクション手数料用)と、入金したい SPL トークンを保有している devnet ウォレット
+- お使いの mint がアローリストに登録されている、有効な Private Channels インスタンス
+
+## コード
+
+<Note>
+  `payerSigner` は、`@solana/kit-plugin-wallet` のウォレット署名者など、`TransactionSendingSigner` である必要があります。通常の `KeyPairSigner` では、
+  `assertIsTransactionMessageWithSingleSendingSigner` が `No
+  TransactionSendingSigner was identified` をスローし、何も送信されません。keypair
+  を使用するスクリプトの場合は、最後の2つの呼び出しを `signTransactionMessageWithSigners` と
+  `sendAndConfirmTransactionFactory` に置き換えるか、`client.sendTransaction([...])` を使用してください。
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## 確認
+
+devnet のトランザクションが確定すると、インデクサーが Yellowstone gRPC 経由で入金イベントを検知し、オペレーターがチャネル上に同等の残高をミントします。クレジット前にファイナリティ確保のための安全待機時間が設けられているため、チャネル残高が利用可能になるまで**約15秒**かかります。
+
+確認するには、(devnet RPC ではなく)ゲートウェイ経由で残高を照会します。
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+残高がゼロでなければ、入金がインデックスされ、反映されています。30秒経っても残高がゼロの場合は、`indexer-solana` と `operator-solana` が実行されているか確認してください(`make docker-devnet-logs`)。
+
+## 次のステップ
+
+**[転送を送信する](/developers/docs/tools/private-channels/quickstart/transfer)** - 最初のオフチェーン転送を送信します

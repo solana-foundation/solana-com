@@ -1,0 +1,210 @@
+---
+title: Wypłata środków
+description:
+  Wypłać tokeny z instancji Private Channels z powrotem do swojego portfela Solana
+---
+
+<Info>
+  Ta strona dokumentuje projekt Sparse Merkle Tree w commicie `c9e2240` repozytorium solana-private-channels,
+  który jest źródłem programu wdrożonego w devnecie (zob.
+  [Instalacja](/developers/docs/tools/private-channels/quickstart/installation)).
+  Od commita `46a8e24` (2026-09-09) gałąź `main` upstreamu używa zamiast tego mapy bitowej wypłat w łańcuchu (onchain),
+  a klienci wygenerowani z `main` nie zawierają
+  parametrów SMT ani `ResetSmtRoot`.
+</Info>
+
+## Przegląd
+
+Wypłata z Private Channels to proces dwuetapowy. Najpierw użytkownik spala
+swoje saldo tokenów po stronie kanału, wywołując `WithdrawFunds` w programie
+Withdraw Program. Następnie operator wywołuje `ReleaseFunds` w programie Escrow Program (w devnecie,
+w tym przewodniku) z prawidłowym dowodem wykluczenia Sparse Merkle Tree, aby zwolnić
+środki. Dowód SMT zapewnia, że każdy nonce wypłaty może zostać użyty tylko raz,
+co zapobiega podwójnemu wydaniu (double-spend).
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## Krok 1: Zainicjuj wypłatę w kanale
+
+Wywołaj `WithdrawFunds` w programie Withdraw Program, aby spalić swoje saldo po stronie kanału.
+Użyj wariantu `Async`, który automatycznie wyprowadza PDA `tokenAccount` i jest
+zalecaną formą do użytku produkcyjnego:
+
+<Note>
+  `userSigner` musi być typu `TransactionSendingSigner`, na przykład podpisującym z portfela z
+  `@solana/kit-plugin-wallet`. W przypadku zwykłego `KeyPairSigner`
+  `assertIsTransactionMessageWithSingleSendingSigner` zgłasza błąd `No
+  TransactionSendingSigner was identified` i nic nie zostaje wysłane. W skryptach opartych na keypair
+  zastąp ostatnie dwa wywołania funkcją `signTransactionMessageWithSigners`
+  wraz z `sendAndConfirmTransactionFactory` lub użyj `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- Withdraw Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Wyślij tę transakcję do bramy (gateway) (`http://localhost:8899`), a nie do
+  publicznego RPC Solana
+- Jeśli podano `destination`, zwolnione środki trafią do tego portfela, a nie do portfela
+  podpisującego
+
+## Czego się spodziewać
+
+Po wywołaniu `WithdrawFunds` nie są wymagane żadne dalsze działania. Usługi operatora
+obsługują rozliczenie automatycznie:
+
+1. `indexer-private-channel` co 1 sekundę odpytuje kanał o zdarzenia spalenia
+   i zapisuje oczekujący rekord wypłaty, gdy wykryje Twoją
+2. `operator-private-channel` co 1 sekundę odpytuje bazę danych o oczekujące
+   rekordy i wysyła `ReleaseFunds` do Escrow Program w Solana devnet
+   wraz z wymaganym dowodem wykluczenia SMT; do 5 razy sprawdza potwierdzenie w devnecie
+   w odstępach 400 ms, zanim ponowi próbę
+
+W normalnych warunkach środki pojawiają się w Twoim portfelu devnet zwykle w ciągu kilku sekund.
+
+## Jak operator dokonuje rozliczenia (referencja)
+
+Po spaleniu po stronie kanału skonfigurowany operator musi wywołać `ReleaseFunds` w
+Escrow Program z prawidłowym dowodem wykluczenia SMT; operator nie może zwolnić
+środków bez udowodnienia, że nonce wypłaty nie został wcześniej użyty. Ten krok
+jest obsługiwany automatycznie przez `operator-private-channel`; nie musisz
+wywoływać go samodzielnie.
+
+Operator przekazuje:
+
+- `amount`: musi odpowiadać spalonej kwocie
+- `user`: portfel odbiorcy w devnecie
+- `new_withdrawal_root`: zaktualizowany korzeń SMT po tej wypłacie
+- `transaction_nonce`: unikalny nonce dla tego liścia
+- `sibling_proofs`: 512 bajtów (16 x 32-bajtowych skrótów sąsiednich węzłów dla dowodu drzewa)
+
+## Weryfikacja
+
+Gdy wywołanie operatora zostanie potwierdzone, sprawdź saldo tokenów w devnecie:
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+Lub przez RPC:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## Quickstart ukończony
+
+Przeszedłeś(-aś) pełny cykl Private Channels w devnecie: wpłaciłeś(-aś) tokeny SPL do
+escrow, wysłałeś(-aś) transfer offchain przez bramę (gateway) i wypłaciłeś(-aś) środki
+z powrotem do swojego portfela devnet.
+
+<Columns cols={2}>
+  <Card
+    title="Cykl życia kanału"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    Poznaj dogłębnie uczestników i pełny przepływ od wpłaty do wypłaty.
+  </Card>
+  <Card
+    title="Uwierzytelnianie i role"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Dodaj uwierzytelnianie JWT do swojej integracji.
+  </Card>
+  <Card
+    title="Dokumentacja Release Funds"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    Pełna dokumentacja instrukcji ReleaseFunds dla narzędzi operatora.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Dowiedz się, jak dowody wypłat zapobiegają podwójnemu wydaniu (double-spend).
+  </Card>
+</Columns>

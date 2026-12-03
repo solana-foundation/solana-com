@@ -1,0 +1,222 @@
+---
+title: モニタリングとメトリクス
+description: PrometheusとGrafanaでKoraノードを監視する
+---
+
+_最終更新: 2025-08-22_
+
+[Kora Metrics Crate](https://github.com/solana-foundation/kora/tree/v2.0.5/crates/lib/src/metrics)は、Kora RPCサーバーの包括的なメトリクス収集とモニタリングを提供します。
+
+Koraは、Prometheus形式でリアルタイムのパフォーマンスデータを提供する`/metrics`エンドポイントを公開します。`[metrics]`内の`port`にRPCポートを設定するとRPCサーバーでメトリクスを提供し、別のポートを設定すると独立したメトリクスリスナーを実行します。このページの例では、RPCサーバーを`8080`、独立したリスナーを`8081`で使用しています。
+
+## 設定
+
+メトリクスは`kora.toml`の`[metrics]`セクションで設定します。`[metrics]`セクションでは、メトリクスの収集とモニタリングを設定します。このセクションは任意で、デフォルトではメトリクスは無効です。
+
+```toml
+[metrics]
+enabled = true
+endpoint = "/metrics"
+port = 8081  # Separate listener; use the RPC port (8080 by default) to serve metrics there
+scrape_interval = 60
+
+[metrics.fee_payer_balance]
+enabled = true
+expiry_seconds = 30
+```
+
+| オプション            | 説明                                                            | 必須 | 型    |
+| ----------------- | ---------------------------------------------------------------------- | -------- | ------- |
+| `enabled`         | メトリクス収集を有効にする                                              | ✅       | boolean |
+| `endpoint`        | カスタムメトリクスエンドポイントのパス                                           | ✅       | string  |
+| `port`            | メトリクスのポート: RPCポートを指定するとそこでメトリクスを提供し、別のポートを指定すると独立して提供します | ✅       | number  |
+| `scrape_interval` | Prometheusのスクレイプ間隔（秒）                               | ✅       | number  |
+
+`port`がRPCポートと同じ場合、Koraは`Metrics endpoint enabled at /metrics on RPC server`をログに出力し、RPCポートで`/metrics`に応答します。別のポートを使用する場合は、そのポートのみが`/metrics`に応答します。
+
+### 手数料支払いアカウントの残高追跡
+
+`[metrics.fee_payer_balance]`セクションでは、手数料支払いアカウントのSOL残高の自動モニタリングを設定します。
+
+このセクションを省略すると、残高追跡はオフのままになります。セクションを含める場合は、両方のキーを設定してください。
+
+| オプション           | 説明                             | 必須 | 型    |
+| ---------------- | --------------------------------------- | -------- | ------- |
+| `enabled`        | 手数料支払いアカウントの残高追跡を有効にする       | ✅       | boolean |
+| `expiry_seconds` | バックグラウンド追跡の間隔（秒） | ✅       | number  |
+
+有効にすると、Koraは手数料支払いアカウントのSOL残高を自動的に追跡し、`signer_name`と`signer_pubkey`のラベルが付いたPrometheusゲージ`signer_balance_lamports`として公開します。これにより、キャパシティプランニングや残高不足のアラート設定に役立ちます。
+
+## クイックスタート
+
+**メトリクスにアクセスする:**
+
+```bash
+curl http://localhost:8081/metrics
+```
+
+## 確認できる内容
+
+メトリクスから、RPCサーバーのパフォーマンスを確認できます。
+
+```
+# Total requests by method and HTTP status
+kora_http_requests_total{method="signTransaction",status="200"} 42
+kora_http_requests_total{method="signTransaction",status="401"} 3
+
+# Request duration (in seconds) by method, as a Prometheus histogram
+kora_http_request_duration_seconds_bucket{method="signTransaction",le="0.05"} 40
+kora_http_request_duration_seconds_bucket{method="signTransaction",le="+Inf"} 45
+kora_http_request_duration_seconds_sum{method="signTransaction"} 1.9
+kora_http_request_duration_seconds_count{method="signTransaction"} 45
+
+# Signer balances (for multi-signer setups)
+signer_balance_lamports{signer_name="primary_signer",signer_pubkey="4gBe...xyz"} 500000000
+signer_balance_lamports{signer_name="backup_signer",signer_pubkey="7XyZ...abc"} 300000000
+```
+
+まだRPCサーバーを呼び出していない場合、メトリクスは表示されません。`getConfig`メソッドを呼び出して、簡単なテストを実行できます。
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+その後、メトリクスを確認します。
+
+```bash
+curl http://localhost:8081/metrics
+```
+
+## 主要メトリクスの解説
+
+1. **`kora_http_requests_total`** - 処理したリクエスト数
+   - `method`: 呼び出されたRPCメソッド
+   - `status`: レスポンスのHTTPステータスコード
+   - トランザクションの拒否やパラメータの欠落といったJSON-RPCエラーはHTTP 200で返されるため、`status="200"`として集計されます。認証に失敗したリクエストは`status="401"`として集計されます。不明なメソッドや無効なメソッドは、メトリクスが収集される前にHTTP 405が返されるため、集計されません。
+   - 利用パターンや認証失敗の把握に使用します
+
+2. **`kora_http_request_duration_seconds`** - リクエストの処理速度
+   - バケット、合計、カウントの各系列を持つPrometheusヒストグラムです。`histogram_quantile()`でp50、p95、p99のレスポンスタイムを算出できます
+   - 処理の遅いエンドポイントの特定に使用します
+
+3. **`signer_balance_lamports`** - 各署名者の現在のSOL残高
+   - 各署名者の残高をlamports（1 SOL = 1,000,000,000 lamports）で表示します
+   - ラベル: `signer_name`（人間が読める名前）と`signer_pubkey`（公開鍵）
+   - 有効にすると、バックグラウンドで自動的に更新されます
+   - すべての署名者のキャパシティプランニングや残高不足アラートに使用します
+
+## データの活用
+
+### オプション1: 簡易ヘルスチェック
+
+```bash
+# See all metrics
+curl http://localhost:8081/metrics
+
+# Check specific method performance
+curl http://localhost:8081/metrics | grep signTransaction
+```
+
+### オプション2: Prometheus + Grafana（推奨）
+
+グラフやアラートが必要な場合は、モニタリングスタック一式を実行します。
+
+```bash
+# from kora root directory
+make run-metrics   # on main or beta tags: just run-metrics
+```
+
+その後、次のURLにアクセスします。
+
+- Prometheus: http://localhost:9090（メトリクスのクエリ）
+- Grafana構築済みのKoraダッシュボード: http://localhost:3000
+  - デフォルトのログイン情報: admin/admin（または`.env`ファイルの`GF_SECURITY_ADMIN_PASSWORD`と`GF_SECURITY_ADMIN_USER`の認証情報を使用）
+
+### オプション3: 独自のモニタリング
+
+Prometheus互換のツールを`http://your-server:8081/metrics`に向けます。
+
+- Datadog
+- New Relic
+- CloudWatch
+- VictoriaMetrics
+
+## クエリの例（Prometheus）
+
+```sh
+# Requests per second by method
+rate(kora_http_requests_total[1m])
+
+# 95th percentile response time
+histogram_quantile(0.95, sum by (le) (rate(kora_http_request_duration_seconds_bucket[5m])))
+
+# Authentication failures per second (JSON-RPC errors are counted as status 200)
+rate(kora_http_requests_total{status="401"}[5m])
+
+# Balance of specific signer by name
+signer_balance_lamports{signer_name="primary_signer"} / 1000000000
+
+# Balance of specific signer by public key
+signer_balance_lamports{signer_pubkey="4gBe...xyz"} / 1000000000
+
+# Total balance across all signers
+sum(signer_balance_lamports) / 1000000000
+
+# Minimum balance across all signers (useful for alerts)
+min(signer_balance_lamports) / 1000000000
+```
+
+## 複数署名者のモニタリング
+
+複数の署名者を使用する場合は、署名者ごとに個別に監視することも、集計したメトリクスを追跡することもできます。
+
+### 署名者ごとのメトリクス
+
+```bash
+# Check balance of specific signer
+curl http://localhost:8081/metrics | grep 'signer_balance_lamports{signer_name="primary_signer"}'
+
+# View all signer balances
+curl http://localhost:8081/metrics | grep signer_balance_lamports
+```
+
+### 複数署名者構成向けのPrometheusクエリ
+
+```sh
+# Alert if any signer has low balance (< 0.05 SOL)
+min(signer_balance_lamports) < 50000000
+
+# Monitor balance distribution across signers
+signer_balance_lamports / on() group_left() sum(signer_balance_lamports)
+
+# Track signer with lowest balance
+min_over_time(signer_balance_lamports[1h])
+
+# Count number of healthy signers (> 0.01 SOL)
+count(signer_balance_lamports > 10000000)
+
+# Average balance across all signers
+avg(signer_balance_lamports) / 1000000000
+```
+
+## セキュリティに関する注意
+
+`/metrics`エンドポイントはデフォルトで公開されています。本番環境では、次の対策を検討してください。
+
+- ファイアウォールの内側に配置する
+- メトリクス専用のポートを使用する
+- リバースプロキシで認証を追加する
+
+## メトリクス収集の仕組み
+
+1. **HTTPミドルウェアレイヤー** - すべてのリクエストを捕捉し、次の情報を収集します。
+   - JSON-RPCメソッドとステータスごとのリクエスト数
+   - メソッドごとのリクエスト処理時間
+
+2. **メトリクスエンドポイント** - 機能が有効な場合、`/metrics`エンドポイントが自動的に公開されます
+   - `MetricsHandlerLayer`が処理します
+   - Prometheus形式のメトリクスを返します
+
+3. **Prometheusによるスクレイピング** - 60秒ごとにKoraをスクレイプするよう設定されています（[`crates/lib/src/metrics/prometheus.yml`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/metrics/prometheus.yml)を参照）

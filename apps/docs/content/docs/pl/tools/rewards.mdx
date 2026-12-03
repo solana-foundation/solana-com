@@ -1,0 +1,137 @@
+---
+title: Program Rewards
+description:
+  Dystrybuuj tokeny SPL Token i Token-2022 z harmonogramami vestingu, korzystając z kont dla poszczególnych odbiorców lub korzenia Merkle'a, z opcjonalnym unieważnianiem i clawbackiem.
+"og:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+"twitter:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+---
+
+Program Rewards dystrybuuje tokeny ze skarbca należącego do programu do grupy
+odbiorców, z których każdy ma własny harmonogram vestingu. Administrator zasila
+skarbiec i określa, kto co otrzyma. Odbiorcy z czasem odbierają swoje odblokowane
+tokeny, a administrator może unieważnić przydział odbiorców lub odzyskać
+pozostałe tokeny, jeśli pozwala na to dana dystrybucja. Program został napisany
+w Pinocchio, jest rozwijany przez Solana Foundation i działa zarówno z mintami
+SPL Token, jak i Token-2022, z wyjątkiem mintów Token-2022 z rozszerzeniem
+transfer hook.
+
+Identyfikator programu (mainnet i devnet):
+
+```text
+REWArDioXgQJ2fZKkfu9LCLjQfRwYWVVfsvcsR5hoXi
+```
+
+<Info>
+  Program został zaudytowany przez OtterSec. Zobacz
+  [AUDIT_STATUS.md](https://github.com/solana-foundation/rewards/blob/main/audits/AUDIT_STATUS.md)
+  , aby sprawdzić, do którego commitu sięga audyt.
+</Info>
+
+## Wybierz typ dystrybucji
+
+Program obsługuje dwa typy dystrybucji. Oba korzystają z tych samych
+harmonogramów vestingu i trybów unieważniania.
+
+|                  | Direct                                       | Merkle                                                                   |
+| ---------------- | -------------------------------------------- | ------------------------------------------------------------------------ |
+| **Jak to działa** | Tworzy konto onchain dla każdego odbiorcy     | Przechowuje onchain jeden korzeń Merkle'a; odbiorcy przedstawiają dowody, aby odebrać tokeny  |
+| **Koszt początkowy** | Płatnik pokrywa rent za konto każdego odbiorcy | Brak kont dla poszczególnych odbiorców, dopóki ktoś nie odbierze tokenów                           |
+| **Skala**        | Praktyczne do kilku tysięcy odbiorców  | Skaluje się do milionów odbiorców; zajmowane miejsce rośnie tylko wraz z odbiorami |
+| **Możliwość zmian**   | Odbiorców można dodawać po utworzeniu       | Zbiór odbiorców jest ustalony w momencie utworzenia                                       |
+| **Zastosowanie**   | Małe dystrybucje, które zmieniają się w czasie    | Duże, stałe dystrybucje, takie jak airdropy                              |
+
+## Harmonogramy vestingu
+
+Każda alokacja ma jeden z czterech harmonogramów. Znaczniki czasu to sekundy Unix.
+
+| Harmonogram      | Działanie                                                                                                               |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `Immediate`   | Wszystkie tokeny są od razu dostępne do odbioru                                                                                    |
+| `Linear`      | Tokeny odblokowują się proporcjonalnie między `startTs` a `endTs`                                                             |
+| `Cliff`       | Nic się nie odblokowuje do `cliffTs`, a potem wszystko odblokowuje się naraz                                                       |
+| `CliffLinear` | Liniowy vesting od `startTs` do `endTs`, przy czym nic nie jest dostępne do odbioru przed `cliffTs`; wcześniej naliczona część odblokowuje się w momencie cliffu |
+
+## Konta
+
+| Konto              | PDA seeds                                        | Przechowuje                                       |
+| -------------------- | ------------------------------------------------ | -------------------------------------------- |
+| `DirectDistribution` | `["direct_distribution", mint, authority, seed]` | Administratora, mint i sumy alokacji       |
+| `DirectRecipient`    | `["direct_recipient", distribution, recipient]`  | Alokację i vesting jednego odbiorcy       |
+| `MerkleDistribution` | `["merkle_distribution", mint, authority, seed]` | Administratora, mint, sumy oraz korzeń Merkle'a |
+| `MerkleClaim`        | `["merkle_claim", distribution, claimant]`       | Dotychczas odebraną przez jednego odbiorcę kwotę        |
+| `Revocation`         | `["revocation", distribution, user]`             | Znacznik blokujący odbiorcę Merkle, któremu unieważniono przydział |
+
+`seed` to adres dodatkowego podmiotu podpisującego, przekazywany przy tworzeniu,
+dzięki czemu jeden administrator może prowadzić kilka dystrybucji dla tego samego
+mintu. Skarbiec każdej dystrybucji to associated token account PDA dystrybucji
+dla jej mintu.
+
+## Instrukcje
+
+### Dystrybucja Direct
+
+1. Administrator wywołuje `CreateDirectDistribution`, aby utworzyć PDA dystrybucji
+   i jej skarbiec.
+2. Administrator wywołuje `AddDirectRecipient` raz dla każdego odbiorcy, podając kwotę
+   i harmonogram vestingu. Każde wywołanie przenosi tę kwotę z token account
+   administratora do skarbca.
+3. Odbiorcy wywołują `ClaimDirect`, aby wypłacić odblokowane tokeny. Przekaż `amount: 0`,
+   aby odebrać wszystko, co jest aktualnie odblokowane.
+4. Gdy odbiorca odbierze już wszystko lub dystrybucja zostanie zamknięta,
+   `CloseDirectRecipient` zamyka konto odbiorcy i zwraca rent kontu,
+   które za nie zapłaciło.
+5. Administrator wywołuje `CloseDirectDistribution`, aby odzyskać pozostałe saldo
+   skarbca oraz rent. Jeśli ustawiono `clawbackTs`, zamknięcie jest możliwe dopiero po tym
+   czasie.
+
+### Dystrybucja Merkle
+
+1. Administrator buduje drzewo Merkle'a offchain. Każdy liść zawiera zobowiązanie do odbiorcy,
+   jego łącznej kwoty oraz harmonogramu vestingu.
+2. Administrator wywołuje `CreateMerkleDistribution`, podając korzeń, łączną
+   kwotę do odebrania oraz `clawbackTs`, i zasila skarbiec w tej samej
+   instrukcji.
+3. Odbiorcy wywołują `ClaimMerkle`, podając dane swojego liścia i dowód. Pierwszy odbiór
+   tworzy konto `MerkleClaim` odbiorcy. Przekaż `amount: 0`, aby odebrać
+   wszystko, co jest aktualnie odblokowane.
+4. Po `clawbackTs` administrator wywołuje `CloseMerkleDistribution`, aby odzyskać
+   pozostałe saldo skarbca oraz rent.
+5. Po zamknięciu dystrybucji odbiorcy wywołują `CloseMerkleClaim`, aby
+   odzyskać rent za swoje konto odbioru.
+
+Program haszuje liście za pomocą Keccak-256 jako
+`keccak256(0x00 || keccak256(claimant || totalAmount || schedule))`, gdzie
+`totalAmount` to `u64` w kolejności little-endian, a `schedule` używa tego samego kodowania co
+argument `VestingSchedule` instrukcji. Węzły dowodu są haszowane jako posortowane
+pary, od mniejszego hasza.
+
+### Unieważnianie
+
+Unieważnianie jest opcjonalne. Maska bitowa `revocable` ustawiana przy tworzeniu określa, z których
+trybów może korzystać administrator: bit 0 włącza `NonVested`, bit 1 włącza `Full`,
+a `0` wyłącza unieważnianie.
+
+| Tryb        | Instrukcja                                    | Wynik                                                                           |
+| ----------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
+| `NonVested` | `RevokeDirectRecipient` lub `RevokeMerkleClaim` | Odblokowane, nieodebrane tokeny trafiają do użytkownika; nieodblokowane wracają do administratora |
+| `Full`      | `RevokeDirectRecipient` lub `RevokeMerkleClaim` | Wszystkie nieodebrane tokeny, zarówno odblokowane, jak i nieodblokowane, wracają do administratora               |
+
+Unieważnienie przydziału odbiorcy Merkle tworzy znacznik `Revocation`, który blokuje przyszłe
+odbiory, nawet jeśli odbiorca nigdy wcześniej nie odbierał tokenów. Unieważnienie przydziału odbiorcy Direct zamyka
+jego konto `DirectRecipient` i zwraca rent za to konto.
+
+## Klienci
+
+Repozytorium zawiera klientów [`@solana/kit`](/developers/docs/clients/official/javascript) oraz
+klientów Rust wygenerowanych z IDL programu za pomocą Codama, w katalogu
+[`clients/`](https://github.com/solana-foundation/rewards/tree/main/clients).
+Klient nie jest jeszcze opublikowany w npm. Zbuduj go ze źródeł za pomocą
+`just generate-clients`.
+
+## Zasoby
+
+- [Kod źródłowy](https://github.com/solana-foundation/rewards)
+- [Raport z audytu OtterSec](https://github.com/solana-foundation/rewards/blob/main/audits/2026-ottersec-solana-foundation-rewards-audit.pdf)
+- [Zgłoś problem](https://github.com/solana-foundation/rewards/issues/new)
+- [Solana StackExchange](https://solana.stackexchange.com/), tag
+  `rewards-program`

@@ -1,0 +1,466 @@
+---
+title: Confidential Balances -liikkeeseenlaskijan opas
+sidebarTitle: "Confidential Balances -liikkeeseenlaskijan opas"
+description:
+  Opi laskemaan liikkeeseen ja ylläpitämään tokenia, joka käyttää Confidential Balances -ominaisuutta, mukaan lukien hyväksyntäkäytäntö, auditoijat, maksut sekä luottamuksellinen mint ja burn.
+---
+
+Tämä opas on tarkoitettu **liikkeeseenlaskijoille**: tiimeille, jotka luovat ja ylläpitävät Token-2022-mintiä,
+joka käyttää Confidential Balances -ominaisuutta. Se kattaa päätökset, jotka teet mintin
+luonnin yhteydessä, sekä toiminnot, joita suoritat mintin elinkaaren aikana. Haltijan puolen
+kulun (deposit, apply, transfer, withdraw) löydät vaiheittaisilta
+sivuilta, ja jos haluat tukea näitä tokeneita tuotteessasi, katso
+[integrointiopas](/developers/docs/tokens/extensions/confidential-transfer/integration-guide).
+
+Confidential Balances pitää siirtojen summat ja tilien saldot salattuina,
+mutta tilien osoitteet, mint ja omistajat pysyvät julkisina. Laajennus
+perustuu ZK ElGamal Proof Program -ohjelmaan onchain-todisteiden varmennuksessa, joten
+mint on käytettävissä klustereissa, joissa kyseinen ohjelma on otettu käyttöön.
+
+## Päätökset, jotka teet luonnin yhteydessä
+
+Confidential Balances -laajennus on alustettava ennen mintin
+alustamista, eikä sitä voi lisätä myöhemmin. Luonnin yhteydessä päätät seuraavista:
+
+- **Hyväksyntäkäytäntö**: voivatko tilit ottaa Confidential Balances -ominaisuuden käyttöön
+  ilman lupaa (`auto`) vai tarvitseeko mintin Confidential
+  Balances -valtuutetun hyväksyä ne (`manual`).
+- **Auditoija**: asetetaanko globaali auditoijan ElGamal-julkinen avain, jotta
+  nimetty taho voi purkaa mintin jokaisen siirtosumman salauksen. Valinnainen, ja
+  sitä voi muuttaa myöhemmin.
+- **Valinnaiset lisälaajennukset**: luottamukselliset siirtomaksut (yhdessä
+  siirtomaksulaajennuksen kanssa) sekä luottamuksellinen mint/burn, jotka molemmat käsitellään jäljempänä. Nekin
+  on alustettava luonnin yhteydessä.
+
+## Luo luottamuksellinen mint
+
+CLI asettaa hyväksyntäkäytännön valinnalla `--enable-confidential-transfers auto` tai
+`manual`; `auto` sallii jokaisen haltijan määrittää oman tilinsä, kun taas `manual`
+vaatii siihen Confidential Balances -valtuutetun hyväksynnän (joka on oletuksena
+mint-valtuutettu). Asiakaspolut ottavat samat asetukset
+`ConfidentialTransferMint`-parametrien kautta: valtuutettu, automaattisen hyväksynnän lippu
+ja valinnainen auditoijan avain. Sekä hyväksyntäkäytäntöä että auditoijaa voi
+muuttaa myöhemmin (katso [Määritä auditoija](#configure-an-auditor)); vain
+itse laajennuksen olemassaolo lukitaan luonnin yhteydessä.
+
+<CodeGroup>
+
+```bash create-confidential-mint.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --enable-confidential-transfers auto
+```
+
+```rust create-confidential-mint.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+let extensions = vec![ExtensionInitializationParams::ConfidentialTransferMint {
+    authority: Some(authority.pubkey().into()),
+    auto_approve_new_accounts: true, // false for a manual approve policy
+    auditor_elgamal_pubkey: None,    // Some(pubkey) to set a global auditor
+}];
+
+token
+    .create_mint(&mint_authority, freeze_authority.as_ref(), extensions, &[&mint_keypair])
+    .await?;
+```
+
+```ts create-confidential-mint.ts
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  getMintSize,
+  getInitializeConfidentialTransferMintInstruction,
+  getInitializeMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Size the mint account to include the Confidential Balances extension.
+const space = BigInt(
+  getMintSize([
+    extension("ConfidentialTransferMint", {
+      authority: authority.address,
+      autoApproveNewAccounts: true, // false for a manual approve policy
+      auditorElgamalPubkey: null // an ElGamal pubkey Address to set an auditor
+    })
+  ])
+);
+const rent = await rpc.getMinimumBalanceForRentExemption(space).send();
+
+// Create the account, initialize the extension, then initialize the mint, in one
+// transaction. The extension instruction must come before InitializeMint.
+const instructions = [
+  getCreateAccountInstruction({
+    payer,
+    newAccount: mint, // mint keypair signer
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  }),
+  getInitializeConfidentialTransferMintInstruction({
+    mint: mint.address,
+    authority: authority.address,
+    autoApproveNewAccounts: true,
+    auditorElgamalPubkey: null
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address,
+    decimals,
+    mintAuthority: mintAuthority.address,
+    freezeAuthority: null
+  })
+];
+// Sign with the payer and mint keypair, then send.
+```
+
+</CodeGroup>
+
+## Määritä auditoija
+
+Globaali auditoija on mintille tallennettu ElGamal-julkinen avain. Kun se on asetettu, jokainen
+luottamuksellinen siirto salaa summansa lisäksi tällä avaimella, joten
+se, jolla on vastaava salainen avain, voi purkaa kaikkien mintin siirtosummien
+salauksen. Näin Confidential Balances pysyy yhteensopivana auditointi- ja
+vaatimustenmukaisuusvaatimusten kanssa: yleisö ei näe mitään, auditoija näkee kaiken.
+
+Confidential Balances -valtuutettu voi asettaa, vaihtaa tai poistaa auditoijan milloin
+tahansa. Sama toiminto päivittää myös hyväksyntäkäytännön. CLI:ssä auditoijan
+avain on ElGamal-julkisen avaimen base64-koodaus; anna `--auditor-pubkey none`
+poistaaksesi sen ja `--approve-policy auto|manual` muuttaaksesi käytäntöä.
+
+Vaihto vaikuttaa vain tuleviin siirtoihin. Jo onchain olevien transaktioiden summat
+pysyvät salattuina sillä auditoijan avaimella, joka oli käytössä niiden suoritushetkellä, joten säilytä
+vanhat auditoijan avaimet, jos tarvitset aiemman toiminnan salauksen purkua.
+
+<CodeGroup>
+
+```bash update-confidential-settings.sh
+spl-token update-confidential-transfer-settings <MINT_PUBKEY> --auditor-pubkey <AUDITOR_ELGAMAL_PUBKEY>
+```
+
+```rust update-confidential-settings.rs
+token
+    .confidential_transfer_update_mint(
+        &authority,
+        true,                         // auto_approve_new_account
+        Some(auditor_elgamal_pubkey), // None to clear the auditor
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts update-confidential-settings.ts
+import { getUpdateConfidentialTransferMintInstruction } from "@solana-program/token-2022";
+
+const ix = getUpdateConfidentialTransferMintInstruction({
+  mint,
+  authority, // Confidential Balances authority (signer)
+  autoApproveNewAccounts: true,
+  auditorElgamalPubkey // an ElGamal pubkey Address, or null to clear
+});
+```
+
+</CodeGroup>
+
+<Warning>
+  Auditoijan salainen avain voi purkaa mintin jokaisen siirtosumman salauksen. Säilytä
+  sitä yhtä huolellisesti kuin allekirjoitusavainta ja suunnittele avaimen vaihto. Auditoijan asettaminen
+  arvoon `None` poistaa summien näkyvyyden kaikilta paitsi tilien
+  omistajilta itseltään.
+</Warning>
+
+## Hyväksy tilit (manual-käytäntö)
+
+Manual-hyväksyntäkäytännössä Confidential Balances -ominaisuutta varten määritetty tili
+ei voi tehdä luottamuksellisia transaktioita, ennen kuin Confidential Balances -valtuutettu
+hyväksyy sen. Tämä antaa liikkeeseenlaskijoille portin sallittujen luetteloiden tai KYC-tarkastettujen osallistujien hallintaan.
+spl-token-cli 5.7 ja uudemmissa on `approve-confidential-transfer-account`-
+toiminto, jonka allekirjoittaa Confidential Balances -valtuutettu (CLI:n keypair, ellet
+anna valintaa `--confidential-transfer-authority`). Aiemmissa CLI-versioissa ei ole
+hyväksyntäkomentoa, joten hyväksy asiakasohjelman kautta.
+
+<CodeGroup>
+
+```bash approve-account.sh
+# Requires spl-token-cli 5.7 or later.
+spl-token approve-confidential-transfer-account --address <TOKEN_ACCOUNT_ADDRESS>
+```
+
+```rust approve-account.rs
+token
+    .confidential_transfer_approve_account(
+        &token_account,
+        &authority,
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts approve-account.ts
+import { getApproveConfidentialTransferAccountInstruction } from "@solana-program/token-2022";
+
+const ix = getApproveConfidentialTransferAccountInstruction({
+  token, // the token account to approve
+  mint,
+  authority // Confidential Balances authority (signer)
+});
+```
+
+</CodeGroup>
+
+## Luottamukselliset siirtomaksut
+
+Jos mintillesi peritään [siirtomaksu](/developers/docs/tokens/extensions/transfer-fees) ja
+siirrot ovat luottamuksellisia, myös maksu on pidätettävä luottamuksellisesti. Tämän hoitaa
+`ConfidentialTransferFeeConfig`-laajennus, joka alustetaan
+mintin luonnin yhteydessä yhdessä sekä siirtomaksu- että Confidential Balances
+-laajennusten kanssa.
+
+Pidätetyt maksut kertyvät salattuina vastaanottajatileille, kerätään (harvest) mintille
+ja nostetaan sitten pidätettyjen maksujen nostovaltuutetun toimesta. Jokainen maksusumma pysyy
+salattuna koko ajan. CLI:ssä `create-token` määrittää maksuasetukset, ja
+spl-token-cli 5.7 ja uudemmat voivat myös kerätä ja nostaa luottamuksellisia maksuja;
+aiemmat versiot eivät voi. Pidätettyjen maksujen
+nostovaltuutetun ElGamal-salainen avain voi purkaa pidätettyjen maksusummien salauksen, mikä
+yhdessä julkisten maksuparametrien kanssa voi paljastaa tietoa siirtosummista,
+joten käsittele tätä avainta arkaluonteisena.
+
+### Alusta maksuasetukset
+
+Sisällytä tämä `ConfidentialTransferMint`-laajennuksen ja siirtomaksuasetusten rinnalle
+samaan mintin luontiin. CLI:ssä `create-token` lisää
+`ConfidentialTransferFeeConfig`-laajennuksen aina, kun annat siirtomaksun yhdessä
+valinnan `--enable-confidential-transfers` kanssa, ja johtaa pidätettyjen maksujen noston ElGamal-avaimen
+CLI:n keypairista.
+
+<CodeGroup>
+
+```bash init-confidential-fee.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-fee-basis-points 100 --transfer-fee-maximum-fee 50 \
+  --enable-confidential-transfers auto
+```
+
+```rust init-confidential-fee.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+ExtensionInitializationParams::ConfidentialTransferFeeConfig {
+    authority: Some(authority.pubkey().into()),
+    withdraw_withheld_authority_elgamal_pubkey: withdraw_withheld_elgamal_pubkey,
+};
+```
+
+```ts init-confidential-fee.ts
+import { getInitializeConfidentialTransferFeeInstruction } from "@solana-program/token-2022";
+
+const ix = getInitializeConfidentialTransferFeeInstruction({
+  mint,
+  authority, // authority allowed to change the withdraw withheld ElGamal key
+  withdrawWithheldAuthorityElGamalPubkey // ElGamal pubkey Address
+});
+```
+
+</CodeGroup>
+
+### Kerää ja nosta pidätetyt maksut
+
+Keräys siirtää salatut pidätetyt maksut tileiltä mintille;
+nosto siirtää ne mintiltä valitulle tilille. Mukana on kaksi valtuutettua,
+ja kumpikin voi olla eri taho kuin mint-valtuutettu:
+
+- **Luottamuksellisen siirtomaksun valtuutettu** (`ConfidentialTransferFeeConfig`-asetuksen
+  `authority`) ottaa keräyksen käyttöön tai poistaa sen käytöstä.
+- **Pidätettyjen maksujen nostovaltuutettu** (siirtomaksulaajennuksen
+  `TransferFeeConfig`-asetuksesta) nostaa kerätyt maksut mintiltä.
+
+Nostot vaativat yhtäsuuruus- ja aluetodisteen (range proof), jotka annetaan suoraan mukana tai varmennetaan
+context state -tileille.
+
+CLI:ssä luottamuksellinen siirto mintillä, jolla on siirtomaksu, vaatii
+`--expected-fee <AMOUNT>`. Ilman sitä CLI lähettää tavallisen luottamuksellisen
+`Transfer`-käskyn, jonka ohjelma hylkää virheellä `InvalidInstructionData`.
+
+<CodeGroup>
+
+```bash harvest-withdraw-fees.sh
+# Requires spl-token-cli 5.7 or later.
+
+# Confidential transfer fee authority: allow (or stop) harvesting to the mint.
+spl-token enable-confidential-fee-harvesting <MINT_ADDRESS>
+
+# Permissionless: move withheld fees from accounts into the mint.
+spl-token harvest-withheld-confidential-tokens <MINT_ADDRESS> <TOKEN_ACCOUNT_ADDRESS>
+
+# Withdraw withheld authority: move the harvested fees into a token account
+# configured for Confidential Balances (--owner signs for that account if it
+# isn't the CLI keypair).
+spl-token withdraw-withheld-tokens <RECIPIENT_TOKEN_ACCOUNT> --include-mint --confidential
+```
+
+```rust harvest-withdraw-fees.rs
+// Permissionless: move withheld fees from accounts into the mint.
+token
+    .confidential_transfer_harvest_withheld_tokens_to_mint(&[&source_account])
+    .await?;
+
+// Withdraw withheld fees from the mint (requires the withdraw withheld authority).
+token
+    .confidential_transfer_withdraw_withheld_tokens_from_mint(
+        &destination_account,
+        &withdraw_withheld_authority,
+        None, // proof context state account, supplied inline if None
+        None, // withheld tokens info, fetched if None
+        &withdraw_withheld_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        &new_decryptable_available_balance,
+        &[&withdraw_withheld_authority_keypair],
+    )
+    .await?;
+```
+
+```ts harvest-withdraw-fees.ts
+import {
+  getEnableHarvestToMintInstruction,
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction
+} from "@solana-program/token-2022";
+
+// Allow accounts to harvest their withheld fees to the mint, signed by the
+// confidential transfer fee authority.
+const enableIx = getEnableHarvestToMintInstruction({ mint, authority });
+
+// Permissionless: move withheld fees from accounts into the mint.
+const harvestIx =
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction({
+    mint,
+    sources: [sourceAccount]
+  });
+```
+
+</CodeGroup>
+
+JS-asiakasohjelmassa kerättyjen maksujen nosto mintiltä
+(`getWithdrawWithheldTokensFromMintForConfidentialTransferFeeInstruction`)
+vaatii lisäksi yhtäsuuruus- ja aluetodisteen, jotka on varmennettu context state
+-tileille, joten se noudattaa samaa todistetilimallia kuin luottamuksellinen
+siirto.
+
+## Luottamuksellinen mint ja burn
+
+`ConfidentialMintBurn`-laajennus antaa mint-valtuutetulle mahdollisuuden laskea liikkeeseen ja polttaa
+syöttöä suoraan luottamuksellisia saldoja vastaan pitäen kokonaissyötön
+salattuna. Mintillä, jolla on tämä laajennus, julkinen talletus- ja nostopolku
+on pois käytöstä, koska tokenit ovat olemassa vain luottamuksellisesti. Katso koko malli
+[protokolladokumentaatiosta](https://www.solana-program.com/docs/confidential-balances).
+
+<Info>
+  Luottamuksellinen mint/burn on helpointa Rustin `spl-token-client`-kirjastolla tai
+  spl-token-cli 5.7:llä ja uudemmilla, jotka luovat tarvittavat todisteet ja ajoittavat
+  transaktiot puolestasi. `@solana-program/token-2022`-JS-asiakasohjelma sisältää
+  matalan tason käskyrakentajat (`getConfidentialMintInstruction`,
+  `getConfidentialBurnInstruction` ja muut), mutta ei korkean tason apufunktiota, joka
+  rakentaisi todisteet, joten alla olevat esimerkit koskevat vain CLI:tä ja Rustia.
+</Info>
+
+Alusta laajennus mintin luonnin yhteydessä ja suorita sitten mint, burn ja täsmäytä
+syöttö ajan mittaan. Mint laskee liikkeeseen salatun summan vastaanottajan
+luottamukselliselle saldolle; burn poistaa salatun summan odottavaan polttoon
+(pending burn), joka myöhemmin sulautetaan syöttöön. Molemmat luovat todisteita kuten luottamuksellinen
+siirto.
+
+<CodeGroup>
+
+```bash confidential-mint-burn.sh
+# Requires spl-token-cli 5.7 or later. The CLI derives the supply encryption
+# keys from the CLI keypair, so create the mint, mint, and apply the pending
+# burn with the same keypair (here it is also the holder).
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --enable-confidential-transfers auto --enable-confidential-mint-burn
+
+# The holder configures an account, as for any confidential mint.
+spl-token create-account <MINT_ADDRESS>
+spl-token configure-confidential-transfer-account <MINT_ADDRESS>
+
+# Mint into the account's pending balance, then apply it.
+spl-token mint <MINT_ADDRESS> 100
+spl-token apply-pending-balance <MINT_ADDRESS>
+
+# Burn from the available balance into the mint's pending burn, then fold the
+# pending burn into the confidential supply.
+spl-token burn <TOKEN_ACCOUNT_ADDRESS> 10
+spl-token apply-pending-burn <MINT_ADDRESS>
+```
+
+```rust confidential-mint-burn.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+// 1. Initialize at creation (alongside ConfidentialTransferMint).
+ExtensionInitializationParams::ConfidentialMintBurn {
+    supply_elgamal_pubkey, // encrypts the confidential supply
+    decryptable_supply,    // AES ciphertext of the initial supply (zero)
+};
+
+// 2. Mint an encrypted amount into a recipient's confidential balance.
+token
+    .confidential_transfer_mint(
+        &mint_authority,
+        &destination_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        mint_amount,
+        &supply_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &supply_aes_key,
+        None, // supply account info, fetched if None
+        &[&mint_authority_keypair],
+    )
+    .await?;
+
+// 3. Burn an encrypted amount from a holder's confidential balance into the
+//    mint's pending burn. Generates proofs like a confidential transfer.
+token
+    .confidential_transfer_burn(
+        &owner,
+        &source_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        burn_amount,
+        &source_elgamal_keypair,
+        &supply_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &source_aes_key,
+        None, // burn account info, fetched if None
+        &[&owner_keypair],
+    )
+    .await?;
+
+// 4. Fold the accumulated pending burn into the confidential supply.
+token
+    .confidential_transfer_apply_pending_burn(&mint_authority, &[&mint_authority_keypair])
+    .await?;
+```
+
+</CodeGroup>
+
+Vaihda syötön salausavain komennolla
+`confidential_transfer_rotate_supply_elgamal_pubkey` (odottavan polton on oltava
+ensin nolla) ja päivitä luettavissa oleva syötön salateksti komennolla
+`confidential_transfer_update_decrypt_supply`.
+
+## Operatiiviset ja vaatimustenmukaisuuteen liittyvät huomiot
+
+- **Auditoijan avaimen säilytys.** Jos asetat auditoijan, auditoijan salainen avain on
+  erittäin arvokas salauksenpurkuavain. Säilytä ja vaihda sitä huolellisesti ja päätä, kuka
+  organisaatiossasi (tai mikä viranomainen) sitä hallussaan pitää.
+- **Vaatimustenmukaisuuden tilanne.** Osoiteseulonta ja vastapuolten verkostoanalyysi toimivat
+  edelleen, koska osoitteet pysyvät julkisina. Summiin perustuva valvonta riippuu
+  auditoijan avaimesta tai tilinomistajien tekemästä valikoivasta tietojen luovutuksesta. Päätä
+  toimintatapasi ennen julkaisua.
+- **Haltijoiden perehdyttäminen.** Luottamuksellisen tilin määrittäminen vaatii omistajan
+  allekirjoituksen. Jotta voit luoda tilejä käyttäjille sujuvasti, pyydä heitä rekisteröimään
+  ElGamal-avain kerran ja käytä rekisteripolkua, joka on kuvattu
+  [integrointioppaassa](/developers/docs/tokens/extensions/confidential-transfer/integration-guide#creating-and-configuring-accounts).
+- **Transaktioiden määrä.** Luottamuksellinen siirto koostuu tällä hetkellä useista toisistaan riippuvista
+  transaktioista, koska todisteet ylittävät legacy-transaktion kokorajan.
+  Transaction v1 -formaatti nostaa tätä rajaa ja mahdollistaa yhden onchain-
+  transaktion.

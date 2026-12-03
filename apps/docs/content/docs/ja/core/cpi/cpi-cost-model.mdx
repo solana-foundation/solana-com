@@ -1,0 +1,122 @@
+---
+title: CPIのコストモデルとデータ同期
+sidebarTitle: "CPIのコストモデルとデータ同期"
+description:
+  Solana上のCPIのコンピュートコスト、呼び出し元と呼び出し先間のアカウントデータ同期、PDA署名の仕組み、およびリターンデータについて解説します。
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **概要**
+
+  CPIを1回実行するごとに、基本コストとして946 CUに加えてシリアライズコストがかかります。アカウントデータは、呼び出し先の実行前後に同期されます。PDA署名には呼び出し元のプログラムIDが使用されます。リターンデータは1,024バイトに制限されています。
+</Info>
+
+## CPIのコストモデル
+
+CPIのコストは、トランザクションのコンピュートバジェット(共有メーター)から差し引かれます。`invoke` / `invoke_signed` を呼び出すたびにかかるコストの計算式は次のとおりです。
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### コストの内訳
+
+| コスト要素                         | 計算式                                                                                                                                       | 根拠                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 呼び出し(固定)                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU(SIMD-0339以前は1,000) | [CPIの開始時](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)に課金                                                                                                                                                                                       |
+| instruction dataのシリアライズ         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250。[translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569)内で課金されます。                                                |
+| アカウントメタのシリアライズ(SIMD-0339) | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | 各 `AccountMeta` は34バイトです(pubkey 32 + is_signer 1 + is_writable 1)。[translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567)内で課金されます。                                                                                                |
+| アカウント情報の変換(SIMD-0339)   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80バイト(key 32 + owner 32 + lamports 8 + data_len 8)。[translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981)内で課金されます。 |
+| アカウントごとのデータ                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374)内でアカウントごとに、また[実行可能アカウント](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060)に対して課金されます。                               |
+| 呼び出し先の実行                       | 呼び出し先プログラムが消費したCU                                                                                                      | 呼び出し先の実行中に共有メーターから差し引かれます。                                                                                                                                                                                                                                          |
+
+### コスト計算の例
+
+instruction dataが100バイト、アカウントメタが5個、アカウント情報が5個(各アカウントのデータが1,000バイト)のCPIの場合:
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## アカウントデータの同期
+
+アカウントの状態は、CPI中の2つのタイミングで呼び出し元と呼び出し先の間で同期されます。これにより、双方が一貫したアカウントデータを参照できます。
+
+### CPI前の同期(呼び出し元 → 呼び出し先)
+
+呼び出し先が実行される前に、[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)が、呼び出し元で行われた処理中の変更を呼び出し先のアカウントビューにコピーします。
+
+| フィールド        | 方向        | タイミング                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | 呼び出し元 → 呼び出し先 | 呼び出し先の現在のビューと値が異なる場合                                                                |
+| データ長  | 呼び出し元 → 呼び出し先 | 呼び出し元がアカウントのサイズを変更した場合。`original_data_len + MAX_PERMITTED_DATA_INCREASE`(10 KiB)を超えてはなりません。 |
+| データ内容 | 呼び出し元 → 呼び出し先 | アカウントのデータが変更可能な場合(`can_data_be_changed` を通過した場合)                                                 |
+| オーナー        | 呼び出し元 → 呼び出し先 | 最後に設定されるため、データやlamportの変更は旧オーナーの下で許可されます                                                |
+
+### CPI後の同期(呼び出し先 → 呼び出し元)
+
+呼び出し先が処理を終えて戻ると、[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)が、呼び出し先で行われた変更を呼び出し元のビューにコピーして戻します。この処理は、書き込み可能としてマークされたアカウントに対してのみ実行されます。
+
+| フィールド        | 方向        | タイミング                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | 呼び出し先 → 呼び出し元 | 常にコピーして戻されます                                                                                                                                                                                                                       |
+| オーナー        | 呼び出し先 → 呼び出し元 | 常にコピーして戻されます                                                                                                                                                                                                                       |
+| データ長  | 呼び出し先 → 呼び出し元 | 変更された場合。VMのデータスライスポインタとシリアライズ済みの長さフィールドが更新されます。アカウントが縮小された場合、解放されたメモリはゼロクリアされます。新しい長さが `original_data_len + MAX_PERMITTED_DATA_INCREASE` を超える場合は `InvalidRealloc` を返します。 |
+| データ内容 | 呼び出し先 → 呼び出し元 | 呼び出し先のデータバッファから、呼び出し元のシリアライズ済みデータ領域にコピーされます                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  ランタイムが同期するのは、プログラムに渡されるアカウントのバイト列です。CPIの前にデシリアライズした構造体が更新されるわけではありません。残高を読み取り、Token Programを呼び出し、その後に古い値を使用するコードは、古いデータを基に動作することになります。その構造体を書き戻すと、呼び出し先による変更を上書きしてしまう可能性があります。
+
+  CPIの後は、アカウントを読み書きする前に、再度デシリアライズするか(ネイティブRust、Pinocchio)、`ctx.accounts.vault.reload()?` を呼び出してください(Anchor)。トークン転送で実際にどれだけ移動したかを知るには、CPIの前後で残高を比較します。
+</Security>
+
+### Reallocの制限
+
+CPI中にアカウントデータをリサイズできるのは、現在のトップレベルのinstructionの開始時点のアカウントデータ長から、最大で[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17) = 10,240バイト(10 KiB)までです。この制限は、[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)(CPI前)と[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)(CPI後)の両方で適用されます。超過すると `InvalidRealloc` が返されます。
+
+## PDA署名
+
+`invoke_signed` が呼び出されると、ランタイムは渡されたseedsと呼び出し元のプログラムIDからPDAアドレスを導出します。この処理は[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661)内で行われます。
+
+1. signer seeds配列が検証されます。signer seedセットは最大[`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)(16)個までです。
+2. 各seedセットが検証されます。1セットあたりのseedは最大[`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)(16)個、各seedは最大[`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)(32)バイトまでです。
+3. seedsと**呼び出し元のプログラムID**(呼び出し先のものではありません)を指定して、[`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)が呼び出されます。
+4. seedsから有効なPDAが生成されない場合(つまり、得られた点がed25519曲線上にある場合)、CPIは[`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36)で失敗します。
+5. 導出されたPDAのpubkeyが収集され、有効な署名者として `prepare_next_instruction` に渡されます。権限チェックの際、呼び出し先のアカウントが署名者としてマークされており、そのpubkeyが導出されたPDAのいずれかと一致すれば、署名者チェックを通過します。
+
+<Note>
+  PDAは、呼び出し先ではなく**呼び出し元**のプログラムIDを使用して導出されます。つまり、そのPDAを所有するプログラム(導出に使用したIDのプログラム)だけが、そのPDAの代わりに署名できます。プログラムは、他のプログラムから導出されたPDAに対して署名することはできません。
+</Note>
+
+## リターンデータ
+
+プログラムは、リターンデータの仕組みを使って呼び出し元にデータを返せます。これには2つのsyscallを使用します。
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439):現在のinstructionに対して、最大[`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)(1,024)バイトのリターンデータを設定します。コストは `data_len / cpi_bytes_per_unit + syscall_base_cost` CUです。
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440):直近に実行されたinstructionが設定したリターンデータを読み取ります。データとともに、それを設定したプログラムIDも返されます。コストは `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` CUです(32バイトはプログラムID分)。
+
+リターンデータはトランザクションごとに保存され、`sol_set_return_data` を呼び出すinstructionのたびに上書きされます。各プログラムの呼び出しの開始時に、ランタイムは[リターンデータを空にリセット](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)します。CPIから戻った後、呼び出し元は、呼び出し先(または呼び出し先が呼び出したプログラム)が最後に設定したリターンデータを読み取れます。
+
+<Note>
+  リターンデータは1,024バイトに制限されています。呼び出しチェーンの中で最後に `sol_set_return_data` を呼び出したプログラムだけが、呼び出し元に見えるデータを決定します。呼び出し先がさらにCPIを行ってリターンデータを設定した場合、呼び出し先自身のリターンデータは上書きされます。
+</Note>

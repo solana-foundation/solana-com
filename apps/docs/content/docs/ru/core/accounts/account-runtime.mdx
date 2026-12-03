@@ -1,0 +1,135 @@
+---
+title: Runtime аккаунтов
+sidebarTitle: "Runtime аккаунтов"
+description:
+  Как runtime Solana загружает и проверяет аккаунты перед выполнением, а также формат сериализации, используемый для передачи данных аккаунтов программам.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/constants-reference
+---
+
+<Info>
+  **Краткое содержание**
+
+  Перед выполнением runtime загружает аккаунты, проверяет плательщика комиссии,
+  проверяет освобождение от ренты и сериализует данные аккаунтов в структуру
+  памяти, к которой могут обращаться программы.
+</Info>
+
+<Note>
+  Эта страница посвящена внутреннему устройству runtime. Большинству разработчиков
+  эта информация не нужна для создания программ. Описание с точки зрения разработчика см. в разделе [Структура
+  аккаунта](/developers/docs/core/accounts/account-structure).
+</Note>
+
+## Загрузка аккаунтов
+
+Перед выполнением транзакции runtime загружает все указанные в ней аккаунты с помощью
+[`load_transaction_accounts()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L489-L519).
+При этом выполняется несколько проверок:
+
+1. **Проверка плательщика комиссии**: плательщик комиссии (первый аккаунт) должен существовать, быть
+   системным аккаунтом или nonce-аккаунтом и иметь достаточно lamports для покрытия комиссий
+   ([`validate_fee_payer()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)).
+   После уплаты комиссий аккаунт должен либо оставаться освобождённым от ренты, либо иметь
+   ровно 0 lamports. Баланс не может оказаться между 0 и минимумом для освобождения от ренты.
+   Nonce-аккаунты всегда должны сохранять достаточно lamports, чтобы оставаться освобождёнными от ренты. Если
+   плательщик не является ни системным аккаунтом, ни nonce-аккаунтом, транзакция
+   завершается ошибкой `TransactionError::InvalidAccountForFee`.
+
+2. **Лимит размера загружаемых данных**: общий размер всех загруженных аккаунтов (включая
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   в 64 байта на каждый аккаунт) не должен превышать
+   [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (64 МиБ). Превышение этого лимита приводит к ошибке
+   `TransactionError::MaxLoadedAccountsDataSizeExceeded`.
+
+3. **Проверка program account**: каждая программа, вызываемая инструкцией, должна
+   существовать и принадлежать допустимому загрузчику: одному из
+   [`PROGRAM_OWNERS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account/src/lib.rs#L802)
+   (BPF Loader Upgradeable, BPF Loader, BPF Loader Deprecated, Loader V4) или
+   нативному загрузчику. Если аккаунт программы не существует, транзакция завершается
+   ошибкой `TransactionError::ProgramAccountNotFound`. Если он существует, но имеет
+   недопустимого владельца, транзакция завершается ошибкой
+   `TransactionError::InvalidProgramForExecution`.
+
+4. **Несуществующие аккаунты**: аккаунты, которых нет в сети (onchain), загружаются как
+   аккаунты по умолчанию (0 lamports, пустые данные, владелец — System Program), у которых
+   `rent_epoch` равен `u64::MAX`.
+
+## Формат сериализации BPF
+
+При вызове программы runtime сериализует аккаунты в непрерывный
+буфер памяти и передаёт его в BPF VM. Формат сериализации (для
+стандартного выровненного формата, используемого всеми загрузчиками, кроме устаревшего loader-v1)
+определён в
+[`serialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L474-L578).
+
+Буфер начинается с `u64` (8 байт, little-endian), содержащего количество
+аккаунтов. Затем для каждого аккаунта в инструкции буфер содержит:
+
+| Смещение        | Размер            | Поле                                  | Тип                                                                                                      |
+| ------------- | --------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 0             | 1               | маркер дубликата                       | `u8` (`0xFF` = уникальный, индекс = дубликат аккаунта с этим индексом)                                                 |
+| 1             | 1               | is_signer                              | `u8` (0 или 1)                                                                                             |
+| 2             | 1               | is_writable                            | `u8` (0 или 1)                                                                                             |
+| 3             | 1               | executable                             | `u8` (0 или 1)                                                                                             |
+| 4             | 4               | original_data_len (зарезервировано, всегда 0) | `[0u8; 4]`                                                                                                |
+| 8             | 32              | key                                    | `Pubkey`                                                                                                  |
+| 40            | 32              | owner                                  | `Pubkey`                                                                                                  |
+| 72            | 8               | lamports                               | `u64` (little-endian)                                                                                     |
+| 80            | 8               | data_len                               | `u64` (little-endian)                                                                                     |
+| 88            | data_len        | data                                   | `[u8]`                                                                                                    |
+| 88 + data_len | 10240 + выравнивание | место для realloc + выравнивание              | Заполняется нулями до `MAX_PERMITTED_DATA_INCREASE` (10 КиБ) + выравнивание до `BPF_ALIGN_OF_U128` (8 байт) |
+| ...           | 8               | rent_epoch                             | `u64` (little-endian)                                                                                     |
+
+После всех аккаунтов в буфер добавляется:
+
+| Размер                 | Поле                                       |
+| -------------------- | ------------------------------------------- |
+| 8                    | instruction_data_len (`u64`, little-endian) |
+| instruction_data_len | instruction_data                            |
+| 32                   | program_id (`Pubkey`)                       |
+
+Для дублирующихся аккаунтов записывается только 1 байт (маркер дубликата с индексом
+оригинала) плюс 7 байт выравнивания.
+
+## Дедупликация аккаунтов
+
+Когда один и тот же публичный ключ аккаунта встречается в массиве `accounts` инструкции
+несколько раз, runtime
+[дедуплицирует](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607-L623)
+их. Каждая запись в списке аккаунтов инструкции получает собственную
+структуру [`InstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L75),
+но записи, ссылающиеся на один и тот же аккаунт уровня транзакции, указывают на
+одни и те же базовые данные.
+
+Метод
+[`is_instruction_account_duplicate`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607)
+определяет, является ли заданный индекс аккаунта инструкции первым
+вхождением или дубликатом: он находит индекс аккаунта уровня транзакции и
+первый индекс уровня инструкции, который ему соответствует:
+
+- Если текущий индекс аккаунта инструкции равен первому найденному индексу, это
+  **не** дубликат (возвращается `None`).
+- В противном случае возвращается `Some(first_index)`, где `first_index` — индекс
+  первого вхождения.
+
+Поскольку все ссылки на один и тот же аккаунт используют общий базовый
+`AccountSharedData`, изменения, внесённые через любую ссылку, сразу
+видны через все остальные ссылки. Однако одновременно может
+существовать только одно изменяемое заимствование. Попытка одновременно изменяемо заимствовать один и тот же аккаунт через два
+разных индекса аккаунтов инструкции возвращает
+`InstructionError::AccountBorrowFailed`. Программы должны освободить одно заимствование
+прежде чем получать другое для того же базового аккаунта.
+
+После выполнения программы runtime десериализует буфер обратно
+([`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L580-L667))
+и применяет любые изменения `lamports`, `data` (включая изменения длины до
+`MAX_PERMITTED_DATA_INCREASE`) и `owner`.

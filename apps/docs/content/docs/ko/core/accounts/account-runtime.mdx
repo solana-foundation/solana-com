@@ -1,0 +1,99 @@
+---
+title: 계정 런타임
+sidebarTitle: "계정 런타임"
+description:
+  Solana 런타임이 실행 전에 계정을 로드하고 검증하는 방식과, 프로그램에 계정 데이터를 전달할 때 사용하는 직렬화 형식을 설명합니다.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/constants-reference
+---
+
+<Info>
+  **요약**
+
+  실행 전에 런타임은 계정을 로드하고, 수수료 납부자를 검증하고, 렌트 면제 여부를 확인한 다음, 계정 데이터를 프로그램이 접근할 수 있는 메모리 레이아웃으로 직렬화합니다.
+</Info>
+
+<Note>
+  이 페이지는 런타임 내부 동작을 다룹니다. 대부분의 개발자는 프로그램을 빌드할 때 이 정보가 필요하지 않습니다. 개발자 관점의 설명은 [계정 구조](/developers/docs/core/accounts/account-structure)를 참고하세요.
+</Note>
+
+## 계정 로딩
+
+트랜잭션이 실행되기 전에 런타임은 [`load_transaction_accounts()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L489-L519)를 통해 참조된 모든 계정을 로드합니다.
+이 과정에서 다음과 같은 검증이 수행됩니다.
+
+1. **수수료 납부자 검증**: 수수료 납부자(첫 번째 계정)는 반드시 존재해야 하며, 시스템 계정 또는 논스 계정이어야 하고, 수수료를 충당할 만큼의 lamports를 보유해야 합니다
+   ([`validate_fee_payer()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)).
+   수수료를 지불한 후 해당 계정은 렌트 면제 상태를 유지하거나 lamports가 정확히 0이 되어야 합니다. 0과 렌트 면제 최소 금액 사이의 잔액이 남아서는 안 됩니다.
+   논스 계정은 항상 렌트 면제 상태를 유지할 만큼의 lamports를 보유해야 합니다. 납부자가 시스템 계정도 논스 계정도 아닌 경우, 트랜잭션은 `TransactionError::InvalidAccountForFee`와 함께 실패합니다.
+
+2. **로드된 데이터 크기 제한**: 로드된 모든 계정의 총 크기(계정당 64바이트의
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   포함)는
+   [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (64 MiB)를 초과할 수 없습니다. 이 제한을 초과하면 `TransactionError::MaxLoadedAccountsDataSizeExceeded`가 발생합니다.
+
+3. **program account 검증**: instruction이 호출하는 모든 프로그램은 존재해야 하며 유효한 로더가 소유해야 합니다. 유효한 로더란
+   [`PROGRAM_OWNERS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account/src/lib.rs#L802)
+   (BPF Loader Upgradeable, BPF Loader, BPF Loader Deprecated, Loader V4) 중 하나 또는 네이티브 로더를 말합니다. 프로그램 계정이 존재하지 않으면 트랜잭션은 `TransactionError::ProgramAccountNotFound`와 함께 실패합니다. 계정은 존재하지만 소유자가 유효하지 않은 경우에는 `TransactionError::InvalidProgramForExecution`과 함께 실패합니다.
+
+4. **존재하지 않는 계정**: 온체인에 존재하지 않는 계정은 기본 계정(0 lamports, 빈 데이터, system program 소유)으로 로드되며, `rent_epoch`는 `u64::MAX`로 설정됩니다.
+
+## BPF 직렬화 형식
+
+프로그램이 호출되면 런타임은 계정을 연속된 메모리 버퍼로 직렬화하여 BPF VM에 전달합니다. 직렬화 형식(deprecated된 loader-v1을 제외한 모든 로더가 사용하는 표준 정렬 형식)은
+[`serialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L474-L578)에 정의되어 있습니다.
+
+버퍼는 계정 수를 담은 `u64`(8바이트, 리틀 엔디언)로 시작합니다. 이후 instruction의 각 계정마다 버퍼에 다음 내용이 포함됩니다.
+
+| 오프셋        | 크기            | 필드                                  | 타입                                                                                                      |
+| ------------- | --------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 0             | 1               | 중복 표시자                       | `u8` (`0xFF` = 고유 계정, 인덱스 = 해당 인덱스 계정의 중복)                                                 |
+| 1             | 1               | is_signer                              | `u8` (0 또는 1)                                                                                             |
+| 2             | 1               | is_writable                            | `u8` (0 또는 1)                                                                                             |
+| 3             | 1               | executable                             | `u8` (0 또는 1)                                                                                             |
+| 4             | 4               | original_data_len (예약됨, 항상 0) | `[0u8; 4]`                                                                                                |
+| 8             | 32              | key                                    | `Pubkey`                                                                                                  |
+| 40            | 32              | owner                                  | `Pubkey`                                                                                                  |
+| 72            | 8               | lamports                               | `u64` (리틀 엔디언)                                                                                     |
+| 80            | 8               | data_len                               | `u64` (리틀 엔디언)                                                                                     |
+| 88            | data_len        | data                                   | `[u8]`                                                                                                    |
+| 88 + data_len | 10240 + 패딩 | realloc 공간 + 정렬              | `MAX_PERMITTED_DATA_INCREASE`(10 KiB)까지 0으로 채우고, `BPF_ALIGN_OF_U128`(8바이트)에 맞추도록 패딩 추가 |
+| ...           | 8               | rent_epoch                             | `u64` (리틀 엔디언)                                                                                     |
+
+모든 계정 뒤에는 다음 내용이 버퍼에 추가됩니다.
+
+| 크기                 | 필드                                       |
+| -------------------- | ------------------------------------------- |
+| 8                    | instruction_data_len (`u64`, 리틀 엔디언) |
+| instruction_data_len | instruction_data                            |
+| 32                   | program_id (`Pubkey`)                       |
+
+중복 계정의 경우, 1바이트(원본 인덱스를 담은 중복 표시자)와 7바이트의 패딩만 기록됩니다.
+
+## 계정 중복 제거
+
+동일한 계정 공개 키가 instruction의 `accounts` 배열에 여러 번 나타나면 런타임은 이를
+[중복 제거](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607-L623)합니다.
+instruction의 계정 목록에 있는 각 항목은 자체
+[`InstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L75)
+구조체를 갖지만, 같은 트랜잭션 수준 계정을 가리키는 항목은 동일한 기본 데이터를 참조합니다.
+
+[`is_instruction_account_duplicate`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607)
+메서드는 트랜잭션 수준 계정 인덱스를 조회하고 이에 매핑되는 첫 번째 instruction 수준 인덱스를 찾아, 주어진 instruction 계정 인덱스가 첫 번째 등장인지 중복인지를 판단합니다.
+
+- 현재 instruction 계정 인덱스가 매핑된 첫 번째 인덱스와 같으면 중복이 **아니며** `None`을 반환합니다.
+- 그렇지 않으면 `Some(first_index)`를 반환하며, 여기서 `first_index`는 첫 번째로 등장한 항목의 인덱스입니다.
+
+동일한 계정에 대한 모든 참조는 같은 `AccountSharedData`를 공유하므로, 어느 참조를 통해 수정하더라도 다른 모든 참조에서 즉시 확인할 수 있습니다. 다만 가변 빌림(mutable borrow)은 한 번에 하나만 유지할 수 있습니다. 서로 다른 두 instruction 계정 인덱스를 통해 같은 계정을 동시에 가변으로 빌리려고 하면 `InstructionError::AccountBorrowFailed`가 반환됩니다. 프로그램은 같은 기본 계정에 대해 다른 빌림을 획득하기 전에 기존 빌림을 해제해야 합니다.
+
+프로그램이 실행된 후 런타임은 버퍼를 다시 역직렬화하고
+([`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L580-L667))
+`lamports`, `data`(`MAX_PERMITTED_DATA_INCREASE`까지의 길이 변경 포함), `owner`에 대한 변경 사항을 적용합니다.

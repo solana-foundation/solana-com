@@ -1,0 +1,228 @@
+---
+title: الوقت ومتغيرات النظام (Sysvars)
+description: طرق للتحكم في الوقت ومتغيرات النظام
+---
+
+## التحكم في الوقت
+
+### warp_to_slot
+
+```rust
+pub fn warp_to_slot(&mut self, slot: u64)
+```
+
+الانتقال إلى slot محدد. يؤدي هذا إلى تحديث `Clock.slot` فقط؛ أما epoch و
+`unix_timestamp` فيبقيان دون تغيير. الانتقال للأمام هو الاستخدام المقصود، لكن
+الانتقال للخلف غير مرفوض.
+
+```rust
+// Get current slot
+let clock: Clock = svm.get_sysvar();
+let current_slot = clock.slot;
+
+// Jump forward 100 slots
+svm.warp_to_slot(current_slot + 100);
+
+// Verify
+let new_clock: Clock = svm.get_sysvar();
+assert_eq!(new_clock.slot, current_slot + 100);
+```
+
+### التعديل اليدوي للساعة (Clock)
+
+```rust
+use solana_sdk::clock::Clock;
+
+// Read clock
+let mut clock: Clock = svm.get_sysvar();
+
+// Modify fields
+clock.slot = 1000;
+clock.epoch = 10;
+clock.unix_timestamp = 1735689600;
+
+// Write back
+svm.set_sysvar(&clock);
+```
+
+<Info>
+  استخدم `warp_to_slot()` لمعظم حالات التحكم في الوقت. استخدم التعديل اليدوي للساعة
+  فقط عندما تحتاج إلى تحكم دقيق في عدة حقول.
+</Info>
+
+## Sysvars
+
+### get_sysvar
+
+```rust
+pub fn get_sysvar<T>(&self) -> T
+where
+    T: Sysvar + SysvarId + DeserializeOwned<Dst = T>,
+```
+
+قراءة قيمة sysvar.
+
+```rust
+use solana_sdk::clock::Clock;
+use solana_sdk::rent::Rent;
+use solana_sdk::epoch_schedule::EpochSchedule;
+
+let clock: Clock = svm.get_sysvar();
+let rent: Rent = svm.get_sysvar();
+let epoch_schedule: EpochSchedule = svm.get_sysvar();
+```
+
+### set_sysvar
+
+```rust
+pub fn set_sysvar<T>(&mut self, sysvar: &T)
+where
+    T: Sysvar + SysvarId + Serialize<Src = T>,
+```
+
+كتابة قيمة sysvar.
+
+```rust
+use solana_sdk::rent::Rent;
+
+// Read the current rent, change a field, and write it back
+let mut rent: Rent = svm.get_sysvar();
+rent.lamports_per_byte = 3480;
+
+svm.set_sysvar(&rent);
+```
+
+## Sysvars الشائعة
+
+### Clock
+
+```rust
+use solana_sdk::clock::Clock;
+
+let clock: Clock = svm.get_sysvar();
+println!("Slot: {}", clock.slot);
+println!("Timestamp: {}", clock.unix_timestamp);
+println!("Epoch: {}", clock.epoch);
+```
+
+### Rent
+
+```rust
+use solana_sdk::rent::Rent;
+
+let rent: Rent = svm.get_sysvar();
+let min_balance = rent.minimum_balance(data_len);
+```
+
+### Epoch Schedule
+
+```rust
+use solana_sdk::epoch_schedule::EpochSchedule;
+
+let schedule: EpochSchedule = svm.get_sysvar();
+println!("Slots per epoch: {}", schedule.slots_per_epoch);
+```
+
+### Stake History
+
+```rust
+// cargo add --dev solana-sysvar@4.2
+use solana_sysvar::stake_history::{StakeHistory, StakeHistoryEntry};
+
+let mut stake_history = StakeHistory::default();
+stake_history.add(
+    0, // epoch
+    StakeHistoryEntry {
+        effective: 1_000_000,
+        activating: 0,
+        deactivating: 0,
+    },
+);
+
+svm.set_sysvar(&stake_history);
+```
+
+## أنماط الاختبار المعتمدة على الوقت
+
+### اختبار الميزات المعتمدة على slot
+
+```rust
+let mut svm = LiteSVM::new();
+
+// Get starting slot
+let start_slot = svm.get_sysvar::<Clock>().slot;
+
+// Try action before unlock slot (should fail)
+let result = call_locked_program(&mut svm);
+assert!(result.is_err());
+
+// Warp to unlock slot
+svm.warp_to_slot(start_slot + 1000);
+
+// Now it should succeed
+let result = call_locked_program(&mut svm);
+assert!(result.is_ok());
+```
+
+### اختبار الميزات المعتمدة على الطابع الزمني
+
+```rust
+let mut svm = LiteSVM::new();
+
+// Get current timestamp
+let clock: Clock = svm.get_sysvar();
+let current_time = clock.unix_timestamp;
+
+// Warp forward 1 hour (3600 seconds)
+// Mainnet slots target 200ms (0.2 seconds)
+let target_slot = clock.slot + (3600.0 / 0.2) as u64;
+// `warp_to_slot` only moves the slot, so set the timestamp yourself
+let mut warped: Clock = svm.get_sysvar();
+warped.slot = target_slot;
+warped.unix_timestamp = current_time + 3600;
+svm.set_sysvar(&warped);
+
+// Verify timestamp increased
+let new_clock: Clock = svm.get_sysvar();
+assert!(new_clock.unix_timestamp >= current_time + 3600);
+```
+
+### اختبار جداول الاستحقاق
+
+```rust
+// Setup vesting with 100 slot period
+let vesting_period = 100;
+let start_slot = svm.get_sysvar::<Clock>().slot;
+
+// Test before vesting completes
+let result = claim_vested_tokens(&mut svm);
+assert!(result.is_err()); // Too early
+
+// Warp past vesting period
+svm.warp_to_slot(start_slot + vesting_period + 1);
+
+// Now claim should succeed
+let result = claim_vested_tokens(&mut svm);
+assert!(result.is_ok());
+```
+
+## حالات الاستخدام الشائعة
+
+- جداول الاستحقاق (Vesting)
+- عمليات السحب المقفلة بالوقت
+- فترات التهدئة لعمليات stake/unstake
+- مواعيد انتهاء المزادات
+- فترات الإيجار
+- المكافآت المعتمدة على epoch
+
+## ملاحظات مهمة
+
+1. **للأمام فقط** - الانتقال للأمام هو المتبع عرفًا. لا يرفض LiteSVM
+   الانتقال للخلف، لكن البرامج المعتمدة على الوقت قد تتصرف بشكل غير متوقع
+2. **من slot إلى الوقت** - تستهدف slots في Mainnet مدة 200 مللي ثانية (0.2 ثانية)؛
+   وتكون slots الفعلية المرصودة أطول قليلًا. لا يربط LiteSVM الـ slots بالوقت الفعلي
+3. **Clock sysvar** - يقوم `warp_to_slot()` بتحديث حقل `slot` فقط. اضبط
+   `unix_timestamp` و`epoch` بنفسك باستخدام `set_sysvar` عندما يقرؤهما
+   برنامجك
+4. **لا تحديثات تلقائية** - على عكس validators الحقيقية، لا يتقدم الوقت
+   تلقائيًا بين المعاملات

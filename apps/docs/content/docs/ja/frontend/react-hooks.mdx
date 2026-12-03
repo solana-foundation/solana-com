@@ -1,0 +1,210 @@
+---
+title: React
+description:
+  "@solana/react とウォレットプラグインのフックを使って、React アプリ全体で Kit クライアントを共有します。"
+---
+
+`@solana/react` は、1つのプロバイダーを通じて Kit クライアントをコンポーネントツリーに公開し、各フックがそこから RPC データ、サブスクリプション、ウォレットの状態を読み取ります。ブラウザウォレット用のフックは `@solana/kit-plugin-wallet/react` にあり、同じプロバイダーを読み取るため、ウォレット専用のプロバイダーは不要です。
+
+## インストール
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+`@solana/kit-plugin-wallet` 0.23 は React 19.3.1 以降を必要とするため、このコマンドは React も更新します。古い React で作成したプロジェクトでは、更新しないと `ERESOLVE` で失敗します。`@solana-program/system` は、[トランザクションを送信する](#send-a-transaction)で使用する転送用の instruction を提供します。
+
+## クライアントを構築する
+
+クライアントは、React ツリーの外側のモジュールスコープで一度だけ構築します。ブラウザでは、`walletSigner` によって、接続中のウォレットが手数料支払者とアイデンティティの両方になります。
+
+```tsx client.ts
+import { createClient } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { walletSigner } from "@solana/kit-plugin-wallet";
+
+export const client = createClient()
+  .use(walletSigner({ chain: "solana:devnet" }))
+  .use(solanaRpc({ rpcUrl: "https://api.devnet.solana.com" }));
+
+export type AppClient = Awaited<typeof client>;
+```
+
+`walletSigner` は `client.wallet`(Wallet Standard による検出と接続)を追加し、`solanaRpc` は `client.rpc` と `client.sendTransaction` ヘルパーを追加します。後から非同期で解決されるプラグインを追加しても正しい型を維持できるよう、クライアントの型は `Awaited<>` でラップしてエクスポートし、その `AppClient` をすべての `useClient` 呼び出しに渡してください。
+
+## ツリー全体を一度だけラップする
+
+`ClientProvider` がクライアントを公開します。データ用フック(`useRequest`、`useSubscription`、`useTrackedData`)は `useClient` を通じてそれを読み取ります。以下のウォレット用フックには、同じクライアントを第1引数として明示的に渡す必要があります。
+
+```tsx providers.tsx
+"use client";
+
+import { ClientProvider } from "@solana/react";
+import { client } from "./client";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <ClientProvider client={client}>{children}</ClientProvider>;
+}
+```
+
+## ウォレット用フック
+
+ウォレット用フックには、ウォレットプラグインがインストールされたクライアント(例: `walletSigner`)が必要です。`useClient<AppClient>()` から取得し、各フックの第1引数として渡してください。こうすることで、コンテキスト検索に頼らず、アプリ全体でエンドツーエンドの型安全性を保てます。
+
+- `useWallets(client)` — クライアントのチェーン向けに検出された Wallet Standard ウォレット。
+- `useWalletStatus(client)` — `"pending" | "disconnected" | "connecting" | "connected" | "disconnecting" | "reconnecting"`。
+- `useConnectedWallet(client)` — `{ account, signer, wallet }` または `null`。読み取り専用のウォレットでは `signer` は `null` になります。
+- `useConnect(client)` / `useDisconnect(client)` — `ActionResult` を返します。その `dispatch`(および `dispatchAsync`)がアクションを実行し、`isRunning`、`status`、`data`、`error`、`reset` が結果を追跡します。
+
+```tsx
+"use client";
+
+import {
+  useConnect,
+  useConnectedWallet,
+  useDisconnect,
+  useWallets,
+  useWalletStatus
+} from "@solana/kit-plugin-wallet/react";
+import { useClient } from "@solana/react";
+import type { AppClient } from "./client";
+
+function WalletPanel() {
+  const client = useClient<AppClient>();
+  const status = useWalletStatus(client);
+  const wallets = useWallets(client);
+  const connected = useConnectedWallet(client);
+  const connect = useConnect(client);
+  const disconnect = useDisconnect(client);
+
+  if (status === "pending") return null; // wait out auto-reconnect
+
+  if (connected) {
+    return (
+      <div>
+        <p>{connected.account.address}</p>
+        <button onClick={() => disconnect.dispatch()}>Disconnect</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {wallets.map((wallet) => (
+        <button
+          key={wallet.name}
+          disabled={connect.isRunning}
+          onClick={() => connect.dispatch(wallet)}
+        >
+          Connect {wallet.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+
+<Security title="A connected wallet isn't a signed-in user">
+  `useConnectedWallet` が返すのは、ウォレットがこのページに報告したアドレスです。サーバーはこの接続を認識できず、どのクライアントも任意のアドレスを送信できます。サーバーがユーザーのデータを返したり、ユーザーに代わって処理を行ったりする前に、ウォレットにチャレンジへ署名させ、サーバー上で署名を検証してください。[メッセージへの署名とユーザー認証](/developers/docs/frontend/messages-and-auth)を参照してください。
+</Security>
+
+## トランザクションを送信する
+
+`useClient` は、公開したものと同じクライアントを返します。生成されたプログラムクライアントで instructions を構築し、`client.sendTransaction` で送信します。
+
+```tsx
+"use client";
+
+import { address, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { useClient } from "@solana/react";
+import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+import type { AppClient } from "./client";
+
+function SendSol({ destination }: { destination: string }) {
+  const client = useClient<AppClient>();
+  const connected = useConnectedWallet(client);
+
+  async function handleSend() {
+    if (!connected?.signer) return;
+    const transfer = getTransferSolInstruction({
+      source: connected.signer,
+      destination: address(destination),
+      amount: lamports(10_000_000n) // 0.01 SOL
+    });
+    const result = await client.sendTransaction([transfer]);
+    console.log("sent", result.context.signature);
+  }
+
+  return (
+    <button disabled={!connected?.signer} onClick={handleSend}>
+      Send 0.01 SOL
+    </button>
+  );
+}
+```
+
+エクスポートした `AppClient` 型を `useClient` に渡すと、フックはプラグインで拡張された完全なクライアントを認識し、`client.rpc` と `client.sendTransaction` に型が付きます。
+
+<Security title="Build only what the user asked for">
+  ほとんどのウォレットは、UI で約束した内容ではなく、トランザクションのシミュレーション結果をユーザーに表示します。両者が一致するようにしてください。
+
+  - 画面上の値(ユーザーが確認できる受取人、金額、トークン)からトランザクションを構築します。
+  - ユーザーの操作に必要な instructions だけを追加します。多くのウォレットはトークンの承認や権限の変更についてユーザーに警告するため、操作上必要な場合を除いて追加しないでください。
+  - 入力は `address()` でパースします。不正な形式のアドレスの場合は例外がスローされます。送信前に、受取人がどの種類のアカウントかも確認してください([アドレスの検証](/developers/docs/payments/send-payments/verify-address)を参照)。
+  - サーバーやサードパーティ API が返したトランザクションはデコードし、ウォレットに渡す前に、手数料支払者、プログラム、instructions を確認してください。
+</Security>
+
+## データを読み取る
+
+`@solana/react` には、クライアント経由で読み取りを行うフックが含まれています。
+
+- `useRequest(source)` — 1回限りの RPC 読み取り。`{ data, error, status, refresh }` を返します。
+- `useSubscription(source)` — ライブサブスクリプション。`{ data, error, reconnect, status }` を返します。
+- `useTrackedData(spec)` — RPC で初期化され、サブスクリプションによって最新の状態に保たれる値。
+
+```tsx
+"use client";
+
+import { address } from "@solana/kit";
+import { useClient, useRequest } from "@solana/react";
+import { useMemo } from "react";
+import type { AppClient } from "./client";
+
+function Balance({ owner }: { owner: string }) {
+  const client = useClient<AppClient>();
+  const source = useMemo(
+    () => client.rpc.getBalance(address(owner)),
+    [client, owner]
+  );
+  const { data, status, refresh } = useRequest(source);
+
+  if (status === "fetching") return <p>Loading…</p>;
+  if (status === "error") return <p role="alert">RPC error</p>;
+
+  return (
+    <div>
+      <p>Lamports: {data?.value.toString()}</p>
+      <button onClick={() => refresh()}>Refresh</button>
+    </div>
+  );
+}
+```
+
+ソースは(`useMemo`、関数の場合は `useCallback` で)メモ化してください。そうすることで、フックは毎回のレンダリングではなく、入力が変わったときにのみ再取得します。
+
+キャッシュと再検証には、`@solana/react/swr` と `@solana/react/query` のサブパスを使います。これらは同じフックを [SWR](https://swr.vercel.app) や [TanStack Query](https://tanstack.com/query) 向けにラップしたものです。
+
+## Solana 開発者向けの一般的なパターン
+
+- **プロバイダーは1つ**: 必要なプロバイダーは `ClientProvider` だけです。`useClient<AppClient>()` でクライアントを取得し、ウォレット用フックに渡します。
+- **サーバーコンポーネントに対応**: フックを呼び出すリーフコンポーネントにのみ `"use client"` を付けてください。サーバー側の読み取りでは、ウォレットなしのプレーンな Kit RPC クライアントを使用できます。
+- **テスト**: モックしたクライアントを `ClientProvider` 経由で公開すると、ウォレットや RPC レスポンスをシミュレートできます。
+
+<Warning>
+  **名前が同じ2つのフック群**
+
+  `useSignIn` と `useSignMessage` は、`@solana/react`(`UiWalletAccount` 引数を取る)と `@solana/kit-plugin-wallet/react`(代わりに `client` を取り、`ActionResult` を返す)の両方に存在します。上記のクライアントパターンでは、`@solana/kit-plugin-wallet/react` のバージョンを使用してください。従来の `@solana/react` のウォレット用フックは、今後置き換えられる予定です。
+</Warning>
+
+このガイドは [Kit クライアントの概要](/developers/docs/frontend/client)と併せて読むと、各フックが読み取り元とするクライアントを理解しやすくなります。

@@ -1,0 +1,472 @@
+---
+title: Tanda Tangani Pesan & Autentikasi Pengguna
+description:
+  Tanda tangani pesan dengan wallet Solana untuk mengautentikasi pengguna, mencatat persetujuan, atau mengotorisasi tindakan offchain, menggunakan penandatanganan pesan offchain dengan fallback untuk wallet yang belum mendukungnya.
+sidebarTitle: "Pesan & autentikasi"
+---
+
+Menandatangani pesan membuktikan bahwa pengguna mengendalikan sebuah wallet, tanpa transaksi, tanpa
+biaya, dan tanpa panggilan jaringan. Aplikasi menggunakan pesan yang ditandatangani untuk memasukkan pengguna (sign in), mencatat bahwa
+pengguna telah menyetujui ketentuan, menautkan wallet ke akun yang sudah ada, atau mengotorisasi
+tindakan yang terjadi secara offchain, seperti membuat pesanan.
+
+Wallet Solana menandatangani pesan dengan dua cara:
+
+- **Pesan offchain** (`solana:signOffchainMessage`) membungkus teks Anda dalam
+  format standar, yang didefinisikan oleh [spesifikasi](https://docs.anza.xyz/proposals/off-chain-message-signing)
+  penandatanganan pesan offchain (OCMS).
+  Format ini tidak mungkin tertukar dengan transaksi, menyebutkan akun yang
+  harus menandatanganinya, dan merupakan format yang ditandatangani hardware wallet.
+- **Pesan mentah** (`solana:signMessage`) menandatangani persis byte yang diteruskan
+  aplikasi Anda, tanpa prefiks dan tanpa penanda penandatangan. Sebagian besar software wallet mendukungnya,
+  tetapi tidak ada apa pun dalam byte tersebut yang menandainya sebagai pesan, bukan
+  transaksi.
+
+Gunakan pesan offchain jika wallet mendukungnya, dan gunakan pesan mentah
+sebagai fallback jika tidak. Sisa panduan ini memakai sign-in sebagai contoh kasus,
+tetapi langkah penandatanganan dan verifikasi yang sama berlaku untuk pesan apa pun.
+
+## Pilih format pesan
+
+|                           | Pesan offchain     | Pesan mentah   | Transaksi                   |
+| ------------------------- | --------------------- | ------------- | ----------------------------- |
+| Fitur wallet            | `signOffchainMessage` | `signMessage` | `signTransaction`             |
+| Dukungan hardware wallet   | Tergantung perangkat     | Tidak            | Ya                           |
+| Dapat dibaca pengguna      | Ya                   | Hanya software | Tergantung perangkat             |
+| Mendeklarasikan penandatangan yang diperlukan | Ya                   | Tidak            | Ya                           |
+| Panggilan RPC dan biaya        | Tidak ada                  | Tidak ada          | Blockhash, kirim, biaya, konfirmasi |
+
+### Mengapa bukan transaksi?
+
+Dulu hardware wallet tidak punya cara untuk menandatangani pesan yang dapat dibaca. Banyak aplikasi
+terpaksa meminta pengguna ini menandatangani transaksi no-op sebagai gantinya. Cara itu berfungsi, tetapi
+menambah latensi, biaya, dan risiko:
+
+- **Biaya jaringan.** Transaksi membayar biaya, bahkan ketika tidak melakukan apa pun.
+- **Banyak panggilan RPC.** Aplikasi Anda mengambil blockhash, menyimulasikan, mengirim, dan
+  kemudian melakukan polling untuk konfirmasi.
+- **Latensi tambahan.** Setiap panggilan tersebut adalah satu putaran bolak-balik sebelum pengguna
+  berhasil masuk.
+- **Tidak ada yang dapat dibaca.** Pengguna menyetujui byte transaksi, bukan pernyataan tentang
+  apa yang mereka setujui.
+- **Risiko perilaku.** Meminta pengguna menandatangani transaksi hanya untuk login membuat
+  mereka lebih mudah ditipu untuk menandatangani transaksi yang berbahaya.
+
+Pesan offchain melewati semua itu. Satu-satunya putaran bolak-balik hanya ke
+server Anda sendiri.
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-comparison-light.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-comparison.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-comparison-sm-light.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-comparison-sm.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+</Frame>
+
+## Apa yang ditandatangani wallet
+
+Pesan offchain diawali dengan domain penandatanganan tetap, `\xffsolana offchain`.
+Tidak ada transaksi valid yang diawali dengan byte tersebut, sehingga pesan yang ditandatangani tidak akan pernah
+dapat digunakan sebagai transaksi. Format versi 1 kemudian mencantumkan penandatangan yang diperlukan
+dan membawa pesan sebagai teks UTF-8, tanpa batas panjang.
+
+Wallet membuat byte ini, menandatanganinya, dan mengembalikannya bersama
+tanda tangan. [Spesifikasi](https://docs.anza.xyz/proposals/off-chain-message-signing)
+membahas format lengkapnya, termasuk versi 0 yang lama.
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/offchain-message-layout-light.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/offchain-message-layout.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/offchain-message-layout-sm-light.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/offchain-message-layout-sm.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+</Frame>
+
+## Pilih metode sign-in
+
+Belum semua wallet mendukung pesan offchain. Periksa fitur akun yang terhubung
+sebelum meminta tanda tangan, dan gunakan fallback ketika fitur tersebut
+tidak tersedia:
+
+1. Jika akun mendukung `solana:signOffchainMessage` dengan pesan versi 1,
+   tandatangani pesan offchain.
+2. Jika tidak, tandatangani challenge yang sama dengan `solana:signMessage`. Sebagian besar software
+   wallet mendukungnya.
+3. Berikan opsi opt-in eksplisit bagi pengguna hardware wallet yang tidak mendukung pesan, seperti
+   tombol "Saya menggunakan hardware wallet", yang menandatangani transaksi sign-in
+   sebagai gantinya. Jangan arahkan mereka ke jalur ini secara default.
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-decision-light.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-decision.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-decision-sm-light.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-decision-sm.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+</Frame>
+
+## Tandatangani pesan di browser
+
+<Tabs>
+  <Tab title="Wallet Standard (Kit)">
+    Instal paket Wallet Standard bersama Kit:
+
+    ```bash Terminal
+    npm install @solana/kit @solana/wallet-standard-features @wallet-standard/ui @wallet-standard/ui-features @wallet-standard/ui-registry
+    ```
+
+    Helper ini menerima `UiWalletAccount`, seperti `account` yang dikembalikan oleh
+    `useConnectedWallet` di [panduan React](/developers/docs/frontend/react-hooks):
+
+    ```ts offchain-message.ts
+    import {
+      SolanaSignOffchainMessage,
+      type SolanaSignOffchainMessageFeature
+    } from "@solana/wallet-standard-features";
+    import type { UiWalletAccount } from "@wallet-standard/ui";
+    import { getWalletAccountFeature } from "@wallet-standard/ui-features";
+    import { getWalletAccountForUiWalletAccount } from "@wallet-standard/ui-registry";
+
+    type OffchainMessageFeature =
+      SolanaSignOffchainMessageFeature[typeof SolanaSignOffchainMessage];
+
+    export function supportsOffchainMessages(account: UiWalletAccount) {
+      if (!account.features.includes(SolanaSignOffchainMessage)) return false;
+      const feature = getWalletAccountFeature(
+        account,
+        SolanaSignOffchainMessage
+      ) as OffchainMessageFeature;
+      return feature.supportedMessageVersions.includes(1);
+    }
+
+    export async function signOffchainMessage(
+      account: UiWalletAccount,
+      message: string
+    ) {
+      const feature = getWalletAccountFeature(
+        account,
+        SolanaSignOffchainMessage
+      ) as OffchainMessageFeature;
+      const [output] = await feature.signOffchainMessage({
+        messageVersion: 1,
+        account: getWalletAccountForUiWalletAccount(account),
+        message,
+        requiredSigners: [account.publicKey]
+      });
+      return output;
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Wallet Adapter">
+    `useWallet` dari `@solana/wallet-adapter` hanya menyediakan `signOffchainMessage`
+    ketika akun yang terhubung mendukung `solana:signOffchainMessage`. Fungsi ini menandatangani
+    pesan versi 1 dengan akun yang terhubung sebagai penandatangan yang diperlukan, dan
+    menolak dengan `WalletNotReadyError` jika wallet tidak dapat menandatangani versi 1:
+
+    ```bash Terminal
+    npm install @solana/web3.js @solana/wallet-adapter
+    ```
+
+    ```tsx SignOffchainMessage.tsx
+    "use client";
+
+    import { useWallet } from "@solana/wallet-adapter";
+
+    export function SignOffchainMessage({ challenge }: { challenge: string }) {
+      const { publicKey, signOffchainMessage } = useWallet();
+
+      const onClick = async () => {
+        if (!publicKey || !signOffchainMessage) return;
+        const { signature, signedOffchainMessage } =
+          await signOffchainMessage(challenge);
+        const valid = await publicKey.verifySignature(
+          signature,
+          signedOffchainMessage
+        );
+        // Server logic
+      };
+
+      return (
+        <button onClick={onClick} disabled={!signOffchainMessage}>
+          Sign in
+        </button>
+      );
+    }
+    ```
+
+    `publicKey.verifySignature` memeriksa tanda tangan terhadap byte yang ditandatangani
+    di browser. Server Anda tetap perlu memastikan bahwa byte tersebut adalah
+    challenge yang diterbitkannya. Ketika `signOffchainMessage` bernilai `undefined`, gunakan fallback
+    ke `signMessage` dari hook yang sama.
+
+  </Tab>
+</Tabs>
+
+`signOffchainMessage` mengembalikan `signedOffchainMessage`, yaitu byte lengkap yang
+ditandatangani wallet, dan `signature`. Enkode keduanya dengan Base64 lalu kirim ke server Anda bersama
+alamat wallet.
+
+Tulis challenge agar mudah dibaca di layar kecil. Sebutkan nama aplikasi dan
+domain Anda, jelaskan apa yang dilakukan penandatanganan, dan sertakan nonce sekali pakai serta waktu penerbitan
+dari server Anda:
+
+```text
+swap.app wants you to sign in with your Solana account.
+
+Signing in costs nothing and does not submit a transaction.
+
+Nonce: 8f3a1c9e
+Issued at: 2026-09-29T17:04:00Z
+```
+
+## Verifikasi tanda tangan di server Anda
+
+Verifikasi adalah pemeriksaan tanda tangan secara lokal dan tidak memerlukan koneksi RPC. Dekode
+byte yang ditandatangani wallet, pastikan byte tersebut cocok dengan challenge yang Anda terbitkan, lalu periksa
+tanda tangannya:
+
+```ts verify-sign-in.ts
+import {
+  address,
+  assertOffchainMessageV1Equal,
+  getBase64Encoder,
+  getOffchainMessageDecoder,
+  verifyOffchainMessageEnvelope,
+  type OffchainMessageBytes,
+  type SignatureBytes
+} from "@solana/kit";
+
+export async function verifySignIn(input: {
+  walletAddress: string;
+  expectedMessage: string;
+  signedOffchainMessage: string;
+  signature: string;
+}) {
+  const signer = address(input.walletAddress);
+  const base64 = getBase64Encoder();
+  const content = base64.encode(
+    input.signedOffchainMessage
+  ) as OffchainMessageBytes;
+  const signature = base64.encode(input.signature) as SignatureBytes;
+
+  const received = getOffchainMessageDecoder().decode(content);
+  if (received.version !== 1) {
+    throw new Error(`Expected a v1 message, got v${received.version}`);
+  }
+  assertOffchainMessageV1Equal(received, {
+    version: 1,
+    requiredSignatories: [{ address: signer }],
+    content: input.expectedMessage
+  });
+
+  await verifyOffchainMessageEnvelope({
+    content,
+    signatures: { [signer]: signature }
+  });
+}
+```
+
+`assertOffchainMessageV1Equal` melempar error jika konten atau penandatangan berbeda dari
+yang Anda harapkan. `verifyOffchainMessageEnvelope` melempar error jika tanda tangan
+tidak ada atau tidak valid. Cari `expectedMessage` berdasarkan nonce di server Anda, jangan
+mempercayai salinan yang dikirim kembali oleh klien. Gunakan nonce tersebut sekali setelah
+verifikasi berhasil, sehingga tanda tangan yang sama tidak dapat dipakai untuk sign-in dua kali.
+
+### Verifikasi pesan mentah
+
+Tanda tangan `signMessage` mencakup byte challenge secara langsung, sehingga klien
+hanya perlu mengirim tanda tangan dan alamat wallet. Periksa terhadap
+challenge yang Anda terbitkan:
+
+```ts verify-raw-sign-in.ts
+import {
+  address,
+  getBase64Encoder,
+  getPublicKeyFromAddress,
+  getUtf8Encoder,
+  signatureBytes,
+  verifySignature
+} from "@solana/kit";
+
+export async function verifyRawSignIn(input: {
+  walletAddress: string;
+  expectedMessage: string;
+  signature: string;
+}) {
+  const publicKey = await getPublicKeyFromAddress(address(input.walletAddress));
+  const signature = signatureBytes(getBase64Encoder().encode(input.signature));
+  const message = getUtf8Encoder().encode(input.expectedMessage);
+  if (!(await verifySignature(publicKey, signature, message))) {
+    throw new Error("Invalid signature");
+  }
+}
+```
+
+Aturan nonce yang sama berlaku: cari `expectedMessage` berdasarkan nonce dan gunakan nonce tersebut
+sekali setelah verifikasi berhasil.
+
+<Info>
+  `@solana/kit` mengekspor ulang helper ini dari `@solana/offchain-messages`. Gunakan
+  paket mandiri jika server Anda tidak bergantung pada Kit.
+</Info>
+
+<Security title="A signed challenge doesn't say which site asked">
+  `signMessage` dan `signOffchainMessage` menandatangani teks apa pun yang diteruskan halaman,
+  sehingga tanda tangan saja tidak membuktikan bahwa pengguna berada di situs Anda. Untuk
+  sign-in, gunakan [Sign In With Solana](#sign-in-with-solana), agar wallet
+  dapat memperingatkan pengguna ketika `domain` tidak cocok dengan situs yang meminta.
+</Security>
+
+## Sign In With Solana
+
+[Sign In With Solana](https://github.com/phantom/sign-in-with-solana) (SIWS)
+menstandarkan challenge itu sendiri. Aplikasi Anda meneruskan field terstruktur, seperti
+`domain`, `statement`, `nonce`, dan `issuedAt`, ke fitur `solana:signIn` milik wallet.
+Wallet memformatnya menjadi pesan standar, terhubung jika diperlukan,
+dan menandatanganinya dalam satu langkah.
+
+Versi `1.1.0` dari `solana:signIn` menambahkan opsi `useOffchainMessage`. Ketika Anda
+menyertakan `useOffchainMessage: { messageVersion: 1 }`, wallet membungkus teks SIWS
+dalam pesan offchain versi 1 dengan akun penandatangan sebagai satu-satunya penandatangan
+yang diperlukan. Hardware wallet dapat menampilkan dan menandatanganinya, dan output melaporkan
+`signedMessageFormat: { kind: "offchainMessage", messageVersion: 1 }`. Wallet
+yang mengiklankan versi `1.0.0` tidak mengenal opsi ini, jadi periksa versi fitur
+terlebih dahulu dan hilangkan opsi tersebut jika tidak didukung.
+
+<Tabs>
+  <Tab title="Wallet Standard">
+    `solana:signIn` adalah fitur wallet, bukan fitur akun, sehingga helper ini
+    menerima `UiWallet`:
+
+    ```ts sign-in.ts
+    import {
+      SolanaSignIn,
+      type SolanaSignInFeature,
+      type SolanaSignInInput
+    } from "@solana/wallet-standard-features";
+    import type { UiWallet } from "@wallet-standard/ui";
+    import { getWalletFeature } from "@wallet-standard/ui-features";
+
+    type SignInFeature = SolanaSignInFeature[typeof SolanaSignIn];
+
+    export function supportsOffchainSignIn(wallet: UiWallet) {
+      if (!wallet.features.includes(SolanaSignIn)) return false;
+      const feature = getWalletFeature(wallet, SolanaSignIn) as SignInFeature;
+      return feature.version === "1.1.0";
+    }
+
+    export async function signIn(wallet: UiWallet, input: SolanaSignInInput) {
+      const feature = getWalletFeature(wallet, SolanaSignIn) as SignInFeature;
+      const [output] = await feature.signIn({
+        ...input,
+        ...(supportsOffchainSignIn(wallet) && {
+          useOffchainMessage: { messageVersion: 1 }
+        })
+      });
+      return output;
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Wallet Adapter">
+    `useWallet` menyediakan `signIn` ketika wallet yang dipilih mendukung
+    `solana:signIn`, dan `supportsSignInWithOffchainMessage` ketika wallet mengiklankan
+    versi `1.1.0`. Menyertakan `useOffchainMessage` ke wallet yang tidak
+    mendukungnya akan ditolak dengan `WalletNotReadyError`:
+
+    ```tsx SignIn.tsx
+    "use client";
+
+    import {
+      useWallet,
+      verifySignIn,
+      type SolanaSignInInput
+    } from "@solana/wallet-adapter";
+
+    export function SignIn({ input }: { input: SolanaSignInInput }) {
+      const { signIn, supportsSignInWithOffchainMessage } = useWallet();
+
+      const onClick = async () => {
+        if (!signIn) return;
+        const output = await signIn({
+          ...input,
+          ...(supportsSignInWithOffchainMessage && {
+            useOffchainMessage: { messageVersion: 1 }
+          })
+        });
+        const valid = await verifySignIn(input, output);
+      };
+
+      return (
+        <button onClick={onClick} disabled={!signIn}>
+          Sign in with Solana
+        </button>
+      );
+    }
+    ```
+
+    `verifySignIn` memeriksa bahwa pesan yang ditandatangani mereproduksi setiap field dari
+    input dan membawa tanda tangan valid dari akun penandatangan, baik wallet
+    menandatangani teks SIWS biasa maupun pesan offchain. Jalankan pemeriksaan yang sama di
+    server Anda dengan mengimpornya dari `@solana/wallet-adapter/core`, yang tidak memiliki
+    dependensi React.
+
+  </Tab>
+</Tabs>
+
+Bangun input di server Anda, dengan `nonce` sekali pakai dan waktu `issuedAt`,
+lalu simpan salinannya dengan nonce sebagai kunci. Gunakan nonce tersebut sekali setelah sign-in
+terverifikasi.
+
+Tanpa Wallet Adapter, `verifySignIn` dari `@solana/wallet-standard-util`
+hanya memeriksa output SIWS biasa. Ketika `signedMessageFormat` melaporkan pesan
+offchain, `signedMessage` adalah pesan offchain yang kontennya adalah teks SIWS.
+Bangun ulang teks yang diharapkan dari input yang Anda simpan dan alamat penandatangan dengan
+`createSignInMessageText` dari `@solana/wallet-standard-util`, lalu verifikasi
+seperti pesan offchain lainnya, seperti pada
+[Verifikasi tanda tangan di server Anda](#verify-the-signature-on-your-server). Bagian
+[README `@solana/offchain-messages`](https://github.com/anza-xyz/kit/tree/main/packages/offchain-messages#verifying-a-signed-offchain-message)
+membahas alur ini di Kit.
+
+<Security title="Check the sign-in on your server">
+  Tanda tangan yang valid membuktikan bahwa wallet menandatangani pesan. Server Anda tetap
+  yang memutuskan apakah akan menerimanya:
+
+  - Tetapkan `domain` pada input yang Anda bangun. `verifySignIn` hanya membandingkannya jika
+    input menetapkannya. Jika dihilangkan, wallet akan mengisi situs mana pun yang
+    meminta, dan tanda tangan tetap terverifikasi.
+  - Tetapkan `expirationTime` beberapa menit setelah `issuedAt`, dan periksa sendiri waktu saat ini
+    terhadap keduanya. Membandingkan field saja tidak memeriksa jam.
+  - Setelah sign-in terverifikasi, mulai sesi Anda sendiri, seperti cookie `HttpOnly`,
+    `Secure`, `SameSite`. Jangan gunakan tanda tangan atau alamat wallet
+    sebagai bearer token.
+</Security>
+
+## Untuk wallet
+
+Wallet menambahkan dukungan dengan mengimplementasikan fitur Wallet Standard `solana:signOffchainMessage`
+dari `@solana/wallet-standard-features`:
+
+- Laporkan `version: "1.0.0"` dan cantumkan versi pesan yang dapat Anda tandatangani di
+  `supportedMessageVersions`. Saat ini, nilainya `[1]`.
+- Bangun preamble versi 1 dari `requiredSigners`, yang Anda urutkan dan periksa
+  duplikasinya. Tolak permintaan jika akun bukan salah satu penandatangan yang
+  diperlukan.
+- Tampilkan teks pesan kepada pengguna secara lengkap sebelum menandatangani, termasuk di
+  perangkat hardware.
+- Kembalikan byte persis yang Anda tandatangani sebagai `signedOffchainMessage`, beserta
+  `signature` Ed25519.
+- Untuk mendukung Sign In With Solana secara offchain, laporkan `version: "1.1.0"` untuk
+  `solana:signIn`. Ketika input menyertakan `useOffchainMessage`, tandatangani teks
+  SIWS sebagai pesan offchain versi 1, kembalikan byte-nya sebagai `signedMessage`,
+  dan tetapkan `signedMessageFormat`.
+- Tetap dukung `solana:signMessage`. Fitur ini tidak berubah, dan aplikasi masih menggunakannya
+  sebagai fallback.

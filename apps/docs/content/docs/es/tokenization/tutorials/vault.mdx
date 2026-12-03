@@ -1,0 +1,197 @@
+---
+title: Preparar una bóveda para un token con acceso controlado
+sidebarTitle: "Preparar una bóveda"
+description:
+  "Prepara lo que necesita la bóveda de un gestor de activos antes de poder custodiar un token con acceso controlado: demuestra que el control de acceso bloquea una bóveda que no está en la lista, inclúyela en la lista de permitidos y confirma qué efecto tiene una pausa sobre ella."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/vault-architectures
+  - /developers/docs/tokenization/nav-strikes
+  - /developers/docs/defi/dvp-program
+"og:title": Prepare a Fund Vault for a Gated Token on Solana
+"twitter:title": Prepare a Fund Vault for a Gated Token on Solana
+---
+
+import TransferVaultBlocked from "/snippets/examples/paths/assets/gated-token/transfer-vault-blocked.mdx";
+import AddressVault from "/snippets/examples/paths/assets/gated-token/address-vault.mdx";
+import ReadVault from "/snippets/examples/paths/assets/gated-token/read-vault.mdx";
+import TransferVaultPaused from "/snippets/examples/paths/assets/gated-token/transfer-vault-paused.mdx";
+
+La bóveda de un gestor de activos que custodia un token con acceso controlado está sujeta a ese control como
+cualquier otro titular. Si las cuentas de la bóveda no se incluyeron en la lista de permitidos
+al desplegarla, el primer depósito falla.
+
+Este tutorial cubre la parte del token en el despliegue de una bóveda: demostrar que el control
+de acceso se aplica a una bóveda, incluirla en la lista de permitidos y verificar su cuenta.
+Continúa con el mint de
+[controlar el acceso de los titulares](/developers/docs/tokenization/tutorials/issuing/gate-the-holders),
+por lo que `$MINT` y `$LIST` ya deberían estar exportados, en la misma red.
+
+<Note>
+Mosaic emite y opera tokens, pero no despliega bóvedas. Los pasos siguientes
+usan un archivo de claves ordinario que hace las veces de autoridad de la bóveda.
+</Note>
+
+<Steps titleSize="h2">
+
+<Step title="Configurar la autoridad de la bóveda">
+
+En una bóveda desplegada, esta dirección es una PDA propiedad del programa de la bóveda. Aquí la sustituye un
+archivo de claves, lo cual basta para mostrar las interacciones con la lista de permitidos: el
+control de acceso solo comprueba la dirección, así que una PDA y un keypair se tratan igual,
+tanto en modo de lista de permitidos como en modo de lista de bloqueo.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-vault.json
+export VAULT=$(solana-keygen pubkey ~/.config/solana/demo-vault.json)
+```
+
+Cuando pases a una bóveda real, incluye en la lista de permitidos la PDA del programa en lugar de una wallet,
+derivada del mismo modo en que la deriva el programa. Consulta
+[diseño de programas y autoridades](/developers/docs/tokenization/design/program-and-authority-design#a-pda)
+para saber por qué el token account de la bóveda debe ser propiedad de una PDA.
+
+</Step>
+
+<Step title="Demostrar que el control de acceso bloquea una bóveda que no está en la lista">
+
+Antes de incluirla en la lista de permitidos, confirma el modo de fallo: haz que el titular mueva el activo
+a la bóveda mientras no está en la lista, con el script `transfer` de
+[controlar el acceso de los titulares](/developers/docs/tokenization/tutorials/issuing/gate-the-holders#show-that-the-gate-rejects-a-non-holder),
+ejecutado con `$VAULT 1`.
+
+<TransferVaultBlocked />
+
+Falla. El token account de la bóveda se crea congelado, y el programa de control de acceso
+rechaza el descongelamiento sin permisos para esa cuenta con el error de programa personalizado `0x1002`
+(4098), porque la bóveda no está en la lista. Un programa no está exento del
+control de acceso. Un depósito que incluye el descongelamiento falla con este error; uno que no lo incluye
+falla por la cuenta congelada (`0x11`).
+
+</Step>
+
+<Step title="Incluir en la lista de permitidos todas las cuentas que usa la bóveda">
+
+Haz una lista antes de empezar. Una bóveda sobre un token con acceso controlado necesita como mínimo
+la wallet o PDA de la bóveda en la lista de este mint y, si las participaciones del fondo
+son a su vez un token restringido, la wallet de cada participante en la lista del mint de
+participaciones. Esto cubre la primera:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $VAULT
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $VAULT
+```
+</CodeGroup>
+
+Repítelo para cada dirección de tu lista. Si falta alguna, fallará cuando un
+participante intente operar.
+
+</Step>
+
+<Step title="Confirmar que la vía de depósito funciona">
+
+Ejecuta de nuevo la misma transferencia. Se completa e imprime su firma; igual que en el
+tutorial de emisión, solo ha cambiado la entrada de la lista.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx transfer.ts $VAULT 1
+```
+
+```bash Rust
+cargo run --release --bin transfer -- $VAULT 1
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Verificar el estado de acceso de cada cuenta">
+
+Antes de pasar a producción, lee todas las cuentas de las que depende la bóveda y confirma su
+estado. Esta es la comprobación previa al despliegue que conviene automatizar. Primero deriva la dirección del
+token account de la bóveda, con `spl-token` o con el script `derive-ata` del
+[tutorial del custodio](/developers/docs/tokenization/tutorials/custodian#derive-the-token-account-address-before-it-exists)
+ejecutado con `$VAULT`:
+
+<AddressVault />
+
+Exporta la `Associated token address` que imprime como `VAULT_ATA`:
+
+```bash Terminal
+export VAULT_ATA=<the associated token address>
+```
+
+Después lee la cuenta con `spl-token`, o ejecuta el script `read-account` con
+`$VAULT_ATA`:
+
+<ReadVault />
+
+**State** debe indicar `Initialized`. `Frozen` significa que la cuenta está bloqueada por el control de acceso, y
+cualquier depósito o liquidación que la use fallará.
+
+</Step>
+
+<Step title="Confirmar qué efecto tiene una pausa sobre la bóveda">
+
+Una pausa del token detiene la bóveda junto con todo lo demás: las solicitudes en
+curso no pueden liquidarse mientras la pausa esté activa. Lado del emisor:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx pause.ts
+```
+
+```bash Rust
+cargo run --release --bin pause
+```
+</CodeGroup>
+
+Con el token en pausa, el mismo depósito falla con `0x43` (67), el error `MintPaused`
+de Token-2022:
+
+<TransferVaultPaused />
+
+Después reanuda, lado del emisor:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx resume.ts
+```
+
+```bash Rust
+cargo run --release --bin resume
+```
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## Construir la bóveda en sí
+
+Las demás decisiones se detallan en
+[arquitecturas de bóvedas](/developers/docs/tokenization/custody/vault-architectures):
+si el diseño es síncrono o de solicitud y liquidación, qué se retiene en depósito en garantía en el momento de la
+solicitud, cómo se aplica la hora de corte, quién puede publicar una valoración y
+qué ocurre con una solicitud que no puede liquidarse.
+
+Si las suscripciones o los reembolsos se van a liquidar a través del
+[programa DvP](/developers/docs/defi/dvp-program), ten en cuenta que este rechaza los mints
+que incluyen Scaled UI Amount, como el mint de este tutorial.
+
+## Próximos pasos
+
+- [Arquitecturas de bóvedas](/developers/docs/tokenization/custody/vault-architectures):
+  las decisiones de diseño detrás del programa
+- [Fijaciones del NAV](/developers/docs/tokenization/nav-strikes): una implementación completa
+  de solicitud y liquidación para un fondo
+- [Vault Standard Suite](https://github.com/solana-foundation/vault): el
+  programa de bóveda de referencia para leer y adaptar (consulta su repositorio para ver el estado de despliegue
+  y revisión)

@@ -1,0 +1,236 @@
+---
+title: Kit İstemcisi Entegrasyonu
+description:
+  Otomatik ücret yönetimi için Kit'in eklenti mimarisiyle createKitKoraClient kullanarak gassız işlemler oluşturun.
+date: 2026-03-09
+---
+
+_Son Güncelleme: 2026-03-09_
+
+## Neler Geliştireceksiniz
+
+Kit istemcisi (`createKitKoraClient`), Kora'yı Solana uygulamalarına entegre etmenin
+önerilen yoludur. Kora'nın ücret soyutlamasını Kit'in eklenti mimarisine sararak
+şunları otomatik olarak yöneten bir istemci sunar:
+
+- Blockhash yönetimi
+- Ücret tahmini ve ödeme talimatının eklenmesi
+- Kora üzerinden işlem imzalama
+- İşlemin gönderilmesi ve onaylanması
+- Hesaplama bütçesi optimizasyonu (simülasyon tabanlı CU tahmini)
+
+Bu sayede `tokenProgram()` gibi Kit program eklentilerini kullanabilir, gas ücretiyle
+ilgili tüm karmaşıklığı ise Kora'nın arka planda halletmesini sağlayabilirsiniz.
+
+## Ön Koşullar
+
+- [Kora Hızlı Başlangıç Kılavuzu](/developers/docs/tools/kora/getting-started/quick-start)'nu
+  tamamlamış olmak — Kora sunucusunun ve yerel validator'ın çalışıyor olması
+- [Solana Kit](https://www.solanakit.com/) ve eklenti sistemine
+  aşina olmak
+
+## Kurulum
+
+```bash
+npm install @solana/kora @solana/kit@^6.1 @solana-program/token@^0.12 \
+  @solana-program/compute-budget@^0.13 \
+  @solana/kit-plugin-instruction-plan@^0.6 @solana/kit-plugin-payer@^0.6 \
+  @solana/kit-plugin-rpc@^0.6
+```
+
+Eş bağımlılıkları (`@solana/kit`, `@solana-program/token`,
+`@solana-program/compute-budget`, `@solana/kit-plugin-*`) bu sürümlere sabitleyin.
+`@solana/kora` 0.2.x, 6.x serisinde Kit 6.1 veya üstünü gerektirir. **Kit 7 ve
+sonraki sürümler desteklenmez.** Halihazırda Kit 7 veya üstünü kullanan bir proje
+`ERESOLVE` çakışmasıyla kurulumda hata verir; eş bağımlılık denetimlerini atlayan
+kurulumlar (`--legacy-peer-deps` veya sürümleri sabitlenmemiş pnpm) ise
+`@solana/kora` 0.2.x'in yükleyemediği en son Kit sürümünü alır. Tam hata mesajları
+için [Kurulum](/developers/docs/tools/kora/getting-started/installation#peer-dependencies) bölümüne bakın.
+
+## İstemciyi Oluşturma
+
+`createKitKoraClient`, birden fazla Kit eklentisini `ClientWithPayer`,
+`ClientWithTransactionPlanning` ve `ClientWithTransactionSending` arayüzlerini
+karşılayan tek bir istemcide birleştirir.
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080", // Kora RPC endpoint
+  rpcUrl: "http://127.0.0.1:8899", // Solana RPC for CU estimation
+  feeToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), // USDC mint
+  feePayerWallet: userSigner, // TransactionSigner for fee payment
+});
+```
+
+`feePayerWallet` bir `TransactionSigner` olmalıdır — bu, Kora operatörüne yapılacak
+SPL token ücret ödemesini yetkilendiren cüzdandır. SOL ağ ücretlerini Kora operatörü
+karşılar.
+
+### Yapılandırma Seçenekleri
+
+| Seçenek             | Zorunlu | Açıklama                                                                                                |
+| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `endpoint`         | Evet      | Kora RPC uç noktası URL'si                                                                                      |
+| `rpcUrl`           | Evet      | Solana RPC URL'si (Kora uç noktası değil) — hesaplama birimi simülasyonu ve program eklentisi uyumluluğu için kullanılır |
+| `feeToken`         | Evet      | Ücret ödemesi için SPL mint adresi (ör. USDC)                                                              |
+| `feePayerWallet`   | Evet      | SPL ücret ödemesini yetkilendiren `TransactionSigner`                                                    |
+| `apiKey`           | Hayır       | Kora kimlik doğrulaması için API anahtarı                                                                            |
+| `hmacSecret`       | Hayır       | İmza tabanlı kimlik doğrulama için HMAC gizli anahtarı                                                             |
+| `computeUnitLimit` | Hayır       | Sabit CU sınırı. Belirtilmezse Kora, en uygun CU değerini tahmin etmek için işlemi simüle eder (önerilir)            |
+| `computeUnitPrice` | Hayır       | Mikro-lamport cinsinden öncelik ücreti                                                                             |
+| `tokenProgramId`   | Hayır       | Varsayılan değer Token Program'dır. Token-2022 ücret tokenları için `TOKEN_2022_PROGRAM_ADDRESS` olarak ayarlayın                   |
+
+## Kit Program Eklentileriyle Kullanım
+
+Kit istemcisi, Kit program eklentileriyle birlikte kullanılabilir. Örneğin
+`tokenProgram()` ile:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import {
+  findAssociatedTokenPda,
+  tokenProgram,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+import { address } from "@solana/kit";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+const koraClient = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: usdcMint,
+  feePayerWallet: userSigner,
+});
+
+// Derive the sender's and recipient's associated token accounts
+const [senderAta] = await findAssociatedTokenPda({
+  owner: userSigner.address,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [recipientAta] = await findAssociatedTokenPda({
+  owner: recipientAddress,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+// Compose with the token program plugin
+const client = koraClient.use(tokenProgram());
+
+// Use token program methods — Kora handles all fee abstraction
+await client.token.instructions
+  .transferToATA({
+    source: senderAta,
+    destination: recipientAta, // the recipient's ATA, not their wallet address
+    recipient: recipientAddress, // wallet that owns the destination ATA
+    mint: usdcMint,
+    decimals: 6,
+    amount: 1_000_000n, // 1 USDC
+    authority: userSigner,
+  })
+  .sendTransaction();
+```
+
+`transferToATA`, kaynak, hedef, miktar ve yetkiye ek olarak `mint`, `decimals` ve
+`recipient` değerlerini de gerektirir. `destination`, alıcının cüzdan adresi değil,
+alıcının associated token account'u olmalıdır (eksikse idempotent olarak oluşturulur).
+
+Kit istemcisi arka planda şunları yapar:
+
+1. İşlemi, Kora tarafından yönetilen bir blockhash ve hesaplama bütçesi
+   talimatlarıyla planlar
+2. Ücreti tahmin eder ve Kora operatörüne yapılacak SPL ödeme talimatını ekler
+   (veya günceller)
+3. İşlemi kullanıcının cüzdanıyla kısmen imzalar
+4. İşlemi, birlikte imzalanması ve Solana'ya gönderilmesi için Kora'ya iletir
+
+## Kora RPC Yöntemlerine Erişim
+
+Kit istemcisi, `.kora` ad alanı (`koraPlugin` üzerinden) aracılığıyla Kora API'sinin
+tamamını da sunar:
+
+```typescript
+// Get server configuration
+const config = await client.kora.getConfig();
+
+// Get supported fee tokens
+const { tokens } = await client.kora.getSupportedTokens();
+
+// Estimate fees for an arbitrary transaction
+const estimate = await client.kora.estimateTransactionFee({
+  transaction: base64EncodedTx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+});
+```
+
+Tüm `.kora` yöntem yanıtları, ham dizeler yerine Kit tipli değerler (`Address`,
+`Blockhash`, `Signature`) kullanır.
+
+## Token-2022 Desteği
+
+Ücretleri bir Token-2022 tokenı ile ödemek için Token-2022 program adresini
+`tokenProgramId` seçeneği olarak iletin:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+// Token-2022 program address
+const TOKEN_2022_PROGRAM_ADDRESS = address(
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+);
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: address("your-token-2022-mint"),
+  feePayerWallet: userSigner,
+  tokenProgramId: TOKEN_2022_PROGRAM_ADDRESS,
+});
+```
+
+Örnek, `TOKEN_2022_PROGRAM_ADDRESS` değerini `@solana-program/token-2022`
+paketinden içe aktarmak yerine adresi kendisi tanımlar: Kit 6 ile çalışan bu paketin
+her sürümü, Kit 6 ile çakışan `@solana/sysvars` 5 için bir eş bağımlılık bildirir
+(`npm install` komutu `ERESOLVE` hatasıyla başarısız olur).
+
+## Hesaplama Bütçesi
+
+Varsayılan olarak Kit istemcisi, en uygun hesaplama birimi sınırını belirlemek için
+işlemi Solana RPC üzerinde simüle eder. Bu, daha sıkı bir CU tahsisi ve daha düşük
+ücretler sağlar.
+
+Sabit bir değerle geçersiz kılmak için:
+
+```typescript
+import type { MicroLamports } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  // ...
+  computeUnitLimit: 200_000,
+  computeUnitPrice: 1_000_000n as MicroLamports, // priority fee in micro-lamports
+});
+```
+
+`computeUnitPrice`, Kit'in markalı `MicroLamports` türüyle tiplendirilmiştir; bu
+nedenle düz bir `bigint` tür denetiminden geçemez; `as MicroLamports` ile dönüştürün.
+
+## Hangi İstemci Ne Zaman Kullanılmalı
+
+| İstemci                | Kullanım Senaryosu                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `createKitKoraClient` | **Önerilir.** Otomatik ücret yönetimiyle tam Kit entegrasyonu. Kit program eklentilerini kullanan uygulamalar için en uygunudur. |
+| `KoraClient`          | İşlem oluşturma, imzalama ve gönderme üzerinde tam denetime ihtiyaç duyduğunuzda doğrudan RPC erişimi.                |
+| `koraPlugin`          | Diğer eklentilerle zaten oluşturduğunuz mevcut bir Kit istemcisine Kora yöntemlerini eklemek için.                           |
+
+## Sonraki Adımlar
+
+- [Tam İşlem Akışı](/developers/docs/tools/kora/guides/full-demo) — `KoraClient`'ı doğrudan
+  kullanan daha alt seviyeli bir anlatım
+- [API Referansı](/developers/docs/tools/kora/json-rpc-api) — Kullanılabilir tüm RPC yöntemleri
+- [Kora Yapılandırması](/developers/docs/tools/kora/operators/configuration) — Sunucu tarafı
+  yapılandırma seçenekleri

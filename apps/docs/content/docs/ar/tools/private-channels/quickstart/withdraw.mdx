@@ -1,0 +1,211 @@
+---
+title: سحب الأموال
+description:
+  اسحب الرموز من مثيل Private Channels إلى محفظتك على سولانا
+---
+
+<Info>
+  توثّق هذه الصفحة تصميم Sparse Merkle Tree في solana-private-channels
+  عند الـ commit `c9e2240`، وهو مصدر البرنامج المنشور على devnet (راجع
+  [التثبيت](/developers/docs/tools/private-channels/quickstart/installation)).
+  منذ الـ commit `46a8e24` (2026-09-09)، يستخدم الفرع الرئيسي `main` في المستودع الأصلي
+  خريطة بتات (bitmap) للسحب على السلسلة بدلًا من ذلك، ولا تتضمن العملاء المُنشأة من `main`
+  معاملات SMT ولا `ResetSmtRoot`.
+</Info>
+
+## نظرة عامة
+
+السحب من Private Channels عملية من خطوتين. أولًا، يحرق المستخدم
+رصيد رموزه على جانب القناة عبر استدعاء `WithdrawFunds` في برنامج
+Withdraw. ثانيًا، يستدعي المشغّل `ReleaseFunds` في برنامج Escrow (على devnet
+في هذا الدليل التطبيقي) مع إثبات استبعاد صالح من Sparse Merkle Tree لتحرير
+الأموال. يضمن إثبات SMT أن كل nonce للسحب لا يمكن استخدامه إلا مرة واحدة،
+مما يمنع الإنفاق المزدوج.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## الخطوة 1: بدء السحب على القناة
+
+استدعِ `WithdrawFunds` في برنامج Withdraw لحرق رصيدك على جانب القناة.
+استخدم الصيغة `Async` التي تشتق حساب `tokenAccount` من نوع PDA تلقائيًا، وهي
+الصيغة الموصى بها للاستخدام في بيئة الإنتاج:
+
+<Note>
+  يجب أن يكون `userSigner` من النوع `TransactionSendingSigner`، مثل موقّع المحفظة من
+  `@solana/kit-plugin-wallet`. مع `KeyPairSigner` العادي،
+  يُطلق `assertIsTransactionMessageWithSingleSendingSigner` الخطأ `No
+  TransactionSendingSigner was identified` ولا يُرسل شيء. أما في سكربتات
+  keypair، فاستبدل الاستدعاءين الأخيرين بـ `signTransactionMessageWithSigners`
+  مع `sendAndConfirmTransactionFactory`، أو استخدم `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- معرّف برنامج Withdraw: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- أرسل هذه المعاملة إلى البوابة (`http://localhost:8899`)، وليس إلى
+  RPC عام لشبكة سولانا
+- إذا تم تحديد `destination`، تذهب الأموال المحرَّرة إلى تلك المحفظة بدلًا من
+  محفظة الموقّع
+
+## ما الذي تتوقعه
+
+لا يلزم أي إجراء إضافي بعد استدعاء `WithdrawFunds`. تتولى خدمات
+المشغّل التسوية تلقائيًا:
+
+1. يقوم `indexer-private-channel` باستطلاع القناة كل ثانية بحثًا عن أحداث الحرق،
+   ويكتب سجل سحب معلّق عند اكتشاف سحبك
+2. يقوم `operator-private-channel` باستطلاع قاعدة البيانات كل ثانية بحثًا عن
+   السجلات المعلّقة، ويرسل `ReleaseFunds` إلى برنامج Escrow على سولانا devnet
+   مع إثبات استبعاد SMT المطلوب؛ ويستطلع تأكيد devnet حتى
+   5 مرات بفاصل 400 مللي ثانية قبل إعادة المحاولة
+
+عادةً ما تظهر الأموال في محفظتك على devnet خلال بضع ثوانٍ في
+الظروف الطبيعية.
+
+## كيف يقوم المشغّل بالتسوية (مرجع)
+
+بعد الحرق على جانب القناة، يجب على مشغّل مُهيَّأ استدعاء `ReleaseFunds` في
+برنامج Escrow مع إثبات استبعاد SMT صالح؛ ولا يستطيع المشغّل تحرير
+الأموال دون إثبات أن nonce السحب لم يُستخدم من قبل. تتم هذه الخطوة
+تلقائيًا بواسطة `operator-private-channel`؛ ولا تحتاج إلى استدعائها
+بنفسك.
+
+يقدّم المشغّل ما يلي:
+
+- `amount`: يجب أن يطابق المبلغ المحروق
+- `user`: محفظة المستلم على devnet
+- `new_withdrawal_root`: جذر SMT المحدَّث بعد هذا السحب
+- `transaction_nonce`: nonce فريد لهذه الورقة
+- `sibling_proofs`: 512 بايت (16 × تجزئة شقيقة بحجم 32 بايت لإثبات الشجرة)
+
+## التحقق
+
+بعد تأكيد استدعاء المشغّل، تحقق من رصيد رموزك على devnet:
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+أو عبر RPC:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## لقد أكملت البدء السريع
+
+لقد نفّذت دورة Private Channels كاملة على devnet: أودعت رموز SPL في
+الضمان (escrow)، وأرسلت تحويلًا خارج السلسلة عبر البوابة، وسحبت الأموال
+إلى محفظتك على devnet.
+
+<Columns cols={2}>
+  <Card
+    title="دورة حياة القناة"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    تعرّف بعمق على المشاركين وعلى التدفق الكامل من الإيداع إلى السحب.
+  </Card>
+  <Card
+    title="المصادقة والأدوار"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    أضف مصادقة JWT إلى تكاملك.
+  </Card>
+  <Card
+    title="مرجع تحرير الأموال"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    المرجع الكامل لتعليمة ReleaseFunds لأدوات المشغّل.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    تعرّف على كيفية منع إثباتات السحب للإنفاق المزدوج.
+  </Card>
+</Columns>

@@ -1,0 +1,215 @@
+---
+title: React
+description:
+  "@solana/react와 지갑 플러그인 훅으로 React 앱 전체에서 Kit 클라이언트를 공유하세요."
+---
+
+`@solana/react`는 하나의 프로바이더를 통해 컴포넌트 트리에 Kit 클라이언트를 제공하며, 훅은 이 클라이언트에서 RPC 데이터, 구독, 지갑 상태를 읽습니다. 브라우저 지갑 훅은 `@solana/kit-plugin-wallet/react`에 있으며 동일한 프로바이더를 읽으므로 별도의 지갑 프로바이더는 필요하지 않습니다.
+
+## 설치
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+`@solana/kit-plugin-wallet` 0.23은 React 19.3.1 이상을 필요로 하므로 이 명령어는 React도 함께 업데이트합니다. 이전 버전의 React로 생성한 프로젝트는 그렇지 않으면 `ERESOLVE` 오류가 발생합니다. `@solana-program/system`은 [트랜잭션 전송](#send-a-transaction)에서 사용하는 전송 인스트럭션을 제공합니다.
+
+## 클라이언트 빌드
+
+클라이언트는 React 트리 외부의 모듈 스코프에서 한 번만 빌드하세요. 브라우저에서는 `walletSigner`가 연결된 지갑을 수수료 지불자이자 ID(identity)로 설정합니다.
+
+```tsx client.ts
+import { createClient } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { walletSigner } from "@solana/kit-plugin-wallet";
+
+export const client = createClient()
+  .use(walletSigner({ chain: "solana:devnet" }))
+  .use(solanaRpc({ rpcUrl: "https://api.devnet.solana.com" }));
+
+export type AppClient = Awaited<typeof client>;
+```
+
+`walletSigner`는 `client.wallet`(Wallet Standard 탐색 및 연결)을 추가하고, `solanaRpc`는 `client.rpc`와 `client.sendTransaction` 헬퍼를 추가합니다. 나중에 비동기로 해석되는 플러그인을 추가하더라도 타입이 올바르게 유지되도록 클라이언트 타입을 `Awaited<>`로 감싸서 내보내고, 모든 `useClient` 호출에 이 `AppClient`를 전달하세요.
+
+## 트리를 한 번만 감싸기
+
+`ClientProvider`가 클라이언트를 제공합니다. 데이터 훅(`useRequest`, `useSubscription`, `useTrackedData`)은 `useClient`를 통해 이를 읽습니다. 아래의 지갑 훅은 동일한 클라이언트를 첫 번째 인자로 명시적으로 전달해야 합니다.
+
+```tsx providers.tsx
+"use client";
+
+import { ClientProvider } from "@solana/react";
+import { client } from "./client";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <ClientProvider client={client}>{children}</ClientProvider>;
+}
+```
+
+## 지갑 훅
+
+지갑 훅에는 지갑 플러그인(예: `walletSigner`)이 설치된 클라이언트가 필요합니다. `useClient<AppClient>()`로 클라이언트를 가져와 각 훅의 첫 번째 인자로 전달하세요. 이렇게 하면 컨텍스트 조회에 의존하지 않고 앱 전체에서 타입을 완전하게 유지할 수 있습니다.
+
+- `useWallets(client)` — 클라이언트의 체인에서 탐색된 Wallet Standard 지갑입니다.
+- `useWalletStatus(client)` —
+  `"pending" | "disconnected" | "connecting" | "connected" | "disconnecting" | "reconnecting"`.
+- `useConnectedWallet(client)` — `{ account, signer, wallet }` 또는 `null`입니다.
+  읽기 전용 지갑의 경우 `signer`는 `null`입니다.
+- `useConnect(client)` / `useDisconnect(client)` — `ActionResult`를 반환합니다. `dispatch`(및 `dispatchAsync`)는 작업을 실행하고, `isRunning`, `status`, `data`, `error`, `reset`은 그 결과를 추적합니다.
+
+```tsx
+"use client";
+
+import {
+  useConnect,
+  useConnectedWallet,
+  useDisconnect,
+  useWallets,
+  useWalletStatus
+} from "@solana/kit-plugin-wallet/react";
+import { useClient } from "@solana/react";
+import type { AppClient } from "./client";
+
+function WalletPanel() {
+  const client = useClient<AppClient>();
+  const status = useWalletStatus(client);
+  const wallets = useWallets(client);
+  const connected = useConnectedWallet(client);
+  const connect = useConnect(client);
+  const disconnect = useDisconnect(client);
+
+  if (status === "pending") return null; // wait out auto-reconnect
+
+  if (connected) {
+    return (
+      <div>
+        <p>{connected.account.address}</p>
+        <button onClick={() => disconnect.dispatch()}>Disconnect</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {wallets.map((wallet) => (
+        <button
+          key={wallet.name}
+          disabled={connect.isRunning}
+          onClick={() => connect.dispatch(wallet)}
+        >
+          Connect {wallet.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+
+<Security title="A connected wallet isn't a signed-in user">
+  `useConnectedWallet`은 지갑이 이 페이지에 알려준 주소를 반환합니다.
+  서버는 이 연결을 확인할 수 없으며, 어떤 클라이언트든 임의의 주소를 보낼 수 있습니다. 서버가 사용자의 데이터를 반환하거나 사용자를 대신해 작업을 수행하기 전에, 지갑이 챌린지에 서명하도록 하고 서버에서 서명을 검증하세요. [메시지 서명 및 사용자 인증](/developers/docs/frontend/messages-and-auth)을 참고하세요.
+</Security>
+
+## 트랜잭션 전송
+
+`useClient`는 제공한 것과 동일한 클라이언트를 반환합니다. 생성된 프로그램 클라이언트로 인스트럭션을 빌드하고 `client.sendTransaction`을 통해 전송하세요.
+
+```tsx
+"use client";
+
+import { address, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { useClient } from "@solana/react";
+import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+import type { AppClient } from "./client";
+
+function SendSol({ destination }: { destination: string }) {
+  const client = useClient<AppClient>();
+  const connected = useConnectedWallet(client);
+
+  async function handleSend() {
+    if (!connected?.signer) return;
+    const transfer = getTransferSolInstruction({
+      source: connected.signer,
+      destination: address(destination),
+      amount: lamports(10_000_000n) // 0.01 SOL
+    });
+    const result = await client.sendTransaction([transfer]);
+    console.log("sent", result.context.signature);
+  }
+
+  return (
+    <button disabled={!connected?.signer} onClick={handleSend}>
+      Send 0.01 SOL
+    </button>
+  );
+}
+```
+
+내보낸 `AppClient` 타입을 `useClient`에 전달하면 훅이 플러그인으로 확장된 전체 클라이언트를 인식하므로 `client.rpc`와 `client.sendTransaction`에 타입이 지정됩니다.
+
+<Security title="Build only what the user asked for">
+  대부분의 지갑은 UI에서 안내한 내용이 아니라 트랜잭션의 시뮬레이션 결과를 사용자에게 보여줍니다. 두 가지가 일치하도록 유지하세요.
+
+  - 화면에 표시된 값(수신자, 금액, 사용자가 볼 수 있는 토큰)으로 트랜잭션을 빌드하세요.
+  - 사용자의 작업에 필요한 인스트럭션만 추가하세요. 많은 지갑이 토큰 승인과 권한 변경에 대해 사용자에게 경고하므로, 작업에 꼭 필요한 경우가 아니면 추가하지 마세요.
+  - 잘못된 형식의 주소에서 예외를 발생시키는 `address()`로 입력을 파싱하고, 전송하기 전에 수신자가 어떤 종류의 계정인지 확인하세요([주소 검증](/developers/docs/payments/send-payments/verify-address) 참고).
+  - 서버나 서드파티 API가 반환한 트랜잭션은 디코딩하여, 지갑에 전달하기 전에 수수료 지불자, 프로그램, 인스트럭션을 확인하세요.
+</Security>
+
+## 데이터 읽기
+
+`@solana/react`는 클라이언트를 통해 데이터를 읽는 훅을 제공합니다.
+
+- `useRequest(source)` — 일회성 RPC 읽기이며,
+  `{ data, error, status, refresh }`를 반환합니다.
+- `useSubscription(source)` — 실시간 구독이며,
+  `{ data, error, reconnect, status }`를 반환합니다.
+- `useTrackedData(spec)` — RPC로 초기값을 가져온 뒤 구독으로 최신 상태를 유지하는 값입니다.
+
+```tsx
+"use client";
+
+import { address } from "@solana/kit";
+import { useClient, useRequest } from "@solana/react";
+import { useMemo } from "react";
+import type { AppClient } from "./client";
+
+function Balance({ owner }: { owner: string }) {
+  const client = useClient<AppClient>();
+  const source = useMemo(
+    () => client.rpc.getBalance(address(owner)),
+    [client, owner]
+  );
+  const { data, status, refresh } = useRequest(source);
+
+  if (status === "fetching") return <p>Loading…</p>;
+  if (status === "error") return <p role="alert">RPC error</p>;
+
+  return (
+    <div>
+      <p>Lamports: {data?.value.toString()}</p>
+      <button onClick={() => refresh()}>Refresh</button>
+    </div>
+  );
+}
+```
+
+소스를 메모이제이션하세요(`useMemo` 사용, 함수의 경우 `useCallback` 사용). 그러면 렌더링할 때마다가 아니라 입력이 변경될 때만 훅이 데이터를 다시 가져옵니다.
+
+캐싱과 재검증을 위해 `@solana/react/swr` 및 `@solana/react/query` 하위 경로는 동일한 훅을 [SWR](https://swr.vercel.app)과 [TanStack Query](https://tanstack.com/query)용으로 래핑합니다.
+
+## Solana 개발자를 위한 일반적인 패턴
+
+- **하나의 프로바이더**: 필요한 프로바이더는 `ClientProvider`뿐입니다. `useClient<AppClient>()`로 클라이언트를 가져와 지갑 훅에 전달하세요.
+- **서버 컴포넌트 고려**: 훅을 호출하는 리프 컴포넌트에만 `"use client"`를 표시하세요. 서버에서의 읽기에는 지갑 없이 일반 Kit RPC 클라이언트를 사용할 수 있습니다.
+- **테스트**: `ClientProvider`를 통해 모의(mock) 클라이언트를 제공하여 지갑과 RPC 응답을 시뮬레이션하세요.
+
+<Warning>
+  **이름이 같은 두 가지 훅 계열**
+
+  `useSignIn`과 `useSignMessage`는 `@solana/react`(`UiWalletAccount` 인자를 받음)와 `@solana/kit-plugin-wallet/react`(대신 `client`를 받고 `ActionResult`를 반환함) 양쪽에 모두 존재합니다. 위의 클라이언트 패턴과 함께 `@solana/kit-plugin-wallet/react` 버전을 사용하세요. 기존 `@solana/react` 지갑 훅은 대체될 예정입니다.
+</Warning>
+
+이 가이드를 [Kit 클라이언트 개요](/developers/docs/frontend/client)와 함께 읽으면 각 훅이 읽어 오는 클라이언트를 이해하는 데 도움이 됩니다.

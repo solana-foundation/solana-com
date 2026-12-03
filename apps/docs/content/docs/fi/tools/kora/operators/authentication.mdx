@@ -1,0 +1,269 @@
+---
+title: Todennus
+description: Operaattorin opas todennukseen
+anchorAliases:
+  typescript-examples: client-implementation
+---
+
+Kora tukee kahta valinnaista todennusmenetelmää RPC-päätepisteesi
+suojaamiseen: API-avainta ja HMAC-todennusta. Tässä oppaassa käsitellään
+asetukset, toteutus ja tietoturvan parhaat käytännöt.
+
+Todennus on valinnainen, mutta sitä **suositellaan vahvasti** tuotantoympäristöihin.
+Ilman todennusta kuka tahansa, joka löytää Kora-päätepisteesi, voi
+lähettää transaktioita ja kuluttaa SOL-saldoasi.
+
+| Menetelmä      | Tietoturvataso | Käyttötapaus                                  | Monimutkaisuus |
+| ----------- | -------------- | ----------------------------------------- | ---------- |
+| **Ei mitään**    | ⚠️ Ei mitään        | Kehitys, testaus, korkeakatteinen hinnoittelu | Ei lainkaan       |
+| **API-avain** | Perustaso          | Sisäiset sovellukset, luotetut asiakkaat            | Matala        |
+| **HMAC**    | Korkea           | Julkiset rajapinnat, epäluotettavat verkot           | Keskitaso     |
+| **Molemmat**    | Maksimaalinen        | Korkean turvallisuuden ympäristöt                | Keskitaso     |
+
+Kora-todennus määritetään `kora.toml`-tiedoston `[kora.auth]`-osiossa.
+
+Tässä dokumentissa:
+
+- [API-avaintodennus](#api-key-authentication)
+- [HMAC-todennus](#hmac-authentication)
+- [Yhdistetty todennus](#combined-authentication)
+- [Tietoturvan parhaat käytännöt](#security-best-practices)
+- [Todennuksesta vapautetut päätepisteet](#exempt-endpoints)
+- [Vianmääritys](#troubleshooting)
+
+## API-avaintodennus
+
+Yksinkertainen jaettuun salaisuuteen perustuva todennus HTTP-otsakkeiden avulla. Voit luoda uuden
+API-avaimen päätteessä `openssl`-komennolla (tai vastaavalla komennolla):
+
+```bash
+openssl rand -hex 32
+```
+
+### Palvelimen määritys
+
+- Lisää `KORA_API_KEY` .env-tiedostoosi (ympäristömuuttujat) (on etusijalla) tai
+- Lisää `api_key` tiedostoosi `kora.toml`:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"  # Use a strong, unique key
+```
+
+Tämä avain vaaditaan globaalisti kaikissa Kora RPC -päätepisteeseen tehtävissä pyynnöissä.
+
+### Asiakastoteutus
+
+Sisällytä API-avain `x-api-key`-otsakkeeseen jokaisessa pyynnössä:
+
+**cURL-esimerkki:**
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: kora_live_sk_1234567890abcdef" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+Tämän sivun JavaScript-esimerkit ovat ES-moduuleja, jotka käyttävät ylätason
+`await`-lausetta. Tallenna ne `.mjs`-tiedostoina tai aseta `"type": "module"`
+tiedostossa `package.json`.
+
+**JavaScript-esimerkki Kora SDK:lla:**
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  apiKey: process.env.KORA_API_KEY
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**JavaScript-esimerkki fetchillä:**
+
+```javascript
+async function callKora(method, params = []) {
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.KORA_API_KEY //'kora_live_sk_1234567890abcdef'
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method,
+      params,
+      id: 1
+    })
+  });
+
+  return response.json();
+}
+
+const config = await callKora("getConfig");
+console.log(config);
+```
+
+## HMAC-todennus
+
+Sen sijaan, että API-avain lähetettäisiin jokaisen pyynnön mukana, HMAC luo yksilöllisen
+kryptografisen allekirjoituksen, joka todistaa tuntevasi salaisuuden paljastamatta sitä. Jokainen
+allekirjoitus sisältää aikaleiman ja vanhenee 5 minuutissa, joten siepattuja
+pyyntöjä ei voi toistaa. Hyökkääjät eivät voi luoda uusia pyyntöjä, koska heillä
+ei ole salaista avaintasi.
+
+### Palvelimen määritys
+
+- Lisää `KORA_HMAC_SECRET` .env-tiedostoosi (ympäristömuuttujat) (on etusijalla) tai
+- Lisää globaali `hmac_secret` tiedostoosi `kora.toml` (vähintään 32 merkkiä – voit
+  luoda sellaisen komennolla `openssl rand -hex 32` tai vastaavalla):
+
+```toml
+[kora.auth]
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+### Miten HMAC toimii
+
+1. Asiakas luo viestin yhdistämällä: `{timestamp}{request_body}`
+2. Asiakas allekirjoittaa viestin HMAC-SHA256:lla käyttäen jaettua salaisuutta
+3. Asiakas lähettää pyynnön aikaleima- ja allekirjoitusotsakkeiden kanssa
+4. Palvelin validoi allekirjoituksen ja aikaleiman (oltava 5 minuutin sisällä)
+
+### Asiakastoteutus
+
+HMACia voi käyttää asiakaspuolella Kora SDK:n tai JavaScriptin `crypto`-kirjaston avulla:
+
+1. Luo aikaleima
+2. Luo pyynnön runko
+3. Luo viesti yhdistämällä aikaleima ja runko (esim.
+   `message = timestamp + body`)
+4. Luo allekirjoitus allekirjoittamalla viesti HMAC-salaisuudella (käyttäen
+   `crypto.createHmac`-metodia)
+5. Lähetä pyyntö aikaleima- (`x-timestamp`) ja allekirjoitusotsakkeiden
+   (`x-hmac-signature`) kanssa
+
+**JavaScript-esimerkki Kora SDK:lla:**
+
+Kora SDK abstrahoi HMAC-todennusprosessin, joten voit yksinkertaisesti
+kutsua haluamaasi metodia, ja SDK hoitaa todennuksen
+puolestasi.
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  hmacSecret: process.env.KORA_HMAC_SECRET
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**JavaScript-esimerkki `crypto`-kirjastolla:**
+
+```javascript
+import crypto from "node:crypto";
+
+async function callKoraHMAC(method, params = []) {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    method,
+    params,
+    id: 1
+  });
+
+  // Create HMAC signature
+  const message = timestamp + body;
+  const signature = crypto
+    .createHmac("sha256", process.env.KORA_HMAC_SECRET) // kora_hmac_your-strong-hmac-secret-key
+    .update(message)
+    .digest("hex");
+
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-timestamp": timestamp,
+      "x-hmac-signature": signature
+    },
+    body: body
+  });
+
+  return response.json();
+}
+
+const config = await callKoraHMAC("getConfig");
+console.log(config);
+```
+
+## Yhdistetty todennus
+
+Voit ottaa molemmat todennusmenetelmät käyttöön samanaikaisesti parhaan mahdollisen turvallisuuden saavuttamiseksi:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+Kun molemmat on määritetty, asiakkaiden on lähetettävä `x-api-key`-, `x-timestamp`- ja
+`x-hmac-signature`-otsakkeet.
+
+## Tietoturvan parhaat käytännöt
+
+- **Käytä vahvoja, satunnaisia avaimia**: Vähintään 32 merkkiä, korkea entropia
+- **Vaihda säännöllisesti**: Vaihda avaimet määräajoin (kuukausittain/neljännesvuosittain)
+- **Turvallinen säilytys**: Käytä ympäristömuuttujia tai salaisuuksien hallintaa (Railway
+  secrets, AWS Secrets Manager jne.)
+- **Älä koskaan kovakoodaa**: Pidä avaimet poissa lähdekoodista ja lokeista
+- **Käytä HTTPS:ää**: Käytä aina TLS:ää tuotannossa suojaamaan avaimia siirron aikana
+- **Seuraa käyttöä**: Tarkkaile epätavallisia todennuskuvioita tai toistuvia
+  epäonnistumisia
+
+## Todennuksesta vapautetut päätepisteet
+
+Terveystarkistukset on vapautettu todennuksesta. Kora tarjoaa `liveness`-toiminnon
+JSON-RPC-metodina ja palvelee sitä myös tavallisena HTTP-polkuna `GET /liveness`,
+jonka palvelin muuntaa `liveness`-JSON-RPC-kutsuksi. API-avain- ja HMAC-
+tarkistukset ohittavat kaikki pyynnöt, joiden JSON-RPC-metodi on `liveness`, joten molemmat muodot toimivat
+ilman todennusotsakkeita:
+
+```bash
+# Both work even with authentication enabled
+curl http://localhost:8080/liveness
+
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"liveness"}'
+```
+
+Onnistunut tarkistus palauttaa HTTP 200. `liveness`-metodin on pysyttävä käytössä
+[`[kora.enabled_methods]`](/developers/docs/tools/kora/operators/configuration)-osiossa
+(se on oletuksena käytössä). Jos poistat sen käytöstä, molemmat muodot hylätään. Nopeusrajoitus
+koskee edelleen terveystarkistuksia.
+
+## Vianmääritys
+
+401-vastauksen runko on tyhjä, joten `response.json()` ja Kora SDK epäonnistuvat
+virheeseen `SyntaxError: Unexpected end of JSON input`. Tarkista `response.status` ennen
+jäsentämistä, kun kutsut Koraa `fetch`illä.
+
+**401 Unauthorized API-avaimella:**
+
+- Varmista, että API-avain on oikea ja vastaa palvelimen määritystä
+- Tarkista, että `x-api-key`-otsake lähetetään
+- Varmista, ettei avaimessa ole ylimääräisiä välilyöntejä
+
+**401 Unauthorized HMACilla:**
+
+- Varmista, että aikaleima on ajantasainen (5 minuutin sisällä)
+- Tarkista, että viestin muodostus vastaa muotoa: `{timestamp}{body}`
+- Varmista, että HMAC-salaisuus vastaa palvelimen määritystä
+- Varmista, että allekirjoitus on heksadesimaalina pienillä kirjaimilla

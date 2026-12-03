@@ -1,0 +1,217 @@
+---
+title: Transaktioiden introspektio
+sidebarTitle: "Transaktioiden introspektio"
+description:
+  Dekoodaa ja tarkastele vahvistettua Solana-transaktiota @solana/transaction-introspection-paketilla - selvitä tilien indeksit ja hakutaulujen osoitteet, käy läpi ulommat ja sisäiset (CPI) instruktiot ja jäsennä ne ohjelma-asiakkailla.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions/transaction-structure
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/rpc/http/gettransaction
+---
+
+<Info>
+  **Yhteenveto**
+
+  `@solana/transaction-introspection` muuntaa `getTransaction`-RPC-vastauksen
+  instruktioluetteloksi, jossa on todelliset osoitteet. Se selvittää tilien
+  indeksit (hakutaulujen osoitteet mukaan lukien), dekoodaa sisäiset
+  CPI-instruktiot ja käy läpi koko instruktiopuun lohkoketjuselaimen
+  järjestyksessä.
+</Info>
+
+<Info>
+  Etsitkö tietoa siitä, miten ohjelma tarkastelee viereisiä instruktioita _onchain_ ajon aikana?
+  Se tehdään Instructions sysvarilla - katso [Instruktioiden
+  introspektio](/developers/docs/core/instructions/instruction-introspection). Tämä sivu
+  käsittelee transaktion dekoodaamista _offchain_ RPC-vastauksesta.
+</Info>
+
+[`getTransaction`](/developers/docs/rpc/http/gettransaction)-vastaus ei anna sinulle
+valmista instruktioluetteloa. Tilit tallennetaan numeerisina indekseinä,
+[versioidut transaktiot](/developers/docs/core/transactions/versioned-transactions) jakavat
+nämä tilit staattisiin avaimiin ja
+[Address Lookup Table -tauluista](/developers/docs/core/transactions/versioned-transactions) ladattuihin osoitteisiin,
+ja Cross Program Invocation -kutsujen (CPI) tuottamat sisäiset instruktiot tulevat
+koodattuina lohkoina transaktion metatiedoissa.
+
+`@solana/transaction-introspection` hoitaa tämän selvityksen puolestasi. Se dekoodaa
+wire-muotoisen transaktion, yhdistää jokaisen tilin indeksin takaisin sen `Address`-osoitteeseen, normalisoi
+sisäiset instruktiot ja palauttaa instruktiot samassa järjestyksessä kuin
+lohkoketjuselain: ensin ulompi, sitten sisäiset. Palautetut instruktiot sopivat suoraan
+Codaman generoimien asiakkaiden (esim. `@solana-program/*`) `parseXInstruction`-
+apufunktioihin.
+
+```shell Terminal
+npm install @solana/transaction-introspection @solana/kit @solana/instructions @solana-program/token
+```
+
+## Dekoodaa vastaus
+
+Hae transaktio wire-muotoisella koodauksella ja välitä vastaus
+`decodeTransactionFromRpcResponse`-funktiolle.
+
+```ts title="Decode a transaction"
+import { createSolanaRpc, signature } from "@solana/kit";
+import { decodeTransactionFromRpcResponse } from "@solana/transaction-introspection";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const txid =
+  "4UFK4rGHADtybYjMhpk7y5Dq3V95SjM1tvD2WkBGjZUtPKxgmj6yxiHDy1V969NusK1XXpYP7H6HhdjWAn5hDxMf";
+
+const rpcTx = await rpc
+  .getTransaction(signature(txid), {
+    commitment: "confirmed",
+    encoding: "base64",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+if (!rpcTx) throw new Error(`Transaction ${txid} not found`);
+
+const { compiledMessage, loadedAddresses } =
+  decodeTransactionFromRpcResponse(rpcTx);
+```
+
+Loput koodiesimerkit käyttävät uudelleen tämän vaiheen muuttujia `rpcTx`, `compiledMessage` ja `loadedAddresses`.
+
+<Info>
+  **Valmistautuminen v1-transaktioihin**
+
+  [v1-muoto](/developers/docs/core/transactions/versioned-transactions#v1-format) on
+  käytössä, joten välitä `maxSupportedTransactionVersion: 1`, tai haku epäonnistuu
+  v1-transaktioilla. `decodeTransactionFromRpcResponse` käsittelee `legacy`-,
+  `0`- ja `1`-versiot samalla tavalla (`@solana/kit` 7.0:sta alkaen). Huomaa, että v1-viesti sisältää
+  resurssirajansa `transactionConfig`-objektissa eikä ComputeBudget-
+  instruktioissa, joten koodi, joka selvittää laskentarajat tai prioriteettimaksut
+  dekoodattuja instruktioita skannaamalla, ei löydä v1-transaktioista mitään.
+</Info>
+
+<Warning>
+  Hae `base64`-, `base58`- tai `json`-koodauksella.
+  `decodeTransactionFromRpcResponse` hylkää `jsonParsed`-vastaukset - tämä
+  koodaus pyytää RPC-solmua jäsentämään instruktiot palvelinpuolella, joten
+  asiakaspuolella ei ole enää mitään dekoodattavaa.
+</Warning>
+
+## Käy instruktiot läpi
+
+`walkInstructions` palauttaa jokaisen instruktion - sekä ulommat että sisäiset - taulukkona
+lohkoketjuselaimen näyttämässä järjestyksessä: kutakin ulompaa instruktiota seuraavat heti
+sen CPI-kutsujen tuottamat sisäiset instruktiot. Jokaisella instruktiolla on `trace`-kenttä,
+joka kuvaa sen paikan kutsuhierarkiassa.
+
+```ts title="Walk every instruction"
+import { walkInstructions } from "@solana/transaction-introspection";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  const location =
+    ix.trace.kind === "outer"
+      ? `outer[${ix.trace.index}]`
+      : `inner[${ix.trace.outerIndex}/${ix.trace.innerIndex}]`;
+  console.log(location, ix.programAddress, ix.accounts?.length ?? 0);
+}
+```
+
+`trace` on erotteleva unioni (discriminated union): `{ kind: "outer", index }` ylimmän tason
+instruktiolle tai `{ kind: "inner", outerIndex, innerIndex, stackHeight? }` ulomman
+instruktion alle sisäkkäin kuuluvalle CPI-instruktiolle.
+
+`meta` on valinnainen - välitä `rpcTx.meta` suoraan, vaikka se voisi olla `null`. Ilman
+metatietoja `walkInstructions` palauttaa vain ulommat instruktiot.
+
+## Jäsennä ohjelma-asiakkaalla
+
+Jokainen `walkInstructions`-funktion palauttama instruktio on `ResolvedInstruction`, joten se toimii
+suoraan `@solana/instructions`-paketin predikaattien sekä
+`@solana-program/*`-asiakkaiden generoimien
+`identifyXInstruction`- ja `parseXInstruction`-apufunktioiden kanssa - ilman muunnosvaihetta.
+
+Tämä esimerkki auditoi jokaisen Token Program -ohjelman `SyncNative`-instruktion
+transaktiossa riippumatta siitä, suoritettiinko se ylimmällä tasolla vai CPI-kutsun sisällä.
+
+```ts title="Find and parse SyncNative instructions"
+import {
+  isInstructionForProgram,
+  isInstructionWithAccounts,
+  isInstructionWithData
+} from "@solana/instructions";
+import { walkInstructions } from "@solana/transaction-introspection";
+import {
+  identifyTokenInstruction,
+  parseSyncNativeInstruction,
+  TOKEN_PROGRAM_ADDRESS,
+  TokenInstruction
+} from "@solana-program/token";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  if (!isInstructionForProgram(ix, TOKEN_PROGRAM_ADDRESS)) continue;
+  if (!isInstructionWithData(ix) || !isInstructionWithAccounts(ix)) continue;
+  if (identifyTokenInstruction(ix) !== TokenInstruction.SyncNative) continue;
+
+  const parsed = parseSyncNativeInstruction(ix);
+  console.log(ix.trace, parsed);
+}
+```
+
+## Matalamman tason apufunktiot
+
+`walkInstructions` kattaa useimmat tarpeet, mutta paketti tarjoaa myös palaset, joihin se
+perustuu:
+
+- `getInstructionsFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  palauttaa vain ulommat instruktiot selvitetyillä tileillä ja dekoodatulla datalla.
+- `getInnerInstructionsFromMeta(meta, accountMetas)` dekoodaa sisäiset CPI-
+  instruktiot transaktion metatiedoista.
+- `getAccountMetasFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  palauttaa koko tililuettelon transaktion järjestyksessä - syötteen, jota edellinen
+  apufunktio tarvitsee sisäisten instruktioiden tili-indeksien selvittämiseen.
+
+```ts title="Resolve outer and inner instructions separately"
+import {
+  getAccountMetasFromCompiledTransactionMessage,
+  getInnerInstructionsFromMeta,
+  getInstructionsFromCompiledTransactionMessage
+} from "@solana/transaction-introspection";
+
+const outer = getInstructionsFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+const accountMetas = getAccountMetasFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+if (!rpcTx.meta) throw new Error("Transaction metadata missing");
+const inner = getInnerInstructionsFromMeta(rpcTx.meta, accountMetas);
+```
+
+<Info>
+  **Käytätkö Rustia?**
+
+  Tälle paketille ei ole Rust-vastinetta. Saadaksesi jäsennetyt instruktiot
+  Rustilla pyydä `UiTransactionEncoding::JsonParsed`
+  [`getTransaction`](/developers/docs/rpc/http/gettransaction)-metodilta ja anna RPC-solmun selvittää
+  tilit ja sisäiset instruktiot puolestasi.
+</Info>
+
+## Katso myös
+
+- [Transaktion rakenne](/developers/docs/core/transactions/transaction-structure) - tämän paketin
+  dekoodaaman vastauksen anatomia
+- [Versioidut transaktiot](/developers/docs/core/transactions/versioned-transactions) - miten
+  Address Lookup Tables jakavat tilit staattisiin ja ladattuihin ryhmiin
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction) - RPC-metodi, joka
+  palauttaa transaktion

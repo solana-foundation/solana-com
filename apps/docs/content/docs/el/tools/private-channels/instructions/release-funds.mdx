@@ -1,0 +1,99 @@
+---
+title: Αποδέσμευση κεφαλαίων
+description:
+  Αποδεσμεύει tokens από το escrow στο wallet ενός χρήστη μετά την επαλήθευση μιας απόδειξης αποκλεισμού SMT
+---
+
+Καλείται από έναν εξουσιοδοτημένο operator για την αποδέσμευση των tokens που
+βρίσκονται σε escrow στο wallet του χρήστη στο Mainnet, υπό την προϋπόθεση ότι
+υπάρχει έγκυρη απόδειξη αποκλεισμού Sparse Merkle Tree για το nonce ανάληψης.
+
+<Info>
+  Αυτή η σελίδα τεκμηριώνει τον σχεδιασμό Sparse Merkle Tree στο commit `c9e2240`
+  του solana-private-channels, την πηγή του προγράμματος που έχει αναπτυχθεί στο
+  devnet (βλ. [Εγκατάσταση](/developers/docs/tools/private-channels/quickstart/installation)).
+  Από το commit `46a8e24` (2026-09-09), το upstream `main` χρησιμοποιεί αντί γι' αυτό
+  ένα onchain bitmap αναλήψεων, και οι clients που παράγονται από το `main` δεν
+  περιλαμβάνουν τις παραμέτρους SMT ή το `ResetSmtRoot`.
+</Info>
+
+## Λογαριασμοί
+
+| Λογαριασμός                          | Εγγράψιμος | Υπογράφων | Περιγραφή                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | Πληρωτής των τελών                                                          |
+| `operator`                       |          | ✓      | Υπογράφων operator                                                    |
+| `instance`                       | ✓        |        | PDA της instance του escrow (το root ενημερώνεται onchain)                        |
+| `operator_pda`                   |          |        | PDA του operator που αποδεικνύει ότι ο υπογράφων έχει εξουσιοδοτηθεί                     |
+| `mint`                           |          |        | SPL token mint                                                     |
+| `allowed_mint`                   |          |        | PDA AllowedMint - επαληθεύει ότι το mint επιτρέπεται σε αυτήν την instance |
+| `user_ata`                       | ✓        |        | associated token account του παραλήπτη (προορισμός)                 |
+| `instance_ata`                   | ✓        |        | associated token account του escrow (πηγή)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | PDA event authority για το CPI `EmitEvent`                            |
+| `private_channel_escrow_program` |          |        | Πρόγραμμα Escrow (αυτοαναφορά για CPI)                            |
+
+## Παράμετροι
+
+| Παράμετρος             | Τύπος        | Περιγραφή                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | Ποσότητα tokens προς αποδέσμευση                                   |
+| `user`                | `Pubkey`    | Wallet παραλήπτη στο Mainnet                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | Ενημερωμένο root του SMT μετά την προσθήκη του nonce αυτής της ανάληψης      |
+| `transaction_nonce`   | `u64`       | Μοναδικό nonce που προσδιορίζει το φύλλο αυτής της ανάληψης στο SMT      |
+| `sibling_proofs`      | `[u8; 512]` | 16 sibling hashes (32 byte το καθένα) για την απόδειξη αποκλεισμού SMT |
+
+## Επιστρέφει
+
+Επιστρέφει ένα `TransactionBuilder` που μπορεί να χρησιμοποιηθεί για τη
+δημιουργία και την αποστολή της συναλλαγής.
+
+## Παράδειγμα
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## Σημαντικές σημειώσεις
+
+- Ο καλών πρέπει να είναι εξουσιοδοτημένος operator: το `operator_pda` πρέπει να
+  υπάρχει (δημιουργείται από το `AddOperator`)· ένα μη έγκυρο PDA προκαλεί το
+  σφάλμα `InvalidOperatorPda`
+- Το `sibling_proofs` έχει ακριβώς 512 byte (16 hashes × 32 byte, σύμφωνα με το
+  ύψος του δέντρου SMT που είναι 16). Ο παραγόμενος client τύπου δηλώνει τα
+  `siblingProofs` και `newWithdrawalRoot` ως `number[]`, οπότε μετατρέψτε ένα
+  `Uint8Array` με `Array.from(...)`
+- Το `new_withdrawal_root` είναι το ενημερωμένο root του SMT μετά την προσθήκη
+  του nonce αυτής της ανάληψης. Υπολογίστε το offchain πριν από την κλήση
+- Το `transaction_nonce` πρέπει να είναι έγκυρο για το
+  `Instance.current_tree_index`· ένα μη έγκυρο nonce προκαλεί το σφάλμα
+  `InvalidTransactionNonceForCurrentTreeIndex`
+- Το πρόγραμμα εκτελεί πρώτα το `verify_smt_exclusion_proof`, αποδεικνύοντας ότι
+  το nonce ΔΕΝ υπάρχει ακόμη στο τρέχον root, και στη συνέχεια εκτελεί ξεχωριστά
+  το `verify_smt_inclusion_proof`, αποδεικνύοντας ότι το nonce ΥΠΑΡΧΕΙ στο
+  `new_withdrawal_root` που παρέχεται από τον καλούντα. Αν αποτύχει οποιοσδήποτε
+  από τους δύο ελέγχους, προκαλείται το σφάλμα `InvalidSmtProof`
+- Μόνο αφού περάσουν και οι δύο έλεγχοι, το `Instance.withdrawal_transactions_root`
+  ενημερώνεται ατομικά· το nonce δεν μπορεί να χρησιμοποιηθεί ξανά
+- Εκπέμπει ένα event μέσω CPI `EmitEvent`

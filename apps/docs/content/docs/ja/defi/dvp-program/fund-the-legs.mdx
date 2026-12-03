@@ -1,0 +1,195 @@
+---
+title: レッグへの入金
+sidebarTitle: "レッグへの入金"
+description:
+  DvPトレードの保存済み条件を検証し、プレーンな TransferChecked でレッグのエスクローアカウントに入金します。
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/create-a-trade
+related:
+  - /developers/docs/defi/dvp-program/settle-the-trade
+  - /developers/docs/defi/dvp-program/unwind-a-trade
+"og:title": Fund a DvP Trade on Solana
+"twitter:title": Fund a DvP Trade on Solana
+---
+
+入金は、レッグのエスクローへの通常の `TransferChecked` で行います。そのため、トークン転送を送信できるウォレットやカストディシステムであれば、どれでもレッグに入金できます。DvPクライアントが必要になるのは、入金前のトレードレコードの読み取りだけです。プログラムがエスクロー残高を確認するのは決済時のみで、転送が着金した時点では何も検証されません。そのため、各当事者は転送前にトレードレコードを読み取ります。
+
+このページは[トレードの作成](/developers/docs/defi/dvp-program/create-a-trade)の続きです。クライアントと署名者はそのまま引き継ぎます。
+
+## 条件を検証する
+
+レコードの作成は許可不要で、エスクローアドレスはレコードとミントのみから導出され、条件からは導出されません。そのため、合意していない条件に対して転送が着金する可能性があり、その中には取引相手の受取分を第三のアドレスにリダイレクトする決済先も含まれます。入金前に `SwapDvp` アカウントを読み取り、合意したトレードと照合してください。
+
+TypeScript の `verifySwapDvp` と Rust の `verify::decode_swap_dvp_account` は、アカウントがDvPプログラムによって所有されていること、サイズがちょうど458バイトであること、そしてアカウント自身のフィールドから導出されるアドレスに存在することを確認します（`fetchSwapDvpChecked` は最初の2つのチェックのみ実行します）。通常の `fetchSwapDvp` と `decodeSwapDvp` リーダーは、これらをいずれも確認しません。当事者、金額、時刻、決済先の確認は、呼び出し側が合意したトレードと照らして行います。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { unwrapOption } from "@solana/kit";
+    import { verifySwapDvp } from "./dvp";
+
+    const trade = await verifySwapDvp(client.rpc, swapDvp);
+    const t = trade.data;
+
+    const expectedAmountA = 1_000_000_000n;
+    const expectedAmountB = 998_500_000n;
+    const expectedEarliestSettlement: bigint | null = null; // as agreed
+    const expectedExpiry = agreedExpiry; // as agreed, unix seconds
+
+    if (
+      t.userA !== userA ||
+      t.userB !== userB ||
+      t.mintA !== mintA ||
+      t.mintB !== mintB ||
+      t.settlementAuthority !== settlementAuthority ||
+      t.tokenProgramA !== tokenProgramA ||
+      t.tokenProgramB !== tokenProgramB ||
+      t.amountA !== expectedAmountA ||
+      t.amountB !== expectedAmountB ||
+      unwrapOption(t.earliestSettlementTimestamp) !== expectedEarliestSettlement ||
+      t.expiryTimestamp !== expectedExpiry ||
+      t.userASettlementDestination !== userA ||
+      t.userBSettlementDestination !== userB
+    ) {
+      throw new Error("Stored terms do not match the agreed trade; do not fund");
+    }
+
+    if (t.expiryTimestamp <= BigInt(Math.floor(Date.now() / 1000)) + 60n) {
+      throw new Error("Trade expires too soon to fund safely");
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::verify::decode_swap_dvp_account;
+    use solana_client::rpc_client::RpcClient;
+    use solana_commitment_config::CommitmentConfig;
+
+    // Read at confirmed: a record created moments ago is not visible at finalized yet.
+    let rpc = RpcClient::new_with_commitment(
+        "https://api.devnet.solana.com".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+    let account = rpc.get_account(&swap_dvp)?;
+    let trade = decode_swap_dvp_account(&swap_dvp, &account)?;
+
+    let expected_amount_a: u64 = 1_000_000_000;
+    let expected_amount_b: u64 = 998_500_000;
+    let expected_earliest_settlement: Option<i64> = None; // as agreed
+    let expected_expiry: i64 = agreed_expiry; // as agreed, unix seconds
+
+    if trade.user_a != user_a
+        || trade.user_b != user_b
+        || trade.mint_a != mint_a
+        || trade.mint_b != mint_b
+        || trade.settlement_authority != settlement_authority
+        || trade.token_program_a != token_program_a
+        || trade.token_program_b != token_program_b
+        || trade.amount_a != expected_amount_a
+        || trade.amount_b != expected_amount_b
+        || trade.earliest_settlement_timestamp != expected_earliest_settlement
+        || trade.expiry_timestamp != expected_expiry
+        || trade.user_a_settlement_destination != user_a
+        || trade.user_b_settlement_destination != user_b
+    {
+        return Err("stored terms do not match the agreed trade; do not fund".into());
+    }
+
+    let now_seconds: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    if trade.expiry_timestamp <= now_seconds + 60 {
+        return Err("trade expires too soon to fund safely".into());
+    }
+    ```
+
+  </Tab>
+</Tabs>
+
+レコードを自分で作成した場合、期待値は[トレードの作成](/developers/docs/defi/dvp-program/create-a-trade)で送信した値（`agreedExpiry`（Rust では `agreed_expiry`）を含む）です。この読み取りにより、送信したとおりに反映されたことを確認できます。レコードが取引相手または決済権限者によって作成された場合は、unix秒での有効期限を含むすべての期待値を、オフレジャーで合意した条件に設定してください。
+
+## エスクローへの転送
+
+レッグには、合意した金額ちょうどを入金してください。プログラムは決済額を `amount_x` に制限し、余剰分はレッグの当事者に返却するため、余剰分が失われることはありません。ただし、決済時に追加の転送が発生し、一部のトランスファーフックでは失敗する可能性があります（下記の注記を参照）。
+
+チェックなしの `Transfer` ではなく、`TransferChecked` を使用してください。Pausable など mint account に依存する拡張機能を持つ Token-2022 ミントは、mint account を指定しない転送を拒否します。また、トランスファーフック付きのミントでは、そのトークンの他の転送と同様に、フックのアカウントを解決して追加する必要があります。
+
+<Tabs>
+  <Tab title="TypeScript">
+    アセットレッグの当事者が `userASigner` として署名し、エスクロー A に入金します:
+
+    ```ts
+    import {
+      findAssociatedTokenPda,
+      getTransferCheckedInstruction,
+    } from "@solana-program/token-2022";
+
+    const [userAAtaA] = await findAssociatedTokenPda({
+      mint: mintA,
+      owner: userA,
+      tokenProgram: tokenProgramA,
+    });
+    const [userBAtaB] = await findAssociatedTokenPda({
+      mint: mintB,
+      owner: userB,
+      tokenProgram: tokenProgramB,
+    });
+
+    const fundAssetLeg = getTransferCheckedInstruction({
+      source: userAAtaA,
+      mint: mintA,
+      destination: escrowA,
+      authority: userASigner,
+      amount: t.amountA,
+      decimals: 6,
+    }, { programAddress: tokenProgramA });
+
+    await client.sendTransaction([fundAssetLeg]);
+    ```
+
+    キャッシュレッグの当事者は、`userBAtaB`、`mintB`、`userBSigner`、`t.amountB`、`{ programAddress: tokenProgramB }` を使用して、エスクロー B に対して同様に実行します。
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use spl_associated_token_account_client::address::get_associated_token_address_with_program_id;
+    use spl_token_2022_interface::instruction::transfer_checked;
+
+    let user_a_ata_a =
+        get_associated_token_address_with_program_id(&user_a, &mint_a, &token_program_a);
+
+    let fund_asset_leg = transfer_checked(
+        &token_program_a,
+        &user_a_ata_a,
+        &mint_a,
+        &escrow_a,
+        &user_a,
+        &[],
+        trade.amount_a,
+        6,
+    )?;
+    ```
+
+    キャッシュレッグの当事者は、`mint_b`、`user_b`、`trade.amount_b` を使用して、エスクロー B 向けに同じ instruction を構築します。
+
+  </Tab>
+</Tabs>
+
+[`processed`](/developers/docs/rpc#configuring-state-commitment) の時点で確認された入金転送でも、そのブロックがスキップされると破棄される可能性があります。プログラムは決済時にオンチェーンでエスクロー残高を読み取るため、着金していない入金転送に対して送信された Settle は `LegNotFunded` で失敗し、何も移動しません。コストは、失敗した Settle と再試行です。転送が `finalized` になった時点で、レッグが入金済みであるとみなしてください。
+
+## 注記
+
+- **ラップド SOL レッグ。** プログラムはネイティブエスクローの残高を同期した後に読み取るため、システム転送でラップド SOL エスクローに送られた lamports もカウントされます。他のミントのエスクローには、SOL を絶対に送らないでください。プログラムは返却できず、そのアカウントをクローズした人の手に渡ります。
+- **ゲート付きミント。** Default Account State が frozen のミントでは、エスクローは凍結状態で作成され、発行者が解除または許可するまで転送は失敗します。Token ACL との相互作用については、[概要](/developers/docs/defi/dvp-program#mint-configuration-constraints)を参照してください。
+- **トランスファーフック。** フック付きのエスクローには、合意した金額ちょうどを入金してください。余剰分により決済時に返金が必要になると、その返金ではレッグのフックアカウントが宛先と金額を変えて再利用されるため、一部のフックに拒否されます。復旧手順は、Reclaim、正確な金額での再入金、そして再度の決済です。
+- **有効期限後の入金。** `expiry_timestamp` を過ぎても、転送を止める仕組みはありません。転送は着金しますが、決済はもうできず、レッグの当事者は、トレードがオープンの間は Reclaim で、クローズ後は Recover で取り戻します。[トレードの巻き戻し](/developers/docs/defi/dvp-program/unwind-a-trade)を参照してください。
+- **どちらが先に入金するか。** プログラムは2つのレッグの順序を制御しません。順序は当事者間で決めることです。ミント権限（凍結、一時停止、またはトランスファーフック）がエスクローをブロックしていない限り、どちらの側も決済前ならいつでも自分のレッグを reclaim できます。
+
+## 次のステップ
+
+- [トレードの決済](/developers/docs/defi/dvp-program/settle-the-trade): 決済権限者が1つのトランザクションで両方のレッグを交換します
+- [トレードの巻き戻し](/developers/docs/defi/dvp-program/unwind-a-trade): トレードが決済されない場合に、入金済みのレッグを回収します

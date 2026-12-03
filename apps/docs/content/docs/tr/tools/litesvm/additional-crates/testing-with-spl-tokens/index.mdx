@@ -1,0 +1,211 @@
+---
+title: Hızlı Başlangıç
+description:
+  SPL token'larla test yapmak için litesvm-token crate'ini nasıl kullanacağınızı öğrenin
+---
+
+[`litesvm-token` paketini crates.io'da görüntüleyin](https://crates.io/crates/litesvm-token)
+
+## Kurulum
+
+Gerekli tüm bağımlılıklara sahip olduğunuzdan emin olun:
+
+```bash
+cargo add --dev litesvm litesvm-token solana-sdk@4 spl-token spl-associated-token-account
+cargo add --dev solana-system-interface --features bincode
+```
+
+## SPL Token Temelleri
+
+Solana'da bir token account oluşturmak iki adımlı bir süreçtir.
+
+<Steps>
+<Step title="Mint Account Oluşturun">
+- Token bakiyesi yoktur 
+- Toplam arz, ondalık basamak, yetki vb. gibi token'a ait tüm genel bilgileri tutar
+- Her token için bir Mint Account vardır
+- Sahibi Token Program'dır (Tokenkeg veya Token-2022)
+</Step>
+
+<Step title="Token Account Oluşturun">
+- Belirli bir SPL token'ın bakiyesini saklar 
+- Bu hesapta hangi SPL token'ın bulunduğunu belirlemek için Mint Account'u tutar 
+- Bir Mint Account için birden fazla token account olabilir 
+- Sahip, bu hesaptaki token'lar üzerinde kontrole sahip olan kişidir 
+</Step>
+</Steps>
+
+## Token Account Türleri
+
+### Normal Token Account
+
+Bir token account, belirli bir SPL token için bakiyenizi saklar:
+
+```rust
+// Can create token accounts at ANY address
+let token_account = Keypair::new();  // Random address
+let create_ix = system_instruction::create_account(
+    &payer.pubkey(),
+    &token_account.pubkey(),  // Any address you want
+    rent,
+    165,  // Token account size
+    &spl_token::id(),
+);
+let init_ix = spl_token::instruction::initialize_account(
+    &spl_token::id(),
+    &token_account.pubkey(),
+    &mint,
+    &owner.pubkey(),
+)?;
+```
+
+<Columns cols={2}>
+  <Card title="Artılar" icon="check">
+    - Aynı mint/sahip için birden fazla hesap oluşturulabilir
+    - Esnek - herhangi bir adres kullanılabilir
+  </Card>
+
+  <Card title="Eksiler" icon="x">
+    - Deterministik değildir - adresleri manuel olarak takip etmeniz gerekir
+    - Alıcı, hangi hesaba gönderim yapılacağını size söylemelidir
+    - Birden fazla hesap karışıklığa yol açar
+  </Card>
+</Columns>
+
+<Info>
+  **Ne zaman kullanılır:** Geçici/emanet (escrow) hesapları, özel mantığa sahip program sahipli hesaplar, aynı token için birden fazla hesaba ihtiyaç duyduğunuz durumlar, gelişmiş DeFi
+  stratejileri.
+</Info>
+
+### Associated Token Account (ATA)
+
+ATA, deterministik bir PDA adresindeki bir token account'tur:
+
+```rust
+// ATA address is ALWAYS the same for owner + mint
+let ata = get_associated_token_address(&owner.pubkey(), &mint);
+// Address derived from: [owner_pubkey, token_program_id, mint]
+```
+
+ATA adresi nasıl türetilir:
+
+```rust
+// The ATA address is a PDA of the Associated Token Program;
+// the account itself is owned by the Token Program
+let (ata, bump) = Pubkey::find_program_address(
+    &[
+        owner.as_ref(),
+        spl_token::id().as_ref(),
+        mint.as_ref(),
+    ],
+    &spl_associated_token_account::id(),  // ATA program
+);
+```
+
+<Columns cols={2}>
+  <Card title="Artılar" icon="check">
+    - Sahip/mint çifti başına tek bir standart hesap
+    - Deterministiktir - adresi herkes hesaplayabilir
+    - Ödemeleri basitleştirir - yalnızca cüzdan adresi + mint yeterlidir
+    - Tüm Solana uygulamalarında standart gelenek
+  </Card>
+
+  <Card title="Eksiler" icon="x">
+    - Sahip/mint başına yalnızca BİR ATA olabilir (tasarım gereği)
+  </Card>
+</Columns>
+
+<Info>
+  **Çoğu durum için önerilir:** Cüzdan uygulamaları, DeFi protokolleri, NFT
+  varlıkları, ödeme sistemleri ve kullanıcıya yönelik tüm token transferleri.
+</Info>
+
+## Hızlı Örnek
+
+İşte bir token mint'i oluşturmanın ve token basmanın eksiksiz bir örneği:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_token::{
+    get_spl_account,
+    spl_token::{native_mint::DECIMALS, state::Account as TokenAccount},
+    CreateAccount, CreateMint, MintTo, Transfer,
+};
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL,
+    signature::{Keypair, Signer},
+};
+
+#[test]
+fn test_create_and_mint_tokens() {
+    let mut svm = LiteSVM::new();
+
+    // Create payer account and fund it
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL).unwrap();
+
+    // Create a new SPL token mint with the payer as the mint authority
+    let mint = CreateMint::new(&mut svm, &payer)
+        .authority(&payer.pubkey())
+        .decimals(DECIMALS)
+        .send()
+        .unwrap();
+
+    // Create a token account for the payer
+    let token_account = CreateAccount::new(&mut svm, &payer, &mint)
+        .owner(&payer.pubkey())
+        .send()
+        .unwrap();
+
+    // Mint tokens into the payer's token account
+    MintTo::new(&mut svm, &payer, &mint, &token_account, 1000)
+        .owner(&payer)
+        .send()
+        .unwrap();
+
+    // Verify balance
+    let token_account: TokenAccount = get_spl_account(&svm, &token_account).unwrap();
+    let account_balance = token_account.amount;
+    assert_eq!(account_balance, 1000)
+}
+```
+
+## Temel Kavramlar
+
+### Token Ondalık Basamakları
+
+Çoğu token, kesirli miktarları göstermek için ondalık basamak kullanır:
+
+```rust
+// SOL has 9 decimals
+let one_sol = 10_u64.pow(9);  // 1_000_000_000 lamports
+
+// USDC has 6 decimals
+let one_usdc = 10_u64.pow(6); // 1_000_000 micro-USDC
+
+// Always account for decimals in calculations
+let amount_tokens = 100;
+let amount_raw = amount_tokens * 10_u64.pow(decimals as u32);
+```
+
+### Hesap İlişkileri
+
+Hesaplar arasındaki ilişkileri anlamak çok önemlidir:
+
+- **Mint Account**: Token'ı tanımlar (arz, ondalık basamak, yetkiler)
+- **Token Account**: Belirli bir sahip için token'ları tutar
+- **Associated Token Account**: Bir sahip+mint çifti için deterministik
+  token account
+- **Mint Authority**: Yeni token'lar oluşturabilir
+- **Freeze Authority**: Token account'ları dondurabilir (isteğe bağlı)
+
+## Sorun Giderme
+
+### Yaygın Hatalar
+
+| Hata                       | Neden                                               | Çözüm                                |
+| --------------------------- | --------------------------------------------------- | --------------------------------------- |
+| `AccountNotFound`           | Var olmayan bir hesabı kullanmaya çalışmak         | Kullanmadan önce hesabın oluşturulduğundan emin olun    |
+| `AccountAlreadyInitialized` | Zaten başlatılmış bir hesabı yeniden başlatmaya çalışmak | Oluşturmadan önce hesabın var olup olmadığını kontrol edin |
+| `InsufficientFunds`         | rent için yeterli lamport veya transfer için yeterli token yok | Yeterli fonlama/mint işlemi yapıldığından emin olun       |
+| `OwnerMismatch`             | Hesap yanlış programa ait                      | Oluştururken doğru program ID'sini doğrulayın |

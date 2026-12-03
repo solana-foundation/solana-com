@@ -1,0 +1,413 @@
+---
+title: Programme de livraison contre paiement (DvP)
+sidebarTitle: "Programme de livraison contre paiement (DvP)"
+description:
+  Le programme DvP de la Solana Foundation conserve une jambe d'actif et une jambe de cash dans un séquestre détenu par le programme, jusqu'à ce qu'une autorité de règlement désignée dans l'opération règle les deux en une seule transaction. Couvre l'ID du programme, les rôles, la structure des comptes, les erreurs, les tokens pris en charge et des guides pas à pas en TypeScript et en Rust.
+type: reference
+related:
+  - /developers/docs/defi/dvp-program/create-a-trade
+  - /developers/docs/tokenization/dvp
+  - /developers/docs/tokenization/token-acl
+"og:title": Solana DvP Program for Atomic Delivery versus Payment
+"twitter:title": Solana DvP Program for Atomic Delivery versus Payment
+---
+
+Le programme DvP est le programme standard de livraison contre paiement sur Solana,
+maintenu par la Solana Foundation et audité par Cantina. Deux parties s'accordent sur
+une opération, chacune envoie sa jambe vers un compte de séquestre par un simple
+transfert de tokens, et une autorité de règlement règle les deux jambes en une seule
+transaction : soit les deux s'exécutent, soit aucune. L'autorité de règlement est une
+troisième adresse désignée dans l'opération, comme la plateforme ou l'agent qui l'a
+organisée. Aucune des parties n'écrit ni ne déploie de programme, et un portefeuille
+ou un dépositaire capable d'envoyer un transfert de tokens standard
+(`TransferChecked`) peut alimenter une jambe sans aucune intégration spécifique à DvP.
+Jusqu'au règlement, chaque partie peut récupérer sa propre jambe ou dénouer
+l'opération.
+
+<Warning>
+
+**Lisez l'enregistrement avant d'agir**
+
+La création d'un enregistrement d'opération est sans permission : un enregistrement
+ne prouve donc pas qu'il y a accord. Chaque partie lit les conditions stockées avant
+d'alimenter sa jambe, et l'autorité de règlement avant de régler (voir
+[vérification](#verification-before-funding-and-settlement)).
+
+</Warning>
+
+## Fonctionnement
+
+Chaque opération dispose d'un enregistrement détenu par le programme et de deux
+comptes de séquestre, un par jambe. La partie de la jambe d'actif (`user_a`) et la
+partie de la jambe de cash (`user_b`) alimentent chacune leur jambe en transférant
+des tokens vers le compte de séquestre correspondant. L'autorité de règlement est le
+seul signataire pouvant régler. Le règlement transfère le montant convenu de chaque
+jambe à l'autre partie, restitue tout excédent à la partie propriétaire de la jambe,
+et ferme l'enregistrement ainsi que les deux séquestres. L'atomicité provient des
+[transactions](/developers/docs/core/transactions) Solana : les deux transferts sont dans une même transaction,
+donc soit les deux prennent effet, soit aucun.
+
+Chaque remboursement, récupération et restitution d'excédent est envoyé vers
+l'associated token account de la partie : celui de `user_a` pour `mint_a`, celui de
+`user_b` pour `mint_b`. Un dépositaire ou un système de trésorerie peut alimenter une
+jambe depuis son propre compte, mais tout ce qui est restitué arrive sur le compte de
+la partie, et non chez le dépositaire. Chaque opération laisse également un compte
+marqueur permanent (voir [État](#state)).
+
+## Guides
+
+Les pages d'étapes conduisent une opération de sa création à son règlement, avec
+TypeScript et Rust pour chaque instruction.
+
+<Columns cols={2}>
+  <Card title="Créer une opération" href="/developers/docs/defi/dvp-program/create-a-trade">
+    Installez les clients et enregistrez les conditions de l'opération avec CreateDvp
+  </Card>
+  <Card title="Alimenter les jambes" href="/developers/docs/defi/dvp-program/fund-the-legs">
+    Vérifiez les conditions stockées, puis alimentez chaque jambe par un simple transfert
+  </Card>
+  <Card title="Régler l'opération" href="/developers/docs/defi/dvp-program/settle-the-trade">
+    Réglez les deux jambes en une seule transaction en tant qu'autorité de règlement
+  </Card>
+  <Card title="Dénouer une opération" href="/developers/docs/defi/dvp-program/unwind-a-trade">
+    Récupérez une jambe, annulez ou rejetez l'opération, et récupérez les dépôts tardifs
+  </Card>
+</Columns>
+
+Une [démo devnet](https://solana.com/delivery-vs-payment/demo) exécute une
+opération de bout en bout : elle crée l'opération, alimente les deux séquestres par
+des transferts de tokens standard, puis règle les deux jambes en une seule
+transaction.
+
+## Choisir entre le programme et la délégation
+
+[Livraison contre paiement (DvP) par délégation](/developers/docs/tokenization/dvp) règle le
+même échange sans programme : chaque partie délègue sa position à un agent de
+règlement, qui déplace les deux jambes en une seule transaction.
+
+- **Le programme** ne nécessite aucune délégation : la limite d'un délégué par
+  token account ne s'applique donc pas, et l'autorité de règlement ne peut pas
+  rediriger les fonds. Chaque opération dépend d'un programme évolutif et de son
+  autorité de mise à niveau.
+- **Le modèle par délégation** n'a aucune dépendance à un programme et fonctionne
+  avec les mints qui portent Scaled UI Amount. Le programme rejette ces mints, ce
+  qui exclut tout mint créé à partir du modèle `tokenized-security` de Mosaic (voir
+  [contraintes de configuration du mint](#mint-configuration-constraints)).
+
+## Rôles
+
+Le programme est symétrique. Dans son interface, les deux parties sont `user_a`, qui
+livre `mint_a`, et `user_b`, qui livre `mint_b`. Le README et les clients générés
+appellent `mint_a` la jambe d'actif et `mint_b` la jambe de cash, et ces pages suivent
+cette convention, mais rien dans le programme n'exige que la jambe de cash soit un
+instrument de cash. Deux actifs, ou deux stablecoins, se règlent de la même manière.
+
+| Rôle                 | Qui                               | Signe                                              | Remarques                                                                                                                                                                                                     |
+| -------------------- | --------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Partie de la jambe d'actif      | `user_a`, livre `mint_a`       | Son propre transfert d'alimentation ; Reclaim, Reject, Recover | Un portefeuille keypair, ou un portefeuille intelligent basé sur une PDA, comme un coffre multisig. Un compte multisig SPL Token ou un program account ne peut pas être une partie : Create échoue avec `PartyNotSignerCapable`                   |
+| Partie de la jambe de cash       | `user_b`, livre `mint_b`       | Son propre transfert d'alimentation ; Reclaim, Reject, Recover | Même exigence                                                                                                                                                                                          |
+| Autorité de règlement | Une troisième adresse désignée à la création | Settle, Cancel                                     | Le seul signataire pouvant régler. Elle ne peut pas rediriger les fonds, qui sont fixés à la création. Elle reçoit le rent des comptes fermés lorsqu'elle règle ou annule                                         |
+| Payeur du rent           | Quiconque signe `CreateDvp`         | Create                                             | Finance le rent (le dépôt de SOL qui maintient un compte ouvert) de l'enregistrement, de la tombstone de nonce et des deux séquestres. Non enregistré comme bénéficiaire du rent : le rent des comptes fermés revient à celui qui clôt l'opération |
+
+## ID du programme
+
+```text
+dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq
+```
+
+| Cluster      | Programme                                       | Autorité de mise à niveau                              | Dernier slot déployé |
+| ------------ | --------------------------------------------- | ---------------------------------------------- | ------------------ |
+| mainnet      | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `DXtFpbPjcn2hxPnw79x1Pfoj35vXh5AsWBkS37YnXMVv` | 452 058 374        |
+| devnet       | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `5EX1zFeJWj4rGYZv432WnYw8CbaSUeTdxPx4r573UgYU` | 479 376 863        |
+
+Le programme est évolutif sur les deux clusters. Les valeurs ci-dessus sont celles
+que `solana program show` a renvoyées le 2 octobre 2026 ; exécutez la même commande
+pour obtenir les valeurs actuelles. La version devnet est plus ancienne que le commit
+sur lequel sont rédigées les pages d'étapes (voir [Installation](/developers/docs/defi/dvp-program/create-a-trade#install)), avec le
+même jeu d'instructions et d'erreurs.
+
+## Cycle de vie
+
+```mermaid
+flowchart TD
+  accTitle: DvP trade lifecycle
+  accDescr: CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open.
+  C["CreateDvp<br/>anyone; the rent payer signs"] --> FA["Fund escrow A<br/>asset-leg party, TransferChecked"]
+  C --> FB["Fund escrow B<br/>cash-leg party, TransferChecked"]
+  FA --> G{Both legs<br/>funded?}
+  FB --> G
+  G -->|settlement authority| S["SettleDvp<br/>cash to A, asset to B;<br/>surplus refunded;<br/>accounts closed"]
+  G -->|settlement authority| X["CancelDvp<br/>both legs refunded;<br/>accounts closed"]
+  G -->|either party| R["RejectDvp<br/>both legs refunded;<br/>accounts closed"]
+  FA -.->|asset-leg party, while open| L["ReclaimDvp<br/>own leg back;<br/>trade stays open"]
+  S -.->|escrow recreated after close| V["RecoverDvp<br/>drain the recreated escrow"]
+  class S focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7ac83b34b476">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+</div>
+
+Une opération est ouverte depuis `CreateDvp` jusqu'à ce que Settle, Cancel ou Reject
+la ferme. L'alimentation n'a pas d'instruction propre : une jambe est alimentée
+lorsque son compte de séquestre contient au moins le montant convenu. Reclaim agit
+par jambe et laisse l'opération ouverte, de sorte qu'un problème sur une jambe
+n'oblige pas l'autre partie à annuler toute l'opération.
+
+## État
+
+Chaque opération possède un compte `SwapDvp` de 458 octets, détenu par le programme.
+Son adresse est dérivée de l'autorité de règlement, des deux parties, des deux mints
+et d'un nonce (les seeds
+`["dvp", settlement_authority, user_a, user_b, mint_a, mint_b, nonce]`). Les montants
+et les dates sont stockés dans le compte et n'influencent pas l'adresse, c'est
+pourquoi il faut les lire plutôt que les déduire. Un petit compte marqueur, la
+tombstone de nonce à `["nonce", swap_dvp]`, est créé avec l'opération et n'est jamais
+fermé : chaque combinaison de parties, de mints, d'autorité et de nonce ne peut donc
+servir que pour une seule opération.
+
+```mermaid
+flowchart TD
+  accTitle: Accounts of one DvP trade
+  accDescr: The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed.
+  R["SwapDvp record, 458 bytes<br/>PDA of #quot;dvp#quot;, settlement_authority,<br/>user_a, user_b, mint_a, mint_b, nonce"]
+  R -->|token account owner| EA["Escrow A<br/>ATA of the record for mint_a"]
+  R -->|token account owner| EB["Escrow B<br/>ATA of the record for mint_b"]
+  R -.->|created with the trade| N["Nonce tombstone<br/>PDA of #quot;nonce#quot;, the record<br/>no data, never closed"]
+  class R focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="ca23f17b3234">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+</div>
+
+| Champ                                  | Type          | Signification                                                                                                 |
+| -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `bump`                                 | `u8`          | Bump de la PDA                                                                                                |
+| `user_a`, `user_b`                     | `Pubkey`      | Les deux parties                                                                                         |
+| `mint_a`, `mint_b`                     | `Pubkey`      | Les mints de la jambe d'actif et de la jambe de cash                                                                        |
+| `settlement_authority`                 | `Pubkey`      | Le seul signataire pouvant régler ou annuler                                                               |
+| `token_program_a`, `token_program_b`   | `Pubkey`      | Le token program propriétaire de chaque mint ; une opération peut mélanger des jambes SPL Token et Token-2022                    |
+| `amount_a`, `amount_b`                 | `u64`         | Le montant convenu de chaque jambe, dans la plus petite unité du mint (unités de base)                                 |
+| `expiry_timestamp`                     | `i64`         | Après cette heure réseau (l'horloge onchain), Settle est rejeté. Reclaim, Cancel et Reject fonctionnent toujours |
+| `nonce`                                | `u64`         | Distingue les opérations qui partagent les autres seeds. À usage unique                                             |
+| `ref_string`                           | `[u8; 64]`    | Une référence client opaque, complétée par des zéros ; le programme ne la lit jamais                                     |
+| `user_a_settlement_destination`        | `Pubkey`      | Reçoit la jambe de cash lors de Settle ; par défaut `user_a`                                                   |
+| `user_b_settlement_destination`        | `Pubkey`      | Reçoit la jambe d'actif lors de Settle ; par défaut `user_b`                                                  |
+| `mint_a_authority`, `mint_b_authority` | `Pubkey`      | Les autorités de mint capturées à la création ; Settle échoue si l'une d'elles a changé                           |
+| `earliest_settlement_timestamp`        | `Option<i64>` | Si défini, Settle est rejeté avant cette heure réseau                                                     |
+
+La liste des champs est tirée de l'IDL du programme au commit indiqué sous
+[Créer une opération](/developers/docs/defi/dvp-program/create-a-trade#install).
+
+## Instructions
+
+| Instruction  | Signataire               | Effet                                                                                                                                                              |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CreateDvp`  | Tout payeur            | Crée l'enregistrement `SwapDvp`, sa tombstone de nonce et les deux comptes de séquestre. Ne déplace aucun token                                                                        |
+| `ReclaimDvp` | `user_a` ou `user_b` | Retire du séquestre la jambe du signataire. L'opération reste ouverte et la jambe peut être alimentée à nouveau                                                                      |
+| `SettleDvp`  | Autorité de règlement | Transfère `amount_a` vers la destination de `user_b` et `amount_b` vers la destination de `user_a`, restitue tout excédent à la partie de la jambe, ferme l'enregistrement et les deux séquestres |
+| `CancelDvp`  | Autorité de règlement | Rembourse à `user_a` ce que contient le séquestre A et à `user_b` ce que contient le séquestre B, ferme l'enregistrement et les deux séquestres                                                            |
+| `RejectDvp`  | `user_a` ou `user_b` | Même effet que Cancel, signé par une partie                                                                                                                            |
+| `RecoverDvp` | `user_a` ou `user_b` | Une fois l'opération close : vide un séquestre recréé vers le token account du signataire et le ferme. Couvre un dépôt arrivé après Settle, Cancel ou Reject  |
+
+Chaque remboursement est envoyé vers l'associated token account de la partie pour le
+mint de cette jambe, quel que soit celui qui a alimenté le séquestre.
+
+Les comptes et arguments de chaque instruction figurent sur la page de l'étape correspondante.
+
+## Erreurs
+
+| Code | Erreur                            | Quand                                                                                                   |
+| ---- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 0    | `SignerNotParty`                 | Reclaim, Reject ou Recover signé par une adresse qui n'est ni `user_a` ni `user_b`                      |
+| 1    | `DvpExpired`                     | Settle après `expiry_timestamp`                                                                        |
+| 2    | `SettlementAuthorityMismatch`    | Settle ou Cancel signé par une adresse autre que l'autorité de règlement                              |
+| 3    | `SettlementTooEarly`             | Settle avant `earliest_settlement_timestamp`                                                          |
+| 4    | `LegNotFunded`                   | Settle alors qu'un séquestre contient moins que son montant convenu                                               |
+| 5    | `ExpiryNotInFuture`              | Create avec une expiration égale ou antérieure à l'heure réseau actuelle                                            |
+| 6    | `EarliestAfterExpiry`            | Create avec une date de règlement au plus tôt postérieure à l'expiration                                               |
+| 7    | `SelfDvp`                        | Create avec `user_a` égal à `user_b`                                                                 |
+| 8    | `SameMint`                       | Create avec `mint_a` égal à `mint_b`                                                                 |
+| 9    | `ZeroAmount`                     | Create avec un montant nul sur l'une des jambes                                                                |
+| 10   | `BlockedMintExtension`           | Create ou Settle avec un mint portant TransferFee, InterestBearing, ScaledUiAmount ou NonTransferable |
+| 11   | `SettlementAuthorityIsParty`     | Create avec l'autorité de règlement égale à une des parties                                                  |
+| 12   | `SettlementAuthorityExecutable`  | Create avec une autorité de règlement exécutable                                                         |
+| 13   | `NonceAlreadyUsed`               | Create réutilisant un `(seeds, nonce)` qui possède déjà une tombstone                                         |
+| 14   | `ExpiryTooFarInFuture`           | Create avec une expiration à plus d'un an                                                         |
+| 15   | `RefStringTooLong`               | Create avec une référence de plus de 64 octets                                                           |
+| 16   | `DvpStillOpen`                   | Recover alors que l'opération est encore ouverte ; utilisez Reclaim                                                     |
+| 17   | `DvpNeverCreated`                | Recover avec des seeds qui n'ont pas de tombstone                                                              |
+| 18   | `EscrowPreloadedWithLamports`    | Create lorsqu'un séquestre non natif contient des lamports au-delà de son minimum d'exemption de rent                           |
+| 19   | `SettlementDestinationIsSwapDvp` | Create avec une destination de règlement égale à l'enregistrement de l'opération                                         |
+| 20   | `SwapDvpPreloadedWithLamports`   | Create lorsque l'adresse de l'enregistrement contient des lamports au-delà de sa réserve de rent                                   |
+| 21   | `RecipientAtaMismatch`           | Un token account de destinataire ou de remboursement n'appartient plus au portefeuille et au mint attendus                  |
+| 22   | `PartyNotSignerCapable`          | Create avec une partie qui n'est pas un compte détenu par le système et non exécutable                                 |
+| 23   | `MintAuthorityChanged`           | Settle lorsque l'autorité de mint d'une jambe diffère de la valeur capturée à la création                         |
+
+## Événements et indexation
+
+Le programme n'émet aucun événement onchain. Un indexeur ou un système de
+réconciliation lit l'état du compte `SwapDvp` et les soldes de tokens des deux
+séquestres, et utilise `ref_string` pour relier une opération à son ordre offchain.
+Comme l'enregistrement est fermé au règlement, un système qui a besoin des
+conditions après coup les stocke au moment où il les lit, ou les reconstitue à
+partir de la transaction qui a créé l'opération.
+
+## Tokens pris en charge
+
+Une opération peut associer une jambe SPL Token à une jambe Token-2022 ; chaque
+jambe porte son propre token program. Les jambes en SOL encapsulé (wrapped SOL) sont
+prises en charge.
+
+| Extension Token-2022 sur le mint d'une jambe                                                     | Comportement du programme                                                  |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| TransferFee, InterestBearing, ScaledUiAmount, NonTransferable                            | Rejeté à Create et à Settle avec `BlockedMintExtension`         |
+| PermanentDelegate, Pausable, DefaultAccountState, une autorité de gel, MintCloseAuthority | Accepté ; chaque autorité peut agir sur les tokens placés sous séquestre           |
+| ConfidentialTransfer                                                                     | Accepté ; les montants de cette jambe sont publics                          |
+| TransferHook                                                                             | Pris en charge, jusqu'à 32 comptes supplémentaires par jambe                        |
+| MemoTransfer sur un compte de destination ou de remboursement                                          | Accepté ; le programme émet le mémo requis avant le transfert |
+
+Des frais de transfert laisseraient la partie réceptrice en dessous du montant
+convenu. Interest Bearing et Scaled UI Amount ne modifient pas les montants bruts,
+mais leur taux ou leur multiplicateur peut changer entre la création et le
+règlement d'une opération, ce qui modifie l'affichage des montants convenus.
+NonTransferable bloquerait les deux jambes.
+
+Les autorités acceptées peuvent déplacer, geler ou suspendre les tokens sous
+séquestre pendant toute la durée de l'opération (voir ci-dessous). Le séquestre ne
+peut pas être configuré pour recevoir des transferts confidentiels : les montants
+sous séquestre et réglés d'une jambe confidentielle sont donc publics.
+
+Pour un mint avec hook, le client résout les comptes supplémentaires du hook et les
+ajoute à Settle, Cancel, Reject, Reclaim et Recover. Le plafond de 32 par jambe
+compte le programme du hook et son compte de validation. Si l'autorité du hook
+allonge la liste de comptes du hook au-delà de ce plafond, tout transfert de cette
+jambe échoue, y compris Reclaim, Cancel, Reject et Recover, jusqu'à ce que l'autorité
+annule la modification. La limite de comptes par transaction peut être atteinte
+avant le plafond par jambe lorsque les deux jambes portent des hooks.
+
+Lorsqu'un compte de destination ou de remboursement exige des mémos, le programme
+appelle le programme Memo avant le transfert, ce qui explique pourquoi chaque
+instruction qui sort des tokens du séquestre prend un compte `memo_program`.
+
+### Contraintes de configuration du mint
+
+**Scaled UI Amount.** Le modèle `tokenized-security` de
+[Mosaic](https://github.com/solana-foundation/mosaic), la boîte à outils d'émission de la Solana Foundation, ajoute
+toujours Scaled UI Amount ; le programme n'accepte donc pas comme jambe un mint créé
+à partir de ce modèle. Un mint destiné à ce programme peut être créé sans cette
+extension (voir [Token Extensions](/developers/docs/tokens/extensions)) ;
+[DvP par délégation](/developers/docs/tokenization/dvp) règle via une autorité déléguée et
+n'applique pas cette vérification.
+
+**Mints gelés par défaut.** Le séquestre de chaque opération est un associated token
+account détenu par une Program Derived Address nouvelle pour cette opération. Sur un
+mint dont Default Account State est défini sur gelé, le séquestre est créé gelé, et
+un transfert d'alimentation vers celui-ci échoue tant qu'il n'est pas dégelé. Avec
+[Token ACL](/developers/docs/tokenization/token-acl), cela signifie que l'émetteur ou son agent de transfert admet le
+séquestre de l'opération avant l'alimentation : soit en ajoutant à la liste
+d'autorisation l'adresse de l'enregistrement de l'opération (le propriétaire du
+séquestre), de sorte que n'importe qui peut dégeler le séquestre lorsque la
+configuration Token ACL du mint active le dégel sans permission, soit en faisant
+dégeler directement par l'autorité de gel. Un séquestre gelé bloque aussi Settle,
+Reclaim, Cancel, Reject et Recover sur cette jambe : l'autorité de gel, et sur un
+mint avec hook l'autorité du hook, est donc une partie de confiance pendant toute la
+durée de l'opération. Le cas du séquestre gelé est décrit ici et n'est pas couvert
+dans les extraits devnet.
+
+## Limites
+
+- Pas de mise en correspondance, de découverte de prix ni de carnet d'ordres. Les
+  parties s'accordent sur les conditions hors registre et l'une d'elles les
+  enregistre.
+- Pas de compensation, et bilatéral uniquement : un enregistrement correspond à une
+  opération entre deux parties.
+- Pas d'exécution partielle. Settle déplace exactement le montant convenu de chaque
+  jambe et restitue tout excédent à la partie de la jambe.
+- Pas de jambe hors registre. Les deux jambes sont des token accounts sur Solana ; une
+  jambe de cash sur des circuits existants se règle séparément et est rapprochée.
+- Pas de contrôle d'éligibilité, de liste d'autorisation ni de KYC. Ce sont les
+  contrôles propres au mint qui imposent l'éligibilité des détenteurs.
+- Pas de règlement automatique. L'autorité de règlement doit signer.
+- Pas d'événements, et aucuns frais de protocole en dehors des frais de transaction et
+  du rent.
+
+Le programme supprime le risque de principal entre les deux parties : aucune jambe ne
+bouge si l'autre ne bouge pas. Il ne supprime ni le risque de crédit de l'émetteur ni
+le risque de remboursement sur l'un ou l'autre des tokens, ni la possibilité pour
+l'autorité de gel, de pause ou de délégué permanent d'un mint d'agir sur les tokens
+sous séquestre (voir [tokens pris en charge](#supported-tokens)), ni la dépendance à la
+disponibilité de l'autorité de règlement pour signer.
+
+## Vérification avant alimentation et règlement
+
+`CreateDvp` est sans permission : seul le payeur signe, pas les parties ni l'autorité
+de règlement. N'importe qui peut donc créer un enregistrement désignant des parties
+quelconques avec des conditions quelconques. Avant d'alimenter, puis de nouveau avant
+de régler, lisez le compte `SwapDvp` et confirmez que :
+
+1. Le compte est détenu par le programme DvP et fait exactement 458 octets. Un compte
+   qui n'est pas détenu par le programme peut être rempli d'octets qui se décodent
+   comme un véritable enregistrement.
+2. `user_a`, `user_b`, `mint_a`, `mint_b` et `settlement_authority` correspondent à
+   l'opération convenue.
+3. `amount_a`, `amount_b`, `expiry_timestamp` et
+   `earliest_settlement_timestamp` correspondent aux conditions convenues.
+4. Les deux destinations de règlement sont les adresses convenues. Un enregistrement
+   falsifié peut rediriger les fonds.
+
+[Alimenter les jambes](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms) répertorie les lecteurs vérifiés des clients générés
+et montre la vérification en code.
+
+Considérez qu'un échange est réglé lorsque la transaction Settle atteint le niveau
+[`finalized`](/developers/docs/rpc#configuring-state-commitment). Il s'agit d'un niveau
+d'engagement du réseau ; qu'il marque aussi le caractère définitif du règlement à des fins juridiques
+dépend des accords entre les parties et des régimes applicables.
+[Règlement et finalité](/developers/docs/defi/finality) traite des deux.
+
+## Gestion des versions
+
+Le compte `SwapDvp` ne comporte aucun champ de version. Sa structure est fixée à 458 octets
+(`SwapDvp::LEN`), et les lecteurs avec vérification rejettent tout compte de longueur différente.
+L'IDL porte sa propre version, `0.1.0` au 2 octobre 2026.
+
+Le programme est évolutif (upgradeable) sur les deux clusters (voir [ID du programme](#program-id)). Un
+enregistrement d'échange n'existe que jusqu'à son règlement, son annulation ou son rejet ; consultez donc
+le dépôt pour savoir comment une mise à niveau traite les échanges ouverts, et régénérez les clients
+à partir de l'IDL de la version déployée.
+
+## Dépôt et audit
+
+Le code source, l'IDL, les clients générés et les tests se trouvent dans
+[`solana-foundation/dvp`](https://github.com/solana-foundation/dvp) sous licence
+MIT. Le programme est un programme Pinocchio `no_std` ; les clients sont
+générés à partir de l'IDL avec Codama. Les signalements de vulnérabilités passent par le lien d'avis de sécurité
+du dépôt, conformément à son fichier `SECURITY.md`.
+
+Le programme a été audité par
+[Cantina](https://cantina.xyz/portfolio/fe870bb4-d96d-4902-8aec-9dfcfa2d6a79).
+
+## Voir aussi
+
+- [Choisir la jambe espèces](/developers/docs/defi/cash-leg) : quel
+  instrument de trésorerie se règle contre l'actif, et comment il interagit avec les
+  contrôles du mint
+- [Livraison contre paiement (DvP) par délégation](/developers/docs/tokenization/dvp) : le
+  modèle de délégation sans programme
+- [Token ACL](/developers/docs/tokenization/token-acl) : comment un mint à accès restreint interagit avec les
+  comptes de séquestre
+- [Règlement et finalité](/developers/docs/defi/finality) : quand l'échange est
+  réglé

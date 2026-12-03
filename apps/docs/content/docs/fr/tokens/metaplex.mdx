@@ -1,0 +1,441 @@
+---
+title: Métadonnées Metaplex
+sidebarTitle: "Métadonnées Metaplex"
+description:
+  Découvrez comment ajouter des métadonnées aux SPL Tokens avec le Metaplex Token Metadata Program.
+anchorAliases:
+  off-chain-metadata-format: offchain-metadata-format
+---
+
+Les SPL Tokens standard n'incluent pas de métadonnées telles qu'un nom, un symbole ou une image. Le
+[Metaplex Token Metadata Program](https://developers.metaplex.com/token-metadata)
+résout ce problème en créant un compte de métadonnées lié à chaque mint de token.
+
+<Info>
+  Ce guide présente le Metaplex Token Metadata Program, utilisable avec les
+  SPL Tokens standard et Token-2022. Pour utiliser l'extension de métadonnées de Token-2022,
+  consultez le [guide de l'extension Metadata](/developers/docs/tokens/extensions/metadata), qui
+  stocke les métadonnées directement sur le mint account.
+</Info>
+
+## Fonctionnement des métadonnées de token
+
+Le Token Metadata Program crée une Program Derived Address (PDA) pour chaque
+mint de token. Ce compte de métadonnées stocke des informations on-chain, comme le
+nom et le symbole du token, ainsi qu'un URI pointant vers des métadonnées JSON off-chain (images,
+descriptions, etc.).
+
+```text
+┌─────────────────┐       ┌─────────────────────┐
+│   Mint Account  │       │  Metadata Account   │
+│                 │       │  (PDA)              │
+│  - Supply       │◄──────│  - Name             │
+│  - Decimals     │       │  - Symbol           │
+│  - Authority    │       │  - URI              │
+└─────────────────┘       │  - Seller Fee       │
+                          │  - Creators         │
+                          └─────────────────────┘
+```
+
+La PDA des métadonnées est dérivée à partir des seeds : `["metadata", program_id, mint_address]`
+
+## Configuration
+
+Les exemples de cette page utilisent `@solana/kit` et le client Metaplex Token Metadata
+Kit :
+
+```bash Terminal
+npm install @solana/kit @solana-program/token @metaplex-foundation/mpl-token-metadata-kit
+```
+
+`@metaplex-foundation/mpl-token-metadata-kit` 0.0.3 charge
+`@solana-program/token` à l'exécution sans le déclarer comme dépendance ; il faut donc
+l'installer également. Le client Metaplex est par ailleurs construit sur `@solana/kit` 6, et
+npm installe pour lui une seconde copie de Kit. Les types RPC des deux copies ne
+correspondent pas ; l'exemple de mise à jour lit donc le compte de métadonnées avec
+`fetchEncodedAccount` de Kit et le décode avec `decodeMetadata`, au lieu de passer
+`rpc` à `fetchMetadata`. Les exemples appellent aussi
+`assertIsTransactionWithBlockhashLifetime` avant l'envoi, ce dont
+`sendAndConfirmTransactionFactory` a besoin pour la vérification des types.
+
+Les exemples envoient les transactions à un validator local à l'adresse `http://127.0.0.1:8899`.
+Un validator local standard n'inclut pas le programme Token Metadata ; démarrez donc
+un validator qui le charge depuis le mainnet.
+[Surfpool](/developers/docs/intro/installation/surfpool-cli-basics) récupère à la demande depuis le mainnet les
+programmes et comptes utilisés par vos transactions :
+
+```bash Terminal
+surfpool start
+```
+
+Avec le validator de test de la CLI Solana, clonez le programme au démarrage :
+
+```bash Terminal
+solana-test-validator --clone-upgradeable-program metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s --url mainnet-beta
+```
+
+Les exemples signent avec votre keypair par défaut de la CLI Solana
+(`~/.config/solana/id.json`), qui paie les transactions et devient
+l'autorité de mise à jour du token. Si vous n'en avez pas, créez-en un avec
+`solana-keygen new`.
+
+## Créer un token avec des métadonnées
+
+L'instruction `createV1` crée à la fois le mint account et ses métadonnées en une
+seule transaction.
+
+### Typescript
+
+<CodeGroup>
+
+```ts Kit
+import {
+  airdropFactory,
+  appendTransactionMessageInstructions,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  lamports,
+  pipe,
+  sendAndConfirmTransactionFactory,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  signTransactionMessageWithSigners
+} from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import {
+  getCreateV1InstructionAsync,
+  TokenStandard
+} from "@metaplex-foundation/mpl-token-metadata-kit";
+
+// Create connection
+const rpc = createSolanaRpc("http://127.0.0.1:8899");
+const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
+
+// Load the default CLI keypair. It pays for the transaction and becomes the
+// update authority, so the update example below can sign with it.
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+const mint = await generateKeyPairSigner();
+
+// Fund payer (local validator)
+await airdropFactory({ rpc, rpcSubscriptions })({
+  recipientAddress: payer.address,
+  lamports: lamports(1_000_000_000n),
+  commitment: "confirmed"
+});
+
+// Create fungible token with metadata
+const createInstruction = await getCreateV1InstructionAsync({
+  mint,
+  authority: payer,
+  payer,
+  name: "My Token",
+  symbol: "MTK",
+  uri: "https://example.com/token.json",
+  sellerFeeBasisPoints: 0,
+  tokenStandard: TokenStandard.Fungible
+});
+
+// Build and send transaction
+const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(payer, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+  (tx) => appendTransactionMessageInstructions([createInstruction], tx)
+);
+
+const signedTransaction =
+  await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
+
+await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
+  signedTransaction,
+  { commitment: "confirmed" }
+);
+
+console.log("Mint Address:", mint.address);
+```
+
+```ts title="Kit Helper"
+import {
+  airdropFactory,
+  appendTransactionMessageInstructions,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  lamports,
+  pipe,
+  sendAndConfirmTransactionFactory,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  signTransactionMessageWithSigners
+} from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { createFungible } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+// Create connection
+const rpc = createSolanaRpc("http://127.0.0.1:8899");
+const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
+
+// Load the default CLI keypair. It pays for the transaction and becomes the
+// update authority, so the update example below can sign with it.
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+const mint = await generateKeyPairSigner();
+
+// Fund payer (local validator)
+await airdropFactory({ rpc, rpcSubscriptions })({
+  recipientAddress: payer.address,
+  lamports: lamports(1_000_000_000n),
+  commitment: "confirmed"
+});
+
+// Use the createFungible helper for simpler API
+const createInstruction = await createFungible({
+  mint,
+  authority: payer,
+  payer,
+  name: "My Token",
+  symbol: "MTK",
+  uri: "https://example.com/token.json",
+  sellerFeeBasisPoints: 0
+});
+
+// Build and send transaction
+const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(payer, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+  (tx) => appendTransactionMessageInstructions([createInstruction], tx)
+);
+
+const signedTransaction =
+  await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
+
+await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
+  signedTransaction,
+  { commitment: "confirmed" }
+);
+
+console.log("Mint Address:", mint.address);
+```
+
+</CodeGroup>
+
+## Récupérer les métadonnées d'un token
+
+Pour savoir comment récupérer les métadonnées de tokens existants, consultez la
+recette du cookbook [Récupérer les métadonnées d'un token](/developers/cookbook/tokens/fetch-token-metadata).
+
+## Mettre à jour les métadonnées d'un token
+
+L'autorité de mise à jour peut modifier les métadonnées si le compte est modifiable.
+
+```ts Kit
+import {
+  address,
+  appendTransactionMessageInstructions,
+  assertAccountExists,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  createTransactionMessage,
+  fetchEncodedAccount,
+  pipe,
+  sendAndConfirmTransactionFactory,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  signTransactionMessageWithSigners
+} from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import {
+  decodeMetadata,
+  findMetadataPda,
+  getUpdateV1InstructionAsync
+} from "@metaplex-foundation/mpl-token-metadata-kit";
+
+const rpc = createSolanaRpc("http://127.0.0.1:8899");
+const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
+
+// Load the update authority as a KeyPairSigner (here, the default CLI keypair).
+// It must be the wallet that created the token and it must hold some SOL.
+const authority = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+
+// Replace with the address of a mutable token whose update authority is this
+// keypair, for example one you created with the create example above.
+const mintAddress = address("YOUR_MINT_ADDRESS");
+
+// Fetch current metadata to preserve existing values
+const [metadataAddress] = await findMetadataPda({ mint: mintAddress });
+const metadataAccount = await fetchEncodedAccount(rpc, metadataAddress);
+assertAccountExists(metadataAccount);
+const currentMetadata = decodeMetadata(metadataAccount);
+
+// Update metadata (must provide all data fields)
+const updateInstruction = await getUpdateV1InstructionAsync({
+  mint: mintAddress,
+  authority, // Update authority signer
+  payer: authority,
+  data: {
+    name: "Updated Token Name",
+    symbol: "UPD",
+    uri: "https://example.com/updated-token.json",
+    sellerFeeBasisPoints: 100, // 1%
+    creators:
+      currentMetadata.data.creators.__option === "Some"
+        ? currentMetadata.data.creators.value
+        : null
+  }
+});
+
+// Build and send transaction
+const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(authority, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+  (tx) => appendTransactionMessageInstructions([updateInstruction], tx)
+);
+
+const signedTransaction =
+  await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
+
+await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
+  signedTransaction,
+  { commitment: "confirmed" }
+);
+
+console.log("Metadata updated successfully");
+```
+
+## Standards de token
+
+Le Token Metadata Program prend en charge différents standards de token :
+
+| Standard                         | Description                                | Cas d'usage            |
+| -------------------------------- | ------------------------------------------ | ------------------- |
+| `Fungible`                       | Token fongible standard avec métadonnées      | Monnaies, points  |
+| `FungibleAsset`                  | Token fongible représentant un actif unique | Objets semi-fongibles |
+| `NonFungible`                    | NFT avec Master Edition                    | Œuvre d'art en exemplaire unique (1/1)         |
+| `ProgrammableNonFungible`        | NFT avec redevances appliquées                | Redevances des créateurs   |
+| `NonFungibleEdition`             | Copie imprimée d'un NFT                     | Éditions limitées    |
+| `ProgrammableNonFungibleEdition` | Copie imprimée avec redevances appliquées       | Éditions limitées    |
+
+```ts
+import { TokenStandard } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+// For fungible tokens
+tokenStandard: TokenStandard.Fungible;
+
+// For NFTs
+tokenStandard: TokenStandard.NonFungible;
+
+// For programmable NFTs (enforced royalties)
+tokenStandard: TokenStandard.ProgrammableNonFungible;
+```
+
+## Format des métadonnées off-chain
+
+Le champ `uri` pointe vers un fichier JSON contenant des métadonnées étendues. Le format
+standard suit le
+[Metaplex Token Metadata Standard](https://developers.metaplex.com/token-metadata/token-standard) :
+
+```json token-metadata.json
+{
+  "name": "My Token",
+  "symbol": "MTK",
+  "description": "A description of the token",
+  "image": "https://example.com/token-image.png",
+  "external_url": "https://example.com",
+  "attributes": [
+    {
+      "trait_type": "Category",
+      "value": "Utility"
+    }
+  ],
+  "properties": {
+    "files": [
+      {
+        "uri": "https://example.com/token-image.png",
+        "type": "image/png"
+      }
+    ]
+  }
+}
+```
+
+<Danger>
+  Stockez votre JSON de métadonnées sur une solution de stockage fiable et permanente, comme
+  Arweave, IPFS ou un CDN dédié. Si l'URI devient inaccessible, les wallets
+  et les explorers ne pourront pas afficher les métadonnées de votre token.
+</Danger>
+
+## Structure du compte de métadonnées
+
+Le compte de métadonnées on-chain stocke une struct `Metadata`, avec le nom,
+le symbole, l'URI, les redevances et les créateurs imbriqués dans une struct `Data`
+([source](https://github.com/metaplex-foundation/mpl-token-metadata/blob/0236c068fca3e3a8fb7d9e8057da58ba010af05d/programs/token-metadata/program/src/state/metadata.rs#L68-L95)) :
+
+```rust
+pub struct Metadata {
+    pub key: Key,                                        // Account type identifier
+    pub update_authority: Pubkey,                        // Can update metadata
+    pub mint: Pubkey,                                    // Associated mint
+    pub data: Data,                                      // Name, symbol, URI, royalties, creators
+    pub primary_sale_happened: bool,                     // Primary sale flag
+    pub is_mutable: bool,                                // Can metadata be updated
+    pub edition_nonce: Option<u8>,                       // Edition nonce
+    pub token_standard: Option<TokenStandard>,           // Token type
+    pub collection: Option<Collection>,                  // Collection info
+    pub uses: Option<Uses>,                              // Use tracking
+    pub collection_details: Option<CollectionDetails>,   // Collection size (collection NFTs)
+    pub programmable_config: Option<ProgrammableConfig>, // Rule set (programmable NFTs)
+}
+
+pub struct Data {
+    pub name: String,                   // Token name (max 32 chars)
+    pub symbol: String,                 // Token symbol (max 10 chars)
+    pub uri: String,                    // URI to offchain JSON (max 200 chars)
+    pub seller_fee_basis_points: u16,   // Royalty % (100 = 1%)
+    pub creators: Option<Vec<Creator>>, // Creator list with shares
+}
+```
+
+## Bonnes pratiques
+
+1. **Définissez la mutabilité appropriée** : utilisez `isMutable: false` pour les tokens qui ne doivent
+   jamais changer
+2. **Utilisez un hébergement d'URI fiable** : les métadonnées off-chain doivent être sur un
+   stockage permanent
+3. **Vérifiez les créateurs** : les adresses des créateurs doivent être vérifiées pour confirmer
+   l'authenticité
+4. **Pensez aux redevances** : définissez `sellerFeeBasisPoints` pour les redevances
+   sur les reventes (les marketplaces peuvent ou non les appliquer)

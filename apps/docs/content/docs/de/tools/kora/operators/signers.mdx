@@ -1,0 +1,583 @@
+---
+title: Signer
+description: Kora-Signer einrichten und verwalten
+---
+
+_Zuletzt aktualisiert: 2025-08-22_
+
+## Was ist ein Signer?
+
+Ein **Signer** ist das kryptografische keypair, mit dem Ihr Kora-Node
+Solana-Transaktionen als Fee Payer signiert. Wenn Nutzer Transaktionen an Ihren Kora-Node
+senden, validiert dieser sie und signiert sie mit dem privaten Schlüssel Ihres Signers mit,
+um die SOL-Transaktions-Fee zu decken.
+
+**Hinweis**: Standardmäßig wird die Fee für Token-Zahlungen an die Adresse des Signers gesendet.
+Sie können jedoch in Ihrer `kora.toml` eine separate `payment_address` konfigurieren, um
+Zahlungen an einer anderen Adresse zu empfangen und Ihren Signer davon getrennt zu halten. Details finden Sie im
+[Konfigurationsleitfaden](/developers/docs/tools/kora/operators/configuration).
+
+Ihr Signer-keypair hat direkten Zugriff auf Ihre SOL-Guthaben, die zur Zahlung der
+Transaktions-Fee verwendet werden. Bei einer Kompromittierung könnte ein Angreifer:
+
+- Ihr SOL-Guthaben abziehen
+- nicht autorisierte Transaktionen signieren
+- Ihren Paymaster-Dienst stören
+
+## Signer-Konfiguration
+
+Die Kora RPC CLI erfordert, dass über das Flag
+`--signers-config` eine `signers.toml` angegeben wird. Mit der Datei `signers.toml` konfigurieren Sie
+die Signer und die Signer-Konfiguration für Ihren Node. Die `signers.toml` besteht aus zwei
+Abschnitten:
+
+1. `[signer_pool]` - Konfiguration für den Signer-Pool
+2. `[[signers]]` - Konfiguration für jeden Signer (mindestens ein Signer ist
+   erforderlich, es sei denn, Sie verwenden das Flag `--no-load-signer`, das nur eingeschränkte
+   Funktionalität bietet)
+
+### `[signer_pool]`
+
+Die Konfiguration des Signer-Pools legt Attribute fest, die für den gesamten Signer-Pool
+gelten:
+
+- `strategy` - Die Auswahlstrategie für die Wahl der Signer. Verfügbare Strategien
+  sind:
+  - `round_robin` (Standard) - Die Signer werden der Reihe nach durchlaufen.
+  - `random` - Die Signer werden zufällig ausgewählt.
+  - `weighted` - Die Signer werden nach Gewichtung ausgewählt.
+
+### `[[signers]]`
+
+Jeder Signer wird konfiguriert mit:
+
+- einem `name`: einem menschenlesbaren Bezeichner für den Signer, der innerhalb
+  des Signer-Pools eindeutig sein muss
+- einem optionalen `weight`: einer Zahl, die die Gewichtung des Signers festlegt, wenn
+  `strategy` auf `weighted` gesetzt ist
+- einem `type` und typspezifischer Konfiguration (siehe [Signer-Typen](#signer-types))
+
+Ein Signer ist erforderlich, es sei denn, Sie verwenden das Flag `--no-load-signer`, das nur
+eingeschränkte Funktionalität bietet. Für Produktivumgebungen wird empfohlen, mehrere Signer zu
+konfigurieren, um Zuverlässigkeit und Performance zu verbessern.
+
+### Beispiel
+
+Hier ist ein Beispiel für eine `signers.toml`-Datei, die einen Round-Robin-Signer-Pool mit
+drei Signern definiert (_Hinweis: Die verschiedenen Signer-Typen und -Konfigurationen behandeln wir im
+nächsten Abschnitt_):
+
+```toml
+[signer_pool]
+# Selection strategy: round_robin, random, weighted
+strategy = "round_robin"
+
+# Primary memory signer
+[[signers]]
+name = "signer_1"
+type = "memory"
+private_key_env = "SIGNER_1_PRIVATE_KEY"
+# weight = 1 # Not required if strategy is not weighted
+
+# Backup memory signer
+[[signers]]
+name = "signer_2"
+type = "memory"
+private_key_env = "SIGNER_2_PRIVATE_KEY"
+# weight = 1 # Not required if strategy is not weighted
+
+# Turnkey signer for high-value operations
+[[signers]]
+name = "signer_3_turnkey"
+type = "turnkey"
+api_public_key_env = "TURNKEY_API_PUBLIC_KEY"
+api_private_key_env = "TURNKEY_API_PRIVATE_KEY"
+organization_id_env = "TURNKEY_ORG_ID"
+private_key_id_env = "TURNKEY_PRIVATE_KEY_ID"
+public_key_env = "TURNKEY_PUBLIC_KEY"
+# weight = 2  # Higher weight = selected more often
+```
+
+### Umgebungsvariablen
+
+Legen Sie Umgebungsvariablen für alle konfigurierten Signer fest:
+
+```bash
+# Memory signers
+SIGNER_1_PRIVATE_KEY="your_base58_private_key_1"
+SIGNER_2_PRIVATE_KEY="your_base58_private_key_2"
+
+# Turnkey signer
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+TURNKEY_ORG_ID="your_turnkey_organization_id"
+TURNKEY_PRIVATE_KEY_ID="your_turnkey_private_key_id"
+TURNKEY_PUBLIC_KEY="your_turnkey_public_key"
+```
+
+### Kora mit Signer-Konfiguration starten
+
+```bash
+kora --config path/to/kora.toml rpc start --signers-config path/to/signers.toml
+```
+
+## Signer-Typen
+
+Kora unterstützt vier Haupt-Signer-Typen mit unterschiedlichen Sicherheits- und
+Betriebseigenschaften (sowie eine No-Signer-Option für eingeschränkte Tests):
+
+- [Privater Schlüssel](#private-key-signer) - einfach, selbst verwaltet
+- [Turnkey](#turnkey-signer) - Dienst für Schlüsselverwaltung
+- [Privy](#privy-signer) - Dienst für Schlüsselverwaltung
+- [Vault](#vault-signer) - HashiCorp-Vault-Integration
+- [No Signer](#no-signer) - kein Signer (für eingeschränkte Tests)
+
+## Private-Key-Signer
+
+Der einfachste Ansatz: Speichern Sie Ihren privaten Schlüssel direkt in Umgebungsvariablen
+oder übergeben Sie ihn über CLI-Flags. Kora akzeptiert private Schlüssel in drei Formaten:
+
+### 1. Base58-Format (Standard)
+
+Standardmäßiger Solana-Base58-codierter privater Schlüssel:
+
+```bash
+KORA_PRIVATE_KEY="5KKsLVU6TcbVDK4BS6K1DGDxnh4Q9xjYJ8XaDCG5t8ht..."
+```
+
+### 2. U8Array-Format
+
+Array aus 64 Bytes im JSON-Format:
+
+```bash
+KORA_PRIVATE_KEY="[174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56, 222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15, 185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121, 35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135]"
+```
+
+### 3. JSON-Dateipfad
+
+Pfad zu einer JSON-Datei, die das keypair enthält:
+
+```bash
+KORA_PRIVATE_KEY="/path/to/keypair.json"
+```
+
+Dabei enthält `keypair.json`:
+
+```json
+[
+  174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56,
+  222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15,
+  185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121,
+  35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135
+]
+```
+
+### Neues Keypair generieren
+
+Mit der Solana CLI können Sie ein neues keypair für Ihren Kora-Node erstellen:
+
+```bash
+# Generate new keypair file
+solana-keygen new --outfile ~/.config/solana/kora-keypair.json
+
+# Get the public key
+solana-keygen pubkey ~/.config/solana/kora-keypair.json
+
+# Fund with SOL for transaction fees
+solana transfer --from <your-funding-wallet> --allow-unfunded-recipient <kora-public-key> 0.1
+```
+
+Für ein neues keypair existieren onchain noch keine Konten, daher benötigt `solana transfer`
+die Option `--allow-unfunded-recipient`, um SOL dorthin zu senden.
+
+### Signer.toml-Konfiguration
+
+Erforderliche Variablen:
+
+- `name` - Der Name des Signers
+- `type` - Der Typ des Signers (muss `memory` sein)
+- `private_key_env` - Die Umgebungsvariable, die den privaten Schlüssel enthält
+
+```toml
+[[signers]]
+name = "my_memory_signer"
+type = "memory"
+private_key_env = "KORA_PRIVATE_KEY" # (or your environment variable name)
+```
+
+## Turnkey-Signer
+
+[Turnkey](https://www.turnkey.com/) bietet Schlüsselverwaltung auf Enterprise-Niveau
+mit Hardware-Sicherheitsmodulen (HSMs) und Richtlinienkontrollen.
+
+### Voraussetzungen
+
+Um den Turnkey-Signer zu verwenden, benötigen Sie **Turnkey-Konten**. Registrieren Sie sich unter
+[turnkey.com](https://www.turnkey.com/)
+
+### Einrichtung
+
+Für den Turnkey-Signer benötigen Sie fünf Schlüssel bzw. IDs:
+
+- Turnkey-Organisations-ID
+- Öffentlicher Turnkey-API-Schlüssel
+- Privater Turnkey-API-Schlüssel
+- ID des privaten Turnkey-Schlüssels
+- Öffentlicher Turnkey-Schlüssel
+
+Rufen wir sie von Turnkey ab:
+
+#### 1. Turnkey-Organisation
+
+Klicken Sie oben rechts im Turnkey-Dashboard auf das Benutzermenü und kopieren Sie
+die Organisations-ID:
+
+<Frame caption="Turnkey-Organisations-ID">
+  ![Turnkey-Organisations-ID](/docs-assets/assets/docs/tools/kora/signers/turnkey-org.jpg)
+</Frame>
+
+Speichern Sie die Organisations-ID in einer Umgebungsvariablen:
+
+```bash
+TURNKEY_ORG_ID="your_organization_id"
+```
+
+#### 2. Turnkey-API-Schlüssel
+
+- Klicken Sie oben rechts im Turnkey-Dashboard auf das Benutzermenü und anschließend auf
+  "Account Settings".
+- Klicken Sie unter "API Keys" auf "+ Create API Key".
+- Wählen Sie "Generate API keys in-browser"
+- Geben Sie einen Namen für den API-Schlüssel ein und klicken Sie auf "Continue"
+- Speichern Sie den öffentlichen und den privaten Schlüssel und klicken Sie auf "Approve"
+
+<Frame caption="Turnkey-API-Schlüssel">
+  ![Turnkey-API-Schlüssel](/docs-assets/assets/docs/tools/kora/signers/turnkey-api.jpg)
+</Frame>
+
+Speichern Sie den öffentlichen und den privaten API-Schlüssel in Umgebungsvariablen:
+
+```bash
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+```
+
+#### 3. Turnkey-Wallet-Schlüssel
+
+Navigieren Sie im Hauptmenü zu
+["Wallets"](https://app.turnkey.com/dashboard/wallets) und klicken Sie auf "Create Private
+Key".
+
+Wir erstellen einen neuen ED25519-Private-Key mit dem Asset-Adresstyp "Solana":
+
+<Frame caption="Turnkey-Wallets">
+  ![Turnkey-Wallets](/docs-assets/assets/docs/tools/kora/signers/turnkey-pk.jpg)
+</Frame>
+
+Klicken Sie auf "Continue" und dann auf "Approve".
+
+Auf Ihrer Wallet-Seite sollte nun Ihr neuer privater Schlüssel angezeigt werden. Klicken Sie darauf, um
+die Details anzuzeigen. Kopieren Sie die "Private key ID" und die Wallet-"Address".
+Speichern Sie beide in Umgebungsvariablen:
+
+```bash
+TURNKEY_PRIVATE_KEY_ID="your_private_key_id" #7936...
+TURNKEY_PUBLIC_KEY="your_solana_address" # 4gBe...
+```
+
+<Frame caption="Turnkey-Wallet-Details">
+  ![Turnkey-Wallet-Details](/docs-assets/assets/docs/tools/kora/signers/turnkey-pk2.jpg)
+</Frame>
+
+Sie müssen die Wallet mit SOL aufladen, um die Transaktions-Fee zu bezahlen.
+
+### Umgebungsvariablen konfigurieren
+
+Sie sollten nun die folgenden Umgebungsvariablen haben:
+
+```bash
+# .env file
+TURNKEY_ORG_ID="your_organization_id"
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+TURNKEY_PRIVATE_KEY_ID="your_private_key_id"
+TURNKEY_PUBLIC_KEY="your_solana_public_key"
+```
+
+Eine vollständige `.env.example`-Datei finden Sie im [Kora-Repository](https://github.com/solana-foundation/kora).
+
+Support zu Turnkey finden Sie in der
+[Turnkey-Dokumentation](https://docs.turnkey.com/embedded-wallets/overview).
+
+### Signer.toml-Konfiguration
+
+Erforderliche Variablen:
+
+- `name` - Der Name des Signers
+- `type` - Der Typ des Signers (muss `turnkey` sein)
+- `api_public_key_env` - Die Umgebungsvariable, die den öffentlichen Turnkey-API-Schlüssel
+  enthält
+- `api_private_key_env` - Die Umgebungsvariable, die den privaten Turnkey-API-Schlüssel
+  enthält
+- `organization_id_env` - Die Umgebungsvariable, die die Turnkey-Organisations-ID
+  enthält
+- `private_key_id_env` - Die Umgebungsvariable, die die ID des privaten Turnkey-Schlüssels
+  enthält
+- `public_key_env` - Die Umgebungsvariable, die den öffentlichen Turnkey-Schlüssel enthält
+
+```toml
+[[signers]]
+name = "my_turnkey_signer"
+type = "turnkey"
+api_public_key_env = "TURNKEY_API_PUBLIC_KEY"
+api_private_key_env = "TURNKEY_API_PRIVATE_KEY"
+organization_id_env = "TURNKEY_ORG_ID"
+private_key_id_env = "TURNKEY_PRIVATE_KEY_ID"
+public_key_env = "TURNKEY_PUBLIC_KEY"
+```
+
+## Privy-Signer
+
+[Privy](https://www.privy.io/) bietet eine Infrastruktur für eingebettete Wallets mit sicherer
+Schlüsselverwaltung für Web3-Anwendungen.
+
+### Voraussetzungen
+
+Um den Privy-Signer zu verwenden, benötigen Sie **Privy-Konten**. Registrieren Sie sich unter
+[privy.io](https://www.privy.io/)
+
+### Einrichtung
+
+Für den Privy-Signer benötigen Sie drei Schlüssel bzw. IDs:
+
+- Privy-App-ID
+- Privy-App-Secret
+- Privy-Wallet-ID
+
+Rufen wir sie von Privy ab:
+
+#### 1. Privy-App-ID
+
+Wählen Sie in Ihrem Dashboard die Anwendung aus, die Sie für Kora verwenden möchten (oder klicken Sie auf
+"+ New app", falls Sie noch keine haben).
+
+Wählen Sie "Retrieve API Keys" und klicken Sie auf "+ New Secret":
+
+<Frame caption="Privy-Wallets">
+  ![Privy-Wallets](/docs-assets/assets/docs/tools/kora/signers/privy-app.jpg)
+</Frame>
+
+Kopieren Sie Ihre "App ID" und Ihr "App Secret" und speichern Sie sie in Umgebungsvariablen:
+
+```bash
+PRIVY_APP_ID="your_privy_app_id"
+PRIVY_APP_SECRET="your_privy_app_secret"
+```
+
+#### 2. Privy-Wallet
+
+Als Nächstes müssen wir eine neue Wallet für Kora erstellen. Klicken Sie in der Seitenleiste Ihres Dashboards
+unter "Wallet Infrastructure" auf "Wallets" und wählen Sie "New Wallet".
+
+Wählen Sie "Solana" als Blockchain und klicken Sie auf "Save".
+
+Klicken Sie auf die Wallet, um die Details anzuzeigen:
+
+<Frame caption="Privy-Wallets">
+  ![Privy-Wallets](/docs-assets/assets/docs/tools/kora/signers/privy-wallet.jpg)
+</Frame>
+
+Kopieren Sie die "Wallet ID" und speichern Sie sie in einer Umgebungsvariablen:
+
+```bash
+PRIVY_WALLET_ID="your_privy_wallet_id"
+```
+
+Sie müssen die Wallet mit SOL aufladen, um die Transaktions-Fee zu bezahlen.
+
+### Umgebungsvariablen konfigurieren
+
+Sie sollten nun die folgenden Umgebungsvariablen haben:
+
+```bash
+# .env file
+PRIVY_APP_ID="your_privy_app_id"
+PRIVY_APP_SECRET="your_privy_app_secret"
+PRIVY_WALLET_ID="your_wallet_id"
+```
+
+Eine vollständige `.env.example`-Datei finden Sie im [Kora-Repository](https://github.com/solana-foundation/kora).
+
+Support zu Privy finden Sie in der
+[Privy-Dokumentation](https://docs.privy.io/wallets/overview).
+
+### Signer.toml-Konfiguration
+
+Erforderliche Variablen:
+
+- `name` - Der Name des Signers
+- `type` - Der Typ des Signers (muss `privy` sein)
+- `app_id_env` - Die Umgebungsvariable, die die Privy-App-ID enthält
+- `app_secret_env` - Die Umgebungsvariable, die das Privy-App-Secret enthält
+- `wallet_id_env` - Die Umgebungsvariable, die die Privy-Wallet-ID enthält
+
+```toml
+[[signers]]
+name = "my_privy_signer"
+type = "privy"
+app_id_env = "PRIVY_APP_ID"
+app_secret_env = "PRIVY_APP_SECRET"
+wallet_id_env = "PRIVY_WALLET_ID"
+```
+
+## Vault-Signer
+
+[HashiCorp Vault](https://developer.hashicorp.com/vault) kann den Signierschlüssel in seiner
+[Transit-Secrets-Engine](https://developer.hashicorp.com/vault/docs/secrets/transit) speichern.
+Kora sendet jede Transaktion an den Endpunkt `transit/sign/<key name>` von Vault und
+sieht den privaten Schlüssel dabei nie.
+
+### Voraussetzungen
+
+- Ein Vault-Server mit aktivierter Transit-Secrets-Engine unter `transit/`
+- Ein Vault-Token, das mit Transit-Schlüsseln signieren kann
+
+### Einrichtung
+
+Erstellen Sie einen `ed25519`-Transit-Schlüssel für Kora und lesen Sie dessen öffentlichen Schlüssel aus:
+
+```bash
+vault secrets enable transit
+vault write -f transit/keys/kora-signer type=ed25519
+
+# The public key is under data.keys."1".public_key, base64-encoded
+vault read -format=json transit/keys/kora-signer
+```
+
+Kora benötigt die Solana-Adresse des Schlüssels, also denselben öffentlichen Schlüssel in Base58.
+Konvertieren Sie ihn in einem Projekt, in dem `@solana/kit` installiert ist:
+
+```bash
+node -e 'import("@solana/kit").then(({ getBase58Decoder }) => console.log(getBase58Decoder().decode(Buffer.from(process.argv[1], "base64"))))' <base64-public-key>
+```
+
+Sie müssen diese Adresse mit SOL aufladen, um die Transaktions-Fee zu bezahlen.
+
+### Umgebungsvariablen konfigurieren
+
+```bash
+# .env file
+VAULT_ADDR="https://vault.example.com:8200"
+VAULT_TOKEN="your_vault_token"
+VAULT_KEY_NAME="kora-signer"         # Transit key name
+VAULT_PUBKEY="your_solana_address"   # base58 public key of the Transit key
+```
+
+### Signer.toml-Konfiguration
+
+Erforderliche Variablen:
+
+- `name` - Der Name des Signers
+- `type` - Der Typ des Signers (muss `vault` sein)
+- `vault_addr_env` - Die Umgebungsvariable, die die Vault-Adresse enthält
+- `vault_token_env` - Die Umgebungsvariable, die das Vault-Token enthält
+- `key_name_env` - Die Umgebungsvariable, die den Namen des Transit-Schlüssels enthält
+- `pubkey_env` - Die Umgebungsvariable, die den öffentlichen Base58-Schlüssel des
+  Signers enthält
+
+```toml
+[[signers]]
+name = "my_vault_signer"
+type = "vault"
+vault_addr_env = "VAULT_ADDR"
+vault_token_env = "VAULT_TOKEN"
+key_name_env = "VAULT_KEY_NAME"
+pubkey_env = "VAULT_PUBKEY"
+```
+
+Die `signers.example.toml` des Repositorys in `v2.0.5` verwendet für Vault `addr_env` und
+`token_env`; Kora 2.0.5 lehnt diese Namen ab. Verwenden Sie wie oben gezeigt `vault_addr_env` und
+`vault_token_env`.
+
+## No Signer
+
+Ist kein Signer konfiguriert, gibt Kora einen Fehler aus. Wenn Sie Kora ohne Signer
+ausführen möchten, starten Sie es mit dem Flag `--no-load-signer`:
+
+```bash
+kora --config path/to/kora.toml rpc start --no-load-signer
+```
+
+Beachten Sie, dass Ihr Node dadurch nur Anfragen verarbeiten kann, die keinen
+Signer erfordern. Methoden, die einen Signer benötigen (z. B. `getConfig`), geben
+`Signer pool not initialized` zurück.
+
+## Fehlerbehebung
+
+### Kurzübersicht
+
+| Fehlermeldung                                                     | Signer-Typ  | Schnelle Lösung                                                 |
+| ----------------------------------------------------------------- | ------------ | --------------------------------------------------------- |
+| "At least one signer must be configured"                          | Alle          | Die Signer-Datei enthält `signers = []`; fügen Sie mindestens einen Signer hinzu |
+| "Failed to read config file"                                      | Alle          | Dateipfad und Inhalt prüfen                              |
+| "Failed to parse signers config TOML"                             | Alle          | Dateiformat und Signer-Inhalte prüfen                     |
+| "Duplicate signer name"                                           | Alle          | Sicherstellen, dass jeder Signer in der Konfiguration einen eindeutigen Namen hat |
+| "Invalid base58 string"                                           | Privater Schlüssel  | Schlüsselformat prüfen, keine zusätzlichen Leerzeichen                         |
+| "Invalid private key length"                                      | Privater Schlüssel  | Vollständigen 64-Byte-Solana-Schlüssel verwenden                           |
+| "Environment variable 'KORA_PRIVATE_KEY' required for signer 'main' is not set" (Namen variieren) | Privater Schlüssel, Turnkey, Privy, Vault | Die im Feld `*_env` des Signers genannte Umgebungsvariable setzen |
+| "Failed to create Vault client"                                   | Vault        | Vault-Zugangsdaten überprüfen                                  |
+| "Failed to sign with \[service\]"                                 | Alle          | Dienststatus, Zugangsdaten und Ratenlimits prüfen          |
+| "Signer pool not initialized"                                     | Multi-Signer | Pfad und Format der `signers.toml` prüfen                      |
+| "Cannot create empty signer pool"                                 | Multi-Signer | Mindestens einen Signer zur Konfiguration hinzufügen                         |
+| "Signer with pubkey ... not found"                                | Multi-Signer | Prüfen, ob der Signer-Hinweis zu den konfigurierten Signern passt              |
+| "Signers configuration is required unless using --no-load-signer" | Alle          | Eine Signer-Konfigurationsdatei hinzufügen                          |
+
+### Allgemeine Tipps zum Debugging
+
+#### Ausführliches Logging aktivieren
+
+Fügen Sie detailliertes Logging hinzu, um Probleme zu diagnostizieren:
+
+```bash
+RUST_LOG=debug kora --config kora.toml rpc start --signers-config signers.toml
+```
+
+## Sicherheit & Best Practices
+
+### Allgemeine Sicherheit
+
+- Verwenden Sie dedizierte keypairs für Kora (keine privaten Wallets wiederverwenden)
+- Laden Sie nur so viel SOL auf, wie Sie bereit sind, für die Fee auszugeben
+- Halten Sie ein minimales Betriebsguthaben mit automatisiertem Monitoring und Aufladungen
+- Implementieren Sie Monitoring und Alerting für ungewöhnliche Aktivitäten
+- Alle privaten Schlüssel und API-Schlüssel sollten in Umgebungsvariablen oder
+  Systemen für Secrets-Management (Railway Secrets, AWS Secrets Manager usw.) gespeichert werden
+
+## Einen Signer festlegen (clientseitig)
+
+Clients können einen bevorzugten Signer angeben, um Konsistenz über zusammengehörige
+Vorgänge hinweg sicherzustellen:
+
+```typescript
+// Fetch the signer and payment address by calling getPayerSigner
+const { signer_address, payment_address } = await client.getPayerSigner();
+console.log(signer_address, payment_address);
+
+// Estimate with specific signer
+const estimate = await client.estimateTransactionFee({
+  transaction: tx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+  signer_key: signer_address, // Public key of preferred signer (one of the signers in the signer pool)
+});
+
+// Sign with same signer
+const signed = await client.signTransaction({
+  transaction: tx,
+  signer_key: signer_address, // Same signer for consistency
+});
+```
+
+Ohne Signer-Schlüssel bestimmt die konfigurierte Strategie die Auswahl des Signers. Es ist
+wichtig zu beachten, dass die Schlüssel über alle Aufrufe hinweg konsistent sein müssen, die zur selben
+Transaktion gehören (z. B. müssen Sie, wenn Sie eine Transaktion mit einem bestimmten Signer-Schlüssel erzeugen,
+den gleichen Signer-Schlüssel für alle zugehörigen Aufrufe verwenden).

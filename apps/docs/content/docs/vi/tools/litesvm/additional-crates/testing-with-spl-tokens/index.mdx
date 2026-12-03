@@ -1,0 +1,212 @@
+---
+title: Bắt đầu nhanh
+description:
+  Tìm hiểu cách sử dụng crate litesvm-token để kiểm thử với SPL token
+---
+
+[Xem `litesvm-token` trên crates.io](https://crates.io/crates/litesvm-token)
+
+## Cài đặt
+
+Hãy đảm bảo bạn đã có đầy đủ các dependency cần thiết:
+
+```bash
+cargo add --dev litesvm litesvm-token solana-sdk@4 spl-token spl-associated-token-account
+cargo add --dev solana-system-interface --features bincode
+```
+
+## Kiến thức cơ bản về SPL Token
+
+Trong Solana, việc tạo một token account là quy trình gồm hai bước.
+
+<Steps>
+<Step title="Tạo một Mint Account">
+- Không có số dư token 
+- Lưu giữ toàn bộ thông tin chung của token, như tổng cung, số thập phân (decimals), authority, v.v.
+- Mỗi token có một Mint Account
+- Owner là Token Program (Tokenkeg hoặc Token-2022)
+</Step>
+
+<Step title="Tạo một Token Account">
+- Lưu trữ số dư của một SPL token cụ thể 
+- Giữ Mint Account để xác định SPL token nào nằm trong account này 
+- Có thể có nhiều token account cho một Mint Account 
+- Owner là người có quyền kiểm soát các token bên trong account này 
+</Step>
+</Steps>
+
+## Các loại Token Account
+
+### Token Account thông thường
+
+Một token account lưu trữ số dư của bạn cho một SPL token cụ thể:
+
+```rust
+// Can create token accounts at ANY address
+let token_account = Keypair::new();  // Random address
+let create_ix = system_instruction::create_account(
+    &payer.pubkey(),
+    &token_account.pubkey(),  // Any address you want
+    rent,
+    165,  // Token account size
+    &spl_token::id(),
+);
+let init_ix = spl_token::instruction::initialize_account(
+    &spl_token::id(),
+    &token_account.pubkey(),
+    &mint,
+    &owner.pubkey(),
+)?;
+```
+
+<Columns cols={2}>
+  <Card title="Ưu điểm" icon="check">
+    - Có thể tạo nhiều account cho cùng một mint/owner
+    - Linh hoạt - có thể dùng bất kỳ địa chỉ nào
+  </Card>
+
+  <Card title="Nhược điểm" icon="x">
+    - Không mang tính xác định - cần theo dõi địa chỉ thủ công
+    - Người nhận phải cho bạn biết account nào để gửi đến
+    - Gây nhầm lẫn khi có nhiều account
+  </Card>
+</Columns>
+
+<Info>
+  **Khi nào nên dùng:** Account tạm thời/escrow, account thuộc sở hữu của chương trình với logic
+  tùy chỉnh, khi bạn cần nhiều account cho cùng một token, các chiến lược DeFi
+  nâng cao.
+</Info>
+
+### Associated Token Account (ATA)
+
+ATA là một token account tại một địa chỉ PDA mang tính xác định:
+
+```rust
+// ATA address is ALWAYS the same for owner + mint
+let ata = get_associated_token_address(&owner.pubkey(), &mint);
+// Address derived from: [owner_pubkey, token_program_id, mint]
+```
+
+Cách địa chỉ ATA được dẫn xuất:
+
+```rust
+// The ATA address is a PDA of the Associated Token Program;
+// the account itself is owned by the Token Program
+let (ata, bump) = Pubkey::find_program_address(
+    &[
+        owner.as_ref(),
+        spl_token::id().as_ref(),
+        mint.as_ref(),
+    ],
+    &spl_associated_token_account::id(),  // ATA program
+);
+```
+
+<Columns cols={2}>
+  <Card title="Ưu điểm" icon="check">
+    - Mỗi cặp owner/mint chỉ có một account chuẩn
+    - Mang tính xác định - ai cũng có thể tính ra địa chỉ
+    - Đơn giản hóa thanh toán - chỉ cần địa chỉ ví + mint
+    - Quy ước tiêu chuẩn trên mọi ứng dụng Solana
+  </Card>
+
+  <Card title="Nhược điểm" icon="x">
+    - Chỉ có thể có MỘT ATA cho mỗi cặp owner/mint (theo thiết kế)
+  </Card>
+</Columns>
+
+<Info>
+  **Được khuyến nghị cho hầu hết trường hợp:** Ứng dụng ví, giao thức DeFi, nắm giữ
+  NFT, hệ thống thanh toán và mọi giao dịch chuyển token dành cho người dùng cuối.
+</Info>
+
+## Ví dụ nhanh
+
+Dưới đây là một ví dụ hoàn chỉnh về việc tạo token mint và mint token:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_token::{
+    get_spl_account,
+    spl_token::{native_mint::DECIMALS, state::Account as TokenAccount},
+    CreateAccount, CreateMint, MintTo, Transfer,
+};
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL,
+    signature::{Keypair, Signer},
+};
+
+#[test]
+fn test_create_and_mint_tokens() {
+    let mut svm = LiteSVM::new();
+
+    // Create payer account and fund it
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL).unwrap();
+
+    // Create a new SPL token mint with the payer as the mint authority
+    let mint = CreateMint::new(&mut svm, &payer)
+        .authority(&payer.pubkey())
+        .decimals(DECIMALS)
+        .send()
+        .unwrap();
+
+    // Create a token account for the payer
+    let token_account = CreateAccount::new(&mut svm, &payer, &mint)
+        .owner(&payer.pubkey())
+        .send()
+        .unwrap();
+
+    // Mint tokens into the payer's token account
+    MintTo::new(&mut svm, &payer, &mint, &token_account, 1000)
+        .owner(&payer)
+        .send()
+        .unwrap();
+
+    // Verify balance
+    let token_account: TokenAccount = get_spl_account(&svm, &token_account).unwrap();
+    let account_balance = token_account.amount;
+    assert_eq!(account_balance, 1000)
+}
+```
+
+## Các khái niệm chính
+
+### Số thập phân của token
+
+Hầu hết các token sử dụng số thập phân để biểu diễn các lượng phân số:
+
+```rust
+// SOL has 9 decimals
+let one_sol = 10_u64.pow(9);  // 1_000_000_000 lamports
+
+// USDC has 6 decimals
+let one_usdc = 10_u64.pow(6); // 1_000_000 micro-USDC
+
+// Always account for decimals in calculations
+let amount_tokens = 100;
+let amount_raw = amount_tokens * 10_u64.pow(decimals as u32);
+```
+
+### Mối quan hệ giữa các account
+
+Việc hiểu rõ mối quan hệ giữa các account là rất quan trọng:
+
+- **Mint Account**: Định nghĩa token (nguồn cung, số thập phân, các authority)
+- **Token Account**: Lưu giữ token cho một owner cụ thể
+- **Associated Token Account**: Token account mang tính xác định cho một cặp
+  owner+mint
+- **Mint Authority**: Có thể tạo token mới
+- **Freeze Authority**: Có thể đóng băng các token account (tùy chọn)
+
+## Khắc phục sự cố
+
+### Các lỗi thường gặp
+
+| Lỗi                       | Nguyên nhân                                               | Giải pháp                                |
+| --------------------------- | --------------------------------------------------- | --------------------------------------- |
+| `AccountNotFound`           | Cố gắng sử dụng một account không tồn tại         | Đảm bảo account đã được tạo trước khi sử dụng    |
+| `AccountAlreadyInitialized` | Cố gắng khởi tạo một account đã được khởi tạo | Kiểm tra xem account đã tồn tại chưa trước khi tạo |
+| `InsufficientFunds`         | Không đủ lamports để trả rent hoặc không đủ token để chuyển | Đảm bảo có đủ nguồn tiền/mint       |
+| `OwnerMismatch`             | Account thuộc sở hữu của chương trình sai                      | Xác minh đúng program ID khi tạo |

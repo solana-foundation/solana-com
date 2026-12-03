@@ -1,0 +1,147 @@
+---
+title: Arquitecturas de bóveda
+sidebarTitle: "Arquitecturas de bóveda"
+description:
+  Cómo la bóveda de un gestor de activos mantiene un token con acceso controlado, los diseños síncronos frente a los de solicitud y liquidación, y por qué los fondos valorados en un punto de valoración periódico necesitan el diseño de solicitud y liquidación.
+type: conceptual
+prerequisites:
+  - /developers/docs/tokenization/custody/custody-integration
+related:
+  - /developers/docs/tokenization/nav-strikes
+  - /developers/docs/defi/dvp-program
+  - /developers/docs/tokenization/design/choosing-controls
+  - /developers/docs/tokenization/tutorials/vault
+"og:title": Vault Architectures for Tokenized Funds on Solana
+"twitter:title": Vault Architectures for Tokenized Funds on Solana
+---
+
+<Info>
+Una bóveda es un programa que mantiene activos y emite derechos sobre ellos. La
+cuestión central de diseño es si un depósito o un retiro puede completarse en la
+misma transacción. Si el precio del activo se fija de forma periódica y no
+continua, no es posible, y se necesita un diseño de solicitud y liquidación
+(asíncrono).
+</Info>
+
+## Síncrona o asíncrona
+
+**Una bóveda síncrona** liquida un depósito o un retiro en una sola transacción. El
+depositante envía activos y recibe participaciones de inmediato, con un precio
+calculado a partir del estado que el programa puede leer en ese momento.
+
+Esto funciona cuando el precio se puede conocer onchain en el momento de la
+transacción, como en una bóveda sobre activos onchain líquidos con un oráculo
+fiable. No funciona cuando un administrador fija el precio offchain, de forma
+periódica.
+
+**Una bóveda asíncrona** divide la operación en dos. El participante envía una
+_solicitud_; más tarde, en un punto de valoración, el operador la _liquida_ al
+precio fijado. Entre ambos momentos, el participante posee un derecho, no
+participaciones.
+
+Esto se corresponde con la operativa habitual de los fondos: suscripciones y
+reembolsos aceptados hasta una hora de corte, valorados en el siguiente punto de
+valoración y liquidados después. Consulte
+[fijación del NAV](/developers/docs/tokenization/nav-strikes) para ver una
+implementación completa de este patrón para fondos del mercado monetario, que
+incluye el patrón de autoridad delegada y los flujos de suscripción y reembolso.
+
+## El ciclo de vida de solicitud y liquidación
+
+Cuatro etapas, cada una con una decisión asociada.
+
+| Etapa       | Qué ocurre                                                                                                              | Decisión                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| **Solicitud** | Un participante compromete activos (o participaciones, en un reembolso) y recibe un derecho que se liquidará en el siguiente punto de valoración | En depósito en garantía (escrow) o solo comprometidos; el escrow reduce los modos de fallo en la liquidación               |
+| **Hora de corte** | Las solicitudes posteriores a un momento determinado pasan a la siguiente valoración                                                            | Cómo se aplica; una hora de corte offchain no impide las solicitudes onchain             |
+| **Fijación**  | Se determina y se publica la valoración                                                                                 | Quién la publica y bajo qué restricciones; establece el precio de liquidación de todas las solicitudes |
+| **Liquidación**  | Las solicitudes se ejecutan al precio fijado; se emiten o se queman participaciones y los activos se mueven                                         | Rechazar y devolver, mantener en espera o liquidar a un estado restringido                   |
+
+Una solicitud puede fallar por falta de liquidez para el reembolso, o porque un
+participante fue eliminado de la lista de permitidos antes de la liquidación.
+Defina el comportamiento de modo que un fallo no deje los activos atrapados.
+
+## Una implementación de referencia
+
+La Solana Foundation publica la
+[Vault Standard Suite](https://github.com/solana-foundation/vault), un
+programa Anchor de código abierto que implementa el diseño de solicitud y
+liquidación descrito arriba. Una autoridad de la bóveda liquida las solicitudes
+en cola una vez publicada una valoración; las participaciones y los activos no
+se mueven de forma atómica en el momento de la solicitud.
+
+Los módulos de extensión son opcionales: colas de suscripción y reembolso,
+flujos pausables, comisiones y tamaños mínimos de suscripción y reembolso. El
+emisor aporta el mint de las participaciones en lugar de que lo cree el
+programa, y el programa está diseñado para combinarse con Token-2022 y con las
+listas de control de acceso de sRFC-37, de modo que pueda mantener un token con
+acceso controlado.
+
+El programa rechaza un mint de activo cuya comisión de transferencia no sea cero
+para el epoch actual, comprobado en la creación de la bóveda y en el depósito,
+pero no rechaza un delegado permanente, una autoridad de cierre del mint ni una
+autoridad de congelación, que los
+[tutoriales de emisión](/developers/docs/tokenization/tutorials/issuing) habilitan.
+Compruebe esos elementos frente a las hipótesis de la bóveda.
+
+<Warning>
+**Implementación de referencia**
+
+A octubre de 2026, el repositorio describe el programa como una implementación
+de referencia, no auditada para su uso en mainnet y desplegada únicamente en
+devnet. Publica una revisión y un archivo de estado de auditoría con el alcance
+y el commit revisado. Trátelo como una referencia para leer y adaptar, y realice
+una revisión independiente antes de desplegar cualquier cosa derivada de él.
+</Warning>
+
+## Interacción con los controles del token
+
+Una bóveda sobre un token con acceso controlado está sujeta a esa restricción como cualquier otro titular:
+
+- **Con una restricción de lista de permitidos, la dirección propietaria de la bóveda debe estar en la lista.**
+  Es una dirección que posee el token; la restricción no exime a los programas.
+  Incluya la dirección propietaria de la bóveda en la lista de permitidos como parte del despliegue.
+- **El estado congelado por defecto también se aplica a la bóveda.** Su cuenta se
+  crea congelada y debe descongelarse conforme a la restricción antes de poder recibir nada.
+- **Una pausa detiene la bóveda.** Si pausa el token, las solicitudes en curso
+  no pueden liquidarse.
+- **El delegado permanente puede sacar activos de la cuenta de la bóveda.** La
+  contabilidad de la bóveda debe tenerlo en cuenta.
+- **Los tokens de participación también pueden tener acceso controlado.** Si las
+  participaciones del fondo son a su vez un token restringido, la cuenta de
+  participaciones del participante necesita el mismo tratamiento que la cuenta
+  de activos de la bóveda, y deben cumplirse ambas restricciones para que se
+  complete una suscripción. Consulte
+  [cómo elegir los controles del token](/developers/docs/tokenization/design/choosing-controls).
+
+## Liquidación frente a efectivo
+
+Una suscripción es un intercambio de efectivo por participaciones y un reembolso
+es lo contrario, por lo que ambos se liquidan como entrega contra pago, que es
+atómica cuando ambos tramos se mueven en una sola transacción; consulte
+[cómo elegir el tramo de efectivo](/developers/docs/defi/cash-leg).
+
+En una bóveda de solicitud y liquidación, la solicitud y la liquidación son
+transacciones distintas, por lo que la atomicidad se aplica solo al tramo de
+liquidación. Entre la solicitud y la liquidación, los activos comprometidos del
+participante y la obligación del fondo de liquidar constituyen una posición
+abierta.
+
+## Cuestiones operativas abiertas
+
+- ¿Cuál es el procedimiento de recuperación si la liquidación falla a mitad de un lote?
+- ¿Cómo se concilia la posición de la bóveda con el registro oficial? Consulte
+  [responsabilidades del agente de transferencias](/developers/docs/tokenization/custody/transfer-agent-responsibilities).
+
+## Relacionado
+
+- [Preparar una bóveda para un token con acceso controlado](/developers/docs/tokenization/tutorials/vault):
+  incluir en la lista de permitidos y verificar las cuentas de la bóveda
+- [Vault Standard Suite](https://github.com/solana-foundation/vault): el
+  programa de bóveda de solicitud y liquidación de código abierto de la
+  Foundation; solo devnet, sin auditar para mainnet
+- [Fijación del NAV](/developers/docs/tokenization/nav-strikes): una
+  implementación completa del patrón de solicitud y liquidación para un fondo
+  valorado periódicamente
+- [Programa DvP](/developers/docs/defi/dvp-program): liquidación de ambos tramos mediante
+  un escrow propiedad del programa

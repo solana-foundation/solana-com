@@ -1,0 +1,178 @@
+---
+title: Mô hình chi phí CPI và đồng bộ dữ liệu
+sidebarTitle: "Mô hình chi phí CPI và đồng bộ dữ liệu"
+description:
+  Chi phí compute của CPI, đồng bộ dữ liệu account giữa caller và callee, cơ chế ký bằng PDA và return data trên Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **Tóm tắt**
+
+  Mỗi CPI tốn cơ bản 946 CU cộng với chi phí tuần tự hóa. Dữ liệu account được
+  đồng bộ trước và sau khi callee thực thi. Việc ký bằng PDA sử dụng program ID
+  của caller. Return data bị giới hạn ở 1.024 byte.
+</Info>
+
+## Mô hình chi phí CPI
+
+Chi phí CPI được trừ từ cùng một ngân sách compute của giao dịch (bộ đếm dùng chung). Công thức
+chi phí đầy đủ cho mỗi lần gọi `invoke` / `invoke_signed`:
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### Chi tiết chi phí
+
+| Thành phần chi phí                         | Công thức                                                                                                                                       | Nguồn                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Lệnh gọi (cố định)                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU (1.000 trước SIMD-0339) | Tính tại [điểm vào CPI](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)                                                                                                                                                                                       |
+| Tuần tự hóa instruction data         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250. Được tính trong [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).                                                |
+| Tuần tự hóa account meta (SIMD-0339) | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | Mỗi `AccountMeta` có kích thước 34 byte (32 pubkey + 1 is_signer + 1 is_writable). Được tính trong [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567).                                                                                                |
+| Chuyển đổi account info (SIMD-0339)   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80 byte (32 key + 32 owner + 8 lamports + 8 data_len). Được tính trong [translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981). |
+| Dữ liệu theo từng account                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | Được tính cho mỗi account trong [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374) và đối với [executable account](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060).                               |
+| Thực thi callee                       | Bất kỳ lượng CU nào mà chương trình callee tiêu thụ                                                                                                      | Được trừ từ bộ đếm dùng chung trong quá trình callee thực thi.                                                                                                                                                                                                                                          |
+
+### Ví dụ tính chi phí
+
+Một CPI với 100 byte instruction data, 5 account meta, 5 account info (mỗi
+account có 1.000 byte dữ liệu):
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## Đồng bộ dữ liệu account
+
+Trạng thái account được đồng bộ giữa caller và callee tại hai thời điểm trong
+một CPI. Điều này đảm bảo cả hai bên đều thấy một góc nhìn nhất quán về dữ liệu account.
+
+### Đồng bộ trước CPI (caller sang callee)
+
+Trước khi callee thực thi,
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+sao chép các thay đổi đang diễn ra của caller sang góc nhìn account của callee:
+
+| Trường        | Hướng        | Khi nào                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | Caller -> Callee | Nếu giá trị khác với góc nhìn hiện tại của callee                                                                |
+| Độ dài dữ liệu  | Caller -> Callee | Nếu caller đã thay đổi kích thước account. Không được vượt quá `original_data_len + MAX_PERMITTED_DATA_INCREASE` (10 KiB). |
+| Nội dung dữ liệu | Caller -> Callee | Nếu dữ liệu của account có thể sửa đổi (`can_data_be_changed` thành công)                                                 |
+| Owner        | Caller -> Callee | Được đặt sau cùng, để các thay đổi dữ liệu/lamport được cho phép dưới owner cũ                                                |
+
+### Đồng bộ sau CPI (callee sang caller)
+
+Sau khi callee trả về,
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+sao chép các thay đổi của callee trở lại góc nhìn của caller. Bước này chỉ chạy đối với
+các account được đánh dấu là writable:
+
+| Trường        | Hướng        | Khi nào                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | Callee -> Caller | Luôn được sao chép ngược lại                                                                                                                                                                                                                       |
+| Owner        | Callee -> Caller | Luôn được sao chép ngược lại                                                                                                                                                                                                                       |
+| Độ dài dữ liệu  | Callee -> Caller | Nếu có thay đổi. Con trỏ data slice của VM và trường độ dài đã tuần tự hóa sẽ được cập nhật. Nếu account bị thu nhỏ, vùng bộ nhớ được giải phóng sẽ được ghi 0. Nếu độ dài mới vượt quá `original_data_len + MAX_PERMITTED_DATA_INCREASE`, trả về `InvalidRealloc`. |
+| Nội dung dữ liệu | Callee -> Caller | Được sao chép từ bộ đệm dữ liệu của callee sang vùng dữ liệu đã tuần tự hóa của caller                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  Runtime đồng bộ các byte của account trở lại chương trình của bạn. Nó không
+  cập nhật struct mà bạn đã giải tuần tự hóa trước CPI. Đoạn code đọc số dư,
+  gọi Token Program, rồi dùng giá trị cũ sẽ làm việc trên dữ liệu đã lỗi thời, và
+  việc ghi struct đó trở lại có thể ghi đè các thay đổi của callee.
+
+  Sau CPI, hãy giải tuần tự hóa lại (native Rust, Pinocchio) hoặc gọi
+  `ctx.accounts.vault.reload()?` (Anchor) trước khi đọc hoặc ghi
+  account. Để biết một lần chuyển token thực sự đã di chuyển bao nhiêu, hãy so sánh
+  số dư trước và sau CPI.
+</Security>
+
+### Giới hạn realloc
+
+Dữ liệu account có thể được thay đổi kích thước trong CPI tối đa
+[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17)
+= 10.240 byte (10 KiB) so với độ dài dữ liệu của account tại thời điểm bắt đầu
+instruction cấp cao nhất hiện tại. Giới hạn này được thực thi ở cả
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)
+(trước CPI) và
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)
+(sau CPI). Vượt quá giới hạn sẽ trả về `InvalidRealloc`.
+
+## Ký bằng PDA
+
+Khi `invoke_signed` được gọi, runtime sẽ suy ra các địa chỉ PDA từ các seed
+được cung cấp và program ID của caller. Việc này diễn ra trong
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661):
+
+1. Mảng signer seed được xác thực: tối đa
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16) tập signer seed.
+2. Mỗi tập seed được xác thực: tối đa
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16) seed cho mỗi tập, mỗi seed dài tối đa
+   [`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)
+   (32) byte.
+3. [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   được gọi với các seed và **program ID của caller** (không phải của callee).
+4. Nếu các seed không tạo ra PDA hợp lệ (tức là điểm kết quả nằm trên đường cong
+   ed25519), CPI sẽ thất bại với
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+5. Các pubkey PDA được suy ra sẽ được thu thập và truyền cho
+   `prepare_next_instruction` làm các signer hợp lệ. Trong quá trình kiểm tra đặc quyền, nếu một
+   account của callee được đánh dấu là signer và pubkey của nó khớp với một trong các
+   PDA được suy ra này, kiểm tra signer sẽ thành công.
+
+<Note>
+  PDA được suy ra bằng program ID của **caller**, không phải của callee. Điều này
+  có nghĩa là chỉ chương trình sở hữu PDA (chương trình có ID được dùng để suy ra
+  PDA đó) mới có thể ký thay cho nó. Một chương trình không thể ký cho các PDA được suy ra từ các
+  chương trình khác.
+</Note>
+
+## Return data
+
+Các chương trình có thể trả dữ liệu về cho caller bằng cơ chế return data. Cơ chế này
+sử dụng hai syscall:
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439):
+  Đặt tối đa
+  [`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)
+  (1.024) byte return data cho instruction hiện tại. Chi phí là
+  `data_len / cpi_bytes_per_unit + syscall_base_cost` CU.
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440):
+  Đọc return data do instruction được thực thi gần nhất đặt. Trả về
+  dữ liệu cùng với program ID đã đặt nó. Chi phí là
+  `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` CU (32 byte dành cho
+  program ID).
+
+Return data được lưu theo từng giao dịch và bị ghi đè bởi mỗi instruction
+gọi `sol_set_return_data`. Khi bắt đầu mỗi lần gọi chương trình, runtime
+[đặt lại return data](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)
+về rỗng. Sau khi CPI trả về, caller có thể đọc bất kỳ return data nào mà
+callee (hoặc bất kỳ chương trình nào mà callee đã gọi) đặt gần nhất.
+
+<Note>
+  Return data bị giới hạn ở 1.024 byte. Chỉ chương trình **cuối cùng** gọi
+  `sol_set_return_data` trong chuỗi lệnh gọi mới quyết định những gì caller nhìn thấy. Nếu
+  callee thực hiện thêm các CPI có đặt return data, return data của chính callee
+  sẽ bị ghi đè.
+</Note>

@@ -1,0 +1,489 @@
+---
+title: Rust
+description: Rust uygulamalarında solana-keychain'i kurun ve kullanın
+---
+
+## Kurulum
+
+`solana-keychain`'i `Cargo.toml` dosyanıza yalnızca ihtiyaç duyduğunuz backend'lerle ekleyin:
+
+```toml Cargo.toml
+[dependencies]
+# Memory signer only (default, Solana SDK 2.x)
+solana-keychain = "2.0"
+
+# Or specify backends explicitly (pick exactly one SDK feature)
+solana-keychain = { version = "2.0", default-features = false, features = ["vault", "aws_kms", "sdk-v2"] }
+
+# All remote backends on the Solana 3.x SDK line
+solana-keychain = { version = "2.0", default-features = false, features = ["all", "sdk-v3"] }
+```
+
+1.x sürümünden mi yükseltiyorsunuz? [2.0'a Geçiş kılavuzuna](https://github.com/solana-foundation/solana-keychain/blob/main/docs/MIGRATING_V2.md) bakın.
+
+### Özellik Bayrakları
+
+| Özellik        | Açıklama                                                           |
+| -------------- | --------------------------------------------------------------------- |
+| `memory`       | Yerel keypair ile imzalama (varsayılan)                                       |
+| `vault`        | HashiCorp Vault Transit engine                                        |
+| `aws_kms`      | Ed25519 destekli AWS KMS                                                  |
+| `gcp_kms`      | Ed25519 destekli GCP Cloud KMS                                            |
+| `privy`        | Privy gömülü cüzdanlar                                                |
+| `turnkey`      | Turnkey API                                                           |
+| `fireblocks`   | Fireblocks MPC                                                        |
+| `cdp`          | Coinbase Developer Platform                                           |
+| `crossmint`    | Crossmint yönetilen cüzdanlar                                             |
+| `dfns`         | Dfns cüzdan altyapısı                                            |
+| `openfort`     | Openfort gömülü cüzdanlar                                             |
+| `para`         | Para MPC cüzdanları                                                      |
+| `utila`        | Utila MPC saklama                                                     |
+| `fordefi`      | Fordefi MPC saklama                                                   |
+| `ledger`       | USB-HID üzerinden Ledger donanım cüzdanı (yalnızca Rust, isteğe bağlı, `all` içinde yer almaz) |
+| `all`          | `ledger` dışındaki tüm backend'leri etkinleştirir                                  |
+| `sdk-v2`       | Solana SDK 2.x (varsayılan)                                              |
+| `sdk-v3`       | Solana SDK 3.x                                                        |
+| `sdk-v4`       | Solana SDK 4.x (v1 işlemleri için gereklidir)                         |
+| `unsafe-debug` | Sağlayıcının tüm hata yanıtlarını günlüğe kaydeder; üretim ortamında asla etkinleştirmeyin        |
+
+`sdk-v2`, `sdk-v3` ve `sdk-v4` özelliklerinden tam olarak biri etkinleştirilmelidir.
+
+<Warning>
+  `solana-keychain` 2.0.0 (Ekim 2026) itibarıyla, `sdk-v4` özelliği temiz bir bağımlılık çözümlemesinde
+  derlenemiyor (birbiriyle uyumsuz iki `wincode` sürümü).
+  Düzeltilmiş bir sürüm yayınlanana kadar `sdk-v2` veya `sdk-v3` kullanın.
+</Warning>
+
+## Temel Kullanım
+
+Tüm imzalayıcılar temel
+[`SolanaSigner` trait'ini](https://github.com/solana-foundation/solana-keychain/blob/main/rust/src/traits.rs)
+(`pubkey`, `sign_message`, `is_available`) uygular. Her backend ayrıca tam olarak
+bir yetenek trait'i uygular:
+
+- `TransactionSigner`: işleminizi olduğu gibi imzalar.
+- `ModifyingSigner`: sağlayıcı işlemi yeniden yazar, ardından imzalar.
+- `SendingSigner`: sağlayıcı işlemi imzalar ve ağa yayınlar.
+
+```rust
+use solana_keychain::{SignerError, SolanaSigner, TransactionSigner};
+use solana_sdk::transaction::VersionedTransaction;
+
+async fn sign_transaction(
+    signer: &impl TransactionSigner,
+    tx: &mut VersionedTransaction,
+) -> Result<(), SignerError> {
+    // Get the signer's public key
+    let pubkey = signer.pubkey();
+    println!("Signing with: {}", pubkey);
+
+    // Check availability (useful for remote signers)
+    if !signer.is_available().await {
+        return Err(SignerError::NotAvailable("Signer offline".into()));
+    }
+
+    // Sign the transaction: returns Complete or Partial
+    let result = signer.sign_transaction(tx).await?;
+    let (base64_tx, signature) = result.into_signed_transaction();
+    println!("Signature: {}", signature);
+
+    Ok(())
+}
+```
+
+Eski (legacy) bir `Transaction`'ı `.into()` ile dönüştürün. Legacy ve v0 işlemleri
+tüm SDK özellikleriyle çalışır; v1 işlemleri `sdk-v4` gerektirir.
+
+### İmzalayıcı Yetenekleri
+
+| Backend                              | Yetenek trait'i    | `sign_message`                  |
+| ------------------------------------ | ------------------- | ------------------------------- |
+| Crossmint                            | `SendingSigner`     | Desteklenmiyor                   |
+| Fordefi yerel otomatik                  | `SendingSigner`     | Evet                             |
+| Fordefi yerel manuel                | `ModifyingSigner`   | Evet                             |
+| Utila                                | `TransactionSigner` | Desteklenmiyor                   |
+| CDP                                  | `TransactionSigner` | Yalnızca UTF-8 payload'lar             |
+| Ledger                               | `TransactionSigner` | Evet, offchain zarfı üzerinden |
+| Diğer tümü (Fordefi kara kutu dahil) | `TransactionSigner` | Evet                             |
+
+`Signer::from_*` yapıcıları `init()` işlevini sizin için çalıştırır. Privy,
+Fireblocks, Dfns, Crossmint, Para, Openfort veya Utila imzalayıcı türlerini
+doğrudan oluşturuyorsanız, kullanmadan önce `init().await` çağırın.
+
+## Backend Yapılandırması
+
+### Memory Signer
+
+Yerel keypair'lerle geliştirme ve test için:
+
+```rust
+use solana_keychain::Signer;
+
+// From base58 private key
+let signer = Signer::from_memory("base58_private_key")?;
+
+// From JSON keypair file path
+let signer = Signer::from_memory_file("/path/to/keypair.json")?;
+
+// From byte array string
+let signer = Signer::from_memory("[1,2,3,...]")?;
+```
+
+### HashiCorp Vault
+
+Transit engine ile kendi sunucunuzda barındırılan HSM için:
+
+```rust
+use solana_keychain::Signer;
+
+let signer = Signer::from_vault(
+    "https://vault.example.com:8200".to_string(), // Vault address
+    "hvs.xxxxx".to_string(),                      // Vault token
+    "my-solana-key".to_string(),                  // Key name in Transit
+    "base58_public_key".to_string(),              // Expected public key
+    None,                                         // Default HTTP timeouts
+)?;
+```
+
+Adres HTTPS kullanmalıdır; bu nedenle düz HTTP üzerinden çalışan bir `vault server -dev`
+varsayılan olarak reddedilir. Yalnızca yerel geliştirme için `VaultSigner::with_client_builder`,
+kendi `reqwest` builder'ınızı alır (yeniden dışa aktarılan
+`solana_keychain::vault::reqwest` yolunu kullanın) ve TLS'i ona bırakır; yine de
+yönlendirmeleri reddetmeye devam eder:
+
+```rust
+use solana_keychain::{vault::reqwest, Signer, VaultSigner};
+
+// Local `vault server -dev` only: plain HTTP on loopback
+let signer = Signer::Vault(VaultSigner::with_client_builder(
+    reqwest::Client::builder(),
+    "http://127.0.0.1:8200".to_string(),
+    "dev_root_token".to_string(),
+    "my-solana-key".to_string(),
+    "base58_public_key".to_string(),
+)?);
+```
+
+### AWS KMS
+
+AWS KMS Ed25519 anahtarlarıyla bulut tabanlı imzalama için:
+
+```rust
+use solana_keychain::Signer;
+
+let signer = Signer::from_aws_kms(
+    "alias/my-solana-key".to_string(),   // KMS key ID or alias
+    "base58_public_key".to_string(),     // Expected public key
+    Some("us-east-1".to_string()),       // Region (optional)
+).await?;
+```
+
+### Privy
+
+Gömülü cüzdan imzalama için:
+
+```rust
+use solana_keychain::Signer;
+
+let signer = Signer::from_privy(
+    "app_id".to_string(),      // Privy app ID
+    "app_secret".to_string(),  // Privy app secret
+    "wallet_id".to_string(),   // Wallet ID
+    None,                      // Default HTTP timeouts
+).await?;
+```
+
+### Turnkey
+
+Saklama gerektirmeyen (non-custodial) imzalama için:
+
+```rust
+use solana_keychain::Signer;
+
+let signer = Signer::from_turnkey(
+    "api_public_key".to_string(),   // Turnkey API public key
+    "api_private_key".to_string(),  // Turnkey API private key
+    "org_id".to_string(),           // Organization ID
+    "private_key_id".to_string(),   // Private key ID in Turnkey
+    "base58_public_key".to_string(),// Expected public key
+    None,                           // Default HTTP timeouts
+)?;
+```
+
+### Fireblocks
+
+Kurumsal MPC imzalama için:
+
+```rust
+use solana_keychain::{Signer, FireblocksSignerConfig};
+
+let config = FireblocksSignerConfig {
+    api_key: "api_key".to_string(),
+    private_key_pem: "-----BEGIN RSA PRIVATE KEY-----\n...".to_string(),
+    vault_account_id: "0".to_string(),
+    asset_id: Some("SOL".to_string()), // None defaults to "SOL"; "SOL_TEST" for devnet
+    api_base_url: None,
+    poll_interval_ms: None,
+    max_poll_attempts: None,
+    use_program_call: None, // Some(true) signs via PROGRAM_CALL (sign-only, legacy/v0, hot wallet)
+    http_client_config: None,
+};
+
+let signer = Signer::from_fireblocks(config).await?;
+```
+
+### GCP KMS
+
+GCP Cloud KMS Ed25519 anahtarlarıyla bulut tabanlı imzalama için:
+
+```rust
+use solana_keychain::Signer;
+
+let signer = Signer::from_gcp_kms(
+    "projects/my-project/locations/us-east1/keyRings/my-ring/cryptoKeys/my-key/cryptoKeyVersions/1".to_string(),
+    "base58_public_key".to_string(),
+).await?;
+```
+
+### CDP (Coinbase Developer Platform)
+
+Coinbase yönetilen cüzdan imzalama için:
+
+```rust
+use solana_keychain::{Signer, CdpSignerConfig, CDP_NETWORK_MAINNET};
+
+let signer = Signer::from_cdp(CdpSignerConfig {
+    api_key_id: "api_key_id".to_string(),           // CDP API key ID
+    api_key_secret: "api_key_secret".to_string(),   // CDP API private key (base64 Ed25519)
+    wallet_secret: "wallet_secret".to_string(),     // CDP wallet secret (base64 PKCS#8 DER)
+    address: "base58_address".to_string(),          // Solana account address
+    network: Some(CDP_NETWORK_MAINNET.to_string()), // Required to sign transactions with address lookup tables
+    api_base_url: None,
+    http_client_config: None,                       // Default HTTP timeouts
+})?;
+```
+
+CDP'nin `sign_message` işlevi yalnızca UTF-8 payload'ları kabul eder.
+
+### Crossmint
+
+Crossmint yalnızca gönderim yapar: API'si onaylanan her işlemi sunucu tarafında
+yürüttüğü için yalnızca imzalama yolu yoktur ve `sign_message` başarısız olur.
+`sign_and_send_transaction` işlevini çağırın; bu işlev işleminize dokunmaz ve
+zincire işlenen işlemin imzasını döndürür. Crossmint gas ücretini sponsorluyorsa
+bu işlem sizin işleminizden farklı olabilir.
+
+```rust
+use solana_keychain::{Signer, CrossmintSignerConfig};
+
+let config = CrossmintSignerConfig {
+    api_key: "api_key".to_string(),
+    wallet_locator: "wallet_locator".to_string(),
+    signer_secret: None,
+    signer: None,
+    api_base_url: None,
+    poll_interval_ms: None,
+    max_poll_attempts: None,
+};
+
+let signer = Signer::from_crossmint(config).await?;
+
+let signature = signer
+    .as_sending_signer()
+    .expect("Crossmint is a sending signer")
+    .sign_and_send_transaction(&tx)
+    .await?;
+```
+
+### Dfns
+
+Dfns cüzdan altyapısıyla imzalama için:
+
+```rust
+use solana_keychain::{Signer, DfnsSignerConfig};
+
+let config = DfnsSignerConfig {
+    auth_token: "auth_token".to_string(),
+    cred_id: "cred_id".to_string(),
+    private_key_pem: "-----BEGIN EC PRIVATE KEY-----\n...".to_string(),
+    wallet_id: "wallet_id".to_string(),
+    api_base_url: None,
+    http_client_config: None,
+};
+
+let signer = Signer::from_dfns(config).await?;
+```
+
+### Para
+
+Para MPC cüzdanıyla imzalama için:
+
+```rust
+use solana_keychain::Signer;
+
+let signer = Signer::from_para(
+    "api_key".to_string(),   // Para API key
+    "wallet_id".to_string(), // Para wallet ID
+    None,                    // Default API base URL
+).await?;
+```
+
+### Openfort
+
+Openfort backend cüzdanıyla imzalama için:
+
+```rust
+use solana_keychain::Signer;
+
+let signer = Signer::from_openfort(
+    "sk_live_...".to_string(),   // Openfort secret key
+    "acc_...".to_string(),       // Account ID
+    "wallet_secret".to_string(), // Wallet secret (base64 PKCS#8 DER or PEM)
+    None,                        // Default HTTP timeouts
+).await?;
+```
+
+### Utila
+
+Utila MPC saklama ile imzalama için. `sign_message` desteklenmez ve imzalanmış
+işlemi ağa kendiniz yayınlarsınız.
+
+```rust
+use solana_keychain::{Signer, UtilaSignerConfig};
+
+let signer = Signer::from_utila(UtilaSignerConfig {
+    service_account_email: "sa@example.com".to_string(),
+    service_account_private_key_pem: "-----BEGIN PRIVATE KEY-----\n...".to_string(),
+    vault_id: "vault_id".to_string(),
+    wallet_id: "wallet_id".to_string(),
+    network: "networks/solana-devnet".to_string(),
+    api_base_url: None,
+    poll_interval_ms: None,
+    max_poll_attempts: None,
+    designated_signers: None,
+    http_client_config: None,
+}).await?;
+```
+
+### Fordefi
+
+Fordefi MPC saklama ile imzalama için. API istekleri bir ECDSA
+P-256 istek imzasıyla doğrulanır. `private_key_pem` veya
+`request_signer` (bir `Arc<dyn FordefiRequestSigner>`; bu anahtarı bir
+KMS/HSM içinde tutmak için kullanılır) seçeneklerinden tam olarak birini sağlayın.
+
+Fordefi, oluşturma sırasında `chain` ve `push_mode` ile belirlenen üç
+imzalayıcı türüyle gelir:
+
+| `chain`    | `push_mode`      | Tür                        | Yetenek          | Davranış                                                           |
+| ---------- | ---------------- | --------------------------- | ------------------- | ------------------------------------------------------------------ |
+| `None`     | herhangi              | `FordefiBlackBoxSigner`     | `TransactionSigner` | Ham baytları imzalar; ağa siz yayınlarsınız                                     |
+| `Some(..)` | `None` veya `Auto` | `FordefiNativeAutoSigner`   | `SendingSigner`     | Fordefi blockhash'i ve ücretleri yeniden yazabilir, imzalar ve ağa yayınlar   |
+| `Some(..)` | `Manual`         | `FordefiNativeManualSigner` | `ModifyingSigner`   | Fordefi yeniden yazar ve imzalar; dönen işlemi ağa siz yayınlarsınız |
+
+Yerel manuel mod, işleminizi Fordefi'nin imzaladığı işlemle değiştirir.
+İşleme oradan devam edin, asla kendi oluşturduğunuz işlemden devam etmeyin. Bu imzalayıcı,
+diğer tüm gerekli imzalayıcılardan önce çalışmalıdır.
+
+```rust
+use solana_keychain::{
+    Signer, FordefiSignerConfig, FordefiPushMode, SolanaChainUniqueId, FordefiSolanaFee,
+    FordefiPriorityLevel,
+};
+
+let config = FordefiSignerConfig {
+    access_token: "api_token".to_string(),
+    vault_id: "vault_uuid".to_string(),
+    private_key_pem: Some(std::fs::read_to_string("./secret/private.pem")?),
+    request_signer: None,                           // Or Some(Arc::new(your_kms_signer))
+    public_key: "base58_public_key".to_string(),    // Solana vault address
+    chain: Some(SolanaChainUniqueId::SolanaDevnet), // None for black box mode
+    fee: Some(FordefiSolanaFee::Priority {
+        priority_level: FordefiPriorityLevel::Medium,
+    }),
+    push_mode: Some(FordefiPushMode::Auto),         // Manual: sign without broadcasting
+    api_base_url: None,       // Default: https://api.fordefi.com
+    poll_interval_ms: None,   // Default: 2000
+    max_poll_attempts: None,  // Default: 50
+    http_client_config: None, // Default HTTP timeouts
+};
+
+let signer = Signer::from_fordefi(config).await?;
+```
+
+### Ledger
+
+USB-HID üzerinden donanım cüzdanıyla imzalama için (yalnızca Rust). `ledger`
+özelliğini, Solana uygulamasını çalıştıran kilidi açık bir cihazı ve Linux'ta Ledger'ın udev
+kurallarını gerektirir. Ledger mevcut denetim kapsamında değildir; bkz.
+[denetim durumu](https://github.com/solana-foundation/solana-keychain/blob/main/audits/AUDIT_STATUS.md).
+
+```rust
+use solana_keychain::{LedgerConfig, Signer};
+
+let signer = Signer::from_ledger(LedgerConfig {
+    confirm_pubkey_on_device: true,
+    ..LedgerConfig::default()
+})
+.await?;
+```
+
+`sign_message`, ham baytları değil, payload'ınızı saran bir offchain zarfını imzalar;
+doğrulamak için bu zarfı `solana_keychain::ledger::ledger_offchain_envelope` ile yeniden oluşturun.
+Gözetimsiz kullanım için `auto_open_app: false` ayarlayın. Cihazda reddedilen bir istem
+`SignerError::UserRejected` döndürür.
+
+## Birleşik Signer Enum'u
+
+Çalışma zamanında backend seçmek için `Signer` enum'unu kullanın:
+
+```rust
+use solana_keychain::{Signer, SolanaSigner, SignerError};
+
+async fn get_signer(backend: &str) -> Result<Signer, SignerError> {
+    match backend {
+        "memory" => Signer::from_memory("base58_key"),
+        "vault" => Signer::from_vault(/* ... */),
+        "kms" => Signer::from_aws_kms(/* ... */).await,
+        _ => Err(SignerError::ConfigError("Unknown backend".into())),
+    }
+}
+
+// Use it generically
+let signer = get_signer("kms").await?;
+let pubkey = signer.pubkey();
+```
+
+`Signer` yalnızca `SolanaSigner`'ı uygular. Bir yeteneğe
+`as_transaction_signer()`, `as_modifying_signer()` veya `as_sending_signer()` ile ulaşın;
+backend o yapıya sahip değilse bunlar `None` döndürür:
+
+```rust
+if let Some(transaction_signer) = signer.as_transaction_signer() {
+    let result = transaction_signer.sign_transaction(&mut tx).await?;
+}
+```
+
+Ya da `sign_and_send`'in backend'e göre yönlendirme yapmasına izin verin. Crate'te RPC istemcisi yoktur,
+bu yüzden yayınlama adımını siz sağlarsınız; gönderim yapan bir backend için closure hiç çağrılmaz:
+
+```rust
+let signature = signer
+    .sign_and_send(&mut tx, |encoded| async move { broadcast(encoded).await })
+    .await?;
+```
+
+## Hata Yönetimi
+
+`SignerError::BroadcastUnconfirmed { provider_tx_id, idempotency_key, transaction_signature, .. }`
+(Crossmint'ten, Fordefi yerel otomatik modundan veya başarısız olan bir `sign_and_send` closure'ından gelir)
+işlemin zincire işlenmiş olabileceği anlamına gelir. Körü körüne yeniden denemeyin: önce
+`provider_tx_id` veya `transaction_signature` değerini mutabakata bağlayın ya da yalnızca
+bayt düzeyinde aynı işlemi yeniden gönderin. `SignerError` üzerindeki kapsamlı `match` ifadeleri bu koldan yoksun olmamalıdır.
+Her imzalama yapısının neyi garanti ettiği için
+[güvenlik modeline](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)
+bakın.
+
+## Özel İmzalayıcı Ekleme
+
+Ek anahtar yönetim hizmetlerini entegre etmek için [İmzalayıcı Ekleme kılavuzuna](/developers/docs/tools/keychain/adding-signers) bakın.

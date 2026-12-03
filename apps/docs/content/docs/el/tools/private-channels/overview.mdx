@@ -1,0 +1,205 @@
+---
+title: Επισκόπηση
+description: Αρχιτεκτονική και ροή δεδομένων του πρωτοκόλλου Private Channels
+---
+
+<Warning>
+  Η OtterSec διενήργησε έλεγχο ασφαλείας (audit) του Private Channels (τρεις αναφορές με ημερομηνία 2 Σεπτεμβρίου 2026, στα commits `977327b` και `d2a25b3`) και η Cantina το επανεξέτασε (19 Οκτωβρίου 2026, στο commit `641a5f1b`). Οι αναφορές βρίσκονται στον φάκελο
+  [`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits)
+  του αποθετηρίου. Αυτή η τεκμηρίωση αφορά το commit `c9e2240`, την πηγή του προγράμματος στο devnet, και πολλές διορθώσεις για τα ευρήματα του ελέγχου προστέθηκαν μετά από αυτό. Φροντίστε να ελεγχθούν το ακριβές commit και η διαμόρφωση που αναπτύσσετε προτού τα χρησιμοποιήσετε με πραγματικά κεφάλαια.
+</Warning>
+
+<Info>
+  **Αναπτύσσετε μια εγκατάσταση (instance);** Μεταβείτε στον [Οδηγό για Operators](/developers/docs/tools/private-channels/operators). **Ενσωματώνετε μια υπάρχουσα εγκατάσταση;** Μεταβείτε στο
+  [Quickstart](/developers/docs/tools/private-channels/quickstart/installation). Αυτή η σελίδα αποτελεί την αναφορά αρχιτεκτονικής και για τα δύο κοινά.
+</Info>
+
+## Αρχιτεκτονική
+
+Το Private Channels αποτελείται από τέσσερα στοιχεία: δύο on-chain προγράμματα Solana (Escrow και Withdraw) και δύο off-chain υπηρεσίες (Gateway και Auth Service). Μαζί σχηματίζουν ένα πρωτόκολλο state channel, όπου τα κεφάλαια βρίσκονται στο Mainnet, ενώ οι μεταφορές διακανονίζονται off-chain.
+
+### Πρόγραμμα Escrow
+
+Το πρόγραμμα Escrow είναι ένα on-chain πρόγραμμα Solana που κρατά τα κατατεθειμένα SPL tokens. Αποτελεί το σημείο εμπιστοσύνης του συστήματος: όλα τα κεφάλαια παραμένουν τελικά στο escrow μέχρι ο operator να παρέχει μια έγκυρη απόδειξη αποκλεισμού (exclusion proof) Sparse Merkle Tree για την αποδέσμευσή τους.
+
+- Program ID: `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- Αυτό το ID μεταγλωττίζεται μέσα στο εκτελέσιμο του προγράμματος μέσω του `declare_id!()`. Οι off-chain υπηρεσίες διαβάζουν το ίδιο ID κατά τη μεταγλώττιση από το παραγόμενο client crate και όχι από μεταβλητή περιβάλλοντος.
+- Διαχειρίζεται τα PDAs `Instance`, `AllowedMint` και `Operator`
+- Εντολές (Instructions): `CreateInstance`, `AllowMint`, `BlockMint`, `AddOperator`,
+  `RemoveOperator`, `SetNewAdmin`, `Deposit`, `ReleaseFunds`, `ResetSmtRoot`
+
+### Πρόγραμμα Withdraw
+
+Το πρόγραμμα Withdraw εκτελείται στο δίκτυο του ιδιωτικού καναλιού και όχι στο Solana Mainnet. Οι χρήστες καλούν το `WithdrawFunds` για να κάψουν (burn) το υπόλοιπο των token τους στο κανάλι. Αυτό το burn δεν αποδεσμεύει αυτόματα κεφάλαια· ειδοποιεί τον operator ότι εκκρεμεί μια ανάληψη. Στη συνέχεια, ο operator καλεί το `ReleaseFunds` στο πρόγραμμα Escrow με μια έγκυρη απόδειξη SMT για να ολοκληρωθεί ο διακανονισμός.
+
+- Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Αυτό το ID μεταγλωττίζεται μέσα στο εκτελέσιμο του προγράμματος. Οι off-chain υπηρεσίες διαβάζουν το ίδιο ID κατά τη μεταγλώττιση από το παραγόμενο client crate και όχι από μεταβλητή περιβάλλοντος.
+
+### Gateway
+
+Το Gateway είναι ένας διαμεσολαβητής (proxy) συμβατός με Solana JSON-RPC, ο οποίος δρομολογεί τα αιτήματα των clients προς τον κόμβο εγγραφής (write node) του δικτύου καναλιού (για υποβολή συναλλαγών) και τον κόμβο ανάγνωσης (read node) (για ερωτήματα). Ρυθμίζεται μέσω μεταβλητών περιβάλλοντος: `GATEWAY_PORT`, `GATEWAY_WRITE_URL`, `GATEWAY_READ_URL`.
+
+Endpoints υγείας (δεν απαιτείται έλεγχος ταυτότητας):
+
+- `GET /health` - έλεγχος ζωντάνιας (liveness)· επιστρέφει `200 {"status":"ok"}`
+- `GET /ready` - εκτενής έλεγχος ετοιμότητας, ελέγχει τους κόμβους εγγραφής και ανάγνωσης· επιστρέφει `200 {"status":"ready"}` ή `503 {"status":"degraded"}`
+
+#### Δρομολόγηση και πρόσβαση σε μεθόδους RPC
+
+Το gateway δρομολογεί το `sendTransaction` στον κόμβο εγγραφής και όλες τις άλλες μεθόδους στον κόμβο ανάγνωσης. Αιτήματα μεγαλύτερα από 64 KB απορρίπτονται με HTTP 413. Όταν ο έλεγχος ταυτότητας είναι ενεργοποιημένος, η πρόσβαση στις μεθόδους καθορίζεται από τον ρόλο JWT. Δείτε το
+**[Έλεγχος ταυτότητας & ρόλοι](/developers/docs/tools/private-channels/concepts/auth)** για τον πλήρη πίνακα μεθόδων.
+
+### Auth Service
+
+Το Auth Service είναι ένα προαιρετικό στοιχείο που εκδίδει JWT HS256 (λήξη σε 24 ώρες) για τον έλεγχο πρόσβασης στο gateway. Ενεργοποιείται όταν έχει οριστεί η μεταβλητή περιβάλλοντος `JWT_SECRET`. Χωρίς αυτήν, το gateway δέχεται όλες τις συνδέσεις.
+
+Claims του JWT: `sub` (UUID χρήστη), `role` (`"user"` ή `"operator"`), `iss`
+(`"private-channel-auth"`), `aud` (`"private-channel-gateway"`), `exp` (χρονοσήμανση Unix). Τα `iss` και `aud` επικυρώνονται από τη διαμόρφωση JWT του gateway και δεν αποσειριοποιούνται στο struct των claims της εφαρμογής: μόνο τα `sub`, `role` και `exp` είναι διαθέσιμα στον κώδικα του επιπέδου εφαρμογής.
+
+Ρόλοι:
+
+- `user` - η πρόσβαση περιορίζεται στα δικά του επαληθευμένα πορτοφόλια· δεν μπορεί να καλέσει τα `getBlock`, `getTransaction` ή `simulateTransaction`
+- `operator` - παρακάμπτει όλους τους ελέγχους ιδιοκτησίας· πλήρης πρόσβαση σε μεθόδους RPC· πρέπει να παρέχεται (provisioned) στη βάση δεδομένων (δεν υπάρχει αυτοεξυπηρετούμενη αναβάθμιση)
+
+### Streamer
+
+Το Streamer είναι ένας διακομιστής WebSocket που στέλνει ενημερώσεις κατάστασης του καναλιού στους συνδεδεμένους clients σε πραγματικό χρόνο, εξαλείφοντας την ανάγκη για polling του RPC. Κάνει polling στην PostgreSQL για αλλαγές κατάστασης. Αποτελεί μέρος της βασικής στοίβας Docker Compose και όχι της στοίβας devnet που αναπτύσσει αυτός ο οδηγός· δείτε την
+[Αναφορά διαμόρφωσης](/developers/docs/tools/private-channels/operators/configuration#service-port-reference).
+
+- Θύρα: `8902`, ρυθμιζόμενη μέσω `STREAMER_PORT`
+- Σύνδεση: `ws://localhost:8902`
+- Endpoint υγείας: `GET /health` - επιστρέφει `503` αν κάποιος εσωτερικός βρόχος polling μπλοκάρει για πάνω από 30 δευτερόλεπτα
+
+<Warning>
+  Το σχήμα συμβάντων WebSocket δεν είναι ακόμη δημόσια τεκμηριωμένο. Ανατρέξτε στο
+  [`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs)
+  για λεπτομέρειες υλοποίησης, μέχρι να διατεθεί επίσημη τεκμηρίωση.
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## Pipeline συναλλαγών
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+Οι συναλλαγές που υποβάλλονται στο Gateway διέρχονται από ένα pipeline πέντε σταδίων προτού καταχωριστεί η κατάστασή τους:
+
+1. **Dedup** - φιλτράρει διπλότυπες συναλλαγές πριν εισέλθουν στο pipeline
+2. **SigVerify** - επαληθεύει τις υπογραφές των συναλλαγών με βάση το δημόσιο κλειδί του υπογράφοντος
+3. **Sequencer** - ταξινομεί ντετερμινιστικά τις έγκυρες συναλλαγές ώστε να δημιουργηθεί ένα κανονικό ιστορικό
+4. **Executor** - εκτελεί τις συναλλαγές στο επίπεδο λογαριασμών του καναλιού (BOB Cache + AccountsDB), ενημερώνοντας τα υπόλοιπα off-chain
+5. **Settler** - καταχωρίζει τα συσσωρευμένα αποτελέσματα των συναλλαγών στην PostgreSQL και ενημερώνει την προσωρινή μνήμη Redis· δημιουργεί νέα blockhashes για τον επόμενο κύκλο μπλοκ. Ο διακανονισμός στο Mainnet (κλήση του `ReleaseFunds`) πραγματοποιείται ξεχωριστά από την υπηρεσία `operator-private-channel`
+
+## Βασικά χαρακτηριστικά
+
+### Ιδιωτικότητα
+
+Οι μεταφορές μεταξύ των συμμετεχόντων του καναλιού δεν καταγράφονται στο Solana Mainnet. Μόνο οι καταθέσεις (είσοδος στο κανάλι) και οι τελικές αναλήψεις (έξοδος από το κανάλι) εμφανίζονται on-chain. Οι ταυτότητες των αντισυμβαλλομένων και τα ποσά των μεταφορών δεν είναι ορατά σε εξωτερικούς παρατηρητές κατά τη λειτουργία του καναλιού.
+
+### Επιδόσεις
+
+Το off-chain pipeline αφαιρεί τον χρόνο μπλοκ της Solana από την κρίσιμη διαδρομή. Οι μεταφορές επιβεβαιώνονται όταν τις επεξεργάζεται ο sequencer και όχι όταν επιβεβαιώνεται ένα μπλοκ της Solana. Αυτό επιτρέπει τελεσιδικία (finality) κάτω του δευτερολέπτου και διεκπεραιωτική ικανότητα πέρα από το εγγενές TPS της Solana για μεταφορές σε επίπεδο εφαρμογής.
+
+### Διακανονισμός
+
+Κάθε ανάληψη προστατεύεται από μια on-chain απόδειξη Sparse Merkle Tree. Η ρίζα SMT αποθηκεύεται στο `Instance.withdrawal_transactions_root` του προγράμματος Escrow. Όταν καλείται το `ReleaseFunds`, το πρόγραμμα επαληθεύει πρώτα μια απόδειξη αποκλεισμού για ένα άγνωστο μέχρι τώρα nonce έναντι της τρέχουσας on-chain ρίζας και στη συνέχεια επαληθεύει μια ξεχωριστή απόδειξη εγκλεισμού για αυτό το nonce έναντι της νέας ρίζας που παρέχει ο καλών. Μόνο αφού περάσουν και οι δύο έλεγχοι αποθηκεύει τη νέα ρίζα, καθιστώντας αδύνατη τη διπλή δαπάνη (double-spend) ακόμη και αν διαρρεύσει το κλειδί ενός operator.
+
+## Μοντέλο ασφάλειας
+
+**Κλειδί admin** - ελέγχει τη δημιουργία εγκατάστασης (`CreateInstance`) και την παροχή operators (`AddOperator` / `RemoveOperator`). Η παραβίαση του κλειδιού admin επιτρέπει την αυθαίρετη παροχή operators. Το `SetNewAdmin` μεταβιβάζει την εξουσία admin αμετάκλητα σε ένα μόνο βήμα· προστατέψτε ανάλογα το κλειδί admin.
+
+**Κλειδιά operator** - μπορούν να καλέσουν τα `ReleaseFunds` και `ResetSmtRoot`. Δεν μπορούν να αποδεσμεύσουν κεφάλαια χωρίς έγκυρη απόδειξη αποκλεισμού SMT έναντι της τρέχουσας on-chain ρίζας. Ο on-chain έλεγχος `verify_smt_exclusion_proof` αποτελεί την τελευταία γραμμή άμυνας απέναντι σε μη εξουσιοδοτημένες αναλήψεις: ένα παραβιασμένο κλειδί operator από μόνο του δεν αρκεί για να αδειάσει το escrow.
+
+**Ρίζα SMT** - αποθηκεύεται on-chain στο `Instance.withdrawal_transactions_root`. Ενημερώνεται ατομικά με κάθε κλήση του `ReleaseFunds`. Επειδή κάθε απόδειξη πρέπει να αναφέρεται σε ένα άγνωστο μέχρι τώρα nonce, η διπλή δαπάνη του ίδιου υπολοίπου καναλιού είναι αδύνατη ακόμη και αν διαρρεύσει το κλειδί ενός operator.
+
+**Εναλλαγή δέντρου** - το `Instance.current_tree_index` παρακολουθεί τις εποχές του δέντρου. Όταν καλείται το `ResetSmtRoot`, αυξάνει τον δείκτη δέντρου και ακυρώνει όλα τα nonces της προηγούμενης εποχής του δέντρου, παρέχοντας καθαρή αφετηρία για νέους κύκλους διακανονισμού.
+
+## Ασφάλεια λειτουργικών κλειδιών
+
+<Warning>
+  Οι off-chain υπηρεσίες χρησιμοποιούν δικό τους λεξιλόγιο υπογραφόντων, άσχετο με τις on-chain εξουσίες admin/operator που περιγράφονται στο Μοντέλο ασφάλειας παραπάνω. Το `ADMIN_PRIVATE_KEY` απαιτείται για κάθε υπηρεσία operator και πληρώνει τα τέλη συναλλαγών· ένα ξεχωριστό, προαιρετικό `OPERATOR_PRIVATE_KEY` παρέχει την on-chain υπογραφή Operator για τα `ReleaseFunds` και `ResetSmtRoot`, και όταν δεν έχει οριστεί, χρησιμοποιεί την τιμή του `ADMIN_PRIVATE_KEY`. Μην τοποθετείτε ποτέ το κλειδί admin της εγκατάστασης σε επίπεδο πρωτοκόλλου (που χρησιμοποιείται για `CreateInstance` / `AddOperator` / `SetNewAdmin`) σε καμία από τις δύο μεταβλητές και μην το εκθέτετε κατά την εκτέλεση· κρατήστε αυτό το κλειδί cold και εκτός σύνδεσης.
+</Warning>
+
+Τα `ReleaseFunds` και `ResetSmtRoot` απαιτούν δύο on-chain υπογραφές: τον πληρωτή των τελών (από το `ADMIN_PRIVATE_KEY`) και την εξουσία του Operator PDA (από το `OPERATOR_PRIVATE_KEY` ή, αν δεν έχει οριστεί, από το `ADMIN_PRIVATE_KEY`). Η περιγραφή της ανάπτυξης στο devnet σε αυτόν τον οδηγό τοποθετεί το keypair του operator που δημιουργήθηκε στο `ADMIN_PRIVATE_KEY` και αφήνει το `OPERATOR_PRIVATE_KEY` αρρύθμιστο, οπότε το ίδιο keypair καλύπτει και τους δύο ρόλους υπογράφοντος. Αντιμετωπίστε όποιο κλειδί καταλήγει στο `ADMIN_PRIVATE_KEY` με τους ίδιους ελέγχους όπως το ιδιωτικό κλειδί ενός hot wallet:
+
+- Αποθηκεύστε το μόνο στο αρχείο `.env` που περιλαμβάνεται στο gitignore, ποτέ στο `.env.devnet` ή σε οποιαδήποτε διαμόρφωση γίνεται commit
+- Για αναπτύξεις παραγωγής, εξετάστε τη χρήση διαχειριστή μυστικών (AWS Secrets Manager, HashiCorp Vault) αντί για μεταβλητή περιβάλλοντος σε απλό κείμενο
+- Το keypair του admin της εγκατάστασης σε επίπεδο πρωτοκόλλου (που χρησιμοποιείται για κλήση των `AddOperator` / `SetNewAdmin`) πρέπει να παραμένει cold· χρειάζεται μόνο κατά τη ρύθμιση της εγκατάστασης και την παροχή operators και όχι κατά την εκτέλεση
+
+Το `SetNewAdmin` μεταβιβάζει τα δικαιώματα admin **αμετάκλητα σε μία μόνο συναλλαγή**: ο τρέχων admin δεν έχει δυνατότητα ανάκτησης χωρίς τη συνεργασία του νέου admin. Μην το καλέσετε χωρίς να επαληθεύσετε τη διεύθυνση προορισμού.
+
+## Επόμενα βήματα
+
+<Columns cols={2}>
+  <Card
+    title="Quickstart"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Ρυθμίστε το περιβάλλον σας και δημιουργήστε clients TypeScript.
+  </Card>
+  <Card title="Κανάλια" href="/developers/docs/tools/private-channels/concepts/channels">
+    Κατανοήστε τους συμμετέχοντες και τον κύκλο ζωής του καναλιού.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Κατανοήστε πώς επαληθεύονται on-chain οι αποδείξεις ανάληψης.
+  </Card>
+  <Card
+    title="Εντολές"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    Πλήρης αναφορά εντολών για όλα τα προγράμματα.
+  </Card>
+</Columns>

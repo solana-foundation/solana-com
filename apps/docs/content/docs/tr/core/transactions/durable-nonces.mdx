@@ -1,0 +1,109 @@
+---
+title: Kalıcı Nonce'lar
+sidebarTitle: "Kalıcı nonce'lar"
+description:
+  Solana'da kalıcı nonce'ların çevrimdışı imzalama ve gecikmeli işlem gönderimi için nasıl çalıştığı; nonce yaşam döngüsü, tespit, doğrulama ve hata davranışı dahil.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **Özet**
+
+  Kalıcı nonce işlemleri, son blockhash'in yerine saklanan bir nonce değerini
+  kullanır ve bir işlem için geçerli olan 150 slot'luk süre sınırını ortadan
+  kaldırır. Bu sayede çevrimdışı imzalama ve gecikmeli gönderim mümkün olur.
+</Info>
+
+<Warning>
+  Kalıcı nonce'lar gelecekteki bir sürümde kullanımdan kaldırılabilir. Ayrıntılar için [SIMD
+  tartışmasına](https://github.com/solana-foundation/solana-improvement-documents/discussions/415)
+  bakın.
+</Warning>
+
+## Kalıcı nonce'lar
+
+Kalıcı nonce işlemi, son blockhash'in yerine saklanan bir nonce değerini
+kullanır ve 150 slot'luk süre sınırını ortadan kaldırır. Bu sayede çevrimdışı
+imzalama ve gecikmeli gönderim mümkün olur.
+
+### Nonce işlemleri nasıl çalışır?
+
+Nonce hesabı, üç alan içeren bir `State::Initialized` değerini saklayan ve
+System Program'a ait olan bir hesaptır: bir **authority** pubkey'i (nonce'u
+ilerletebilecek yetkili), bir **durable nonce** değeri (yakın tarihli bir
+blockhash'ten türetilen bir hash) ve **lamports per signature** (nonce en son
+ilerletildiğinde geçerli olan ücret oranı).
+
+Kalıcı nonce kullanmak için:
+
+1. `CreateAccount` + `InitializeNonceAccount` ile bir nonce hesabı oluşturup
+   başlatın
+2. İşlemi, **ilk talimat** olarak `AdvanceNonceAccount` ve `recent_blockhash`
+   olarak nonce değeri kullanılacak şekilde oluşturun
+3. İşlemi imzalayın (nonce'un süresi dolmadığı için çevrimdışı yapılabilir)
+4. Hazır olduğunuzda gönderin
+
+### Nonce hesabı oluşturma ve kullanma
+
+Bu örnek bir nonce hesabı oluşturur, saklanan nonce'u okur ve bu nonce'u
+kullanarak bir SOL transferi gönderir. Ödeyen hesabın otomatik olarak
+fonlanabilmesi için yerel bir validator kullanır.
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce`, saklanan nonce'u işlemin
+ömrü olarak ayarlar ve gerekli `AdvanceNonceAccount` talimatını başa ekler.
+İlerletme talimatının ilk sırada kalması için işlemin diğer talimatlarını kalıcı
+nonce ömrünü uyguladıktan sonra ekleyin.
+
+Bu işlem işlendikten sonra nonce hesabı yeni bir değer içerir. Başka bir işlem
+oluşturmadan önce hesabı yeniden getirin; önceki nonce ile imzalanmış bir işlem
+tekrar gönderilemez.
+
+### Nonce tespiti
+
+Runtime, ilk talimatın (indeks
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0) `AdvanceNonceAccount` talimatıyla System Program'a yapılan bir çağrı olup
+olmadığını kontrol ederek nonce işlemlerini tespit eder. Nonce hesabı, bu
+talimatın ilk hesabı olmalı ve yazılabilir olmalıdır. Bkz.
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121).
+
+### Nonce doğrulama akışı
+
+Bir işlemin `recent_blockhash` değeri `BlockhashQueue` içinde bulunamadığında,
+validator bunun geçerli bir nonce işlemi olup olmadığını
+[`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180) aracılığıyla kontrol eder:
+
+1. Nonce'un saklanan `durable_nonce` değeri, bir sonraki kalıcı nonce'tan (mevcut
+   blockhash'ten türetilir) farklı olmalıdır. Bu, nonce'un bu blokta daha önce
+   kullanılmadığından emin olur
+2. Nonce hesabı yüklenmiş olmalı ve `State::Initialized` olarak ayrıştırılmalıdır
+3. Saklanan `durable_nonce`, işlemin `recent_blockhash` değeriyle eşleşmelidir
+
+Nonce yetkilisinin imza kontrolü daha sonra yapılır
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)).
+
+Tüm kontroller başarılı olursa nonce, yürütme başlamadan önce bir sonraki kalıcı
+nonce değerine ilerletilir. Yürütme başarısız olsa bile ilerletilmiş nonce ve
+ücreti düşülmüş ücret ödeyen hesap yine de işlenir (ücretler toplanırken
+tekrar oynatma önlenir).
+
+### Nonce hata davranışı
+
+Bir nonce işlemi **doğrulamada başarısız olursa** (nonce zaten kullanılmış,
+yetkili imzalamamış, hesap bulunamamış), işlemin tamamı düşürülür. Ücret
+tahsil edilmez, durum değişikliği olmaz.
+
+Bir nonce işlemi **doğrulamayı geçer ancak yürütme başarısız olursa** (bir talimat
+hata döndürürse), nonce yine de ilerletilir ve ücretler yine de tahsil edilir.
+Bu, işlemin tekrar oynatılmasını önlerken validator'ün ücretinin
+karşılanmasını sağlar.

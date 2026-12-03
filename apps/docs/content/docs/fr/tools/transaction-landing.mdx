@@ -1,0 +1,440 @@
+---
+title: Inclusion des transactions
+sidebarTitle: "Inclusion des transactions"
+description:
+  "Comment faire inclure vos transactions sur le mainnet : fournisseurs RPC, paramètres d'envoi, frais de priorité, limites de calcul, nouvelles tentatives, niveaux de confirmation et gestion des erreurs."
+---
+
+## Infrastructure RPC
+
+[Les points de terminaison publics](/developers/docs/references/clusters#solana-public-rpc-endpoints)
+(`api.mainnet.solana.com`) sont soumis à des limites de débit et ne sont couverts
+par aucun SLA. Ils conviennent au développement, mais ne sont pas destinés aux
+charges de production. Utilisez un [fournisseur RPC privé](https://solana.com/rpc) en production.
+
+Pour choisir un fournisseur RPC, comparez :
+
+- **Fiabilité** : un SLA avec un engagement de disponibilité
+- **Latence** : proximité géographique avec vos utilisateurs et vos serveurs
+- **Couverture des méthodes** : les méthodes RPC dont votre charge de travail a
+  besoin, et une profondeur d'historique couvrant votre période de
+  rapprochement
+- **Inclusion des transactions** : connexions stakées, API de frais de priorité
+  et prise en charge des bundles si votre charge de travail en dépend
+- **Gestion des identifiants** : des clés distinctes par environnement et un
+  moyen de les renouveler
+
+Pour consulter la liste complète des fournisseurs RPC, reportez-vous au guide
+[Fournisseurs d'infrastructure RPC](https://solana.com/rpc).
+
+### Configuration RPC redondante
+
+Comme tout fournisseur de services réseau, les fournisseurs RPC peuvent subir
+des interruptions ou des périodes de performances dégradées. Pour que votre
+application soit résiliente, configurez-la afin qu'elle utilise plusieurs
+fournisseurs RPC.
+
+[Solana Kit](https://github.com/anza-xyz/kit/tree/main/packages/rpc-transport-http)
+fournit une bibliothèque permettant de personnaliser les transports RPC, ce qui
+vous permet de créer votre propre client RPC redondant. Voici un exemple de
+la façon de l'utiliser pour créer un client RPC redondant :
+
+```ts
+import { RpcTransport } from "@solana/rpc-spec";
+import { RpcResponse } from "@solana/rpc-spec-types";
+import { createHttpTransport } from "@solana/rpc-transport-http";
+
+// Create a transport for each RPC server
+const transports = [
+  createHttpTransport({ url: "https://mainnet-beta.my-server-1.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-2.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-3.com" })
+];
+
+// Create a wrapper transport that distributes requests to them
+let nextTransport = 0;
+async function roundRobinTransport<TResponse>(
+  ...args: Parameters<RpcTransport>
+): Promise<RpcResponse<TResponse>> {
+  const transport = transports[nextTransport];
+  nextTransport = (nextTransport + 1) % transports.length;
+  return await transport(...args);
+}
+```
+
+Si vous préférez ne pas créer vos propres outils de routage, vous pouvez
+utiliser un service tiers comme [Iron Forge](https://www.ironforge.sanctum.so/) pour
+gérer le routage à votre place.
+
+## Inclusion des transactions
+
+Sur Devnet, les transactions sont incluses assez facilement. Sur Mainnet, vous
+êtes en concurrence pour l'espace dans les blocs. Pour augmenter les chances que
+votre transaction soit incluse dans un bloc, vous devez vous assurer qu'elle est
+correctement assemblée. Cela signifie :
+
+- inclure un blockhash récent avant d'envoyer la transaction
+- inclure dans la transaction une instruction de frais de priorité avec des frais
+  de priorité compétitifs
+- inclure dans la transaction une instruction de limite d'unités de calcul, avec
+  une limite fondée sur l'estimation des unités de calcul nécessaires à la
+  transaction
+
+Vous devriez en outre envisager d'autres outils, comme les Jito Bundles, pour
+augmenter les chances que votre transaction soit incluse dans un bloc.
+Examinons ces outils plus en détail.
+
+### Configuration de l'envoi des transactions
+
+Lorsque vous envoyez des transactions sur Mainnet, configurez ces paramètres
+pour obtenir de bons taux d'inclusion :
+
+**Gestion du blockhash :**
+
+- Récupérez-le avec le niveau d'engagement `confirmed`
+- Conservez le `lastValidBlockHeight` renvoyé par `getLatestBlockhash` : il
+  indique quand votre transaction expire
+- Un blockhash est valide pendant 150 blocs, soit environ 30 secondes avec des
+  slots de 200 ms. Pour convertir des slots en temps réel, consultez
+  [règlement et finalité](/developers/docs/defi/finality)
+
+**Options d'envoi :**
+
+- `maxRetries: 0` — Désactive les nouvelles tentatives automatiques du RPC. Gérez
+  les nouvelles tentatives vous-même afin de pouvoir actualiser le blockhash
+  si nécessaire.
+- `skipPreflight: true` — Ignore la simulation avant l'envoi. Ne l'utilisez que
+  si la transaction a déjà été simulée, par exemple pour estimer ses unités de
+  calcul. Sinon, laissez-le à `false` afin que la simulation détecte les
+  erreurs avant que des frais ne soient dépensés.
+
+```typescript
+import { createSolanaRpc } from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+
+// 1. Get blockhash with confirmed commitment
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// 2. Build and sign your transaction with the blockhash
+// ... (transaction building code)
+
+// 3. Send with production settings
+const signature = await rpc
+  .sendTransaction(encodedTransaction, {
+    encoding: "base64",
+    maxRetries: 0n, // Handle retries yourself
+    skipPreflight: true, // Only after the transaction has been simulated
+    preflightCommitment: "confirmed"
+  })
+  .send();
+
+// 4. Track expiration using lastValidBlockHeight
+const { lastValidBlockHeight } = latestBlockhash;
+// Stop retrying when current block height exceeds lastValidBlockHeight
+```
+
+### Utiliser les frais de priorité
+
+Chaque transaction Solana nécessite des frais de transaction, payés en SOL. Ces
+frais se composent de deux parties : les frais de base et les frais de
+priorité. La moitié des frais de base est brûlée et l'autre moitié revient au
+validator qui traite la transaction. Les frais de priorité sont des frais
+facultatifs qui augmentent les chances que le leader actuel traite votre
+transaction.
+
+**Fonctionnement des frais :**
+
+```
+Total fee = Base fee (5,000 lamports per signature) + Priority fee
+Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
+Priority fee (v1 only) = Absolute total in lamports set in the message config
+```
+
+Les frais de base sont une constante du protocole ; voir
+[frais de transaction](/developers/docs/core/fees). Les niveaux de frais de priorité évoluent avec la
+demande : consultez donc la distribution actuelle via
+[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)
+ou l'API de frais d'un fournisseur plutôt que dans la documentation.
+
+**Exemple d'implémentation :**
+
+Le package
+[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)
+fournit une fonction utilitaire permettant de mettre à jour ou d'ajouter
+facilement à une transaction l'instruction de prix de l'unité de calcul (en
+micro-lamports).
+
+```typescript
+import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
+
+const tx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([myInstructions], m),
+  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+);
+```
+
+**Obtenir des estimations de frais :** la plupart des fournisseurs RPC
+proposent des API de frais de priorité :
+
+- [API Carbium Priority Fee](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
+- [API Helius Priority Fee](https://docs.helius.dev/solana-apis/priority-fee-api)
+- [Module complémentaire QuickNode Priority Fee](https://marketplace.quicknode.com/add-on/solana-priority-fee)
+- [API Triton Priority Fees](https://docs.triton.one/chains/solana/improved-priority-fees-api)
+
+Pour le détail complet du fonctionnement des frais, consultez [Frais de transaction](/developers/docs/core/fees)
+et notre guide :
+[Comment ajouter des frais de priorité à une transaction](/developers/cookbook/transactions/add-priority-fees).
+
+### Optimiser les unités de calcul
+
+Sur Solana, le calcul est en pratique une mesure de la quantité de travail
+effectuée par le programme. Une transaction peut utiliser au maximum 1,4 million
+d'unités de calcul, un plafond fixe. Les limites par bloc et par compte
+inscriptible sont soumises à des feature gates
+([SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md),
+[SIMD-0306](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0306-raise-account-cu-limits.md))
+et évoluent avec la durée du slot selon
+[SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md).
+Avec l'objectif actuel de 200 ms, elles s'élèvent à 50 millions d'unités de
+calcul par bloc et à 20 millions par compte inscriptible et par bloc. Vérifiez
+les valeurs en vigueur par rapport aux feature gates actives ; le [budget de calcul](/developers/docs/core/fees/compute-budget)
+explique le mécanisme.
+
+Lorsque vous soumettez une transaction, vous devez estimer la quantité de calcul
+qui sera utilisée et définir la limite d'unités de calcul en conséquence : il
+s'agit en effet de demander quelle part de la capacité totale doit être
+réservée à votre transaction. En pratique, estimer correctement les unités de
+calcul nécessaires à votre transaction est donc essentiel pour qu'elle soit
+incluse dans un bloc (et important pour gérer vos frais de priorité).
+
+L'API JSON RPC de Solana propose une méthode
+[`simulatetransaction`](/developers/docs/rpc/http/simulatetransaction) qui peut servir à estimer les unités de calcul
+nécessaires à une transaction, en incluant une estimation des unités de calcul
+qui seront utilisées.
+[`@solana/kit`](https://github.com/anza-xyz/kit) fournit des fonctions utilitaires
+qui estiment les limites de ressources d'une transaction et les définissent sur
+le message en une seule étape (en utilisant la méthode `simulatetransaction` en
+coulisses). Pour les transactions de version 1, ces fonctions estiment
+également la limite de taille des données des comptes chargés.
+
+```ts
+import {
+  estimateResourceLimitsFactory,
+  estimateAndSetResourceLimitsFactory
+} from "@solana/kit";
+
+const estimateResourceLimits = estimateResourceLimitsFactory({ rpc });
+const estimateAndSetResourceLimits = estimateAndSetResourceLimitsFactory(
+  estimateResourceLimits
+);
+const txWithResourceLimits = await estimateAndSetResourceLimits(tx);
+```
+
+<Info>
+  Si vous créez et envoyez des transactions avec un client à plugins Kit, vous
+  n'avez généralement pas besoin de cette étape : le client ajoute pour vous
+  les instructions de budget de calcul lors de l'envoi (`.sendTransaction()`).
+  Le flux manuel ci-dessus s'applique lorsque vous assemblez directement les
+  transactions avec `@solana/kit`.
+</Info>
+
+En production, si vous répétez plusieurs fois le même type de transaction,
+envisagez de mettre en cache l'estimation de calcul pour ce type de transaction
+afin d'éviter le surcoût d'une estimation des unités de calcul à chaque fois.
+
+### Jito Bundles
+
+Les Jito Bundles regroupent plusieurs transactions afin qu'elles s'exécutent de
+manière atomique et dans l'ordre lorsqu'un leader connecté à Jito les inclut.
+Les bundles sont soumis au réseau Jito avec un pourboire, qui constitue une
+incitation à l'inclusion et non une garantie.
+
+**Ressources :**
+
+- [Documentation Jito](https://docs.jito.wtf/lowlatencytxnsend/)
+- [🎥 Vidéo : Jito Bundles](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
+- [Guide QuickNode sur les Jito Bundles](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+
+### Stratégies de nouvelle tentative
+
+Une transaction peut échouer pour de nombreuses raisons. Contrairement aux API
+de paiement traditionnelles qui renvoient immédiatement un succès ou un échec,
+une transaction Solana nécessite un suivi de confirmation.
+
+**Concepts clés :**
+
+- **Expiration du blockhash** : une transaction est valide pendant 150 blocs à
+  partir de son blockhash, soit environ 30 secondes avec des slots de 200 ms.
+  Cette durée varie selon la production des blocs ; utilisez donc
+  `lastValidBlockHeight` pour savoir quand le blockhash a expiré
+- **Idempotence** : soumettre à nouveau la même transaction signée est sans
+  risque ; elle porte la même signature et ne s'exécute qu'une fois au maximum.
+  Une transaction reconstruite avec un nouveau blockhash est une nouvelle
+  transaction : ne la reconstruisez donc qu'une fois le blockhash de la
+  transaction d'origine expiré
+- **Backoff exponentiel** : évitez de saturer le réseau avec des nouvelles
+  tentatives trop rapprochées
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  sendAndConfirmTransactionFactory,
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED
+} from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+const rpcSubscriptions = createSolanaRpcSubscriptions(process.env.RPC_WSS_URL!);
+
+const sendAndConfirmTransaction = sendAndConfirmTransactionFactory({
+  rpc,
+  rpcSubscriptions
+});
+
+// Send with automatic confirmation tracking and block height monitoring
+try {
+  await sendAndConfirmTransaction(signedTransaction, {
+    commitment: "confirmed",
+    // Optional: abort after 45 seconds
+    abortSignal: AbortSignal.timeout(45_000)
+  });
+} catch (e) {
+  if (isSolanaError(e, SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED)) {
+    // Blockhash expired—rebuild transaction with fresh blockhash and retry
+    rebuildAndRetryTransaction(); // implement your own logic for rebuilding and retrying the transaction
+  }
+  throw e;
+}
+```
+
+La fonction `sendAndConfirmTransactionFactory` de `@solana/kit` gère
+automatiquement l'interrogation de confirmation et le suivi de la hauteur de
+bloc. Elle lève l'erreur `SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED` lorsque le
+blockhash de la transaction expire, ce qui signale que vous devez reconstruire
+la transaction avec un nouveau blockhash.
+
+### Ressources supplémentaires
+
+- [Confirmation & finalité](/developers/docs/core/transactions/confirmation)
+- [Helius : comment faire inclure vos transactions sur Solana](https://www.helius.dev/blog/how-to-land-transactions-on-solana)
+- [QuickNode : stratégies pour optimiser les transactions Solana](https://www.quicknode.com/docs/solana/transactions)
+
+## Comprendre les niveaux de confirmation
+
+Solana expose trois niveaux d'engagement :
+
+| Niveau       | Définition                | Cas d'usage                             |
+| ----------- | ------------------------- | ------------------------------------ |
+| `processed` | Dans un bloc, pas encore voté | Retour immédiat dans l'interface uniquement    |
+| `confirmed` | Identique à `finalized`       | Code existant ; suppression prévue   |
+| `finalized` | Certifié par les validators   | Affichage destiné aux utilisateurs et enregistrements      |
+
+Un bloc est finalisé environ 150 millisecondes après sa production, et
+`confirmed` renvoie le même bloc : attendre `finalized` ne coûte donc rien de
+plus. Utilisez `finalized` pour tout ce qui alimente un registre de référence.
+Raccourcissez tout délai d'expiration, toute nouvelle tentative ou tout délai
+d'interface dimensionné pour une attente de plusieurs secondes.
+[Règlement et finalité](/developers/docs/defi/finality) explique comment fonctionne la finalité, quel
+niveau utiliser pour le blockhash et pour le résultat, et pourquoi la finalité
+du protocole n'est pas une finalité juridique.
+
+Pour en savoir plus sur la vérification du statut d'une transaction, consultez
+[Interagir avec Solana](/developers/docs/payments/interacting-with-solana).
+
+## Gestion des erreurs
+
+Solana Kit fournit des erreurs typées via `isSolanaError()`. Utilisez des codes
+d'erreur spécifiques plutôt qu'une comparaison de chaînes :
+
+```typescript
+import {
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE,
+  SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+  SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND,
+  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  type SolanaErrorCode
+} from "@solana/kit";
+
+function handlePaymentError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  // Errors arrive wrapped, sometimes several levels deep (for example
+  // "Transaction simulation failed" from client.sendTransaction), with the
+  // specific code further down the `cause` chain. Check every level.
+  const chain: unknown[] = [];
+  for (let c: unknown = error; c; c = isSolanaError(c) ? c.cause : undefined) {
+    chain.push(c);
+  }
+  const has = (code: SolanaErrorCode) =>
+    chain.some((c) => isSolanaError(c, code));
+
+  // Blockhash expired—rebuild and retry
+  if (
+    has(SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED) ||
+    has(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+  ) {
+    return { message: "Transaction expired—rebuilding", retryable: true };
+  }
+
+  // Insufficient SOL for fees
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE)) {
+    return { message: "Not enough SOL for fees", retryable: false };
+  }
+
+  // Fee payer account has never been funded ("no record of a prior credit")
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND)) {
+    return { message: "Fee payer account is not funded", retryable: false };
+  }
+
+  // Insufficient SOL or token balance: the System Program and the Token
+  // programs both return custom error 1. Other programs use code 1 for
+  // other errors, so check `context.index` if your transaction calls them.
+  if (
+    chain.some(
+      (c) =>
+        isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) &&
+        c.context.code === 1
+    )
+  ) {
+    return { message: "Insufficient balance", retryable: false };
+  }
+
+  // Unknown error
+  console.error("Payment error:", error);
+  return { message: "Payment failed—please retry", retryable: true };
+}
+```
+
+Les erreurs de simulation preflight sont rejetées avec une erreur de premier
+niveau `Transaction simulation failed` et portent le code précis plus bas dans
+la chaîne `cause`, c'est pourquoi le gestionnaire vérifie chaque niveau.
+`BLOCK_HEIGHT_EXCEEDED` est levée au premier niveau.
+
+**Codes d'erreur courants :**
+
+| Code d'erreur                   | Cause                 | Résolution                                                                                                 |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `BLOCK_HEIGHT_EXCEEDED`      | Blockhash expiré     | Reconstruire avec un nouveau blockhash                                                                             |
+| `BLOCKHASH_NOT_FOUND`        | Blockhash introuvable   | Reconstruire avec un nouveau blockhash                                                                             |
+| `INSUFFICIENT_FUNDS_FOR_FEE` | SOL insuffisants        | Alimenter le compte payeur des frais ou utiliser l'[abstraction des frais](/developers/docs/payments/send-payments/payment-processing/fee-abstraction) |
+| `INSTRUCTION_ERROR__CUSTOM` (code 1) | SOL ou tokens insuffisants pour le transfert | L'utilisateur doit disposer d'un solde plus élevé                                                          |
+| `ACCOUNT_NOT_FOUND`          | Compte manquant ou payeur des frais non alimenté | Alimenter le payeur des frais, ou créer l'ATA dans la transaction |
+
+## Transactions sans frais de gas
+
+Les utilisateurs s'attendent à payer en stablecoins, sans avoir à acquérir de SOL
+pour les frais de réseau. Les transactions sans frais de gas résolvent ce
+problème, un peu comme les utilisateurs de Venmo qui ne se préoccupent pas des
+frais ACH. Consultez
+[Abstraction des frais](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)
+pour l'implémentation complète.

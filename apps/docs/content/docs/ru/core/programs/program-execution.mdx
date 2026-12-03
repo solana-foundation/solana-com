@@ -1,0 +1,187 @@
+---
+title: Выполнение программ
+sidebarTitle: "Выполнение программ"
+description:
+  "Как Solana компилирует и выполняет программы: виртуальная машина sBPF, модель вычислительных единиц, кеш программ и системные вызовы."
+type: conceptual
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/program-deployment
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+{/* TOC: Compilation, Write programs, Program execution model, Program cache, Syscalls */}
+
+<Info>
+  **Кратко**
+
+  Программы компилируются в sBPF через LLVM и выполняются в изолированной VM с
+  лимитом 1,4 млн CU на транзакцию. Среда выполнения кеширует до 512
+  скомпилированных программ, предоставляет системные вызовы (syscalls) для
+  логирования, CPI, криптографии и работы с памятью, а новые развёртывания
+  откладывает на 1 slot.
+</Info>
+
+## Компиляция
+
+Solana использует [LLVM](https://llvm.org/) для компиляции программ в
+бинарные файлы [ELF](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format),
+содержащие Solana Bytecode Format (sBPF). ELF-файл хранится ончейн в
+исполняемом аккаунте.
+
+<Note>
+  sBPF — это собственный вариант байткода [eBPF](https://en.wikipedia.org/wiki/EBPF),
+  адаптированный для среды выполнения Solana. Это не стандартный eBPF: в нём есть
+  модификации, специфичные для Solana.
+</Note>
+
+## Написание программ
+
+Программы Solana преимущественно пишутся на
+[Rust](https://rust-book.cs.brown.edu/title-page.html) одним из трёх
+подходов:
+
+<Columns cols={2}>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs">
+    Фреймворк, использующий макросы Rust для сокращения шаблонного кода.
+    Рекомендуется большинству разработчиков.
+  </Card>
+  <Card title="Pinocchio" href="/developers/docs/clients/official/rust#program-crates">
+    Лёгкая библиотека Rust с нулевым копированием (zero-copy), оптимизированная по
+    расходу вычислительных единиц и размеру бинарного файла. Включает
+    крейты для конкретных программ с типовыми CPI.
+  </Card>
+  <Card title="Нативный Rust" href="/developers/docs/programs/rust">
+    Чистый Rust без фреймворков. Даёт полный контроль, но требует больше
+    ручной реализации.
+  </Card>
+</Columns>
+
+О концепциях CPI и примерах, применимых ко всем этим подходам, см. в разделе [Cross-Program Invocations](/developers/docs/core/cpi).
+
+## Модель выполнения программ
+
+При обработке транзакции среда выполнения последовательно исполняет каждую
+инструкцию через
+[`process_message()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15).
+Для каждой инструкции среда выполнения:
+
+1. **Подготавливает контекст инструкции.** Вызывает
+   [`prepare_next_top_level_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436),
+   чтобы сопоставить индексы аккаунтов инструкции, установить флаги подписанта и
+   возможности записи и настроить
+   [`TransactionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L467).
+
+2. **Проверяет предкомпилированные программы.** Если программа является
+   [precompile](/developers/docs/core/programs/precompiles), среда выполнения вызывает
+   [`process_precompile()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L491).
+   Этот вызов по-прежнему помещает кадр стека и извлекает его (через `push()` и `pop()`),
+   но обходит виртуальную машину sBPF и поиск в кеше программ, выполняя нативный код
+   напрямую.
+
+3. **Помещает кадр стека.** (Шаги 3–6 выполняются внутри
+   [`InvokeContext::process_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L481)
+   и
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507),
+   вызываемых из `process_message()`.) Вызывает
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233)
+   у
+   [`InvokeContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L184),
+   что увеличивает высоту стека инструкций и обеспечивает соблюдение правила
+   реентерабельности: программа может повторно войти в саму себя, только если **непосредственный** вызывающий
+   (программа на текущей вершине стека инструкций) — та же самая программа.
+   Глубокая саморекурсия (A -> A -> A) разрешена с учётом ограничений глубины стека.
+   Другие шаблоны реентерабельности (например, A вызывает B, а B вызывает A) возвращают
+   `InstructionError::ReentrancyNotAllowed`.
+
+4. **Определяет программу.** Среда выполнения вызывает
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507),
+   который определяет загрузчик. Если владелец program account — это
+   [native loader](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L517),
+   программа является встроенной, и её функция точки входа ищется напрямую
+   в
+   [`ProgramCacheForTxBatch`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L706).
+   Если владелец — один из BPF-загрузчиков (`bpf_loader_deprecated`,
+   `bpf_loader`, `bpf_loader_upgradeable` или `loader_v4`), вместо этого вызывается
+   собственная встроенная точка входа загрузчика.
+
+5. **Выполняет BPF-программу.** Для BPF-программ
+   [точка входа загрузчика](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L385)
+   находит скомпилированный исполняемый файл в кеше программ. Затем функция
+   [`execute()`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1449):
+   - Сериализует данные аккаунтов в плоский буфер параметров
+   - Создаёт виртуальную машину sBPF со стеком, кучей и областями памяти
+   - Запускает скомпилированный код, расходуя вычислительные единицы во время выполнения. Если
+     бюджет превышен, возвращает `ComputationalBudgetExceeded`.
+   - Десериализует данные аккаунтов из буфера обратно в состояние аккаунтов
+
+6. **Извлекает кадр стека.** Вызывает
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L268),
+   который проверяет, что инструкция не нарушила правила учёта среды выполнения
+   (балансы lamport сходятся, аккаунты только для чтения не изменялись,
+   размеры данных аккаунтов находятся в пределах лимитов).
+
+7. **Накапливает вычислительные единицы.** Вычислительные единицы, потраченные инструкцией,
+   добавляются к общему итогу транзакции через
+   [`saturating_add`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L53).
+
+## Кеш программ
+
+Среда выполнения поддерживает глобальный
+[`ProgramCache`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L677),
+в котором хранятся проверенные и скомпилированные программы. Он учитывает граф форков и отвечает за
+правила видимости развёртывания, вытеснение и перекомпиляцию на границе epoch.
+
+### Типы записей кеша
+
+У каждой кешированной программы есть
+[`ProgramCacheEntryType`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L132),
+который определяет её поведение во время выполнения:
+
+| Тип                                                                                                              | Описание                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`Loaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L147)             | Проверенная и скомпилированная программа, готовая к выполнению.                                                                                                                                                                                                                                              |
+| [`Builtin`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L149)            | Нативная программа, скомпилированная в бинарный файл validator (System, Vote, Compute Budget и т. д.). Не хранится ончейн.                                                                                                                                                                                      |
+| [`Unloaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L145)           | Ранее проверенная программа, скомпилированный исполняемый файл которой был вытеснен из памяти для освобождения места. По-прежнему отслеживает статистику использования. Может быть загружена повторно без повторной проверки.                                                                                                                             |
+| [`FailedVerification`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L134) | Tombstone для программ, не прошедших верификатор sBPF при текущем наборе функций. Может стать `Loaded`, если активация функций изменит правила верификации.                                                                                                                              |
+| [`Closed`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L139)             | Tombstone для программ, которые были явно закрыты или никогда не развёртывались. Также используется для аккаунтов (например, буферных аккаунтов), которые принадлежат загрузчику, но не содержат исполняемого кода.                                                                                                               |
+| [`DelayVisibility`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L141)    | Синтетический tombstone, возвращаемый [`ProgramCacheForTxBatch::find()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L755), когда запись `Loaded` существует, но ещё не вступила в силу (её `effective_slot` находится в будущем). Никогда не хранится в кеше напрямую. |
+
+### Задержка видимости
+
+Только что развёрнутые или обновлённые программы вступают в силу не сразу. Константа
+[`DELAY_VISIBILITY_SLOT_OFFSET`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L32)
+равна `1`, то есть программа, развёрнутая в slot N, становится действующей в slot
+N+1. В slot развёртывания любая попытка вызвать новую версию возвращает
+`DelayVisibility`, в результате чего среда выполнения сообщает "Program is not deployed."
+
+### Политика вытеснения
+
+Кеш вмещает до
+[`MAX_LOADED_ENTRY_COUNT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L31)
+(512) записей скомпилированных программ. При достижении лимита наименее используемые
+программы вытесняются в состояние `Unloaded`. Использование отслеживается с помощью
+[`tx_usage_counter`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L197)
+(увеличивается каждый раз, когда транзакция обращается к программе) и
+[`latest_access_slot`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L199).
+
+### Перекомпиляция на границе epoch
+
+Если активация функции изменяет
+[`ProgramRuntimeEnvironments`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L529)
+на границе epoch, все кешированные программы
+[перекомпилируются](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L1494)
+под новое окружение.
+
+## Возвращаемые данные
+
+Программы могут задавать возвращаемые данные с помощью системного вызова `sol_set_return_data`. Данные
+хранятся в структуре уровня транзакции
+[`TransactionReturnData`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L499),
+которая содержит байты данных и `program_id` программы, чья
+инструкция вызвала этот системный вызов. Максимальный размер — 1024 байта
+(`MAX_RETURN_DATA`).

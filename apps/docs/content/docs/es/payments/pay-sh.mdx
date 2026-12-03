@@ -1,0 +1,288 @@
+---
+title: Pay.sh
+description:
+  Acepta pagos por uso y por suscripción para APIs con la pasarela de línea de comandos de Pay.sh.
+type: guide
+related:
+  - /developers/docs/payments/accept-payments
+  - /developers/docs/payments/subscriptions/overview
+anchorAliases:
+  1-install-pay: install-pay
+  2-start-an-x402-sandbox-api: let-an-agent-pay-x402
+  3-launch-the-agent-with-pay: let-an-agent-pay-x402
+  4-make-one-x402-request: let-an-agent-pay-x402
+---
+
+[Pay.sh](https://pay.sh/) es una capa de pago de línea de comandos para APIs HTTP. Una pasarela de Pay
+devuelve un desafío HTTP `402 Payment Required`, verifica la prueba de pago
+del cliente y, a continuación, sirve o redirige el endpoint solicitado. Admite
+endpoints de pago por uso y planes de suscripción recurrentes.
+
+<Info>
+  Empieza con `--sandbox`. Utiliza una cuenta local efímera y con fondos, por lo que los
+  ejemplos no gastan fondos reales ni requieren configurar una wallet en mainnet.
+</Info>
+
+## Instalar Pay
+
+En macOS, instala el binario precompilado con Homebrew:
+
+```shell
+brew install pay
+pay --version
+```
+
+En Linux y Windows, descarga el archivo comprimido para tu plataforma desde la
+[última versión de `pay`](https://github.com/solana-foundation/pay/releases/latest),
+extráelo y coloca el binario `pay` en tu `PATH`:
+
+```shell
+pay --version
+```
+
+Los comandos de esta página requieren `pay` 0.29.0 o posterior. El paquete de npm
+(`npm install --global @solana/pay`) también instala un binario `pay`, pero a fecha de
+octubre de 2026 descarga `pay` 0.26.0, que no incluye `pay gate demo` ni
+`pay gate scaffold`. Aun así funciona como cliente mediante `npx`, por ejemplo
+con la pasarela que ejecutas en [Protege una API con pago](#gate-an-api):
+
+```shell
+npx @solana/pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+Consulta la [guía de instalación de Pay](https://pay.sh/docs/get-started/install) para
+conocer los detalles por plataforma, las actualizaciones y la instalación desde el código fuente.
+
+## Prueba la pasarela de demostración
+
+Inicia la demo de la pasarela integrada en modo sandbox:
+
+```shell
+pay --sandbox gate demo --bind 127.0.0.1:1402
+```
+
+El comando muestra los endpoints locales a los que puedes llamar desde otra terminal. Usa
+`pay curl` como cliente para que pueda gestionar el desafío `402` y reintentar con una
+prueba de pago.
+
+## Protege una API con pago
+
+Una especificación de paywall define el enrutamiento, los endpoints permitidos, los precios, las monedas
+y los ajustes del operador. Genera una con:
+
+```shell
+pay gate scaffold paywall.yml
+```
+
+Este ejemplo mínimo en sandbox sirve una respuesta fija y cobra un céntimo por
+solicitud:
+
+```yaml paywall.yml
+name: usage-api
+subdomain: usage-api
+title: "Usage API"
+description: "Metered usage reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC", "USDT"]
+  network: localnet
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "api/v1/reports/usage"
+    resource: "reports"
+    description: "Usage report"
+    metering:
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.01
+```
+
+Ejecuta la pasarela:
+
+```shell
+pay --sandbox gate api paywall.yml --bind 127.0.0.1:1402
+```
+
+Después, compara las solicitudes sin pago y con pago desde otra terminal:
+
+```shell
+curl -i http://127.0.0.1:1402/api/v1/reports/usage
+pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+La solicitud simple debería recibir una respuesta `402`. El cliente de Pay gestiona el
+desafío y devuelve la respuesta de la pasarela una vez que el pago en sandbox se realiza correctamente.
+Para una API real, cambia `routing.type` a `proxy`, configura la URL del upstream
+y mantén las credenciales del upstream en variables de entorno.
+
+Consulta [Escribe una especificación de paywall](https://pay.sh/docs/accept-payments/provider-spec)
+para ver el esquema completo y las opciones de enrutamiento en producción.
+
+## Deja que un agente pague (x402)
+
+Pay también puede actuar como el lado cliente de un agente de IA. Aquí, una API en sandbox solo con x402
+cobra una décima de céntimo por solicitud, y Claude Code la paga a través de las
+herramientas locales de Pay. La API, la wallet del pagador y la liquidación usan todas la sandbox de Solana,
+por lo que no se necesita ninguna cuenta ni fondos reales. Necesitas tener Pay y Claude Code
+instalados.
+
+Crea `x402-demo.yaml`. `schemes: [x402-exact]` dentro de `metering` convierte esto en
+un endpoint solo para x402:
+
+```yaml x402-demo.yaml
+name: x402-demo
+subdomain: x402-demo
+title: "x402 Demo"
+description: "Minimal x402 V2 sandbox endpoint."
+category: devtools
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: "localnet"
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "report"
+    description: "Return a sandbox report."
+    metering:
+      schemes: [x402-exact]
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.001
+```
+
+Inicia la API y déjala en ejecución. El modo sandbox crea y financia automáticamente cuentas temporales
+de operador y de pagador:
+
+```shell
+pay --sandbox gate api x402-demo.yaml --bind 127.0.0.1:1402
+```
+
+En otra terminal, inicia Claude Code en modo sandbox:
+
+```shell
+pay --sandbox claude
+```
+
+Pay conecta sus herramientas MCP locales a la sesión del agente. El agente no
+recibe una clave privada. Pega este prompt en el agente:
+
+```text
+Use Pay to make exactly one sandbox x402 API request to
+http://127.0.0.1:1402/report.
+
+Before paying, show me the amount and ask for approval. Then return the API
+result and payment receipt. Do not make any other paid requests.
+```
+
+La solicitud sigue un ciclo de pago completo de x402 V2:
+
+1. La API devuelve `402 Payment Required` con un desafío `PAYMENT-REQUIRED`.
+2. Pay valida los requisitos de x402 y muestra las condiciones del pago.
+3. Tras la aprobación, la wallet de sandbox firma y Pay reintenta la solicitud con
+   `PAYMENT-SIGNATURE`.
+4. La API devuelve el resultado con un recibo `PAYMENT-RESPONSE`.
+
+No se mueven fondos reales. Rechazar la aprobación detiene la solicitud. Para crear tú mismo un cliente y un servidor de recursos
+x402 V2, continúa con
+[x402 en Solana](/developers/docs/payments/agentic-payments/x402). Para ver el mismo flujo
+sin instalar nada, recorre paso a paso
+[Llama a una API de pago](/developers/docs/payments/paywall-api/try-it). Para liquidar pagos x402
+de otros servidores, [conviértete en un facilitador de x402](/developers/docs/tools/x402-facilitator).
+
+## Añade una suscripción
+
+Usa un bloque `subscription` en lugar de `metering` cuando el acceso deba renovarse en un
+periodo fijo. Este endpoint crea un plan de 30 días por 9,99 USDC.
+
+Los endpoints de suscripción también necesitan un `challenge_binding_secret` dentro de `operator`.
+Genera uno con `openssl rand -hex 32`, pégalo y mantén el mismo valor
+entre reinicios: cambiarlo invalida todas las sesiones de suscripción abiertas. No
+lo subas al control de versiones.
+
+```yaml monthly.yml
+name: subscriptions-api
+subdomain: subscriptions-api
+title: "Subscriptions API"
+description: "Subscription-gated reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: localnet
+  fee_payer: true
+  challenge_binding_secret: "<OUTPUT_OF_openssl_rand_hex_32>"
+endpoints:
+  - method: GET
+    path: "api/v1/pro/feed"
+    resource: "pro-feed"
+    description: "Subscriber feed"
+    subscription:
+      period: "30d"
+      price_usd: 9.99
+      currency: USDC
+```
+
+Inicia la pasarela. En el primer arranque, Pay te pide que publiques el plan de
+suscripción; el modo sandbox se encarga de la financiación de la cuenta.
+
+```shell
+pay --sandbox gate api monthly.yml --bind 127.0.0.1:1402
+```
+
+Llama al endpoint dos veces desde otra terminal:
+
+```shell
+# First call activates the subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+
+# Calls during the paid period reuse the active subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+```
+
+Inspecciona las suscripciones asociadas a la cuenta de Pay activa:
+
+```shell
+pay subscriptions list
+pay subscriptions list --network mainnet
+pay subscriptions list --json
+```
+
+Consulta los
+[ejemplos de suscripción](https://pay.sh/docs/building-with-pay/subscriptions/examples)
+para ver periodos semanales y anuales, varios niveles, límites de caducidad, enrutamiento de ingresos y
+comandos de cancelación.
+
+## Prepárate para producción
+
+Sandbox y producción usan cuentas y redes distintas. Antes de aceptar
+pagos reales:
+
+1. Lee la [guía de despliegue para proveedores](https://pay.sh/docs/accept-payments).
+2. Configura explícitamente un operador, un destinatario, un firmante y un pagador de comisiones en mainnet.
+3. Usa `routing.type: proxy` para el servicio upstream real y permite solo los
+   endpoints que pretendas exponer.
+4. Mantén el material de firma y las credenciales de la API upstream fuera del archivo YAML y
+   del control de versiones.
+5. Prueba la gestión de desafíos, la liquidación, los reintentos y las respuestas de error antes de
+   publicar el endpoint.
+
+Ejecuta `pay --help` y la salida de `--help` del subcomando correspondiente para ver los
+flags exactos que admite tu versión instalada.

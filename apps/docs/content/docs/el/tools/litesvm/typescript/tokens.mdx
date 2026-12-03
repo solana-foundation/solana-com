@@ -1,0 +1,166 @@
+---
+title: Δοκιμές token
+description: Δοκιμές με SPL tokens χρησιμοποιώντας το @solana-program/token και το LiteSVM
+---
+
+Η δοκιμή της λογικής των token στο Solana σημαίνει ότι πρέπει πρώτα να στήσετε mints, token accounts και authorities, πριν δοκιμάσετε τη λογική μεταφοράς που πραγματικά σας ενδιαφέρει. Το plugin
+`tokenProgram()` από το `@solana-program/token` περιορίζει αυτή τη ρύθμιση σε
+λίγες κλήσεις μεθόδων — και διαχειρίζεται αυτόματα τη δημιουργία ATA.
+
+[Δείτε το `@solana-program/token` στο npm](https://www.npmjs.com/package/@solana-program/token)
+
+## Εγκατάσταση
+
+```bash
+npm install @solana/kit @solana/kit-plugin-litesvm @solana/kit-plugin-signer @solana-program/token
+```
+
+## Δημιουργία Mint
+
+```typescript
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { litesvm } from "@solana/kit-plugin-litesvm";
+import { signer } from "@solana/kit-plugin-signer";
+import { tokenProgram } from "@solana-program/token";
+
+const mySigner = await generateKeyPairSigner();
+const client = createClient()
+  .use(signer(mySigner))
+  .use(litesvm())
+  .use(tokenProgram());
+
+client.svm.airdrop(client.payer.address, lamports(10_000_000_000n));
+
+const mintAuthority = await generateKeyPairSigner();
+const newMint = await generateKeyPairSigner();
+
+await client.token.instructions
+  .createMint({
+    newMint,
+    decimals: 9,
+    mintAuthority: mintAuthority.address
+  })
+  .sendTransaction();
+
+// Verify
+const mintAccount = await client.token.accounts.mint.fetch(newMint.address);
+console.log(mintAccount.data.supply); // 0n
+console.log(mintAccount.data.decimals); // 9
+```
+
+## Έκδοση Tokens (Mint)
+
+Η `mintToATA` εκδίδει tokens στον Associated Token Account ενός κατόχου. Αν ο ATA
+δεν υπάρχει, δημιουργείται μέσα στην ίδια συναλλαγή.
+
+```typescript
+await client.token.instructions
+  .mintToATA({
+    mint: newMint.address,
+    owner: client.payer.address,
+    mintAuthority,
+    amount: 1_000_000_000_000n, // 1000 tokens (9 decimals)
+    decimals: 9
+  })
+  .sendTransaction();
+```
+
+Η παράμετρος `decimals` είναι έλεγχος ασφαλείας — πρέπει να ταιριάζει ακριβώς με τα decimals του mint,
+διαφορετικά το Token program απορρίπτει τη συναλλαγή με `Custom program error: #18` (`0x12`,
+`MintDecimalsMismatch`). Έτσι
+αποφεύγεται η κατά λάθος έκδοση 1000 φορές περισσότερων tokens.
+
+## Μεταφορά Tokens
+
+Η `transferToATA` μεταφέρει tokens μεταξύ χρηστών. Ο ATA του παραλήπτη δημιουργείται
+αυτόματα, αν χρειάζεται.
+
+```typescript
+const alice = await generateKeyPairSigner();
+const bob = await generateKeyPairSigner();
+
+// Mint to Alice
+await client.token.instructions
+  .mintToATA({
+    mint: newMint.address,
+    owner: alice.address,
+    mintAuthority,
+    amount: 1_000_000_000_000n,
+    decimals: 9
+  })
+  .sendTransaction();
+
+// Transfer 400 tokens from Alice to Bob
+await client.token.instructions
+  .transferToATA({
+    mint: newMint.address,
+    authority: alice,
+    recipient: bob.address,
+    amount: 400_000_000_000n,
+    decimals: 9
+  })
+  .sendTransaction();
+```
+
+Το `authority` είναι ο υπογράφων που κατέχει τα tokens προέλευσης. Το plugin εξάγει
+τους ATA προέλευσης και προορισμού από τις διευθύνσεις τους + το mint.
+
+## Επαλήθευση Υπολοίπων
+
+Για να διαβάσετε τα υπόλοιπα των tokens, εξαγάγετε τη διεύθυνση του ATA με το
+`findAssociatedTokenPda` και ανακτήστε τον αποκωδικοποιημένο λογαριασμό:
+
+```typescript
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [aliceAta] = await findAssociatedTokenPda({
+  owner: alice.address,
+  mint: newMint.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const aliceAccount = await client.token.accounts.token.fetch(aliceAta);
+console.log(aliceAccount.data.amount); // 600_000_000_000n
+console.log(aliceAccount.data.mint); // newMint.address
+console.log(aliceAccount.data.owner); // alice.address
+```
+
+## Δεκαδικά ψηφία
+
+Τα ποσά των token εκφράζονται πάντα σε ακατέργαστες μονάδες. 1000 tokens με 9 δεκαδικά ψηφία είναι
+`1_000_000_000_000n`, όχι `1000n`.
+
+```typescript
+// USDC has 6 decimals
+const oneUSDC = 10n ** 6n; // 1_000_000n
+
+// SOL has 9 decimals
+const oneSOL = 10n ** 9n; // 1_000_000_000n
+```
+
+<Warning>
+  Χρησιμοποιείτε πάντα `BigInt` για ποσά token. Ο τύπος `Number` της JavaScript χάνει ακρίβεια
+  πάνω από 2^53.
+</Warning>
+
+## Αναφορά Plugin
+
+| Μέθοδος                                      | Περιγραφή                                                  |
+| ------------------------------------------- | ------------------------------------------------------------ |
+| `client.token.instructions.createMint()`    | Δημιουργία νέου SPL token mint                                  |
+| `client.token.instructions.mintToATA()`     | Έκδοση tokens στον ATA ενός κατόχου (δημιουργεί τον ATA αν χρειάζεται)        |
+| `client.token.instructions.transferToATA()` | Μεταφορά tokens στον ATA ενός παραλήπτη (δημιουργεί τον ATA αν χρειάζεται) |
+| `client.token.accounts.mint.fetch()`        | Ανάκτηση και αποκωδικοποίηση ενός mint account                              |
+| `client.token.accounts.token.fetch()`       | Ανάκτηση και αποκωδικοποίηση ενός token account                             |
+
+## Συνηθισμένα Σφάλματα
+
+| Σφάλμα                                                               | Αιτία                             | Επίλυση                                                    |
+| ------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------ |
+| `Custom program error: #18` (`0x12`, `MintDecimalsMismatch`)        | Το `decimals` δεν ταιριάζει με το mint | Χρησιμοποιήστε την ίδια τιμή decimals που περάσατε στο `createMint` |
+| `Account not found at address: ...`                                 | Ο λογαριασμός δεν υπάρχει ακόμα         | Βεβαιωθείτε ότι το mint έχει δημιουργηθεί πριν από την ανάκτηση ή την έκδοση  |
+| `Attempt to debit an account but found no record of a prior credit` | Ο payer δεν έχει SOL για να πληρώσει τα τέλη  | Κάντε πρώτα airdrop SOL στον payer                         |
+| `Custom program error: #4` (`OwnerMismatch`)                       | Ο υπογράφων `authority` δεν είναι ο κάτοχος του source token account | Περάστε τον πραγματικό κάτοχο ως `authority`     |

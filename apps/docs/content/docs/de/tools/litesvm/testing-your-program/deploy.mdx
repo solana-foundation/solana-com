@@ -1,0 +1,304 @@
+---
+title: Programme deployen
+description: Erfahre, wie du Programme in einer LiteSVM-Testinstanz deployst
+---
+
+## Erste Schritte
+
+```rust
+let mut svm = LiteSVM::new();
+```
+
+Dadurch wird die grundlegende litesvm-Testinstanz erstellt, die die aktuell auf mainnet-beta aktiven Runtime-
+Features, Standard-Sysvars, SPL-Programme, sigverify und alle integrierten Programme wie das System Program aktiviert. Precompiles
+(ed25519, secp256k1, secp256r1) sind enthalten, wenn das Feature `precompiles` von
+`litesvm` aktiviert ist. Um mit einem anderen Feature-Set zu testen, etwa mit
+`FeatureSet::all_enabled()`, erstelle die Umgebung aus `LiteSVM::default()`,
+wie im [Schnellstart](/developers/docs/tools/litesvm/testing-your-program) gezeigt.
+
+Um in deinen Tests mit einem anderen Programm zu interagieren, musst du dieses Programm
+in deiner Testumgebung deployen.
+
+1. Erstelle und deploye das Programm, das du testen möchtest
+
+2. Finde alle Programme, an die das obige Programm CPI-Aufrufe richtet, und deploye diese
+   Programme
+
+<Info>
+  **Beispiel:** Wenn dein Programm Datenfeeds von Pyth verwendet, musst du
+  das Pyth-Programm in deiner Testinstanz deployen.
+</Info>
+
+## Grundlegendes Programm-Deployment
+
+### Methode 1: Aus Bytes deployen
+
+Deploye Programme direkt aus Byte-Arrays für die schnellste Testausführung:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read the program's keypair to get correct ID
+let program_keypair = read_keypair_file("target/deploy/my_program-keypair.json")
+    .expect("Program keypair file not found");
+let program_id = program_keypair.pubkey();
+
+// Include bytes at compile time
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+// Deploy from bytes
+svm.add_program(program_id, program_bytes)
+    .expect("Failed to deploy program");
+
+// Verify deployment
+assert!(svm.get_account(&program_id).is_some(), "Program account not created");
+assert!(svm.get_account(&program_id).unwrap().executable, "Program not executable");
+```
+
+`include_bytes!` bettet die Binärdatei zur Kompilierzeit direkt in die ausführbare Testdatei
+ein und eliminiert so I/O während der Testausführung.
+
+<Columns cols={2}>
+  <Card title="Vorteile" icon="check">
+    - Schneller zur Laufzeit (keine Festplattenzugriffe)
+    - Eigenständige Test-Binärdatei
+    - Funktioniert auch, wenn die .so-Datei nach der Kompilierung gelöscht wird
+  </Card>
+
+  <Card title="Nachteile" icon="x">
+    - Größere Test-Binärdatei
+    - Tests müssen neu kompiliert werden, wenn sich die .so-Datei ändert
+  </Card>
+</Columns>
+
+### Methode 2: Aus Datei (.so) deployen
+
+Lade Programme aus dem Dateisystem, wenn sie sich häufig ändern:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read keypair for correct program ID
+let program_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = program_keypair.pubkey();
+
+// Deploy from file
+svm.add_program_from_file(program_id, "target/deploy/program.so")
+    .expect("Failed to deploy program from file");
+
+// Always verify
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+<Columns cols={2}>
+  <Card title="Vorteile" icon="check">
+    - Kleinere Test-Binärdatei
+    - Änderungen an der .so-Datei werden ohne erneute Kompilierung der Tests übernommen
+    - Flexibler für CI/CD-Pipelines
+  </Card>
+
+  <Card title="Nachteile" icon="x">
+    - Langsamer (Festplatten-I/O zur Laufzeit)
+    - Erfordert, dass die .so-Datei zum Zeitpunkt der Testausführung existiert
+    - Der Dateipfad muss relativ zum Verzeichnis der Testausführung korrekt sein
+  </Card>
+</Columns>
+
+## Programme von Mainnet/Devnet abrufen
+
+Wenn du ein Programm benötigst, dessen Code du nicht hast, verwende die Solana CLI, um
+Programme aus Live-Clustern zu dumpen und in Tests zu verwenden:
+
+```bash
+# Dump a program from mainnet
+solana program dump gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s pyth.so --url mainnet-beta
+
+# Dump from devnet
+solana program dump YourProgramID program.so --url devnet
+```
+
+Lade es anschließend in deinen Tests:
+
+```rust
+use solana_sdk::pubkey;
+
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+```
+
+## Best Practices
+
+### 1. Die richtige Deployment-Methode wählen
+
+- **Verwende `add_program()`**, wenn:
+  - Programme zur Kompilierzeit in deine Test-Binärdatei eingebettet sind
+  - du eine schnellere Testausführung möchtest (kein I/O zur Laufzeit)
+  - Tests eigenständig sein sollen
+
+- **Verwende `add_program_from_file()`**, wenn:
+  - Programme separat erstellt werden (z. B. beim Abrufen von Devnet)
+  - sich Programme während der Entwicklung häufig ändern (Tests können ohne
+    erneute Kompilierung wiederholt werden)
+  - du CI/CD-Umgebungen hast, in denen .so-Dateien Artefakte sind
+
+### Programm-keypairs verstehen
+
+Wenn du ein Solana-Programm erstellst:
+
+1. **Anchor** erstellt `target/deploy/program-keypair.json`
+2. **Native** Builds erstellen eine keypair-Datei neben der `.so`-Datei
+3. Die **Onchain-Adresse** des Programms ist der öffentliche Schlüssel dieses keypairs, der
+   auch als Programm-ID bekannt ist.
+4. Für **PDAs** benötigt `find_program_address()` die Programm-ID als seed
+5. Bei **CPIs** wird die Programm-ID verwendet, um andere Programme aufzurufen
+
+## Häufige Probleme und Lösungen
+
+### Stille Deployment-Fehler
+
+**Problem**: Das Programm scheint deployt zu werden, aber Transaktionen schlagen mit
+"InvalidProgramForExecution" fehl.
+
+**Ursache**: Die Programm-ID stimmt nicht mit dem keypair überein.
+
+**Lösung**:
+
+```rust
+// Always use the keypair-derived ID
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// Verify with detailed checks
+let account = svm.get_account(&program_id)
+    .expect("Program account doesn't exist");
+
+assert!(account.executable, "Program not executable");
+// LiteSVM deploys programs through the upgradeable loader
+// (add it with `cargo add --dev solana-sdk-ids`)
+assert_eq!(
+    account.owner,
+    solana_sdk_ids::bpf_loader_upgradeable::id(),
+    "Wrong owner"
+);
+assert!(!account.data.is_empty(), "Program data is empty");
+
+println!("✅ Program verified at {}", program_id);
+```
+
+### Fehler „Programm nicht gefunden“
+
+**Fehler**: `TransactionError::InvalidProgramForExecution`
+
+**Häufige Ursachen**:
+
+1. Programm nicht deployt
+2. Falsche Programm-ID in der Anweisung verwendet
+3. Programm-ID stimmt nicht mit dem keypair überein
+
+**Schritte zur Fehlersuche**:
+
+```rust
+// Step 1: Check if program exists
+if let Some(account) = svm.get_account(&program_id) {
+    println!("Program exists");
+    println!("  Executable: {}", account.executable);
+    println!("  Owner: {}", account.owner);
+    println!("  Data length: {}", account.data.len());
+} else {
+    println!("Program does not exist at {}", program_id);
+}
+
+// Step 2: Verify the ID matches keypair
+let expected_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let expected_id = expected_keypair.pubkey();
+
+if program_id != expected_id {
+    println!("  ID mismatch!");
+    println!("  Used: {}", program_id);
+    println!("  Expected: {}", expected_id);
+}
+
+// Step 3: Check instruction program ID
+println!("Instruction program_id: {}", instruction.program_id);
+assert_eq!(instruction.program_id, program_id, "Instruction uses wrong program ID");
+```
+
+### CPI an nicht deployte Programme
+
+**Problem**: Dein Programm führt einen CPI-Aufruf an ein Programm aus, das nicht deployt ist.
+
+**Lösung**: Deploye alle abhängigen Programme:
+
+```rust
+use solana_sdk::pubkey;
+
+// Find all dependency programs and make sure they are deployed
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+
+```
+
+Wenn du das Programm aus einem Cluster abrufen musst, lies
+[diesen Abschnitt](#pulling-programs-from-mainnet/devnet).
+
+### Unzureichende Lamports für das Deployment
+
+**Hinweis**: LiteSVM kümmert sich automatisch um das rent-exempt-Guthaben für Programme.
+
+```rust
+// No need to manually fund - LiteSVM handles this
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// But you can check the rent if needed
+let program_len = program_bytes.len();
+let required_lamports = svm.minimum_balance_for_rent_exemption(program_len);
+println!("Program requires {} lamports for rent exemption", required_lamports);
+```
+
+## Checkliste zur Deployment-Überprüfung
+
+<Steps>
+<Step title="Das Programm-keypair lesen">
+```rust
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+```
+
+</Step>
+
+<Step title="Mit passender ID deployen">
+```rust
+svm.add_program(program_id, &program_bytes).unwrap();
+```
+
+</Step>
+
+<Step title="Deployment überprüfen">
+```rust
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+</Step>
+
+<Step>
+Deploye alle Programme, die dein Programm per CPI aufruft, in der litesvm-Testinstanz
+
+</Step>
+</Steps>
+
+## Nächste Schritte
+
+Im nächsten Abschnitt lernen wir, wie man die Anweisungen eines Programms ausführt und
+komplexe Transaktionsmuster handhabt.

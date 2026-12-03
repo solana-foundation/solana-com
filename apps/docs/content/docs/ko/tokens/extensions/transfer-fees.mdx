@@ -1,0 +1,2560 @@
+---
+title: 전송 수수료
+sidebarTitle: "전송 수수료"
+description:
+  전송 수수료가 적용된 mint를 생성하고, token account에 보류된 수수료를 mint로 옮긴 뒤, 수수료 수령 token account로 인출하는 방법을 알아봅니다.
+type: tutorial
+prerequisites:
+  - /developers/docs/tokens/basics/create-mint
+  - /developers/docs/tokens/basics/transfer-tokens
+related:
+  - /developers/docs/tokens/extensions/confidential-transfer
+  - /developers/docs/tokens/extensions
+---
+
+## 전송 수수료란 무엇인가요?
+
+Token Extension Program의 `TransferFeeConfig` mint 확장 기능은 해당 mint의
+모든 전송에 수수료를 부과합니다.
+
+전송 시점에는 다음과 같이 처리됩니다.
+
+- 전송되는 금액에서 설정된 수수료가 차감됩니다
+- 보류된 수수료는 수신 token account에 기록됩니다
+- 보류된 수수료는 token account에서 직접 인출하거나 mint로 수집할 수 있습니다
+- `withdraw_withheld_authority`는 수집된 수수료를 수수료 수령
+  token account로 옮길 수 있습니다
+
+<Info>
+  **Token Account 확장 기능**
+
+  `TransferFeeConfig`가 설정된 mint용 token account를 초기화하면 해당
+  token account는 `TransferFeeAmount`와 함께 초기화됩니다. token account를
+  [Associated Token
+  Program](/developers/docs/tokens/basics/create-token-account#how-to-create-an-associated-token-account)을 통해 생성하는 경우,
+  필요한 계정 크기가 계산되고 필요한 크기와 rent-exempt lamport로
+  token account가 생성됩니다.
+</Info>
+
+## 시작하기 전에
+
+이 페이지의 예제는 `http://localhost:8899`(WebSocket `ws://localhost:8900`)에서
+실행되는 로컬 validator를 대상으로 하며, 이 validator에서 에어드롭을 받아
+계정에 자금을 충전합니다. 별도의 터미널에서 [Surfpool](https://surfpool.run)(`surfpool start`)
+또는 `solana-test-validator` 4.1.0 이상으로 validator를 시작하세요. Kit 예제는
+기본적으로 version 1 트랜잭션을 전송하는데, 이전 `solana-test-validator`
+릴리스는 이를 거부합니다
+(`failed to deserialize solana_transaction::versioned::VersionedTransaction`).
+
+아래 각 코드 섹션에는 필요한 패키지 또는 크레이트가 나와 있습니다. TypeScript
+예제는 최상위 `await`를 사용하므로 ES 모듈로 실행해야 합니다. 예를 들어
+`package.json`에 `"type": "module"`이 설정된 프로젝트에서 `npx tsx index.ts`로
+실행하세요.
+
+## 전송 수수료 mint를 생성하는 방법
+
+전송 수수료 mint를 생성하려면 다음과 같이 합니다.
+
+1. mint와 `TransferFeeConfig` 확장 기능에 필요한 mint account 크기와
+   rent를 계산합니다.
+2. `CreateAccount`로 mint account를 생성하고, `TransferFeeConfig`를 초기화한 뒤,
+   `InitializeMint`로 mint를 초기화합니다.
+3. mint용 token account를 생성합니다. token account에는 `TransferFeeAmount`가
+   자동으로 활성화됩니다.
+4. `TransferCheckedWithFee`를 사용해 토큰을 전송하고 예상 수수료를 검증합니다.
+   `TransferChecked`도 사용할 수 있으며, 이 경우 설정된 수수료가 수신
+   token account에 자동으로 보류됩니다.
+5. `WithdrawWithheldTokensFromAccounts`를 사용해 보류된 수수료를 token account에서
+   수수료 수령 token account로 직접 옮깁니다. 이때 mint의
+   `withdraw_withheld_authority`가 서명해야 합니다.
+6. 누구나 실행할 수 있는 `HarvestWithheldTokensToMint`로 보류된 수수료를
+   token account에서 mint account로 옮긴 다음,
+   `WithdrawWithheldTokensFromMint`로 mint account에 보류된 수수료를 수수료 수령
+   token account로 인출합니다. 이때 mint의 `withdraw_withheld_authority`가
+   서명해야 합니다.
+7. `SetTransferFee`를 사용해 다음 전송 수수료 설정을 업데이트합니다. 변경 사항은
+   두 epoch 이후부터 적용됩니다.
+
+<Steps codePanel>
+  <Step title="계정 크기 계산">
+    기본 mint와 `TransferFeeConfig` 확장 기능을 합친 mint account 크기를
+    계산합니다. 이 크기는 `CreateAccount`에서 사용됩니다.
+
+    ```ts Example focus={14-27,30}
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+    ```
+  </Step>
+
+  <Step title="rent 계산">
+    mint와 `TransferFeeConfig` 확장 기능에 필요한 크기를 기준으로 rent를
+    계산합니다.
+
+    ```ts Example focus={32-34}
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+    ```
+  </Step>
+
+  <Step title="mint account 생성">
+    계산된 공간과 lamport로 mint account를 생성합니다.
+
+    ```ts Example focus={36-44} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="TransferFeeConfig 초기화">
+    mint에서 `TransferFeeConfig` 확장 기능을 초기화합니다.
+
+    ```ts Example focus={44-50} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="mint 초기화">
+    같은 트랜잭션에서 `InitializeMint`로 mint를 초기화합니다.
+
+    ```ts Example focus={51-56} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 2,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="token account 생성 및 토큰 발행">
+    송신자, 수신자, 수수료 수령자용 token account를 생성한 다음, 송신자
+    token account로 토큰을 발행합니다.
+
+    ```ts Example focus={86-114} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const recipientA = await generateKeyPairSigner();
+    const recipientB = await generateKeyPairSigner();
+    const feeReceiver = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 2,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const [sourceToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: client.payer.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationAToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientA.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationBToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientB.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [feeReceiverToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: feeReceiver.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: client.payer.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientA.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientB.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: feeReceiver.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: sourceToken,
+        mintAuthority: client.payer,
+        amount: 1_000n,
+        decimals: 2
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="TransferCheckedWithFee로 전송">
+    `TransferCheckedWithFee`로 토큰을 전송하고 예상 수수료를 검증합니다.
+
+    ```ts Example focus={116-126} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const recipientA = await generateKeyPairSigner();
+    const recipientB = await generateKeyPairSigner();
+    const feeReceiver = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 2,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const [sourceToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: client.payer.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationAToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientA.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationBToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientB.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [feeReceiverToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: feeReceiver.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: client.payer.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientA.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientB.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: feeReceiver.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: sourceToken,
+        mintAuthority: client.payer,
+        amount: 1_000n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedWithFeeInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationAToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2,
+        fee: 3n
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="TransferChecked로 전송">
+    `TransferChecked`로 토큰을 전송합니다. 이 경우에도 설정된 수수료는 수신
+    token account에 보류됩니다.
+
+    ```ts Example focus={128-137} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const recipientA = await generateKeyPairSigner();
+    const recipientB = await generateKeyPairSigner();
+    const feeReceiver = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 2,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const [sourceToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: client.payer.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationAToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientA.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationBToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientB.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [feeReceiverToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: feeReceiver.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: client.payer.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientA.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientB.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: feeReceiver.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: sourceToken,
+        mintAuthority: client.payer,
+        amount: 1_000n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedWithFeeInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationAToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2,
+        fee: 3n
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationBToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="token account에서 보류된 수수료 인출">
+    `WithdrawWithheldTokensFromAccounts`를 사용해 보류된 수수료를 token account에서
+    수수료 수령 token account로 직접 옮깁니다.
+
+    ```ts Example focus={139-147} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const recipientA = await generateKeyPairSigner();
+    const recipientB = await generateKeyPairSigner();
+    const feeReceiver = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 2,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const [sourceToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: client.payer.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationAToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientA.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationBToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientB.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [feeReceiverToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: feeReceiver.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: client.payer.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientA.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientB.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: feeReceiver.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: sourceToken,
+        mintAuthority: client.payer,
+        amount: 1_000n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedWithFeeInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationAToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2,
+        fee: 3n
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationBToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getWithdrawWithheldTokensFromAccountsInstruction({
+        mint: mint.address,
+        feeReceiver: feeReceiverToken,
+        withdrawWithheldAuthority: client.payer,
+        numTokenAccounts: 1,
+        sources: [destinationAToken]
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="보류된 수수료를 mint로 수집">
+    `HarvestWithheldTokensToMint`를 사용해 보류된 수수료를 token account에서
+    mint account의 보류 수수료 누적 공간으로 옮깁니다.
+
+    ```ts Example focus={149-154} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const recipientA = await generateKeyPairSigner();
+    const recipientB = await generateKeyPairSigner();
+    const feeReceiver = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 2,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const [sourceToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: client.payer.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationAToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientA.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationBToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientB.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [feeReceiverToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: feeReceiver.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: client.payer.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientA.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientB.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: feeReceiver.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: sourceToken,
+        mintAuthority: client.payer,
+        amount: 1_000n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedWithFeeInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationAToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2,
+        fee: 3n
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationBToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getWithdrawWithheldTokensFromAccountsInstruction({
+        mint: mint.address,
+        feeReceiver: feeReceiverToken,
+        withdrawWithheldAuthority: client.payer,
+        numTokenAccounts: 1,
+        sources: [destinationAToken]
+      })
+    ]);
+
+    await client.sendTransaction([
+      getHarvestWithheldTokensToMintInstruction({
+        mint: mint.address,
+        sources: [destinationBToken]
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="mint에서 보류된 수수료 인출">
+    `WithdrawWithheldTokensFromMint`를 사용해 수집된 수수료를 mint account에서
+    수수료 수령 token account로 옮깁니다.
+
+    ```ts Example focus={156-162} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const recipientA = await generateKeyPairSigner();
+    const recipientB = await generateKeyPairSigner();
+    const feeReceiver = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 2,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const [sourceToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: client.payer.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationAToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientA.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationBToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientB.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [feeReceiverToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: feeReceiver.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: client.payer.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientA.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientB.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: feeReceiver.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: sourceToken,
+        mintAuthority: client.payer,
+        amount: 1_000n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedWithFeeInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationAToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2,
+        fee: 3n
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationBToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getWithdrawWithheldTokensFromAccountsInstruction({
+        mint: mint.address,
+        feeReceiver: feeReceiverToken,
+        withdrawWithheldAuthority: client.payer,
+        numTokenAccounts: 1,
+        sources: [destinationAToken]
+      })
+    ]);
+
+    await client.sendTransaction([
+      getHarvestWithheldTokensToMintInstruction({
+        mint: mint.address,
+        sources: [destinationBToken]
+      })
+    ]);
+
+    await client.sendTransaction([
+      getWithdrawWithheldTokensFromMintInstruction({
+        mint: mint.address,
+        feeReceiver: feeReceiverToken,
+        withdrawWithheldAuthority: client.payer
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="다음 전송 수수료 업데이트">
+    `SetTransferFee`를 사용해 다음 전송 수수료 설정을 업데이트합니다.
+
+    ```ts Example focus={164-171} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const recipientA = await generateKeyPairSigner();
+    const recipientB = await generateKeyPairSigner();
+    const feeReceiver = await generateKeyPairSigner();
+
+    const transferFeeConfigExtension = extension("TransferFeeConfig", {
+      transferFeeConfigAuthority: client.payer.address,
+      withdrawWithheldAuthority: client.payer.address,
+      withheldAmount: 0n,
+      olderTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      },
+      newerTransferFee: {
+        epoch: 0n,
+        maximumFee: 10n,
+        transferFeeBasisPoints: 150
+      }
+    });
+
+    const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeTransferFeeConfigInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer.address,
+        withdrawWithheldAuthority: client.payer.address,
+        transferFeeBasisPoints: 150,
+        maximumFee: 10n
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 2,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const [sourceToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: client.payer.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationAToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientA.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [destinationBToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipientB.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [feeReceiverToken] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: feeReceiver.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    await client.sendTransaction([
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: client.payer.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientA.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: recipientB.address
+      }),
+      await getCreateAssociatedTokenInstructionAsync({
+        payer: client.payer,
+        mint: mint.address,
+        owner: feeReceiver.address
+      }),
+      getMintToCheckedInstruction({
+        mint: mint.address,
+        token: sourceToken,
+        mintAuthority: client.payer,
+        amount: 1_000n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedWithFeeInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationAToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2,
+        fee: 3n
+      })
+    ]);
+
+    await client.sendTransaction([
+      getTransferCheckedInstruction({
+        source: sourceToken,
+        mint: mint.address,
+        destination: destinationBToken,
+        authority: client.payer,
+        amount: 200n,
+        decimals: 2
+      })
+    ]);
+
+    await client.sendTransaction([
+      getWithdrawWithheldTokensFromAccountsInstruction({
+        mint: mint.address,
+        feeReceiver: feeReceiverToken,
+        withdrawWithheldAuthority: client.payer,
+        numTokenAccounts: 1,
+        sources: [destinationAToken]
+      })
+    ]);
+
+    await client.sendTransaction([
+      getHarvestWithheldTokensToMintInstruction({
+        mint: mint.address,
+        sources: [destinationBToken]
+      })
+    ]);
+
+    await client.sendTransaction([
+      getWithdrawWithheldTokensFromMintInstruction({
+        mint: mint.address,
+        feeReceiver: feeReceiverToken,
+        withdrawWithheldAuthority: client.payer
+      })
+    ]);
+
+    await client.sendTransaction([
+      getSetTransferFeeInstruction({
+        mint: mint.address,
+        transferFeeConfigAuthority: client.payer,
+        transferFeeBasisPoints: 250,
+        maximumFee: 25n
+      })
+    ]);
+    ```
+  </Step>
+</Steps>
+
+<Info>
+  **명령어 순서**
+
+  `InitializeTransferFeeConfig`는 `InitializeMint`보다 먼저 실행되어야 합니다.
+`CreateAccount`, `InitializeTransferFeeConfig`, `InitializeMint`는
+같은 트랜잭션에 포함되어야 합니다.
+</Info>
+
+### 소스 참조
+
+| 항목                                                         | 설명                                                                                                                                                                                 | 소스                                                                                                                                      |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TransferFeeConfig`                                          | 수수료 권한, 누적된 보류 금액, 이전 및 최신 전송 수수료 설정을 저장하는 mint 확장 기능입니다.                                                           | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/mod.rs#L128-L145)         |
+| `TransferFee`                                                | `TransferFeeConfig`에 저장되는 수수료 설정 구조체로, 수수료가 적용되기 시작하는 epoch, 최대 수수료, 베이시스 포인트 단위의 수수료를 정의합니다.                                      | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/mod.rs#L27-L40)           |
+| `TransferFeeAmount`                                          | 전송 중 token account에 보류된 금액을 저장하는 token account 확장 기능입니다.                                                                                               | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/mod.rs#L169-L177)         |
+| `TransferFeeInstruction::InitializeTransferFeeConfig`        | `InitializeMint` 전에 전송 수수료 설정을 초기화하는 명령어입니다.                                                                                                                 | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/instruction.rs#L24-L48)   |
+| `TransferFeeInstruction::TransferCheckedWithFee`             | 호출자가 제공한 수수료가 mint의 현재 전송 수수료 설정과 일치하는지 검증하는 전송 명령어입니다.                                                                                  | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/instruction.rs#L49-L80)   |
+| `TransferFeeInstruction::WithdrawWithheldTokensFromAccounts` | 보류된 수수료를 token account에서 수수료 수령 token account로 직접 옮기는 명령어로, mint의 `withdraw_withheld_authority`가 서명합니다.                                      | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/instruction.rs#L99-L122)  |
+| `TransferFeeInstruction::HarvestWithheldTokensToMint`        | 보류된 수수료를 token account에서 mint account의 보류 수수료 누적 공간으로 옮기는, 누구나 실행할 수 있는 명령어입니다.                                                                         | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/instruction.rs#L123-L134) |
+| `TransferFeeInstruction::WithdrawWithheldTokensFromMint`     | mint account에 보류된 수수료를 수수료 수령 token account로 인출하는 명령어로, mint의 `withdraw_withheld_authority`가 서명합니다.                                            | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/instruction.rs#L81-L98)   |
+| `TransferFeeInstruction::SetTransferFee`                     | 최신 전송 수수료 설정을 업데이트하는 명령어로, 변경 사항은 두 epoch 이후부터 적용됩니다.                                                                                | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/transfer_fee/instruction.rs#L135-L154) |
+| `process_initialize_transfer_fee_config`                     | 초기화되지 않은 mint에서 `TransferFeeConfig` 확장 기능을 초기화하고, 이전 및 최신 전송 수수료 설정을 모두 초기 수수료로 지정하는 프로세서 로직입니다.               | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/transfer_fee/processor.rs#L26-L58)       |
+| `process_withdraw_withheld_tokens_from_accounts`             | `withdraw_withheld_authority`를 검증하고 보류된 수수료를 token account에서 대상 token account로 옮기는 프로세서 로직입니다.                                                    | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/transfer_fee/processor.rs#L204-L273)     |
+| `process_harvest_withheld_tokens_to_mint`                    | 보류된 수수료를 token account에서 mint account의 보류 수수료 누적 공간으로 수집하는 프로세서 로직입니다.                                                                                 | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/transfer_fee/processor.rs#L178-L202)     |
+| `process_withdraw_withheld_tokens_from_mint`                 | `withdraw_withheld_authority`를 검증하고 mint account의 보류 금액을 대상 token account로 옮기는 프로세서 로직입니다.                                                   | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/transfer_fee/processor.rs#L112-L156)     |
+| `process_set_transfer_fee`                                   | 전송 수수료 설정 권한을 검증하고, 두 epoch 이후부터 적용되도록 최신 전송 수수료 설정을 업데이트하는 프로세서 로직입니다.                                 | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/transfer_fee/processor.rs#L60-L110)      |
+| `get_required_init_account_extensions`                       | token account를 초기화할 때 mint에 활성화된 확장 기능에 따라 token account 확장 기능을 자동으로 추가하는 데 사용됩니다. `TransferFeeConfig` mint의 경우 `TransferFeeAmount`를 추가합니다. | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/mod.rs#L1298-L1300)                    |
+
+### Kit
+
+이 예제들은 명시적인 Token-2022 명령어를 사용합니다.
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system @solana-program/token-2022
+```
+
+```ts Instructions highlight={73-79,143-150,155-161,165-172,177-180,184-194}
+import {
+  lamports,
+  createClient,
+  generateKeyPairSigner,
+  unwrapOption
+} from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  fetchMint,
+  fetchToken,
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenInstructionAsync,
+  getHarvestWithheldTokensToMintInstruction,
+  getInitializeMintInstruction,
+  getInitializeTransferFeeConfigInstruction,
+  getMintSize,
+  getMintToCheckedInstruction,
+  getSetTransferFeeInstruction,
+  getTransferCheckedWithFeeInstruction,
+  getWithdrawWithheldTokensFromAccountsInstruction,
+  getWithdrawWithheldTokensFromMintInstruction,
+  isExtension,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)));
+
+const mint = await generateKeyPairSigner();
+const recipientA = await generateKeyPairSigner();
+const recipientB = await generateKeyPairSigner();
+const feeReceiver = await generateKeyPairSigner();
+
+const transferFeeConfigExtension = extension("TransferFeeConfig", {
+  transferFeeConfigAuthority: client.payer.address,
+  withdrawWithheldAuthority: client.payer.address,
+  withheldAmount: 0n,
+  olderTransferFee: {
+    epoch: 0n,
+    maximumFee: 10n,
+    transferFeeBasisPoints: 150
+  },
+  newerTransferFee: {
+    epoch: 0n,
+    maximumFee: 10n,
+    transferFeeBasisPoints: 150
+  }
+});
+const mintSpace = BigInt(getMintSize([transferFeeConfigExtension]));
+const mintRent = await client.rpc
+  .getMinimumBalanceForRentExemption(mintSpace)
+  .send();
+
+await client.sendTransaction([
+  getCreateAccountInstruction({
+    payer: client.payer, // Account funding account creation.
+    newAccount: mint, // New mint account to create.
+    lamports: mintRent, // Lamports funding the mint account rent.
+    space: mintSpace, // Account size in bytes for the mint plus TransferFeeConfig.
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+  }),
+  getInitializeTransferFeeConfigInstruction({
+    mint: mint.address, // Mint account that stores the TransferFeeConfig extension.
+    transferFeeConfigAuthority: client.payer.address, // Authority allowed to update the transfer fee later.
+    withdrawWithheldAuthority: client.payer.address, // Value stored in the mint's `withdraw_withheld_authority` field.
+    transferFeeBasisPoints: 150, // Transfer fee in basis points.
+    maximumFee: 10n // Maximum fee charged on each transfer.
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address, // Mint account to initialize.
+    decimals: 2, // Number of decimals for the token.
+    mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+    freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+  })
+]);
+
+const [sourceToken] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: client.payer.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const [destinationAToken] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipientA.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const [destinationBToken] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipientB.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const [feeReceiverToken] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: feeReceiver.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+await client.sendTransaction([
+  await getCreateAssociatedTokenInstructionAsync({
+    payer: client.payer,
+    mint: mint.address,
+    owner: client.payer.address
+  }),
+  await getCreateAssociatedTokenInstructionAsync({
+    payer: client.payer,
+    mint: mint.address,
+    owner: recipientA.address
+  }),
+  await getCreateAssociatedTokenInstructionAsync({
+    payer: client.payer,
+    mint: mint.address,
+    owner: recipientB.address
+  }),
+  await getCreateAssociatedTokenInstructionAsync({
+    payer: client.payer,
+    mint: mint.address,
+    owner: feeReceiver.address
+  }),
+  getMintToCheckedInstruction({
+    mint: mint.address,
+    token: sourceToken,
+    mintAuthority: client.payer,
+    amount: 1_000n,
+    decimals: 2
+  })
+]);
+
+await client.sendTransaction([
+  getTransferCheckedWithFeeInstruction({
+    source: sourceToken, // Token account sending the transfer.
+    mint: mint.address, // Mint with the transfer fee configuration.
+    destination: destinationAToken, // Token account receiving the transfer.
+    authority: client.payer, // Signer approving the transfer.
+    amount: 200n, // Token amount in base units.
+    decimals: 2, // Decimals defined on the mint.
+    fee: 3n // Expected transfer fee for this transfer.
+  })
+]);
+
+await client.sendTransaction([
+  getWithdrawWithheldTokensFromAccountsInstruction({
+    mint: mint.address, // Mint with the transfer fee configuration.
+    feeReceiver: feeReceiverToken, // Token account receiving the withdrawn fees.
+    withdrawWithheldAuthority: client.payer, // Signer matching the mint's `withdraw_withheld_authority`.
+    numTokenAccounts: 1, // Number of token accounts listed in `sources`.
+    sources: [destinationAToken] // Token accounts to withdraw withheld fees from.
+  })
+]);
+
+await client.sendTransaction([
+  getTransferCheckedWithFeeInstruction({
+    source: sourceToken, // Token account sending the transfer.
+    mint: mint.address, // Mint with the transfer fee configuration.
+    destination: destinationBToken, // Token account receiving the transfer.
+    authority: client.payer, // Signer approving the transfer.
+    amount: 200n, // Token amount in base units.
+    decimals: 2, // Decimals defined on the mint.
+    fee: 3n // Expected transfer fee for this transfer.
+  })
+]);
+
+await client.sendTransaction([
+  getHarvestWithheldTokensToMintInstruction({
+    mint: mint.address, // Mint that collects harvested withheld fees.
+    sources: [destinationBToken] // Token accounts to harvest withheld fees from.
+  })
+]);
+
+await client.sendTransaction([
+  getWithdrawWithheldTokensFromMintInstruction({
+    mint: mint.address, // Mint storing harvested withheld fees.
+    feeReceiver: feeReceiverToken, // Token account receiving withdrawn fees.
+    withdrawWithheldAuthority: client.payer // Signer matching the mint's `withdraw_withheld_authority`.
+  }),
+  getSetTransferFeeInstruction({
+    mint: mint.address, // Mint whose next transfer fee configuration is updated.
+    transferFeeConfigAuthority: client.payer, // Signer authorized to update the transfer fee later.
+    transferFeeBasisPoints: 250, // New transfer fee in basis points.
+    maximumFee: 25n // New maximum fee for the next transfer fee configuration.
+  })
+]);
+
+const destinationAAccount = await fetchToken(client.rpc, destinationAToken);
+const destinationBAccount = await fetchToken(client.rpc, destinationBToken);
+const feeReceiverAccount = await fetchToken(client.rpc, feeReceiverToken);
+const mintAccount = await fetchMint(client.rpc, mint.address);
+const transferFeeConfig = (
+  unwrapOption(mintAccount.data.extensions) ?? []
+).find((item) => isExtension("TransferFeeConfig", item));
+
+console.log("Mint Address:", mint.address);
+console.dir(
+  {
+    destinationA: {
+      amount: destinationAAccount.data.amount,
+      extensions: destinationAAccount.data.extensions
+    },
+    destinationB: {
+      amount: destinationBAccount.data.amount,
+      extensions: destinationBAccount.data.extensions
+    },
+    feeReceiver: {
+      amount: feeReceiverAccount.data.amount,
+      extensions: feeReceiverAccount.data.extensions
+    },
+    transferFeeConfig
+  },
+  { depth: null }
+);
+```
+
+### Web3.js v3
+
+이 예제들은 클래스 기반의 `@solana/web3.js` v3 API와
+`@solana-program` 명령어 빌더를 사용합니다.
+
+```bash Terminal
+npm install @solana/web3.js@3 @solana/kit @solana-program/token-2022
+```
+
+```ts Instructions highlight={87-93,147-155,164-170,179-187,196-199,208-218}
+import {
+  Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenInstruction,
+  getHarvestWithheldTokensToMintInstruction,
+  getInitializeMint2Instruction,
+  getInitializeTransferFeeConfigInstruction,
+  getMintDecoder,
+  getMintSize,
+  getMintToCheckedInstruction,
+  getSetTransferFeeInstruction,
+  getTokenDecoder,
+  getTransferCheckedWithFeeInstruction,
+  getWithdrawWithheldTokensFromAccountsInstruction,
+  getWithdrawWithheldTokensFromMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = await Keypair.generate();
+const recipientA = await Keypair.generate();
+const recipientB = await Keypair.generate();
+const feeReceiver = await Keypair.generate();
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  5 * LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const mint = await Keypair.generate();
+const transferFee = {
+  epoch: 0n,
+  maximumFee: 10n,
+  transferFeeBasisPoints: 150
+};
+const mintLen = getMintSize([
+  {
+    __kind: "TransferFeeConfig",
+    transferFeeConfigAuthority: feePayer.publicKey.toBase58(),
+    withdrawWithheldAuthority: feePayer.publicKey.toBase58(),
+    withheldAmount: 0n,
+    olderTransferFee: transferFee,
+    newerTransferFee: transferFee
+  }
+]);
+const mintRent = await connection.getMinimumBalanceForRentExemption(mintLen);
+
+const deriveAta = async (owner: PublicKey) => {
+  const [ata] = await findAssociatedTokenPda({
+    mint: mint.publicKey.toBase58(),
+    owner: owner.toBase58(),
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+  return ata;
+};
+
+const sourceToken = await deriveAta(feePayer.publicKey);
+const destinationAToken = await deriveAta(recipientA.publicKey);
+const destinationBToken = await deriveAta(recipientB.publicKey);
+const feeReceiverToken = await deriveAta(feeReceiver.publicKey);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    SystemProgram.createAccount({
+      fromPubkey: feePayer.publicKey, // Account funding account creation.
+      newAccountPubkey: mint.publicKey, // New mint account to create.
+      lamports: mintRent, // Lamports funding the mint account rent.
+      space: mintLen, // Account size in bytes for the mint plus TransferFeeConfig.
+      programId: new PublicKey(TOKEN_2022_PROGRAM_ADDRESS) // Program that owns the mint account.
+    }),
+    getInitializeTransferFeeConfigInstruction({
+      mint: mint.publicKey, // Mint account that stores the TransferFeeConfig extension.
+      transferFeeConfigAuthority: feePayer.publicKey.toBase58(), // Authority allowed to update the transfer fee later.
+      withdrawWithheldAuthority: feePayer.publicKey.toBase58(), // Value stored in the mint's `withdraw_withheld_authority` field.
+      transferFeeBasisPoints: 150, // Transfer fee in basis points.
+      maximumFee: 10n // Maximum fee charged on each transfer.
+    }),
+    getInitializeMint2Instruction({
+      mint: mint.publicKey, // Mint account to initialize.
+      decimals: 2, // Number of decimals for the token.
+      mintAuthority: feePayer.publicKey.toBase58(), // Authority allowed to mint new tokens.
+      freezeAuthority: feePayer.publicKey.toBase58() // Authority allowed to freeze token accounts.
+    })
+  ),
+  [feePayer, mint],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    getCreateAssociatedTokenInstruction({
+      payer: feePayer,
+      ata: sourceToken,
+      owner: feePayer.publicKey,
+      mint: mint.publicKey
+    }),
+    getCreateAssociatedTokenInstruction({
+      payer: feePayer,
+      ata: destinationAToken,
+      owner: recipientA.publicKey,
+      mint: mint.publicKey
+    }),
+    getCreateAssociatedTokenInstruction({
+      payer: feePayer,
+      ata: destinationBToken,
+      owner: recipientB.publicKey,
+      mint: mint.publicKey
+    }),
+    getCreateAssociatedTokenInstruction({
+      payer: feePayer,
+      ata: feeReceiverToken,
+      owner: feeReceiver.publicKey,
+      mint: mint.publicKey
+    }),
+    getMintToCheckedInstruction({
+      mint: mint.publicKey,
+      token: sourceToken,
+      mintAuthority: feePayer,
+      amount: 1_000,
+      decimals: 2
+    })
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    getTransferCheckedWithFeeInstruction({
+      source: sourceToken, // Token account sending the transfer.
+      mint: mint.publicKey, // Mint with the transfer fee configuration.
+      destination: destinationAToken, // Token account receiving the transfer.
+      authority: feePayer, // Signer approving the transfer.
+      amount: 200n, // Token amount in base units.
+      decimals: 2, // Decimals defined on the mint.
+      fee: 3n // Expected transfer fee for this transfer.
+    })
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    getWithdrawWithheldTokensFromAccountsInstruction({
+      mint: mint.publicKey, // Mint with the transfer fee configuration.
+      feeReceiver: feeReceiverToken, // Token account receiving the withdrawn fees.
+      withdrawWithheldAuthority: feePayer, // Signer matching the mint's `withdraw_withheld_authority`.
+      sources: [destinationAToken], // Token accounts to withdraw withheld fees from.
+      numTokenAccounts: 1 // Number of token accounts to withdraw from.
+    })
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    getTransferCheckedWithFeeInstruction({
+      source: sourceToken, // Token account sending the transfer.
+      mint: mint.publicKey, // Mint with the transfer fee configuration.
+      destination: destinationBToken, // Token account receiving the transfer.
+      authority: feePayer, // Signer approving the transfer.
+      amount: 200n, // Token amount in base units.
+      decimals: 2, // Decimals defined on the mint.
+      fee: 3n // Expected transfer fee for this transfer.
+    })
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    getHarvestWithheldTokensToMintInstruction({
+      mint: mint.publicKey, // Mint that collects harvested withheld fees.
+      sources: [destinationBToken] // Token accounts to harvest withheld fees from.
+    })
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    getWithdrawWithheldTokensFromMintInstruction({
+      mint: mint.publicKey, // Mint storing harvested withheld fees.
+      feeReceiver: feeReceiverToken, // Token account receiving withdrawn fees.
+      withdrawWithheldAuthority: feePayer // Signer matching the mint's `withdraw_withheld_authority`.
+    }),
+    getSetTransferFeeInstruction({
+      mint: mint.publicKey, // Mint whose next transfer fee configuration is updated.
+      transferFeeConfigAuthority: feePayer, // Authority allowed to update the transfer fee later.
+      transferFeeBasisPoints: 250, // New transfer fee in basis points.
+      maximumFee: 25n // New maximum fee for the next transfer fee configuration.
+    })
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+const readTokenAccount = async (address: string) => {
+  const info = await connection.getAccountInfo(
+    new PublicKey(address),
+    "confirmed"
+  );
+  return getTokenDecoder().decode(info!.data);
+};
+
+type TokenAccount = Awaited<ReturnType<typeof readTokenAccount>>;
+
+const withheldAmountOf = (account: TokenAccount) =>
+  (unwrapOption(account.extensions) ?? []).find(
+    (extension) => extension.__kind === "TransferFeeAmount"
+  );
+
+const destinationAAccount = await readTokenAccount(destinationAToken);
+const destinationBAccount = await readTokenAccount(destinationBToken);
+const feeReceiverAccount = await readTokenAccount(feeReceiverToken);
+const mintAccountInfo = await connection.getAccountInfo(
+  mint.publicKey,
+  "confirmed"
+);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+
+console.log("Mint Address:", mint.publicKey.toBase58());
+console.log("Destination A Amount:", destinationAAccount.amount.toString());
+console.log(
+  "Destination A Transfer Fee Amount:",
+  withheldAmountOf(destinationAAccount)
+);
+console.log("Destination B Amount:", destinationBAccount.amount.toString());
+console.log(
+  "Destination B Transfer Fee Amount:",
+  withheldAmountOf(destinationBAccount)
+);
+console.log("Fee Receiver Amount:", feeReceiverAccount.amount.toString());
+console.log(
+  "Fee Receiver Transfer Fee Amount:",
+  withheldAmountOf(feeReceiverAccount)
+);
+console.log(
+  "Transfer Fee Config:",
+  (unwrapOption(mintAccount.extensions) ?? []).find(
+    (extension) => extension.__kind === "TransferFeeConfig"
+  )
+);
+```
+
+### Rust
+
+`Cargo.toml`에 다음 의존성을 추가하세요(Rust 1.89, 1.98, 1.99에서 테스트됨).
+
+```toml Cargo.toml
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+solana-client = "2"
+solana-commitment-config = "2"
+solana-sdk = "2"
+solana-system-interface = "1"
+spl-token-2022-interface = "1"
+spl-associated-token-account-interface = "1"
+```
+
+```rust Rust highlight={70-77,161-171,184-191,204-214,227-231,242-256}
+use anyhow::Result;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::create_account;
+use spl_associated_token_account_interface::{
+    address::get_associated_token_address_with_program_id,
+    instruction::create_associated_token_account,
+};
+use spl_token_2022_interface::{
+    extension::{
+        transfer_fee::{
+            instruction::{
+                harvest_withheld_tokens_to_mint, initialize_transfer_fee_config,
+                set_transfer_fee, transfer_checked_with_fee,
+                withdraw_withheld_tokens_from_accounts, withdraw_withheld_tokens_from_mint,
+            },
+            TransferFeeAmount, TransferFeeConfig,
+        },
+        BaseStateWithExtensions, ExtensionType, StateWithExtensions,
+    },
+    instruction::{initialize_mint, mint_to_checked},
+    state::{Account, Mint},
+    ID as TOKEN_2022_PROGRAM_ID,
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = RpcClient::new_with_commitment(
+        String::from("http://localhost:8899"),
+        CommitmentConfig::confirmed(),
+    );
+    let fee_payer = Keypair::new();
+    let recipient_a = Keypair::new();
+    let recipient_b = Keypair::new();
+    let fee_receiver = Keypair::new();
+    let decimals = 2;
+    let airdrop_signature = client
+        .request_airdrop(&fee_payer.pubkey(), 5_000_000_000)
+        .await?;
+
+    loop {
+        let confirmed = client.confirm_transaction(&airdrop_signature).await?;
+        if confirmed {
+            break;
+        }
+    }
+
+    let mint = Keypair::new();
+    let mint_space =
+        ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::TransferFeeConfig])?;
+
+    let mint_rent = client
+        .get_minimum_balance_for_rent_exemption(mint_space)
+        .await?;
+
+    let mint_blockhash = client.get_latest_blockhash().await?;
+    let mint_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_account(
+                &fee_payer.pubkey(), // Account funding account creation.
+                &mint.pubkey(), // New mint account to create.
+                mint_rent, // Lamports funding the mint account rent.
+                mint_space as u64, // Account size in bytes for the mint plus TransferFeeConfig.
+                &TOKEN_2022_PROGRAM_ID, // Program that owns the mint account.
+            ),
+            initialize_transfer_fee_config(
+                &TOKEN_2022_PROGRAM_ID, // Token program that owns the mint.
+                &mint.pubkey(), // Mint account that stores the TransferFeeConfig extension.
+                Some(&fee_payer.pubkey()), // Authority allowed to update the transfer fee later.
+                Some(&fee_payer.pubkey()), // Value stored in the mint's `withdraw_withheld_authority` field.
+                150, // Transfer fee in basis points.
+                10, // Maximum fee charged on each transfer.
+            )?,
+            initialize_mint(
+                &TOKEN_2022_PROGRAM_ID, // Program that owns the mint account.
+                &mint.pubkey(), // Mint account to initialize.
+                &fee_payer.pubkey(), // Authority allowed to mint new tokens.
+                Some(&fee_payer.pubkey()), // Authority allowed to freeze token accounts.
+                decimals, // Number of decimals for the token.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer, &mint],
+        mint_blockhash,
+    );
+
+    client.send_and_confirm_transaction(&mint_transaction).await?;
+
+    let source_token_address = get_associated_token_address_with_program_id(
+        &fee_payer.pubkey(),
+        &mint.pubkey(),
+        &TOKEN_2022_PROGRAM_ID,
+    );
+    let destination_a_token_address = get_associated_token_address_with_program_id(
+        &recipient_a.pubkey(),
+        &mint.pubkey(),
+        &TOKEN_2022_PROGRAM_ID,
+    );
+    let destination_b_token_address = get_associated_token_address_with_program_id(
+        &recipient_b.pubkey(),
+        &mint.pubkey(),
+        &TOKEN_2022_PROGRAM_ID,
+    );
+    let fee_receiver_token_address = get_associated_token_address_with_program_id(
+        &fee_receiver.pubkey(),
+        &mint.pubkey(),
+        &TOKEN_2022_PROGRAM_ID,
+    );
+
+    let setup_blockhash = client.get_latest_blockhash().await?;
+    let setup_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_associated_token_account(
+                &fee_payer.pubkey(),
+                &fee_payer.pubkey(),
+                &mint.pubkey(),
+                &TOKEN_2022_PROGRAM_ID,
+            ),
+            create_associated_token_account(
+                &fee_payer.pubkey(),
+                &recipient_a.pubkey(),
+                &mint.pubkey(),
+                &TOKEN_2022_PROGRAM_ID,
+            ),
+            create_associated_token_account(
+                &fee_payer.pubkey(),
+                &recipient_b.pubkey(),
+                &mint.pubkey(),
+                &TOKEN_2022_PROGRAM_ID,
+            ),
+            create_associated_token_account(
+                &fee_payer.pubkey(),
+                &fee_receiver.pubkey(),
+                &mint.pubkey(),
+                &TOKEN_2022_PROGRAM_ID,
+            ),
+            mint_to_checked(
+                &TOKEN_2022_PROGRAM_ID,
+                &mint.pubkey(),
+                &source_token_address,
+                &fee_payer.pubkey(),
+                &[],
+                1_000,
+                decimals,
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        setup_blockhash,
+    );
+
+    client.send_and_confirm_transaction(&setup_transaction).await?;
+
+    let first_transfer_blockhash = client.get_latest_blockhash().await?;
+    let first_transfer_transaction = Transaction::new_signed_with_payer(
+        &[
+            transfer_checked_with_fee(
+                &TOKEN_2022_PROGRAM_ID, // Token program that processes the transfer.
+                &source_token_address, // Token account sending the transfer.
+                &mint.pubkey(), // Mint with the transfer fee configuration.
+                &destination_a_token_address, // Token account receiving the transfer.
+                &fee_payer.pubkey(), // Signer approving the transfer.
+                &[], // Additional multisig signers.
+                200, // Token amount in base units.
+                decimals, // Decimals defined on the mint.
+                3, // Expected transfer fee for this transfer.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        first_transfer_blockhash,
+    );
+    client
+        .send_and_confirm_transaction(&first_transfer_transaction)
+        .await?;
+
+    let withdraw_accounts_blockhash = client.get_latest_blockhash().await?;
+    let withdraw_accounts_transaction = Transaction::new_signed_with_payer(
+        &[
+            withdraw_withheld_tokens_from_accounts(
+                &TOKEN_2022_PROGRAM_ID, // Token program that processes the withdraw.
+                &mint.pubkey(), // Mint with the transfer fee configuration.
+                &fee_receiver_token_address, // Token account receiving withdrawn fees.
+                &fee_payer.pubkey(), // Signer matching the mint's `withdraw_withheld_authority`.
+                &[], // Additional multisig signers.
+                &[&destination_a_token_address], // Token accounts to withdraw withheld fees from.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        withdraw_accounts_blockhash,
+    );
+    client
+        .send_and_confirm_transaction(&withdraw_accounts_transaction)
+        .await?;
+
+    let second_transfer_blockhash = client.get_latest_blockhash().await?;
+    let second_transfer_transaction = Transaction::new_signed_with_payer(
+        &[
+            transfer_checked_with_fee(
+                &TOKEN_2022_PROGRAM_ID, // Token program that processes the transfer.
+                &source_token_address, // Token account sending the transfer.
+                &mint.pubkey(), // Mint with the transfer fee configuration.
+                &destination_b_token_address, // Token account receiving the transfer.
+                &fee_payer.pubkey(), // Signer approving the transfer.
+                &[], // Additional multisig signers.
+                200, // Token amount in base units.
+                decimals, // Decimals defined on the mint.
+                3, // Expected transfer fee for this transfer.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        second_transfer_blockhash,
+    );
+    client
+        .send_and_confirm_transaction(&second_transfer_transaction)
+        .await?;
+
+    let harvest_blockhash = client.get_latest_blockhash().await?;
+    let harvest_transaction = Transaction::new_signed_with_payer(
+        &[
+            harvest_withheld_tokens_to_mint(
+                &TOKEN_2022_PROGRAM_ID, // Token program that processes the harvest.
+                &mint.pubkey(), // Mint that collects harvested withheld fees.
+                &[&destination_b_token_address], // Token accounts to harvest withheld fees from.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        harvest_blockhash,
+    );
+    client.send_and_confirm_transaction(&harvest_transaction).await?;
+
+    let finalize_blockhash = client.get_latest_blockhash().await?;
+    let finalize_transaction = Transaction::new_signed_with_payer(
+        &[
+            withdraw_withheld_tokens_from_mint(
+                &TOKEN_2022_PROGRAM_ID, // Token program that processes the withdraw.
+                &mint.pubkey(), // Mint storing harvested withheld fees.
+                &fee_receiver_token_address, // Token account receiving withdrawn fees.
+                &fee_payer.pubkey(), // Signer matching the mint's `withdraw_withheld_authority`.
+                &[], // Additional multisig signers.
+            )?,
+            set_transfer_fee(
+                &TOKEN_2022_PROGRAM_ID, // Token program that owns the mint.
+                &mint.pubkey(), // Mint whose next transfer fee configuration is updated.
+                &fee_payer.pubkey(), // Authority allowed to update the transfer fee later.
+                &[], // Additional multisig signers.
+                250, // New transfer fee in basis points.
+                25, // New maximum fee for the next transfer fee configuration.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        finalize_blockhash,
+    );
+    client.send_and_confirm_transaction(&finalize_transaction).await?;
+
+    let destination_a_account = client.get_account(&destination_a_token_address).await?;
+    let destination_a_state = StateWithExtensions::<Account>::unpack(&destination_a_account.data)?;
+    let destination_b_account = client.get_account(&destination_b_token_address).await?;
+    let destination_b_state = StateWithExtensions::<Account>::unpack(&destination_b_account.data)?;
+    let fee_receiver_account = client.get_account(&fee_receiver_token_address).await?;
+    let fee_receiver_state = StateWithExtensions::<Account>::unpack(&fee_receiver_account.data)?;
+    let mint_account = client.get_account(&mint.pubkey()).await?;
+    let mint_state = StateWithExtensions::<Mint>::unpack(&mint_account.data)?;
+
+    println!("Mint: {}", mint.pubkey());
+    println!("Destination A Balance: {}", destination_a_state.base.amount);
+    println!(
+        "Destination A Transfer Fee Amount: {:#?}",
+        destination_a_state.get_extension::<TransferFeeAmount>()?
+    );
+    println!("Destination B Balance: {}", destination_b_state.base.amount);
+    println!(
+        "Destination B Transfer Fee Amount: {:#?}",
+        destination_b_state.get_extension::<TransferFeeAmount>()?
+    );
+    println!("Fee Receiver Balance: {}", fee_receiver_state.base.amount);
+    println!(
+        "Fee Receiver Transfer Fee Amount: {:#?}",
+        fee_receiver_state.get_extension::<TransferFeeAmount>()?
+    );
+    println!(
+        "Transfer Fee Config: {:#?}",
+        mint_state.get_extension::<TransferFeeConfig>()?
+    );
+
+    Ok(())
+}
+```
+
+### Web3.js (레거시)
+
+이 예제들은 레거시 `@solana/web3.js`와 `@solana/spl-token`을 사용합니다.
+
+<LegacyWeb3jsNotice />
+
+```bash Terminal
+npm install @solana/web3.js@1 @solana/spl-token
+```
+
+```ts Instructions highlight={94-101,166-176,185-192,201-211,220-224,233-247}
+import {
+  Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction
+} from "@solana/web3.js";
+import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  ExtensionType,
+  createAssociatedTokenAccountInstruction,
+  createHarvestWithheldTokensToMintInstruction,
+  createInitializeMintInstruction,
+  createInitializeTransferFeeConfigInstruction,
+  createMintToCheckedInstruction,
+  createSetTransferFeeInstruction,
+  createTransferCheckedWithFeeInstruction,
+  createWithdrawWithheldTokensFromAccountsInstruction,
+  createWithdrawWithheldTokensFromMintInstruction,
+  getAccount,
+  getAssociatedTokenAddressSync,
+  getMint,
+  getMintLen,
+  getTransferFeeAmount,
+  getTransferFeeConfig,
+  TOKEN_2022_PROGRAM_ID
+} from "@solana/spl-token";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = Keypair.generate();
+const recipientA = Keypair.generate();
+const recipientB = Keypair.generate();
+const feeReceiver = Keypair.generate();
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  5 * LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const mint = Keypair.generate();
+const transferFeeConfigExtensions = [ExtensionType.TransferFeeConfig];
+const mintLen = getMintLen(transferFeeConfigExtensions);
+const mintRent = await connection.getMinimumBalanceForRentExemption(mintLen);
+
+const sourceToken = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  feePayer.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+
+const destinationAToken = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  recipientA.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+
+const destinationBToken = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  recipientB.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+
+const feeReceiverToken = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  feeReceiver.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    SystemProgram.createAccount({
+      fromPubkey: feePayer.publicKey, // Account funding account creation.
+      newAccountPubkey: mint.publicKey, // New mint account to create.
+      lamports: mintRent, // Lamports funding the mint account rent.
+      space: mintLen, // Account size in bytes for the mint plus TransferFeeConfig.
+      programId: TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+    }),
+    createInitializeTransferFeeConfigInstruction(
+      mint.publicKey, // Mint account that stores the TransferFeeConfig extension.
+      feePayer.publicKey, // Authority allowed to update the transfer fee later.
+      feePayer.publicKey, // Value stored in the mint's `withdraw_withheld_authority` field.
+      150, // Transfer fee in basis points.
+      10n, // Maximum fee charged on each transfer.
+      TOKEN_2022_PROGRAM_ID // Token program that owns the mint.
+    ),
+    createInitializeMintInstruction(
+      mint.publicKey, // Mint account to initialize.
+      2, // Number of decimals for the token.
+      feePayer.publicKey, // Authority allowed to mint new tokens.
+      feePayer.publicKey, // Authority allowed to freeze token accounts.
+      TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+    )
+  ),
+  [feePayer, mint],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createAssociatedTokenAccountInstruction(
+      feePayer.publicKey,
+      sourceToken,
+      feePayer.publicKey,
+      mint.publicKey,
+      TOKEN_2022_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createAssociatedTokenAccountInstruction(
+      feePayer.publicKey,
+      destinationAToken,
+      recipientA.publicKey,
+      mint.publicKey,
+      TOKEN_2022_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createAssociatedTokenAccountInstruction(
+      feePayer.publicKey,
+      destinationBToken,
+      recipientB.publicKey,
+      mint.publicKey,
+      TOKEN_2022_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createAssociatedTokenAccountInstruction(
+      feePayer.publicKey,
+      feeReceiverToken,
+      feeReceiver.publicKey,
+      mint.publicKey,
+      TOKEN_2022_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createMintToCheckedInstruction(
+      mint.publicKey,
+      sourceToken,
+      feePayer.publicKey,
+      1_000,
+      2,
+      [],
+      TOKEN_2022_PROGRAM_ID
+    )
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createTransferCheckedWithFeeInstruction(
+      sourceToken, // Token account sending the transfer.
+      mint.publicKey, // Mint with the transfer fee configuration.
+      destinationAToken, // Token account receiving the transfer.
+      feePayer.publicKey, // Signer approving the transfer.
+      200n, // Token amount in base units.
+      2, // Decimals defined on the mint.
+      3n, // Expected transfer fee for this transfer.
+      [], // Additional multisig signers.
+      TOKEN_2022_PROGRAM_ID // Token program that processes the transfer.
+    )
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createWithdrawWithheldTokensFromAccountsInstruction(
+      mint.publicKey, // Mint with the transfer fee configuration.
+      feeReceiverToken, // Token account receiving the withdrawn fees.
+      feePayer.publicKey, // Signer matching the mint's `withdraw_withheld_authority`.
+      [], // Additional multisig signers.
+      [destinationAToken], // Token accounts to withdraw withheld fees from.
+      TOKEN_2022_PROGRAM_ID // Token program that processes the withdraw.
+    )
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createTransferCheckedWithFeeInstruction(
+      sourceToken, // Token account sending the transfer.
+      mint.publicKey, // Mint with the transfer fee configuration.
+      destinationBToken, // Token account receiving the transfer.
+      feePayer.publicKey, // Signer approving the transfer.
+      200n, // Token amount in base units.
+      2, // Decimals defined on the mint.
+      3n, // Expected transfer fee for this transfer.
+      [], // Additional multisig signers.
+      TOKEN_2022_PROGRAM_ID // Token program that processes the transfer.
+    )
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createHarvestWithheldTokensToMintInstruction(
+      mint.publicKey, // Mint that collects harvested withheld fees.
+      [destinationBToken], // Token accounts to harvest withheld fees from.
+      TOKEN_2022_PROGRAM_ID // Token program that processes the harvest.
+    )
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createWithdrawWithheldTokensFromMintInstruction(
+      mint.publicKey, // Mint storing harvested withheld fees.
+      feeReceiverToken, // Token account receiving withdrawn fees.
+      feePayer.publicKey, // Signer matching the mint's `withdraw_withheld_authority`.
+      [], // Additional multisig signers.
+      TOKEN_2022_PROGRAM_ID // Token program that processes the withdraw.
+    ),
+    createSetTransferFeeInstruction(
+      mint.publicKey, // Mint whose next transfer fee configuration is updated.
+      feePayer.publicKey, // Authority allowed to update the transfer fee later.
+      [], // Additional multisig signers.
+      250, // New transfer fee in basis points.
+      25n, // New maximum fee for the next transfer fee configuration.
+      TOKEN_2022_PROGRAM_ID // Token program that owns the mint.
+    )
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+const destinationAAccount = await getAccount(
+  connection,
+  destinationAToken,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+const destinationBAccount = await getAccount(
+  connection,
+  destinationBToken,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+const feeReceiverAccount = await getAccount(
+  connection,
+  feeReceiverToken,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+const mintAccount = await getMint(
+  connection,
+  mint.publicKey,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+
+console.log("Mint Address:", mint.publicKey.toBase58());
+console.log("Destination A Amount:", destinationAAccount.amount.toString());
+console.log(
+  "Destination A Transfer Fee Amount:",
+  getTransferFeeAmount(destinationAAccount)
+);
+console.log("Destination B Amount:", destinationBAccount.amount.toString());
+console.log(
+  "Destination B Transfer Fee Amount:",
+  getTransferFeeAmount(destinationBAccount)
+);
+console.log("Fee Receiver Amount:", feeReceiverAccount.amount.toString());
+console.log(
+  "Fee Receiver Transfer Fee Amount:",
+  getTransferFeeAmount(feeReceiverAccount)
+);
+console.log("Transfer Fee Config:", getTransferFeeConfig(mintAccount));
+```

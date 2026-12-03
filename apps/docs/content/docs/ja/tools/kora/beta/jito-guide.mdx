@@ -1,0 +1,473 @@
+---
+title: JitoとKoraでガスレストランザクションバンドルを実装する方法
+description: このガイドでは、Koraを使ってガスレスなJitoバンドルを実装する方法を解説します。
+date: 2025-01-09
+---
+
+_最終更新日: 2025-01-09_
+
+## 構築するもの
+
+[トランザクション全体のフローガイド](/developers/docs/tools/kora/guides/full-demo)では、Koraを使ってガスレストランザクションを作成する方法を学びました。しかし、単一のトランザクションでは不十分な場合や、1つのトランザクションにKoraの支払い instruction を含める余裕がない場合も多くあります。このガイドでは、Koraを使ってトランザクションのバンドルに署名し、Solana Mainnet上でのアトミックな実行のためにJitoのブロックエンジンへ送信する方法を示すデモを構築します。Jitoのチップとすべてのトランザクション手数料は、Koraサーバーが支払います。
+
+最終的な成果物は、動作するJitoバンドルシステムです:
+
+```shell
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KORA JITO BUNDLE DEMO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[1/4] Initializing clients
+  → Kora RPC: http://localhost:8080/
+  → Solana RPC: https://api.mainnet.solana.com
+
+[2/4] Setting up keypairs
+  → Sender: BYJVBqQ2xV9GECc84FeoPQy2DpgoonZQFQu97MMWTbBc
+  → Kora signer address: 3Z1Ef7YaxK8oUMoi6exf7wYZjZKWJJsrzJXSt1c3qrDE
+
+[3/4] Creating bundle transactions
+  → Blockhash: 7HZUaMqV...
+  → Tip account: 96gYZGLn...
+  → Transaction 1: Kora Memo "Bundle tx #1"
+  → Transaction 2: Kora Memo "Bundle tx #2"
+  → Transaction 3: Kora Memo "Bundle tx #3"
+  → Transaction 4: Kora Memo "Bundle tx #4" + Jito tip
+  ✓ 4 transactions created for bundle
+
+[4/4] Signing and sending bundle
+
+Bundle UUID:
+8f4a3b2c-1d5e-6f7a-8b9c-0d1e2f3a4b5c
+```
+
+バンドルのUUIDが返されるのは、Jitoがバンドルを受理したことを意味するだけで、オンチェーンに反映されたことを意味するわけではありません。結果は[Jitoのバンドルエクスプローラー](https://explorer.jito.wtf/)で確認してください。
+
+それでは、構築の手順を見ていきましょう。
+
+## 前提条件
+
+このチュートリアルを始める前に、次のものを用意してください:
+
+- [Kora トランザクション全体のフローガイド](/developers/docs/tools/kora/guides/full-demo)を完了していること。このガイドはその内容を前提としています
+- [**Node.js**](https://nodejs.org/en/download)(LTS以降)
+- [Solanaトランザクション](/developers/docs/core/transactions)に関する**知識**
+- [Jitoバンドル](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles)に関する**知識**
+
+### Kora v2.2.0 ベータ版
+
+**重要**: このガイドにはKora v2.2.0ベータ版が必要で、[`v2.2.0-beta.8`](https://github.com/solana-foundation/kora/releases/tag/v2.2.0-beta.8)を使用します。これはプレリリース版であり、バグが含まれている可能性があります。対応する `kora-lib` が使われるよう、`--locked` を付けてCLIをインストールしてください:
+
+```bash
+cargo install kora-cli@2.2.0-beta.8 --locked
+```
+
+## Jitoバンドルの基本
+
+Solanaでは、トランザクション内のすべての instruction がアトミックです。1つの instruction が失敗すると、トランザクション全体が失敗します。バンドルは、最大5つのトランザクションをアトミックかつ順番に実行できる仕組みです。バンドルはチップによってインセンティブが与えられ、チップが高いほど優先度も高くなります。
+
+このガイドは、[Jitoバンドル](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles/)に関する基本的な知識と経験があることを前提としています。
+
+## プロジェクト構成
+
+このデモのサンプルコードは、[Koraのexamples](https://github.com/solana-foundation/kora/tree/v2.2.0-beta.8/examples/jito-bundles)にあります:
+
+```
+jito-bundles/
+├── client/
+│   ├── src/
+│   │   └── index.ts       # Bundle demo implementation
+│   └── package.json
+├── server/
+│   ├── kora.toml          # Kora configuration with bundles enabled
+│   └── signers.toml       # Signer configuration
+└── scripts/
+    └── start-kora.sh      # Server startup script
+```
+
+koraリポジトリをクローンし、`v2.2.0-beta.8` タグをチェックアウトして、jito-bundles ディレクトリへ移動します:
+
+```bash
+git clone https://github.com/solana-foundation/kora.git
+cd kora
+git checkout v2.2.0-beta.8
+cd examples/jito-bundles
+```
+
+タグは重要です。`main` および以前のベータタグ上のサンプルの `server/kora.toml` は、`2.2.0-beta.8` のCLIでは読み込めません(`main` では `unknown field api_keys`、`v2.2.0-beta.7` では `unknown field max_transactions` となります)。
+
+## Koraサーバーの設定
+
+### kora.toml
+
+バンドル対応のための主要な設定:
+
+```toml
+[kora]
+rate_limit = 100
+
+[kora.auth]
+api_key = "kora_facilitator_api_key_example"
+
+[kora.enabled_methods]
+sign_bundle = true
+sign_and_send_bundle = true
+estimate_bundle_fee = true
+get_blockhash = true
+get_config = true
+get_payer_signer = true
+
+[validation]
+max_allowed_lamports = 1000000
+max_signatures = 10
+price_source = "Mock"
+allowed_tokens = []
+allowed_spl_paid_tokens = []
+disallowed_accounts = []
+allowed_programs = [
+    "11111111111111111111111111111111",            # System Program
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", # Memo Program
+]
+
+[validation.fee_payer_policy.system]
+allow_transfer = true  # Required for Jito tip transfers
+
+[validation.price]
+type = "free"  # No payment required for this demo
+
+[kora.bundle]
+enabled = true
+
+[kora.bundle.jito]
+block_engine_url = "https://mainnet.block-engine.jito.wtf"
+simulate_bundle_url = "https://mainnet.rpc.jito.wtf"  # Jito-Solana RPC, required for bundles
+```
+
+バンドル対応のための**重要な**設定:
+
+- **sign_bundle / sign_and_send_bundle** — バンドル用のRPCメソッドを有効にします
+- **allow_transfer = true** — KoraのsignerがJitoチップを支払うため、転送の権限が必要です
+- **bundle.enabled = true** — バンドル機能全体のマスタースイッチです
+- このデモでは、パブリックなメインネットのブロックエンジンURLを使用しています。本番環境では、プライベートなブロックエンジンURLを使用してください。
+
+### signers.toml
+
+```toml
+[signer_pool]
+strategy = "round_robin"
+
+[[signers]]
+name = "main_signer"
+type = "memory"
+private_key_env = "KORA_PRIVATE_KEY"
+```
+
+`.env.example` を `.env` にリネームし、環境変数 `KORA_PRIVATE_KEY` にメインネットの秘密鍵を設定してください。署名者のウォレットには、次の支払いのためにメインネット上のSOLが必要です:
+
+1. バンドル内のすべてのトランザクションの手数料
+2. Jitoチップ(最低1,000 lamports)
+
+**重要**: このガイドでは、Solana Mainnet上でJitoチップを使用する例を示します。チップは返金されません。
+
+### サーバーの起動
+
+`server/` ディレクトリで次を実行します:
+
+```bash
+kora --config kora.toml --rpc-url https://api.mainnet.solana.com rpc start --signers-config signers.toml
+```
+
+または、用意されているスクリプトを使用します。`server/` ディレクトリで次を実行します:
+
+```bash
+../scripts/start-kora.sh
+```
+
+## クライアントの実装
+
+インポートから始めて、クライアントの実装を順を追って見ていきます。
+
+### インポートと設定
+
+```ts
+import { KoraClient } from "@solana/kora";
+import {
+  createNoopSigner,
+  address,
+  getBase64EncodedWireTransaction,
+  partiallySignTransactionMessageWithSigners,
+  Blockhash,
+  KeyPairSigner,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  generateKeyPairSigner,
+} from "@solana/kit";
+import { getAddMemoInstruction } from "@solana-program/memo";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const MINIMUM_JITO_TIP = 1_000n; // lamports
+
+const CONFIG = {
+  solanaRpcUrl: "https://api.mainnet.solana.com",
+  koraRpcUrl: "http://localhost:8080/",
+  jitoTipLamports: MINIMUM_JITO_TIP,
+  bundleSize: 4, // We'll create 4 transactions for this demo
+  pollIntervalMs: 6000,
+  pollTimeoutMs: 60000,
+};
+```
+
+ここでは次のものをセットアップします:
+
+- トランザクションの構築に使う**Solana Kit**のインポート
+- デモ用トランザクションに使う**Memoプログラム**(実際の運用では本物の処理に置き換えてください)
+- Jitoチップの転送に使う**System program**
+- RPCエンドポイントとバンドルのパラメーターの**設定**
+
+### Jitoのチップアカウント
+
+Jitoには、SOLを送信できる[8つのチップアカウント](https://docs.jito.wtf/lowlatencytxnsend/#response-example-tips)があります。このデモでは、そのうち1つをランダムに選択します。
+
+```ts
+// Jito tip accounts - one is randomly selected by the block engine
+const JITO_TIP_ACCOUNTS = [
+  "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+  "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+  "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+  "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+  "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+  "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+  "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+  "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+];
+
+function getRandomTipAccount(): string {
+  return JITO_TIP_ACCOUNTS[
+    Math.floor(Math.random() * JITO_TIP_ACCOUNTS.length)
+  ];
+}
+```
+
+チップアカウントは、Jitoが運用するアドレスです。いずれかにSOLを送信すると、チップの金額が validator に伝わります。
+
+### ステップ1: クライアントの初期化
+
+`kora.toml` に設定した内容と一致するAPIキーを使って、Koraクライアントを初期化します。本番環境では、環境変数から読み込むようにしてください。
+
+```ts
+async function initializeClients() {
+  console.log("\n[1/4] Initializing clients");
+  console.log("  → Kora RPC:", CONFIG.koraRpcUrl);
+  console.log("  → Solana RPC:", CONFIG.solanaRpcUrl);
+
+  const client = new KoraClient({
+    rpcUrl: CONFIG.koraRpcUrl,
+    apiKey: "kora_facilitator_api_key_example",
+  });
+
+  return { client };
+}
+```
+
+### ステップ2: キーのセットアップ
+
+```ts
+async function setupKeys(client: KoraClient) {
+  console.log("\n[2/4] Setting up keypairs");
+
+  const senderKeypair = await generateKeyPairSigner();
+  console.log("  → Sender:", senderKeypair.address);
+
+  const { signer_address } = await client.getPayerSigner();
+  console.log("  → Kora signer address:", signer_address);
+
+  return { senderKeypair, signer_address };
+}
+```
+
+`generateKeyPairSigner()` を使って、デモ用に新しい keypair を作成します。この keypair はメモ instruction に署名するだけで、(今回の設定では)Koraの手数料を支払う必要がないため、SOLやその他のトークンは不要です。Koraの署名者(`getPayerSigner` で取得)が、すべての手数料とJitoチップを支払います。
+
+### ステップ3: バンドル用トランザクションの作成
+
+それでは、トランザクションのバンドルを作成しましょう。ここでは、それぞれ固有の instruction を持つ複数のトランザクションを作成します。Solana Mainnetに反映された後でトランザクションを簡単に確認できるよう、ここでは固有のメモ instruction を使用します。
+
+```ts
+async function createBundleTransactions(
+  client: KoraClient,
+  senderKeypair: KeyPairSigner,
+  signer_address: string,
+) {
+  console.log("\n[3/4] Creating bundle transactions");
+
+  const noopSigner = createNoopSigner(address(signer_address));
+  const latestBlockhash = await client.getBlockhash();
+  const tipAccount = getRandomTipAccount();
+
+  console.log("  → Blockhash:", latestBlockhash.blockhash.slice(0, 8) + "...");
+  console.log("  → Tip account:", tipAccount.slice(0, 8) + "...");
+
+  const transactions: string[] = [];
+
+  for (let i = 0; i < CONFIG.bundleSize; i++) {
+    const isLastTransaction = i === CONFIG.bundleSize - 1;
+    console.log(
+      `  → Transaction ${i + 1}: Kora Memo "Bundle tx #${i + 1}"${
+        isLastTransaction ? " + Jito tip" : ""
+      }`,
+    );
+
+    // Build transaction with memo
+    let transactionMessage = pipe(
+      createTransactionMessage({
+        version: 0,
+      }),
+      (tx) => setTransactionMessageFeePayerSigner(noopSigner, tx),
+      (tx) =>
+        setTransactionMessageLifetimeUsingBlockhash(
+          {
+            blockhash: latestBlockhash.blockhash as Blockhash,
+            lastValidBlockHeight: 0n,
+          },
+          tx,
+        ),
+      (tx) =>
+        appendTransactionMessageInstruction(
+          getAddMemoInstruction({
+            memo: `Kora Bundle tx #${i + 1} of ${CONFIG.bundleSize}`,
+            signers: [senderKeypair],
+          }),
+          tx,
+        ),
+      // Add Jito tip to the LAST transaction only
+      (tx) =>
+        isLastTransaction
+          ? appendTransactionMessageInstruction(
+              getTransferSolInstruction({
+                source: noopSigner,
+                destination: address(tipAccount),
+                amount: CONFIG.jitoTipLamports,
+              }),
+              tx,
+            )
+          : tx,
+    );
+
+    // Sign with sender keypair (required for memo instruction)
+    const signedTransaction =
+      await partiallySignTransactionMessageWithSigners(transactionMessage);
+    const base64Transaction =
+      getBase64EncodedWireTransaction(signedTransaction);
+    transactions.push(base64Transaction);
+  }
+
+  console.log(`  ✓ ${transactions.length} transactions created for bundle`);
+  return transactions;
+}
+```
+
+**重要: チップはKoraのsignerが支払います**: JitoチップをKoraノードに支払わせたいので、「no-op」signer(`noopSigner`)を使用し、チップ転送の送信元をKoraのアドレスにします。Koraがバンドルを処理する際に、これに署名します。
+
+### ステップ4: バンドルの署名と送信
+
+ここまでの内容をまとめ、バンドルをKoraに送って署名してもらい、Jitoのブロックエンジンへ送信します。
+
+```ts
+async function main() {
+  console.log("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("KORA JITO BUNDLE DEMO");
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+  try {
+    // Step 1: Initialize clients
+    const { client } = await initializeClients();
+
+    // Step 2: Setup keys
+    const { senderKeypair, signer_address } = await setupKeys(client);
+
+    // Step 3: Create bundle transactions
+    const transactions = await createBundleTransactions(
+      client,
+      senderKeypair,
+      signer_address,
+    );
+
+    // Step 4: Sign and send bundle
+    console.log("\n[4/4] Signing and sending bundle");
+    const { bundle_uuid } = await client.signAndSendBundle({
+      transactions,
+      signer_key: signer_address,
+    });
+
+    console.log("\nBundle UUID:");
+    console.log(bundle_uuid);
+  } catch (error) {
+    console.error("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("ERROR: Demo failed");
+    console.error("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("\nDetails:", error);
+    process.exit(1);
+  }
+}
+
+main().catch((e) => console.error("Error:", e));
+```
+
+## デモの実行
+
+### 1. Koraサーバーを起動する
+
+```bash
+# From the kora repository root
+cd examples/jito-bundles/server
+kora --config kora.toml --rpc-url https://api.mainnet.solana.com rpc start --signers-config signers.toml
+```
+
+### 2. クライアントを実行する
+
+新しいターミナルで `client/` ディレクトリへ移動し、デモを実行します:
+
+```bash
+# From the kora repository root
+cd examples/jito-bundles/client
+
+# Install dependencies (the client has a pnpm lockfile)
+pnpm install
+
+# Run the demo
+pnpm start
+```
+
+### 期待される出力
+
+各ステップの実行ログが表示され、最後にバンドルが成功するはずです。このバンドルでは次のことが行われます:
+
+- 4つのメモトランザクションを作成する
+- 最後のトランザクションにJitoチップ(1,000 lamports)を追加する
+- すべてのトランザクションに、Koraが手数料支払者として署名する
+- Jitoのブロックエンジンへアトミックに送信する
+
+_注：_
+
+- Jitoのデフォルトのルーターでは、レート制限に達することがあります。429エラーが出た場合は、しばらくしてから再試行するか、より高い上限を申請してください。詳しくは、Jitoの[レート制限に関するドキュメント](https://docs.jito.wtf/lowlatencytxnsend/#exceeding-limits)をご覧ください。
+- リポジトリのクライアントは、バンドルのUUIDの後に `SUCCESS: Bundle confirmed on Solana` も出力します。この行はバンドルのステータスを確認せずに出力されます。UUIDは、Jitoがバンドルを受理したことを意味するだけです。
+- このデモでは非常に少額のチップを使用しているため、バンドルがSolana Mainnetに反映されない場合があります。[Jitoのバンドルエクスプローラー](https://explorer.jito.wtf/)でバンドルが見つからない場合は、後でチップを増やして再試行してください。
+
+## 何が起きたのかを理解する
+
+単一トランザクションの場合と異なる点は次のとおりです:
+
+1. **複数のトランザクション** — 1つのトランザクションではなく、一緒に実行されなければならない4つのトランザクションを作成しました
+2. **Jitoチップ** — validator へのインセンティブとして、チップの転送(Koraのsignerが支払い)を追加しました
+3. **バンドルの検証** — `kora.toml` で指定した要件をすべてのトランザクションが満たしていることを、Koraが検証しました
+4. **アトミックな送信** — すべてのトランザクションを1つの単位として、Koraサーバーから Jito に送信しました。手数料とチップはすべてKoraのsignerが支払います
+
+その結果、4つのトランザクションはすべて順番に実行されるか、まったく実行されないかのどちらかになります。中途半端な状態にはなりません。
+
+## その他のリソース
+
+- **お困りですか?** `Kora` タグを付けて[Solana Stack Exchange](https://solana.stackexchange.com/)で質問してください
+- [**Jito ドキュメント**](https://docs.jito.wtf/) — Jito MEVの公式ドキュメント
+- [**バンドルRPCメソッド**](/developers/docs/tools/kora/beta/bundle-methods) — signBundle、signAndSendBundle、estimateBundleFee
+- [**GitHubリポジトリ**](https://github.com/solana-foundation/kora) — ソースコードとサンプル

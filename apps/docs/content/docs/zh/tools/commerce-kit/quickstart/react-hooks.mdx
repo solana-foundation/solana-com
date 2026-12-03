@@ -1,0 +1,508 @@
+---
+title: React Hooks
+description: 使用 Solana Commerce React hooks 构建自定义支付 UI
+---
+
+<Warning>
+  **Commerce Kit 已停止维护**
+
+  Commerce Kit 软件包不再提供更新或修复。如需集成新的支付功能,请使用 [Solana Pay](/developers/docs/tools/solana-pay)。
+</Warning>
+
+`@solana-commerce/sdk` 包提供了 React hooks,用于构建自定义的 Solana 支付体验。这些 hooks 让你可以完全控制 SOL 和 SPL 代币转账,并内置状态管理、自动重试逻辑、错误处理和 UI 辅助功能。
+
+SDK 底层使用 [TanStack Query](https://tanstack.com/query) 进行缓存和状态管理,使用 [@solana/kit](https://github.com/anza-xyz/kit) 提供 Solana 基础组件,并可与 `@solana-commerce/connector` 配合使用以连接钱包。
+
+## 安装
+
+```bash
+npm install @solana-commerce/sdk
+```
+
+## Provider 设置
+
+### `ArcProvider`
+
+`ArcProvider` 是根 provider,负责初始化 Solana RPC 客户端、管理网络配置,并为所有 hooks 提供区块链连接。任何使用 SDK hooks 的组件都必须被它包裹。
+
+#### 属性
+
+- **`config`** (`ArcWebClientConfig`) - Arc 客户端的配置对象
+- **`children`** (`ReactNode`) - 可以访问这些 hooks 的子组件
+- **`queryClient`** (`QueryClient`,可选) - 自定义 TanStack Query 客户端。如果未提供,则会在内部创建默认实例。
+
+#### `ArcWebClientConfig`
+
+Arc 客户端的配置,用于控制 RPC 连接和确认级别(commitment level)。
+
+##### 必填字段
+
+该 provider 会通过 `useConnectorClient` hook 自动与 `@solana-commerce/connector` 集成,因此在 `ConnectorProvider` 中使用时无需显式配置 connector。
+
+##### 可选字段
+
+- **`network`** (`'mainnet' | 'devnet' | 'testnet'`) - 要连接的 Solana 网络。默认值:`'mainnet'`。
+
+- **`rpcUrl`** (`string`) - 自定义 RPC 端点 URL。如果未提供,则使用所选网络的公共端点。
+
+- **`commitment`** (`'processed' | 'confirmed' | 'finalized'`) - 交易确认级别。默认值:`'confirmed'`。
+
+- **`debug`** (`boolean`) - 启用详细的控制台日志以便调试。默认值:`false`。
+
+- **`autoConnect`** (`boolean`) - 组件挂载时自动连接钱包。默认值:`true`。
+
+- **`storage`** (`Storage`) - 用于持久化钱包偏好设置的自定义存储适配器。必须实现:
+  - `getItem(key: string): string | null`
+  - `setItem(key: string, value: string): void`
+  - `removeItem(key: string): void`
+
+  默认值:可用时为 `window.localStorage`(仅限浏览器)。在 React Native 中请使用 `AsyncStorage`,或使用自定义的 SSR 安全存储。
+
+#### 与 `ConnectorProvider` 集成
+
+该 provider 可与 `@solana-commerce/connector` 中的 `ConnectorProvider` 集成。请务必先使用 `ConnectorProvider` 包裹应用,再使用 `ArcProvider`:
+
+```tsx
+import { ConnectorProvider } from "@solana-commerce/connector";
+import { ArcProvider } from "@solana-commerce/sdk";
+
+function App() {
+  return (
+    <ConnectorProvider config={{ autoConnect: true }}>
+      <ArcProvider config={{ network: "mainnet", commitment: "confirmed" }}>
+        <YourApp />
+      </ArcProvider>
+    </ConnectorProvider>
+  );
+}
+```
+
+## 核心 Hooks
+
+### `useTransferSOL`
+
+用于转账 SOL 的 hook,具备自动重试逻辑、状态管理和 UI 辅助函数。基于 TanStack Query 构建,支持缓存和请求去重。
+
+#### 签名
+
+```typescript
+function useTransferSOL(
+  initialToInput?: string,
+  initialAmountInput?: string
+): UseTransferSOLReturn;
+```
+
+#### 参数
+
+- **`initialToInput`** (`string`,可选) - 收款地址输入框的初始值。适用于预填表单。
+- **`initialAmountInput`** (`string`,可选) - 金额输入框的初始值(以 SOL 为单位)。适用于预填表单。
+
+#### 返回值
+
+```typescript
+interface UseTransferSOLReturn {
+  // Core transfer function
+  transferSOL: (options: TransferSOLOptions) => Promise<TransferSOLResult>;
+
+  // State
+  isLoading: boolean;
+  error: Error | null;
+  data: TransferSOLResult | null;
+  reset: () => void;
+
+  // UI Helpers
+  toInput: string;
+  amountInput: string;
+  setToInput: (value: string) => void;
+  setAmountInput: (value: string) => void;
+  handleToInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleAmountInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleSubmit: (event?: {
+    preventDefault?: () => void;
+  }) => Promise<TransferSOLResult | undefined>;
+  transferFromInputs: () => Promise<TransferSOLResult | undefined>;
+}
+```
+
+##### 核心函数
+
+- **`transferSOL`** - 发起 SOL 转账。返回一个 promise,在交易于链上确认后 resolve。
+
+##### 状态属性
+
+- **`isLoading`** (`boolean`) - 交易处理中(签名、提交、确认)时为 `true`。可用于加载指示器和按钮状态。
+
+- **`error`** (`Error | null`) - 交易在任一阶段失败时的错误对象。无错误时为 `null`。错误包括钱包拒绝、余额不足、网络故障等。
+
+- **`data`** (`TransferSOLResult | null`) - 交易成功时的结果对象,包含签名、地址、金额和区块链元数据。在首次成功转账之前为 `null`。
+
+- **`reset`** (`() => void`) - 重置 mutation 状态,清除 `error` 和 `data`。适用于重试流程或在完成后重置表单。
+
+##### UI 辅助属性与方法
+
+该 hook 为表单输入提供内置的状态管理:
+
+- **`toInput`** / **`setToInput`** - 收款地址输入框的受控状态
+
+- **`amountInput`** / **`setAmountInput`** - 金额输入框的受控状态(单位为 SOL,而非 lamports)
+
+- **`handleToInputChange`** - 为收款地址输入框预绑定的 onChange 处理函数:`<input onChange={handleToInputChange} />`
+
+- **`handleAmountInputChange`** - 为金额输入框预绑定的 onChange 处理函数:`<input onChange={handleAmountInputChange} />`
+
+- **`transferFromInputs`** - 便捷方法,使用当前的 `toInput` 和 `amountInput` 值转账 SOL。会自动将金额从 SOL 转换为 lamports。
+
+- **`handleSubmit`** - 表单提交处理函数,会调用 `transferFromInputs()` 并阻止表单的默认行为。与 `<form onSubmit={handleSubmit}>` 搭配使用。
+
+#### 选项
+
+```typescript
+interface TransferSOLOptions {
+  to: string | Address; // Recipient wallet address
+  amount: bigint; // Amount in lamports (1 SOL = 1,000,000,000 lamports)
+  from?: string | Address; // Optional sender address (defaults to connected wallet)
+}
+```
+
+- **`to`**(必填) - 收款方的 Solana 地址。可以是字符串,也可以是 `@solana/kit` 中的 `Address` 类型。
+
+- **`amount`**(必填) - 转账金额,单位为 **lamports**(而非 SOL)。必须是 `bigint`。使用 `BigInt()` 或字面量写法:`1_000_000_000n` = 1 SOL。
+
+- **`from`**(可选) - 发送方地址。如果未提供,则使用已连接钱包的地址。仅在高级用例中需要(例如为其他账户签名)。
+
+#### 结果
+
+结果包含交易元数据,其中有转账详情和交易签名:
+
+```typescript
+interface TransferSOLResult {
+  signature: string; // Transaction signature (base58)
+  amount: bigint; // Amount transferred in lamports
+  from: Address; // Sender address
+  to: Address; // Recipient address
+  blockTime?: number; // Unix timestamp when transaction was processed
+  slot?: number; // Slot number where transaction was confirmed
+}
+```
+
+#### 内部架构
+
+**交易构建器:** 该 hook 使用共享的交易构建器,它会:
+
+- 为每笔交易获取最新的 blockhash
+- 构建费用最低的优化交易消息
+- 使用已连接的钱包对交易签名
+- 在单一流程中提交并确认交易
+
+**缓存失效:** 转账成功后,该 hook 会自动使以下 TanStack Query 缓存失效:
+
+- 发送方余额(`from` 地址)
+- 收款方余额(`to` 地址)
+
+这可确保所有显示余额的组件(例如通过 `useArcClient`)无需手动干预即可自动重新获取并更新。
+
+**精确的金额转换:** 使用 `transferFromInputs()` 时,金额会通过基于字符串的运算从 SOL 转换为 lamports,以避免浮点精度误差。转换过程会:
+
+- 验证输入格式(拒绝负数和无效数字)
+- 支持最多 9 位小数(1 lamport = 0.000000001 SOL)
+- 根据需要截断或补齐小数部分
+- 对无效输入抛出描述性错误
+
+---
+
+### `useTransferToken`
+
+与 `useTransferSOL` 类似,该 hook 用于转账 SPL 代币。除了处理转账外,它还会在需要时自动创建 Associated Token Account(ATA)。
+
+#### 签名
+
+```typescript
+function useTransferToken(
+  initialMintInput?: string,
+  initialToInput?: string,
+  initialAmountInput?: string
+): UseTransferTokenReturn;
+```
+
+#### 参数
+
+- **`initialMintInput`** (`string`,可选) - 代币 mint 地址的初始值。适用于固定代币的转账。
+- **`initialToInput`** (`string`,可选) - 收款地址的初始值。
+- **`initialAmountInput`** (`string`,可选) - 以代币基础单位表示的初始金额(需考虑小数位数)。
+
+#### 返回值
+
+```typescript
+interface UseTransferTokenReturn {
+  // Core transfer function
+  transferToken: (
+    options: TransferTokenOptions
+  ) => Promise<TransferTokenResult>;
+
+  // State
+  isLoading: boolean;
+  error: Error | null;
+  data: TransferTokenResult | null;
+  reset: () => void;
+
+  // UI Helpers
+  mintInput: string;
+  toInput: string;
+  amountInput: string;
+  setMintInput: (value: string) => void;
+  setToInput: (value: string) => void;
+  setAmountInput: (value: string) => void;
+  handleMintInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleToInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleAmountInputChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  handleSubmit: (event?: {
+    preventDefault?: () => void;
+  }) => Promise<TransferTokenResult | undefined>;
+  transferFromInputs: () => Promise<TransferTokenResult | undefined>;
+}
+```
+
+返回值与 `useTransferSOL` 类似,但额外包含用于选择代币的 `mintInput` 状态。
+
+#### 选项
+
+```typescript
+interface TransferTokenOptions {
+  mint: string | Address; // Token mint address
+  to: string | Address; // Recipient wallet address
+  amount: bigint; // Amount in token's smallest unit
+  from?: string | Address; // Optional sender (defaults to connected wallet)
+  createAccountIfNeeded?: boolean; // Auto-create recipient's ATA (default: true)
+  retryConfig?: TransferRetryConfig; // Optional retry configuration
+}
+```
+
+##### 必填字段
+
+- **`mint`** - SPL 代币 mint 地址。例如:
+  - USDC:`'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'`
+  - USDT:`'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'`
+
+- **`to`** - 收款方的钱包地址(而非其 token account)。该 hook 会自动推导出正确的 Associated Token Account。
+
+- **`amount`** - 以代币**最小单位**表示的转账金额。必须考虑代币的小数位数:
+  - USDC(6 位小数):`1_000_000n` = 1 USDC
+  - SOL 封装代币(9 位小数):`1_000_000_000n` = 1 个代币
+
+##### 可选字段
+
+- **`from`** - 发送方的钱包地址。默认为已连接的钱包。
+
+- **`createAccountIfNeeded`**(默认值:`true`) - 如果收款方没有该 mint 对应的 token account,则作为交易的一部分自动创建。设为 `false` 时,如果收款方账户不存在,转账将失败。
+
+  _注意：_ 创建 token account 需要支付一笔可退还的 rent 押金，在主网上约为 0.0015 SOL（截至 2026 年 10 月），由发送方支付。
+
+- **`retryConfig`** - blockhash 过期时自动重试的配置。参见 [重试配置](#retry-configuration)。
+
+#### 结果
+
+结果包含交易元数据,其中有转账详情和交易签名:
+
+```typescript
+interface TransferTokenResult {
+  signature: string; // Transaction signature
+  mint: Address; // Token mint address
+  amount: bigint; // Amount transferred
+  from: Address; // Sender wallet address
+  to: Address; // Recipient wallet address
+  fromTokenAccount: Address; // Sender's token account
+  toTokenAccount: Address; // Recipient's token account
+  createdAccount?: boolean; // Whether recipient's ATA was created
+  blockTime?: number; // Transaction timestamp
+  slot?: number; // Block slot number
+}
+```
+
+#### 重试配置
+
+该 hook 包含完善的重试逻辑,用于处理 blockhash 过期问题,这种情况常见于网络拥堵期间。
+
+```typescript
+interface TransferRetryConfig {
+  maxAttempts?: number; // Max retry attempts (default: 3)
+  baseDelay?: number; // Base delay in ms (default: 1000)
+  backoffMultiplier?: number; // Backoff multiplier (default: 1)
+}
+```
+
+- **`maxAttempts`** - 交易的最大尝试次数。每次尝试都会获取新的 blockhash。默认值:`3`。
+
+- **`baseDelay`** - 首次重试前的延迟,单位为毫秒。默认值:`1000`(1 秒)。
+
+- **`backoffMultiplier`** - 指数退避乘数。每次重试等待 `baseDelay * (backoffMultiplier ^ attemptNumber)` 毫秒。
+  - `1` = 线性退避(1 秒、1 秒、1 秒)
+  - `1.5` = 指数退避(1 秒、1.5 秒、2.25 秒)
+  - `2` = 激进的指数退避(1 秒、2 秒、4 秒)
+
+**重试机制的工作方式:**
+
+1. **首次尝试:** 使用当前 blockhash 构建并提交交易
+2. **Blockhash 过期:** 如果 blockhash 在确认前失效,Solana 会拒绝该交易
+3. **自动重试:** hook 检测到过期后,会获取新的 blockhash,重新构建交易并重新提交
+4. **指数退避:** 每次重试等待的时间更长,以避免加剧网络拥堵
+5. **最终失败:** 达到 `maxAttempts` 后,抛出带有上下文信息的 `BlockhashExpirationError`
+
+**不会触发重试的情况:**
+
+- 非 blockhash 错误(资金不足、账户无效等)会立即抛出,不会重试
+- 只有 blockhash 过期错误才会触发重试机制
+
+#### 内部架构
+
+**ATA 管理:**
+
+- 使用 `findAssociatedTokenPda` 确定性地推导 Associated Token Account(_注意:目前仅支持 Token Program_)
+- 检查发送方是否拥有 token account(如果发送方未持有该代币,则快速失败)
+- 检查收款方是否拥有 token account(如果需要且 `createAccountIfNeeded: true`,则创建)
+- 账户检查仅在首次尝试时运行,以避免重试期间产生冗余的 RPC 调用
+
+**缓存失效:** 成功后,使以下 TanStack Query 缓存失效:
+
+- 发送方在该 mint 下的代币余额
+- 收款方在该 mint 下的代币余额
+- 相关账户数据
+
+这样可使所有显示余额的 UI 组件自动保持同步。
+
+### `useArcClient`
+
+用于访问底层 Solana RPC 客户端、钱包状态和网络配置的 hook。这是一个较底层的 hook,适用于需要直接访问 RPC 的高级用例。
+
+#### 签名
+
+```typescript
+function useArcClient(): ArcClientSnapshot;
+```
+
+#### 返回值
+
+```typescript
+interface ArcClientSnapshot {
+  // Wallet State
+  wallet: {
+    wallets: StandardWalletInfo[];
+    selectedWallet: Wallet | null;
+    connected: boolean;
+    connecting: boolean;
+    address: Address | null;
+    signer: TransactionSigner | null;
+    accounts?: Array<{ address: Address; icon?: string; raw?: unknown }>;
+    selectedAccount?: Address | null;
+    capabilities?: { walletSupportsVersioned: boolean };
+    connectors?: Array<{
+      id: string;
+      name: string;
+      icon?: string;
+      available: () => boolean;
+      connect: () => Promise<void>;
+    }>;
+  };
+
+  // Network Configuration
+  network: {
+    rpcUrl: string;
+    isMainnet: boolean;
+    isDevnet: boolean;
+    isTestnet: boolean;
+    canAirdrop: boolean;
+    clusterInfo: ClusterInfo; // { name, rpcUrl, wsUrl?, ... }
+  };
+
+  // Client Configuration
+  config: ArcWebClientConfig;
+
+  // Actions
+  select: (walletName: string) => Promise<void>;
+  disconnect: () => Promise<void>;
+  selectAccount: (accountAddress: Address) => Promise<void>;
+}
+```
+
+##### 状态
+
+`ArcClientSnapshot` 扩展自 `ArcWebClient`,可用于访问:
+
+- 钱包状态(地址、签名者、可用钱包、功能和钱包状态)
+- 网络配置(RPC 端点、`isMainnet`/`isDevnet`/`isTestnet`、`canAirdrop` 和 `clusterInfo.name`)
+
+#### 使用场景
+
+**直接 RPC 查询:**
+
+```tsx
+import { useState, useEffect } from "react";
+import { useArcClient } from "@solana-commerce/sdk";
+import { createSolanaRpc } from "@solana/kit";
+
+function AccountBalance() {
+  const { network, wallet } = useArcClient();
+  const [balance, setBalance] = useState<bigint | null>(null);
+
+  useEffect(() => {
+    if (!wallet.address) return;
+
+    const rpc = createSolanaRpc(network.rpcUrl);
+
+    async function fetchBalance() {
+      // getBalance resolves to { context, value }
+      const { value } = await rpc.getBalance(wallet.address!).send();
+      setBalance(value);
+    }
+
+    fetchBalance();
+  }, [wallet.address, network.rpcUrl]);
+
+  if (!wallet.address) return <div>Connect wallet to see balance</div>;
+
+  if (balance === null) return <div>Loading balance...</div>;
+
+  return <div>Balance: {(Number(balance) / 1e9).toFixed(4)} SOL</div>;
+}
+```
+
+**感知网络的组件:**
+
+```tsx
+function NetworkIndicator() {
+  const { network } = useArcClient();
+
+  return (
+    <div>
+      <span>Network: {network.clusterInfo.name}</span>
+      {network.canAirdrop && <button onClick={handleAirdrop}>Airdrop</button>}
+    </div>
+  );
+}
+```
+
+**基于钱包的条件渲染:**
+
+```tsx
+function SendButton() {
+  const { wallet } = useArcClient();
+  const { transferSOL, isLoading } = useTransferSOL();
+
+  if (!wallet.address) {
+    return <div>Connect wallet to send SOL</div>;
+  }
+
+  return (
+    <button
+      onClick={() =>
+        transferSOL({
+          to: "recipient-address",
+          amount: BigInt(1_000_000_000)
+        })
+      }
+      disabled={isLoading}
+    >
+      {isLoading ? "Sending..." : "Send 1 SOL"}
+    </button>
+  );
+}
+```

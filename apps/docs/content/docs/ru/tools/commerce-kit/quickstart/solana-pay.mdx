@@ -1,0 +1,567 @@
+---
+title: Solana Pay
+sidebarTitle: "Использование с Solana Pay"
+description: Генерация URL Solana Pay, QR-кодов и платёжных транзакций
+---
+
+<Warning>
+  **Commerce Kit больше не поддерживается**
+
+  Пакеты Commerce Kit больше не получают обновлений и исправлений. Для новых платёжных
+  интеграций используйте [Solana Pay](/developers/docs/tools/solana-pay).
+</Warning>
+
+Пакет `@solana-commerce/solana-pay` предоставляет полный набор функций
+[Solana Pay](/developers/docs/tools/solana-pay) для создания
+платёжных сценариев и совместим с библиотекой
+[`@solana/kit`](https://github.com/anza-xyz/kit). Он берёт на себя кодирование и
+разбор URL, генерацию QR-кодов с настраиваемым оформлением и сборку транзакций
+для переводов как SOL, так и SPL-токенов.
+
+## Установка
+
+```bash
+npm install @solana-commerce/solana-pay
+```
+
+## Кодирование URL
+
+### `encodeURL(fields)`
+
+Создаёт URL Solana Pay, соответствующий
+[спецификации Solana Pay](/developers/docs/tools/solana-pay/specification/version1-1).
+Функция генерирует URL с протоколом `solana:`, которыми можно делиться как ссылками или
+кодировать в QR-коды для сканирования мобильными кошельками.
+
+#### Параметры
+
+- **`fields`** (`TransferRequestURLFields | TransactionRequestURLFields`) -
+  конфигурация платёжного URL
+
+Поля запроса на перевод в общих чертах (подробности ниже):
+
+| Параметр   | Тип                     | Описание                                                        |
+| ----------- | ------------------------ | ------------------------------------------------------------------ |
+| `recipient` | `Address`                | Адрес кошелька продавца (обязательно)                                 |
+| `amount`    | `bigint`                 | Сумма, умноженная на 1e9 (1 SOL = `1_000_000_000n`), независимо от mint |
+| `splToken`  | `Address`                | Mint-адрес SPL-токена (для SOL не указывается)                              |
+| `reference` | `Address` или `Address[]` | Уникальные reference для отслеживания платежей                          |
+| `label`     | `string`                 | Название продавца, отображаемое в кошельке                                      |
+| `message`   | `string`                 | Сообщение, отображаемое перед оплатой                                       |
+| `memo`      | `string`                 | Ончейн-мемо, прикрепляемое к транзакции                               |
+
+#### `TransferRequestURLFields`
+
+Используется для простых платёжных запросов (прямых переводов):
+
+- **`recipient`** (`Address`, обязательно) - адрес кошелька продавца
+  (публичный ключ в кодировке base58), который получит платёж. Может быть строкой или
+  типом `Address` из `@solana/kit`.
+
+- **`amount`** (`bigint`, необязательно) - сумма платежа в **lamports** (атомарных
+  единицах). Для SOL: 1 SOL = 1 000 000 000 lamports (9 знаков после запятой). `encodeURL`
+  всегда делит значение на 1e9 при записи параметра запроса `amount`, независимо
+  от количества знаков токена (начиная с `@solana-commerce/solana-pay@0.1.1`). Для
+  токена с 6 знаками, например USDC, передавайте сумму, приведённую к 9 знакам: 1 USDC =
+  `1_000_000_000n`, то есть 25 USDC = `25_000_000_000n`. Если передать атомарные
+  единицы токена (`25_000_000n`), получится `amount=0.025`, и кошелёк запросит 0,025
+  USDC. Если нужен другой масштаб, используйте `encodeURL` из `@solana/pay`, у которой
+  `amount` - десятичное число.
+
+- **`splToken`** (`Address`, необязательно) - mint-адрес SPL-токена для платежей
+  токенами. Если не указан, платёж считается платежом в SOL.
+
+- **`reference`** (`Address | Address[]`, необязательно) - уникальные reference-
+  адреса для отслеживания платежей. Генерируйте с помощью
+  `generateKeyPairSigner().address`. Reference добавляется в транзакцию как аккаунт
+  только для чтения, что позволяет искать платежи по этому
+  reference.
+
+- **`label`** (`string`, необязательно) - понятное человеку название продавца или приложения,
+  отображаемое пользователю в кошельке (например, "Кофейня", "Мой магазин").
+
+- **`message`** (`string`, необязательно) - сообщение, отображаемое пользователю перед
+  оплатой (например, "Спасибо за покупку!", "Чаевые за отличный сервис").
+
+- **`memo`** (`string`, необязательно) - ончейн-мемо, прикрепляемое к транзакции.
+  Хранится в Solana постоянно. Удобно для ID заказов, номеров счетов и других
+  метаданных платежа.
+
+#### `TransactionRequestURLFields`
+
+Используется для сложных платёжных запросов (включая инструкции):
+
+- **`link`** (`URL`, обязательно) - ссылка на транзакцию
+  ([`Link`](/developers/docs/tools/solana-pay/specification/version1-1#link)). Если URL
+  содержит параметры запроса, он должен быть закодирован как URL.
+
+- **`label`** (`string`, необязательно) - понятное человеку название продавца или приложения,
+  отображаемое пользователю в кошельке (например, "Кофейня", "Мой магазин").
+
+- **`message`** (`string`, необязательно) - сообщение, отображаемое пользователю перед
+  оплатой (например, "Спасибо за покупку!", "Чаевые за отличный сервис").
+
+#### Как это работает
+
+Функция выполняет несколько операций для построения корректного URL Solana Pay:
+
+1. **Префикс протокола** - создаёт URL со схемой протокола `solana:`
+   (аналогично `mailto:` или `bitcoin:`)
+
+2. **Получатель в качестве пути** - использует адрес получателя в base58 как путь
+   URL (например, `solana:merchantWalletAddress123...`)
+
+3. **Преобразование суммы** - преобразует сумму bigint в lamports в строковое
+   десятичное представление без проблем с точностью чисел с плавающей запятой.
+
+4. **Параметры запроса** - добавляет все необязательные поля и reference как
+   URL-кодированные параметры запроса
+
+#### Возвращаемое значение
+
+Объект `URL` с протоколом `solana:`, который можно:
+
+- Преобразовать в строку с помощью `.toString()` для передачи
+- Передать в `createQR()` для генерации QR-кода
+- Использовать напрямую в тегах anchor: `<a href={url.toString()}>Pay with Solana</a>`
+
+#### Пример: базовый платёж
+
+```typescript
+import { encodeURL } from "@solana-commerce/solana-pay";
+import { address } from "@solana/kit";
+
+const url = encodeURL({
+  recipient: address("merchantWalletAddress123..."),
+  amount: 100000000n, // 0.1 SOL (100 million lamports)
+  label: "Coffee Shop",
+  message: "Thanks for your order!"
+});
+
+console.log(url.toString());
+// solana:merchantWalletAddress123...?amount=0.1&label=Coffee+Shop&message=Thanks+for+your+order%21
+```
+
+#### Пример: платёж SPL-токеном
+
+```typescript
+import { encodeURL } from "@solana-commerce/solana-pay";
+import { address } from "@solana/kit";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+const url = encodeURL({
+  recipient: address("merchantWallet..."),
+  amount: 25_000_000_000n, // 25 USDC (encodeURL always divides by 1e9 -> amount=25)
+  splToken: usdcMint,
+  label: "USDC Payment",
+  message: "Pay with USDC stablecoin"
+});
+```
+
+#### Пример: платёж с отслеживанием
+
+Используйте reference для идентификации конкретных платежей:
+
+```typescript
+import { encodeURL } from "@solana-commerce/solana-pay";
+import { address, generateKeyPairSigner } from "@solana/kit";
+
+// Generate unique reference for this order
+const orderReference = (await generateKeyPairSigner()).address;
+
+const url = encodeURL({
+  recipient: address("merchantWallet..."),
+  amount: 500000000n, // 0.5 SOL
+  reference: orderReference,
+  memo: `Order-${Date.now()}`, // Onchain memo
+  label: "E-commerce Store",
+  message: "Complete your purchase"
+});
+
+// Later, query the blockchain for transactions containing this reference
+// to verify payment was made
+```
+
+## Разбор URL
+
+### `parseURL(url)`
+
+Декодирует и проверяет URL Solana Pay, извлекая все параметры платежа. Эта
+функция выполняет валидацию и преобразует суммы из десятичных строк обратно в
+bigint lamports.
+
+#### Параметры
+
+- **`url`** (`string | URL`) - URL Solana Pay для разбора. Может быть строкой или
+  объектом URL.
+
+#### Возвращаемое значение
+
+Разобранный объект `TransferRequestURLFields` или `TransactionRequestURLFields`.
+
+#### Пример: разбор и проверка
+
+```typescript
+import { parseURL, ParseURLError } from "@solana-commerce/solana-pay";
+
+try {
+  const parsed = parseURL(
+    "solana:merchant123...?amount=1.5&label=Store&reference=ref123..."
+  );
+
+  console.log(parsed.recipient); // Address object
+  console.log(parsed.amount); // 1500000000n (1.5 SOL in lamports)
+  console.log(parsed.label); // "Store"
+  console.log(parsed.reference); // [Address]
+
+  // Convert back to human-readable format
+  const solAmount = Number(parsed.amount) / 1e9;
+  console.log(`Payment of ${solAmount} SOL`);
+} catch (error) {
+  if (error instanceof ParseURLError) {
+    console.error("Invalid Solana Pay URL:", error.message);
+  }
+}
+```
+
+#### Пример: функция проверки URL
+
+```typescript
+import { parseURL, ParseURLError } from "@solana-commerce/solana-pay";
+
+function validateSolanaPayURL(urlString: string): {
+  valid: boolean;
+  error?: string;
+  data?: any;
+} {
+  try {
+    const parsed = parseURL(urlString);
+    // Additional business logic validation
+    if (parsed.splToken) {
+      return {
+        valid: false,
+        error: "Only SOL payments are supported"
+      };
+    }
+    if (parsed.amount && parsed.amount < 1000000n) {
+      return {
+        valid: false,
+        error: "Amount too small (minimum 0.001 SOL)"
+      };
+    }
+    // etc.
+
+    return {
+      valid: true,
+      data: {
+        recipient: parsed.recipient.toString(),
+        amount: parsed.amount ? Number(parsed.amount) / 1e9 : undefined,
+        token: parsed.splToken?.toString()
+      }
+    };
+  } catch (error) {
+    return {
+      valid: false,
+      error: error instanceof ParseURLError ? error.message : "Unknown error"
+    };
+  }
+}
+```
+
+---
+
+## Генерация QR-кода
+
+### `createQR(url, size, background, color)`
+
+Генерирует SVG QR-код, оптимизированный для URL Solana Pay. Функция создаёт
+стилизованные QR-коды высокого качества со скруглёнными углами и настраиваемыми цветами.
+
+#### Параметры
+
+- **`url`** (`string | URL`) - URL Solana Pay для кодирования в QR-код
+- **`size`** (`number`, по умолчанию: `512`) - ширина и высота в пикселях
+- **`background`** (`string`, по умолчанию: `'white'`) - цвет фона (hex или
+  именованный цвет). Для совместимости с кошельками должен быть светлым.
+- **`color`** (`string`, по умолчанию: `'black'`) - цвет переднего плана/точек (hex или
+  именованный цвет). Для контраста должен быть тёмным.
+
+_Также можно использовать `createStyledQRCode(url, options)` для более гибкой
+настройки оформления QR-кода (ширина, поля, цвета, стиль точек, стиль углов, логотип,
+размер логотипа, цвет фона логотипа, отступ логотипа)._
+
+#### Возвращаемое значение
+
+`Promise<string>` - SVG-разметка в виде строки, которую можно:
+
+- Задать как src элемента `img` через data URL:
+  ``<img src={`data:image/svg+xml;utf8,${encodeURIComponent(qrCode)}`} />``
+- Сохранить в файл
+
+#### Пример
+
+```typescript
+import { createQR, encodeURL } from "@solana-commerce/solana-pay";
+import { address } from "@solana/kit";
+
+async function generatePaymentQR() {
+  const url = encodeURL({
+    recipient: address("merchant..."),
+    amount: 100000000n, // 0.1 SOL
+    label: "Coffee Shop"
+  });
+
+  const qrCode = await createQR(
+    url.toString(),
+    400, // 400x400 pixels
+    "white", // White background
+    "black" // Black foreground
+  );
+
+  // Display in browser
+  document.getElementById("qr-container")!.innerHTML = qrCode;
+
+  // Or use as image source (wrap the SVG markup in a data URL)
+  (document.getElementById("qr-image") as HTMLImageElement).src =
+    `data:image/svg+xml;utf8,${encodeURIComponent(qrCode)}`;
+}
+```
+
+#### Пример: QR-код с фирменным стилем
+
+```typescript
+import { createStyledQRCode, encodeURL } from "@solana-commerce/solana-pay";
+import { address } from "@solana/kit";
+
+async function createBrandedQR() {
+  const url = encodeURL({
+    recipient: address("merchant..."),
+    amount: 25_000_000_000n, // 25 USDC (encodeURL always divides by 1e9 -> amount=25)
+    splToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
+    label: "Coffee Shop",
+    message: "Scan to pay with USDC"
+  });
+
+  const qr = await createStyledQRCode(url.toString(), {
+    width: 600,
+    margin: 3,
+    color: {
+      dark: "#9945FF", // Solana purple
+      light: "#F5F5DC" // Beige
+    },
+    errorCorrectionLevel: "H", // Higher correction for logo
+    dotStyle: "dots", // Circular dots
+    cornerStyle: "extra-rounded",
+    logo: "/coffee-logo.png", // Your logo
+    logoSize: 120,
+    logoBackgroundColor: "#FFFFFF", // White padding behind logo
+    logoMargin: 10
+  });
+
+  return qr; // SVG string
+}
+```
+
+## Сборка транзакций
+
+### `createTransfer(rpc, sender, fields)`
+
+Собирает сообщение транзакции Solana для перевода SPL-токена в качестве платежа. Функция
+формирует инструкции перевода, необязательного мемо и reference, задаёт
+время жизни blockhash через RPC-клиент и возвращает неподписанное сообщение
+транзакции (тип `TransactionMessageWithBlockhashLifetime`, совместимый с Solana
+Kit). Перед подписанием необходимо задать плательщика комиссии. В
+`@solana-commerce/solana-pay@0.1.1` она строит корректный перевод только для
+mint Token-2022 (см. предупреждение ниже).
+
+#### Параметры
+
+- **`rpc`** (`Rpc<SolanaRpcApi>`) - RPC-клиент Solana из `@solana/kit`. Создаётся
+  с помощью `createSolanaRpc(rpcUrl)`.
+
+- **`sender`** (`Address`) - адрес кошелька плательщика. Это должен быть аккаунт с
+  балансом, который подпишет транзакцию.
+
+- **`fields`** (`CreateTransferFields`) - конфигурация перевода:
+  - `recipient` (`Address`, обязательно) - адрес кошелька назначения
+  - `amount` (`bigint`, обязательно) - сумма в lamports (SOL) или атомарных
+    единицах токена (SPL)
+  - `splToken` (`Address`, необязательно) - mint-адрес SPL-токена. Если не указан,
+    создаётся перевод SOL.
+  - `reference` (`Address | Address[]`, необязательно) - reference-адрес(а) для
+    отслеживания
+  - `memo` (`string`, необязательно) - текст ончейн-мемо
+
+#### Возвращаемое значение
+
+`Promise<TransactionMessageWithBlockhashLifetime>` - полное сообщение
+транзакции со следующими свойствами:
+
+- Формат версии 0 (поддерживает address lookup tables)
+- Время жизни blockhash (транзакция истекает через 150 блоков, примерно 30
+  секунд при длительности slot 200 мс)
+- Все необходимые инструкции (перевод + необязательное мемо) для платежей SPL-токенами
+- Без плательщика комиссии: перед подписанием и отправкой вызовите `setTransactionMessageFeePayer` (или
+  `setTransactionMessageFeePayerSigner`)
+
+<Warning>
+  Начиная с `@solana-commerce/solana-pay@0.1.1`, `createTransfer` без `splToken`
+  **не** строит перевод SOL. Она возвращает единственную инструкцию `Transfer`
+  Token Program и молча отбрасывает `memo` и `reference`, поэтому
+  транзакция завершается ончейн ошибкой `IncorrectProgramId`. Для SOL соберите
+  инструкции самостоятельно (см. пример ниже) или используйте `createTransfer` из
+  `@solana/pay`.
+
+  Переводы SPL-токенов корректны только для mint Token-2022. Для mint классического
+  Token Program, таких как USDC и USDT, `createTransfer` создаёт инструкцию Token-2022
+  `TransferChecked`, и транзакция завершается ошибкой
+  `IncorrectProgramId`. Такие переводы нужно собирать самостоятельно (см. пример с USDC
+  ниже).
+</Warning>
+
+<Note>
+  `createTransfer` не создаёт associated token account получателя.
+  При платеже SPL-токеном token account получателя для данного mint должен
+  существовать до отправки, иначе перевод завершится ошибкой.
+</Note>
+
+#### Обработка ошибок
+
+Выбрасывает `CreateTransferError` с определёнными сообщениями:
+
+- `"sender not found"` - аккаунт отправителя не существует
+- `"recipient not found"` - аккаунт получателя не существует
+
+#### Пример: платёж в SOL
+
+Соберите перевод через System Program, мемо и reference-аккаунт самостоятельно,
+пока `createTransfer` некорректно обрабатывает SOL:
+
+```typescript
+import {
+  address,
+  appendTransactionMessageInstructions,
+  createSolanaRpc,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  lamports,
+  pipe,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  AccountRole
+} from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { getAddMemoInstruction } from "@solana-program/memo";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const sender = await generateKeyPairSigner(); // in a browser, use the wallet's signer
+const reference = (await generateKeyPairSigner()).address;
+
+const transfer = getTransferSolInstruction({
+  source: sender,
+  destination: address("merchant-wallet-address"),
+  amount: lamports(100_000_000n) // 0.1 SOL
+});
+
+const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+
+const txMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+  (tx) =>
+    appendTransactionMessageInstructions(
+      [
+        {
+          ...transfer,
+          // The reference is a read-only account on the transfer instruction
+          accounts: [
+            ...transfer.accounts,
+            { address: reference, role: AccountRole.READONLY }
+          ]
+        },
+        getAddMemoInstruction({ memo: "Coffee purchase" })
+      ],
+      tx
+    )
+);
+
+// Sign with signTransactionMessageWithSigners and send as usual.
+```
+
+С клиентом Kit, у которого есть плагины payer и RPC
+([клиент Kit](/developers/docs/frontend/client)), тот же платёж в SOL получается короче, поскольку
+клиент сам задаёт плательщика комиссии и время жизни и отправляет транзакцию:
+
+```typescript
+import { address } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { getAddMemoInstruction } from "@solana-program/memo";
+
+// `client.payer` is the sender's TransactionSigner
+const instructions = [
+  getTransferSolInstruction({
+    source: client.payer,
+    destination: address(MERCHANT_WALLET_ADDRESS),
+    amount: 100_000_000n // 0.1 SOL in lamports
+  }),
+  getAddMemoInstruction({ memo: "Coffee purchase" })
+];
+
+await client.sendTransaction(instructions);
+```
+
+#### Пример: платёж в USDC
+
+USDC использует классический Token Program, поэтому инструкцию `transferChecked`,
+мемо и reference-аккаунт нужно собрать самостоятельно. Token account получателя для USDC
+должен уже существовать:
+
+```typescript
+import { AccountRole, address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  getTransferCheckedInstruction,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+import { getAddMemoInstruction } from "@solana-program/memo";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+const merchant = address(MERCHANT_WALLET_ADDRESS);
+// `sender` is the payer's TransactionSigner, `reference` a unique address
+const [source] = await findAssociatedTokenPda({
+  owner: sender.address,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+const [destination] = await findAssociatedTokenPda({
+  owner: merchant,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const transfer = getTransferCheckedInstruction({
+  source,
+  mint: usdcMint,
+  destination,
+  authority: sender,
+  amount: 25_000_000n, // 25 USDC (6 decimals)
+  decimals: 6
+});
+
+const instructions = [
+  getAddMemoInstruction({ memo: "Order #12345" }),
+  {
+    ...transfer,
+    // The reference is a read-only account on the transfer instruction
+    accounts: [
+      ...transfer.accounts,
+      { address: reference, role: AccountRole.READONLY }
+    ]
+  }
+];
+
+// Add them to a transaction message as in the SOL example, or pass them to
+// client.sendTransaction(instructions).
+```

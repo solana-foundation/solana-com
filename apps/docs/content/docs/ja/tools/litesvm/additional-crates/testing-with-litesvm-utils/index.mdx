@@ -1,0 +1,180 @@
+---
+title: クイックスタート
+description:
+  litesvm-utils クレートを使って Solana プログラムのテストを効率化する方法を学びます
+---
+
+[crates.io で `litesvm-utils` を見る](https://crates.io/crates/litesvm-utils)
+
+## インストール
+
+必要な依存関係がすべてそろっていることを確認してください。
+
+```bash
+cargo add --dev litesvm-utils solana-sdk@3 spl-token
+cargo add --dev solana-system-interface@2 --features bincode
+```
+
+<Warning>
+  `litesvm-utils` は独自のバージョンの `litesvm` を固定し、それを再エクスポートしています。
+  `LiteSVM` は(以下の例のように)`litesvm_utils` からインポートし、
+  `litesvm` を別の依存関係として追加しないでください。追加すると、互換性のない
+  2 つのクレートのコピーが共存することになります。
+</Warning>
+
+## litesvm-utils とは?
+
+`litesvm-utils` クレートは、Solana プログラムのテストを簡素化する重要なヘルパートレイトとユーティリティを提供します。扱いやすい API により、一般的なテストの定型コードを 30 行以上から、最小限で読みやすいコードにまで削減できます。
+
+<Steps>
+<Step title="TestHelpers Trait">
+- 1 回のメソッド呼び出しで資金入りのアカウントを作成
+- token mint と token account を簡単にセットアップ
+- 定型コードなしで PDA を導出
+- 時間に基づくテストのために slot を管理
+</Step>
+
+<Step title="AssertionHelpers Trait">
+- アカウントの状態(存在、クローズ済み、オーナー)をアサート
+- トークン残高と mint の供給量を検証
+- SOL 残高を確認
+- アカウントデータの長さを検証
+</Step>
+
+<Step title="TransactionHelpers Trait">
+- instructions を実行し、詳細な結果を扱う
+- トランザクションの成功または失敗をアサート
+- 特定のエラーを確認
+- トランザクションログと compute unit を調査
+</Step>
+
+<Step title="LiteSVMBuilder">
+- テスト環境のセットアップに使える Fluent ビルダーパターン
+- メソッドチェーンでプログラムをデプロイ
+- 便利な静的ファクトリメソッド
+</Step>
+</Steps>
+
+## 簡単な例
+
+litesvm-utils の威力を示す完全な例を紹介します。
+
+```rust
+use litesvm_utils::{AssertionHelpers, LiteSVM, Signer, TestHelpers, TransactionHelpers};
+use solana_sdk::native_token::LAMPORTS_PER_SOL;
+use solana_system_interface::instruction as system_instruction;
+
+#[test]
+fn test_with_utils() {
+    let mut svm = LiteSVM::new();
+
+    // Create funded accounts in one line
+    let alice = svm.create_funded_account(10 * LAMPORTS_PER_SOL).unwrap();
+    let bob = svm.create_funded_account(0).unwrap();
+
+    // Create a token mint easily
+    let mint = svm.create_token_mint(&alice, 9).unwrap();
+
+    // Create an associated token account (returns Pubkey)
+    let alice_ata = svm.create_associated_token_account(&mint.pubkey(), &alice).unwrap();
+
+    // Mint tokens
+    svm.mint_to(&mint.pubkey(), &alice_ata, &alice, 1000).unwrap();
+
+    // Assert balances
+    svm.assert_token_balance(&alice_ata, 1000);
+
+    // Execute a SOL transfer with rich result handling
+    let transfer_ix = system_instruction::transfer(
+        &alice.pubkey(),
+        &bob.pubkey(),
+        LAMPORTS_PER_SOL,
+    );
+
+    let result = svm.send_instruction(transfer_ix, &[&alice]).unwrap();
+    result.assert_success();
+
+    // Verify the transfer
+    svm.assert_sol_balance(&bob.pubkey(), LAMPORTS_PER_SOL);
+
+    // Bob now has SOL, so he can pay for his own associated token account
+    let bob_ata = svm.create_associated_token_account(&mint.pubkey(), &bob).unwrap();
+    svm.assert_token_balance(&bob_ata, 0);
+}
+```
+
+## 主なメリット
+
+### litesvm-utils を使う前
+
+```rust
+// Creating a funded account manually
+let keypair = Keypair::new();
+let airdrop_tx = Transaction::new_signed_with_payer(
+    &[system_instruction::transfer(
+        &payer.pubkey(),
+        &keypair.pubkey(),
+        lamports,
+    )],
+    Some(&payer.pubkey()),
+    &[&payer],
+    svm.latest_blockhash(),
+);
+svm.send_transaction(airdrop_tx).unwrap();
+```
+
+### litesvm-utils を使った後
+
+```rust
+// One line to create a funded account
+let keypair = svm.create_funded_account(lamports).unwrap();
+```
+
+## トレイトの概要
+
+### TestHelpers
+
+| メソッド                                         | 戻り値                | 説明                         |
+| ---------------------------------------------- | ---------------------- | ----------------------------------- |
+| `create_funded_account(lamports)`              | `Result<Keypair>`      | keypair を作成し、資金を入れる      |
+| `create_funded_accounts(count, lamports)`      | `Result<Vec<Keypair>>` | 資金入りの keypair を複数作成する    |
+| `create_token_mint(authority, decimals)`       | `Result<Keypair>`      | SPL トークンの mint を作成する           |
+| `create_token_account(mint, owner)`            | `Result<Keypair>`      | 通常の token account を作成する     |
+| `create_associated_token_account(mint, owner)` | `Result<Pubkey>`       | ATA を作成し、そのアドレスを返す |
+| `mint_to(mint, account, authority, amount)`    | `Result<()>`           | アカウントにトークンを mint する          |
+| `derive_pda(seeds, program_id)`                | `(Pubkey, u8)`         | bump seed とともに PDA を導出する        |
+| `get_pda(seeds, program_id)`                   | `Pubkey`               | PDA のアドレスのみを取得する           |
+| `get_pda_with_bump(seeds, program_id)`         | `(Pubkey, u8)`         | `derive_pda` のエイリアス              |
+| `get_current_slot()`                           | `u64`                  | 現在の slot を返す                |
+| `advance_slot(slots)`                          | `()`                   | 時間を N slot 分進める            |
+
+### AssertionHelpers
+
+| メソッド                                  | 説明                                                            |
+| --------------------------------------- | ---------------------------------------------------------------------- |
+| `assert_account_exists(pubkey)`         | アカウントが存在しない場合にパニックする                                       |
+| `assert_account_closed(pubkey)`         | アカウントが存在しない、または lamport が 0 でデータもない場合を除き、パニックする |
+| `assert_token_balance(account, amount)` | トークン残高を検証する                                                 |
+| `assert_sol_balance(pubkey, lamports)`  | SOL 残高を検証する                                                   |
+| `assert_mint_supply(mint, supply)`      | mint の総供給量を検証する                                             |
+| `assert_account_owner(pubkey, owner)`   | アカウントのオーナーを検証する                                                 |
+| `assert_account_data_len(pubkey, len)`  | データ長を検証する                                                   |
+
+### TransactionHelpers
+
+| メソッド                            | 戻り値                                       | 説明                           |
+| --------------------------------- | --------------------------------------------- | ------------------------------------- |
+| `send_instruction(ix, signers)`   | `Result<TransactionResult, TransactionError>` | 単一の instruction を送信する            |
+| `send_instructions(ixs, signers)` | `Result<TransactionResult, TransactionError>` | 複数の instructions を 1 つの tx で送信する |
+| `send_transaction_result(tx)`     | `Result<TransactionResult, TransactionError>` | 生の `Transaction` を送信する             |
+
+## トラブルシューティング
+
+### よくあるエラー
+
+| エラー               | 原因                                       | 解決策                          |
+| ------------------- | ------------------------------------------- | --------------------------------- |
+| `AccountNotFound`   | 存在しないアカウントを使用しようとしている | 先に `create_funded_account` を使用する |
+| `InsufficientFunds` | トランザクションに必要な lamport が不足している         | 初期の資金額を増やす   |
+| `OwnerMismatch`     | アカウントが誤ったプログラムにより所有されている              | 正しいプログラム ID を確認する         |
+| `AssertionFailed`   | 残高または状態が期待値と一致しない     | テストのロジックを確認する             |

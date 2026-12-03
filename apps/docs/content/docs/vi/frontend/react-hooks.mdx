@@ -1,0 +1,258 @@
+---
+title: React
+description:
+  Chia sẻ một Kit client trong toàn bộ ứng dụng React của bạn bằng @solana/react và các hook của plugin ví.
+---
+
+`@solana/react` công bố một Kit client cho cây component của bạn thông qua một
+provider duy nhất, sau đó các hook sẽ đọc dữ liệu RPC, subscription và trạng thái ví từ client đó. Các
+hook ví trên trình duyệt nằm trong `@solana/kit-plugin-wallet/react` và dùng chung
+provider này — không có provider ví riêng.
+
+## Cài đặt
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+`@solana/kit-plugin-wallet` 0.23 yêu cầu React 19.3.1 trở lên, vì vậy lệnh này
+cũng cập nhật React; nếu không, một dự án được tạo với phiên bản React cũ hơn sẽ bị lỗi
+`ERESOLVE`. `@solana-program/system` cung cấp instruction chuyển khoản được dùng trong
+[Gửi giao dịch](#send-a-transaction).
+
+## Xây dựng client
+
+Hãy xây dựng client một lần duy nhất, ở phạm vi module, bên ngoài cây React. Trong trình duyệt,
+`walletSigner` biến ví đã kết nối thành cả bên trả phí lẫn danh tính.
+
+```tsx client.ts
+import { createClient } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { walletSigner } from "@solana/kit-plugin-wallet";
+
+export const client = createClient()
+  .use(walletSigner({ chain: "solana:devnet" }))
+  .use(solanaRpc({ rpcUrl: "https://api.devnet.solana.com" }));
+
+export type AppClient = Awaited<typeof client>;
+```
+
+`walletSigner` thêm `client.wallet` (khám phá và kết nối theo Wallet Standard),
+và `solanaRpc` thêm `client.rpc` cùng hàm trợ giúp `client.sendTransaction`.
+Hãy export kiểu của client được bọc trong `Awaited<>` để nó vẫn đúng nếu sau này bạn
+thêm một plugin phân giải bất đồng bộ, và truyền `AppClient` đó cho mọi lệnh gọi
+`useClient`.
+
+## Bọc cây component một lần
+
+`ClientProvider` công bố client. Các hook dữ liệu (`useRequest`,
+`useSubscription`, `useTrackedData`) đọc client này qua `useClient`. Các hook ví
+bên dưới cần được truyền rõ ràng cùng client đó làm đối số đầu tiên.
+
+```tsx providers.tsx
+"use client";
+
+import { ClientProvider } from "@solana/react";
+import { client } from "./client";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <ClientProvider client={client}>{children}</ClientProvider>;
+}
+```
+
+## Hook ví
+
+Các hook ví cần một client đã cài plugin ví (ví dụ:
+`walletSigner`). Hãy lấy client từ `useClient<AppClient>()` và truyền nó làm đối số
+đầu tiên của mỗi hook — cách này giúp ứng dụng được định kiểu đầy đủ từ đầu đến cuối thay vì dựa vào
+việc tra cứu context.
+
+- `useWallets(client)` — các ví Wallet Standard được phát hiện cho chain của
+  client.
+- `useWalletStatus(client)` —
+  `"pending" | "disconnected" | "connecting" | "connected" | "disconnecting" | "reconnecting"`.
+- `useConnectedWallet(client)` — `{ account, signer, wallet }` hoặc `null`.
+  `signer` là `null` đối với các ví chỉ đọc.
+- `useConnect(client)` / `useDisconnect(client)` — trả về một `ActionResult`
+  mà `dispatch` (và `dispatchAsync`) của nó chạy hành động, còn `isRunning`,
+  `status`, `data`, `error` và `reset` theo dõi kết quả của hành động.
+
+```tsx
+"use client";
+
+import {
+  useConnect,
+  useConnectedWallet,
+  useDisconnect,
+  useWallets,
+  useWalletStatus
+} from "@solana/kit-plugin-wallet/react";
+import { useClient } from "@solana/react";
+import type { AppClient } from "./client";
+
+function WalletPanel() {
+  const client = useClient<AppClient>();
+  const status = useWalletStatus(client);
+  const wallets = useWallets(client);
+  const connected = useConnectedWallet(client);
+  const connect = useConnect(client);
+  const disconnect = useDisconnect(client);
+
+  if (status === "pending") return null; // wait out auto-reconnect
+
+  if (connected) {
+    return (
+      <div>
+        <p>{connected.account.address}</p>
+        <button onClick={() => disconnect.dispatch()}>Disconnect</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {wallets.map((wallet) => (
+        <button
+          key={wallet.name}
+          disabled={connect.isRunning}
+          onClick={() => connect.dispatch(wallet)}
+        >
+          Connect {wallet.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+
+<Security title="A connected wallet isn't a signed-in user">
+  `useConnectedWallet` trả về địa chỉ mà ví đã báo cho trang này.
+  Máy chủ của bạn không bao giờ thấy kết nối đó, và bất kỳ client nào cũng có thể gửi cho nó một
+  địa chỉ bất kỳ. Trước khi máy chủ trả về dữ liệu của người dùng hoặc thực hiện hành động thay họ, hãy yêu cầu
+  ví ký một challenge và xác minh chữ ký trên máy chủ. Xem
+  [Ký thông điệp & Xác thực người dùng](/developers/docs/frontend/messages-and-auth).
+</Security>
+
+## Gửi giao dịch
+
+`useClient` trả về chính client mà bạn đã công bố. Hãy xây dựng các instruction bằng một
+program client được tạo sinh và gửi chúng thông qua `client.sendTransaction`.
+
+```tsx
+"use client";
+
+import { address, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { useClient } from "@solana/react";
+import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+import type { AppClient } from "./client";
+
+function SendSol({ destination }: { destination: string }) {
+  const client = useClient<AppClient>();
+  const connected = useConnectedWallet(client);
+
+  async function handleSend() {
+    if (!connected?.signer) return;
+    const transfer = getTransferSolInstruction({
+      source: connected.signer,
+      destination: address(destination),
+      amount: lamports(10_000_000n) // 0.01 SOL
+    });
+    const result = await client.sendTransaction([transfer]);
+    console.log("sent", result.context.signature);
+  }
+
+  return (
+    <button disabled={!connected?.signer} onClick={handleSend}>
+      Send 0.01 SOL
+    </button>
+  );
+}
+```
+
+Việc truyền kiểu `AppClient` đã export cho `useClient` giúp hook có được client đầy đủ
+với các plugin mở rộng, nhờ đó `client.rpc` và `client.sendTransaction` được định kiểu.
+
+<Security title="Build only what the user asked for">
+  Hầu hết các ví hiển thị cho người dùng bản mô phỏng giao dịch, chứ không phải những gì UI của bạn
+  đã hứa hẹn. Hãy giữ cho hai bên khớp nhau:
+
+  - Xây dựng giao dịch từ các giá trị hiển thị trên màn hình: người nhận, số
+    lượng và token mà người dùng nhìn thấy.
+  - Chỉ thêm những instruction mà hành động của người dùng cần. Nhiều ví cảnh báo người dùng
+    về việc phê duyệt token và thay đổi quyền hạn, vì vậy đừng thêm chúng trừ khi
+    hành động đó yêu cầu.
+  - Phân tích đầu vào bằng `address()`, hàm này sẽ báo lỗi nếu địa chỉ sai định dạng, và
+    kiểm tra loại tài khoản của người nhận trước khi gửi (xem
+    [Xác minh địa chỉ](/developers/docs/payments/send-payments/verify-address)).
+  - Giải mã mọi giao dịch mà máy chủ của bạn hoặc API bên thứ ba trả về, và kiểm tra
+    bên trả phí, các program và instruction của nó trước khi truyền cho
+    ví.
+</Security>
+
+## Đọc dữ liệu
+
+`@solana/react` cung cấp sẵn các hook đọc dữ liệu thông qua client:
+
+- `useRequest(source)` — đọc RPC một lần; trả về
+  `{ data, error, status, refresh }`.
+- `useSubscription(source)` — một subscription trực tiếp; trả về
+  `{ data, error, reconnect, status }`.
+- `useTrackedData(spec)` — một giá trị được khởi tạo bằng RPC và được subscription giữ luôn mới.
+
+```tsx
+"use client";
+
+import { address } from "@solana/kit";
+import { useClient, useRequest } from "@solana/react";
+import { useMemo } from "react";
+import type { AppClient } from "./client";
+
+function Balance({ owner }: { owner: string }) {
+  const client = useClient<AppClient>();
+  const source = useMemo(
+    () => client.rpc.getBalance(address(owner)),
+    [client, owner]
+  );
+  const { data, status, refresh } = useRequest(source);
+
+  if (status === "fetching") return <p>Loading…</p>;
+  if (status === "error") return <p role="alert">RPC error</p>;
+
+  return (
+    <div>
+      <p>Lamports: {data?.value.toString()}</p>
+      <button onClick={() => refresh()}>Refresh</button>
+    </div>
+  );
+}
+```
+
+Hãy memoize source (bằng `useMemo`, hoặc `useCallback` cho một hàm) để hook
+chỉ tải lại khi đầu vào của nó thay đổi thay vì ở mỗi lần render.
+
+Để cache và xác thực lại, các subpath `@solana/react/swr` và `@solana/react/query`
+bọc cùng các hook này cho [SWR](https://swr.vercel.app) và
+[TanStack Query](https://tanstack.com/query).
+
+## Các mẫu phổ biến cho lập trình viên Solana
+
+- **Một provider duy nhất**: `ClientProvider` là provider duy nhất bạn cần; hãy lấy
+  client bằng `useClient<AppClient>()` và truyền nó vào các hook ví.
+- **Nhận biết server component**: Chỉ đánh dấu `"use client"` cho các component lá
+  có gọi hook; phần đọc dữ liệu phía máy chủ có thể dùng một Kit RPC client thuần mà không cần ví.
+- **Kiểm thử**: Công bố một client giả lập thông qua `ClientProvider` để mô phỏng
+  ví và phản hồi RPC.
+
+<Warning>
+  **Hai họ hook, cùng tên**
+
+  `useSignIn` và `useSignMessage` tồn tại ở cả `@solana/react` (nhận đối số
+  `UiWalletAccount`) và `@solana/kit-plugin-wallet/react` (nhận `client`
+  thay thế, trả về một `ActionResult`). Hãy dùng các phiên bản của
+  `@solana/kit-plugin-wallet/react` với mẫu client ở trên; các hook ví cũ hơn của
+  `@solana/react` đang dần bị thay thế.
+</Warning>
+
+Hãy kết hợp hướng dẫn này với [Tổng quan về Kit client](/developers/docs/frontend/client) để
+hiểu client mà mỗi hook đọc dữ liệu từ đó.

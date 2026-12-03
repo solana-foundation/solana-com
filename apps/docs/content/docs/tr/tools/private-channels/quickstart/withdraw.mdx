@@ -1,0 +1,208 @@
+---
+title: Fonları Çekme
+description:
+  Bir Private Channels örneğinden token'ları Solana cüzdanınıza geri çekin
+---
+
+<Info>
+  Bu sayfa, devnet'e dağıtılan programın kaynağı olan solana-private-channels
+  deposunun `c9e2240` commit'indeki Sparse Merkle Tree tasarımını belgelemektedir (bkz.
+  [Kurulum](/developers/docs/tools/private-channels/quickstart/installation)).
+  `46a8e24` commit'inden (2026-09-09) itibaren upstream `main`, bunun yerine onchain
+  bir çekim bitmap'i kullanır ve `main`'den oluşturulan istemciler
+  SMT parametrelerini veya `ResetSmtRoot`'u içermez.
+</Info>
+
+## Genel Bakış
+
+Private Channels'tan para çekme iki adımlı bir süreçtir. Önce kullanıcı, Withdraw
+Program üzerinde `WithdrawFunds` çağrısı yaparak kanal tarafındaki token bakiyesini yakar.
+Ardından bir operatör, fonları serbest bırakmak için geçerli bir Sparse Merkle Tree
+exclusion proof ile Escrow Program üzerinde (bu anlatımda devnet) `ReleaseFunds` çağrısı yapar.
+SMT proof, her çekim nonce'unun yalnızca bir kez kullanılabilmesini sağlayarak
+çifte harcamayı önler.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## Adım 1: Kanalda Çekimi Başlatın
+
+Kanal tarafındaki bakiyenizi yakmak için Withdraw Program üzerinde `WithdrawFunds` çağrısı yapın.
+`tokenAccount` PDA'sını otomatik olarak türeten ve üretim kullanımı için önerilen
+form olan `Async` varyantını kullanın:
+
+<Note>
+  `userSigner`, `@solana/kit-plugin-wallet` içindeki bir cüzdan imzalayıcısı gibi bir
+  `TransactionSendingSigner` olmalıdır. Sıradan bir `KeyPairSigner` ile
+  `assertIsTransactionMessageWithSingleSendingSigner`, `No
+  TransactionSendingSigner was identified` hatası verir ve hiçbir şey gönderilmez. keypair
+  betikleri için son iki çağrıyı `signTransactionMessageWithSigners`
+  ve `sendAndConfirmTransactionFactory` ile değiştirin veya `client.sendTransaction([...])` kullanın.
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- Withdraw Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Bu işlemi herkese açık bir Solana RPC'sine değil, gateway'e (`http://localhost:8899`) gönderin
+- `destination` belirtilirse, serbest bırakılan fonlar imzalayanın cüzdanı yerine o cüzdana gider
+
+## Neler Beklemelisiniz
+
+`WithdrawFunds` çağrısından sonra başka bir işlem yapmanız gerekmez. Operatör
+servisleri takası otomatik olarak gerçekleştirir:
+
+1. `indexer-private-channel` kanalı her 1 saniyede bir yakma olayları için sorgular
+   ve sizinki tespit edildiğinde bekleyen bir çekim kaydı yazar
+2. `operator-private-channel` veritabanını her 1 saniyede bir bekleyen kayıtlar için sorgular
+   ve gerekli SMT exclusion proof ile Solana devnet üzerindeki Escrow Program'a `ReleaseFunds` gönderir;
+   yeniden denemeden önce devnet onayını 400 ms aralıklarla en fazla
+   5 kez sorgular
+
+Fonlar, normal koşullarda genellikle birkaç saniye içinde devnet cüzdanınızda görünür.
+
+## Operatör Takası Nasıl Gerçekleştirir (Referans)
+
+Kanal tarafındaki yakma işleminden sonra, yetkilendirilmiş bir operatör Escrow Program üzerinde geçerli bir
+SMT exclusion proof ile `ReleaseFunds` çağrısı yapmalıdır; operatör, çekim nonce'unun
+daha önce kullanılmadığını kanıtlamadan fonları serbest bırakamaz. Bu adım
+`operator-private-channel` tarafından otomatik olarak gerçekleştirilir; bunu kendiniz
+çağırmanız gerekmez.
+
+Operatör şunları sağlar:
+
+- `amount`: yakılan miktarla eşleşmelidir
+- `user`: devnet üzerindeki alıcı cüzdan
+- `new_withdrawal_root`: bu çekimden sonra güncellenen SMT root'u
+- `transaction_nonce`: bu leaf için benzersiz nonce
+- `sibling_proofs`: 512 bayt (ağaç proof'u için 16 x 32 baytlık sibling hash)
+
+## Doğrulama
+
+Operatör çağrısı onaylandıktan sonra devnet token bakiyenizi kontrol edin:
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+Veya RPC üzerinden:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## Hızlı Başlangıç Kılavuzunu Tamamladınız
+
+Devnet üzerinde Private Channels döngüsünün tamamını çalıştırdınız: SPL token'larını
+escrow'a yatırdınız, gateway üzerinden offchain bir transfer gönderdiniz ve fonları
+devnet cüzdanınıza geri çektiniz.
+
+<Columns cols={2}>
+  <Card
+    title="Kanal Yaşam Döngüsü"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    Katılımcıları ve yatırmadan çekime kadar tüm akışı ayrıntılı olarak anlayın.
+  </Card>
+  <Card
+    title="Kimlik Doğrulama ve Roller"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Entegrasyonunuza JWT kimlik doğrulaması ekleyin.
+  </Card>
+  <Card
+    title="Release Funds Referansı"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    Operatör araçları için ReleaseFunds talimatının tam referansı.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Çekim proof'larının çifte harcamayı nasıl önlediğini anlayın.
+  </Card>
+</Columns>

@@ -1,0 +1,163 @@
+---
+title: "在你的机器上运行"
+description: "在 Surfpool 或 devnet 上通过终端创建受限资产，批准持有者，并亲自测试被阻止的转账、暂停和追回。"
+---
+
+import Stepper from "/snippets/paths/en/issue-asset/stepper-3.mdx";
+import Config from "/snippets/examples/paths/assets/issue-asset/config.mdx";
+import Create from "/snippets/examples/paths/assets/issue-asset/create.mdx";
+import Approve from "/snippets/examples/paths/assets/issue-asset/approve.mdx";
+import Blocked from "/snippets/examples/paths/assets/issue-asset/blocked.mdx";
+import RunScript from "/snippets/examples/paths/assets/issue-asset/run.mdx";
+import Confidential from "/snippets/examples/paths/assets/issue-asset/confidential.mdx";
+import ConfidentialRun from "/snippets/examples/paths/assets/issue-asset/confidential-run.mdx";
+import Rpc from "/snippets/concepts/en/rpc.mdx";
+import Rent from "/snippets/concepts/en/rent.mdx";
+
+<Stepper />
+
+这一步会把前两步中的代码放入你自己的项目中，共五个文件：连接辅助工具、资产、持有者审批、用于测试规则的转账，以及按顺序运行它们的脚本。末尾的可选机密版本会再增加两个文件。每个代码块下方的输出均来自本地 Surfpool 网络。
+
+## 1. 创建项目并安装软件包
+
+你需要 Node.js 20.18 或更高版本。脚本使用了顶层 `await` 和 `import.meta.url`，因此 `package.json` 需要设置 `"type": "module"`，第二条命令会完成此设置。示例已使用 `@solana/kit` 8.4、`@solana-program/token-2022` 0.19 和 `@solana-program/system` 0.15 测试。
+
+```bash Terminal
+mkdir issue-asset && cd issue-asset
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token-2022 @solana-program/system
+npm install --save-dev tsx
+```
+
+## 2. 选择网络
+
+代码从两个环境变量中读取网络配置，未设置时使用 devnet。
+
+- **本地**：安装 [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) 并运行 `surfpool start`。然后设置 `RPC_URL=http://127.0.0.1:8899` 和 `RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900`。这些页面中的输出即来自本地环境。
+- **Devnet**：两个变量都不设置。从 [Solana Faucet](https://faucet.solana.com/) 领取免费的 devnet SOL，充入你的发行方钱包（第 7 步会创建其密钥文件），用于支付手续费和账户押金。
+
+<Rpc />
+
+## 3. 添加连接辅助工具
+
+`send` 会根据指令列表构建交易，对其签名并发送，然后等待确认。失败时，它会在错误中保留签名和消息，方便你查询该交易并解码其程序错误。
+
+<Config />
+
+## 4. 创建资产
+
+将其保存为 `create-asset.ts`。这就是上一步中的代码。
+
+<Create />
+
+创建 mint 需要支付网络手续费，外加用于 mint account 存储的可退还押金。手续费为 10,000 lamports，对应两个签名：发行方和新的 mint account。
+
+<Rent />
+
+## 5. 批准持有者
+
+将其保存为 `approve-holder.ts`。`openAccount` 会创建持有者的代币账户，该账户初始为冻结状态。`approveHolder` 使用冻结权限解冻该账户，并且在你传入数量时，于同一笔交易中向其铸造 LSF。数量以基本单位计：小数位数为 6 时，`1_000_000_000n` 即 1000 LSF。
+
+<Approve />
+
+仅在 KYC 检查通过后才调用 `approveHolder`。若要根据许可名单自动批准地址，请使用 [Token ACL](/developers/docs/tokenization/token-acl)。若要撤销批准，请使用冻结权限再次冻结该账户。
+
+## 6. 测试规则
+
+将其保存为 `blocked-transfer.ts`。其中包含第 1 步中的转账和控制功能：
+
+- `transfer` 使用 `TransferChecked` 在持有者之间发送 LSF。
+- `sendToUnapproved` 使用 `skipPreflight` 向冻结账户发送，使失败的交易也能上链，你就可以通过 `failure` 读取其错误、日志和手续费。错误中包含 `bigint` 值，而 `JSON.stringify` 无法直接输出这类值，因此会先对其进行转换。
+- `sendToUnapprovedWithPreflight` 以常规方式发送同样的转账，并通过 `isToken2022Error(…, TOKEN_2022_ERROR__ACCOUNT_FROZEN)` 解码拒绝原因。
+- `pause` 和 `resume` 用于关闭和开启该资产的所有转账。
+- `clawBack` 使用永久代理，将代币从持有者的账户转入发行方的账户。
+
+<Blocked />
+
+## 7. 运行
+
+将其保存为 `run.ts`。它按顺序调用上述函数：创建资产，给新持有者少量 SOL 用于支付手续费，批准两位投资者和发行方自己的账户（以便 `clawBack` 有地方接收代币），然后分别向已批准和未批准的账户发送（含预检和不含预检），暂停，尝试转账，恢复，追回 50 LSF，最后打印所有余额。
+
+<RunScript />
+
+`run.ts` 使用密钥文件以发行方身份签名：即 `ISSUER_KEYPAIR` 指定的文件，或 Solana CLI 默认的 `~/.config/solana/id.json`。如果你还没有密钥文件，请将下面的代码保存为 `keygen.ts`。它会以相同格式写入新的密钥文件，并打印发行方地址：
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath =
+  process.env.ISSUER_KEYPAIR ?? join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Issuer address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+密钥文件就是发行方的私钥：任何持有它的人都能控制该资产。请勿将其纳入版本控制。在 devnet 上，请从 Solana Faucet 向打印出的地址充值。在 Surfpool 上，`surfpool start` 会在启动时向 `~/.config/solana/id.json` 空投 SOL。如果你是之后才创建的密钥文件，或将其放在其他位置，请使用 `surfpool start --airdrop <issuer address>` 重新启动。
+
+然后运行脚本：
+
+```bash Terminal
+npx tsx run.ts
+```
+
+你应当会看到脚本下方所示的状态、错误和余额，其中的地址和签名会是你自己的。示例包在其测试中运行的是同一个脚本。
+
+<Note>
+  完整示例位于 [`packages/docs-examples/paths/assets/issue-asset`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/assets/issue-asset)。
+</Note>
+
+## 启用机密性（可选）
+
+仅当必须向公众隐藏余额时才使用此变体。它不会改变上述步骤。
+
+Confidential Balances 会隐藏代币余额和转账金额。地址仍然是公开的，因此任何人仍可看到哪些账户持有该资产，以及哪些账户之间有交易往来。如果你设置了审计方密钥，持有该密钥的人（你本人，或你授予密钥的监管机构）可以解密每一笔机密转账金额。
+
+创建 mint 时，通过 `ConfidentialTransferMint` 扩展启用它。你无法将其添加到现有 mint，因此请在发行前决定。设置 `autoApproveNewAccounts: false`，这样你就可以在 KYC 检查通过后，像批准持有该资产一样，逐个批准持有者使用机密功能。同时设置审计方的 ElGamal 公钥；审计方从自己的钱包派生该公钥，并只把公钥发给你。
+
+机密相关辅助函数需要 ZK SDK，它负责派生加密密钥并生成证明（示例使用 `@solana/zk-sdk` 0.5 测试）：
+
+```bash Terminal
+npm install @solana/zk-sdk
+```
+
+将其保存为 `create-confidential-asset.ts`：
+
+- `createConfidentialAsset` 就是多了一个扩展的 `createAsset`。
+- `enableConfidentialAccount` 是持有者一侧的操作。它通过一次钱包签名派生持有者的加密密钥，并发送一份在持有者本机生成的证明，用以证明该密钥有效。
+- `approveConfidentialHolder` 是你的批准操作。它在一笔交易中解冻账户并批准其使用机密功能。
+
+<Confidential />
+
+将其保存为 `confidential.ts`。与 `run.ts` 一样，它使用你的密钥文件以发行方身份签名。它会创建一个临时审计方密钥和一个新持有者，给持有者少量 SOL 用于支付手续费，创建资产，然后启用并批准该持有者的账户。
+
+<ConfidentialRun />
+
+```bash Terminal
+npx tsx confidential.ts
+```
+
+持有者可以在账户仍处于冻结状态时进行设置，但在你批准之前无法使用。
+
+机密性如何与该资产的其他控制配合：
+
+- **批准**。持有者需要两项批准：来自冻结权限的解冻，以及来自机密转账权限的机密批准。没有撤销机密批准的指令。若要限制某个持有者，请冻结其账户。冻结的账户无法存入、提取，也无法发送或接收机密转账。
+- **暂停**。暂停同样会停止机密存入、转账和提取。
+- **永久代理**。它仍可转移或销毁任何账户的公开余额，但无法处理加密余额：机密转账、提取以及 `ConfidentialMintBurn` 销毁都需要持有者的签名。若要从加密余额中追回代币，持有者必须先将其提取；冻结账户则会让代币保持原位。请据此制定你的恢复操作手册。
+- **审计方**。机密转账权限之后可以更改审计方密钥。更改之后发生的转账会使用新密钥加密。
+
+持有者还需要在其钱包或你的应用中配备能用其密钥生成零知识证明的软件：设置账户、转账和提取都需要证明。存入不需要证明，应用收到的金额需要持有者的密钥但不需要证明。[Confidential Balances 指南](/developers/docs/tokens/extensions/confidential-transfer)以 Rust 和 TypeScript 展示了每个步骤，[发行方指南](/developers/docs/tokens/extensions/confidential-transfer/issuer-guide)则涵盖发行方一侧的内容。

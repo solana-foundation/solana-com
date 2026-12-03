@@ -1,0 +1,250 @@
+---
+title: Anchor Events
+sidebarTitle: "Anchor Events"
+description:
+  Anchor Events definieren, auslösen, decodieren, abonnieren, versionieren und testen – mit Hinweisen zu abgeschnittenen Logs und CPI-Events.
+type: guide
+prerequisites:
+  - /developers/docs/programs
+  - /developers/docs/programs/idls
+related:
+  - /developers/docs/core/transactions/transaction-introspection
+---
+
+Anchor Events sind typisierte, mit Borsh serialisierte Datensätze, die in der IDL eines Programms enthalten sind.
+Sie ermöglichen es Clients, die Aktivität eines Programms zu interpretieren, ohne menschenlesbare Lognachrichten
+parsen zu müssen.
+
+Events eignen sich für Indexierung und Benachrichtigungen, sind aber kein Programmzustand. Speichere jeden Wert, den das Programm erneut lesen muss, in Konten, und betrachte
+Events als einen Datensatz, der aus einer erfolgreichen Transaktion abgeleitet wird.
+
+## Ein Event definieren und auslösen
+
+Füge `#[event]` zu einer Struct hinzu und rufe `emit!` auf, nachdem die Zustandsänderung erfolgreich war.
+
+```rust lib.rs
+use anchor_lang::prelude::*;
+
+// Replace with your program ID (`anchor keys sync` sets it for you)
+declare_id!("11111111111111111111111111111111");
+
+#[program]
+pub mod payments {
+    use super::*;
+
+    pub fn record_payment(ctx: Context<RecordPayment>, amount: u64) -> Result<()> {
+        emit!(PaymentRecorded {
+            authority: ctx.accounts.authority.key(),
+            amount,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct RecordPayment<'info> {
+    pub authority: Signer<'info>,
+}
+
+#[event]
+pub struct PaymentRecorded {
+    pub authority: Pubkey,
+    pub amount: u64,
+}
+```
+
+`emit!` schreibt die Event-Bytes mit dem Syscall `sol_log_data` von Solana. In den Transaktionslogs
+erscheint das Ergebnis als `Program data: <base64>`. Der codierte Wert beginnt mit
+der Event-Discriminator, gefolgt von den mit Borsh serialisierten Feldern.
+
+Halte Events schlank. Große Strings und Vektoren verbrauchen Compute, vergrößern die
+Transaktionsmetadaten und sind eher vom Abschneiden der Logs betroffen.
+
+## Zwischen Log- und CPI-Events wählen
+
+Anchor unterstützt zwei Wege zum Auslösen von Events:
+
+| Weg        | Speicherort                  | Kompromiss                                               |
+| ----------- | --------------------------------- | ------------------------------------------------------ |
+| `emit!`     | Programmdaten-Logs                 | Einfacher und günstiger, aber Logs können abgeschnitten werden         |
+| `emit_cpi!` | instruction data aus einer inneren Anweisung eines CPI | Dauerhaftere Metadaten, dafür mit zusätzlichen Konten und mehr Compute |
+
+Um CPI-Events zu verwenden, aktiviere das Feature `event-cpi` von Anchor:
+
+```toml Cargo.toml
+[dependencies]
+anchor-lang = { version = "1.1.2", features = ["event-cpi"] }
+```
+
+Annotiere anschließend die Konten-Struct der Anweisung mit `#[event_cpi]` und löse das Event
+aus einem Handler aus, dessen Kontextvariable `ctx` heißt:
+
+```rust lib.rs
+pub fn record_payment(ctx: Context<RecordPayment>, amount: u64) -> Result<()> {
+    emit_cpi!(PaymentRecorded {
+        authority: ctx.accounts.authority.key(),
+        amount,
+    });
+    Ok(())
+}
+
+#[event_cpi]
+#[derive(Accounts)]
+pub struct RecordPayment<'info> {
+    pub authority: Signer<'info>,
+}
+```
+
+`#[event_cpi]` fügt die für den signierten Self-CPI erforderlichen Konten für die Event Authority und das aktuelle program account hinzu. CPI-Events können nicht über das Event-Abonnement über Logs von Anchor
+verarbeitet werden; rufe stattdessen die Transaktion ab und decodiere die passende innere
+Anweisung.
+
+<Info>
+  **Das Ledger als Quelle nutzen**
+
+  RPC-Anbieter können Programmlogs abschneiden. Wenn ein fehlendes Event
+  Guthaben, Berechtigungen oder einen anderen für die Korrektheit kritischen Workflow beeinträchtigen würde, leite das
+  Ergebnis aus den Konten des Programms oder aus den instruction data der Transaktion ab. Nutze Events, um
+  die Indexierung effizient zu machen, nicht als einzigen Nachweis des Zustands.
+</Info>
+
+## Mit TypeScript abonnieren
+
+Der aktuelle Anchor-TypeScript-Client ist `@anchor-lang/core`. Eine `Program`-
+Instanz, die aus der IDL des Programms erstellt wird, kann passende Log-Events decodieren und sie
+über das RPC-Log-Abonnement bereitstellen:
+
+```ts
+const listenerId = program.addEventListener(
+  "paymentRecorded",
+  (event, slot, signature) => {
+    console.log({ event, slot, signature });
+  },
+  "confirmed"
+);
+
+// Remove the websocket subscription when it is no longer needed.
+await program.removeEventListener(listenerId);
+```
+
+Übergib den Event-Namen in camelCase (`"paymentRecorded"`), da der TypeScript-Client
+IDL-Namen normalisiert. Ein Name in PascalCase stimmt nie überein und schlägt stillschweigend fehl. Das
+decodierte `event.name` ist ebenfalls in camelCase. Der Callback erhält die decodierten Event-Daten,
+den slot und die Transaktionssignatur. Abonnements erfassen nur Logs, die geliefert werden,
+während die Verbindung aktiv ist. Speichere verarbeitete Signaturen und hole verpasste
+Transaktionen nach einem Verbindungsabbruch nach, wenn der Consumer den vollständigen Verlauf benötigt.
+
+## Abgerufene Transaktionslogs decodieren
+
+Für Backfills und einmalige Prüfungen rufst du eine Transaktion ab und übergibst jede
+`Program data:`-Payload an den Event-Coder:
+
+```ts
+const transaction = await connection.getTransaction(signature, {
+  commitment: "confirmed",
+  maxSupportedTransactionVersion: 1
+});
+
+if (!transaction?.meta || transaction.meta.err) {
+  throw new Error("Transaction was not found or did not succeed");
+}
+
+for (const log of transaction.meta.logMessages ?? []) {
+  const prefix = "Program data: ";
+  if (!log.startsWith(prefix)) continue;
+
+  const decoded = program.coder.events.decode(log.slice(prefix.length));
+  if (decoded) console.log(decoded.name, decoded.data);
+}
+```
+
+Mit `maxSupportedTransactionVersion: 1` kann die RPC Legacy-Transaktionen sowie Transaktionen der Version 0 und
+Version 1 zurückgeben. Bei einem niedrigeren Wert schlägt der Abruf einer Transaktion der Version 1
+mit dem Fehler `-32015` fehl (Transaktionsversion nicht unterstützt).
+
+Eine Transaktion kann mehrere Programme aufrufen. Für einen Produktions-Parser solltest du die
+Log-Grenzen `Program <address> invoke` und `success` verfolgen oder den Event-Parser von Anchor verwenden,
+damit der `Program data:`-Eintrag eines anderen Programms nicht als deiner decodiert wird.
+Fehlgeschlagene Transaktionen können Logs und innere Anweisungen aus Arbeiten behalten, die
+vor dem Fehler abgeschlossen wurden. Weise daher vor der Indexierung beider Event-Formen immer Transaktionsmetadaten mit einem `err` ungleich null
+zurück. Das Log-Abonnement von Anchor führt diese Prüfung
+durch, bevor ein Event-Callback aufgerufen wird.
+
+Suche bei einem `emit_cpi!`-Event den Self-CPI in `meta.innerInstructions`,
+bestätige, dass seine Programm-ID deine eigene ist, und decodiere seine instruction data mit base58. Prüfe, bevor du Bytes entfernst,
+den [`EVENT_IX_TAG_LE`](https://github.com/solana-foundation/anchor/blob/v1.1.2/lang/src/event.rs#L1-L3) von Anchor:
+
+```ts
+import bs58 from "bs58";
+
+const EVENT_IX_TAG_LE = Buffer.from("e445a52e51cb9a1d", "hex");
+const instructionData = Buffer.from(bs58.decode(innerInstruction.data));
+
+if (!instructionData.subarray(0, 8).equals(EVENT_IX_TAG_LE)) {
+  // This is an ordinary self-CPI, not an emit_cpi! event.
+  continue;
+}
+
+const eventData = instructionData.subarray(8).toString("base64");
+const decoded = program.coder.events.decode(eventData);
+```
+
+Die Prüfung von Programm-ID und Tag verhindert, dass ein gewöhnlicher Self-CPI
+fälschlich für ein Event gehalten wird.
+
+## Event-Schemas versionieren
+
+Standardmäßig leitet Anchor aus dem Event-Namen eine 8 Byte lange Event-Discriminator ab.
+Anchor unterstützt außerdem eine explizite Discriminator über
+`#[event(discriminator = ...)]`. Discriminators müssen innerhalb des
+Programms eindeutig und für jeden Client, der das Event decodiert, stabil bleiben.
+
+Wenn du die Felder einer ausgelösten Struct änderst, ändert sich ihr Borsh-Layout. Definiere bei einer inkompatiblen
+Schemaänderung ein neues Event wie `PaymentRecordedV2`, statt
+`PaymentRecorded` stillschweigend zu ändern. Löse während einer
+Migrationsphase weiterhin das alte Event aus, wenn bestehende Indexer noch davon abhängen.
+
+Bevorzuge für weiterentwickelbare Daten Felder fester Breite und Bezeichner, mit denen ein
+Indexer umfangreichere Kontodaten separat abrufen kann. Veröffentliche die aktualisierte IDL vor oder
+zusammen mit dem Programm-Upgrade, damit Consumer das neue Event sofort decodieren können.
+
+## Events testen
+
+Teste den decodierten Vertrag, nicht den base64-String. Registriere den Listener, bevor du
+die Anweisung sendest, prüfe die decodierten Felder und die Transaktionssignatur
+und entferne den Listener immer wieder:
+
+```ts
+let listenerId = 0;
+const received = new Promise<{
+  event: { authority: PublicKey; amount: BN };
+  signature: string;
+}>((resolve) => {
+  listenerId = program.addEventListener(
+    "paymentRecorded",
+    (event, _slot, signature) => resolve({ event, signature }),
+    "confirmed"
+  );
+});
+
+try {
+  const signature = await program.methods.recordPayment(new BN(500)).rpc();
+  const result = await received;
+
+  assert.equal(result.signature, signature);
+  assert.equal(result.event.amount.toString(), "500");
+} finally {
+  await program.removeEventListener(listenerId);
+}
+```
+
+Teste außerdem, dass der Indexer Event-Bytes ignoriert, die in den Metadaten fehlgeschlagener Transaktionen erhalten bleiben, und füge für jede unterstützte Event-Version ein Fixture hinzu. Wenn du
+`emit_cpi!` verwendest, teste das Decodieren aus `innerInstructions`, da Log-Listener
+diese Events nicht direkt empfangen.
+
+## Weiterführende Informationen
+
+- [Dokumentation zu Anchor Events](https://www.anchor-lang.com/docs/features/events)
+- [Anchor-TypeScript-Client](https://www.anchor-lang.com/docs/clients/typescript)
+- [Quellcode des Anchor-Event-Makros](https://github.com/solana-foundation/anchor/blob/master/lang/attribute/event/src/lib.rs)
+- [Telegram-Benachrichtigungen aus Anchor Events senden](https://youtu.be/B9IFkFjB5qI) (Video, 5:49)

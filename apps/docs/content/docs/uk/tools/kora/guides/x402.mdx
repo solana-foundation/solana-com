@@ -1,0 +1,238 @@
+---
+title: Інтеграція x402 з Kora
+description:
+  Використовуйте Kora як підписувач Solana і платника комісій із примусовим застосуванням політик для фасилітатора x402 V2.
+---
+
+Kora може забезпечувати рівень підписання Solana, політик транзакцій і спонсорування комісій
+позаду [фасилітатора x402 V2](/developers/docs/tools/x402-facilitator). Фасилітатор
+реалізує HTTP API x402; Kora перевіряє, підписує й надсилає
+платіжні транзакції, які він приймає.
+
+У цьому посібнику запускається еталонний фасилітатор Kora у Solana Devnet. Це
+середовище розробки для тестування інтеграції, а не робоче
+розгортання.
+
+## Архітектура
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 з Kora</p>
+
+Чотири ролі застосунку залишаються окремими:
+
+- **Клієнт** вибирає платіжну вимогу та підписує платіжну
+  авторизацію.
+- **Сервер ресурсів** визначає ціну маршруту та виконує запит лише після успішної
+  перевірки й розрахунку.
+- **Фасилітатор** надає ендпоінти x402 `/supported`, `/verify` і `/settle`.
+- **Kora** підписує лише транзакції, дозволені його політикою, і може спонсорувати їхні
+  комісії мережі Solana.
+
+Kora не замінює протокол x402. Це межа підписання та політик,
+що використовується в цій реалізації фасилітатора.
+
+## Запуск еталонного фасилітатора
+
+Вам потрібні Git, Node.js із pnpm (скрипти демо викликають pnpm) і CLI `kora`
+([встановлення](/developers/docs/tools/kora/getting-started/installation)). Клонуйте
+останній стабільний випуск Kora та перейдіть до демо x402:
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+`pnpm run setup` генерує keypair підписувача Kora (`KORA_SIGNER_ADDRESS` і
+`KORA_SIGNER_PRIVATE_KEY`) та keypair платника (`PAYER_ADDRESS` і
+`PAYER_PRIVATE_KEY`) і додає їх до `.env`. Файл демо `kora/signers.toml`
+читає секрет підписувача зі змінної `KORA_PRIVATE_KEY`, тому додайте цю змінну до `.env`
+із тим самим значенням, що й у `KORA_SIGNER_PRIVATE_KEY`:
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+Поповніть адресу підписувача Kora токенами Devnet SOL через
+[Solana Faucet](https://faucet.solana.com), щоб він міг спонсорувати комісії за транзакції.
+
+<Danger>
+  **Використовуйте одноразовий підписувач Devnet**
+
+Демо завантажує підписувач Kora зі змінної середовища. Не розміщуйте
+робочий ключ підписання в цьому демо та не комітьте файл `.env`.
+
+</Danger>
+
+Запустіть Kora і фасилітатор в окремих терміналах:
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **Примітка:** У демо x402 версії `v2.0.5` немає `docker-compose.yml`.
+> Процес запуску однією командою `docker compose up --build` існує лише в `main` і
+> тегу попереднього випуску `v2.2.0-beta.8`.
+
+Коли обидва сервери працюватимуть, перегляньте заявлені можливості фасилітатора з іншого терміналу:
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+У відповіді мають бути вказані x402 версії `2`, схема `exact` і
+ідентифікатор мережі Devnet у форматі CAIP-2:
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+Kora прослуховує порт `8080`, а фасилітатор — порт `3000` на всіх мережевих
+інтерфейсах; команди на цій сторінці звертаються до них за адресою `127.0.0.1`. Підписувач
+Kora сплачує комісії реальними токенами Devnet SOL, тому закрийте обидва порти брандмауером від інших
+машин, поки працює демо. Зупиніть кожен процес за допомогою `Ctrl+C`.
+
+## Підключення сервера ресурсів
+
+Налаштуйте сервер ресурсів x402 на використання локального фасилітатора та публічної адреси
+підписувача Kora як одержувача:
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+Потім скористайтеся [x402 на Solana](/developers/docs/payments/agentic-payments/x402), щоб додати проміжне ПЗ x402
+V2 до маршруту Express. Неоплачений запит отримує
+`PAYMENT-REQUIRED`, повторний запит містить `PAYMENT-SIGNATURE`, а успішна
+відповідь містить `PAYMENT-RESPONSE`.
+
+Не копіюйте приклади, що використовують `X-PAYMENT`, `X-PAYMENT-RESPONSE` або
+назву мережі `solana-devnet`. Ці поля належать до x402 V1.
+
+Репозиторій Kora також містить захищений API та клієнт із підтримкою платежів у
+тому самому каталозі `examples/x402/demo`. Використовуйте ці застосунки, коли потрібно
+пройти повний локальний процес.
+
+## Налаштування політики Kora
+
+Еталонний `kora/kora.toml` навмисно обмежений. Його політика валідації
+керує таким:
+
+- які програми Solana дозволяє підписувач;
+- які мінти токенів SPL можна використовувати;
+- максимальна кількість спонсорованих lamports і підписів;
+- які операції платника комісій заборонені; та
+- які розширення Token-2022 відхиляються.
+
+> **Попередження:** У версії `v2.0.5` файл демо `kora/kora.toml` перелічує заблоковані
+> розширення Token-2022 у розділі `[validation.token2022]`. Kora 2.0.5 читає лише
+> `[validation.token_2022]` і мовчки ігнорує іншу назву, тому демо
+> не блокує жодних розширень. Перейменуйте розділ на `[validation.token_2022]`, перш ніж
+> покладатися на нього, і перевірте `validation_config.token_2022` у відповіді
+> `getConfig`. Див.
+> [Блокування розширень Token-2022](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking).
+
+Демо вмикає лише ті RPC-методи Kora, які потрібні його фасилітатору:
+`signTransaction`, `signAndSendTransaction`, `getBlockhash`, `getPayerSigner`
+і `getConfig`.
+
+Розглядайте політику як межу безпеки для ключа платника комісій. Для
+робочого сервісу:
+
+1. Додавайте до списку дозволених лише програми, мінти токенів і форми транзакцій, які створює ваша
+   схема x402.
+2. Забороніть перекази, зміни повноважень, закриття облікових записів та інші інструкції,
+   що можуть виводити кошти з підписувача Kora.
+3. Установіть ліміти транзакцій і використання, що обмежують збитки від скомпрометованих
+   облікових даних фасилітатора.
+4. Використовуйте кероване сховище підписувача замість приватного ключа у змінній середовища.
+
+## Захист з’єднання між фасилітатором і Kora
+
+Демо вмикає автентифікацію Kora за API-ключем. Фасилітатор надсилає значення
+`KORA_API_KEY`, яке має збігатися з `[kora.auth].api_key` у `kora.toml`.
+
+Для робочого середовища також:
+
+- тримайте Kora в приватній мережі та завершуйте TLS на довіреній межі;
+- зберігайте облікові дані API в менеджері секретів і регулярно змінюйте їх;
+- розгляньте автентифікацію запитів Kora за допомогою HMAC для захисту від підміни та повторного відтворення;
+- розділяйте ключі платника комісій і одержувача платежів, якщо цього
+  вимагає ваша модель обліку; та
+- налаштуйте сповіщення про відхилення політик, збої розрахунків, витрати на комісії та баланс
+  підписувача.
+
+## Посилення захисту розрахунку платежів
+
+Kora перевіряє транзакцію Solana, але фасилітатор і сервер ресурсів
+все одно відповідають за коректність протоколу x402. Перш ніж надавати ресурс, забезпечте:
+
+- вибрані версію x402, схему, мережу, актив, суму та одержувача;
+- строк дії авторизації та точну структуру інструкцій Solana;
+- атомарний захист від повторного відтворення та ідемпотентний розрахунок;
+- підтвердження на рівні фіксації, потрібному для продукту; та
+- надійне зіставлення між покупкою, результатом розрахунку та виконанням.
+
+Не повертайте платний вміст лише тому, що Kora прийняв транзакцію на
+підписання. Виконуйте запит лише після того, як фасилітатор поверне успішний результат
+розрахунку.
+
+## Пов’язані ресурси
+
+- [Репозиторій Kora і демо x402](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Конфігурація оператора Kora](/developers/docs/tools/kora/operators/configuration)
+- [Бекенди підписувачів Kora](/developers/docs/tools/kora/operators/signers)
+- [Аудити безпеки Kora](/developers/docs/tools/kora/security-audits)
+- [Специфікація x402 V2](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [Огляд агентних платежів](/developers/docs/payments/agentic-payments)

@@ -1,0 +1,441 @@
+---
+title: Operaattorit
+description: Ota käyttöön ja ylläpidä Private Channels -instanssia Docker Composella
+anchorAliases:
+  set-up-the-admin-ui: set-up-instance-management-tooling
+---
+
+## Mikä on Private Channels -operaattori?
+
+Operaattori on luotettu, onchain-oikeuksilla varustettu taho, joka toimii
+siltana Solana Mainnetin ja private channel -verkon välillä. Instanssin admin
+luo operaattorit `AddOperator`-käskyllä, joka luo onchain-`Operator` PDA:n;
+ilman sitä kukaan ei voi kutsua `ReleaseFunds`-käskyä. Käytännössä operaattori
+on organisaatio tai tiimi, joka ajaa palveluita, jotka seuraavat talletuksia,
+lyövät channel-puolen tokeneita (mint), havaitsevat nostot ja selvittävät varat
+takaisin Mainnetiin. Instanssin ajaminen tarjoaa käyttäjillesi yksityisiä,
+suuren volyymin siirtoja, jotka eivät näy Solana Mainnetissa, välittömän ja
+maksuttoman läpäisykyvyn natiivin Solanan TPS:n ylittävästi sekä hallitun
+pääsyn RBAC:n avulla.
+
+<Info>
+  Jos olet kehittäjä, joka integroituu olemassa olevaan Private Channels
+  -instanssiin sen sijaan, että ottaisit sellaisen käyttöön, aloita
+  [pikaoppaasta](/developers/docs/tools/private-channels/quickstart/installation).
+</Info>
+
+## Ennen kuin aloitat
+
+<Info>
+  Tämä opas perustuu solana-private-channels-repositorion commitiin `c9e2240`, joka on devnetiin otetun escrow-ohjelman lähdekoodi osoitteessa
+  `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`. Upstreamin haarassa `main` on tapahtunut muutoksia:
+  se nimeää tunnisteen `ESCROW_INSTANCE_ID` uudelleen muotoon `COMMON_ESCROW_INSTANCE_ID`,
+  vaatii permanent-delegate-avaimia ja lisää secretejä, lisää käskyyn `allow_mint`
+  argumentteja ja korvaa Sparse Merkle Treen onchain-nostobittikartalla.
+  Devnetin ohjelma ajaa yhä koodia, joka vastaa commitia `c9e2240`, joten seuraa tätä opasta checkoutista `c9e2240`.
+</Info>
+
+### Edellytykset
+
+Kiinnitä nämä versiot isäntäkoneella vastaamaan Docker-imageja:
+
+- Docker Engine 26+ (macOS Apple Silicon: ota käyttöön "Docker VMM" kohdassa Settings ->
+  Virtual Machine Options)
+- Node.js **24** ja pnpm **10.15.1**, eli versiot, joita repositorion
+  Dockerfile ja `versions.env` käyttävät
+- Solana CLI **3.1.13** (Agave)
+- Rust **1.91.0**
+- Yellowstone gRPC -päätepiste Devnetille (saatavilla Heliukselta, Tritonilta,
+  QuickNodelta)
+
+Verkkovaatimukset ja oletusporttien määritykset löydät repositoriosta tiedostosta
+[`docs/TECHNICAL_REQUIREMENTS.md`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/TECHNICAL_REQUIREMENTS.md).
+
+Kloonaa repositorio siihen commitiin, johon tämä opas perustuu, asenna sitten
+kiinnitetty Solana-työkaluketju ja lämmitä SBF-välimuisti:
+
+```bash
+git clone https://github.com/solana-foundation/solana-private-channels.git
+cd solana-private-channels
+git checkout c9e2240
+make install-toolchain
+```
+
+### Palvelut
+
+Private Channels -instanssin ajaminen tarkoittaa viiden jatkuvan vastuun
+hoitamista, ja kutakin niistä hoitavat omat konttinsa Docker Compose -stackissa:
+
+1. **Indeksoi Mainnetin talletukset** - `indexer-solana` seuraa Solana Mainnetia
+   `Deposit`-tapahtumien varalta Yellowstone gRPC:n kautta; `operator-solana`
+   poimii vahvistetut talletukset ja lyö vastaavan token-saldon channel-verkkoon
+2. **Indeksoi channelin nostot** - `indexer-private-channel` kyselee channelia
+   sekunnin välein `WithdrawFunds`-burn-tapahtumien varalta ja kirjoittaa
+   odottavat nostotietueet tietokantaan
+3. **Vapauta varat Mainnetissa** - `operator-private-channel` poimii odottavat
+   tietueet ja kutsuu Escrow Programin `ReleaseFunds`-käskyä nostolle
+   kuuluvan noncen [Sparse Merkle Tree](/developers/docs/tools/private-channels/concepts/smt) -poissulkutodisteen kanssa
+4. **Kierrätä Sparse Merkle Tree** - kun puun kaikki 65 536 noncea on käytetty,
+   `operator-private-channel` kutsuu `ResetSmtRoot`-käskyä aloittaakseen uuden
+   puun; onchain-todistetarkistus, joka vapauttaa kunkin noncen enintään kerran,
+   on viimeinen puolustuslinja toistettuja nostoja vastaan
+5. **Aja gateway ja auth-palvelu** - gateway on kaiken asiakasliikenteen yksittäinen
+   julkinen päätepiste; auth-palvelu (valinnainen) valvoo JWT/RBAC:ia, kun
+   `JWT_SECRET` on asetettu
+
+Täyden palveluluettelon ja porttien määritykset löydät kohdasta
+[Konfiguraatioviite](/developers/docs/tools/private-channels/operators/configuration).
+
+> **Turvallisuushuomautus:** Write-node- ja read-node-portit on sidottu vain
+> loopbackiin (`127.0.0.1`), mutta useat muut palvelut (gateway, auth, operaattorin
+> metriikat, Grafana, Prometheus, cAdvisor) julkaistaan oletuksena kaikkiin
+> verkkoliittymiin. Katso täysi porttitaulukko kohdasta
+> [Konfiguraatioviite](/developers/docs/tools/private-channels/operators/configuration#service-port-reference)
+> ja rajaa nämä palomuurilla ennen mitä tahansa julkista käyttöönottoa. RBAC kattaa
+> vain gatewayn omat JSON-RPC-metodit, ei näitä muita palveluita.
+
+### Pääsynhallinta: avoin vs. RBAC
+
+Oletuksena gateway hyväksyy kaikki yhteydet; tokeneita ei tarvita. Ota JWT-pohjainen
+RBAC käyttöön asettamalla `JWT_SECRET` ja käynnistämällä stack valinnalla
+`--profile auth`. Täyden konfiguraatioviitteen, mukaan lukien `operator`-roolin
+määrittämisen ja käyttäjien lompakoiden rekisteröinnin, löydät kohdasta
+**[Todennus ja roolit](/developers/docs/tools/private-channels/concepts/auth)**.
+
+Jos otat todennuksen käyttöön, lisää nämä ympäristöösi ennen stackin käynnistämistä:
+
+```bash
+JWT_SECRET=<openssl rand -hex 32>   # must match on gateway and auth service
+AUTH_PORT=8903
+```
+
+## Ympäristön asetukset
+
+`.env.devnet` on jo seurattuna repositoriossa, ja siihen on täytetty devnet-kohtaiset
+oletusarvot; muokkaa sitä suoraan sen sijaan, että loisit sen uudelleen tiedostosta
+`.env.example`, koska se ylikirjoittaisi nuo oletusarvot.
+
+Täytä loput arvot, kun etenet alla oleviin käyttöönottovaiheisiin; osa niistä on
+saatavilla vasta käyttöönoton aikana. Secretit tallennetaan gitignore-tiedostoon
+`.env`; ei-salaiset muuttujat tallennetaan tiedostoon `.env.devnet`.
+
+**Secretit - aseta nämä heti:**
+
+```bash
+POSTGRES_PASSWORD=<openssl rand -hex 32>
+POSTGRES_REPLICATION_PASSWORD=<openssl rand -hex 32>
+GF_ADMIN_PASSWORD=<openssl rand -hex 16>
+```
+
+Komento `make docker-devnet-up` kieltäytyy käynnistymästä ilman kahta PostgreSQL-salasanaa.
+Muuttujaa `GF_ADMIN_PASSWORD` ei tarkisteta, mutta `.env.devnet` asettaa sen arvoon `admin`,
+joten ylikirjoita se tässä.
+
+**Käyttöönoton aikana saatavat muuttujat:**
+
+```bash
+ESCROW_INSTANCE_ID=<instance address - from Step 3>
+ADMIN_PRIVATE_KEY=<operator keypair as u8 array or base58 - from Step 4>
+DEVNET_RPC_URL=https://api.devnet.solana.com
+DEVNET_YELLOWSTONE_ENDPOINT=<your Yellowstone gRPC endpoint>
+INDEXER_YELLOWSTONE_TOKEN=<your Yellowstone auth token>
+```
+
+<Warning>
+  Muuttuja `ADMIN_PRIVATE_KEY` on offchain-palveluiden oma pakollinen fee-payer-allekirjoittaja,
+  joka ei liity vaiheen 3 onchain-instanssin adminiin. Tämä opas sijoittaa alla
+  vaiheessa 4 luodun **operaattorin** keypair-avainparin muuttujaan `ADMIN_PRIVATE_KEY` ja
+  jättää valinnaisen muuttujan `OPERATOR_PRIVATE_KEY` asettamatta, jolloin operaattorin
+  allekirjoittaja käyttää samaa avainta. Älä koskaan aseta vaiheen 3 protokollatason
+  instanssin adminin keypair-avainparia kumpaankaan muuttujaan.
+</Warning>
+
+Täyden ympäristömuuttujaviitteen löydät kohdasta
+**[Konfiguraatio](/developers/docs/tools/private-channels/operators/configuration)**.
+
+## Käyttöönotto
+
+<Steps titleSize="h3">
+
+<Step title="Rakenna imaget">
+
+```bash
+make docker-devnet-build
+```
+
+Tämä kääntää kaikki Rust-palvelut yhteiseen Docker-imageen. Ensimmäinen build
+kestää 30 minuutista tuntiin.
+
+</Step>
+
+<Step title="Valmistele instanssinhallinnan työkalut">
+
+Luot ja konfiguroit escrow-instanssin (`CreateInstance`, `AllowMint`,
+`AddOperator`) CLI-binaareilla hakemistossa
+[`scripts/devnet`](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/scripts/devnet),
+ajettuna repositorion juuresta. Ne lukevat allekirjoittajansa keypair-tiedostoista,
+joten luo ne ensin:
+
+```bash
+mkdir -p keypairs
+# Escrow admin (Instance.admin): allekirjoittaa create_instance, allow_mint, add_operator
+solana-keygen new -o ./keypairs/escrow-admin.json -s --no-bip39-passphrase
+# Käyttäjä: hallussaan sallittu token, allekirjoittaa deposit ja withdraw
+solana-keygen new -o ./keypairs/user.json -s --no-bip39-passphrase
+```
+
+Binaarit käännetään Codaman generoimia escrow- ja withdraw-clientteja vasten, joita
+ei ole tallennettu repositorioon. Asenna ohjelmariippuvuudet ja generoi clientit
+ennen ensimmäistä `cargo run` -komentoa:
+
+```bash
+make install
+make generate-clients
+```
+
+Skriptit rakentavat käskynsä checkoutaamastasi ohjelman lähdekoodista, joten niiden
+kutsuman escrow-ohjelman on vastattava sitä. Kohdassa `c9e2240` ohjelma eroaa
+devnet-käyttöönoton lähdekoodista vain `declare_id!`-rivinsä osalta (siirto
+osoitteeseen `9tgHa1`), joten käyttöönotettu ohjelma on ajan tasalla tälle commitille.
+Varmista, ettei sitä ole otettu uudelleen käyttöön 23. kesäkuuta 2026 jälkeen:
+
+```bash
+solana program show 9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU --url devnet   # huomaa "Last Deployed In Slot"
+solana block-time <LAST_DEPLOYED_SLOT> --url devnet
+```
+
+Jos ohjelma on otettu uudelleen käyttöön uudemmasta commitista tai muutat ohjelman
+lähdekoodia, skriptit ja ohjelma eivät täsmää ja `create_instance` voi epäonnistua
+(esimerkiksi virheeseen `NotEnoughAccountKeys`). Ota ohjelmat uudelleen käyttöön
+checkoutistasi kohdassa
+[devnet-pikaoppaan vaihe 0](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/DEVNET_QUICKSTART.md#step-0-check-the-on-chain-programs-are-current-upgrade-if-stale) kuvatulla tavalla.
+
+</Step>
+
+<Step title="Luo escrow-instanssi">
+
+Varmista, että escrow adminin keypairilla on Devnet-SOLia kuluihin (käytä tarvittaessa
+[Solana Faucetia](https://faucet.solana.com/)), ja aja sitten CLI-skripti
+hakemistosta `scripts/devnet`, joka luo instanssin ja tulostaa sen osoitteen
+(`escrow_instance_id`). Aseta tämä osoite arvoksi `ESCROW_INSTANCE_ID`
+tiedostoon `.env.devnet`.
+
+```bash
+cargo run --bin create_instance -- \
+  https://api.devnet.solana.com \
+  ./keypairs/escrow-admin.json
+```
+
+</Step>
+
+<Step title="Luo operaattorin keypair">
+
+```bash
+solana-keygen new -o operator-keypair.json -s --no-bip39-passphrase
+solana-keygen pubkey operator-keypair.json
+```
+
+Aseta keypairin sisältö arvoksi `ADMIN_PRIVATE_KEY` ympäristössäsi. Julkinen avain
+ei ole ympäristömuuttuja; annat sen suoraan operaattorin pubkeyna alla olevassa
+vaiheessa "Määritä instanssi".
+
+</Step>
+
+<Step title="Viimeistele ympäristömuuttujat">
+
+Päivitä `.env.devnet` arvoilla `ESCROW_INSTANCE_ID`, `DEVNET_RPC_URL`,
+`DEVNET_YELLOWSTONE_ENDPOINT` ja `INDEXER_YELLOWSTONE_TOKEN`. Tallenna secretit
+(`POSTGRES_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `GF_ADMIN_PASSWORD`,
+`ADMIN_PRIVATE_KEY`) gitignore-tiedostoon `.env`.
+
+Jos päätit ottaa RBAC:n käyttöön
+([Pääsynhallinta: avoin vs. RBAC](#access-control-open-vs-rbac)), lisää nyt myös
+`JWT_SECRET` ja `AUTH_PORT`.
+
+</Step>
+
+<Step title="Käynnistä kaikki palvelut">
+
+Ilman todennusta:
+
+```bash
+make docker-devnet-up
+```
+
+Todennuksen kanssa:
+
+```bash
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+```
+
+Compose poistaa automaattisen `.env`-tiedoston latauksen käytöstä heti, kun mikä
+tahansa `--env-file`-lippu annetaan, joten loppuun tarvitaan `--env-file .env`.
+Ilman sitä `POSTGRES_PASSWORD`, `ADMIN_PRIVATE_KEY` ja `JWT_SECRET` (jotka
+tallensit yllä tiedostoon `.env`) ratkeavat tyhjiksi, eikä stack käynnisty oikein.
+
+> Käynnistä palvelut ennen instanssin konfigurointia. Indexer striimaa tapahtumia
+> reaaliajassa, joten stackin käynnistäminen ensin varmistaa, että `AllowMint` ja
+> ensimmäinen talletuksesi indeksoidaan oikeassa järjestyksessä ilman backfilliä.
+
+</Step>
+
+<Step title="Määritä instanssi">
+
+Kun stack on käynnissä, lisää token mint sallittujen listalle ja lisää operaattorisi
+`scripts/devnet`-cargo-binaareilla.
+
+1. **Allow Mint**: lisää tukemasi token mint sallittujen listalle (esimerkiksi
+   Devnet USDC, `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`):
+
+   ```bash
+   cargo run --bin allow_mint -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <MINT_ADDRESS>
+   ```
+
+2. **Add Operator**: rekisteröi operaattorin julkinen avain vaiheesta "Luo
+   operaattorin keypair":
+
+   ```bash
+   cargo run --bin add_operator -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <OPERATOR_PUBKEY>
+   ```
+
+</Step>
+
+</Steps>
+
+<Warning>
+
+Tämä opas on tarkoitettu Solana devnetille. Mainnetia varten:
+
+- Ohjelmien ID:t käännetään mukaan `declare_id!()`-makrolla: varmista, että käytät
+  repositorion oikeita Mainnet-ID:itä
+- Yellowstone gRPC -päätepisteet vaativat Mainnet-tilauksen; devnet-päätepisteet
+  eivät striimaa Mainnetin tapahtumia
+- Operaattorin lompakko maksaa SOL-kulut jokaisesta `ReleaseFunds`-kutsusta, joten
+  mitoita SOL-saldo odotetun nostovolyymin mukaan
+- Vaihda kaikki oletustunnistetiedot (Grafana, PostgreSQL) ennen mitä tahansa
+  julkista käyttöönottoa
+
+</Warning>
+
+## Toiminta
+
+### Instanssin hallinta
+
+Escrow adminin keypair hallitsee instanssia käyttöönoton jälkeen. Kohdassa `c9e2240`
+`scripts/devnet` sisältää vain yllä olevat käyttöönottokomennot sekä testikomennot
+`deposit` ja `withdraw`. Mintin estämiselle, operaattorin oikeuksien peruuttamiselle
+ja admin-roolin siirrolle ei ole CLI-skriptiä; lähetä käskyt
+[BlockMint](/developers/docs/tools/private-channels/instructions/block-mint),
+[RemoveOperator](/developers/docs/tools/private-channels/instructions/remove-operator)
+ja [SetNewAdmin](/developers/docs/tools/private-channels/instructions/set-new-admin)
+generoiduilla
+[escrow-ohjelman clienteilla](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/private-channel-escrow-program/clients).
+`BlockMint` sulkee mintin `AllowedMint`-tilin. Kyseisen mintin uudet talletukset
+epäonnistuvat, samoin `ReleaseFunds`, joka lukee samaa tiliä: kyseisen mintin nostot
+eivät voi selvittyä, ennen kuin ajat `allow_mint`-komennon sille uudelleen.
+
+### Hyödyllisiä komentoja
+
+```bash
+# View logs (all services)
+make docker-devnet-logs
+
+# View logs (specific service)
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana
+
+# Stop services
+make docker-devnet-down
+
+# Stop and wipe all state (volumes)
+make docker-devnet-clean
+```
+
+### Havainnoitavuus
+
+Stack sisältää Prometheuksen, Grafanan ja cAdvisorin metriikoita ja konttien
+valvontaa varten. Grafana on portissa `37429`, ja se on julkaistu kaikkiin
+verkkoliittymiin.
+
+<Warning>
+  `.env.devnet` asettaa Grafanan admin-salasanan (`GF_ADMIN_PASSWORD`) arvoon
+  `admin`. Ylikirjoita se tiedostossa `.env` ennen stackin käynnistämistä ja rajaa
+  portti 37429 palomuurilla localhostin ulkopuolisilta verkoilta.
+</Warning>
+
+## Vianmääritys
+
+### Channelin saldo ei päivity talletuksen jälkeen
+
+1. Varmista Mainnet-explorerista, että Mainnet-talletustransaktio on mennyt läpi
+2. Varmista, että `indexer-solana` on käynnissä:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana`
+3. Varmista, että `operator-solana` on käynnissä:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-solana`
+4. Tarkista, että Yellowstone gRPC -päätepisteesi on tavoitettavissa ja token on voimassa
+   (`DEVNET_YELLOWSTONE_ENDPOINT`, `INDEXER_YELLOWSTONE_TOKEN`)
+5. Varaa onchain-vahvistuksen jälkeen jopa 30 sekuntia, sillä indexer soveltaa
+   finaliteetin turvaviivettä ennen hyvitystä
+
+### Nosto ei selviä Mainnetiin
+
+1. Varmista, että `indexer-private-channel` on käynnissä:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-private-channel`
+2. Varmista, että `operator-private-channel` on käynnissä:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-private-channel`
+3. Varmista, että muuttujassa `ADMIN_PRIVATE_KEY` oleva operaattorin keypair-avainpari vastaa avainta,
+   joka on rekisteröity onchain käskyllä `AddOperator`
+4. Jos `operator-private-channel` päättyy käynnistyksessä ja sen lokeissa on
+   `SMT root mismatch`, tietokannasta uudelleenrakennettu SMT-juuri ei vastaa
+   onchain-arvoa `withdrawal_transactions_root`. Noudata repositorion
+   [nostoputken pysäytyksen runbookia](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/runbooks/withdrawal_pipeline_halt_runbook.md)
+   ennen uudelleenkäynnistystä
+
+### JWT-todennusvirheet (401 kaikissa pyynnöissä)
+
+1. Varmista, että `JWT_SECRET` on identtinen sekä gatewayn että auth-palvelun
+   konteissa
+2. Varmista, että stack käynnistettiin valinnalla `--profile auth`
+3. Tokenit vanhenevat 24 tunnin kuluttua; todennu uudelleen saadaksesi uuden tokenin
+
+### Ensimmäinen build kestää liian kauan
+
+Odotettua. Ensimmäinen `make docker-devnet-build` kääntää kaikki Rust-palvelut ja
+voi kestää tyypillisellä laitteistolla 30–60 minuuttia. Seuraavat buildit käyttävät
+Dockerin kerrosvälimuistia ja ovat huomattavasti nopeampia.
+
+## Seuraavat vaiheet
+
+<Columns cols={2}>
+  <Card
+    title="Pikaopas"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Testaa käyttöönottosi: talleta, siirrä ja nosta devnetissä.
+  </Card>
+  <Card
+    title="Konfiguraatio"
+    href="/developers/docs/tools/private-channels/operators/configuration"
+  >
+    Täysi ympäristömuuttujaviite kaikille palveluille.
+  </Card>
+  <Card
+    title="Todennus ja roolit"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Määritä JWT-todennus ja luo operaattoriroolin käyttäjät.
+  </Card>
+  <Card
+    title="Käskyt"
+    href="/developers/docs/tools/private-channels/instructions/create-instance"
+  >
+    Täysi viite kaikille onchain-käskyille.
+  </Card>
+</Columns>

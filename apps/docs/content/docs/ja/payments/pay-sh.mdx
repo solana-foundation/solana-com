@@ -1,0 +1,243 @@
+---
+title: Pay.sh
+description:
+  Pay.sh コマンドラインゲートウェイを使って、API の従量課金とサブスクリプション決済を受け付けます。
+type: guide
+related:
+  - /developers/docs/payments/accept-payments
+  - /developers/docs/payments/subscriptions/overview
+anchorAliases:
+  1-install-pay: install-pay
+  2-start-an-x402-sandbox-api: let-an-agent-pay-x402
+  3-launch-the-agent-with-pay: let-an-agent-pay-x402
+  4-make-one-x402-request: let-an-agent-pay-x402
+---
+
+[Pay.sh](https://pay.sh/) は、HTTP API 向けのコマンドライン決済レイヤーです。Pay ゲートウェイは HTTP `402 Payment Required` チャレンジを返し、クライアントの支払い証明を検証したうえで、リクエストされたエンドポイントを提供またはプロキシします。従量課金エンドポイントと、定期的なサブスクリプションプランの両方に対応しています。
+
+<Info>
+  まずは `--sandbox` から始めましょう。一時的な資金入りのローカルアカウントを使用するため、例を実行しても実際の資金は使われず、メインネットのウォレット設定も不要です。
+</Info>
+
+## Pay をインストールする
+
+macOS では、Homebrew でビルド済みバイナリをインストールします。
+
+```shell
+brew install pay
+pay --version
+```
+
+Linux と Windows では、[最新の `pay` リリース](https://github.com/solana-foundation/pay/releases/latest)からお使いのプラットフォーム向けのアーカイブをダウンロードし、展開して、`pay` バイナリを `PATH` に追加します。
+
+```shell
+pay --version
+```
+
+このページのコマンドには `pay` 0.29.0 以降が必要です。npm パッケージ(`npm install --global @solana/pay`)でも `pay` バイナリがインストールされますが、2026 年 10 月時点では `pay` 0.26.0 がダウンロードされ、`pay gate demo` と `pay gate scaffold` は使えません。ただし、`npx` 経由であればクライアントとして引き続き動作します。たとえば、[API をゲートする](#gate-an-api)で実行するゲートウェイに対して利用できます。
+
+```shell
+npx @solana/pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+プラットフォームごとの詳細、アップデート、ソースからのインストールについては、[Pay インストールガイド](https://pay.sh/docs/get-started/install)をご覧ください。
+
+## デモゲートウェイを試す
+
+組み込みのゲートウェイデモをサンドボックスモードで起動します。
+
+```shell
+pay --sandbox gate demo --bind 127.0.0.1:1402
+```
+
+このコマンドは、別のターミナルから呼び出せるローカルエンドポイントを出力します。クライアントには `pay curl` を使用してください。`402` チャレンジを処理し、支払い証明を付けて再試行してくれます。
+
+## API をゲートする
+
+ペイウォール仕様では、ルーティング、許可するエンドポイント、価格、通貨、オペレーター設定を定義します。次のコマンドで雛形を作成します。
+
+```shell
+pay gate scaffold paywall.yml
+```
+
+次の最小限のサンドボックス例は、固定のレスポンスを返し、リクエストごとに 1 セントを課金します。
+
+```yaml paywall.yml
+name: usage-api
+subdomain: usage-api
+title: "Usage API"
+description: "Metered usage reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC", "USDT"]
+  network: localnet
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "api/v1/reports/usage"
+    resource: "reports"
+    description: "Usage report"
+    metering:
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.01
+```
+
+ゲートウェイを実行します。
+
+```shell
+pay --sandbox gate api paywall.yml --bind 127.0.0.1:1402
+```
+
+次に、別のターミナルから、未払いのリクエストと支払い済みのリクエストを比較します。
+
+```shell
+curl -i http://127.0.0.1:1402/api/v1/reports/usage
+pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+通常のリクエストでは `402` レスポンスが返されます。Pay クライアントはチャレンジを処理し、サンドボックスでの支払いが成功すると、ゲートウェイのレスポンスを返します。実際の API では、`routing.type` を `proxy` に変更し、アップストリーム URL を設定して、アップストリームの認証情報は環境変数で管理してください。
+
+完全なスキーマと本番環境向けのルーティングオプションについては、[ペイウォール仕様を書く](https://pay.sh/docs/accept-payments/provider-spec)をご覧ください。
+
+## エージェントに支払わせる(x402)
+
+Pay は、AI エージェントのクライアント側としても使えます。ここでは、x402 専用のサンドボックス API がリクエストごとに 0.1 セントを課金し、Claude Code が Pay のローカルツールを通じて支払います。API、支払い元ウォレット、決済はすべて Solana サンドボックス上で動作するため、アカウントも実際の資金も必要ありません。Pay と Claude Code がインストールされている必要があります。
+
+`x402-demo.yaml` を作成します。`metering` の下にある `schemes: [x402-exact]` により、x402 専用のエンドポイントになります。
+
+```yaml x402-demo.yaml
+name: x402-demo
+subdomain: x402-demo
+title: "x402 Demo"
+description: "Minimal x402 V2 sandbox endpoint."
+category: devtools
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: "localnet"
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "report"
+    description: "Return a sandbox report."
+    metering:
+      schemes: [x402-exact]
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.001
+```
+
+API を起動し、そのまま実行しておきます。サンドボックスモードでは、一時的なオペレーターアカウントと支払い元アカウントが自動的に作成され、資金も入金されます。
+
+```shell
+pay --sandbox gate api x402-demo.yaml --bind 127.0.0.1:1402
+```
+
+別のターミナルで、サンドボックスモードの Claude Code を起動します。
+
+```shell
+pay --sandbox claude
+```
+
+Pay は、ローカルの MCP ツールをエージェントセッションにアタッチします。エージェントが秘密鍵を受け取ることはありません。次のプロンプトをエージェントに貼り付けてください。
+
+```text
+Use Pay to make exactly one sandbox x402 API request to
+http://127.0.0.1:1402/report.
+
+Before paying, show me the amount and ask for approval. Then return the API
+result and payment receipt. Do not make any other paid requests.
+```
+
+このリクエストは、x402 V2 の支払いフローを最初から最後まで一巡します。
+
+1. API が `PAYMENT-REQUIRED` チャレンジとともに `402 Payment Required` を返します。
+2. Pay が x402 の要件を検証し、支払い条件を表示します。
+3. 承認後、サンドボックスウォレットが署名し、Pay が `PAYMENT-SIGNATURE` を付けてリクエストを再試行します。
+4. API が `PAYMENT-RESPONSE` レシートとともに結果を返します。
+
+実際の資金は動きません。承認を拒否すると、リクエストは中止されます。x402 V2 のクライアントとリソースサーバーを自分で構築するには、[Solana 上の x402](/developers/docs/payments/agentic-payments/x402)に進んでください。何もインストールせずに同じフローを確認したい場合は、[有料 API を呼び出す](/developers/docs/payments/paywall-api/try-it)をステップごとにご覧ください。他のサーバー向けに x402 決済を決済処理するには、[x402 ファシリテーターになる](/developers/docs/tools/x402-facilitator)をご覧ください。
+
+## サブスクリプションを追加する
+
+一定期間ごとにアクセス権を更新したい場合は、`metering` の代わりに `subscription` ブロックを使用します。このエンドポイントでは、30 日間・9.99 USDC のプランを作成します。
+
+サブスクリプションエンドポイントでは、`operator` の下に `challenge_binding_secret` も必要です。`openssl rand -hex 32` で生成して貼り付け、再起動後も同じ値を使い続けてください。値を変更すると、開いているすべてのサブスクリプションセッションが無効になります。ソース管理にはコミットしないでください。
+
+```yaml monthly.yml
+name: subscriptions-api
+subdomain: subscriptions-api
+title: "Subscriptions API"
+description: "Subscription-gated reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: localnet
+  fee_payer: true
+  challenge_binding_secret: "<OUTPUT_OF_openssl_rand_hex_32>"
+endpoints:
+  - method: GET
+    path: "api/v1/pro/feed"
+    resource: "pro-feed"
+    description: "Subscriber feed"
+    subscription:
+      period: "30d"
+      price_usd: 9.99
+      currency: USDC
+```
+
+ゲートウェイを起動します。初回起動時に、Pay からサブスクリプションプランを公開するよう求められます。アカウントへの入金はサンドボックスモードが処理します。
+
+```shell
+pay --sandbox gate api monthly.yml --bind 127.0.0.1:1402
+```
+
+別のターミナルから、エンドポイントを 2 回呼び出します。
+
+```shell
+# First call activates the subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+
+# Calls during the paid period reuse the active subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+```
+
+アクティブな Pay アカウントに関連付けられたサブスクリプションを確認します。
+
+```shell
+pay subscriptions list
+pay subscriptions list --network mainnet
+pay subscriptions list --json
+```
+
+週次・年次の期間、複数のティア、有効期限の上限、収益ルーティング、解約コマンドについては、[サブスクリプションの例](https://pay.sh/docs/building-with-pay/subscriptions/examples)をご覧ください。
+
+## 本番環境に備える
+
+サンドボックスと本番環境では、使用するアカウントとネットワークが異なります。実際の支払いを受け付ける前に、次の点を確認してください。
+
+1. [プロバイダーデプロイガイド](https://pay.sh/docs/accept-payments)を読みます。
+2. メインネットのオペレーター、受取人、署名者、手数料支払者を明示的に設定します。
+3. 実際のアップストリームサービスには `routing.type: proxy` を使用し、公開したいエンドポイントのみを許可します。
+4. 署名用の秘密情報とアップストリーム API の認証情報は、YAML ファイルやソース管理に含めないでください。
+5. エンドポイントを公開する前に、チャレンジ処理、決済、再試行、失敗時のレスポンスをテストします。
+
+`pay --help` と、該当するサブコマンドの `--help` 出力を実行すると、インストール済みのバージョンでサポートされている正確なフラグを確認できます。

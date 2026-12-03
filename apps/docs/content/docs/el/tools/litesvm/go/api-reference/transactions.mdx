@@ -1,0 +1,256 @@
+---
+title: Συναλλαγές
+description: Εκτέλεση και προσομοίωση συναλλαγών με το LiteSVM στη Go
+---
+
+Μέθοδοι για την αποστολή, την προσομοίωση και τη διαχείριση συναλλαγών. Υποστηρίζονται τόσο οι legacy
+συναλλαγές όσο και οι συναλλαγές με έκδοση v0+.
+
+Το `litesvm-go` δέχεται bytes συναλλαγής κωδικοποιημένα με bincode, τα οποία παράγονται από το
+`(*solana.Transaction).MarshalBinary` της βιβλιοθήκης
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go).
+
+## SendLegacyTransaction
+
+```go
+func (s *LiteSVM) SendLegacyTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Υποβάλλει μια legacy `Transaction` κωδικοποιημένη με bincode. Σε περίπτωση επιτυχίας, η συναλλαγή
+επικυρώνεται στο ledger που βρίσκεται στη μνήμη.
+
+```go
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !out.IsOk() {
+    t.Fatalf("tx failed: %s\nlogs: %v", out.Error(), out.Logs())
+}
+
+t.Logf("signature: %s", out.Signature())
+t.Logf("compute:   %d CU", out.ComputeUnits())
+t.Logf("fee:       %d lamports", out.Fee())
+```
+
+<Warning>
+  Το σφάλμα που επιστρέφεται είναι μη-nil μόνο όταν δεν ήταν δυνατή η αποκωδικοποίηση των bytes ή όταν προέκυψε
+  εσωτερική αστοχία. Μια συναλλαγή που *εκτελείται και αποτυγχάνει* εξακολουθεί
+  να επιστρέφει ένα μη-nil `*TxOutcome`· ελέγχετε πάντα το `IsOk()` πριν χρησιμοποιήσετε
+  κατάσταση που ισχύει μόνο σε περίπτωση επιτυχίας.
+</Warning>
+
+## SendVersionedTransaction
+
+```go
+func (s *LiteSVM) SendVersionedTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Ίδια δομή με το `SendLegacyTransaction`, αλλά για μηνύματα v0+. Η `MarshalBinary` του `solana-go`
+παράγει τα σωστά bytes και για τις δύο περιπτώσεις.
+
+## SimulateLegacyTransaction / SimulateVersionedTransaction
+
+```go
+func (s *LiteSVM) SimulateLegacyTransaction(txBytes []byte) (*TxOutcome, error)
+func (s *LiteSVM) SimulateVersionedTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Εκτελεί τη συναλλαγή χωρίς να επικυρώσει την κατάσταση. Επιστρέφεται η ίδια δομή `*TxOutcome`,
+ενώ επιπλέον το `PostAccounts()` συμπληρώνεται με την αναμενόμενη κατάσταση μετά την εκτέλεση
+των λογαριασμών με δικαίωμα εγγραφής.
+
+```go
+sim, err := svm.SimulateLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !sim.IsOk() {
+    t.Fatalf("sim failed: %s", sim.Error())
+}
+
+t.Logf("would use %d compute units", sim.ComputeUnits())
+t.Logf("logs: %v", sim.Logs())
+
+posts, err := sim.PostAccounts()
+if err != nil {
+    t.Fatal(err)
+}
+for _, p := range posts {
+    t.Logf("%s: %d lamports", p.Address, p.Account.Lamports)
+}
+```
+
+<Info>
+  Η προσομοίωση δεν αλλάζει την κατάσταση. Χρησιμοποιήστε την για να υπολογίσετε το μέγεθος των compute budgets ή για να ελέγξετε
+  τα logs χωρίς να επηρεάσετε το ledger σας.
+</Info>
+
+## TxOutcome
+
+Κάθε κλήση αποστολής / προσομοίωσης επιστρέφει ένα `*TxOutcome` που φέρει τα ίδια μεταδεδομένα
+ανεξάρτητα από την επιτυχία ή την αποτυχία. Όλες οι μέθοδοι πρόσβασης ανέχονται δέκτη `nil` και
+επιστρέφουν μηδενικές τιμές.
+
+| Μέθοδος                | Επιστρέφει                            | Περιγραφή                                               |
+| --------------------- | ---------------------------------- | --------------------------------------------------------- |
+| `IsOk()`              | `bool`                             | Η συναλλαγή ολοκληρώθηκε με επιτυχία                                     |
+| `Error()`             | `string`                           | Αποτυχία σε JSON μορφή wire του Agave, για παράδειγμα `"BlockhashNotFound"` (κενό σε περίπτωση επιτυχίας) |
+| `Signature()`         | `solana.Signature`                 | Υπογραφή της συναλλαγής                                     |
+| `ComputeUnits()`      | `uint64`                           | Compute units που καταναλώθηκαν                                    |
+| `Fee()`               | `uint64`                           | Χρέωση που επιβλήθηκε                                               |
+| `Logs()`              | `[]string`                         | Logs του προγράμματος                                              |
+| `ReturnData()`        | `(solana.PublicKey, []byte, bool)` | Δεδομένα επιστροφής που ορίζονται μέσω `set_return_data`· `ok=false` αν δεν υπάρχουν |
+| `InnerInstructions()` | `InnerInstructionsList`            | CPIs ομαδοποιημένα ανά εντολή ανώτατου επιπέδου                     |
+| `PostAccounts()`      | `([]PostAccount, error)`           | Κατάσταση μετά την εκτέλεση - μόνο για προσομοίωση                      |
+
+### InnerInstruction
+
+```go
+type InnerInstruction struct {
+    Instruction solana.CompiledInstruction // indices point into the transaction's account table
+    StackHeight uint16                     // 1 for top-level, higher for deeper CPIs
+}
+
+type InnerInstructionsList [][]InnerInstruction
+```
+
+Το `InnerInstructions()` επιστρέφει ένα slice με δείκτες που αντιστοιχούν στην εντολή ανώτατου επιπέδου
+η οποία ενεργοποίησε κάθε δέσμη CPIs.
+
+### PostAccount
+
+```go
+type PostAccount struct {
+    Address solana.PublicKey
+    Account *solana.Account
+}
+```
+
+Επιστρέφεται από το `PostAccounts()` για προσομοιώσεις.
+
+## Διαχείριση Blockhash
+
+### LatestBlockhash
+
+```go
+func (s *LiteSVM) LatestBlockhash() (solana.Hash, error)
+```
+
+Διαβάζει το τρέχον blockhash. Περάστε το στο `solana.NewTransaction(...)` κατά τη
+δημιουργία συναλλαγών.
+
+```go
+blockhash, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+
+tx, _ := solana.NewTransaction(
+    []solana.Instruction{ix},
+    blockhash,
+    solana.TransactionPayer(payer),
+)
+_ = tx // sign, marshal and send it
+```
+
+### ExpireBlockhash
+
+```go
+func (s *LiteSVM) ExpireBlockhash() error
+```
+
+Προχωρά πέρα από το τρέχον blockhash, ώστε το επόμενο `LatestBlockhash` να επιστρέψει μια νέα
+τιμή. Οι συναλλαγές που έχουν υπογραφεί με παλαιότερο blockhash αποτυγχάνουν τότε με
+`"BlockhashNotFound"`, κάτι που είναι χρήσιμο για τη δοκιμή οριακών περιπτώσεων λήξης του blockhash.
+
+```go
+bh1, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+if err := svm.ExpireBlockhash(); err != nil {
+    t.Fatal(err)
+}
+bh2, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+// bh1 != bh2
+_, _ = bh1, bh2
+```
+
+## Ιστορικό συναλλαγών
+
+Το ιστορικό συναλλαγών είναι ενεργοποιημένο από προεπιλογή και είναι αυτό που εντοπίζει τις επαναλήψεις (replays): η αποστολή
+της ίδιας υπογεγραμμένης συναλλαγής δύο φορές επιστρέφει ένα αποτέλεσμα με σφάλμα
+`AlreadyProcessed`. Προσαρμόστε τη χωρητικότητα (ή απενεργοποιήστε την αποδιπλασιασμό) με το
+`SetTransactionHistory`:
+
+```go
+// Cap history at 100 entries.
+if err := svm.SetTransactionHistory(100); err != nil {
+    t.Fatal(err)
+}
+
+// Disable dedup entirely (allows replaying identical transactions).
+if err := svm.SetTransactionHistory(0); err != nil {
+    t.Fatal(err)
+}
+```
+
+Αναζητήστε μια προηγούμενη συναλλαγή με βάση την υπογραφή (το ιστορικό κρατά από προεπιλογή τις 32 πιο πρόσφατες συναλλαγές, συμπεριλαμβανομένων εκείνων που εκτελέστηκαν αλλά απέτυχαν):
+
+```go
+prior := svm.GetTransaction(sig) // nil if unknown
+if prior != nil {
+    t.Logf("found: %s, fee=%d", prior.Signature(), prior.Fee())
+}
+```
+
+## BuildTransferTx (βοηθητική συνάρτηση για δοκιμές)
+
+```go
+func BuildTransferTx(
+    payerSeed [32]byte,
+    to solana.PublicKey,
+    lamports uint64,
+    blockhash solana.Hash,
+) ([]byte, error)
+```
+
+Παράγει μια υπογεγραμμένη legacy `Transaction` κωδικοποιημένη με bincode, η οποία μεταφέρει `lamports`
+από το keypair που προκύπτει από το `payerSeed` στο `to`, χρησιμοποιώντας το `blockhash`. Τα
+bytes που επιστρέφονται είναι έτοιμα να δοθούν στο `SendLegacyTransaction`. Ο πληρωτής (payer) είναι το
+keypair που προκύπτει από τον σπόρο, οπότε χρηματοδοτήστε πρώτα τη διεύθυνσή του (για παράδειγμα με το
+`Airdrop`)· διαφορετικά το αποτέλεσμα αποτυγχάνει με `"InsufficientFundsForFee"`.
+
+```go
+var seed [32]byte
+copy(seed[:], somePayerSeedBytes)
+
+bh, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+txBytes, err := litesvm.BuildTransferTx(seed, recipient, 1_000_000_000, bh)
+if err != nil {
+    t.Fatal(err)
+}
+
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+if !out.IsOk() {
+    t.Fatalf("tx failed: %s", out.Error())
+}
+```
+
+<Info>
+  Αυτό υπάρχει για την εκκίνηση των δοκιμών. Όταν αρχίσετε να δημιουργείτε πραγματικές συναλλαγές, προτιμήστε τη διαδρομή του `solana-go`
+  που παρουσιάστηκε παραπάνω - κλιμακώνεται σε συναλλαγές με πολλαπλές εντολές, μηνύματα v0
+  και αυθαίρετα προγράμματα.
+</Info>

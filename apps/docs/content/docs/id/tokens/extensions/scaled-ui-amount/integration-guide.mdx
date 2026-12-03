@@ -1,0 +1,829 @@
+---
+title: Panduan Integrasi Scaled UI Amount
+sidebarTitle: "Panduan integrasi Scaled UI Amount"
+description:
+  Pelajari cara mengintegrasikan token yang menggunakan ekstensi Scaled UI Amount ke dalam aplikasi Anda.
+---
+
+## Latar Belakang
+
+Ekstensi Scaled UI Amount memungkinkan penerbit token menentukan pengali yang
+digunakan saat menghitung jumlah UI dari saldo token pengguna. Hal ini
+memungkinkan penerbit membuat token rebasing dan mendukung hal-hal seperti stock
+split. Ekstensi ini, seperti ekstensi interest bearing token, menyediakan jumlah
+UI yang murni bersifat kosmetik, sehingga tim perlu melakukan pekerjaan
+tambahan untuk memberikan pengalaman yang baik. Seluruh perhitungan dan
+transfer yang mendasarinya tetap menggunakan jumlah mentah di dalam program.
+
+### Sumber Daya:
+
+- [Dokumentasi Developer](https://www.solana-program.com/docs/token-2022/extensions#scaled-ui-amount)
+- [Kode Rust Ekstensi](https://github.com/solana-program/token-2022/tree/program%40v11.1.0/program/src/extension/scaled_ui_amount)
+- [Kode Rust Amount ke UI Amount](https://github.com/solana-program/token-2022/blob/program%40v11.1.0/program/src/processor.rs#L1547-L1571)
+
+## Ringkasan Singkat
+
+- Pengguna akhir sebaiknya berinteraksi dengan UIAmount (jumlah mentah \* pengali)
+  untuk harga token, saldo token, dan jumlah token sedapat mungkin
+- dApp dan penyedia layanan sebaiknya menggunakan jumlah mentah dan harga tidak
+  terskala untuk semua perhitungan, lalu mengonversinya bagi pengguna di lapisan
+  terluar
+- Data harga historis perlu disediakan untuk jumlah terskala maupun tidak
+  terskala agar integrasi lebih mudah
+- Nilai pengali historis perlu dapat diakses demi data historis yang akurat
+
+## Definisi Istilah
+
+- Pengali (Multiplier): pengali statis yang dapat diperbarui dan digunakan untuk perhitungan UI Amount
+- UIAmount: pengali \* jumlah mentah (alias: jumlah terskala)
+- Jumlah Mentah (Raw Amount): jumlah (alias: jumlah tidak terskala)
+
+## Saldo Saat Ini
+
+### Jumlah Saat Ini untuk Ditampilkan
+
+- Setiap kali Anda menampilkan jumlah token yang menggunakan ekstensi scaled UI
+  amount kepada pengguna akhir, Anda sebaiknya menggunakan salah satu dari:
+  - UIAmount/UIAmountString (**_disarankan_**)
+  - Perhitungan manual jumlah mentah \* pengali
+  - Kami menyarankan agar nilai ini dipotong (truncate) sesuai jumlah desimal yang
+    dimiliki token.
+    - Contoh: jika yUSD memiliki 6 desimal dan pengguna memiliki UIAmount sebesar
+      1.123456789, Anda sebaiknya menampilkan “1.123456”
+
+### Dari mana mendapatkan data ini:
+
+- Untuk saldo langsung milik pengguna, Anda dapat memperoleh informasi terbaru
+  mengenai jumlah di atas dengan memanggil getTokenAccountBalance atau
+  getAccountInfo
+- Jika Anda perlu mengetahui UI Amount untuk jumlah tertentu, Anda dapat
+  memperoleh perhitungannya dengan memanggil fungsi
+  [`amountToUiAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L287-L333)
+  atau dengan mensimulasikan transaksi menggunakan amountToUiAmount. Fungsi yang
+  sama diekspor oleh `@solana-program/token-2022` (menerima Kit RPC) dan oleh
+  `@solana/spl-token` (menerima `Connection` web3.js versi lama).
+  - Catatan: amountToUiAmount memerlukan simulasi transaksi, yang berarti juga
+    membutuhkan fee payer yang valid dengan saldo. Karena itu, cara ini tidak
+    sebaiknya dijadikan cara default untuk mendapatkan saldo.
+
+#### Panggilan RPC
+
+Contoh pada halaman ini melakukan kueri ke token account devnet (`2uuv…`) dan
+mint-nya (`BZCd…`). Contoh output diambil saat halaman ini ditulis, sehingga
+jumlah, pengali, dan slot yang Anda peroleh akan berbeda.
+
+- `getTokenAccountBalance`
+  - Mengembalikan saldo token account dan info mint
+
+<CodeGroup>
+
+```txt curl-getTokenAccountBalance.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getTokenAccountBalance", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381130751
+    },
+    "value": {
+      "amount": "10000000",
+      "decimals": 6,
+      "uiAmount": 20.0,
+      "uiAmountString": "20"
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+let tokenAddress = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+
+let tokenBalance = await rpc.getTokenAccountBalance(tokenAddress).send();
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711 },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+</CodeGroup>
+
+- `getAccountInfo`
+  - Mengembalikan info akun dan info mint
+
+<CodeGroup>
+
+```console curl-getAccountInfo.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk", {"encoding": "jsonParsed"}]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381131001
+    },
+    "value": {
+      "data": {
+        "parsed": {
+          "info": {
+            "extensions": [
+              {
+                "extension": "immutableOwner"
+              },
+              {
+                "extension": "pausableAccount"
+              }
+            ],
+            "isNative": false,
+            "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+            "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+            "state": "initialized",
+            "tokenAmount": {
+              "amount": "10000000",
+              "decimals": 6,
+              "uiAmount": 20.0,
+              "uiAmountString": "20"
+            }
+          },
+          "type": "account"
+        },
+        "program": "spl-token-2022",
+        "space": 174
+      },
+      "executable": false,
+      "lamports": 2101920,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "rentEpoch": 18446744073709551615,
+      "space": 174
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log("Account Info:", JSON.stringify(accountInfo, null, 2));
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": 511356960
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": 174
+    },
+    "executable": false,
+    "lamports": 2101920,
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": 18446744073709552000,
+    "space": 174
+  }
+} */
+```
+
+</CodeGroup>
+
+### Memperbarui Jumlah Saat Ini
+
+Karena penerbit dapat memperbarui pengali kapan saja, Anda dapat
+mempertimbangkan untuk melakukan polling secara berkala agar saldo akun tetap
+terbarui. Penerbit kemungkinan kecil memperbarui pengali ini lebih dari sekali
+sehari. Jika pengali diatur untuk tanggal di masa depan, Anda dapat melakukan
+polling secara otomatis pada waktu pembaruan tersebut
+
+## Jumlah Token dalam Transaksi (transfer / swap, dll.)
+
+- Pengguna sebaiknya memasukkan jumlah yang akan diinterpretasikan sebagai
+  “UIAmount” terskala. Aplikasi yang memprosesnya harus mengonversinya ke jumlah
+  token mentah untuk transaksi.
+  - Jika terjadi masalah pembulatan, bulatkan ke bawah dan lebih baik menyisakan
+    sedikit dust daripada berisiko transaksi gagal
+  - Untuk melakukan konversi ini, Anda dapat menggunakan fungsi
+    [`uiAmountToAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L415-L460)
+    (diekspor oleh `@solana-program/token-2022` untuk Kit dan oleh
+    `@solana/spl-token`) atau mensimulasikan transaksi menggunakan
+    amountToUiAmount. Pada web3.js v3, Anda juga dapat membaca pengali dari mint
+    yang telah didekode, memilih pengali yang aktif menggunakan timestamp sysvar
+    Clock milik cluster, lalu mengonversi secara lokal dengan
+    `uiAmountToAmountForScaledUiAmountMintWithoutSimulation`, seperti di bawah ini.
+
+<Note>
+  Kode pada halaman ini mengimpor helper sysvar Clock dari `@solana/sysvars`,
+  yang tidak diekspor ulang oleh `@solana/kit`. Instal secara eksplisit:
+  `npm i @solana/sysvars`.
+</Note>
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana-program/token-2022";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  rpc,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import {
+  getMintDecoder,
+  uiAmountToAmountForScaledUiAmountMintWithoutSimulation
+} from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+if (!scaledUiAmountConfig) {
+  throw new Error("ScaledUiAmountConfig not found");
+}
+
+const multiplier =
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig.multiplier;
+
+const rawAmount = uiAmountToAmountForScaledUiAmountMintWithoutSimulation(
+  uiAmount,
+  mintAccount.decimals,
+  multiplier
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana/spl-token";
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  connection as unknown as Connection,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+</CodeGroup>
+
+- Aplikasi sebaiknya menggunakan total jumlah mentah ketika pengguna meminta
+  untuk melakukan suatu aksi dengan “max” atau “semua” saldonya. Hal ini
+  memastikan tidak ada dust yang tersisa.
+  - Opsional: Anda dapat mempertimbangkan untuk menutup akun secara otomatis saat
+    “max” digunakan agar deposit penyimpanan dikembalikan kepada pengguna
+
+<Security title="Keep program logic on raw amounts">
+
+Program onchain sebaiknya menghitung saldo, pembagian (share), dan harga dari
+`amount` mentah. Pengali berubah saat penerbit memperbaruinya, sehingga nilai
+yang dihitung dari UI amount bisa salah pada saat transaksi diproses. Konversi
+ke UI amount hanya untuk tampilan, dan bulatkan ke bawah saat mengonversi input
+pengguna menjadi jumlah mentah.
+
+</Security>
+
+## Harga Token
+
+- Harga token sebaiknya selalu ditampilkan sebagai harga terskala sedapat mungkin.
+- Jika Anda adalah penyedia layanan price feed, seperti oracle, Anda sebaiknya
+  menyediakan harga terskala maupun tidak terskala.
+  - Sedapat mungkin sediakan SDK/API yang menyembunyikan kompleksitas ekstensi
+    scaled UI amount.
+
+## Pengali Saat Ini
+
+- Pengali saat ini dapat dibaca dari token mint kapan saja dengan memanggil
+  `getAccountInfo`. Selain itu, jika pengali di masa depan telah diatur,
+  informasi tersebut juga tersedia dari token mint. Kami menyarankan agar
+  pengali ini tidak ditampilkan karena dapat membingungkan UX.
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchSysvarClock } from "@solana/sysvars";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+const { unixTimestamp } = await fetchSysvarClock(rpc);
+
+const mintData = accountInfo.value?.data as Readonly<{
+  parsed: {
+    info?: {
+      extensions: {
+        extension: string;
+        state: object;
+      }[];
+    };
+    type: string;
+  };
+  program: string;
+  space: bigint;
+}>;
+
+const scaledUiAmountConfig = mintData.parsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000n
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import { getMintDecoder } from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+
+const currentMultiplier =
+  scaledUiAmountConfig &&
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig?.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  __kind: 'ScaledUiAmountConfig',
+  authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+  multiplier: 2,
+  newMultiplierEffectiveTimestamp: 1743000000n,
+  newMultiplier: 2
+}
+Current Multiplier: 2
+*/
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  type AccountInfo,
+  Connection,
+  type ParsedAccountData,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const accountInfo = await connection.getParsedAccountInfo(mint);
+const clockAccountInfo =
+  await connection.getParsedAccountInfo(SYSVAR_CLOCK_PUBKEY);
+const { unixTimestamp } = (clockAccountInfo.value?.data as ParsedAccountData)
+  .parsed.info as { unixTimestamp: number };
+const mintData = accountInfo?.value as AccountInfo<ParsedAccountData>;
+const mintDataParsed = mintData?.data.parsed as Readonly<{
+  info?: {
+    extensions: {
+      extension: string;
+      state: object;
+    }[];
+  };
+  type: string;
+}>;
+
+const scaledUiAmountConfig = mintDataParsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+</CodeGroup>
+
+## Data Historis
+
+### Data Historis untuk Price Feed
+
+- Layanan yang menyediakan data historis sebaiknya menyimpan dan **menampilkan
+  harga terskala maupun tidak terskala untuk ekstensi scaled UI amount**.
+- Kami memperkirakan jumlah terskala akan paling sering digunakan karena sejalan
+  dengan cara dunia keuangan tradisional memperlakukan grafik terkait token
+  dengan stock split.
+- Pembaruan pengali dapat menyertakan timestamp di masa lalu. Kami menyarankan
+  penggunaan timestamp blok untuk data historis.
+- Perhatikan bahwa pengali yang aktif dapat berupa "multiplier" atau
+  "newMultiplier", tergantung pada timestamp saat ini dan kapan pengali baru
+  dijadwalkan aktif.
+
+### Data Historis untuk Jumlah
+
+- Jika Anda ingin menampilkan saldo yang ditransfer di masa lalu, Anda perlu
+  mengakses pengali pada slot tersebut. Anda juga dapat menyimpan UiAmount untuk
+  transfer saat memproses transaksi agar tidak perlu melakukan perhitungan ini
+  di kemudian hari.
+
+## Kompatibilitas Mundur
+
+- Secara default, dompet dan aplikasi yang tidak memahami ekstensi scaled UI
+  amount akan menampilkan total harga suatu aktivitas dengan benar melalui
+  perkalian harga tidak terskala \* jumlah mentah.
+- Namun, mereka akan menampilkan harga tidak terskala sehingga dapat
+  membingungkan pengguna.
+- Kami berharap hal ini mendorong tim untuk memperbarui dApp mereka agar
+  kompatibel dengan token yang menggunakan ekstensi scaled UI amount, dan kami
+  dengan senang hati memberikan dukungan selama prosesnya.
+
+## Prioritas Integrasi yang Direkomendasikan per Platform
+
+### **Persyaratan Umum**
+
+| Persyaratan                         | Deskripsi                                                                                                                                                                              | Prioritas |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Mendukung Aksi Pengguna Menggunakan UiAmount | Semua aksi pengguna sebaiknya dimasukkan dalam UiAmount ketika UiAmount diaktifkan di seluruh aplikasi. Jika UiAmount tidak terlihat di aplikasi, gunakan jumlah mentah hingga aplikasi diperbarui. | **P0**   |
+
+---
+
+### **Dompet**
+
+| Persyaratan                                    | Deskripsi                                                                                                        | Prioritas |
+| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :------- |
+| Menampilkan Saldo Terskala                         | Tampilkan jumlah terskala (uiAmount) sebagai saldo utama.                                                          | **P0**   |
+| Dukungan untuk Transfer Token                    | Pengguna akhir sebaiknya memasukkan jumlah transfer dengan saldo terskala mereka (jumlah mentah \* pengali).                     | **P0**   |
+| Menampilkan Harga Spot                             | Tampilkan harga spot terskala kepada pengguna                                                                            | **P0**   |
+| Metadata Riwayat Transaksi                   | Tampilkan jumlah terskala (UIAmount) untuk setiap transfer sedapat mungkin.                                             | **P1**   |
+| Menampilkan Pembaruan Pengali di Riwayat Transaksi | Ketika pembaruan pengali terjadi, tampilkan sebagai peristiwa di riwayat transaksi pengguna beserta jumlah yang diperoleh | **P2**   |
+| Menampilkan Grafik Riwayat Harga                    | Tampilkan harga terskala pada grafik harga                                                                       | **P1**   |
+| Onboarding/Tooltip                            | Sediakan tooltip atau onboarding untuk mengedukasi pengguna tentang token yang menggunakan ekstensi scaled ui amount                 | **P2**   |
+
+---
+
+### **Explorer**
+
+| Persyaratan                                               | Deskripsi                                                                          | Prioritas |
+| :-------------------------------------------------------- | :----------------------------------------------------------------------------------- | :------- |
+| Peningkatan Halaman Detail Token                           | Tampilkan metadata seperti total kapitalisasi pasar terskala dan pengali saat ini              | **P0**   |
+| Menampilkan Saldo Terskala untuk Saldo                       | Tampilkan saldo terskala (UiAmount) untuk saldo saat ini.                             | **P0**   |
+| Menampilkan Saldo Terskala untuk Transaksi                   | Tampilkan saldo terskala (UiAmount) untuk jumlah transfer pada transaksi historis. | **P0**   |
+| Menampilkan Harga Terskala untuk Transaksi                     | Tampilkan harga terskala untuk transaksi sebelumnya                                      | **P1**   |
+| Mengurai dan Menampilkan Transaksi Pembaruan Pengali dengan Benar | Tampilkan detail tentang pembaruan pengali dengan benar                                    | **P2**   |
+
+---
+
+### **Agregator Data Pasar (Contoh: CoinGecko, Birdeye)**
+
+| Persyaratan                         | Deskripsi                                                                                                                                                                                                                                                                    | Prioritas |
+| :---------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Pembaruan API untuk Data Terskala         | Perluas fungsionalitas API agar mencakup perubahan pengali dari waktu ke waktu serta price feed terskala.                                                                                                                                                                             | **P0**   |
+| Total Suplai dengan Penyesuaian Skala | Saat menampilkan total suplai dan total kapitalisasi pasar, perhitungkan saldo terskala                                                                                                                                                                                       | **P0**   |
+| Pelacakan Harga Historis           | Sediakan grafik historis harga menggunakan harga terskala dari waktu ke waktu.                                                                                                                                                                                                         | **P1**   |
+| Pelacakan Pengali Historis      | Sediakan penanda historis pembaruan pengali untuk token Scaled UI Amount. Perhatikan bahwa pembaruan pengali dapat menyertakan timestamp di masa lalu. Kami menyarankan penggunaan timestamp blok, bukan timestamp yang tertera pada pembaruan pengali, untuk data historis. | **P2**   |
+| Konten Edukasi atau Penjelasan | Sertakan deskripsi singkat atau tooltip yang menjelaskan cara kerja token terskala.                                                                                                                                                                                                      | **P2**   |
+
+---
+
+### **Penyedia Price Feed**
+
+| Persyaratan                     | Deskripsi                                                                                                                                                                                                                                     | Prioritas |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Price Feed Terskala & Tidak Terskala | Sediakan price feed untuk harga terskala maupun tidak terskala.                                                                                                                                                                                      | **P0**   |
+| Data Pengali Historis      | Tawarkan API dengan perubahan pengali historis. Perhatikan bahwa pembaruan pengali dapat menyertakan timestamp di masa lalu. Kami menyarankan penggunaan timestamp blok, bukan timestamp yang tertera pada pembaruan pengali, untuk data historis. | **P0**   |
+| Data Harga Historis           | Tawarkan API dengan harga historis berdasarkan jumlah terskala maupun tidak terskala.                                                                                                                                                                  | **P0**   |
+
+---
+
+### **DEX**
+
+| Persyaratan                    | Deskripsi                                                                                            | Prioritas |
+| :----------------------------- | :----------------------------------------------------------------------------------------------------- | :------- |
+| Menampilkan Saldo Token yang Di-rebase | Tampilkan saldo terskala untuk trading atau penyediaan likuiditas di UI. (backend tetap dapat menggunakan jumlah mentah) | **P0**   |
+| Dukungan untuk Aksi Token      | Pengguna akhir sebaiknya memasukkan jumlah aksi dengan saldo UiAmount mereka (pengali \* jumlah mentah).         | **P0**   |
+| Adaptasi Price Feed          | Di mana pun price feed digunakan untuk menampilkan harga saat ini, berikan harga terskala kepada pengguna akhir.         | **P1**   |
+| Menampilkan Grafik Riwayat Harga    | Tampilkan harga terskala pada grafik harga                                                           | **P1**   |
+
+---
+
+### **CEX**
+
+| Persyaratan                               | Deskripsi                                                                                                                               | Prioritas |
+| :---------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Melacak Pembaruan Pengali                  | Lacak pembaruan pengali untuk token yang menggunakan ekstensi scaled ui amount.                                                              | **P0**   |
+| Menampilkan Saldo Token yang Di-rebase            | Tampilkan saldo terskala untuk trading atau penyediaan likuiditas di UI. (backend tetap dapat menggunakan jumlah mentah)                                    | **P0**   |
+| Dukungan untuk Aksi Token                 | Pengguna akhir sebaiknya memasukkan jumlah aksi dengan saldo UiAmount mereka (pengali \* jumlah mentah).                                            | **P0**   |
+| Aksi Historis Tidak Boleh Diskalakan Ulang | Aksi historis seperti perdagangan sebaiknya ditampilkan menggunakan jumlah terskala dan harga yang akurat pada saat aksi dilakukan.                       | **P1**   |
+| Melacak saldo mentah secara internal             | Lacak saldo mentah untuk transaksi onchain, bukan saldo terskala. Ini akan lebih akurat dan lebih mudah dikelola dalam jangka panjang. | **P1**   |
+| Adaptasi Price Feed                     | Di mana pun price feed digunakan untuk menampilkan harga saat ini, berikan harga terskala kepada pengguna akhir.                                            | **P1**   |
+| Menampilkan Grafik Riwayat Harga               | Tampilkan harga terskala pada grafik harga. Ini mencakup penskalaan ulang harga historis ke pengali saat ini.                        | **P1**   |
+| Menskalakan cost basis                          | Biaya per saham sebaiknya diskalakan ke pengali saat ini.                                                                                | **P1**   |

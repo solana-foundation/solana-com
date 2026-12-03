@@ -1,0 +1,117 @@
+---
+title: Sparse Merkle Tree
+description:
+  Hoe Private Channels een Sparse Merkle Tree gebruikt om double-spending bij opnames te voorkomen
+---
+
+<Info>
+  Gebruikers en ontwikkelaars werken niet rechtstreeks met de SMT; exclusion proofs
+  worden automatisch berekend en ingediend door de service `operator-private-channel`.
+  Deze pagina is naslagmateriaal voor operators en iedereen die
+  operator-tooling bouwt.
+</Info>
+
+<Info>
+  Deze pagina beschrijft het ontwerp van de Sparse Merkle Tree in solana-private-channels
+  commit `c9e2240`, de bron van het programma dat op devnet is gedeployed (zie
+  [Installatie](/developers/docs/tools/private-channels/quickstart/installation)).
+  Sinds commit `46a8e24` (2026-09-09) gebruikt upstream `main` in plaats daarvan een onchain
+  opnamebitmap, en clients die vanuit `main` zijn gegenereerd bevatten niet
+  de SMT-parameters of `ResetSmtRoot`.
+</Info>
+
+## Doel
+
+Private Channels gebruikt een Sparse Merkle Tree (SMT) om te garanderen dat elke
+opname-nonce maar één keer kan worden afgehandeld. Wanneer een operator
+`ReleaseFunds` aanroept, moet die twee bewijzen aanleveren: een exclusion proof dat de nonce
+NOG NIET bestaat ten opzichte van de huidige root, en een inclusion proof dat de
+nonce WEL bestaat in de door de aanroeper aangeleverde nieuwe root. Pas als beide controles slagen,
+slaat het programma de nieuwe root op, waardoor elke toekomstige poging om de
+nonce opnieuw te gebruiken aantoonbaar ongeldig is.
+
+## Boomparameters
+
+- Boomhoogte: `16`
+- Maximaal aantal leaves: `65,536` (2^16)
+- Hashfunctie: SHA-256
+- Waarde van lege leaf: `[0u8; 32]` (32 nulbytes)
+- Waarde van niet-lege leaf: `SHA256([1u8; 32])`, opgeslagen als de constante
+  `NON_EMPTY_LEAF_HASH`
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## Leaf-structuur
+
+Elke opname beslaat precies één leaf. De positie van de leaf wordt bepaald door:
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+Een leaf wordt als niet-leeg beschouwd wanneer de waarde gelijk is aan `NON_EMPTY_LEAF_HASH`
+(oftewel `SHA256([1u8; 32])`). Een lege leaf bestaat volledig uit nullen.
+
+## Nonce en leaf-positie
+
+De `transaction_nonce` in `ReleaseFunds` is een `u64`. De positie in de boom
+is `nonce % 65536`. Het verwachte tijdperk is `nonce / 65536`. Het onchain programma
+controleert of dit berekende tijdperk gelijk is aan `Instance.current_tree_index`; een
+verschil leidt tot de fout `InvalidTransactionNonceForCurrentTreeIndex`.
+
+## Boomrotatie
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+De SMT heeft een vaste capaciteit van 65.536 leaves. De operator-service detecteert wanneer
+een rotatie nodig is door te controleren of `nonce % 65536 == 0` (voor `nonce > 0`);
+deze grens markeert het begin van een nieuw tijdperk. Op dat moment roept
+`operator-private-channel` `ResetSmtRoot` aan voordat de volgende
+`ReleaseFunds` wordt ingediend:
+
+- `Instance.current_tree_index` wordt verhoogd
+- De opname-root wordt teruggezet naar de lege boom
+- Nonces uit het vorige boomtijdperk worden ongeldig verklaard
+
+De operator-service controleert ook of de lokale SMT-root overeenkomt met
+`Instance.withdrawal_transactions_root` onchain vóór elke `ReleaseFunds`-aanroep;
+bij een verschil volgt een veiligheidsshutdown in plaats van de indiening van een mogelijk ongeldig
+bewijs.
+
+Boomrotatie wordt bijgehouden via `Instance.current_tree_index: u64`, onchain opgeslagen.
+
+## Verificatie in ReleaseFunds
+
+Het argument `sibling_proofs` in `ReleaseFunds` is exact `[u8; 512]`: 16
+sibling-hashes × 32 bytes per stuk, passend bij de boomhoogte van 16.
+
+Het onchain verificatieproces voert twee afzonderlijke controles achter elkaar uit:
+
+1. `verify_smt_exclusion_proof` bewijst dat de nonce-leaf momenteel leeg is ten opzichte van
+   de huidige `Instance.withdrawal_transactions_root`
+2. `verify_smt_inclusion_proof` bewijst dat de nonce-leaf aanwezig is in het
+   door de aanroeper aangeleverde argument `new_withdrawal_root`
+3. Pas als beide controles slagen, slaat het programma `new_withdrawal_root` op als de
+   nieuwe `Instance.withdrawal_transactions_root` en geeft het de tokens vrij
+
+Als een van beide controles faalt, volgt de fout `InvalidSmtProof`. De root-update in stap 3 is
+atomair met elke `ReleaseFunds`-aanroep.

@@ -1,0 +1,113 @@
+---
+title: Hata Yönetimi
+description: Hata durumları ve uç durumlar nasıl test edilir
+---
+
+<Note>
+  `cargo add --dev litesvm solana-sdk@4` ve `cargo add --dev
+  solana-system-interface --features bincode` ve `cargo add --dev
+  solana-transaction-error@3` komutlarını gerektirir
+</Note>
+
+## Tam Test
+
+```rust tests/error_test.rs
+use litesvm::LiteSVM;
+use solana_sdk::{
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::instruction as system_instruction;
+use solana_transaction_error::TransactionError;
+
+#[test]
+fn test_insufficient_funds_error() {
+    let mut svm = LiteSVM::new();
+
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+
+    // Give Alice only 0.5 SOL
+    svm.airdrop(&alice.pubkey(), 500_000_000).unwrap();
+
+    // Try to transfer 1 SOL (should fail)
+    let transfer_ix = system_instruction::transfer(
+        &alice.pubkey(),
+        &bob.pubkey(),
+        1_000_000_000, // More than Alice has
+    );
+
+    let tx = Transaction::new_signed_with_payer(
+        &[transfer_ix],
+        Some(&alice.pubkey()),
+        &[&alice],
+        svm.latest_blockhash(),
+    );
+
+    // Verify it fails with expected error
+    let result = svm.send_transaction(tx);
+    assert!(result.is_err());
+
+    let err = result.unwrap_err();
+    match err.err {
+        TransactionError::InstructionError(0, _) => {
+            println!("Got expected error: InstructionError (insufficient funds)");
+        }
+        _ => panic!("Got unexpected error: {:?}", err.err),
+    }
+
+    // Verify no funds were transferred
+    assert_eq!(svm.get_balance(&bob.pubkey()).unwrap_or(0), 0);
+}
+```
+
+## Farklı Hata Türlerini Test Etme
+
+### Geçersiz Hesap
+
+```rust
+use solana_sdk::pubkey::Pubkey;
+
+#[test]
+fn test_account_not_found() {
+    let mut svm = LiteSVM::new();
+    let non_existent = Pubkey::new_unique();
+
+    // This should return None
+    assert!(svm.get_account(&non_existent).is_none());
+}
+```
+
+### Özel Program Hataları
+
+```rust
+use solana_sdk::instruction::InstructionError;
+use solana_transaction_error::TransactionError;
+
+const YOUR_ERROR_CODE: u32 = 6000; // your program's custom error code
+
+#[test]
+fn test_custom_program_error() {
+    let mut svm = LiteSVM::new();
+
+    // Deploy program and trigger custom error
+    let result = svm.send_transaction(tx);
+
+    if let Err(e) = result {
+        match e.err {
+            TransactionError::InstructionError(_, InstructionError::Custom(code)) => {
+                assert_eq!(code, YOUR_ERROR_CODE);
+            }
+            _ => panic!("Expected custom error"),
+        }
+    }
+}
+```
+
+## Önemli Noktalar
+
+1. **Hata Doğrulamaları**: Hataların oluştuğunu doğrulamak için `assert!(result.is_err())` kullanın
+2. **Hata Eşleştirme**: Hataların doğru ele alındığından emin olmak için belirli hata türlerini eşleştirin
+3. **Durum Doğrulaması**: Hatalar oluştuğunda durumun değişmediğini doğrulayın
+4. **Özel Hatalar**: Programınızın özel hata kodlarını test edin
+5. **Uç Durumlar**: Sınır koşullarını ve geçersiz girdileri test edin

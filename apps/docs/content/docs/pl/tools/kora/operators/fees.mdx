@@ -1,0 +1,161 @@
+---
+title: Opłaty – dokumentacja referencyjna
+description: Pełna dokumentacja referencyjna dotycząca obliczania opłat w Kora.
+---
+
+_Ostatnia aktualizacja: 2025-10-31_
+
+Kora szacuje opłaty transakcyjne podczas wykonywania metod RPC `estimate_transaction_fee` oraz
+`sign_transaction`. Aby oszacować opłaty, Kora oblicza całkowity koszt
+wykonania transakcji w sieci Solana, w tym opłaty sieciowe, koszty tworzenia kont
+oraz opcjonalne opłaty za przetwarzanie płatności. Ten przewodnik omawia każdy
+składnik obliczania opłat.
+
+## Wzór do obliczania opłat
+
+Opłata zależy od modelu cenowego skonfigurowanego w `kora.toml`:
+
+- `PriceModel::Free` – pokrywa wszystkie opłaty transakcyjne (całkowita opłata = 0)
+- `PriceModel::Fixed` – pobiera stałą kwotę w określonym tokenie (niezależnie
+  od opłat sieciowych)
+- `PriceModel::Margin` – dolicza procentową marżę do całkowitych opłat.
+
+Głównym punktem wejścia do szacowania całkowitej opłaty używanym w `PriceModel::Margin` jest
+`FeeConfigUtil::estimate_kora_fee()` w
+[`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs).
+Wykorzystuje on następujący uogólniony wzór:
+
+```
+Total Fee = Base Fee
+          + Account Creation Fee
+          + Kora Signature Fee
+          + Fee Payer Outflow
+          + Payment Instruction Fee
+          + Transfer Fee Amount
+          + Margin Adjustment
+```
+
+## Składniki opłaty
+
+| Składnik                   | Opis                                                                               | Metoda obliczania                                                                                                                         | Kiedy jest stosowany                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **Opłata podstawowa**                | Podstawowa opłata transakcyjna Solana pokrywająca weryfikację podpisów i przetwarzanie transakcji    | `RpcClient.get_fee_for_message()` – wykorzystuje obliczenia opłat Solana oparte na jednostkach obliczeniowych i opłatach priorytetowych                                 | Zawsze                                                   |
+| **Opłata za utworzenie konta**    | Minimalne saldo zwalniające z rent przy tworzeniu nowych Associated Token Accounts (ATAs)             | `Rent::default().minimum_balance(account_size)` – oblicza rent na podstawie rozmiaru danych konta (165–355 bajtów w zależności od token extensions) | Gdy transakcja tworzy nowe ATA                        |
+| **Opłata za podpis Kora**      | Dodatkowa opłata, gdy Kora podpisuje jako płatnik opłat niebędący uczestnikiem transakcji                             | Stała: 5000 lamports (`LAMPORTS_PER_SIGNATURE`)                                                                                           | Gdy płatnik opłat nie jest jeszcze podpisującym transakcji       |
+| **Wypływ środków płatnika opłat**       | Łączna ilość SOL, którą płatnik opłat wysyła w ramach transakcji (transfery, tworzenie kont itp.) | Suma: transferów System od płatnika opłat, CreateAccount finansowanych przez płatnika opłat, wypłat Nonce od płatnika opłat                               | Gdy płatnik opłat wykonuje operacje System Program        |
+| **Opłata za instrukcję płatności** | Szacowany koszt opłat priorytetowych za dodanie instrukcji płatności w transakcjach bez opłat gas     | Stałe oszacowanie: 50 lamports (`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                                                 | Gdy płatność jest wymagana, ale nie została uwzględniona w transakcji |
+| **Opłata za transfer**            | Opłaty za transfer Token2022 skonfigurowane dla mint (np. 1% kwoty transferu)              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` – na podstawie konfiguracji opłaty za transfer dla mint                                         | Tylko dla transferów Token2022 na adres płatności Kora     |
+| **Korekta marży**       | Narzut/korekta wynikająca z modelu cenowego Kora                                                    | Skonfigurowana marża w `validation.price` – może dodać narzut jako % całkowitej opłaty                                                           | Gdy w kora.toml podano `[validation.price]`       |
+
+## Modele cenowe i wypływ środków płatnika opłat
+
+Kora obsługuje trzy modele cenowe, które określają, jak użytkownicy są obciążani
+za transakcje:
+
+### Wycena z marżą (domyślna)
+
+- **Wzór:** `Total Fee = (Base + Outflow + Other Components) × (1 + margin)`
+- **Uwzględnia wypływ środków płatnika opłat:** Tak
+- **Najlepsze do:** wdrożeń produkcyjnych, w których opłaty powinny odzwierciedlać rzeczywiste koszty
+  wraz z dodatkową marżą operacyjną
+
+### Wycena stała
+
+- **Wzór:** `Total Fee = Fixed Amount (in specified token)`
+- **Uwzględnia wypływ środków płatnika opłat:** Nie
+- **Najlepsze do:** uproszczonego UX z przewidywalnymi cenami w kontrolowanych
+  środowiskach
+
+### Wycena bezpłatna
+
+- **Wzór:** `Total Fee = 0`
+- **Uwzględnia wypływ środków płatnika opłat:** Nie (operator pokrywa wszystkie koszty)
+- **Najlepsze do:** kampanii promocyjnych, testów lub w pełni sponsorowanych aplikacji
+
+---
+
+## ⚠️ Ostrzeżenie dotyczące bezpieczeństwa: stałe i bezpłatne modele cenowe
+
+**KRYTYCZNE:** Stałe i bezpłatne modele cenowe **NIE** uwzględniają wypływu środków płatnika opłat
+w pobieranej kwocie. Stwarza to poważne ryzyko dla bezpieczeństwa, jeśli konfiguracja nie jest
+odpowiednia. Jeśli polityka płatnika opłat zezwala na transfery lub inne operacje
+wypływu środków, atakujący mogą to wykorzystać do opróżnienia konta płatnika opłat.
+
+### Wymagane zabezpieczenia
+
+Przy stosowaniu wyceny stałej lub bezpłatnej **MUSISZ** skonfigurować restrykcyjne polityki
+płatnika opłat, aby blokować WSZYSTKIE operacje finansowe i zmieniające uprawnienia. Kora 2.0.5
+wymaga wszystkich kluczy w każdej dołączonej podsekcji (niepełna podsekcja nie zostanie
+wczytana i zakończy się błędem, takim jak `missing field allow_initialize`), dlatego ten blok
+ustawia je wszystkie na `false`:
+
+```toml
+[validation.fee_payer_policy.system]
+allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
+allow_create_account = false        # Block account creation with lamports
+allow_allocate = false              # Block space allocation
+
+[validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
+allow_withdraw = false              # Block nonce account withdrawals
+
+[validation.fee_payer_policy.spl_token]
+allow_transfer = false              # Block SPL transfers
+allow_burn = false                  # Block SPL token burning
+allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
+allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+```
+
+### Dodatkowe zabezpieczenia
+
+1. **Włącz uwierzytelnianie:** zawsze wymagaj klucza API lub uwierzytelniania HMAC przy
+   wycenie stałej lub bezpłatnej
+2. **Ustaw niskie limity:** używaj zachowawczych wartości `max_allowed_lamports`
+3. **Monitoruj użycie:** śledź nietypowe wzorce transakcji o wysokim wypływie środków
+4. **Rozważ wycenę z marżą:** wycena z marżą automatycznie uwzględnia koszty
+   wypływu środków w opłatach
+
+### Ostrzeżenia walidacji
+
+Walidator konfiguracji Kora ostrzeże Cię przed niebezpiecznymi konfiguracjami:
+
+```bash
+kora --config kora.toml config validate
+```
+
+Oczekiwane ostrzeżenia dla podatnych konfiguracji:
+
+```
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
+    This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
+```

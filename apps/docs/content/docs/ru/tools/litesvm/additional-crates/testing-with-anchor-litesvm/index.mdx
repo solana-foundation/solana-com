@@ -1,0 +1,321 @@
+---
+title: Быстрый старт
+description:
+  Узнайте, как использовать anchor-litesvm для тестирования программ Anchor с упрощённым синтаксисом
+---
+
+[Посмотреть `anchor-litesvm` на crates.io](https://crates.io/crates/anchor-litesvm)
+
+## Установка
+
+`anchor init` создаёт тест LiteSVM, `programs/<program-name>/tests/test_initialize.rs`,
+со своей dev-зависимостью `litesvm`. `anchor-litesvm` использует собственную версию
+`litesvm`, а типы из двух копий крейта несовместимы (с Anchor 1.2.2
+два набора зависимостей даже не компилируются вместе). В папке
+программы, `programs/<program-name>`, удалите сгенерированный тест и его
+зависимости, затем добавьте `anchor-litesvm`:
+
+```bash
+rm tests/test_initialize.rs
+cargo remove --dev litesvm solana-message solana-transaction solana-signer solana-keypair
+cargo add --dev anchor-litesvm litesvm-utils anchor-lang@1 solana-sdk@3
+```
+
+Импортируйте `LiteSVM`, `Keypair`, `Pubkey` и `Signer` из `anchor_litesvm`,
+а не добавляйте отдельную зависимость `litesvm`.
+
+<Warning>
+**`build_with_program` падает с ошибкой `Failed to add program: Instruction(InvalidAccountData)`?**
+`anchor-litesvm` 0.4 и `litesvm-utils` 0.4 используют LiteSVM 0.11, который не может загружать
+программы SBPF v3. Anchor 1.2 и новее, а также Solana CLI 4.3 и новее, по умолчанию собирают
+SBPF v3. Пока эти крейты не перейдут на более новую версию LiteSVM, собирайте программу
+под SBPF v0 и запускайте тесты без повторной сборки:
+
+- **Anchor 1.2 и новее:**
+
+  ```bash
+  anchor build --arch v0
+  anchor test --skip-build
+  ```
+
+- **Anchor 1.1.x на Solana CLI 4.3 или новее**, где обычная команда `anchor build`
+  завершается ошибкой `Platform tools v1.52 is incompatible with SBPFv3`: соберите
+  программу без IDL, а затем отдельно соберите IDL.
+
+  ```bash
+  anchor build --no-idl -- --arch v0
+  anchor idl build -p my_program -o target/idl/my_program.json
+  anchor test --skip-build
+  ```
+
+Anchor 1.1.2, установленный через AVM так, как это делает установщик Solana, использует Solana
+CLI 3.1.10, который собирает SBPF v0, поэтому обходной путь не нужен.
+</Warning>
+
+## Настройка проекта
+
+1. Соберите программу (под SBPF v0, как описано выше), затем скопируйте её IDL из
+   `target/idl/` в папку `idls/` в корне рабочего пространства.
+   `declare_program!(my_program)` читает `idls/my_program.json` во время компиляции
+   и генерирует клиентские типы и идентификатор программы `my_program::ID`.
+
+   ```bash
+   mkdir -p idls && cp target/idl/my_program.json idls/
+   ```
+
+   Сделайте это до того, как напишете тесты, вызывающие `declare_program!`: `anchor build`
+   компилирует ваши тесты при сборке IDL, поэтому тест, который не может найти свой
+   IDL, ломает сборку. Копируйте IDL заново после изменения инструкций,
+   аккаунтов или событий программы.
+
+2. Размещайте тесты в `programs/my_program/tests/`. Примеры на этих страницах
+   загружают программу оттуда, поднявшись на три папки вверх:
+   `include_bytes!("../../../target/deploy/my_program.so")`. Если ваши тесты
+   находятся в другом крейте, используйте путь, который работает из любого крейта рабочего пространства:
+   `include_bytes!(concat!(env!("CARGO_TARGET_TMPDIR"), "/../deploy/my_program.so"))`.
+
+## Что такое anchor-litesvm?
+
+Крейт `anchor-litesvm` предоставляет **упрощённый синтаксис, похожий на
+anchor-client**, но без накладных расходов на RPC. Он обеспечивает **сокращение кода на 78%**
+по сравнению с «чистым» LiteSVM и при этом сохраняет типобезопасность с типами Anchor.
+
+<Steps>
+<Step title="AnchorContext">
+- Тестовый контекст, совместимый с продакшеном
+- Те же паттерны API, что и в anchor-client
+- Управляет экземпляром LiteSVM, плательщиком и программой
+- Выполнение инструкций без накладных расходов на RPC
+</Step>
+
+<Step title="Program API">
+- Построение инструкций в fluent-стиле
+- Типобезопасная работа с аккаунтами и аргументами
+- Привычный синтаксис anchor-client
+</Step>
+
+<Step title="Десериализация аккаунтов">
+- Получение и десериализация аккаунтов Anchor
+- Автоматическая обработка дискриминатора
+- Поддержка PDA и пользовательских раскладок
+</Step>
+
+<Step title="Разбор событий">
+- Разбор событий из логов транзакций
+- Проверка эмиссии событий
+- Типобезопасная десериализация событий
+</Step>
+</Steps>
+
+## Краткий пример
+
+В Anchor 1.0 используйте `declare_program!`, чтобы сгенерировать клиентские типы из IDL
+вашей программы. Этот макрос создаёт модули `client::accounts::*` и `client::args::*`
+для типобезопасного построения инструкций, а также идентификатор программы:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_lang::system_program;
+use anchor_litesvm::{AnchorLiteSVM, Signer, TestHelpers};
+
+// Generate client types and the program ID from your program's IDL
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_anchor_program() {
+    // One-line setup with the program ID from the IDL
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    // Create a funded account via TestHelpers on ctx.svm
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    // Derive PDA
+    let seed: u64 = 42;
+    let pda = ctx.svm.get_pda(
+        &[b"user", user.pubkey().as_ref(), &seed.to_le_bytes()],
+        &my_program::ID,
+    );
+
+    // Build instruction using generated client types
+    let ix = ctx.program()
+        .accounts(my_program::client::accounts::Initialize {
+            user: user.pubkey(),
+            user_account: pda,
+            system_program: system_program::ID,
+        })
+        .args(my_program::client::args::Initialize {
+            seed,
+            name: "test".to_string(),
+        })
+        .instruction()
+        .unwrap();
+
+    // Execute and assert in one chain
+    ctx.execute_instruction(ix, &[&user])
+        .unwrap()
+        .assert_success();
+
+    // Fetch and deserialize the account
+    let account: my_program::accounts::MyAccount = ctx.get_account(&pda).unwrap();
+    assert_eq!(account.name, "test");
+}
+```
+
+<Info>
+  `declare_program!(my_program)` читает IDL из `idls/my_program.json` во время
+  компиляции (он ищет каталог `idls` в каталоге крейта и
+  в его родительских каталогах). `my_program::ID` — это адрес из IDL, совпадающий с
+  `declare_id!` вашей программы. `anchor_lang` также должен быть в области видимости там, где вы вызываете
+  макрос, поэтому добавьте `use anchor_lang::prelude::*;` выше.
+</Info>
+
+## Сравнение: «чистый» LiteSVM и anchor-litesvm
+
+### До («чистый» LiteSVM)
+
+```rust
+use litesvm::LiteSVM;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use solana_program::instruction::{AccountMeta, Instruction};
+use solana_message::Message;
+use solana_transaction::Transaction;
+
+let mut svm = LiteSVM::new();
+svm.add_program(program_id, program_bytes).unwrap();
+
+let payer = Keypair::new();
+svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+// Manually compute 8-byte discriminator
+let discriminator = {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"global:initialize");
+    let result = hasher.finalize();
+    result[..8].to_vec()
+};
+
+// Manually serialize args and build instruction
+let mut data = discriminator;
+data.extend_from_slice(&borsh::to_vec(&args).unwrap());
+
+let accounts = vec![
+    AccountMeta::new(user.pubkey(), true),
+    AccountMeta::new(user_pda, false),
+    AccountMeta::new_readonly(system_program::id(), false),
+];
+
+let ix = Instruction::new_with_bytes(program_id, &data, accounts);
+let tx = Transaction::new_signed_with_payer(
+    &[ix],
+    Some(&payer.pubkey()),
+    &[&payer],
+    svm.latest_blockhash(),
+);
+svm.send_transaction(tx).unwrap();
+
+// Manually deserialize with discriminator skip
+let account_data = svm.get_account(&pda).unwrap().data;
+let account: MyAccount = MyAccount::try_deserialize(
+    &mut &account_data[8..]
+).unwrap();
+```
+
+### После (anchor-litesvm)
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Signer, TestHelpers};
+
+anchor_lang::declare_program!(my_program);
+
+let mut ctx = AnchorLiteSVM::build_with_program(my_program::ID, program_bytes);
+let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+let ix = ctx.program()
+    .accounts(my_program::client::accounts::Initialize {
+        user: user.pubkey(),
+        user_account: user_pda,
+        system_program: anchor_lang::system_program::ID,
+    })
+    .args(my_program::client::args::Initialize { seed, name: "test".to_string() })
+    .instruction()
+    .unwrap();
+
+ctx.execute_instruction(ix, &[&user]).unwrap().assert_success();
+
+let account: my_program::accounts::MyAccount = ctx.get_account(&user_pda).unwrap();
+```
+
+## Ключевые компоненты
+
+### Билдер AnchorLiteSVM
+
+| Метод                          | Описание                    |
+| ------------------------------- | ------------------------------ |
+| `new()`                         | Создаёт новый экземпляр билдера |
+| `with_payer(keypair)`           | Задаёт пользовательский keypair плательщика    |
+| `deploy_program(id, bytes)`     | Добавляет программу для развёртывания       |
+| `build()`                       | Собирает AnchorContext       |
+| `build_with_program(id, bytes)` | Удобный метод для одной программы |
+| `build_with_programs(programs)` | Развёртывание нескольких программ       |
+
+### AnchorContext
+
+| Метод                               | Описание                                                       |
+| ------------------------------------ | ----------------------------------------------------------------- |
+| `svm`                                | Прямой доступ к базовому экземпляру `LiteSVM` (публичное поле) |
+| `program_id`                         | Идентификатор программы (публичное поле)                                     |
+| `program()`                          | Возвращает `Program` для построения инструкций                        |
+| `payer()`                            | Получить `Keypair` плательщика                                           |
+| `execute_instruction(ix, signers)`   | Выполнить одну инструкцию                                      |
+| `execute_instructions(ixs, signers)` | Выполнить несколько инструкций в одной транзакции                           |
+| `send_and_confirm_transaction(&tx)`  | Отправить «сырую» транзакцию                                            |
+| `get_account<T>(pubkey)`             | Получить и десериализовать аккаунт Anchor                           |
+| `get_account_unchecked<T>(pubkey)`   | Получить без проверки дискриминатора                                 |
+| `create_funded_account(lamports)`    | Создать и пополнить новый keypair                                     |
+| `airdrop(pubkey, lamports)`          | Выполнить эйрдроп SOL на адрес                                         |
+| `latest_blockhash()`                 | Получить текущий blockhash                                         |
+| `account_exists(pubkey)`             | Проверить, существует ли аккаунт                                        |
+| `deploy_program(id, bytes)`          | Развернуть дополнительную программу (через `ProgramTestExt`)               |
+
+### Program
+
+| Метод               | Описание                                            |
+| -------------------- | ------------------------------------------------------ |
+| `accounts(accounts)` | Задать аккаунты инструкции (любой тип `ToAccountMetas`)   |
+| `args(args)`         | Задать аргументы инструкции (любой тип `InstructionData`) |
+| `instruction()`      | Собрать итоговую `Instruction`                          |
+| `id()`               | Получить идентификатор программы                                     |
+
+### ctx.svm — TestHelpers и AssertionHelpers
+
+`ctx.svm` — это публичное поле `LiteSVM`, для которого через `litesvm-utils` доступны трейты `TestHelpers` и `AssertionHelpers`:
+
+| Метод                                                    | Описание               |
+| --------------------------------------------------------- | ------------------------- |
+| `ctx.svm.create_funded_account(lamports)`                 | Создать и пополнить keypair |
+| `ctx.svm.create_token_mint(authority, decimals)`          | Создать mint токена SPL  |
+| `ctx.svm.create_associated_token_account(mint, owner)`    | Создать ATA             |
+| `ctx.svm.mint_to(mint, token_account, authority, amount)` | Выпустить токены               |
+| `ctx.svm.get_pda(seeds, program_id)`                      | Вычислить адрес PDA      |
+| `ctx.svm.get_pda_with_bump(seeds, program_id)`            | Вычислить PDA вместе с bump seed |
+| `ctx.svm.assert_token_balance(token_account, expected)`   | Проверить баланс токенов      |
+| `ctx.svm.assert_account_closed(pubkey)`                   | Проверить, что аккаунт закрыт |
+| `ctx.svm.assert_sol_balance(pubkey, expected)`            | Проверить баланс SOL        |
+
+## Устранение неполадок
+
+### Распространённые ошибки
+
+| Ошибка                                                    | Причина                                       | Решение                                                                 |
+| -------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------ |
+| `Failed to add program: Instruction(InvalidAccountData)` | Программа была собрана как SBPF v3            | Соберите под SBPF v0, как описано в разделе [Установка](#installation)      |
+| `AccountNotFound`                                        | Аккаунт не существует                       | Убедитесь, что аккаунт создан до его получения                                |
+| `DiscriminatorMismatch`                                  | Неверный тип аккаунта                          | Убедитесь, что вы используете правильную структуру аккаунта                           |
+| `DeserializationError`                                   | Недопустимые данные аккаунта                        | Проверьте, что аккаунт был корректно инициализирован                                  |
+| Программы не добавлены                                        | Вызван `build()` без `deploy_program()` | Добавьте хотя бы одну программу перед сборкой                                 |
+| Отсутствуют клиентские типы                                     | Не вызван `declare_program!`               | Скопируйте IDL из `target/idl/` в `idls/`, затем вызовите `declare_program!` |

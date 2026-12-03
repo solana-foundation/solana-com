@@ -1,0 +1,209 @@
+---
+title: Emettere un token con accesso controllato
+sidebarTitle: "Panoramica"
+description:
+  Crea un mint Token-2022 i cui account partono congelati, controlla chi può detenerlo con una allowlist onchain ed esegui i controlli che un emittente gestisce ogni giorno.
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/design/choosing-controls
+related:
+  - /developers/docs/tokenization/tutorials/issuing/create-the-mint
+  - /developers/docs/tokens/extensions
+  - /developers/cookbook/tokens/create-mint-with-extensions
+"og:title": Issue a Gated Token-2022 Mint on Solana
+"twitter:title": Issue a Gated Token-2022 Mint on Solana
+---
+
+import Common from "/snippets/examples/paths/assets/gated-token/common.mdx";
+import Gate from "/snippets/examples/paths/assets/gated-token/gate.mdx";
+
+Questo tutorial costruisce un token in tre passaggi. Alla fine avrai un mint Token-2022
+i cui account partono congelati, i cui detentori sono filtrati da una allowlist onchain
+e i cui poteri di pausa, trasferimento forzato, burn e metadati risiedono su chiavi
+separate. Le scelte di progettazione alla base di quel mint sono illustrate in
+[come scegliere i controlli del token](/developers/docs/tokenization/design/choosing-controls).
+
+<Columns cols={2}>
+  <Card title="1. Crea il mint" href="/developers/docs/tokenization/tutorials/issuing/create-the-mint">
+    Un mint con metadati, pausa, un delegato permanente, burn con autorizzazione, una
+    allowlist onchain e account congelati per impostazione predefinita, con le autorità
+    operative su chiavi diverse.
+  </Card>
+  <Card title="2. Controlla i detentori" href="/developers/docs/tokenization/tutorials/issuing/gate-the-holders">
+    Inserisci un indirizzo nella allowlist, osserva lo scongelamento del suo account e
+    verifica che un indirizzo non presente nell'elenco non possa detenere il token.
+  </Card>
+  <Card title="3. Gestisci il token" href="/developers/docs/tokenization/tutorials/issuing/operate-the-token">
+    Congela un account, metti in pausa il token, forza un trasferimento, esegui il burn
+    con e senza il detentore e rimuovi un wallet.
+  </Card>
+</Columns>
+
+Ogni passaggio è un breve script che legge i file delle chiavi da `~/.config/solana` e
+gli indirizzi del mint dalle variabili d'ambiente, quindi li esegui uno dopo l'altro da
+un terminale. Ogni blocco di codice in queste pagine è testato. La maggior parte dei passaggi
+è mostrata in tutte e quattro le implementazioni; dove un passaggio è mostrato solo per alcune
+di esse, la pagina lo indica. L'output sotto di esso è ciò che lo script ha stampato su una rete
+di test locale ([Surfpool](/developers/docs/tools/surfpool)).
+
+## Prima di iniziare
+
+Ti serve la [Solana CLI](/developers/docs/quickstart) per i file delle chiavi
+e i trasferimenti, e Node.js 20.18 o successivo per le implementazioni TypeScript oppure
+una toolchain Rust per quella Rust.
+
+### 1. Crea il progetto
+
+<Tabs>
+  <Tab title="Mosaic SDK">
+    Gli script usano `await` di primo livello, quindi il progetto deve essere un progetto
+    ES module. L'SDK Mosaic e i client Token ACL che utilizza dichiarano `@solana/kit` 6 e
+    client Token-2022 meno recenti; gli `overrides` mantengono il progetto su una sola copia
+    di Kit 8 e del relativo `@solana/sysvars`, e forniscono al client Token ACL il client
+    Token-2022 compilato per Kit 8.
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/sysvars]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=^0.19.0'
+    npm install @solana/kit@8 @solana/mosaic-sdk@0.2.0
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Kit">
+    Gli script usano `await` di primo livello, quindi il progetto deve essere un progetto
+    ES module. I client Token ACL dichiarano `@solana/kit` 6 e un `@solana-program/token-2022`
+    meno recente; gli `overrides` mantengono il progetto su una sola copia di ciascuno.
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=$@solana-program/token-2022'
+    npm install @solana/kit@8 @solana-program/system@0.15 \
+      @solana-program/token-2022@0.19 @solana/token-acl-sdk @solana/token-acl-gate-sdk
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Web3.js v3">
+    Gli script usano `await` di primo livello, quindi il progetto deve essere un progetto
+    ES module. I client Token ACL dichiarano `@solana/kit` 6 e un `@solana-program/token-2022`
+    meno recente; gli `overrides` mantengono il progetto sulla copia di Kit usata da web3.js v3
+    e su una sola copia del client Token-2022.
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=$@solana-program/token-2022'
+    npm install @solana/web3.js @solana/kit@8 @solana-program/system@0.15 \
+      @solana-program/token-2022@0.19 @solana/token-acl-sdk @solana/token-acl-gate-sdk
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Rust">
+    I client Rust pubblicati per Token ACL e per il relativo gate program fissano
+    `spl-token-2022-interface` 2.x, che precede l'estensione Permissioned Burn usata da
+    questo mint, quindi il crate costruisce da sé quelle istruzioni
+    (`src/acl.rs`, più sotto).
+
+    ```bash Terminal
+    cargo new --lib gated-token && cd gated-token && mkdir src/bin
+    cargo add anyhow tokio --features tokio/full
+    cargo add solana-client@=4.2.2 solana-sdk@4 solana-commitment-config@3 \
+      solana-system-interface@3 solana-account-decoder-client-types@4 \
+      spl-token-2022-interface@3 spl-token-metadata-interface@1
+    ```
+
+    Ogni passaggio è un binario in `src/bin`, eseguito con
+    `cargo run --release --bin <step> -- <arguments>`.
+  </Tab>
+</Tabs>
+
+<Warning>
+L'SDK Mosaic e i client Token ACL sono pre-1.0 e una release minor può
+cambiarne le API. Questi tutorial sono testati con `@solana/mosaic-sdk`
+0.2.0, `@solana/token-acl-sdk` 0.4.0 e `@solana/token-acl-gate-sdk` 0.3.1.
+Mantieni queste versioni bloccate in qualsiasi progetto che ne dipenda e controlla i
+repository [Mosaic](https://github.com/solana-foundation/mosaic) e
+[Token ACL](https://github.com/solana-foundation/token-acl)
+prima di aggiornare.
+</Warning>
+
+### 2. Genera le chiavi dell'emittente
+
+Il fee payer, `tokenization-demo.json`, crea il mint e detiene la mint
+authority. Crea ora anche le quattro chiavi operative; la pagina successiva spiega
+cosa controlla ciascuna.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/tokenization-demo.json
+mkdir -p ~/.config/solana/demo-authorities
+for role in metadata pause delegate burn; do
+  solana-keygen new --no-bip39-passphrase --silent \
+    --outfile ~/.config/solana/demo-authorities/$role.json
+done
+```
+
+### 3. Scegli una rete
+
+Gli script leggono la rete da due variabili d'ambiente e usano devnet
+quando non sono impostate.
+
+- **Locale:** installa la
+  [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+  (1.6 o successiva) ed esegui `surfpool start`. Nel terminale da cui esegui gli script,
+  imposta le due variabili:
+
+  ```bash Terminal
+  export RPC_URL=http://127.0.0.1:8899 RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+  ```
+
+- **Devnet:** lasciale entrambe non impostate.
+
+Poi finanzia il fee payer.
+
+- **Locale:** esegui l'airdrop di SOL da Surfpool:
+
+  ```bash Terminal
+  solana airdrop 2 $(solana-keygen pubkey ~/.config/solana/tokenization-demo.json) \
+    --url $RPC_URL
+  ```
+
+- **Devnet:** l'RPC pubblico di devnet non serve più gli airdrop. Stampa l'indirizzo
+  del fee payer con
+  `solana-keygen pubkey ~/.config/solana/tokenization-demo.json` e richiedi SOL
+  di devnet per esso dal [Solana Faucet](https://faucet.solana.com/).
+
+### 4. Aggiungi gli helper condivisi
+
+Salvalo come `common.ts` (in Rust, `src/lib.rs`). Ogni script lo importa: crea
+la connessione, carica i file delle chiavi, legge `$MINT` e `$LIST` e invia le
+transazioni. Quando una transazione viene rifiutata, stampa l'errore del programma
+che ha fallito ed esce con un codice diverso da zero.
+
+<Common />
+
+Le implementazioni Kit, Web3.js v3 e Rust costruiscono da sé le istruzioni di Token ACL,
+quindi richiedono un file in più: salvalo come `gate.ts`
+(in Rust, `src/acl.rs`). I nuovi account del mint partono congelati, e
+`openThroughGate` (`open_through_gate` in Rust) restituisce le istruzioni che
+creano l'account di un detentore e lo scongelano tramite il gate. Lo scongelamento non richiede permessi: chiunque può inviarlo,
+e il gate program lo approva solo per un wallet presente nella allowlist. L'SDK Mosaic
+fa lo stesso all'interno dei suoi transaction builder.
+
+<Gate />
+
+<Note>
+Mosaic pubblica anche una CLI, `@solana/mosaic-cli`. Nella versione 0.2.0 (ottobre 2026)
+i suoi comandi di scrittura non inviano transazioni, quindi questi tutorial usano
+l'SDK.
+</Note>
+
+## Prossimi passi
+
+- [Crea il mint](/developers/docs/tokenization/tutorials/issuing/create-the-mint):
+  un mint Token-2022 con le autorità operative su chiavi separate

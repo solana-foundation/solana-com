@@ -1,0 +1,97 @@
+---
+title: Libérer les fonds
+description:
+  Libère des tokens de l'escrow vers le portefeuille d'un utilisateur après vérification d'une preuve d'exclusion SMT
+---
+
+Appelée par un opérateur provisionné pour libérer des tokens placés sous escrow vers le portefeuille
+Mainnet d'un utilisateur, sous réserve d'une preuve d'exclusion Sparse Merkle Tree valide pour le
+nonce de retrait.
+
+<Info>
+  Cette page documente la conception Sparse Merkle Tree au commit `c9e2240` de solana-private-channels,
+  la source du programme déployé sur devnet (voir
+  [Installation](/developers/docs/tools/private-channels/quickstart/installation)).
+  Depuis le commit `46a8e24` (2026-09-09), la branche `main` en amont utilise à la place un bitmap de
+  retraits onchain, et les clients générés à partir de `main` n'incluent ni
+  les paramètres SMT ni `ResetSmtRoot`.
+</Info>
+
+## Comptes
+
+| Compte                          | Modifiable | Signataire | Description                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | Payeur des frais                                                          |
+| `operator`                       |          | ✓      | Signataire opérateur                                                    |
+| `instance`                       | ✓        |        | PDA de l'instance escrow (racine mise à jour onchain)                        |
+| `operator_pda`                   |          |        | PDA de l'opérateur prouvant que le signataire est provisionné                     |
+| `mint`                           |          |        | Mint du token SPL                                                     |
+| `allowed_mint`                   |          |        | PDA AllowedMint - valide que le mint est autorisé sur cette instance |
+| `user_ata`                       | ✓        |        | associated token account du destinataire (destination)                 |
+| `instance_ata`                   | ✓        |        | associated token account de l'escrow (source)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | PDA d'autorité d'événements pour le CPI `EmitEvent`                            |
+| `private_channel_escrow_program` |          |        | Programme Escrow (auto-référence pour le CPI)                            |
+
+## Paramètres
+
+| Paramètre             | Type        | Description                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | Montant de tokens à libérer                                   |
+| `user`                | `Pubkey`    | Portefeuille destinataire sur Mainnet                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | Racine SMT mise à jour après l'inclusion du nonce de ce retrait      |
+| `transaction_nonce`   | `u64`       | Nonce unique identifiant la feuille de ce retrait dans le SMT      |
+| `sibling_proofs`      | `[u8; 512]` | 16 hachages frères (32 octets chacun) pour la preuve d'exclusion SMT |
+
+## Valeur de retour
+
+Retourne un `TransactionBuilder` pouvant être utilisé pour construire et envoyer la
+transaction.
+
+## Exemple
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## Remarques importantes
+
+- L'appelant doit être un opérateur provisionné : `operator_pda` doit exister (créé par
+  `AddOperator`) ; un PDA invalide déclenche `InvalidOperatorPda`
+- `sibling_proofs` fait exactement 512 octets (16 hachages de 32 octets, correspondant à la
+  hauteur de l'arbre SMT de 16). Le client généré type `siblingProofs` et
+  `newWithdrawalRoot` comme `number[]` ; convertissez donc un `Uint8Array` avec
+  `Array.from(...)`
+- `new_withdrawal_root` est la racine SMT mise à jour après l'inclusion du nonce de
+  ce retrait. Calculez-la offchain avant l'appel
+- `transaction_nonce` doit être valide pour `Instance.current_tree_index` ; un
+  nonce invalide déclenche `InvalidTransactionNonceForCurrentTreeIndex`
+- Le programme exécute d'abord `verify_smt_exclusion_proof`, qui prouve que le nonce
+  n'existe PAS encore dans la racine actuelle, puis exécute séparément
+  `verify_smt_inclusion_proof`, qui prouve que le nonce existe bien dans le
+  `new_withdrawal_root` fourni par l'appelant. L'échec de l'une ou l'autre vérification déclenche
+  `InvalidSmtProof`
+- Ce n'est qu'une fois les deux vérifications réussies que `Instance.withdrawal_transactions_root` est mis à jour
+  de manière atomique ; le nonce ne peut pas être réutilisé
+- Émet un événement via le CPI `EmitEvent`

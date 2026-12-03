@@ -1,0 +1,196 @@
+---
+title: 概要
+description: Private Channelsプロトコルのアーキテクチャとデータフロー
+---
+
+<Warning>
+  OtterSecがPrivate Channelsを監査し（2026年9月2日付のレポート3件、コミット `977327b` および `d2a25b3`）、Cantinaが再レビューを行いました（2026年10月19日、コミット `641a5f1b`）。レポートはリポジトリの[`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits)フォルダにあります。本ドキュメントはdevnetプログラムのソースであるコミット `c9e2240` を対象としており、監査指摘事項に対する多くの修正はそれ以降に反映されています。実際の資金で使用する前に、デプロイする正確なコミットと構成のレビューを受けてください。
+</Warning>
+
+<Info>
+  **インスタンスをデプロイしますか？** [オペレーターガイド](/developers/docs/tools/private-channels/operators)へ進んでください。**既存のインスタンスと連携しますか？** [クイックスタート](/developers/docs/tools/private-channels/quickstart/installation)へ進んでください。このページは、どちらの読者にも向けたアーキテクチャリファレンスです。
+</Info>
+
+## アーキテクチャ
+
+Private Channelsは4つのコンポーネントで構成されています。2つのオンチェーンSolanaプログラム（EscrowとWithdraw）と、2つのオフチェーンサービス（GatewayとAuth Service）です。これらが一体となってステートチャネルプロトコルを形成し、資金はMainnet上に置かれたまま、送金はオフチェーンで決済されます。
+
+### Escrowプログラム
+
+Escrowプログラムは、預け入れられたSPLトークンを保持するオンチェーンのSolanaプログラムです。システムのトラストアンカーであり、オペレーターが有効なSparse Merkle Treeの排除証明を提示して資金を解放するまで、すべての資金は最終的にエスクローに置かれます。
+
+- プログラムID: `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- このIDは `declare_id!()` を通じてプログラムバイナリにコンパイルされます。オフチェーンサービスは、環境変数からではなく、生成されたクライアントクレートからコンパイル時に同じIDを読み込みます。
+- `Instance`、`AllowedMint`、`Operator` PDAを管理します
+- Instructions: `CreateInstance`, `AllowMint`, `BlockMint`, `AddOperator`, `RemoveOperator`, `SetNewAdmin`, `Deposit`, `ReleaseFunds`, `ResetSmtRoot`
+
+### Withdrawプログラム
+
+Withdrawプログラムは、Solana Mainnetではなく、プライベートチャネルネットワーク上で動作します。ユーザーは `WithdrawFunds` を呼び出して、チャネル側のトークン残高をバーンします。このバーンによって資金が自動的に解放されることはなく、出金が保留中であることをオペレーターに知らせるシグナルとなります。その後、オペレーターが有効なSMT証明を添えてEscrowプログラムの `ReleaseFunds` を呼び出し、決済を完了します。
+
+- プログラムID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- このIDはプログラムバイナリにコンパイルされます。オフチェーンサービスは、環境変数からではなく、生成されたクライアントクレートからコンパイル時に同じIDを読み込みます。
+
+### Gateway
+
+Gatewayは、Solana JSON-RPC互換のプロキシで、クライアントのリクエストをチャネルネットワークの書き込みノード（トランザクション送信用）と読み取りノード（クエリ用）にルーティングします。環境変数 `GATEWAY_PORT`、`GATEWAY_WRITE_URL`、`GATEWAY_READ_URL` で設定します。
+
+ヘルスエンドポイント（認証不要）:
+
+- `GET /health` - ライブネスチェック。`200 {"status":"ok"}` を返します
+- `GET /ready` - 詳細なレディネスチェック。書き込みノードと読み取りノードをプローブし、`200 {"status":"ready"}` または `503 {"status":"degraded"}` を返します
+
+#### RPCメソッドのルーティングとアクセス
+
+Gatewayは `sendTransaction` を書き込みノードに、それ以外のすべてのメソッドを読み取りノードにルーティングします。64 KBを超えるリクエストはHTTP 413で拒否されます。認証が有効な場合、メソッドへのアクセスはJWTのロールによって制御されます。メソッドの一覧表については、**[認証とロール](/developers/docs/tools/private-channels/concepts/auth)** を参照してください。
+
+### Auth Service
+
+Auth Serviceは、Gatewayのアクセス制御用にHS256のJWT（有効期限24時間）を発行する任意のコンポーネントです。環境変数 `JWT_SECRET` が設定されている場合に有効になります。設定されていない場合、Gatewayはすべての接続を受け付けます。
+
+JWTクレーム: `sub`（ユーザーUUID）、`role`（`"user"` または `"operator"`）、`iss`（`"private-channel-auth"`）、`aud`（`"private-channel-gateway"`）、`exp`（Unixタイムスタンプ）。`iss` と `aud` はGatewayのJWT設定で検証され、アプリケーションのクレーム構造体にはデシリアライズされません。アプリケーション層のコードで利用できるのは `sub`、`role`、`exp` のみです。
+
+ロール:
+
+- `user` - アクセスは本人が検証済みのウォレットに限定されます。`getBlock`、`getTransaction`、`simulateTransaction` は呼び出せません
+- `operator` - すべての所有権チェックをバイパスし、すべてのRPCメソッドにアクセスできます。データベースでプロビジョニングする必要があります（セルフサービスによる昇格は不可）
+
+### Streamer
+
+Streamerは、チャネルの状態更新を接続中のクライアントにリアルタイムでプッシュするWebSocketサーバーで、RPCをポーリングする必要がなくなります。状態の変更はPostgreSQLをポーリングして検出します。これは基本のDocker Composeスタックに含まれるもので、本ガイドでデプロイするdevnetスタックには含まれません。[設定リファレンス](/developers/docs/tools/private-channels/operators/configuration#service-port-reference)を参照してください。
+
+- ポート: `8902`。`STREAMER_PORT` で変更できます
+- 接続: `ws://localhost:8902`
+- ヘルスエンドポイント: `GET /health` - 内部のポーリングループが30秒を超えて停止した場合、`503` を返します
+
+<Warning>
+  WebSocketのイベントスキーマはまだ公式にドキュメント化されていません。正式なドキュメントが提供されるまでは、実装の詳細について[`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs)を参照してください。
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## トランザクションパイプライン
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+Gatewayに送信されたトランザクションは、状態がコミットされるまでに5段階のパイプラインを通過します:
+
+1. **Dedup** - パイプラインに入る前に重複トランザクションをフィルタリングします
+2. **SigVerify** - 署名者の公開鍵に対してトランザクション署名を検証します
+3. **Sequencer** - 有効なトランザクションを決定論的に順序付けし、正規の履歴を確立します
+4. **Executor** - チャネルのアカウント層（BOB Cache + AccountsDB）に対してトランザクションを実行し、オフチェーンで残高を更新します
+5. **Settler** - 蓄積されたトランザクション結果をPostgreSQLにコミットし、Redisキャッシュを更新します。次のブロックサイクル用に新しいブロックハッシュも生成します。Mainnetでの決済（`ReleaseFunds` の呼び出し）は、`operator-private-channel` サービスが別途処理します
+
+## 主な特長
+
+### プライバシー
+
+チャネル参加者間の送金はSolana Mainnetには記録されません。オンチェーンに表示されるのは、入金（チャネルへの参加）と最終的な出金（チャネルからの退出）のみです。チャネルの運用中、取引相手の身元や送金額は外部の観察者には見えません。
+
+### パフォーマンス
+
+オフチェーンパイプラインにより、Solanaのブロックタイムがクリティカルパスから外れます。送金は、Solanaのブロックが確定した時点ではなく、シーケンサーが処理した時点で確定します。これにより、アプリ層の送金で1秒未満のファイナリティと、SolanaネイティブのTPSを超えるスループットが実現します。
+
+### 決済
+
+すべての出金は、オンチェーンのSparse Merkle Tree証明で保護されています。SMTルートはEscrowプログラムの `Instance.withdrawal_transactions_root` に保存されます。`ReleaseFunds` が呼び出されると、プログラムはまず、現在のオンチェーンルートに対して未使用ノンスの排除証明を検証し、次に、呼び出し元が指定した新しいルートに対して、そのノンスの別の包含証明を検証します。両方のチェックに合格した後にのみ新しいルートを保存するため、オペレーターキーが漏洩しても二重支払いは不可能です。
+
+## セキュリティモデル
+
+**管理者キー** - インスタンスの作成（`CreateInstance`）とオペレーターのプロビジョニング（`AddOperator` / `RemoveOperator`）を制御します。管理者キーが漏洩すると、任意のオペレーターをプロビジョニングできてしまいます。`SetNewAdmin` は管理者権限を1ステップで元に戻せない形で移譲するため、管理者キーは適切に保護してください。
+
+**オペレーターキー** - `ReleaseFunds` と `ResetSmtRoot` を呼び出せます。現在のオンチェーンルートに対する有効なSMT排除証明がなければ、資金を解放できません。オンチェーンの `verify_smt_exclusion_proof` チェックは、不正な出金に対する最後の砦であり、オペレーターキーが漏洩しただけではエスクローを空にすることはできません。
+
+**SMTルート** - `Instance.withdrawal_transactions_root` にオンチェーンで保存されます。`ReleaseFunds` の呼び出しごとにアトミックに更新されます。各証明は未使用のノンスを参照する必要があるため、オペレーターキーが漏洩しても、同じチャネル残高の二重支払いは不可能です。
+
+**ツリーローテーション** - `Instance.current_tree_index` はツリー世代を追跡します。`ResetSmtRoot` が呼び出されるとツリーインデックスがインクリメントされ、前のツリー世代のすべてのノンスが無効になるため、新しい決済サイクルをクリーンな状態で開始できます。
+
+## 運用上のキーセキュリティ
+
+<Warning>
+  オフチェーンサービスは独自の署名者の用語体系を持っており、上記のセキュリティモデルで説明したオンチェーンの管理者／オペレーター権限とは無関係です。`ADMIN_PRIVATE_KEY` はすべてのオペレーターサービスで必須で、トランザクション手数料の支払いに使用されます。別の任意設定である `OPERATOR_PRIVATE_KEY` は、`ReleaseFunds` と `ResetSmtRoot` のオンチェーンOperator署名を提供し、未設定の場合は `ADMIN_PRIVATE_KEY` の値にフォールバックします。プロトコルレベルのインスタンス管理者キー（`CreateInstance` / `AddOperator` / `SetNewAdmin` に使用）を、どちらの変数にも設定したり、実行時に公開したりしないでください。このキーはコールドかつオフラインで保管してください。
+</Warning>
+
+`ReleaseFunds` と `ResetSmtRoot` には、2つのオンチェーン署名が必要です。手数料支払者（`ADMIN_PRIVATE_KEY` から）と、Operator PDAの権限者（`OPERATOR_PRIVATE_KEY` から。未設定の場合は `ADMIN_PRIVATE_KEY`）です。このデプロイガイドのdevnetウォークスルーでは、生成したオペレーターkeypairを `ADMIN_PRIVATE_KEY` に設定し、`OPERATOR_PRIVATE_KEY` は未設定のままにするため、同じkeypairが両方の署名者ロールを担います。`ADMIN_PRIVATE_KEY` に入るキーは、どちらであってもホットウォレットの秘密鍵と同じ管理を行ってください:
+
+- gitignoreされた `.env` ファイルにのみ保存し、`.env.devnet` やコミットされる設定ファイルには決して保存しないでください
+- 本番環境では、プレーンテキストの環境変数ではなく、シークレットマネージャー（AWS Secrets Manager、HashiCorp Vault）の利用を検討してください
+- プロトコルレベルのインスタンス管理者keypair（`AddOperator` / `SetNewAdmin` の呼び出しに使用）はコールドで保管してください。必要になるのはインスタンスのセットアップとオペレーターのプロビジョニング時のみで、ランタイムでは不要です
+
+`SetNewAdmin` は管理者権限を**1回のトランザクションで元に戻せない形**で移譲します。現在の管理者は、新しい管理者の協力なしには復旧できません。対象アドレスを確認せずに呼び出さないでください。
+
+## 次のステップ
+
+<Columns cols={2}>
+  <Card
+    title="クイックスタート"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    環境をセットアップし、TypeScriptクライアントを生成します。
+  </Card>
+  <Card title="チャネル" href="/developers/docs/tools/private-channels/concepts/channels">
+    参加者とチャネルのライフサイクルを理解します。
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    出金証明がオンチェーンでどのように検証されるかを理解します。
+  </Card>
+  <Card
+    title="Instructions"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    すべてのプログラムのinstructionsの完全なリファレンス。
+  </Card>
+</Columns>

@@ -1,0 +1,245 @@
+---
+title: Die Legs finanzieren
+sidebarTitle: "Die Legs finanzieren"
+description:
+  Prüfe die gespeicherten Bedingungen eines DvP-Trades und finanziere dann ein Leg mit einem einfachen TransferChecked an die Escrow-Konten.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/create-a-trade
+related:
+  - /developers/docs/defi/dvp-program/settle-the-trade
+  - /developers/docs/defi/dvp-program/unwind-a-trade
+"og:title": Fund a DvP Trade on Solana
+"twitter:title": Fund a DvP Trade on Solana
+---
+
+Die Finanzierung ist ein einfacher `TransferChecked` in das Escrow des Legs, sodass jede Wallet
+oder jedes Custody-System, das einen Token-Transfer senden kann, ein Leg finanzieren kann. Nur das Lesen
+des Trade-Eintrags vor der Finanzierung erfordert den DvP-Client. Das Programm prüft die
+Escrow-Salden erst bei der Abwicklung; nichts prüft den Transfer beim Eingang,
+daher liest jede Partei den Trade-Eintrag vor dem Transfer.
+
+Diese Seite setzt [Trade erstellen](/developers/docs/defi/dvp-program/create-a-trade) fort; Client und Signer
+bleiben erhalten.
+
+## Die Bedingungen prüfen
+
+Das Anlegen eines Eintrags ist erlaubnisfrei, und die Escrow-Adressen werden allein aus dem
+Eintrag und dem Mint abgeleitet, nie aus den Bedingungen. Ein Transfer in ein Escrow kann
+daher gegen Bedingungen landen, denen du nie zugestimmt hast, einschließlich Abwicklungsziele,
+die die Erlöse deiner Gegenpartei an eine dritte Adresse umleiten.
+Lies vor der Finanzierung die `SwapDvp`-Konten und prüfe sie anhand des vereinbarten
+Trades.
+
+`verifySwapDvp` in TypeScript und `verify::decode_swap_dvp_account` in Rust
+bestätigen, dass die `SwapDvp`-Konten dem DvP-Programm gehören, genau 458 Bytes groß sind und
+an der Adresse liegen, die sich aus ihren eigenen Feldern ableitet (`fetchSwapDvpChecked` führt nur
+die ersten beiden Prüfungen durch). Die einfachen Reader `fetchSwapDvp` und `decodeSwapDvp`
+prüfen nichts davon. Die Prüfungen von Parteien, Beträgen, Zeiten und Zielen
+führt der Aufrufer anhand des vereinbarten Trades selbst durch.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { unwrapOption } from "@solana/kit";
+    import { verifySwapDvp } from "./dvp";
+
+    const trade = await verifySwapDvp(client.rpc, swapDvp);
+    const t = trade.data;
+
+    const expectedAmountA = 1_000_000_000n;
+    const expectedAmountB = 998_500_000n;
+    const expectedEarliestSettlement: bigint | null = null; // as agreed
+    const expectedExpiry = agreedExpiry; // as agreed, unix seconds
+
+    if (
+      t.userA !== userA ||
+      t.userB !== userB ||
+      t.mintA !== mintA ||
+      t.mintB !== mintB ||
+      t.settlementAuthority !== settlementAuthority ||
+      t.tokenProgramA !== tokenProgramA ||
+      t.tokenProgramB !== tokenProgramB ||
+      t.amountA !== expectedAmountA ||
+      t.amountB !== expectedAmountB ||
+      unwrapOption(t.earliestSettlementTimestamp) !== expectedEarliestSettlement ||
+      t.expiryTimestamp !== expectedExpiry ||
+      t.userASettlementDestination !== userA ||
+      t.userBSettlementDestination !== userB
+    ) {
+      throw new Error("Stored terms do not match the agreed trade; do not fund");
+    }
+
+    if (t.expiryTimestamp <= BigInt(Math.floor(Date.now() / 1000)) + 60n) {
+      throw new Error("Trade expires too soon to fund safely");
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::verify::decode_swap_dvp_account;
+    use solana_client::rpc_client::RpcClient;
+    use solana_commitment_config::CommitmentConfig;
+
+    // Read at confirmed: a record created moments ago is not visible at finalized yet.
+    let rpc = RpcClient::new_with_commitment(
+        "https://api.devnet.solana.com".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+    let account = rpc.get_account(&swap_dvp)?;
+    let trade = decode_swap_dvp_account(&swap_dvp, &account)?;
+
+    let expected_amount_a: u64 = 1_000_000_000;
+    let expected_amount_b: u64 = 998_500_000;
+    let expected_earliest_settlement: Option<i64> = None; // as agreed
+    let expected_expiry: i64 = agreed_expiry; // as agreed, unix seconds
+
+    if trade.user_a != user_a
+        || trade.user_b != user_b
+        || trade.mint_a != mint_a
+        || trade.mint_b != mint_b
+        || trade.settlement_authority != settlement_authority
+        || trade.token_program_a != token_program_a
+        || trade.token_program_b != token_program_b
+        || trade.amount_a != expected_amount_a
+        || trade.amount_b != expected_amount_b
+        || trade.earliest_settlement_timestamp != expected_earliest_settlement
+        || trade.expiry_timestamp != expected_expiry
+        || trade.user_a_settlement_destination != user_a
+        || trade.user_b_settlement_destination != user_b
+    {
+        return Err("stored terms do not match the agreed trade; do not fund".into());
+    }
+
+    let now_seconds: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    if trade.expiry_timestamp <= now_seconds + 60 {
+        return Err("trade expires too soon to fund safely".into());
+    }
+    ```
+
+  </Tab>
+</Tabs>
+
+Wenn du den Eintrag selbst erstellt hast, sind die erwarteten Werte die, die du bei
+[Trade erstellen](/developers/docs/defi/dvp-program/create-a-trade) gesendet hast, einschließlich
+`agreedExpiry` (`agreed_expiry` in Rust), und dieser Lesevorgang bestätigt, dass er wie gesendet
+angelegt wurde. Wurde der Eintrag von deiner Gegenpartei oder der Settlement Authority
+erstellt, setze jeden erwarteten Wert, einschließlich des Ablaufs in Unix-Sekunden, auf
+die Bedingungen, die ihr off-ledger vereinbart habt.
+
+## In das Escrow transferieren
+
+Finanziere das Leg exakt mit dem vereinbarten Betrag. Das Programm begrenzt die Abwicklung auf
+`amount_x` und gibt jeden Überschuss an die Partei des Legs zurück, sodass ein Überschuss nicht verloren geht,
+aber bei der Abwicklung einen zweiten Transfer erfordert und bei manchen Transfer Hooks
+fehlschlagen kann (siehe die Hinweise unten).
+
+Verwende `TransferChecked`, nicht ein ungeprüftes `Transfer`. Token-2022-Mints mit
+Erweiterungen, die vom mint account abhängen, wie Pausable, lehnen einen Transfer ab,
+bei dem dieser nicht mitgegeben wird, und ein Mint mit einem Transfer Hook benötigt, dass die Konten des Hooks
+aufgelöst und genauso angehängt werden wie bei jedem anderen Transfer dieses
+Tokens.
+
+<Tabs>
+  <Tab title="TypeScript">
+    Die Partei des Asset-Legs, die als `userASigner` signiert, finanziert Escrow A:
+
+    ```ts
+    import {
+      findAssociatedTokenPda,
+      getTransferCheckedInstruction,
+    } from "@solana-program/token-2022";
+
+    const [userAAtaA] = await findAssociatedTokenPda({
+      mint: mintA,
+      owner: userA,
+      tokenProgram: tokenProgramA,
+    });
+    const [userBAtaB] = await findAssociatedTokenPda({
+      mint: mintB,
+      owner: userB,
+      tokenProgram: tokenProgramB,
+    });
+
+    const fundAssetLeg = getTransferCheckedInstruction({
+      source: userAAtaA,
+      mint: mintA,
+      destination: escrowA,
+      authority: userASigner,
+      amount: t.amountA,
+      decimals: 6,
+    }, { programAddress: tokenProgramA });
+
+    await client.sendTransaction([fundAssetLeg]);
+    ```
+
+    Die Partei des Cash-Legs macht dasselbe für Escrow B mit `userBAtaB`, `mintB`,
+    `userBSigner`, `t.amountB` und `{ programAddress: tokenProgramB }`.
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use spl_associated_token_account_client::address::get_associated_token_address_with_program_id;
+    use spl_token_2022_interface::instruction::transfer_checked;
+
+    let user_a_ata_a =
+        get_associated_token_address_with_program_id(&user_a, &mint_a, &token_program_a);
+
+    let fund_asset_leg = transfer_checked(
+        &token_program_a,
+        &user_a_ata_a,
+        &mint_a,
+        &escrow_a,
+        &user_a,
+        &[],
+        trade.amount_a,
+        6,
+    )?;
+    ```
+
+    Die Partei des Cash-Legs erstellt dieselbe Anweisung für Escrow B mit `mint_b`,
+    `user_b` und `trade.amount_b`.
+
+  </Tab>
+</Tabs>
+
+Ein Finanzierungstransfer, der bei [`processed`](/developers/docs/rpc#configuring-state-commitment) sichtbar ist,
+kann trotzdem verworfen werden, wenn sein Block übersprungen wird. Das Programm liest den Escrow-Saldo onchain bei der
+Abwicklung, daher schlägt ein Settle, das gegen einen nicht gelandeten Finanzierungstransfer gesendet wird,
+mit `LegNotFunded` fehl und nichts bewegt sich; die Kosten sind ein fehlgeschlagenes Settle und ein erneuter Versuch.
+Betrachte ein Leg erst dann als finanziert, wenn sein Transfer `finalized` ist.
+
+## Hinweise
+
+- **Wrapped-SOL-Legs.** Das Programm liest den Saldo eines nativen Escrows nach dessen
+  Synchronisierung, daher werden lamports, die per System-Transfer an ein Wrapped-SOL-Escrow
+  gesendet werden, mitgezählt. Sende niemals SOL an ein Escrow für einen anderen Mint: Das Programm kann es nicht
+  zurückgeben, und es geht an die Person, die diese Konten schließt.
+- **Gesperrte Mints.** Bei einem Mint mit Default Account State frozen wird das Escrow
+  eingefroren erstellt, und der Transfer schlägt fehl, bis der Emittent es freigibt oder zulässt. Die
+  [Übersicht](/developers/docs/defi/dvp-program#mint-configuration-constraints) beschreibt
+  das Zusammenspiel mit Token ACL.
+- **Transfer Hooks.** Finanziere Escrows mit Hook exakt mit dem vereinbarten Betrag. Erzwingt
+  ein Überschuss bei der Abwicklung eine Rückerstattung, verwendet diese die Hook-Konten des Legs
+  mit einem anderen Ziel und Betrag, was manche Hooks ablehnen. Die
+  Behebung: Reclaim, mit dem exakten Betrag erneut finanzieren und erneut abwickeln.
+- **Finanzierung nach Ablauf.** Nichts verhindert einen Transfer nach `expiry_timestamp`. Er
+  landet, eine Abwicklung ist nicht mehr möglich, und die Partei des Legs holt ihn mit
+  Reclaim zurück, solange der Trade offen ist, oder mit Recover, nachdem er geschlossen wurde. Siehe
+  [Trade rückabwickeln](/developers/docs/defi/dvp-program/unwind-a-trade).
+- **Wer zuerst finanziert.** Das Programm legt keine Reihenfolge der beiden Legs fest. Die Reihenfolge
+  ist Sache der Parteien; jede Seite kann ihr eigenes Leg jederzeit
+  vor der Abwicklung zurückfordern, es sei denn, eine Mint Authority (Freeze, Pause oder Transfer Hook)
+  blockiert das Escrow.
+
+## Nächste Schritte
+
+- [Den Trade abwickeln](/developers/docs/defi/dvp-program/settle-the-trade): Die Settlement Authority
+  tauscht beide Legs in einer Transaktion
+- [Einen Trade rückabwickeln](/developers/docs/defi/dvp-program/unwind-a-trade): Ein finanziertes
+  Leg wiederherstellen, wenn der Trade nicht abgewickelt wird

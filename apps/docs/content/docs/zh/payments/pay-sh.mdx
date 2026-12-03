@@ -1,0 +1,243 @@
+---
+title: Pay.sh
+description:
+  通过 Pay.sh 命令行网关,为 API 接收按使用量付费和订阅付款。
+type: guide
+related:
+  - /developers/docs/payments/accept-payments
+  - /developers/docs/payments/subscriptions/overview
+anchorAliases:
+  1-install-pay: install-pay
+  2-start-an-x402-sandbox-api: let-an-agent-pay-x402
+  3-launch-the-agent-with-pay: let-an-agent-pay-x402
+  4-make-one-x402-request: let-an-agent-pay-x402
+---
+
+[Pay.sh](https://pay.sh/) 是面向 HTTP API 的命令行支付层。Pay 网关会返回 HTTP `402 Payment Required` 质询,验证客户端的支付证明,然后提供或代理所请求的端点。它同时支持按使用量付费的端点和定期订阅方案。
+
+<Info>
+  请先使用 `--sandbox` 开始。它会使用一个临时的、已充值的本地账户,因此示例不会花费真实资金,也无需设置主网钱包。
+</Info>
+
+## 安装 Pay
+
+在 macOS 上,使用 Homebrew 安装预构建的二进制文件:
+
+```shell
+brew install pay
+pay --version
+```
+
+在 Linux 和 Windows 上,请从[最新的 `pay` 发布版本](https://github.com/solana-foundation/pay/releases/latest)下载适用于你所在平台的压缩包,解压后将 `pay` 二进制文件放入 `PATH`:
+
+```shell
+pay --version
+```
+
+本页中的命令需要 `pay` 0.29.0 或更高版本。npm 包(`npm install --global @solana/pay`)也会安装 `pay` 二进制文件,但截至 2026 年 10 月,它下载的是 `pay` 0.26.0,该版本不包含 `pay gate demo` 或 `pay gate scaffold`。不过,它仍可通过 `npx` 用作客户端,例如访问你在[为 API 设置网关](#gate-an-api)中运行的网关:
+
+```shell
+npx @solana/pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+有关平台详情、更新和源码安装,请参阅 [Pay 安装指南](https://pay.sh/docs/get-started/install)。
+
+## 试用演示网关
+
+在沙盒模式下启动内置的网关演示:
+
+```shell
+pay --sandbox gate demo --bind 127.0.0.1:1402
+```
+
+该命令会打印出可从另一个终端调用的本地端点。请使用 `pay curl` 作为客户端,这样它可以处理 `402` 质询,并携带支付证明重试请求。
+
+## 为 API 设置网关
+
+付费墙规范用于定义路由、允许访问的端点、定价、币种和运营方设置。可使用以下命令生成脚手架:
+
+```shell
+pay gate scaffold paywall.yml
+```
+
+这个最简沙盒示例会返回固定响应,并对每次请求收取一美分:
+
+```yaml paywall.yml
+name: usage-api
+subdomain: usage-api
+title: "Usage API"
+description: "Metered usage reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC", "USDT"]
+  network: localnet
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "api/v1/reports/usage"
+    resource: "reports"
+    description: "Usage report"
+    metering:
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.01
+```
+
+运行网关:
+
+```shell
+pay --sandbox gate api paywall.yml --bind 127.0.0.1:1402
+```
+
+然后在另一个终端中对比未支付和已支付的请求:
+
+```shell
+curl -i http://127.0.0.1:1402/api/v1/reports/usage
+pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+普通请求应收到 `402` 响应。Pay 客户端会处理该质询,并在沙盒支付成功后返回网关响应。对于真实的 API,请将 `routing.type` 改为 `proxy`,配置上游 URL,并将上游凭证保存在环境变量中。
+
+完整的 schema 和生产环境路由选项,请参阅[编写付费墙规范](https://pay.sh/docs/accept-payments/provider-spec)。
+
+## 让智能体付款 (x402)
+
+Pay 也可以作为 AI 智能体的客户端。在此示例中,一个仅支持 x402 的沙盒 API 每次请求收取十分之一美分,Claude Code 通过 Pay 的本地工具进行支付。API、付款方钱包和结算均使用 Solana 沙盒,因此无需账户或真实资金。你需要已安装 Pay 和 Claude Code。
+
+创建 `x402-demo.yaml`。`metering` 下的 `schemes: [x402-exact]` 会使其成为仅支持 x402 的端点:
+
+```yaml x402-demo.yaml
+name: x402-demo
+subdomain: x402-demo
+title: "x402 Demo"
+description: "Minimal x402 V2 sandbox endpoint."
+category: devtools
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: "localnet"
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "report"
+    description: "Return a sandbox report."
+    metering:
+      schemes: [x402-exact]
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.001
+```
+
+启动 API 并保持运行。沙盒模式会自动创建临时的运营方账户和付款方账户并为其充值:
+
+```shell
+pay --sandbox gate api x402-demo.yaml --bind 127.0.0.1:1402
+```
+
+在另一个终端中,以沙盒模式启动 Claude Code:
+
+```shell
+pay --sandbox claude
+```
+
+Pay 会将其本地 MCP 工具附加到智能体会话中。智能体不会获得私钥。请将以下提示词粘贴到智能体中:
+
+```text
+Use Pay to make exactly one sandbox x402 API request to
+http://127.0.0.1:1402/report.
+
+Before paying, show me the amount and ask for approval. Then return the API
+result and payment receipt. Do not make any other paid requests.
+```
+
+该请求会完整经历一次 x402 V2 支付流程:
+
+1. API 返回 `402 Payment Required`,并附带 `PAYMENT-REQUIRED` 质询。
+2. Pay 验证 x402 要求并显示支付条款。
+3. 批准后,沙盒钱包进行签名,Pay 携带 `PAYMENT-SIGNATURE` 重试请求。
+4. API 返回结果,并附带 `PAYMENT-RESPONSE` 收据。
+
+不会有真实资金流动。拒绝批准将停止该请求。若要自行构建 x402 V2 客户端和资源服务器,请继续阅读 [Solana 上的 x402](/developers/docs/payments/agentic-payments/x402)。若想在无需安装任何内容的情况下查看相同流程,请逐步查看[调用付费 API](/developers/docs/payments/paywall-api/try-it)。若要为其他服务器结算 x402 支付,请[成为 x402 facilitator](/developers/docs/tools/x402-facilitator)。
+
+## 添加订阅
+
+当访问权限需要按固定周期续订时,请使用 `subscription` 块代替 `metering`。此端点会创建一个为期 30 天、价格为 9.99 USDC 的方案。
+
+订阅端点还需要在 `operator` 下设置 `challenge_binding_secret`。请使用 `openssl rand -hex 32` 生成一个,粘贴进去,并在多次重启之间保持该值不变:更改它会使所有未结束的订阅会话失效。请勿将其提交到源代码管理中。
+
+```yaml monthly.yml
+name: subscriptions-api
+subdomain: subscriptions-api
+title: "Subscriptions API"
+description: "Subscription-gated reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: localnet
+  fee_payer: true
+  challenge_binding_secret: "<OUTPUT_OF_openssl_rand_hex_32>"
+endpoints:
+  - method: GET
+    path: "api/v1/pro/feed"
+    resource: "pro-feed"
+    description: "Subscriber feed"
+    subscription:
+      period: "30d"
+      price_usd: 9.99
+      currency: USDC
+```
+
+启动网关。首次启动时,Pay 会提示你发布订阅方案;沙盒模式会负责账户充值。
+
+```shell
+pay --sandbox gate api monthly.yml --bind 127.0.0.1:1402
+```
+
+在另一个终端中调用该端点两次:
+
+```shell
+# First call activates the subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+
+# Calls during the paid period reuse the active subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+```
+
+查看与当前活跃 Pay 账户关联的订阅:
+
+```shell
+pay subscriptions list
+pay subscriptions list --network mainnet
+pay subscriptions list --json
+```
+
+有关每周和每年周期、多个层级、到期上限、收入路由以及取消命令,请参阅[订阅示例](https://pay.sh/docs/building-with-pay/subscriptions/examples)。
+
+## 为生产环境做准备
+
+沙盒和生产环境使用不同的账户和网络。在接收真实付款之前:
+
+1. 阅读[提供方部署指南](https://pay.sh/docs/accept-payments)。
+2. 明确配置主网的运营方、收款方、签名方和手续费支付方。
+3. 对真实的上游服务使用 `routing.type: proxy`,并且只允许你打算公开的端点。
+4. 不要将签名材料和上游 API 凭证放在 YAML 文件和源代码管理中。
+5. 在发布端点之前,测试质询处理、结算、重试和失败响应。
+
+运行 `pay --help` 以及相关子命令的 `--help` 输出,以了解你所安装版本支持的确切标志。

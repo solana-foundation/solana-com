@@ -1,0 +1,215 @@
+---
+title: 版本化交易
+sidebarTitle: "版本化交易"
+description:
+  Solana 上的 legacy、v0 和 v1 交易格式，包括地址查找表（ALT）、版本检测、v1 交易配置以及资源限制。
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **摘要**
+
+  Solana 有三种交易格式：legacy、v0 和 v1。**v0** 引入地址查找表（Address Lookup Tables，ALT），可通过 1 字节索引引用账户。**v1** 将大小上限提高到 4,096 字节，把资源限制移入消息本身，并移除了 ALT。
+</Info>
+
+Solana 支持三种交易格式：**legacy**、**v0** 和 **v1**。下文将从相同的三个方面介绍每种格式：其字节在网络传输中的布局方式、如何引用账户，以及资源限制的来源。
+
+<Warning>
+  **v1 激活状态**
+
+  [v1 格式](https://solana.com/upgrades/larger-transaction-sizes)已在 mainnet、devnet 和 testnet 上激活。读取交易属于破坏性变更：未主动启用支持的客户端在遇到 v1 交易时会失败。现有应用应查阅[v1 升级准备](#preparing-for-v1)。
+</Warning>
+
+## 格式对比
+
+| 限制项                 | legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| 交易大小上限  | 1,232 字节                | 1,232 字节                | **4,096 字节**                                                                    |
+| 账户地址     | 约 32 个，受大小限制            | 64 个，通过查找表      | **64 个，内联**（启用 [SIMD-0596](https://solana.com/upgrades/v1-account-limit) 后为 96 个） |
+| 地址查找表 | 不支持              | 支持                  | **不支持**                                                                  |
+| 资源限制       | ComputeBudget 指令 | ComputeBudget 指令 | **消息配置**                                                                 |
+
+跳转至：[Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Legacy 格式
+
+这是最初的格式，目前仍是大多数工具的默认格式。它完全没有版本前缀：交易的第一个字节是签名数组的 compact-u16 数量，消息的第一个字节是 `num_required_signatures`，其最高位始终未置位。
+
+### Legacy 传输布局
+
+| 字段              | 大小                          | 说明                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | 签名数量                             |
+| `signatures`       | `num_signatures` x 64 字节   | Ed25519 签名                               |
+| `header`           | 3 字节                       | MessageHeader — 第一个字节的版本位未置位 |
+| `num_account_keys` | compact-u16                   | 账户密钥数量                           |
+| `account_keys`     | `num_account_keys` x 32 字节 | 公钥，全部内联                          |
+| `recent_blockhash` | 32 字节                      | 有效期标识                               |
+| `num_instructions` | compact-u16                   | 指令数量                           |
+| `instructions`     | 可变                      | 每条指令连续序列化         |
+
+每个可变长度数组都以 compact-u16 长度作为前缀：值为 0–127 时占 1 字节，更大的值占 2–3 字节。有关每条指令的布局和大小计算示例，请参阅[交易二进制格式](/developers/docs/core/transactions/transaction-structure#transaction-binary-format)。
+
+### Legacy 中的账户
+
+每个账户都以完整的 32 字节公钥形式写入 `account_keys`，指令通过该数组中的 1 字节索引来引用它们。交易中没有明确列出的账户无法被引用，因此在用尽 1,232 字节之前，legacy 交易大约只能容纳 32 个账户。
+
+### Legacy 中的资源限制
+
+计算单元限制、已加载账户数据大小限制、堆大小和优先费用，都需要在交易中包含 [ComputeBudget 程序指令](/developers/docs/core/fees/compute-budget)来请求。每条这样的指令会占用一个指令名额，并消耗 150 个计算单元。省略它们是安全的：运行时会回退到默认值，即每条指令 200,000 CU（上限 1.4M）、64 MiB 的数据大小限制、32 KiB 的堆，以及为零的优先费用。
+
+## V0 格式
+
+v0 是在 legacy 消息的基础上增加两项内容：一个 `0x80` 版本前缀字节，以及附加在指令之后的 `address_table_lookups` 数组。除此之外的所有内容与 legacy 在字节层面完全一致。
+
+### V0 传输布局
+
+| 字段                   | 大小                          | 说明                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | 签名数量                            |
+| `signatures`            | `num_signatures` x 64 字节   | Ed25519 签名                              |
+| `0x80`                  | 1 字节                        | 版本前缀字节 — 消息的第一个字节 |
+| `header`                | 3 字节                       | MessageHeader（与 legacy 相同）                  |
+| `num_account_keys`      | compact-u16                   | 静态账户密钥数量                   |
+| `static_account_keys`   | `num_account_keys` x 32 字节 | 在交易中直接出现的密钥   |
+| `recent_blockhash`      | 32 字节                      | 有效期标识                              |
+| `num_instructions`      | compact-u16                   | 指令数量                          |
+| `instructions`          | 可变                      | 格式与 legacy 相同                           |
+| `address_table_lookups` | compact-u16 + 可变        | ALT 引用（见下文）                      |
+
+每个地址表查找条目包含：
+
+| 字段              | 大小                     | 说明                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32 字节                 | ALT 账户的公钥                |
+| `writable_indexes` | compact-u16 + N x 1 字节 | 可写账户在 ALT 中的索引  |
+| `readonly_indexes` | compact-u16 + N x 1 字节 | 只读账户在 ALT 中的索引 |
+
+### 地址查找表
+
+ALT 是一种链上账户，最多可存储 256 个公钥。通过引用 ALT，交易可以使用 1 字节索引而非 32 字节公钥来包含额外账户，从而显著降低每个账户的开销。
+
+在运行时，执行开始之前，validator 会将所有 ALT 引用解析为完整的公钥。解析出的地址会追加到静态账户密钥之后，构成完整的账户密钥列表。通过 ALT 解析的账户与静态账户遵循相同的排序规则：可写查找项排在只读查找项之前。
+
+<Note>
+  地址查找表只影响账户在传输中的交易里如何被引用。在执行时，运行时会将所有索引解析为完整的账户地址。通过 ALT 解析的账户只能是可写或只读（非签名者）账户，不能作为签名者。
+</Note>
+
+### 创建并使用地址查找表
+
+此示例会创建一个查找表，添加一个地址，并使用该表编译并发送一笔 v0 交易。
+
+<VersionedTransactionAlt />
+
+只有非签名者账户才能从查找表中加载。手续费支付者和所有必需的签名者仍保留在消息的静态账户列表中。此外，地址不能在其被添加的同一个 slot 中被查找，因此该示例会等待下一个已确认的 slot，然后再编译 v0 消息。
+
+### V0 中的资源限制
+
+与 legacy 相同：使用 ComputeBudget 指令，省略时默认值也相同。
+
+## V1 格式
+
+v1 将大小上限提高到 4,096 字节，并围绕**交易配置**重新组织了消息结构：资源限制从 ComputeBudget 指令移入消息本身的固定位置字段。这样一来，网络只需一次固定偏移量的读取即可按优先费用对交易排序，而无需扫描并反序列化其指令列表。
+
+### V1 传输布局
+
+| 字段                  | 大小         | 说明                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1 字节       | 版本前缀字节 — 交易的第一个字节                            |
+| `header`               | 3 字节      | MessageHeader（与 legacy 相同）                                                     |
+| `config_mask`          | 4 字节      | `u32` 小端序位掩码，标示哪些配置值存在                           |
+| `recent_blockhash`     | 32 字节     | 有效期标识                                                                 |
+| `num_instructions`     | 1 字节       | 固定宽度计数，最大 64                                                          |
+| `num_addresses`        | 1 字节       | 固定宽度计数，最大 64（启用 SIMD-0596 后为 96）                                      |
+| `addresses`            | N x 32 字节 | 账户地址，全部内联 — 没有查找表引用                         |
+| `config_values`        | 0–20 字节   | 每个已置位的掩码位对应一个值，按位顺序排列（见下文）                               |
+| `instruction_headers`  | N x 4 字节  | 每条指令：`program_id_index`（u8）、`num_accounts`（u8）、`data_len`（u16 小端序） |
+| `instruction_payloads` | 可变     | 每条指令：账户索引，然后是 instruction data                            |
+| `signatures`           | N x 64 字节 | 位于末尾，没有长度前缀 — 数量由 header 得出               |
+
+编写解码器时，需要注意与 legacy 和 v0 的两处结构差异。其一，计数使用固定宽度的 `u8` 字段，而非 compact-u16；其二，指令被拆分为两段：先是所有固定大小的头部，然后是所有可变长度的载荷，而不是每条指令连续存放。
+
+### V1 中的账户：没有地址查找表
+
+v1 有意移除了对 ALT 的支持。64 个原始地址共 2,048 字节，而 [SIMD-0596](https://solana.com/upgrades/v1-account-limit) 之后允许的 96 个地址共 3,072 字节，两者都能轻松容纳在 4,096 字节的限制内，因此与 legacy 一样，每个地址都是内联的。如果你的应用依赖查找表，迁移到 v1 就意味着需要将这些地址内联。
+
+### V1 中的资源限制：交易配置
+
+配置由一个 `u32` 位掩码以及随后每个已置位字段对应的固定宽度值组成：
+
+| 位 | 字段                           | 宽度 | 备注                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | 优先费用                    | u64   | **lamports 总额** — 两个位需同时置位 |
+| 2      | 计算单元限制              | u32   |                                             |
+| 3      | 已加载账户数据大小限制 | u32   |                                             |
+| 4      | 请求的堆大小             | u32   |                                             |
+
+未知的位会被拒绝。由于消息已签名，无法识别的配置字段不能被悄悄丢弃。
+
+<Warning>
+  **优先费用是 lamports 总额，而不是单价**
+
+  在 legacy 和 v0 中，优先费用通过 `SetComputeUnitPrice` 设置，单位为**每计算单元的 micro-lamports**，再乘以计算单元限制。在 v1 中，它是以 lamports 计的**绝对总额** — 无需相乘，也没有舍入。请不要沿用按 CU 计算的算法。除此之外，总费用公式保持不变：`(signatures × lamports_per_signature) + priority_fee`。
+</Warning>
+
+#### ComputeBudget 指令在 v1 中是空操作
+
+v1 交易不会拒绝 ComputeBudget 指令 — 但在配置方面会**忽略**它们。它们仍会作为成功的空操作执行，消耗 150 个计算单元和 64 个指令名额中的一个，却对预算没有任何影响。构建 v1 交易时请移除它们；读取 v1 交易时也不要再扫描它们：这些值位于消息配置中。
+
+#### 必须显式设置配置字段
+
+对发送方而言最重要的行为变化是：与 legacy 和 v0 不同，v1 交易必须显式设置计算单元限制和已加载账户数据大小限制，否则交易将失败。
+
+| 未设置的字段               | legacy / v0                    | v1          | 省略时的现象                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| 计算单元限制        | 每条指令 200k，最大 1.4M | **0 CU**    | 因预算耗尽而立即失败                                |
+| 已加载账户数据大小 | 64 MiB                         | **0 字节** | 加载第一个账户时出现 `MaxLoadedAccountsDataSizeExceeded` |
+| 优先费用              | 0                              | 0           | —                                                               |
+| 堆大小                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+推荐的做法是：先将两项限制设为最大值进行一次模拟，然后将返回的 `unitsConsumed` 和 `loadedAccountsDataSize` 写回配置，并将数据大小向上取整到下一个 32 KiB 页，以留出余量（区块成本模型按 32 KiB 页计费，因此在下一个页边界之内留出的余量不产生额外费用）。
+
+### 构建 v1 交易
+
+v1 消息的组装流程与 legacy 或 v0 相同。区别在于 `setTransactionMessageConfig`：资源限制是消息自身的属性，因此指令列表中只包含程序指令。
+
+<V1TransactionsBuild />
+
+Kit 还为每个配置字段提供了单独的设置函数 — `setTransactionMessagePriorityFeeLamports`、`setTransactionMessageComputeUnitLimit`、`setTransactionMessageLoadedAccountsDataSizeLimit` 和 `setTransactionMessageHeapSize` — 可用于逐项设置。
+
+### 通过模拟确定限制大小
+
+与其猜测这两项必填限制，不如实际测量。模拟运行时会将两项限制都提升到运行时允许的最大值，因此不会因被测量的资源不足而失败。返回的数值是一次模拟运行的精确开销，所以在依赖它之前请先增加一定余量。
+
+<V1TransactionsEstimate />
+
+## 为 v1 做准备
+
+v1 改变的不仅是发送交易，还包括**读取**交易。任何调用 `getTransaction` 或 `getBlock` 却未主动启用支持的客户端，在遇到 v1 交易时都会失败：
+
+- 向 [`getTransaction`](/developers/docs/rpc/http/gettransaction) 和 [`getBlock`](/developers/docs/rpc/http/getblock) 传入 `maxSupportedTransactionVersion: 1` — 即 JSON **整数** `1`，而不是字符串 `"1"`。传入 `0` 与省略该参数一样，在遇到 v1 交易时会失败，因此在 v0 推出期间更新过的代码库仍需要修改该值。
+- `getTransaction` 在遇到 v1 交易时会以错误 `-32015` 失败，而且只要有一笔 v1 交易，整个 `getBlock` 响应就会以同样的错误失败 — 不会返回部分结果。
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe) 会发出 `block: null` 并停止推进，因此如果消费方将其视为空区块，就会从第一个 v1 slot 起悄然落后。
+- `getSignaturesForAddress` 从不检查交易主体，因此 v1 签名可以正常列出。
+- 对于 v1 交易，已启用支持的响应会在消息中包含 `transactionConfig` 对象（legacy 和 v0 则完全没有该对象）。通过扫描 ComputeBudget 指令来推算优先费用或计算限制的数据管道，会对每一笔 v1 交易悄然报告为**零**。
+- 在客户端解码交易时，以及对超过 1,232 字节的交易调用 `sendTransaction`/`simulateTransaction` 时，请使用 `encoding: 'base64'` — base58 编码仍受限于旧的大小上限。
+- 客户端库的支持需要较新的版本：`@solana/kit` 8.0+、Agave 4.2.x 代的 Rust crate，或 web3.js v3。web3.js v1 自 1.99.0 起可以读取 v1，但无法构建或发送它。
+
+### 读取 v1 交易
+
+启用支持需要传入 JSON 整数 `1`。解码返回的字节即可得到版本和配置，资源限制就保存在配置中 — 而扫描指令列表中的 ComputeBudget 指令将一无所获。
+
+<V1TransactionsRead />
+
+完整的迁移指南 — 包括客户端库支持、流式传输（Geyser/gRPC）版本检测以及模拟行为 — 请参阅[交易格式 v1 升级页面](https://solana.com/upgrades/larger-transaction-sizes)。可运行的 TypeScript、Rust、Python 和 Go 示例位于 [solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1)。

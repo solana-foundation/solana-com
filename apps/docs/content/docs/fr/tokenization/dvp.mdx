@@ -1,0 +1,1222 @@
+---
+date: 2025-11-25T00:00:00Z
+difficulty: advanced
+title: "Livraison contre paiement (DvP) par délégation"
+sidebarTitle: "Livraison contre paiement (DvP) par délégation"
+description: "Réglez de façon atomique du papier commercial et d'autres titres contre des USDC (livraison contre paiement) avec les extensions Token-2022, sans écrire de programme."
+tags:
+  - token extensions
+  - token 2022
+  - ts
+  - web3js
+keywords:
+  - livraison contre paiement
+  - dvp
+  - papier commercial
+  - titres financiers
+  - token extensions
+  - règlement atomique
+  - obligations
+  - conformité
+anchorAliases:
+  next-steps: related
+---
+
+<a className="sol-yt" href="https://youtu.be/dRCiYa1rkrY" data-video="dRCiYa1rkrY" aria-label="Delivery vs Payment (DvP) using delegation"><img src="https://i.ytimg.com/vi/dRCiYa1rkrY/hqdefault.jpg" alt="" noZoom /><span className="sol-yt-play" /></a>
+
+La livraison contre paiement (DvP, Delivery vs Payment) est une méthode de règlement-livraison de titres qui garantit que le
+transfert des titres a lieu simultanément avec le transfert du paiement. Les deux
+volets de la transaction s'exécutent de manière atomique : soit les deux aboutissent, soit aucun
+n'aboutit.
+
+## Le problème
+
+Lorsque vous achetez des obligations (comme du papier commercial), deux opérations doivent
+traditionnellement avoir lieu :
+
+1. Vous envoyez l'argent → Vendeur
+2. Le vendeur envoie les obligations → Vous
+
+Si ces opérations se déroulent séparément, il y a un risque : et si vous payez sans jamais recevoir les
+obligations ? Ou l'inverse ?
+
+## La solution
+
+(DvP) « Livraison contre paiement » signifie que les deux transferts ont lieu exactement au même
+moment, ou qu'aucun n'a lieu. C'est comme un échange où chaque partie donne et reçoit
+simultanément.
+
+```
+┌─────────────────────────────────────────────────────┐
+│              ONE ATOMIC TRANSACTION                 │
+├─────────────────────────────────────────────────────┤
+│                                                     │
+│   Investor ──── $95,000 USDC ────→ Issuer           │
+│                                                     │
+│   Issuer ─────── 100 Bonds ──────→ Investor         │
+│                                                     │
+│   ✅ Both happen together, or neither happens       │
+│                                                     │
+└─────────────────────────────────────────────────────┘
+```
+
+Ce guide montre comment mettre en œuvre un flux DvP complet sur Solana en utilisant
+les extensions Token-2022 pour l'émission d'obligations conformes et l'USDC standard pour
+le règlement, sans écrire de programmes Rust personnalisés.
+
+<Info>
+
+**Programme DvP**
+
+Le [programme DvP](/developers/docs/defi/dvp-program) règle le même échange via un séquestre
+détenu par le programme, au lieu de la délégation. Chaque partie finance son volet par un
+transfert de jetons classique, et l'autorité de règlement ne peut pas détourner les fonds.
+Ce modèle par délégation n'a aucune dépendance à un programme et fonctionne avec des mints qui
+portent Scaled UI Amount, que le programme rejette.
+
+</Info>
+
+<Info>
+
+**Implémentation de référence à visée pédagogique**
+
+Vous pouvez utiliser le [code source](https://github.com/Woody4618/dvp) de cette
+implémentation pour essayer le DvP en local.
+
+Ce guide fournit une implémentation de référence à des fins d'exploration et d'apprentissage
+uniquement. **N'utilisez PAS ce code tel quel en production** sans :
+
+- Audits de sécurité approfondis
+- Systèmes de gestion des clés adaptés
+- Revue de conformité réglementaire
+- Conseil juridique
+- Tests et modifications poussés
+
+</Info>
+
+## Pourquoi Solana pour le DvP ?
+
+Comparaison entre le règlement sur Solana et le règlement-livraison traditionnel de titres :
+
+| Aspect           | Traditionnel (T+2)     | Solana                      |
+| ---------------- | --------------------- | --------------------------- |
+| Logique de règlement | Chambres de compensation        | Regroupement atomique de transactions |
+| Délai de règlement  | 2 jours                | Une seule transaction             |
+| Coût de transaction | Frais par opération  | &lt;\$0.01                  |
+| Risque de règlement  | Séquentiel, sur les deux volets | Aucun entre les deux volets   |
+| Finalité         | Fin de journée            | Moins d'une seconde (voir ci-dessous)  |
+
+Le regroupement atomique de transactions sur Solana supprime la nécessité de régler les deux volets
+l'un après l'autre, de sorte qu'aucune partie n'est exposée à la défaillance de l'autre
+dans sa livraison. Il ne supprime pas le risque de contrepartie en général : le risque de crédit de l'émetteur,
+l'émetteur de l'instrument de trésorerie et toute autorité déléguée dans le flux
+demeurent. Le modèle d'agent de règlement ci-dessous est lui-même un intermédiaire.
+
+Une transaction atteint l'état `finalized` environ 150 millisecondes après la production de son bloc.
+Consultez [règlement et finalité](/developers/docs/defi/finality) pour
+comprendre ce que signifie chaque niveau d'engagement.
+
+## Vue d'ensemble de l'architecture
+
+Le système DvP se compose des éléments essentiels suivants :
+
+1. **Jeton obligataire (papier commercial)** : Token-2022 avec token extensions
+2. **Monnaie de règlement** : USDC standard (jeton SPL existant)
+3. **Agent de règlement** : orchestre les échanges atomiques via une autorité déléguée
+4. **Système de liste blanche** : contrôle quelles adresses peuvent détenir des obligations
+
+### Principes de conception clés
+
+- **Aucun programme personnalisé** : utilise uniquement les extensions Token-2022 et l'USDC standard
+- **Règlement atomique** : une seule transaction garantit que les deux transferts réussissent ou
+  échouent ensemble
+- **État gelé par défaut** : les obligations exigent une inscription explicite sur liste blanche pour la
+  conformité réglementaire
+- **Autorité déléguée** : l'agent de règlement coordonne sans prendre en garde les actifs
+- **Communication via l'état du réseau** : aucune connectivité API point à point requise
+
+```
+┌─────────────────────────────────────────────────────┐
+│                   DvP Settlement Flow               │
+├─────────────────────────────────────────────────────┤
+│                                                     │
+│  1. Bond Creation (Token-2022 + Extensions)         │
+│     └─> Default State: FROZEN                       │
+│     └─> Freeze Authority: Settlement Agent/Issuer   │
+│     └─> Token metadata: Bond information            │
+│                                                     │
+│  2. Whitelist Participants                          │
+│     └─> Whitelist issuer, mint bonds                │
+│     └─> Whitelist investor for trading              │
+│                                                     │
+│  3. Delegate Authority to settlement agent          │
+│     ├─> Issuer delegates bonds                      │
+│     └─> Investor delegates USDC                     │
+│                                                     │
+│  4. Atomic Settlement                               │
+│     ├─> Transfer bonds: Issuer → Investor           │
+│     └─> Transfer USDC: Investor → Issuer            │
+│         (Both or neither - atomic)                  │
+│                                                     │
+└─────────────────────────────────────────────────────┘
+```
+
+Une partie de confiance qui orchestre l'échange. Chaque partie délègue son autorité à
+l'agent de règlement, qui exécute ensuite l'échange atomique.
+
+```
+┌─────────┐     delegates      ┌──────────────────┐     delegates     ┌──────────┐
+│ Issuer  │ ─────────────────→ │ Settlement Agent │ ←──────────────── │ Investor │
+└─────────┘    (bonds)         │    (trusted)     │      (USDC)       └──────────┘
+                               │                  │
+                               │  executes atomic │
+                               │   transaction    │
+                               └──────────────────┘
+```
+
+## Jeton obligataire avec les extensions Token-2022
+
+Token-2022 fournit des extensions qui permettent une émission de titres conforme
+sans programmes personnalisés :
+
+### Extensions essentielles pour les obligations
+
+1. **Extension Default Account State** : gèle tous les nouveaux token accounts par
+   défaut, ce qui exige une inscription explicite sur liste blanche
+2. **Extension Metadata** : stocke les détails de l'obligation onchain (ISIN, date d'échéance,
+   taux du coupon, etc.)
+3. **Permanent Delegate** (facultatif) : permet une récupération ou un rappel autorisé si
+   la réglementation l'exige
+
+### Configuration des autorités
+
+- **Mint Authority** : l'émetteur (contrôle la création de l'offre)
+- **Freeze Authority** : l'agent de règlement (gère la liste blanche)
+- **Update Authority** : l'agent de règlement (peut mettre à jour les métadonnées)
+
+<Info>
+
+L'état gelé par défaut est essentiel pour la conformité réglementaire. Il garantit que
+seules les adresses explicitement inscrites sur liste blanche peuvent recevoir et détenir les titres,
+ce qui répond aux exigences KYC/AML.
+
+</Info>
+
+## Implémentation DvP complète
+
+Le code ci-dessous utilise l'ancienne version 1.x de `@solana/web3.js` avec `@solana/spl-token`.
+
+<LegacyWeb3jsNotice />
+
+### Configuration du projet
+
+L'implémentation est un petit projet TypeScript composé de deux fichiers. Installez les
+dépendances en épinglant `@solana/web3.js` en version 1.x (une installation standard récupère la 3.x, que
+ce code n'utilise pas), puis démarrez un
+[Surfpool](/developers/docs/tools/surfpool/toolchain/getting-started) local forké
+depuis le mainnet dans un second terminal, car l'exemple d'utilisation lit le mint USDC
+du mainnet :
+
+```bash
+npm install @solana/web3.js@1 @solana/spl-token @solana/spl-token-metadata
+npm install --save-dev tsx typescript @types/node
+
+# In a second terminal
+surfpool start --network mainnet
+```
+
+Une fois les deux fichiers créés, exécutez l'exemple avec `npx tsx dvp-example.ts`.
+
+### Configuration du moteur DvP
+
+Commencez par créer la classe du moteur DvP principal qui gère toutes les opérations. Enregistrez-la sous
+`dvp-engine.ts` :
+
+```typescript
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  Transaction,
+  SystemProgram,
+  sendAndConfirmTransaction,
+  LAMPORTS_PER_SOL
+} from "@solana/web3.js";
+import {
+  approve,
+  thawAccount,
+  freezeAccount,
+  getAccount,
+  getAssociatedTokenAddress,
+  getOrCreateAssociatedTokenAccount,
+  createTransferCheckedInstruction,
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+  ExtensionType,
+  getMintLen,
+  createInitializeMintInstruction,
+  createInitializeDefaultAccountStateInstruction,
+  createInitializeMetadataPointerInstruction,
+  AccountState,
+  LENGTH_SIZE,
+  TYPE_SIZE
+} from "@solana/spl-token";
+import {
+  pack,
+  createInitializeInstruction,
+  createUpdateFieldInstruction,
+  type TokenMetadata
+} from "@solana/spl-token-metadata";
+
+interface BondTokenConfig {
+  name: string;
+  symbol: string;
+  decimals: number;
+  maturityDate: Date;
+  couponRate: number;
+  isin?: string;
+  description?: string;
+}
+
+interface DvPParams {
+  bondMint: PublicKey;
+  usdcMint: PublicKey;
+  bondAmount: number;
+  usdcAmount: number;
+  issuer: PublicKey;
+  investor: PublicKey;
+}
+
+interface DvPResult {
+  signature: string;
+  bondAmount: number;
+  usdcAmount: number;
+  timestamp: Date;
+  bondsSent: boolean;
+  usdcReceived: boolean;
+}
+
+/**
+ * DvP Engine - Reference Implementation
+ *
+ * This implementation demonstrates Delivery vs Payment (DvP) on Solana using:
+ * - Token-2022 with Default Account State extension for bonds
+ * - Standard USDC for settlement
+ * - Atomic transactions for settlement
+ * - Delegated authority pattern for settlement agent
+ *
+ * ⚠️ IMPORTANT: This is a reference implementation for educational purposes.
+ * Do NOT use in production without proper audits and security reviews.
+ */
+export class DvPEngine {
+  private connection: Connection;
+  private settlementAgent: Keypair;
+
+  constructor(connection: Connection, settlementAgent: Keypair) {
+    this.connection = connection;
+    this.settlementAgent = settlementAgent;
+  }
+
+  /**
+   * Creates a bond token using Token-2022 with Default Account State and Metadata extensions
+   * Bonds are frozen by default and require whitelisting
+   * Metadata is stored onchain using the TokenMetadata extension
+   */
+  async createBondToken(
+    issuer: Keypair,
+    config: BondTokenConfig
+  ): Promise<PublicKey> {
+    console.log("\n🏗️  Creating bond token with Token-2022 + Metadata...");
+    console.log(`   Name: ${config.name}`);
+    console.log(`   Symbol: ${config.symbol}`);
+    console.log(`   Coupon Rate: ${config.couponRate}%`);
+    console.log(
+      `   Maturity: ${config.maturityDate.toISOString().split("T")[0]}`
+    );
+
+    // Generate new keypair for the mint
+    const mintKeypair = Keypair.generate();
+
+    // Create the metadata object to get EXACT size
+    const metadata: TokenMetadata = {
+      mint: mintKeypair.publicKey,
+      name: config.name,
+      symbol: config.symbol,
+      uri: config.description || "",
+      additionalMetadata: [
+        ["couponRate", config.couponRate.toString()],
+        ["maturityDate", config.maturityDate.toISOString()],
+        ["isin", config.isin || ""]
+      ]
+    };
+
+    // Size of metadata using pack() - this gives us the EXACT size
+    const metadataLen = pack(metadata).length;
+
+    // Size of MetadataExtension: 2 bytes for type, 2 bytes for length
+    const metadataExtension = TYPE_SIZE + LENGTH_SIZE;
+
+    // Calculate space for mint with extensions (without metadata)
+    const extensions = [
+      ExtensionType.DefaultAccountState,
+      ExtensionType.MetadataPointer
+    ];
+    const spaceWithoutMetadataExtension = getMintLen(extensions);
+
+    // Reserve headroom so metadata fields can grow later (for example
+    // couponRate "4.5" -> "4.75") without the mint falling below rent exemption
+    const METADATA_HEADROOM = 100;
+
+    // Calculate rent for FULL space (mint + metadata + TLV overhead + headroom)
+    const lamports = await this.connection.getMinimumBalanceForRentExemption(
+      spaceWithoutMetadataExtension +
+        metadataLen +
+        metadataExtension +
+        METADATA_HEADROOM
+    );
+
+    // Build transaction following the official docs pattern
+    const transaction = new Transaction().add(
+      // 1. Create account with just base space, but rent for full space
+      SystemProgram.createAccount({
+        fromPubkey: issuer.publicKey,
+        newAccountPubkey: mintKeypair.publicKey,
+        space: spaceWithoutMetadataExtension, // Just base space
+        lamports, // But rent for full space (metadata + TLV + headroom)
+        programId: TOKEN_2022_PROGRAM_ID
+      }),
+      // 2. Initialize metadata pointer (before mint!)
+      createInitializeMetadataPointerInstruction(
+        mintKeypair.publicKey,
+        issuer.publicKey, // authority
+        mintKeypair.publicKey, // metadata address (self)
+        TOKEN_2022_PROGRAM_ID
+      ),
+      // 3. Initialize default account state (frozen)
+      createInitializeDefaultAccountStateInstruction(
+        mintKeypair.publicKey,
+        AccountState.Frozen,
+        TOKEN_2022_PROGRAM_ID
+      ),
+      // 4. Initialize mint
+      createInitializeMintInstruction(
+        mintKeypair.publicKey,
+        config.decimals,
+        issuer.publicKey, // mint authority
+        this.settlementAgent.publicKey, // freeze authority
+        TOKEN_2022_PROGRAM_ID
+      ),
+      // 5. Initialize metadata
+      createInitializeInstruction({
+        programId: TOKEN_2022_PROGRAM_ID,
+        mint: mintKeypair.publicKey,
+        metadata: mintKeypair.publicKey,
+        name: config.name,
+        symbol: config.symbol,
+        uri: config.description || "",
+        mintAuthority: issuer.publicKey,
+        updateAuthority: this.settlementAgent.publicKey
+      })
+    );
+
+    // 6. Add custom metadata fields
+    for (const [field, value] of metadata.additionalMetadata) {
+      if (value) {
+        transaction.add(
+          createUpdateFieldInstruction({
+            programId: TOKEN_2022_PROGRAM_ID,
+            metadata: mintKeypair.publicKey,
+            updateAuthority: this.settlementAgent.publicKey,
+            field: field,
+            value: value
+          })
+        );
+      }
+    }
+
+    // Send transaction
+    await sendAndConfirmTransaction(
+      this.connection,
+      transaction,
+      [issuer, mintKeypair, this.settlementAgent],
+      { commitment: "confirmed" }
+    );
+
+    console.log(`✅ Bond token created: ${mintKeypair.publicKey.toBase58()}`);
+    console.log(`   Mint Authority: ${issuer.publicKey.toBase58()}`);
+    console.log(
+      `   Freeze Authority: ${this.settlementAgent.publicKey.toBase58()}`
+    );
+    console.log(
+      `   Update Authority: ${this.settlementAgent.publicKey.toBase58()}`
+    );
+    console.log(`   Default State: FROZEN (requires whitelisting)`);
+    console.log(`   ✨ Metadata: onchain`);
+
+    return mintKeypair.publicKey;
+  }
+
+  /**
+   * Whitelists a participant by creating their bond account and thawing it
+   */
+  async whitelist(
+    bondMint: PublicKey,
+    participant: PublicKey,
+    payer: Keypair
+  ): Promise<PublicKey> {
+    console.log(`\n🔓 Whitelisting participant: ${participant.toBase58()}`);
+
+    // Get or create token account (will be frozen by default if new)
+    const bondAccount = await getOrCreateAssociatedTokenAccount(
+      this.connection,
+      payer,
+      bondMint,
+      participant,
+      false,
+      "confirmed",
+      { commitment: "confirmed" },
+      TOKEN_2022_PROGRAM_ID
+    );
+
+    console.log(`   Account: ${bondAccount.address.toBase58()}`);
+
+    // Only thaw if the account is frozen
+    if (bondAccount.isFrozen) {
+      await thawAccount(
+        this.connection,
+        this.settlementAgent,
+        bondAccount.address,
+        bondMint,
+        this.settlementAgent,
+        [],
+        { commitment: "confirmed" },
+        TOKEN_2022_PROGRAM_ID
+      );
+      console.log(`✅ Participant whitelisted and account thawed`);
+    } else {
+      console.log(
+        `✅ Participant already whitelisted (account was not frozen)`
+      );
+    }
+
+    return bondAccount.address;
+  }
+
+  /**
+   * Removes an investor from whitelist by freezing their account
+   */
+  async removeFromWhitelist(
+    bondMint: PublicKey,
+    investorBondAccount: PublicKey
+  ): Promise<void> {
+    console.log(
+      `\n🔒 Removing from whitelist: ${investorBondAccount.toBase58()}`
+    );
+
+    await freezeAccount(
+      this.connection,
+      this.settlementAgent,
+      investorBondAccount,
+      bondMint,
+      this.settlementAgent,
+      [],
+      { commitment: "confirmed" },
+      TOKEN_2022_PROGRAM_ID
+    );
+
+    console.log(`✅ Account frozen and removed from whitelist`);
+  }
+
+  /**
+   * Delegates authority to settlement agent for a token account
+   */
+  async delegateAuthority(
+    owner: Keypair,
+    tokenAccount: PublicKey,
+    amount: number,
+    decimals: number,
+    programId: PublicKey
+  ): Promise<void> {
+    const amountWithDecimals = amount * Math.pow(10, decimals);
+
+    console.log(`\n🤝 Delegating authority...`);
+    console.log(`   Account: ${tokenAccount.toBase58()}`);
+    console.log(`   Amount: ${amount}`);
+    console.log(`   Delegate: ${this.settlementAgent.publicKey.toBase58()}`);
+
+    await approve(
+      this.connection,
+      owner,
+      tokenAccount,
+      this.settlementAgent.publicKey,
+      owner.publicKey,
+      amountWithDecimals,
+      [],
+      { commitment: "confirmed" },
+      programId
+    );
+
+    console.log(`✅ Authority delegated`);
+  }
+
+  /**
+   * Executes atomic DvP settlement
+   * Both bond and USDC transfers happen in a single transaction
+   */
+  async executeDvP(params: DvPParams): Promise<DvPResult> {
+    console.log(`\n⚡ Executing atomic DvP settlement...`);
+    console.log(`   Bonds: ${params.bondAmount}`);
+    console.log(`   USDC: ${params.usdcAmount}`);
+    console.log(`   Issuer: ${params.issuer.toBase58()}`);
+    console.log(`   Investor: ${params.investor.toBase58()}`);
+
+    // Get all associated token account addresses (deterministically)
+    const issuerBondAccount = await getAssociatedTokenAddress(
+      params.bondMint,
+      params.issuer,
+      false, // allowOwnerOffCurve
+      TOKEN_2022_PROGRAM_ID
+    );
+
+    const investorBondAccount = await getAssociatedTokenAddress(
+      params.bondMint,
+      params.investor,
+      false,
+      TOKEN_2022_PROGRAM_ID
+    );
+
+    const investorUSDCAccount = await getAssociatedTokenAddress(
+      params.usdcMint,
+      params.investor,
+      false,
+      TOKEN_PROGRAM_ID
+    );
+
+    const issuerUSDCAccount = await getAssociatedTokenAddress(
+      params.usdcMint,
+      params.issuer,
+      false,
+      TOKEN_PROGRAM_ID
+    );
+
+    // Build atomic transaction
+    const transaction = new Transaction();
+
+    // Add bond transfer instruction (Issuer → Investor)
+    transaction.add(
+      this.createTransferCheckedIx(
+        issuerBondAccount,
+        params.bondMint,
+        investorBondAccount,
+        params.bondAmount,
+        0, // bonds have 0 decimals
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    // Add USDC transfer instruction (Investor → Issuer)
+    transaction.add(
+      this.createTransferCheckedIx(
+        investorUSDCAccount,
+        params.usdcMint,
+        issuerUSDCAccount,
+        params.usdcAmount * 1e6, // USDC has 6 decimals
+        6,
+        TOKEN_PROGRAM_ID
+      )
+    );
+
+    // Send atomic transaction
+    console.log(`\n📡 Sending atomic transaction...`);
+    const signature = await sendAndConfirmTransaction(
+      this.connection,
+      transaction,
+      [this.settlementAgent],
+      { commitment: "confirmed" }
+    );
+
+    console.log(`✅ DvP SETTLED ATOMICALLY`);
+    console.log(`   Signature: ${signature}`);
+    console.log(`   Bonds transferred: ${params.bondAmount}`);
+    console.log(`   USDC transferred: ${params.usdcAmount}`);
+
+    return {
+      signature,
+      bondAmount: params.bondAmount,
+      usdcAmount: params.usdcAmount,
+      timestamp: new Date(),
+      bondsSent: true,
+      usdcReceived: true
+    };
+  }
+
+  /**
+   * Helper to create a transferChecked instruction using delegated authority
+   */
+  private createTransferCheckedIx(
+    source: PublicKey,
+    mint: PublicKey,
+    destination: PublicKey,
+    amount: number,
+    decimals: number,
+    programId: PublicKey
+  ) {
+    return createTransferCheckedInstruction(
+      source,
+      mint,
+      destination,
+      this.settlementAgent.publicKey, // Settlement agent acts via delegation
+      amount,
+      decimals,
+      [],
+      programId
+    );
+  }
+
+  /**
+   * Gets account information for inspection
+   */
+  async getAccountInfo(tokenAccount: PublicKey, programId: PublicKey) {
+    const account = await getAccount(
+      this.connection,
+      tokenAccount,
+      "confirmed",
+      programId
+    );
+
+    return {
+      address: tokenAccount,
+      mint: account.mint,
+      owner: account.owner,
+      amount: account.amount,
+      isFrozen: account.isFrozen
+    };
+  }
+
+  /**
+   * Airdrops SOL for testing on a local network such as Surfpool
+   */
+  async airdropSol(publicKey: PublicKey, amount: number): Promise<void> {
+    console.log(`\n💰 Airdropping ${amount} SOL to ${publicKey.toBase58()}`);
+    const signature = await this.connection.requestAirdrop(
+      publicKey,
+      amount * LAMPORTS_PER_SOL
+    );
+    await this.connection.confirmTransaction(signature, "confirmed");
+    console.log(`✅ Airdrop complete`);
+  }
+}
+```
+
+### Exemple d'utilisation complet
+
+Voici un exemple complet illustrant tout le flux DvP. Enregistrez-le sous
+`dvp-example.ts` à côté de `dvp-engine.ts` :
+
+```typescript
+import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import {
+  getAssociatedTokenAddress,
+  getOrCreateAssociatedTokenAccount,
+  mintTo,
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID
+} from "@solana/spl-token";
+import { DvPEngine } from "./dvp-engine";
+
+// Standard USDC mint address on mainnet. This example runs on a local Surfpool
+// forked from mainnet: `surfpool start --network mainnet`
+const USDC_MINT = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+const RPC_URL = "http://localhost:8899";
+
+async function runDvPExample() {
+  // 1. Initialize connection and keypairs
+  const connection = new Connection(RPC_URL, "confirmed");
+
+  const settlementAgent = Keypair.generate();
+  const issuer = Keypair.generate();
+  const investor = Keypair.generate();
+
+  console.log("🚀 Starting DvP Workflow\n");
+
+  // 2. Initialize DvP engine
+  const dvp = new DvPEngine(connection, settlementAgent);
+
+  // 3. Airdrop SOL for transaction fees (local Surfpool)
+  await dvp.airdropSol(settlementAgent.publicKey, 2);
+  await dvp.airdropSol(issuer.publicKey, 2);
+  await dvp.airdropSol(investor.publicKey, 2);
+
+  // 4. Create commercial paper (bond) token with metadata
+  const bondMint = await dvp.createBondToken(issuer, {
+    name: "ACME Commercial Paper Series A",
+    symbol: "ACME-CP-A",
+    decimals: 0, // Bonds are whole units
+    maturityDate: new Date("2026-12-31"),
+    couponRate: 4.5, // 4.5% annual coupon
+    isin: "US0000000001",
+    description: "https://acme.com/bonds/series-a"
+  });
+
+  // 5. Whitelist issuer and mint bonds
+  console.log("\n🏦 Whitelisting issuer for bond holding...");
+  const issuerBondAccount = await dvp.whitelist(
+    bondMint,
+    issuer.publicKey,
+    settlementAgent
+  );
+
+  console.log("\n💰 Minting 100 bonds to issuer...");
+  await mintTo(
+    connection,
+    issuer,
+    bondMint,
+    issuerBondAccount,
+    issuer,
+    100, // 100 bonds
+    [],
+    { commitment: "confirmed" },
+    TOKEN_2022_PROGRAM_ID
+  );
+
+  // 6. Whitelist investor (KYC/AML approved)
+  await dvp.whitelist(bondMint, investor.publicKey, settlementAgent);
+
+  // 7. Setup USDC for investor
+  console.log("\n💵 Setting up USDC for investor...");
+  const investorUSDCAccount = await getOrCreateAssociatedTokenAccount(
+    connection,
+    investor,
+    USDC_MINT,
+    investor.publicKey,
+    false,
+    "confirmed",
+    { commitment: "confirmed" },
+    TOKEN_PROGRAM_ID
+  );
+
+  // The issuer needs a USDC account to receive the payment
+  await getOrCreateAssociatedTokenAccount(
+    connection,
+    issuer,
+    USDC_MINT,
+    issuer.publicKey,
+    false,
+    "confirmed",
+    { commitment: "confirmed" },
+    TOKEN_PROGRAM_ID
+  );
+
+  // In production, the investor would acquire USDC from an exchange or market.
+  // On Surfpool, credit the investor with 95,000 USDC (6 decimals) using the
+  // surfnet_setTokenAccount cheatcode
+  await fetch(RPC_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "surfnet_setTokenAccount",
+      params: [
+        investor.publicKey.toBase58(),
+        USDC_MINT.toBase58(),
+        { amount: 95_000_000_000 },
+        TOKEN_PROGRAM_ID.toBase58()
+      ]
+    })
+  });
+
+  // 8. Delegate authority to settlement agent
+  console.log("\n🔐 Delegating authority to settlement agent...");
+
+  // Issuer delegates bonds
+  await dvp.delegateAuthority(
+    issuer,
+    issuerBondAccount,
+    100, // 100 bonds
+    0, // 0 decimals
+    TOKEN_2022_PROGRAM_ID
+  );
+
+  // Investor delegates USDC
+  await dvp.delegateAuthority(
+    investor,
+    investorUSDCAccount.address,
+    95000, // $95,000
+    6, // USDC decimals
+    TOKEN_PROGRAM_ID
+  );
+
+  // 9. Execute atomic DvP settlement
+  console.log("\n⚡ Executing atomic DvP settlement...");
+  console.log("   Terms: 100 bonds @ $950 each = $95,000\n");
+
+  const result = await dvp.executeDvP({
+    bondMint,
+    usdcMint: USDC_MINT,
+    bondAmount: 100,
+    usdcAmount: 95000,
+    issuer: issuer.publicKey,
+    investor: investor.publicKey
+  });
+
+  console.log("\n✨ Settlement complete!");
+  console.log(`   Transaction: ${result.signature}`);
+  console.log(`   Timestamp: ${result.timestamp.toISOString()}`);
+  console.log(
+    `   View on explorer: https://explorer.solana.com/tx/${result.signature}?cluster=custom&customUrl=${encodeURIComponent(RPC_URL)}`
+  );
+
+  // 10. Verify balances
+  console.log("\n🔍 Verifying final balances...");
+
+  const issuerBondInfo = await dvp.getAccountInfo(
+    issuerBondAccount,
+    TOKEN_2022_PROGRAM_ID
+  );
+  console.log(`   Issuer bonds: ${issuerBondInfo.amount}`);
+
+  const investorBondInfo = await dvp.getAccountInfo(
+    await getAssociatedTokenAddress(
+      bondMint,
+      investor.publicKey,
+      false,
+      TOKEN_2022_PROGRAM_ID
+    ),
+    TOKEN_2022_PROGRAM_ID
+  );
+  console.log(`   Investor bonds: ${investorBondInfo.amount}`);
+  console.log(`   Investor frozen: ${investorBondInfo.isFrozen}`);
+}
+
+// Run the example
+runDvPExample().catch(console.error);
+```
+
+## Fonctionnalités supplémentaires
+
+Le code de cette section étend le moteur DvP ci-dessus et utilise lui aussi l'ancienne version
+1.x de `@solana/web3.js` avec `@solana/spl-token`.
+
+<LegacyWeb3jsNotice />
+
+### Mise à jour des métadonnées
+
+L'agent de règlement (disposant de l'update authority) peut mettre à jour les champs de métadonnées.
+Mettre à jour un champ avec une valeur plus longue agrandit le mint account, et le mint doit rester
+exempté de rent. `createBondToken` ci-dessus finance 100 octets supplémentaires de rent à cet effet. Si
+vous prévoyez des mises à jour plus volumineuses, augmentez `METADATA_HEADROOM` ou transférez des
+lamports supplémentaires au mint avant la mise à jour.
+
+<Tabs>
+
+<Tab title="Helper Function">
+
+```typescript
+import { createUpdateFieldInstruction } from "@solana/spl-token-metadata";
+
+async function updateBondMetadata(
+  connection: Connection,
+  settlementAgent: Keypair,
+  bondMint: PublicKey,
+  field: string,
+  value: string
+): Promise<void> {
+  const transaction = new Transaction().add(
+    createUpdateFieldInstruction({
+      programId: TOKEN_2022_PROGRAM_ID,
+      metadata: bondMint,
+      updateAuthority: settlementAgent.publicKey,
+      field: field,
+      value: value
+    })
+  );
+
+  await sendAndConfirmTransaction(connection, transaction, [settlementAgent]);
+}
+```
+
+</Tab>
+
+<Tab title="Usage Example">
+
+```typescript
+// Update coupon rate after rate adjustment
+await updateBondMetadata(
+  connection,
+  settlementAgent,
+  bondMint,
+  "couponRate",
+  "4.75"
+);
+
+// Update maturity date
+await updateBondMetadata(
+  connection,
+  settlementAgent,
+  bondMint,
+  "maturityDate",
+  "2027-06-30T00:00:00.000Z"
+);
+```
+
+</Tab>
+
+</Tabs>
+
+### Retrait de la liste blanche
+
+Retirez à un investisseur la possibilité de détenir des obligations en gelant son compte à l'aide de la
+méthode intégrée `removeFromWhitelist` :
+
+```typescript
+await dvp.removeFromWhitelist(bondMint, investorBondAccount);
+```
+
+<Danger>
+
+**Gel ou destruction (burn)**
+
+Geler un compte empêche les transferts, mais conserve le compte et son solde.
+Pour un retrait complet, vous pouvez d'abord retransférer les obligations à l'émetteur,
+puis geler le compte.
+
+</Danger>
+
+### Règlement multipartite
+
+Pour des scénarios plus complexes impliquant plusieurs parties, vous pouvez regrouper plusieurs
+transferts dans une seule transaction atomique :
+
+<Tabs>
+
+<Tab title="Function Definition">
+
+```typescript
+import { sendAndConfirmTransaction } from "@solana/web3.js";
+import { createTransferCheckedInstruction } from "@solana/spl-token";
+
+interface TransferLeg {
+  from: PublicKey;
+  to: PublicKey;
+  mint: PublicKey;
+  amount: number;
+  decimals: number;
+  programId: PublicKey;
+}
+
+async function executeMultiPartyDvP(
+  connection: Connection,
+  settlementAgent: Keypair,
+  legs: TransferLeg[]
+): Promise<string> {
+  const transaction = new Transaction();
+
+  // Add all transfer legs to single transaction
+  for (const leg of legs) {
+    const fromAccount = await getAssociatedTokenAddress(
+      leg.mint,
+      leg.from,
+      false,
+      leg.programId
+    );
+
+    const toAccount = await getAssociatedTokenAddress(
+      leg.mint,
+      leg.to,
+      false,
+      leg.programId
+    );
+
+    // Add transfer instruction using delegated authority
+    transaction.add(
+      createTransferCheckedInstruction(
+        fromAccount,
+        leg.mint,
+        toAccount,
+        settlementAgent.publicKey, // Uses delegated authority
+        leg.amount * Math.pow(10, leg.decimals),
+        leg.decimals,
+        [],
+        leg.programId
+      )
+    );
+  }
+
+  // All legs settle atomically - either all succeed or all fail
+  const signature = await sendAndConfirmTransaction(
+    connection,
+    transaction,
+    [settlementAgent],
+    { commitment: "confirmed" }
+  );
+
+  console.log(`✅ Multi-party DvP settled: ${legs.length} legs`);
+  return signature;
+}
+```
+
+</Tab>
+
+<Tab title="Three-Way Swap Example">
+
+```typescript
+// Example: Three-way swap (Bond A → Bond B → Cash)
+// Party A sends Bond A to Party B
+// Party B sends Bond B to Party C
+// Party C sends USDC to Party A
+const signature = await executeMultiPartyDvP(connection, settlementAgent, [
+  {
+    from: partyA.publicKey,
+    to: partyB.publicKey,
+    mint: bondAMint,
+    amount: 100,
+    decimals: 0,
+    programId: TOKEN_2022_PROGRAM_ID
+  },
+  {
+    from: partyB.publicKey,
+    to: partyC.publicKey,
+    mint: bondBMint,
+    amount: 50,
+    decimals: 0,
+    programId: TOKEN_2022_PROGRAM_ID
+  },
+  {
+    from: partyC.publicKey,
+    to: partyA.publicKey,
+    mint: USDC_MINT,
+    amount: 75000,
+    decimals: 6,
+    programId: TOKEN_PROGRAM_ID
+  }
+]);
+```
+
+</Tab>
+
+</Tabs>
+
+<Info>
+
+**Limites de taille des transactions**
+
+Les transactions Solana ont une limite de taille (~1232 octets). Chaque instruction de transfert
+ajoute ~200 octets. Pour des règlements multipartites très volumineux, envisagez d'utiliser les
+[Address Lookup Tables](/developers/cookbook/transactions/lookup-tables) pour
+compresser les adresses de comptes et faire tenir davantage de transferts par transaction.
+
+Le
+[format de transaction v1](/developers/docs/core/transactions/versioned-transactions#v1-format)
+porte la limite à 4096 octets mais supprime la prise en charge des Address Lookup Tables ; les règlements
+en v1 intègrent donc directement leurs adresses. Dans les deux cas, le runtime charge au plus
+64 comptes par transaction, ou 96 pour la v1 une fois
+[SIMD-0596](https://solana.com/upgrades/v1-account-limit) activé.
+
+</Info>
+
+## Considérations pour la production
+
+Avant le déploiement en production, assurez-vous de traiter les points suivants :
+
+1. **Sécurité** : infrastructure professionnelle de gestion des clés, contrôles multisignature,
+   audits complets du code
+2. **Conformité réglementaire** : enregistrement des titres, systèmes KYC/AML, restrictions
+   de transfert et cadre juridique
+3. **Gestion des clés** : solutions de conservation professionnelles avec procédures de sauvegarde et de
+   récupération adaptées
+4. **Traitement des transactions** : frais de priorité, logique de nouvelle tentative, gestion
+   des confirmations et redondance RPC pour une exécution fiable du règlement
+5. **Opérations** : planification des règlements, traitement des opérations échouées, rapprochement
+   et support client
+6. **Supervision** : suivi en temps réel, alertes et reporting réglementaire
+   automatisé
+
+<Danger>
+
+**Limitation des SPL Token**
+
+Les comptes SPL Token ne peuvent avoir qu'**un seul délégué à la fois**. Cela signifie que pour les
+scénarios multipartites, vous devrez peut-être contourner cette contrainte en utilisant
+plusieurs délégations séquentielles ou d'autres modèles d'architecture.
+
+</Danger>
+
+### Inspection de l'état d'un compte
+
+Le `DvPEngine` inclut une fonction utilitaire pour inspecter l'état d'un token account. Elle est utile
+pour vérifier le statut de liste blanche, confirmer l'achèvement du règlement, déboguer les
+problèmes de transfert et auditer l'état des comptes.
+
+<Tabs>
+
+<Tab title="Get Account Info">
+
+```typescript
+// Get detailed account information
+const accountInfo = await dvp.getAccountInfo(
+  investorBondAccount,
+  TOKEN_2022_PROGRAM_ID
+);
+
+console.log("Account Information:");
+console.log(`  Address: ${accountInfo.address.toBase58()}`);
+console.log(`  Mint: ${accountInfo.mint.toBase58()}`);
+console.log(`  Owner: ${accountInfo.owner.toBase58()}`);
+console.log(`  Balance: ${accountInfo.amount}`);
+console.log(`  Frozen: ${accountInfo.isFrozen}`);
+```
+
+</Tab>
+
+<Tab title="Pre-Settlement Check">
+
+```typescript
+// Check if investor is whitelisted before settlement
+const investorAccount = await dvp.getAccountInfo(
+  investorBondAccount,
+  TOKEN_2022_PROGRAM_ID
+);
+
+if (investorAccount.isFrozen) {
+  throw new Error("Investor not whitelisted - account is frozen");
+}
+
+// Proceed with DvP
+await dvp.executeDvP({/* ... */});
+```
+
+</Tab>
+
+</Tabs>
+
+## Conclusion
+
+Le modèle de transactions atomiques de Solana et les extensions Token-2022 constituent
+une base pour mettre en œuvre des règlements DvP conformes pour les titres. La
+combinaison de :
+
+- L'exécution atomique des deux volets dans une seule transaction
+- Une confirmation en moins d'une seconde
+- Des coûts de transaction représentant une fraction de centime
+- Des fonctionnalités de conformité intégrées (états gelés par défaut, métadonnées)
+
+permet à un émetteur de régler des titres contre un stablecoin sans chambre de compensation
+entre les deux volets.
+
+Cependant, passer de cette référence pédagogique à la production exige un
+travail supplémentaire considérable en matière de sécurité, de conformité, de conservation et
+d'opérations. Travaillez toujours avec des experts juridiques, réglementaires et techniques qualifiés
+lorsque vous abordez la tokenisation de titres.
+
+## Voir aussi
+
+- [Programme DvP](/developers/docs/defi/dvp-program) : le même échange via un séquestre
+  détenu par le programme et une autorité de règlement, sans délégations
+- [Choisir le volet espèces](/developers/docs/defi/cash-leg) : quel instrument de trésorerie
+  est réglé contre l'actif, et comment il interagit avec les contrôles du
+  mint
+- [Transfer hook](/developers/docs/tokens/extensions/transfer-hook) : exécuter
+  des contrôles de conformité supplémentaires à chaque transfert
+- [Token ACL](/developers/docs/tokenization/token-acl) : listes d'autorisation et
+  listes de blocage avec dégel sans permission

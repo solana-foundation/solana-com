@@ -1,0 +1,453 @@
+---
+title: دليل مُصدِر الأرصدة السرية
+sidebarTitle: "دليل مُصدِر الأرصدة السرية"
+description:
+  تعرّف على كيفية إصدار رمز مميز يستخدم الأرصدة السرية وتشغيله، بما في ذلك سياسة الموافقة والمدقِّقون والرسوم وعمليات السك والحرق السرية.
+---
+
+هذا الدليل موجّه إلى **المُصدِرين**: الفرق التي تنشئ وتدير mint بمعيار Token-2022
+يستخدم الأرصدة السرية. ويغطي القرارات التي تتخذها عند إنشاء الـ mint
+والعمليات التي تُجريها طوال دورة حياته. أما بالنسبة إلى مسار جهة الحيازة
+(الإيداع والتطبيق والتحويل والسحب) فراجع الصفحات التفصيلية خطوة بخطوة،
+وللاطلاع على كيفية دعم هذه الرموز في منتج ما راجع
+[دليل التكامل](/developers/docs/tokens/extensions/confidential-transfer/integration-guide).
+
+تُبقي الأرصدة السرية مبالغ التحويل وأرصدة الحسابات مشفّرة، بينما تظل عناوين الحسابات
+والـ mint والمالكون علنية. يعتمد الامتداد على برنامج إثبات ZK ElGamal للتحقق من الإثباتات
+على السلسلة، لذلك يمكن استخدام الـ mint على المجموعات (clusters) التي يكون هذا البرنامج مفعّلًا فيها.
+
+## القرارات التي تتخذها عند الإنشاء
+
+يجب تهيئة امتداد الأرصدة السرية قبل تهيئة الـ mint، ولا يمكن إضافته لاحقًا.
+عند الإنشاء تقرر ما يلي:
+
+- **سياسة الموافقة**: هل يمكن للحسابات الاشتراك في الأرصدة السرية دون إذن
+  (`auto`) أم يجب أن توافق عليها سلطة الأرصدة السرية الخاصة بالـ mint
+  (`manual`).
+- **المدقِّق**: هل تريد تعيين مفتاح ElGamal عام للمدقِّق على مستوى النظام ليتمكن
+  طرف مُعيَّن من فك تشفير مبلغ كل عملية تحويل على الـ mint. هذا الخيار اختياري،
+  ويمكن تغييره لاحقًا.
+- **الامتدادات المصاحبة الاختيارية**: رسوم التحويل السرية (مقترنة بامتداد رسوم
+  التحويل) والسك/الحرق السري، وكلاهما موضّح أدناه. ويجب أيضًا تهيئة هذه
+  الامتدادات عند الإنشاء.
+
+## إنشاء mint سري
+
+تضبط واجهة سطر الأوامر (CLI) سياسة الموافقة عبر `--enable-confidential-transfers auto` أو
+`manual`؛ يتيح `auto` لأي حامل تهيئة حسابه بنفسه، بينما يشترط `manual`
+الحصول على موافقة سلطة الأرصدة السرية (التي تكون افتراضيًا هي سلطة الـ mint). وتتلقى مسارات العميل
+الإعدادات نفسها عبر معاملات `ConfidentialTransferMint`: السلطة، وعلم الموافقة التلقائية،
+ومفتاح المدقِّق الاختياري. يمكن تغيير سياسة الموافقة والمدقِّق كليهما لاحقًا (راجع
+[تهيئة مدقِّق](#configure-an-auditor))؛ وحده وجود الامتداد نفسه يتحدد عند الإنشاء ولا يمكن تغييره.
+
+<CodeGroup>
+
+```bash create-confidential-mint.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --enable-confidential-transfers auto
+```
+
+```rust create-confidential-mint.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+let extensions = vec![ExtensionInitializationParams::ConfidentialTransferMint {
+    authority: Some(authority.pubkey().into()),
+    auto_approve_new_accounts: true, // false for a manual approve policy
+    auditor_elgamal_pubkey: None,    // Some(pubkey) to set a global auditor
+}];
+
+token
+    .create_mint(&mint_authority, freeze_authority.as_ref(), extensions, &[&mint_keypair])
+    .await?;
+```
+
+```ts create-confidential-mint.ts
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  getMintSize,
+  getInitializeConfidentialTransferMintInstruction,
+  getInitializeMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Size the mint account to include the Confidential Balances extension.
+const space = BigInt(
+  getMintSize([
+    extension("ConfidentialTransferMint", {
+      authority: authority.address,
+      autoApproveNewAccounts: true, // false for a manual approve policy
+      auditorElgamalPubkey: null // an ElGamal pubkey Address to set an auditor
+    })
+  ])
+);
+const rent = await rpc.getMinimumBalanceForRentExemption(space).send();
+
+// Create the account, initialize the extension, then initialize the mint, in one
+// transaction. The extension instruction must come before InitializeMint.
+const instructions = [
+  getCreateAccountInstruction({
+    payer,
+    newAccount: mint, // mint keypair signer
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  }),
+  getInitializeConfidentialTransferMintInstruction({
+    mint: mint.address,
+    authority: authority.address,
+    autoApproveNewAccounts: true,
+    auditorElgamalPubkey: null
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address,
+    decimals,
+    mintAuthority: mintAuthority.address,
+    freezeAuthority: null
+  })
+];
+// Sign with the payer and mint keypair, then send.
+```
+
+</CodeGroup>
+
+## تهيئة مدقِّق
+
+المدقِّق العام هو مفتاح ElGamal عام مخزَّن في الـ mint. وعند تعيينه، يُشفَّر مبلغ كل
+عملية تحويل سرية أيضًا بهذا المفتاح، بحيث يتمكن من يملك المفتاح السري المقابل من فك تشفير
+جميع مبالغ التحويل الخاصة بالـ mint. وهكذا تظل الأرصدة السرية متوافقة مع متطلبات
+التدقيق والامتثال: الجمهور لا يرى شيئًا، أما المدقِّق فيرى كل شيء.
+
+يمكن لسلطة الأرصدة السرية تعيين المدقِّق أو تدويره أو إزالته في أي وقت. وتُحدِّث العملية نفسها
+سياسة الموافقة أيضًا. وفي واجهة سطر الأوامر، يكون مفتاح المدقِّق ترميز base64 لمفتاح ElGamal عام؛
+مرّر `--auditor-pubkey none` لإزالته، و`--approve-policy auto|manual` لتغيير السياسة.
+
+لا يؤثر التدوير إلا في التحويلات المستقبلية. أما المبالغ في المعاملات الموجودة بالفعل على السلسلة
+فتظل مشفّرة بمفتاح المدقِّق الذي كان نشطًا وقت تنفيذها، لذا احتفظ بمفاتيح المدقِّق القديمة
+إذا كنت بحاجة إلى فك تشفير النشاط السابق.
+
+<CodeGroup>
+
+```bash update-confidential-settings.sh
+spl-token update-confidential-transfer-settings <MINT_PUBKEY> --auditor-pubkey <AUDITOR_ELGAMAL_PUBKEY>
+```
+
+```rust update-confidential-settings.rs
+token
+    .confidential_transfer_update_mint(
+        &authority,
+        true,                         // auto_approve_new_account
+        Some(auditor_elgamal_pubkey), // None to clear the auditor
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts update-confidential-settings.ts
+import { getUpdateConfidentialTransferMintInstruction } from "@solana-program/token-2022";
+
+const ix = getUpdateConfidentialTransferMintInstruction({
+  mint,
+  authority, // Confidential Balances authority (signer)
+  autoApproveNewAccounts: true,
+  auditorElgamalPubkey // an ElGamal pubkey Address, or null to clear
+});
+```
+
+</CodeGroup>
+
+<Warning>
+  يمكن للمفتاح السري للمدقِّق فك تشفير كل مبلغ تحويل في الـ mint. تعامل مع حفظه
+  بالصرامة نفسها المتبعة مع مفتاح التوقيع، وخطِّط للتدوير. أما تعيين المدقِّق إلى `None`
+  فيعطّل إمكانية الاطلاع على المبالغ للجميع باستثناء مالكي الحسابات أنفسهم.
+</Warning>
+
+## الموافقة على الحسابات (السياسة اليدوية)
+
+مع سياسة الموافقة اليدوية، لا يمكن للحساب المهيأ للأرصدة السرية إجراء معاملات سرية إلى أن توافق
+عليه سلطة الأرصدة السرية. وهذا يمنح المُصدِرين بوابة تحكم للمشاركين المدرجين في قائمة السماح
+أو الذين اجتازوا إجراءات KYC.
+يتضمن spl-token-cli الإصدار 5.7 وما بعده الأمر `approve-confidential-transfer-account`،
+ويوقّعه صاحب سلطة الأرصدة السرية (keypair الخاص بواجهة CLI ما لم
+تمرر `--confidential-transfer-authority`). أما إصدارات CLI الأقدم فلا تتضمن أمر موافقة،
+لذا تتم الموافقة عبر عميل برمجي.
+
+<CodeGroup>
+
+```bash approve-account.sh
+# Requires spl-token-cli 5.7 or later.
+spl-token approve-confidential-transfer-account --address <TOKEN_ACCOUNT_ADDRESS>
+```
+
+```rust approve-account.rs
+token
+    .confidential_transfer_approve_account(
+        &token_account,
+        &authority,
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts approve-account.ts
+import { getApproveConfidentialTransferAccountInstruction } from "@solana-program/token-2022";
+
+const ix = getApproveConfidentialTransferAccountInstruction({
+  token, // the token account to approve
+  mint,
+  authority // Confidential Balances authority (signer)
+});
+```
+
+</CodeGroup>
+
+## رسوم التحويل السرية
+
+إذا كان الـ mint الخاص بك يفرض [رسوم تحويل](/developers/docs/tokens/extensions/transfer-fees) وكانت
+التحويلات سرية، فيجب أيضًا احتجاز الرسوم بشكل سري. ويتولى ذلك امتداد
+`ConfidentialTransferFeeConfig`، الذي تتم تهيئته عند إنشاء الـ mint إلى جانب امتدادَي
+رسوم التحويل والأرصدة السرية.
+
+تتراكم الرسوم المحتجزة مشفّرة في حسابات المستلمين، ثم تُجمَّع في الـ mint،
+ثم تُسحب بواسطة سلطة سحب الرسوم المحتجزة. وتظل جميع مبالغ الرسوم
+مشفّرة طوال هذه العملية. في واجهة سطر الأوامر، يُعدّ الأمر `create-token` إعدادات الرسوم، ويستطيع
+spl-token-cli الإصدار 5.7 وما بعده أيضًا تجميع الرسوم السرية وسحبها؛
+ولا تدعم ذلك الإصدارات الأقدم. يمكن للمفتاح السري ElGamal الخاص بسلطة سحب
+الرسوم المحتجزة فك تشفير مبالغ الرسوم المحتجزة، وهو ما قد يكشف، عند دمجه مع معاملات الرسوم العامة،
+معلومات عن مبالغ التحويل، لذا تعامل مع هذا المفتاح على أنه حساس.
+
+### تهيئة إعدادات الرسوم
+
+أدرج هذا الإعداد مع `ConfidentialTransferMint` وإعدادات رسوم التحويل في
+عملية إنشاء الـ mint نفسها. في واجهة سطر الأوامر، يضيف `create-token` الامتداد
+`ConfidentialTransferFeeConfig` كلما مررت رسوم تحويل مع
+`--enable-confidential-transfers`، ويشتق مفتاح ElGamal الخاص بسحب الرسوم المحتجزة
+من keypair الخاص بواجهة CLI.
+
+<CodeGroup>
+
+```bash init-confidential-fee.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-fee-basis-points 100 --transfer-fee-maximum-fee 50 \
+  --enable-confidential-transfers auto
+```
+
+```rust init-confidential-fee.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+ExtensionInitializationParams::ConfidentialTransferFeeConfig {
+    authority: Some(authority.pubkey().into()),
+    withdraw_withheld_authority_elgamal_pubkey: withdraw_withheld_elgamal_pubkey,
+};
+```
+
+```ts init-confidential-fee.ts
+import { getInitializeConfidentialTransferFeeInstruction } from "@solana-program/token-2022";
+
+const ix = getInitializeConfidentialTransferFeeInstruction({
+  mint,
+  authority, // authority allowed to change the withdraw withheld ElGamal key
+  withdrawWithheldAuthorityElGamalPubkey // ElGamal pubkey Address
+});
+```
+
+</CodeGroup>
+
+### تجميع الرسوم المحتجزة وسحبها
+
+يؤدي التجميع إلى نقل الرسوم المحتجزة المشفّرة من الحسابات إلى الـ mint؛
+أما السحب فينقلها من الـ mint إلى حساب تختاره. وتشارك سلطتان في ذلك،
+ويمكن أن تختلف أي منهما عن سلطة الـ mint:
+
+- **سلطة رسوم التحويل السرية** (قيمة `authority` المعيّنة في
+  `ConfidentialTransferFeeConfig`) تفعّل التجميع أو تعطّله.
+- **سلطة سحب الرسوم المحتجزة** (من `TransferFeeConfig` الخاص بامتداد رسوم التحويل)
+  تسحب الرسوم المجمَّعة من الـ mint.
+
+تتطلب عمليات السحب إثبات مساواة وإثبات نطاق، يُقدَّمان ضمن المعاملة نفسها أو يُتحقق منهما
+في حسابات حالة السياق.
+
+في واجهة سطر الأوامر، يحتاج التحويل السري على mint يفرض رسوم تحويل إلى
+`--expected-fee <AMOUNT>`. وبدونه ترسل الواجهة `Transfer` سريًا عاديًا،
+يرفضه البرنامج بالخطأ `InvalidInstructionData`.
+
+<CodeGroup>
+
+```bash harvest-withdraw-fees.sh
+# Requires spl-token-cli 5.7 or later.
+
+# Confidential transfer fee authority: allow (or stop) harvesting to the mint.
+spl-token enable-confidential-fee-harvesting <MINT_ADDRESS>
+
+# Permissionless: move withheld fees from accounts into the mint.
+spl-token harvest-withheld-confidential-tokens <MINT_ADDRESS> <TOKEN_ACCOUNT_ADDRESS>
+
+# Withdraw withheld authority: move the harvested fees into a token account
+# configured for Confidential Balances (--owner signs for that account if it
+# isn't the CLI keypair).
+spl-token withdraw-withheld-tokens <RECIPIENT_TOKEN_ACCOUNT> --include-mint --confidential
+```
+
+```rust harvest-withdraw-fees.rs
+// Permissionless: move withheld fees from accounts into the mint.
+token
+    .confidential_transfer_harvest_withheld_tokens_to_mint(&[&source_account])
+    .await?;
+
+// Withdraw withheld fees from the mint (requires the withdraw withheld authority).
+token
+    .confidential_transfer_withdraw_withheld_tokens_from_mint(
+        &destination_account,
+        &withdraw_withheld_authority,
+        None, // proof context state account, supplied inline if None
+        None, // withheld tokens info, fetched if None
+        &withdraw_withheld_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        &new_decryptable_available_balance,
+        &[&withdraw_withheld_authority_keypair],
+    )
+    .await?;
+```
+
+```ts harvest-withdraw-fees.ts
+import {
+  getEnableHarvestToMintInstruction,
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction
+} from "@solana-program/token-2022";
+
+// Allow accounts to harvest their withheld fees to the mint, signed by the
+// confidential transfer fee authority.
+const enableIx = getEnableHarvestToMintInstruction({ mint, authority });
+
+// Permissionless: move withheld fees from accounts into the mint.
+const harvestIx =
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction({
+    mint,
+    sources: [sourceAccount]
+  });
+```
+
+</CodeGroup>
+
+في عميل JS، يتطلب سحب الرسوم المجمَّعة من الـ mint
+(`getWithdrawWithheldTokensFromMintForConfidentialTransferFeeInstruction`)
+أيضًا إثبات مساواة وإثبات نطاق يُتحقق منهما في حسابات حالة السياق،
+لذا يتبع نمط حسابات الإثبات نفسه المستخدم في التحويل السري.
+
+## السك والحرق السريان
+
+يتيح الامتداد `ConfidentialMintBurn` لسلطة الـ mint إصدار المعروض وحرقه مباشرةً
+مقابل الأرصدة السرية، مع إبقاء إجمالي المعروض مشفّرًا. ويعطّل الـ mint الذي يحتوي هذا الامتداد
+مسار الإيداع والسحب العلني، لأن الرموز لا توجد إلا بشكل سري. راجع
+[وثائق البروتوكول](https://www.solana-program.com/docs/confidential-balances)
+للاطلاع على النموذج الكامل.
+
+<Info>
+  أسهل طريقة للسك/الحرق السري هي عبر `spl-token-client` بلغة Rust أو
+  spl-token-cli الإصدار 5.7 وما بعده، اللذين يولّدان الإثباتات المطلوبة ويرتّبان
+  المعاملات نيابةً عنك. يوفّر عميل JS `@solana-program/token-2022`
+  أدوات بناء التعليمات منخفضة المستوى (`getConfidentialMintInstruction`
+  و`getConfidentialBurnInstruction` وغيرهما) لكن بلا أداة مساعدة عالية المستوى
+  تبني الإثباتات، لذا فإن الأمثلة أدناه خاصة بواجهة CLI ولغة Rust فقط.
+</Info>
+
+هيّئ الامتداد عند إنشاء الـ mint، ثم اسك وأحرق وسوِّ المعروض بمرور الوقت. يُصدر السك
+مبلغًا مشفّرًا إلى الرصيد السري للمستلم؛ بينما ينقل الحرق مبلغًا مشفّرًا إلى حرق
+معلّق يُدمج لاحقًا في المعروض. وكلتا العمليتين تولّدان إثباتات مثل التحويل
+السري.
+
+<CodeGroup>
+
+```bash confidential-mint-burn.sh
+# Requires spl-token-cli 5.7 or later. The CLI derives the supply encryption
+# keys from the CLI keypair, so create the mint, mint, and apply the pending
+# burn with the same keypair (here it is also the holder).
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --enable-confidential-transfers auto --enable-confidential-mint-burn
+
+# The holder configures an account, as for any confidential mint.
+spl-token create-account <MINT_ADDRESS>
+spl-token configure-confidential-transfer-account <MINT_ADDRESS>
+
+# Mint into the account's pending balance, then apply it.
+spl-token mint <MINT_ADDRESS> 100
+spl-token apply-pending-balance <MINT_ADDRESS>
+
+# Burn from the available balance into the mint's pending burn, then fold the
+# pending burn into the confidential supply.
+spl-token burn <TOKEN_ACCOUNT_ADDRESS> 10
+spl-token apply-pending-burn <MINT_ADDRESS>
+```
+
+```rust confidential-mint-burn.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+// 1. Initialize at creation (alongside ConfidentialTransferMint).
+ExtensionInitializationParams::ConfidentialMintBurn {
+    supply_elgamal_pubkey, // encrypts the confidential supply
+    decryptable_supply,    // AES ciphertext of the initial supply (zero)
+};
+
+// 2. Mint an encrypted amount into a recipient's confidential balance.
+token
+    .confidential_transfer_mint(
+        &mint_authority,
+        &destination_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        mint_amount,
+        &supply_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &supply_aes_key,
+        None, // supply account info, fetched if None
+        &[&mint_authority_keypair],
+    )
+    .await?;
+
+// 3. Burn an encrypted amount from a holder's confidential balance into the
+//    mint's pending burn. Generates proofs like a confidential transfer.
+token
+    .confidential_transfer_burn(
+        &owner,
+        &source_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        burn_amount,
+        &source_elgamal_keypair,
+        &supply_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &source_aes_key,
+        None, // burn account info, fetched if None
+        &[&owner_keypair],
+    )
+    .await?;
+
+// 4. Fold the accumulated pending burn into the confidential supply.
+token
+    .confidential_transfer_apply_pending_burn(&mint_authority, &[&mint_authority_keypair])
+    .await?;
+```
+
+</CodeGroup>
+
+دوِّر مفتاح تشفير المعروض باستخدام
+`confidential_transfer_rotate_supply_elgamal_pubkey` (يجب أن يكون الحرق المعلّق
+صفرًا أولًا)، وحدِّث النص المشفّر القابل للقراءة للمعروض باستخدام
+`confidential_transfer_update_decrypt_supply`.
+
+## اعتبارات تشغيلية واعتبارات الامتثال
+
+- **حفظ مفتاح المدقِّق.** إذا عيّنت مدقِّقًا، فإن المفتاح السري للمدقِّق هو مفتاح فك تشفير
+  عالي القيمة. احفظه ودوّره بعناية، وحدد من داخل مؤسستك (أو أي جهة تنظيمية) سيحتفظ به.
+- **وضع الامتثال.** يستمر فحص العناوين وتحليل مخطط الأطراف المقابلة في العمل
+  لأن العناوين تظل علنية. أما المراقبة المبنية على المبالغ فتعتمد على
+  مفتاح المدقِّق أو على الإفصاح الانتقائي من مالكي الحسابات. حدد نهجك
+  قبل الإطلاق.
+- **تأهيل الحاملين.** تتطلب تهيئة حساب سري توقيع المالك. ولتجهيز الحسابات
+  للمستخدمين بسلاسة، اطلب منهم تسجيل مفتاح ElGamal مرة واحدة واستخدم مسار السجل الموضّح في
+  [دليل التكامل](/developers/docs/tokens/extensions/confidential-transfer/integration-guide#creating-and-configuring-accounts).
+- **عدد المعاملات.** يمتد التحويل السري حاليًا عبر عدة معاملات مترابطة
+  لأن الإثباتات تتجاوز حد حجم المعاملات القديمة. ويرفع تنسيق
+  المعاملات v1 هذا الحد ويتيح إجراء العملية بمعاملة واحدة على السلسلة.

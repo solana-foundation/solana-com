@@ -1,0 +1,325 @@
+---
+title: Authenticatie en rollen
+description:
+  JWT-authenticatie en rolgebaseerde toegangscontrole in Private Channels
+---
+
+## Overzicht
+
+Private Channels bevat een optionele Auth Service die de toegang tot de gateway
+afschermt met JWT-authenticatie en rolgebaseerde toegangscontrole (RBAC). Als
+authenticatie is uitgeschakeld, accepteert de gateway alle verbindingen. Als deze is
+ingeschakeld, moeten clients bij elk verzoek een geldige JWT meesturen.
+
+Deze pagina richt zich op beide doelgroepen:
+
+- **Ontwikkelaars** - registratie, inloggen, walletverificatie en het doen van
+  geauthenticeerde verzoeken
+- **Operators** - de Auth Service inschakelen, `JWT_SECRET` configureren en
+  de rol `operator` toewijzen
+
+## Auth inschakelen
+
+Authenticatie wordt ingeschakeld door `JWT_SECRET` (niet leeg) in te stellen op zowel de
+gateway als de Auth Service. De Auth Service vereist daarnaast
+`AUTH_DATABASE_URL`.
+
+Als `JWT_SECRET` niet is ingesteld, werkt de gateway in open modus; er is dan geen token
+nodig.
+
+> **Docker Compose:** De Auth Service is een Docker Compose-profiel en wordt **niet
+> standaard gestart**. Om deze toe te voegen, geef je `--profile auth` mee aan je
+> `docker compose`-opdracht, inclusief `--env-file .env`, zodat secrets zoals
+> `JWT_SECRET` en `POSTGRES_PASSWORD` daadwerkelijk worden opgelost (Compose schakelt het
+> automatisch laden van `.env` uit zodra een `--env-file`-vlag wordt meegegeven):
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## Auth Service API
+
+Alle endpoints vallen onder `/auth`. De Auth Service luistert op `AUTH_PORT`
+(standaard `8903`).
+
+### `POST /auth/register`
+
+Maak een nieuw account aan. Alle gebruikers worden geregistreerd met de rol `user`.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- Gebruikersnaam: 5-32 tekens, alfanumeriek plus `_` en `-`
+- Wachtwoord: 6-128 tekens
+- Retourneert de aangemaakte gebruiker; het wachtwoord wordt nooit teruggegeven
+
+### `POST /auth/login`
+
+Authenticeer en ontvang een ondertekende JWT die 24 uur geldig is.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+Retourneert `{ "token": "<jwt>" }`. Zowel een onjuiste gebruikersnaam als een onjuist wachtwoord geven
+`401` terug om het achterhalen van gebruikersnamen te voorkomen.
+
+### `POST /auth/challenge-wallet`
+
+Vraag een ondertekeningsuitdaging (challenge) aan om het eigendom van een Solana-wallet aan te tonen. Vereist een
+geldige JWT; het verzoek heeft geen body.
+
+Retourneert een bericht, nonce en vervaltijd. De challenge verloopt na 10 minuten. Onderteken
+het `message` precies zoals het is teruggegeven; hierin staan de gebruikers-id en de nonce:
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+Dien de ondertekende challenge in om een wallet als geverifieerd te registreren. Vereist een geldige
+JWT.
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+De service reconstrueert het challenge-bericht, verifieert de Ed25519-handtekening
+en slaat de wallet op. Elke nonce kan maar één keer worden gebruikt; herhaalde pogingen (replays) worden
+afgewezen met `400 invalid or expired challenge`.
+
+Retourneert `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`.
+
+### `GET /auth/wallets`
+
+Geef een lijst van alle geverifieerde wallets van de geauthenticeerde gebruiker. Vereist een geldige JWT.
+
+### `DELETE /auth/wallets/{pubkey}`
+
+Verwijder een geverifieerde wallet uit het account van de geauthenticeerde gebruiker. Vereist een geldige
+JWT. Retourneert `204` bij succes, of `400 wallet not associated with this user` als
+de wallet niet aan de gebruiker is gekoppeld.
+
+### `GET /health`
+
+Liveness-controle. Retourneert `200` met een lege body. Geen authenticatie vereist.
+
+## JWT-structuur
+
+Tokens gebruiken het HS256-algoritme en verlopen 24 uur na uitgifte.
+
+| Claim  | Waarde                           |
+| ------ | ------------------------------- |
+| `sub`  | Gebruikers-UUID                       |
+| `role` | `"user"` of `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | Unix-timestamp (24 uur na uitgifte) |
+
+> `iss` en `aud` zijn aanwezig in de JWT-payload, maar worden gevalideerd door de
+> JWT-configuratie van de gateway en niet gedeserialiseerd in de claims-struct van de applicatie.
+> Code op applicatieniveau heeft alleen toegang tot `sub`, `role` en `exp`.
+
+Geef het token mee in de `Authorization`-header:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## Rollen
+
+### user
+
+Standaardrol bij registratie.
+
+- Toegang is beperkt tot de eigen geverifieerde wallets van de gebruiker
+- Geblokkeerd voor: `getBlock`, `getTransaction`, `simulateTransaction`
+- Mag: `Deposit` aanroepen op het Escrow Program en opnames starten via
+  `WithdrawFunds`
+
+### operator
+
+Verhoogde rol. Moet rechtstreeks worden toegewezen; er is geen self-servicepad om
+van `user` naar `operator` te escaleren.
+
+**Ken de rol toe** met de Admin CLI (`auth-admin`, geïnstalleerd in de Docker-image van de services).
+Deze leest de database-URL van de auth-service uit `AUTH_DATABASE_URL` en
+identificeert gebruikers aan de hand van de gebruikersnaam:
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+Directe SQL werkt ook:
+
+<Warning>
+  Dit is een bevoorrechte databasebewerking. Beperk de toegang tot de database van de Auth Service
+  dienovereenkomstig en controleer eventuele rolwijzigingen via een audit.
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**Registreer een wallet zonder de self-verify-flow (Admin CLI, `auth-admin`,
+dezelfde omgevingsvariabelen als hierboven):**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+Hiermee wordt een geverifieerde wallet rechtstreeks in de tabel `verified_wallets` ingevoegd,
+waarbij de challenge/verify-flow wordt omzeild. Dwingt een unieke constraint af op
+`(user_id, pubkey)`. Dit kent de rol `operator` **niet** zelf toe; gebruik hiervoor
+`set-role` of de SQL-update hierboven. Dit commando is bedoeld om een
+wallet aan een account (bijvoorbeeld een serviceaccount) te koppelen zonder dat de
+interactieve challenge/verify-flow nodig is.
+
+**Mogelijkheden:**
+
+- Omzeilt alle controles op walleteigendom
+- Volledige toegang tot alle RPC-methoden van de gateway, waaronder `getBlock`,
+  `getTransaction`, `simulateTransaction`
+- Vereist voor: `ReleaseFunds`, `ResetSmtRoot` (`RotateBitmap` op upstream `main`)
+
+## Volledige authenticatieflow
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## Geauthenticeerde verzoeken doen
+
+Stuur het token mee met elk gateway-verzoek. Dit voorbeeld leest het saldo van
+het channel-token account van de gebruiker, dat de rol `user` mag opvragen omdat de
+eigenaar van het account een van de geverifieerde wallets van de gebruiker is:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+De RPC van het channel ondersteunt alleen de methoden in de
+[toegangsmatrix](#rpc-method-access-matrix) hieronder. Er is geen `getBalance`, dus
+lees tokensaldi uit met `getTokenAccountBalance`.
+
+## Gateway-endpoints
+
+Voor deze endpoints is geen authenticatie vereist:
+
+| Endpoint  | Methode | Beschrijving                               | Succes                  | Mislukt                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | Liveness-controle                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | Diepgaande readiness-controle; test schrijf- en leesnodes | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+Voor de referentie van `JWT_SECRET` en de omgevingsvariabelen van de gateway, zie de
+[Configuratiereferentie](/developers/docs/tools/private-channels/operators/configuration).
+
+## Toegangsmatrix voor RPC-methoden
+
+De volgende methoden worden door de gateway herkend. Als `JWT_SECRET` is ingesteld,
+hangt de toegang af van de JWT-rol:
+
+| Methode                        | Route      | Geen JWT | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | Schrijfnode | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | Leesnode  | ✓      | ✓                | ✓          |
+| `getSlot`                     | Leesnode  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | Leesnode  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | Leesnode  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | Leesnode  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | Leesnode  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | Leesnode  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | Leesnode  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | Leesnode  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | Leesnode  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | Leesnode  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | Leesnode  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | Leesnode  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | Leesnode  | ✓      | ✓                | ✓          |
+| `getSupply`                   | Leesnode  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | Leesnode  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | Leesnode  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | Leesnode  | 401    | eigendomsgebonden¹ | ✓          |
+| `getTokenAccountBalance`      | Leesnode  | 401    | eigendomsgebonden¹ | ✓          |
+| `getSignaturesForAddress`     | Leesnode  | 401    | eigendomsgebonden¹ | ✓          |
+| `getBlock`                    | Leesnode  | 401    | 403              | ✓          |
+| `getTransaction`              | Leesnode  | 401    | 403              | ✓          |
+| `simulateTransaction`         | Leesnode  | 401    | 403              | ✓          |
+
+¹ **Eigendomsgebonden**: voor een SPL Token-account (eigenaarveld is `TokenkegQ...`
+of `TokenzQ...`, data van minimaal 165 bytes) controleert de gateway of het
+veld `owner` of `delegate` overeenkomt met een van de geverifieerde
+wallets van de geauthenticeerde gebruiker. Voor elk ander accounttype (een System Program-wallet of een onbekende
+PDA) controleert de gateway in plaats daarvan of de opgevraagde pubkey zelf een van de geverifieerde
+wallets van de gebruiker is, aangezien dergelijke accounts geen owner/delegate-veld hebben om te controleren.
+Als een van beide controles faalt, wordt 403 teruggegeven.
+
+² Niet beschikbaar in commit `c9e2240`, de versie waarop deze documentatie is gebaseerd; upstream
+`main` voegt dit toe.

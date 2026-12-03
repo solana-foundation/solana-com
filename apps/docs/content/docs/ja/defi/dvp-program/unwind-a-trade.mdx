@@ -1,0 +1,228 @@
+---
+title: トレードの巻き戻し
+sidebarTitle: "トレードの巻き戻し"
+description:
+  Reclaim でレッグを取り戻し、Cancel または Reject でトレードを巻き戻し、クローズ後に着金したデポジットは Recover で回収します。
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/fund-the-legs
+related:
+  - /developers/docs/defi/dvp-program/settle-the-trade
+  - /developers/docs/defi/dvp-program
+"og:title": Unwind a DvP Trade on Solana
+"twitter:title": Unwind a DvP Trade on Solana
+---
+
+決済せずに資金を返還する instructions は4つあります。トレードがオープンの間に使う Reclaim、Cancel、Reject と、クローズ後に届いたデポジット用の Recover です。いずれも有効期限はチェックしません。末尾の注記にあるとおり、フリーズされたエスクローやミントの変更によって、レッグが引き続き保持される場合があります。
+
+| Instruction  | 署名者               | 対象範囲                         | 実行後のトレード |
+| ------------ | -------------------- | ----------------------------- | ---------------- |
+| `ReclaimDvp` | `user_a` または `user_b` | 署名者自身のレッグ          | オープンのまま       |
+| `CancelDvp`  | 決済権限者 | 両方のレッグ                     | クローズ           |
+| `RejectDvp`  | `user_a` または `user_b` | 両方のレッグ                     | クローズ           |
+| `RecoverDvp` | `user_a` または `user_b` | クローズ後の署名者のレッグ | すでにクローズ済み   |
+
+いずれの場合も、エスクローに残っているものはすべてレッグの当事者に払い戻されます。エスクロー A は `user_a` の `mint_a` 用 token account へ、エスクロー B は `user_b` の `mint_b` 用 token account へ、誰が入金したかにかかわらず返されます。メモが必要な返金先アカウントには、memo program account を指定します。
+
+このページは前のステップの続きです。[トレードの作成](/developers/docs/defi/dvp-program/create-a-trade)で用意したクライアントと署名者、[レッグへの入金](/developers/docs/defi/dvp-program/fund-the-legs)で用意した `userAAtaA` と `userBAtaB`、[トレードの決済](/developers/docs/defi/dvp-program/settle-the-trade)で用意した `MEMO_PROGRAM_ID` と `authority` を引き続き使用します。
+
+## レッグを取り戻す
+
+Reclaim は署名者のレッグを返還し、トレードはオープンのままにするため、そのレッグに再度入金できます。問題が相手方のレッグにある場合に使用してください。Cancel と Reject はトレード全体をクローズします。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { MEMO_PROGRAM_ADDRESS } from "@solana-program/memo";
+    import { getReclaimDvpInstruction } from "./dvp";
+
+    // The asset-leg party takes its asset back.
+    const reclaimInstruction = getReclaimDvpInstruction({
+      signer: userASigner,
+      swapDvp,
+      mint: mintA,
+      dvpSourceAta: escrowA,
+      signerDestAta: userAAtaA,
+      tokenProgram: tokenProgramA,
+      memoProgram: MEMO_PROGRAM_ADDRESS,
+    });
+
+    await client.sendTransaction([reclaimInstruction]);
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::ReclaimDvpBuilder;
+
+    // The asset-leg party takes its asset back.
+    let reclaim_ix = ReclaimDvpBuilder::new()
+        .signer(user_a)
+        .swap_dvp(swap_dvp)
+        .mint(mint_a)
+        .dvp_source_ata(escrow_a)
+        .signer_dest_ata(user_a_ata_a)
+        .token_program(token_program_a)
+        .memo_program(MEMO_PROGRAM_ID)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## キャンセルまたは拒否
+
+Cancel は決済権限者が、Reject はいずれかの当事者が署名します。どちらも各エスクローに残っているものをレッグの当事者に払い戻し、レコードと両方のエスクローをクローズします。クローズしたアカウントの rent は署名者に渡されます。この2つの instructions は同じアカウントを取り、署名者だけが異なります。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { getCancelDvpInstruction, getRejectDvpInstruction } from "./dvp";
+
+    const unwindAccounts = {
+      swapDvp,
+      mintA,
+      mintB,
+      dvpAtaA: escrowA,
+      dvpAtaB: escrowB,
+      userAAtaA,
+      userBAtaB,
+      tokenProgramA,
+      tokenProgramB,
+      memoProgram: MEMO_PROGRAM_ADDRESS,
+      legAExtrasCount: 0,
+    };
+
+    // Signed by the settlement authority:
+    const cancelInstruction = getCancelDvpInstruction({
+      settlementAuthority: authoritySigner,
+      ...unwindAccounts,
+    });
+
+    // Or signed by either party:
+    const rejectInstruction = getRejectDvpInstruction({
+      signer: userBSigner,
+      ...unwindAccounts,
+    });
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::{CancelDvpBuilder, RejectDvpBuilder};
+
+    // Signed by the settlement authority:
+    let cancel_ix = CancelDvpBuilder::new()
+        .settlement_authority(authority)
+        .swap_dvp(swap_dvp)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .dvp_ata_a(escrow_a)
+        .dvp_ata_b(escrow_b)
+        .user_a_ata_a(user_a_ata_a)
+        .user_b_ata_b(user_b_ata_b)
+        .token_program_a(token_program_a)
+        .token_program_b(token_program_b)
+        .memo_program(MEMO_PROGRAM_ID)
+        .leg_a_extras_count(0)
+        .instruction();
+
+    // Or signed by either party:
+    let reject_ix = RejectDvpBuilder::new()
+        .signer(user_b)
+        .swap_dvp(swap_dvp)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .dvp_ata_a(escrow_a)
+        .dvp_ata_b(escrow_b)
+        .user_a_ata_a(user_a_ata_a)
+        .user_b_ata_b(user_b_ata_b)
+        .token_program_a(token_program_a)
+        .token_program_b(token_program_b)
+        .memo_program(MEMO_PROGRAM_ID)
+        .leg_a_extras_count(0)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+残高のあるレッグについては、返金先アカウント(`userAAtaA`、`userBAtaB`)が存在している必要があります。未初期化の返金先アカウントではトークン転送が失敗し、instruction は巻き戻されます。一度も入金されていないレッグは転送が不要なため、アカウントが存在しなくても問題ありません。
+
+## 遅れて届いたデポジットを回収する
+
+Settle、Cancel、Reject はいずれも両方のエスクロー token account をクローズするため、クローズ済みのエスクローへの通常の転送は失敗します。クローズ後にデポジットが着金するのは、何らかの方法で先にエスクローが再作成された場合に限られます。たとえば、転送の前に create-idempotent の associated token account instruction を含む入金トランザクションが、相手方が Reject を送信した時点で処理中だったケースです。この場合、トークンはトレードがすでに存在しないエスクローに残ります。レコードは消えているため Reclaim では見つけられず、nonce の tombstone があるため、同じアドレスに新しいトレードが作成されてデポジットを奪われることもありません。
+
+`RecoverDvp` を使用するには、レッグの当事者が元の seed の入力値(決済権限者、両当事者、両ミント、nonce)を指定します。プログラムはレコードのアドレスを再導出し、トレードが存在した証拠としてその tombstone を要求します。その上でエスクローを署名者自身の token account に払い出してクローズし、エスクローの rent を署名者に返します。署名者のレッグは、どちらの当事者が署名するかで決まります。`user_a` なら `mint_a`、`user_b` なら `mint_b` です。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+    import { DVP_SWAP_PROGRAM_PROGRAM_ADDRESS, getRecoverDvpInstruction } from "./dvp";
+
+    const [nonceTombstone] = await getProgramDerivedAddress({
+      programAddress: DVP_SWAP_PROGRAM_PROGRAM_ADDRESS,
+      seeds: ["nonce", getAddressEncoder().encode(swapDvp)],
+    });
+
+    const recoverInstruction = getRecoverDvpInstruction({
+      signer: userASigner,
+      swapDvp,
+      nonceTombstone,
+      mint: mintA,
+      dvpEscrowAta: escrowA,
+      signerDestAta: userAAtaA,
+      tokenProgram: tokenProgramA,
+      memoProgram: MEMO_PROGRAM_ADDRESS,
+      settlementAuthority,
+      userA,
+      userB,
+      mintA,
+      mintB,
+      nonce,
+    });
+
+    await client.sendTransaction([recoverInstruction]);
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::RecoverDvpBuilder;
+
+    let recover_ix = RecoverDvpBuilder::new()
+        .signer(user_a)
+        .swap_dvp(swap_dvp)
+        .nonce_tombstone(nonce_tombstone)
+        .mint(mint_a)
+        .dvp_escrow_ata(escrow_a)
+        .signer_dest_ata(user_a_ata_a)
+        .token_program(token_program_a)
+        .memo_program(MEMO_PROGRAM_ID)
+        .settlement_authority(settlement_authority)
+        .user_a(user_a)
+        .user_b(user_b)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .nonce(nonce)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+回収は、当事者が作成時のパラメーターを保持していることが前提です。トレードに入金するシステムは、トレードがクローズされ、エスクローの残高が空であることを確認するまで、各注文とともに seed の入力値を保存しておいてください。
+
+## 注記
+
+- **フリーズされたレッグ。** ゲート付きミントでは、フリーズされたエスクローがあると、フリーズ権限者が解除するまで、これらの instructions が実行するトークン転送がブロックされます。[概要](/developers/docs/defi/dvp-program#mint-configuration-constraints)を参照してください。
+- **作成後のミントの変更。** 巻き戻しの経路では、プログラム自身のチェックが回収を妨げないよう、拡張機能とミント権限のチェックを省略します。token program 自体のルールは引き続き適用されます。ミントは供給量がゼロの場合にのみクローズできるため、エスクローに残高がある間は変更できません。ただし、遅れて届いたデポジットが着金する前にミントがクローズされ、NonTransferable や転送手数料付きで再作成されると、そのデポジットは移動不能になるか、手数料が発生する可能性があります。これは[サポートされているトークン](/developers/docs/defi/dvp-program#supported-tokens)に記載されているミント権限への依存にあたります。
+
+## 次のステップ
+
+- [DvP プログラム](/developers/docs/defi/dvp-program): 概要、サポートされているトークン、ミント設定の制約
+- [委任を使った Delivery vs Payment (DvP)](/developers/docs/tokenization/dvp): プログラムを使わず、委任された権限で行う同様の交換

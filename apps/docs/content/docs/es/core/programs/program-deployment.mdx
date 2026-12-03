@@ -1,0 +1,91 @@
+---
+title: Despliegue de programas
+sidebarTitle: "Despliegue de programas"
+description: Despliegue, actualización y verificación de programas de Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/builtin-programs
+  - /developers/docs/core/transactions
+---
+
+<Info>
+  **Resumen**
+
+  Los programas desplegados mediante loader-v3 pueden actualizarse cuando hay una autoridad de actualización configurada. Revocar la autoridad hace que el programa sea inmutable. Abarca el mecanismo de actualización, las instrucciones de despliegue y actualización de loader-v3, la verificación de compilaciones y los programas loader disponibles.
+</Info>
+
+## Despliegue de programas
+
+<Columns cols={2}>
+  <Card title="Rust nativo" href="/developers/docs/programs/deploying">
+    Despliega con la CLI de Solana mediante `solana program deploy`.
+  </Card>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs/quickstart/local">
+    Despliega con el framework Anchor mediante `anchor program deploy`.
+  </Card>
+</Columns>
+
+## Actualización de programas
+
+Para actualizar un programa, una cuenta debe poseer la autoridad de actualización (normalmente, la cuenta que [desplegó el programa](/developers/docs/programs/deploying) originalmente).
+Durante el despliegue o la actualización, el nuevo bytecode se sube a una cuenta de búfer temporal y después se escribe en la program data account. Establecer la autoridad de actualización en `None` hace que el programa sea inmutable e impide de forma permanente cualquier actualización posterior.
+
+### Mecanismo de actualización
+
+Cuando se procesa
+[`UpgradeableLoaderInstruction::Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662),
+el runtime:
+
+1. Verifica que la Program account sea escribible y que pertenezca a loader-v3.
+2. Verifica que la cuenta Buffer contenga un estado `Buffer` con la autoridad correcta.
+3. Verifica que el `upgrade_authority_address` de la ProgramData account coincida y no sea `None`.
+4. Verifica que el programa no se haya desplegado ya en el slot actual
+   (`clock.slot != slot`).
+5. Carga y verifica los nuevos bytes ELF del búfer.
+6. Copia el nuevo bytecode del búfer a la ProgramData account y pone a cero los bytes restantes.
+7. Financia la ProgramData account hasta alcanzar la exención de rent.
+8. Vacía la cuenta de búfer (establece sus lamports en 0) y trunca sus datos.
+9. La nueva versión entra en vigor en el siguiente slot (`deployment_slot + 1`).
+
+La propia Program account (su estado y el puntero `programdata_address`) no cambia durante una actualización. Solo se actualizan el bytecode y los metadatos de slot de la ProgramData account.
+
+## Referencia de instrucciones de loader-v3
+
+Loader-v3 (BPF Loader Upgradeable) es el loader predeterminado actual para desplegar programas en Solana.
+
+| Instrucción                                                                                                  | Descripción                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`InitializeBuffer`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L454)      | Establece el estado de una cuenta de búfer en `Buffer` con la autoridad especificada. Falla si ya está inicializada.                                                                                                                                        |
+| [`Write`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L469)                 | Escribe bytes en el desplazamiento especificado de una cuenta de búfer. La autoridad debe firmar.                                                                                                                                                               |
+| [`DeployWithMaxDataLen`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L498)  | Crea un programa nuevo: deriva la dirección de ProgramData, crea la ProgramData account mediante CPI al System Program, verifica y despliega el ELF desde el búfer, establece el estado de la Program account y la marca como ejecutable.                   |
+| [`Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)               | Reemplaza el bytecode de la ProgramData account de un programa existente a partir de un búfer.                                                                                                                                                            |
+| [`SetAuthority`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L835)          | Cambia la autoridad de una cuenta Buffer o ProgramData. Establecerla en `None` en ProgramData hace que el programa sea inmutable. La autoridad de Buffer no puede establecerse en `None`.                                                                            |
+| [`SetAuthorityChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L892)   | Igual que `SetAuthority`, pero requiere que la nueva autoridad también firme la transacción.                                                                                                                                                            |
+| [`Close`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L960)                 | Cierra una cuenta de búfer, no inicializada o ProgramData transfiriendo sus lamports a un destinatario. Cerrar ProgramData también escribe una marca `Closed` en la caché de programas. No se puede cerrar un programa que se desplegó en el slot actual. |
+| [`ExtendProgram`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1058)        | Amplía la asignación de la ProgramData account en bytes adicionales. Sin permisos: ninguna autoridad firma y el pagador financia el rent adicional. Desde [SIMD-0431](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0431-minimum-extend-program-size.md), cada llamada debe añadir al menos 10 240 bytes, salvo que amplíe la cuenta hasta el tamaño máximo. `solana program extend` y `solana program deploy` (cuando una actualización necesita más espacio) envían esta instrucción. |
+| [`ExtendProgramChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1071) | Igual que `ExtendProgram`, pero la autoridad de actualización debe firmar. Controlada por una feature: la feature está inactiva en Mainnet y Devnet, por lo que la instrucción falla con `InvalidInstructionData`.                                                            |
+
+## Verificación de programas
+
+Solana admite [compilaciones verificables](/developers/docs/programs/verified-builds), que permiten a los usuarios confirmar que el bytecode on-chain de un programa coincide con su código fuente público.
+El framework Anchor ofrece
+[compatibilidad integrada](https://www.anchor-lang.com/docs/verifiable-builds) con las compilaciones verificables.
+
+Para consultar el estado de verificación de un programa desplegado, busca su ID de programa en
+[Solana Explorer](https://explorer.solana.com/address/PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY)
+o usa la
+[CLI de compilaciones verificables de Solana](https://github.com/solana-foundation/solana-verifiable-build)
+para verificar de forma independiente los programas on-chain.
+
+## Programas loader
+
+| Loader                     | Dirección                                       | Actualizable                         | Descripción                                           |
+| -------------------------- | --------------------------------------------- | ----------------------------------- | ----------------------------------------------------- |
+| **Native Loader**          | `NativeLoader1111111111111111111111111111111` | Solo mediante una actualización del software del validator | Posee los programas integrados (System, Vote, Compute Budget) y otros loaders |
+| **BPF Loader (v1)**        | `BPFLoader1111111111111111111111111111111111` | No (gestión de loaders deshabilitada)     | Programas heredados                                       |
+| **BPF Loader (v2)**        | `BPFLoader2111111111111111111111111111111111` | No (gestión de loaders deshabilitada)     | Programas heredados                                       |
+| **BPF Loader Upgradeable** | `BPFLoaderUpgradeab1e11111111111111111111111` | Sí, si se ha establecido una autoridad de actualización    | Posee todos los programas recién desplegados                      |

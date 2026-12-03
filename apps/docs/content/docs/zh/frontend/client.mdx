@@ -1,0 +1,250 @@
+---
+title: Kit 客户端
+description:
+  使用 Kit 插件构建 Solana 客户端,用于 RPC、签名和发送交易。
+---
+
+`@solana/kit` 提供了 `createClient`,这是一个可以通过插件扩展的轻量宿主。每个
+插件都会增加一种能力——RPC 连接、签名器、交易规划——
+组合后的客户端可同时支撑脚本、服务器路由和 UI。
+
+<Info>
+  正在构建 React 应用?[React 指南](/developers/docs/frontend/react-hooks)通过 `@solana/react` 封装了
+  同一个客户端,让组件可以通过 hook 读取钱包状态和 RPC 数据。
+  请从那里开始,需要更精细的控制时再回到这里。
+</Info>
+
+## 安装
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system
+```
+
+可使用任意包管理器。Kit 为 v7+,`@solana/kit-plugin-*` 系列包为
+0.13+。`@solana-program/system` 提供[发送交易](#send-a-transaction)中使用的转账指令。
+
+<Security title="Lock your dependency versions">
+  - 提交 lockfile,并在 CI 和部署时使用 `npm ci` 或
+    `pnpm install --frozen-lockfile` 进行安装。
+  - 像审查其他代码变更一样,在 pull request 中审查 lockfile 的变更。
+  - 通过包管理器的发布时长设置(例如 pnpm 的 `minimumReleaseAge`),
+    将新版本延后几天再使用。
+  - 启用 Dependabot 或 GitHub 安全警报,并在安全公告
+    涉及你所使用的包时及时升级。
+  - 请从这些文档中复制包名。Kit 及其插件发布在
+    `@solana` 下,程序客户端发布在 `@solana-program` 下。
+  - 仅允许确有需要的包运行依赖安装脚本。
+</Security>
+
+## 创建客户端
+
+使用 `.use(...)` 组合插件。先设置签名器,再设置 RPC 连接。
+`solanaDevnetRpc()` 会添加 `client.rpc`、订阅、交易
+规划器/执行器以及 `client.sendTransaction` 辅助方法——因此应用很少
+需要自行拼装这些部分。
+
+```ts
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+const slot = await client.rpc.getSlot().send();
+console.log("current slot", slot);
+```
+
+`signer` 插件会同时设置手续费支付方和应用身份。RPC 套件
+要求先设置好支付方,因此顺序很重要。
+
+### 签名器变体
+
+`@solana/kit-plugin-signer` 提供三种角色,这样你只需授予客户端
+所需的权限:
+
+- `signer(x)` — 同时设置 `client.payer` 和 `client.identity`。
+- `payer(x)` — 仅作为手续费支付方。
+- `identity(x)` — 仅作为应用授权方。
+
+每种角色都有 `*FromFile(path)`(Node)、`generated*()`、`generated*WithSol(amount)`
+以及 `airdrop*()` 变体,适用于测试和脚本。`*WithSol` 和 `airdrop*`
+变体会调用 `client.airdrop`,因此请在本地 validator 上使用。
+
+## 发送交易
+
+使用生成的程序客户端构建指令,然后将其交给
+`client.sendTransaction`。规划器会解析 blockhash、估算计算量、
+使用客户端的支付方签名,并提交交易。
+
+[创建客户端](#create-a-client)中的支付方是一个没有 SOL 的新 keypair,
+因此它暂时无法支付手续费或转账。`client.airdrop` 会调用
+网络的 RPC 水龙头,而公共 devnet 已不再提供该服务,因此请在
+本地 validator 上为支付方充值,或加载你自己已充值的 devnet keypair:
+
+<Tabs>
+<Tab title="Local validator">
+
+使用 `surfpool start`(需安装
+[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started))或
+`solana-test-validator` 启动本地 validator。此版本将 `solanaDevnetRpc()` 替换为
+`solanaLocalRpc()`,并在转账前向支付方空投 1 SOL:
+
+```ts
+import { address, createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaLocalRpc());
+
+await client.airdrop(payer.address, lamports(1_000_000_000n)); // 1 SOL
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // replace with the recipient
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+</Tab>
+<Tab title="Devnet">
+
+创建一个 keypair 文件并打印其地址:
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --outfile payer.json
+solana-keygen pubkey payer.json
+```
+
+将该地址粘贴到 [Solana Faucet](https://faucet.solana.com/) 以获取
+devnet SOL。此版本使用 `signerFromFile` 加载该文件,而不是
+生成新的签名器:
+
+```ts
+import { address, createClient, lamports } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signerFromFile } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const client = await createClient()
+  .use(signerFromFile("payer.json"))
+  .use(solanaDevnetRpc());
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // 替换为收款方
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+该密钥文件是私钥,请勿将其纳入版本控制。
+
+</Tab>
+</Tabs>
+
+`sendTransaction` 会返回一个结果对象;交易签名位于
+`result.context.signature`。它会断言该计划可放入单笔交易,否则
+会抛出错误——当一批指令可能跨越多笔交易时,请使用 `sendTransactions`。
+
+## 选择 RPC 套件
+
+`@solana/kit-plugin-rpc` 提供各集群的预设:
+
+- `solanaDevnetRpc()` — devnet 默认配置。它会添加 `client.airdrop`,但
+  公共 devnet RPC 已不再提供空投服务;请从
+  [Solana Faucet](https://faucet.solana.com/) 获取 devnet SOL。
+- `solanaMainnetRpc({ rpcUrl: "https://..." })` — 主网;`rpcUrl` 为
+  必填项,使用空投会导致编译期错误。
+- `solanaLocalRpc()` — 本地 validator 使用 `http://127.0.0.1:8899`,
+  `client.airdrop` 可正常使用。
+- `solanaRpc({ rpcUrl })` — 任意端点。
+
+只有 devnet、testnet 和本地预设带有默认 URL;若在没有配置的情况下
+调用主网预设,则会抛出错误。
+
+```ts
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpc({ rpcUrl: "https://your-rpc-provider.example" }));
+```
+
+<Security title="Keep RPC API keys out of the browser">
+  在浏览器代码中传给 `solanaRpc` 的 RPC URL 会随你的 JavaScript
+  包一同发布,其中包含的任何 API 密钥也会一并暴露。在浏览器中,请使用
+  服务商限定为你的域名的端点并为其设置用量限制,或者通过
+  对每个客户端限流的服务器路由发送请求。请对 `rpcSubscriptionsUrl` 应用同样的
+  限制,它默认使用 `rpcUrl` 并采用 `ws`
+  或 `wss` 协议。请参阅
+  [RPC 安全](/developers/docs/tools/security#rpc-security)。
+</Security>
+
+### 精细组合
+
+预设已打包 RPC 连接、规划器、执行器和发送辅助方法,因此
+大多数应用无需单独使用这些部分。仅在需要定制其中某一部分时,
+才改用精细粒度的插件——例如自定义规划器或不同的订阅
+通道。这种方式还需要 `@solana/kit-plugin-instruction-plan`,而预设
+本已为你包含了它:
+
+```ts
+import {
+  solanaRpcConnection,
+  rpcAirdrop,
+  rpcTransactionPlanner,
+  rpcTransactionPlanExecutor
+} from "@solana/kit-plugin-rpc";
+import { planAndSendTransactions } from "@solana/kit-plugin-instruction-plan";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpcConnection({ rpcUrl: "https://api.devnet.solana.com" }))
+  .use(rpcAirdrop())
+  .use(rpcTransactionPlanner())
+  .use(rpcTransactionPlanExecutor())
+  .use(planAndSendTransactions());
+```
+
+## 添加程序客户端
+
+生成的 `@solana-program/*` 包会提供客户端插件,使程序调用
+直接挂载在客户端上。安装所需的程序,然后使用 `.use()` 引入其插件:
+
+```ts
+import { tokenProgram } from "@solana-program/token";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaDevnetRpc())
+  .use(tokenProgram()); // adds client.token
+```
+
+## 无需浏览器钱包的签名
+
+在 API 路由、worker 或脚本中以无头方式运行?请使用后端
+密钥管理服务签名,而不是直接使用原始 keypair。请参阅
+[Keychain](/developers/docs/tools/keychain) 和
+[生产环境中的签名](/developers/docs/core/transactions/signing-in-production)。
+
+## Solana 开发者的常见模式
+
+- **共享配置**:在核心模块中只构建一次客户端,然后导入到
+  脚本、服务器路由和 UI 中。
+- **服务器端读取**:仅包含 `signer` + `solanaRpc` 的客户端(无钱包
+  插件)即可在服务器端读取账户并模拟交易。
+- **本地测试**:将 RPC 套件替换为来自
+  `@solana/kit-plugin-litesvm` 的 `.use(litesvm())`,即可在内存中的
+  validator 上运行(仅限 Node)。
+- **可测试性**:组合后的客户端易于模拟——无需浏览器钱包即可
+  对 RPC 响应或签名器进行打桩。

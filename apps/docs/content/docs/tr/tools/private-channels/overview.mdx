@@ -1,0 +1,280 @@
+---
+title: Genel Bakış
+description: Private Channels protokolünün mimarisi ve veri akışı
+---
+
+<Warning>
+  OtterSec, Private Channels'ı denetledi (2 Eylül 2026 tarihli, `977327b` ve `d2a25b3`
+  commit'lerine ait üç rapor); Cantina ise projeyi yeniden inceledi (19 Ekim
+  2026, `641a5f1b` commit'i). Raporlar deponun
+  [`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits)
+  klasöründe yer almaktadır. Bu dokümanlar, devnet programının kaynağı olan `c9e2240` commit'ini temel almaktadır ve denetim bulgularına yönelik birçok düzeltme bu commit'ten sonra eklenmiştir. Gerçek fonlarla kullanmadan önce dağıttığınız commit'in ve yapılandırmanın tam olarak incelenmesini sağlayın.
+</Warning>
+
+<Info>
+  **Bir örnek mi dağıtıyorsunuz?** [Operatör
+  kılavuzuna](/developers/docs/tools/private-channels/operators) gidin. **Mevcut bir örneğe mi entegre oluyorsunuz?**
+  [Hızlı Başlangıç](/developers/docs/tools/private-channels/quickstart/installation) bölümüne gidin. Bu sayfa, her iki kitle için de mimari referansıdır.
+</Info>
+
+## Mimari
+
+Private Channels dört bileşenden oluşur: zincir üstünde çalışan iki Solana programı
+(Escrow ve Withdraw) ve zincir dışında çalışan iki servis (Gateway ve Auth Service).
+Bunlar birlikte, fonların Mainnet üzerinde bulunduğu ancak transferlerin zincir dışında
+sonuçlandığı bir state channel protokolü oluşturur.
+
+### Escrow Program
+
+Escrow Program, yatırılan SPL token'ları tutan zincir üstü bir Solana programıdır.
+Sistemin güven dayanağıdır: tüm fonlar, bir operatör bunları serbest bırakmak için geçerli bir
+Sparse Merkle Tree dışlama kanıtı sunana kadar nihai olarak escrow içinde durur.
+
+- Program ID: `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- Bu ID, `declare_id!()` aracılığıyla program ikili dosyasına derlenir. Zincir dışı
+  servisler aynı ID'yi bir ortam değişkeninden değil, derleme zamanında oluşturulan
+  istemci crate'inden okur.
+- `Instance`, `AllowedMint` ve `Operator` PDA'larını yönetir
+- Talimatlar: `CreateInstance`, `AllowMint`, `BlockMint`, `AddOperator`,
+  `RemoveOperator`, `SetNewAdmin`, `Deposit`, `ReleaseFunds`, `ResetSmtRoot`
+
+### Withdraw Program
+
+Withdraw Program, Solana Mainnet üzerinde değil, private channel ağı üzerinde çalışır.
+Kullanıcılar, kanal tarafındaki token bakiyelerini yakmak için `WithdrawFunds` çağırır. Bu yakma işlemi
+fonları otomatik olarak serbest bırakmaz; operatöre bekleyen bir para çekme işlemi olduğunu
+bildirir. Ardından operatör, mutabakatı tamamlamak için geçerli bir SMT kanıtıyla Escrow
+Program üzerinde `ReleaseFunds` çağırır.
+
+- Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Bu ID, program ikili dosyasına derlenir. Zincir dışı servisler aynı
+  ID'yi bir ortam değişkeninden değil, derleme zamanında oluşturulan istemci crate'inden okur.
+
+### Gateway
+
+Gateway, istemci isteklerini kanal ağının yazma düğümüne (işlem gönderimi için) ve okuma düğümüne (sorgular için)
+yönlendiren, Solana JSON-RPC uyumlu bir proxy'dir. Şu ortam değişkenleriyle yapılandırılır: `GATEWAY_PORT`,
+`GATEWAY_WRITE_URL`, `GATEWAY_READ_URL`.
+
+Sağlık uç noktaları (kimlik doğrulaması gerekmez):
+
+- `GET /health` - canlılık kontrolü; `200 {"status":"ok"}` döndürür
+- `GET /ready` - derin hazır olma kontrolü, yazma ve okuma düğümlerini yoklar; `200 {"status":"ready"}` veya `503 {"status":"degraded"}` döndürür
+
+#### RPC Metodu Yönlendirme ve Erişim
+
+Gateway, `sendTransaction` metodunu yazma düğümüne, diğer tüm metotları ise
+okuma düğümüne yönlendirir. 64 KB'tan büyük istekler HTTP 413 ile reddedilir. Kimlik doğrulama
+etkin olduğunda, metot erişimi JWT rolüne göre kısıtlanır. Tam metot matrisi için
+**[Kimlik Doğrulama & Roller](/developers/docs/tools/private-channels/concepts/auth)** bölümüne bakın.
+
+### Auth Service
+
+Auth Service, gateway erişim kontrolü için HS256 JWT'ler (24 saat geçerlilik süreli) düzenleyen
+isteğe bağlı bir bileşendir. `JWT_SECRET` ortam değişkeni ayarlandığında etkinleşir.
+Ayarlanmazsa gateway tüm bağlantıları kabul eder.
+
+JWT claim'leri: `sub` (kullanıcı UUID'si), `role` (`"user"` veya `"operator"`), `iss`
+(`"private-channel-auth"`), `aud` (`"private-channel-gateway"`), `exp` (Unix
+zaman damgası). `iss` ve `aud`, gateway'in JWT yapılandırması tarafından doğrulanır;
+uygulama claim struct'ına deserialize edilmez: uygulama katmanı koduna yalnızca `sub`, `role` ve
+`exp` sunulur.
+
+Roller:
+
+- `user` - erişim yalnızca kendi doğrulanmış cüzdanlarıyla sınırlıdır; `getBlock`,
+  `getTransaction` veya `simulateTransaction` çağıramaz
+- `operator` - tüm sahiplik kontrollerini atlar; tüm RPC metotlarına erişebilir; veritabanında
+  tanımlanmış olmalıdır (self-servis yetki yükseltme yoktur)
+
+### Streamer
+
+Streamer, kanal durum güncellemelerini bağlı istemcilere gerçek zamanlı olarak ileten
+bir WebSocket sunucusudur ve RPC'yi yoklama ihtiyacını ortadan kaldırır. Durum değişiklikleri için
+PostgreSQL'i yoklar. Bu kılavuzun dağıttığı devnet stack'inin değil, temel Docker Compose stack'inin bir parçasıdır;
+[Yapılandırma referansına](/developers/docs/tools/private-channels/operators/configuration#service-port-reference) bakın.
+
+- Port: `8902`, `STREAMER_PORT` ile yapılandırılabilir
+- Bağlantı: `ws://localhost:8902`
+- Sağlık uç noktası: `GET /health` - herhangi bir dahili yoklama döngüsü 30 saniyeden fazla
+  takılırsa `503` döndürür
+
+<Warning>
+  WebSocket olay şeması henüz herkese açık olarak belgelenmemiştir. Resmi dokümantasyon
+  hazır olana kadar uygulama ayrıntıları için
+  [`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs)
+  dosyasına bakın.
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## İşlem Hattı
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+Gateway'e gönderilen işlemler, durumları kaydedilmeden önce beş aşamalı bir hattan geçer:
+
+1. **Dedup** - yinelenen işlemleri hatta girmeden önce filtreler
+2. **SigVerify** - işlem imzalarını imzalayanın açık anahtarına karşı doğrular
+3. **Sequencer** - geçerli işlemleri deterministik biçimde sıralayarak kanonik bir geçmiş oluşturur
+4. **Executor** - işlemleri kanalın hesap katmanında (BOB Cache + AccountsDB) çalıştırır ve
+   bakiyeleri zincir dışında günceller
+5. **Settler** - biriken işlem sonuçlarını PostgreSQL'e kaydeder ve
+   Redis önbelleğini günceller; bir sonraki blok döngüsü için yeni blockhash'ler üretir.
+   Mainnet mutabakatı (`ReleaseFunds` çağrısı) ayrı olarak
+   `operator-private-channel` servisi tarafından yürütülür
+
+## Temel Özellikler
+
+### Gizlilik
+
+Kanal katılımcıları arasındaki transferler Solana Mainnet'e kaydedilmez. Yalnızca
+yatırmalar (kanala giriş) ve nihai para çekmeler (kanaldan çıkış)
+zincir üstünde görünür. Karşı tarafların kimlikleri ve transfer tutarları, kanal işleyişi sırasında
+dışarıdaki gözlemcilere görünmez.
+
+### Performans
+
+Zincir dışı hat, Solana'nın blok süresini kritik yoldan çıkarır.
+Transferler, bir Solana bloğu onaylandığında değil, sequencer bunları işlediğinde onaylanır. Bu,
+uygulama katmanı transferleri için saniye altı kesinlik ve Solana'nın yerel
+TPS değerinin ötesinde bir işlem hacmi sağlar.
+
+### Mutabakat
+
+Her para çekme işlemi, zincir üstü bir Sparse Merkle Tree kanıtıyla korunur. SMT
+kökü, Escrow Program üzerindeki `Instance.withdrawal_transactions_root` alanında saklanır.
+`ReleaseFunds` çağrıldığında program önce, görülmemiş bir nonce için dışlama kanıtını mevcut zincir üstü köke
+karşı doğrular, ardından aynı nonce için ayrı bir dahil etme kanıtını
+çağıranın sağladığı yeni köke karşı doğrular. Program yeni kökü yalnızca
+her iki kontrol de geçtikten sonra saklar; böylece bir operatör anahtarı ele geçirilse bile çifte harcama
+mümkün olmaz.
+
+## Güvenlik Modeli
+
+**Admin anahtarı** - örnek oluşturmayı (`CreateInstance`) ve operatör tanımlamayı
+(`AddOperator` / `RemoveOperator`) kontrol eder. Admin anahtarının ele geçirilmesi,
+keyfi operatör tanımlanmasına olanak verir. `SetNewAdmin`, admin yetkisini tek adımda
+geri döndürülemez biçimde devreder; admin anahtarını buna göre koruyun.
+
+**Operatör anahtarları** - `ReleaseFunds` ve `ResetSmtRoot` çağırabilir. Mevcut zincir üstü köke karşı
+geçerli bir SMT dışlama kanıtı olmadan fonları serbest bırakamazlar. Zincir üstü `verify_smt_exclusion_proof` kontrolü,
+yetkisiz para çekmelere karşı son savunma hattıdır: ele geçirilmiş bir operatör anahtarı tek başına
+escrow'u boşaltmaya yetmez.
+
+**SMT kökü** - zincir üstünde `Instance.withdrawal_transactions_root` alanında saklanır.
+Her `ReleaseFunds` çağrısıyla atomik olarak güncellenir. Her kanıtın görülmemiş bir nonce'a
+dayanması gerektiğinden, bir operatör anahtarı ele geçirilse bile aynı kanal bakiyesinin
+çifte harcanması mümkün değildir.
+
+**Ağaç rotasyonu** - `Instance.current_tree_index`, ağaç dönemlerini izler. `ResetSmtRoot`
+çağrıldığında ağaç indeksini artırır ve önceki ağaç döneminin tüm nonce'larını geçersiz kılar;
+böylece yeni mutabakat döngüleri için temiz bir sayfa açılır.
+
+## Operasyonel Anahtar Güvenliği
+
+<Warning>
+  Zincir dışı servisler, yukarıdaki Güvenlik Modeli'nde açıklanan zincir üstü admin/operatör
+  yetkileriyle ilgisi olmayan kendi imzalayıcı terminolojisini kullanır.
+  `ADMIN_PRIVATE_KEY` her operatör servisi için zorunludur ve işlem
+  ücretlerini öder; ayrı ve isteğe bağlı bir `OPERATOR_PRIVATE_KEY`, `ReleaseFunds` ve `ResetSmtRoot` için
+  zincir üstü Operator imzasını sağlar ve ayarlanmadığında `ADMIN_PRIVATE_KEY` değerine
+  geri döner. Protokol düzeyindeki örnek admin anahtarını (`CreateInstance` / `AddOperator` / `SetNewAdmin`
+  için kullanılan) asla bu değişkenlerden birine koymayın ve çalışma zamanında erişime açmayın; bu anahtarı soğuk ve çevrimdışı tutun.
+</Warning>
+
+`ReleaseFunds` ve `ResetSmtRoot` iki zincir üstü imza gerektirir: ücret ödeyen
+(`ADMIN_PRIVATE_KEY` üzerinden) ve Operator PDA'nın yetkilisi
+(`OPERATOR_PRIVATE_KEY` üzerinden, ayarlanmamışsa `ADMIN_PRIVATE_KEY`). Bu dağıtım
+kılavuzunun devnet adım adım anlatımı, oluşturulan operatör keypair'ini
+`ADMIN_PRIVATE_KEY` içine koyar ve `OPERATOR_PRIVATE_KEY` değerini ayarlamadan bırakır; böylece aynı keypair
+iki imzalayıcı rolünü de üstlenir. `ADMIN_PRIVATE_KEY` içinde hangi anahtar varsa, ona
+sıcak cüzdan özel anahtarıyla aynı kontrolleri uygulayın:
+
+- Yalnızca gitignore'a eklenmiş `.env` dosyasında saklayın; asla `.env.devnet` içinde veya commit'lenmiş
+  herhangi bir yapılandırmada saklamayın
+- Üretim dağıtımları için düz metin bir ortam değişkeni yerine bir gizli bilgi yöneticisi
+  (AWS Secrets Manager, HashiCorp Vault) kullanmayı değerlendirin
+- Protokol düzeyindeki örnek admin keypair'i (`AddOperator` /
+  `SetNewAdmin` çağırmak için kullanılan) soğuk tutulmalıdır; yalnızca örnek kurulumu ve
+  operatör tanımlama sırasında gereklidir, çalışma zamanında gerekmez
+
+`SetNewAdmin`, admin haklarını **tek bir işlemde geri döndürülemez biçimde** devreder:
+mevcut adminin, yeni adminin iş birliği olmadan geri alma yolu yoktur.
+Hedef adresi doğrulamadan çağırmayın.
+
+## Sonraki Adımlar
+
+<Columns cols={2}>
+  <Card
+    title="Hızlı Başlangıç"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Ortamınızı kurun ve TypeScript istemcileri oluşturun.
+  </Card>
+  <Card title="Kanallar" href="/developers/docs/tools/private-channels/concepts/channels">
+    Katılımcıları ve kanal yaşam döngüsünü anlayın.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Para çekme kanıtlarının zincir üstünde nasıl doğrulandığını anlayın.
+  </Card>
+  <Card
+    title="Talimatlar"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    Tüm programlar için eksiksiz talimat referansı.
+  </Card>
+</Columns>

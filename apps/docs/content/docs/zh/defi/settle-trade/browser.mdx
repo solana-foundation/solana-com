@@ -1,0 +1,72 @@
+---
+title: "阅读交易代码"
+sidebarTitle: "阅读代码"
+description: "阅读如何依据 Pyth 价格源为交易定价、通过 DvP 程序记录交易，并在一笔交易中完成双向结算的代码，然后逐步查看其输出。"
+---
+
+import Stepper from "/snippets/paths/en/settle-trade/stepper-2.mdx";
+import Price from "/snippets/examples/paths/defi/settle-trade/price.mdx";
+import Trade from "/snippets/examples/paths/defi/settle-trade/trade.mdx";
+import Program from "/snippets/concepts/en/program.mdx";
+import Cpi from "/snippets/concepts/en/cpi.mdx";
+
+<Stepper />
+
+这是上一步中那笔交易背后的代码，分为两个文件：
+`price.ts` 负责读取价格并将股份换算为 USDC，`trade.ts`
+负责记录、注资并结算交易。点击每个代码块下方的 **运行**，即可在本地测试网络（Surfpool）上逐步查看其输出。浏览器不会发送任何内容，
+也无需安装任何东西。
+
+## 1. 为交易定价
+
+<Price />
+
+Pyth 价格源账户保存着某一个价格源的 Pyth 最新价格，任何人都可以通过普通的账户查询读取它。代码会读取 USDC/USD 价格源账户
+<span className="sol-address" data-address="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX"><Tooltip headline="Pyth USDC/USD price feed account" tip="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX" cta="View on Solana Explorer" href="https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX">`Dpw1…eFbX`</Tooltip><span className="nojs-only">（[Pyth USDC/USD 价格源账户](https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX)）</span></span>
+并在使用价格之前对其进行检查：
+
+1. **所有者。** 该账户必须属于 Pyth 的接收程序
+   (`rec5EKMG…LtFJ`)。任何人都可以创建一个字节看起来像价格的账户，
+   但只有该程序才能写入它所拥有的账户。
+2. **布局与价格源。** 前 8 个字节用于标识 `PriceUpdateV2`
+   账户，其中的价格源 ID 必须是 USDC/USD。
+3. **验证。** 该更新必须已完全验证（第 40 个字节为 `1`）。
+4. **时效。** `publishTime` 距今最多不能超过 `MAX_PRICE_AGE_SECONDS`，默认为 120 秒。
+   Pyth 在主网上每 55 秒更新一次该价格源，或在价格波动 0.5% 时更快更新（[受资助的价格源](https://docs.pyth.network/price-feeds/core/push-feeds/solana)）。
+5. **置信度。** Pyth 会随每个价格发布一个置信区间。
+   如果某个价格的区间宽度超过该价格的 0.5%，代码将拒绝使用该价格。
+
+随后，`priceTrade` 会按该价格将美元金额换算为 USDC，并向上取整到下一个基本单位。Pyth 的值是带指数的整数：
+`price` 为 `99987452`、指数为 `-8`，即表示 0.99987452。
+
+价格源地址和接收程序地址在主网和开发网上是相同的（参见 Pyth 的[合约地址](https://docs.pyth.network/price-feeds/core/contract-addresses/solana)）。
+
+## 2. 记录、注资与结算
+
+<Trade />
+
+`trade.ts` 使用由 DvP 程序的 IDL 生成的客户端（`./dvp`）。
+
+- **`createTrade`** 根据代理方、双方当事人、两种 mint 以及一个随机 nonce 推导出交易记录的地址，
+  并发送 `CreateDvp`，附带双方金额和一天后到期的有效期。代理方为记录和两个托管账户支付押金，并在结算时取回。随后
+  `verifyTrade` 会回读该记录。
+- **`verifyTrade`** 会检查该记录是否归 DvP 程序所有、是否恰好为 458 字节、是否位于其条款推导出的地址，
+  以及是否包含约定的当事人、mint、金额和收款地址。任何人都可以创建记录，因此各方在依据记录采取行动之前都要先进行检查（参见
+  [验证条款](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms)）。
+  `settle` 在代理方签名之前会运行同样的检查。
+- **`approveEscrow`** 使用发行方的冻结权限解冻 LSF 托管账户。
+  否则，卖方向被冻结账户的转账将会失败。
+- **`fundAssetLeg`** 和 **`fundCashLeg`** 是向托管账户进行的普通 `TransferChecked`
+  转账。LSF 是 Token-2022 代币，USDC 是 SPL Token 代币；同一笔交易可以混用这两种代币。
+- **`settle`** 会创建结算款项所要支付到的四个 token account（如果它们尚不存在），并发送由代理方签名的 `SettleDvp`。程序会检查两个托管账户，将 4 个 LSF 转给买方，将 USDC 转给卖方，
+  退还多余部分，并关闭交易记录和两个托管账户。
+- **`settleUnfunded`** 使用 `skipPreflight` 发送同样的结算，
+  这样失败的尝试也会上链，代码便可读取其错误信息。
+
+<Program />
+
+<Cpi />
+
+DvP 程序在同一笔结算交易中，通过调用 Token-2022 程序完成 LSF 一侧的转移，并调用 Token Program 完成 USDC 一侧的转移。
+
+如需自行运行这段代码并修改交易，请继续下一步。

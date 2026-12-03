@@ -1,0 +1,227 @@
+---
+title: Torne-se um facilitador x402
+sidebarTitle: "Facilitador x402"
+description:
+  Escolha, integre e opere um facilitador x402 para a verificação e a liquidação de pagamentos na Solana.
+"og:title": Verify and Settle x402 Payments on Solana
+"twitter:title": Verify and Settle x402 Payments on Solana
+---
+
+Um facilitador x402 realiza a verificação e a liquidação de pagamentos para um ou mais
+servidores de recursos. Ele permite que uma API aceite pagamentos onchain sem colocar a lógica de RPC,
+envio de transações e fee payer em cada processo da aplicação.
+
+Um facilitador é uma função arquitetural, não um terceiro obrigatório. Você pode usar
+um serviço gerenciado, operar um facilitador separado ou autofacilitar dentro
+do seu servidor de recursos.
+
+## Interface do facilitador
+
+O x402 V2 define três operações HTTP:
+
+| Endpoint     | Finalidade                                                                       |
+| ------------ | ----------------------------------------------------------------------------- |
+| `/supported` | Lista as versões de protocolo, esquemas, redes, extensões e signatários compatíveis |
+| `/verify`    | Verifica um payload de pagamento em relação aos seus requisitos sem liquidá-lo         |
+| `/settle`    | Envia ou conclui o pagamento e retorna o resultado da liquidação            |
+
+Seu servidor de recursos deve consultar `/supported` durante a inicialização ou o deploy. Não
+anuncie uma opção de pagamento até que o facilitador selecionado confirme o suporte
+para aquela versão exata do x402, esquema e rede Solana.
+
+```bash
+curl https://facilitator.example/supported
+```
+
+Para testar na devnet, você pode usar o facilitador público em
+`https://x402.org/facilitator`. A resposta de `/supported` lista o esquema
+`exact` na devnet da Solana (`solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`) com o fee
+payer com o qual ele assina:
+
+```bash
+curl https://x402.org/facilitator/supported
+```
+
+## Verificação antes do atendimento
+
+A ordem segura da requisição é:
+
+1. Analise o payload `PAYMENT-SIGNATURE` com uma biblioteca de protocolo.
+2. Compare-o com os `PaymentRequirements` exatos oferecidos originalmente.
+3. Verifique o payload localmente ou por meio de `/verify`.
+4. Execute a operação do recurso somente se o fluxo de pagamento escolhido permitir
+   a liquidação após o atendimento.
+5. Chame `/settle` e retorne `PAYMENT-RESPONSE` com o resultado.
+
+Esquemas diferentes podem definir ordens de atendimento diferentes. Por exemplo, um
+fluxo de autorização pode verificar antes da operação do recurso e liquidar depois dela,
+enquanto outro esquema pode exigir a liquidação antes do atendimento. Siga o fluxo
+declarado pelo esquema selecionado em vez de presumir uma única ordem para todos os
+pagamentos.
+
+<Warning>
+  **Trate as respostas do facilitador como decisões de pagamento**
+
+  Autentique o tráfego do facilitador, valide cada resposta, use timeouts
+  rigorosos e falhe de forma segura (fail closed). Um erro de rede ou uma resposta malformada não é prova
+  de pagamento.
+</Warning>
+
+## Escolha um modelo de implantação
+
+| Modelo                   | Use quando                                                        | Principal responsabilidade                                                    |
+| ----------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Facilitador gerenciado     | Você quer a menor superfície operacional possível                       | Avaliar redes compatíveis, modelo de confiança, disponibilidade e política de dados  |
+| Hospedagem própria dedicada   | Várias APIs compartilham a infraestrutura de assinatura e liquidação        | Proteger chaves, RPCs, armazenamento, escalabilidade e atualizações                      |
+| Facilitação em processo | Um serviço precisa de controle total e pode operar componentes da cadeia | Manter o código de pagamento isolado e impedir que a carga de requisições o esgote |
+
+### Facilitação em processo com o Pay
+
+O [Pay.sh](/developers/docs/payments/pay-sh) executa a facilitação em processo com
+um único comando. O gateway retorna o desafio `402`, verifica e liquida o
+pagamento por conta própria e, em seguida, atende ou encaminha a requisição para a sua API, de modo que você não
+precisa executar um facilitador separado. Estas etapas exigem `pay` 0.29.0 ou posterior. Para testar o
+fluxo localmente primeiro, execute `pay --sandbox gate demo`.
+
+1. Gere um arquivo de paywall:
+
+   ```shell
+   pay gate scaffold paywall.yml
+   ```
+
+2. Substitua a linha `forward_url:` em `paywall.yml` por um bloco `routing` que
+   aponte para a sua API. No `pay` 0.29.0, o scaffold ainda grava `forward_url`,
+   e `pay gate api` rejeita o arquivo com `` missing field `routing` ``:
+
+   ```yaml paywall.yml
+   routing:
+     type: proxy
+     url: https://api.example.com
+   ```
+
+3. Adicione o esquema x402 a cada endpoint medido. Sem `schemes`, o gateway
+   oferece apenas uma cobrança MPP (`mpp/charge`), não x402. Com `x402-exact`, a
+   resposta `402` também inclui um cabeçalho `PAYMENT-REQUIRED` do x402 V2 para o
+   esquema `exact`:
+
+   ```yaml paywall.yml
+   endpoints:
+     - method: POST
+       path: "v1/generate"
+       description: "Generate content"
+       metering:
+         schemes: [mpp-charge, x402-exact]
+         dimensions:
+           - direction: usage
+             unit: requests
+             scale: 1
+             tiers:
+               - price_usd: 0.001
+   ```
+
+   Use `schemes: [x402-exact]` para oferecer somente x402.
+
+4. Inicie o gateway com a carteira que recebe os pagamentos:
+
+   ```shell
+   pay gate api paywall.yml --recipient <your-wallet-address> --bind 127.0.0.1:1402
+   ```
+
+Não selecione um facilitador apenas porque a URL dele responde a `/supported`.
+Avalie como ele protege as chaves do fee payer, evita replay, confirma transações,
+lida com falhas parciais e relata incidentes.
+
+## Kora como infraestrutura de assinatura da Solana
+
+O [Kora](/developers/docs/tools/kora) é um nó assinador da Solana com validação de transações e
+políticas de patrocínio de taxas. Um facilitador x402 pode usar o Kora como backend de assinatura e
+envio:
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: Request with PAYMENT-SIGNATURE
+    API->>Facilitator: /verify
+    Facilitator->>Kora: Validate transaction policy
+    Kora-->>Facilitator: Verification result
+    API->>Facilitator: /settle
+    Facilitator->>Kora: Co-sign and submit
+    Kora->>Solana: Send transaction
+    Solana-->>Kora: Confirmation
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: Resource with PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="716a760a2fcc">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/716a760a2fcc.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 com Kora</p>
+
+O Kora não substitui o x402. O servidor de recursos e o facilitador ainda implementam
+os objetos e endpoints do x402 V2; o Kora aplica a política de transações da Solana e
+protege o signatário do fee payer por trás de sua interface RPC.
+
+Siga o [guia x402 do Kora](/developers/docs/tools/kora/guides/x402) para ver a
+demonstração e a configuração mantidas.
+
+## Checklist de produção
+
+### Chaves e política de transações
+
+- Armazene as chaves do facilitador e do fee payer em um backend de assinatura com
+  suporte de hardware ou remoto.
+- Inclua na allowlist os programas System, Compute Budget, Token, Token-2022 e Associated Token
+  somente conforme exigido pelo esquema compatível.
+- Rejeite contas graváveis, autoridades de transferência, destinatários, mints,
+  instruções e preços de computação inesperados antes de assinar.
+- Mantenha as contas que recebem pagamentos separadas das contas operacionais de fee payer.
+
+### Replay e idempotência
+
+- Persista os identificadores de pagamento consumidos e as assinaturas de transação em um armazenamento
+  compartilhado e durável.
+- Torne a verificação e o consumo atômicos para que duas instâncias do servidor não possam aceitar a
+  mesma autorização simultaneamente.
+- Exija uma chave de idempotência para operações de recursos com efeitos colaterais.
+- Retorne o resultado original para uma nova tentativa legítima em vez de cobrar novamente.
+
+### Disponibilidade e tratamento de falhas
+
+- Defina timeouts limitados para `/verify`, `/settle`, envio via RPC e
+  confirmação.
+- Diferencie liquidações rejeitadas, expiradas, pendentes, confirmadas e com falha.
+- Não reconstrua nem assine novamente uma transação após a expiração do blockhash sem pedir
+  ao pagador que autorize a nova transação.
+- Use mais de um endpoint RPC e monitore a atualidade do blockhash, a latência de
+  confirmação e o saldo do fee payer.
+
+### Observabilidade
+
+Registre o recurso, o ID do desafio, o esquema e a rede selecionados, o valor, o ativo,
+o destinatário, o endereço do pagador, a assinatura da transação, o nível de confirmação, a latência
+e o status final. Nunca registre em log credenciais de pagamento codificadas, bearer tokens, chaves
+privadas ou respostas brutas do signatário.
+
+Configure alertas para falhas de liquidação, tentativas de replay, rejeições de política, ativos
+ou destinatários inesperados, esgotamento do fee payer e diferenças entre pagamentos
+verificados e recursos atendidos.
+
+## Recursos relacionados
+
+- [Especificação do facilitador x402](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md#7-facilitator-interface)
+- [x402 na Solana](/developers/docs/payments/agentic-payments/x402)
+- [Pay.sh](/developers/docs/payments/pay-sh)
+- [Guia do operador do Kora](/developers/docs/tools/kora/operators)
+- [Prontidão para produção](/developers/docs/tools/transaction-landing#rpc-infrastructure)

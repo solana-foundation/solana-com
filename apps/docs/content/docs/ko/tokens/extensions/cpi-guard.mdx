@@ -1,0 +1,1021 @@
+---
+title: CPI Guard
+sidebarTitle: "CPI guard"
+description:
+  CpiGuard 계정 확장을 활성화하여 cross-program invocation을 통해 호출되는 토큰 인스트럭션을 차단합니다.
+type: tutorial
+prerequisites:
+  - /developers/docs/tokens/basics/create-token-account
+related:
+  - /developers/docs/tokens/extensions/immutable-owner
+  - /developers/docs/tokens/extensions
+---
+
+## CPI Guard란?
+
+Token Extension Program의 `CpiGuard` 계정 확장은 다른 온체인 프로그램이
+cross-program invocation(CPI)을 통해 특정 토큰 인스트럭션에 token account를
+사용하지 못하도록 방지합니다.
+
+CPI guard가 활성화되어 있으면 다른 온체인 프로그램이 CPI를 통해 호출하는
+다음 인스트럭션을 Token Extension Program이 거부합니다:
+
+- token account 소유자가 인스트럭션 권한(authority)으로 사용되는 경우의 `Transfer`, `TransferChecked`, `TransferCheckedWithFee`
+- token account 소유자가 인스트럭션 권한으로 사용되는 경우의 `Burn` 및 `BurnChecked`
+- token account 소유자가 인스트럭션 권한으로 사용되는 경우의 기밀(confidential) `Transfer`, `TransferWithFee` 및 기밀 `Burn`
+- `UnwrapLamports` (Token-2022 v11 이상)
+- `Approve` 및 `ApproveChecked`
+- token account 소유자가 아닌 다른 곳으로 lamports가 전송되는 경우의 `CloseAccount`
+- close authority를 추가하거나 교체하는 경우의 `SetAuthority`
+
+CPI guard가 활성화되어 있어도 다음 경우는 계속 허용됩니다:
+
+- token account 소유자 대신 위임자(delegate) 또는 영구 위임자(permanent delegate)가 서명하는 경우, CPI를 통한 `Transfer`, `TransferChecked`, `TransferCheckedWithFee`, `Burn`, `BurnChecked`
+- lamports가 token account 소유자에게 전송되는 경우, CPI를 통한 `CloseAccount`
+- 기존 close authority를 제거하는 `SetAuthority`
+- `Revoke`
+
+token account 소유자가 인스트럭션 권한으로 사용되는 경우에도, 인스트럭션을 CPI로 호출하지 않고
+트랜잭션에 직접 추가하면 Token Extension Program 인스트럭션은 여전히 처리될 수 있습니다.
+`SetAuthority`로 token account 소유자를 변경하는 작업은 CPI guard가 활성화되어 있는 동안
+CPI 외부에서도 계속 차단됩니다. `EnableCpiGuard`와 `DisableCpiGuard` 역시
+CPI를 통해 호출할 수 없습니다.
+
+## 시작하기 전에
+
+이 페이지의 예제는 `http://localhost:8899`(WebSocket `ws://localhost:8900`)의 로컬 validator에서
+실행되며, 해당 validator의 에어드롭으로 계정에 자금을 충전합니다. 별도의 터미널에서
+[Surfpool](https://surfpool.run)(`surfpool start`) 또는
+`solana-test-validator` 4.1.0 이상으로 validator를 시작하세요. Kit 예제는 기본적으로 버전 1
+트랜잭션을 전송하는데, 이전 `solana-test-validator` 릴리스는 이를 거부합니다
+(`failed to deserialize solana_transaction::versioned::VersionedTransaction`).
+
+아래 각 코드 섹션에는 필요한 패키지 또는 크레이트가 나열되어 있습니다. TypeScript
+예제는 최상위 `await`를 사용하므로 ES 모듈로 실행해야 합니다. 예를 들어
+`package.json`에 `"type": "module"`이 설정된 프로젝트에서 `npx tsx index.ts`로 실행하세요.
+
+## CPI Guard를 활성화하는 방법
+
+CPI guard를 활성화하려면:
+
+1. 민트를 생성하고 초기화합니다.
+2. `CpiGuard`가 있는 token account에 필요한 token account 크기와 rent를 계산합니다.
+3. 해당 민트용 token account를 생성하고 초기화합니다.
+4. token account에서 `EnableCpiGuard`를 호출합니다.
+5. token account에서 `DisableCpiGuard`를 호출하여 해당 인스트럭션을 CPI를 통해
+   다시 허용합니다.
+
+<Steps codePanel>
+  <Step title="민트 생성 및 초기화">
+    token account가 사용할 민트를 생성하고 초기화합니다.
+
+    ```ts Example focus={20-34}
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const tokenAccount = await generateKeyPairSigner();
+
+    const mintSpace = BigInt(getMintSize());
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="token account 크기 계산">
+    기본 token account와 `CpiGuard` 확장을 합친 token account 크기를 계산합니다.
+    이 크기는 `CreateAccount`에서 사용됩니다.
+
+    ```ts Example focus={36-39}
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const tokenAccount = await generateKeyPairSigner();
+
+    const mintSpace = BigInt(getMintSize());
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const cpiGuardExtension = extension("CpiGuard", {
+      lockCpi: false
+    });
+    const tokenSpace = BigInt(getTokenSize([cpiGuardExtension]));
+    ```
+  </Step>
+
+  <Step title="rent 계산">
+    `CpiGuard` 확장에 필요한 token account 크기를 사용하여 rent를 계산합니다.
+
+    ```ts Example focus={41-43} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const tokenAccount = await generateKeyPairSigner();
+
+    const mintSpace = BigInt(getMintSize());
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const cpiGuardExtension = extension("CpiGuard", {
+      lockCpi: false
+    });
+    const tokenSpace = BigInt(getTokenSize([cpiGuardExtension]));
+
+    const tokenRent = await client.rpc
+      .getMinimumBalanceForRentExemption(tokenSpace)
+      .send();
+    ```
+  </Step>
+
+  <Step title="token account 생성 및 초기화">
+    계산된 공간과 lamports로 token account를 생성한 다음, 해당 민트에 대해
+    초기화합니다.
+
+    ```ts Example focus={45-58} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const tokenAccount = await generateKeyPairSigner();
+
+    const mintSpace = BigInt(getMintSize());
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const cpiGuardExtension = extension("CpiGuard", {
+      lockCpi: false
+    });
+    const tokenSpace = BigInt(getTokenSize([cpiGuardExtension]));
+
+    const tokenRent = await client.rpc
+      .getMinimumBalanceForRentExemption(tokenSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: tokenAccount,
+        lamports: tokenRent,
+        space: tokenSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeAccountInstruction({
+        account: tokenAccount.address,
+        mint: mint.address,
+        owner: client.payer.address
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="CPI guard 활성화">
+    token account에서 `CpiGuard`를 활성화합니다.
+
+    ```ts Example focus={60-65} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const tokenAccount = await generateKeyPairSigner();
+
+    const mintSpace = BigInt(getMintSize());
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const cpiGuardExtension = extension("CpiGuard", {
+      lockCpi: false
+    });
+    const tokenSpace = BigInt(getTokenSize([cpiGuardExtension]));
+
+    const tokenRent = await client.rpc
+      .getMinimumBalanceForRentExemption(tokenSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: tokenAccount,
+        lamports: tokenRent,
+        space: tokenSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeAccountInstruction({
+        account: tokenAccount.address,
+        mint: mint.address,
+        owner: client.payer.address
+      })
+    ]);
+
+    await client.sendTransaction([
+      getEnableCpiGuardInstruction({
+        token: tokenAccount.address,
+        owner: client.payer
+      })
+    ]);
+    ```
+  </Step>
+
+  <Step title="CPI guard 비활성화">
+    token account에서 `CpiGuard`를 비활성화합니다.
+
+    ```ts Example focus={67-72} expandable
+    const client = await createClient()
+      .use(generatedPayer())
+      .use(
+        solanaRpc({
+          rpcUrl: "http://localhost:8899",
+          rpcSubscriptionsUrl: "ws://localhost:8900"
+        })
+      )
+      .use(rpcAirdrop())
+      .use(airdropPayer(lamports(1_000_000_000n)));
+
+    const mint = await generateKeyPairSigner();
+    const tokenAccount = await generateKeyPairSigner();
+
+    const mintSpace = BigInt(getMintSize());
+    const mintRent = await client.rpc
+      .getMinimumBalanceForRentExemption(mintSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: mint,
+        lamports: mintRent,
+        space: mintSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeMintInstruction({
+        mint: mint.address,
+        decimals: 0,
+        mintAuthority: client.payer.address,
+        freezeAuthority: client.payer.address
+      })
+    ]);
+
+    const cpiGuardExtension = extension("CpiGuard", {
+      lockCpi: false
+    });
+    const tokenSpace = BigInt(getTokenSize([cpiGuardExtension]));
+
+    const tokenRent = await client.rpc
+      .getMinimumBalanceForRentExemption(tokenSpace)
+      .send();
+
+    await client.sendTransaction([
+      getCreateAccountInstruction({
+        payer: client.payer,
+        newAccount: tokenAccount,
+        lamports: tokenRent,
+        space: tokenSpace,
+        programAddress: TOKEN_2022_PROGRAM_ADDRESS
+      }),
+      getInitializeAccountInstruction({
+        account: tokenAccount.address,
+        mint: mint.address,
+        owner: client.payer.address
+      })
+    ]);
+
+    await client.sendTransaction([
+      getEnableCpiGuardInstruction({
+        token: tokenAccount.address,
+        owner: client.payer
+      })
+    ]);
+
+    await client.sendTransaction([
+      getDisableCpiGuardInstruction({
+        token: tokenAccount.address,
+        owner: client.payer
+      })
+    ]);
+    ```
+  </Step>
+</Steps>
+
+### 소스 참조
+
+| 항목                           | 설명                                                                                                                                                                                                  | 소스                                                                                                                                 |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `CpiGuard`                     | token account에 CPI guard가 현재 활성화되어 있는지 여부를 저장하는 계정 확장입니다.                                                                                                                  | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/cpi_guard/mod.rs#L20-L25)         |
+| `CpiGuardInstruction::Enable`  | token account에서 CPI guard를 활성화하는 인스트럭션입니다.                                                                                                                                                       | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/cpi_guard/instruction.rs#L20-L38) |
+| `CpiGuardInstruction::Disable` | token account에서 CPI guard를 비활성화하는 인스트럭션입니다.                                                                                                                                                      | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/interface/src/extension/cpi_guard/instruction.rs#L39-L53) |
+| `process_toggle_cpi_guard`     | `Enable`과 `Disable`에서 사용하는 프로세서 로직으로, 계정 소유권을 검증하고, 가드 자체에 대한 CPI 변경을 거부하며, `CpiGuard`가 아직 없는 경우 초기화한 후 `lock_cpi`를 설정합니다. | [소스](https://github.com/solana-program/token-2022/blob/program%40v10.0.0/program/src/extension/cpi_guard/processor.rs#L19-L52)     |
+
+### Kit
+
+이 예제들은 생성된 Token-2022 인스트럭션을 직접 사용합니다.
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system @solana-program/token-2022
+```
+
+```ts Instructions highlight={81-84,93-96}
+import {
+  lamports,
+  createClient,
+  generateKeyPairSigner,
+  unwrapOption
+} from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  fetchToken,
+  getDisableCpiGuardInstruction,
+  getEnableCpiGuardInstruction,
+  getInitializeAccountInstruction,
+  getInitializeMintInstruction,
+  getMintSize,
+  getTokenSize,
+  isExtension,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)));
+
+const mint = await generateKeyPairSigner();
+const tokenAccount = await generateKeyPairSigner();
+
+const mintSpace = BigInt(getMintSize());
+const mintRent = await client.rpc
+  .getMinimumBalanceForRentExemption(mintSpace)
+  .send();
+
+await client.sendTransaction([
+  getCreateAccountInstruction({
+    payer: client.payer, // Account funding account creation.
+    newAccount: mint, // New mint account to create.
+    lamports: mintRent, // Lamports funding the mint account rent.
+    space: mintSpace, // Account size in bytes for the mint account.
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the mint account.
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address, // Mint account to initialize.
+    decimals: 0, // Number of decimals for the token.
+    mintAuthority: client.payer.address, // Authority allowed to mint new tokens.
+    freezeAuthority: client.payer.address // Authority allowed to freeze token accounts.
+  })
+]);
+
+const cpiGuardExtension = extension("CpiGuard", {
+  lockCpi: false
+});
+const tokenSpace = BigInt(getTokenSize([cpiGuardExtension]));
+const tokenRent = await client.rpc
+  .getMinimumBalanceForRentExemption(tokenSpace)
+  .send();
+
+await client.sendTransaction([
+  getCreateAccountInstruction({
+    payer: client.payer, // Account funding account creation.
+    newAccount: tokenAccount, // New token account to create.
+    lamports: tokenRent, // Lamports funding the token account rent.
+    space: tokenSpace, // Account size in bytes for the token account plus CpiGuard.
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS // Program that owns the token account.
+  }),
+  getInitializeAccountInstruction({
+    account: tokenAccount.address, // Token account to initialize.
+    mint: mint.address, // Mint for the token account.
+    owner: client.payer.address // Owner allowed to control the token account.
+  })
+]);
+
+await client.sendTransaction([
+  getEnableCpiGuardInstruction({
+    token: tokenAccount.address, // Token account that stores the CpiGuard extension.
+    owner: client.payer // Token account owner authorized to enable CPI guard.
+  })
+]);
+
+const enabledTokenAccount = await fetchToken(client.rpc, tokenAccount.address);
+const enabledCpiGuard = (
+  unwrapOption(enabledTokenAccount.data.extensions) ?? []
+).find((item) => isExtension("CpiGuard", item));
+
+await client.sendTransaction([
+  getDisableCpiGuardInstruction({
+    token: tokenAccount.address, // Token account that stores the CpiGuard extension.
+    owner: client.payer // Token account owner authorized to disable CPI guard.
+  })
+]);
+
+const disabledTokenAccount = await fetchToken(client.rpc, tokenAccount.address);
+const disabledCpiGuard = (
+  unwrapOption(disabledTokenAccount.data.extensions) ?? []
+).find((item) => isExtension("CpiGuard", item));
+
+console.log("\nMint Address:", mint.address);
+console.log("\nToken Account:", tokenAccount.address);
+console.log("\nEnabled CPI Guard:", enabledCpiGuard);
+console.log("\nDisabled CPI Guard:", disabledCpiGuard);
+```
+
+### Web3.js v3
+
+이 예제들은 클래스 기반 `@solana/web3.js` v3 API와
+`@solana-program` 인스트럭션 빌더를 사용합니다.
+
+```bash Terminal
+npm install @solana/web3.js@3 @solana/kit @solana-program/token-2022
+```
+
+```ts Instructions highlight={92-95,113-116}
+import {
+  Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import {
+  getDisableCpiGuardInstruction,
+  getEnableCpiGuardInstruction,
+  getInitializeAccountInstruction,
+  getInitializeMint2Instruction,
+  getMintSize,
+  getTokenDecoder,
+  getTokenSize,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = await Keypair.generate();
+const mint = await Keypair.generate();
+const tokenAccount = await Keypair.generate();
+
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  5 * LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const mintSpace = getMintSize();
+const mintRent = await connection.getMinimumBalanceForRentExemption(mintSpace);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    SystemProgram.createAccount({
+      fromPubkey: feePayer.publicKey, // Account funding account creation.
+      newAccountPubkey: mint.publicKey, // New mint account to create.
+      space: mintSpace, // Account size in bytes for the mint account.
+      lamports: mintRent, // Lamports funding the mint account rent.
+      programId: new PublicKey(TOKEN_2022_PROGRAM_ADDRESS) // Program that owns the mint account.
+    }),
+    getInitializeMint2Instruction({
+      mint: mint.publicKey, // Mint account to initialize.
+      decimals: 0, // Number of decimals for the token.
+      mintAuthority: feePayer.publicKey.toBase58(), // Authority allowed to mint new tokens.
+      freezeAuthority: feePayer.publicKey.toBase58() // Authority allowed to freeze token accounts.
+    })
+  ),
+  [feePayer, mint],
+  { commitment: "confirmed" }
+);
+
+const tokenAccountSpace = getTokenSize([
+  { __kind: "CpiGuard", lockCpi: false }
+]);
+const tokenAccountRent =
+  await connection.getMinimumBalanceForRentExemption(tokenAccountSpace);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    SystemProgram.createAccount({
+      fromPubkey: feePayer.publicKey, // Account funding account creation.
+      newAccountPubkey: tokenAccount.publicKey, // New token account to create.
+      space: tokenAccountSpace, // Account size in bytes for the token account plus CpiGuard.
+      lamports: tokenAccountRent, // Lamports funding the token account rent.
+      programId: new PublicKey(TOKEN_2022_PROGRAM_ADDRESS) // Program that owns the token account.
+    }),
+    getInitializeAccountInstruction({
+      account: tokenAccount.publicKey, // Token account to initialize.
+      mint: mint.publicKey, // Mint for the token account.
+      owner: feePayer.publicKey // Owner allowed to control the token account.
+    })
+  ),
+  [feePayer, tokenAccount],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    getEnableCpiGuardInstruction({
+      token: tokenAccount.publicKey, // Token account that stores the CpiGuard extension.
+      owner: feePayer // Token account owner authorized to enable CPI guard.
+    })
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+const enabledAccountInfo = await connection.getAccountInfo(
+  tokenAccount.publicKey,
+  "confirmed"
+);
+const enabledTokenAccount = getTokenDecoder().decode(enabledAccountInfo!.data);
+const enabledCpiGuard = (
+  unwrapOption(enabledTokenAccount.extensions) ?? []
+).find((extension) => extension.__kind === "CpiGuard");
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    getDisableCpiGuardInstruction({
+      token: tokenAccount.publicKey, // Token account that stores the CpiGuard extension.
+      owner: feePayer // Token account owner authorized to disable CPI guard.
+    })
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+const disabledAccountInfo = await connection.getAccountInfo(
+  tokenAccount.publicKey,
+  "confirmed"
+);
+const disabledTokenAccount = getTokenDecoder().decode(
+  disabledAccountInfo!.data
+);
+const disabledCpiGuard = (
+  unwrapOption(disabledTokenAccount.extensions) ?? []
+).find((extension) => extension.__kind === "CpiGuard");
+
+console.log("\nMint Address:", mint.publicKey.toBase58());
+console.log("\nToken Account:", tokenAccount.publicKey.toBase58());
+console.log("\nEnabled CPI Guard:", enabledCpiGuard);
+console.log("\nDisabled CPI Guard:", disabledCpiGuard);
+```
+
+### Rust
+
+`Cargo.toml`에 다음 의존성을 추가하세요(Rust 1.89, 1.98, 1.99에서 테스트됨):
+
+```toml Cargo.toml
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+solana-client = "2"
+solana-commitment-config = "2"
+solana-sdk = "2"
+solana-system-interface = "1"
+spl-token-2022-interface = "1"
+```
+
+```rust Rust highlight={106-111,128-133}
+use anyhow::Result;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    program_pack::Pack,
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::create_account;
+use spl_token_2022_interface::{
+    extension::{
+        cpi_guard::{
+            instruction::{disable_cpi_guard, enable_cpi_guard},
+            CpiGuard,
+        },
+        BaseStateWithExtensions, ExtensionType, StateWithExtensions,
+    },
+    instruction::{initialize_account, initialize_mint},
+    state::{Account, Mint},
+    ID as TOKEN_2022_PROGRAM_ID,
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = RpcClient::new_with_commitment(
+        String::from("http://localhost:8899"),
+        CommitmentConfig::confirmed(),
+    );
+    let fee_payer = Keypair::new();
+
+    let airdrop_signature = client
+        .request_airdrop(&fee_payer.pubkey(), 5_000_000_000)
+        .await?;
+
+    loop {
+        let confirmed = client.confirm_transaction(&airdrop_signature).await?;
+        if confirmed {
+            break;
+        }
+    }
+
+    let mint = Keypair::new();
+    let token_account = Keypair::new();
+
+    let mint_space = Mint::LEN;
+    let mint_rent = client
+        .get_minimum_balance_for_rent_exemption(mint_space)
+        .await?;
+
+    let create_mint_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_account(
+                &fee_payer.pubkey(), // Account funding account creation.
+                &mint.pubkey(), // New mint account to create.
+                mint_rent, // Lamports funding the mint account rent.
+                mint_space as u64, // Account size in bytes for the mint account.
+                &TOKEN_2022_PROGRAM_ID, // Program that owns the mint account.
+            ),
+            initialize_mint(
+                &TOKEN_2022_PROGRAM_ID, // Program that owns the mint account.
+                &mint.pubkey(), // Mint account to initialize.
+                &fee_payer.pubkey(), // Authority allowed to mint new tokens.
+                Some(&fee_payer.pubkey()), // Authority allowed to freeze token accounts.
+                0, // Number of decimals for the token.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer, &mint],
+        client.get_latest_blockhash().await?,
+    );
+    client
+        .send_and_confirm_transaction(&create_mint_transaction)
+        .await?;
+
+    let token_account_space =
+        ExtensionType::try_calculate_account_len::<Account>(&[ExtensionType::CpiGuard])?;
+
+    let token_account_rent = client
+        .get_minimum_balance_for_rent_exemption(token_account_space)
+        .await?;
+
+    let create_token_account_transaction = Transaction::new_signed_with_payer(
+        &[
+            create_account(
+                &fee_payer.pubkey(), // Account funding account creation.
+                &token_account.pubkey(), // New token account to create.
+                token_account_rent, // Lamports funding the token account rent.
+                token_account_space as u64, // Account size in bytes for the token account plus CpiGuard.
+                &TOKEN_2022_PROGRAM_ID, // Program that owns the token account.
+            ),
+            initialize_account(
+                &TOKEN_2022_PROGRAM_ID, // Program that owns the token account.
+                &token_account.pubkey(), // Token account to initialize.
+                &mint.pubkey(), // Mint for the token account.
+                &fee_payer.pubkey(), // Owner allowed to control the token account.
+            )?,
+        ],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer, &token_account],
+        client.get_latest_blockhash().await?,
+    );
+    client
+        .send_and_confirm_transaction(&create_token_account_transaction)
+        .await?;
+
+    let enable_cpi_guard_instruction = enable_cpi_guard(
+        &TOKEN_2022_PROGRAM_ID, // Token program that owns the token account.
+        &token_account.pubkey(), // Token account that stores the CpiGuard extension.
+        &fee_payer.pubkey(), // Token account owner authorized to enable CPI guard.
+        &[], // Additional multisig signers.
+    )?;
+
+    let enable_transaction = Transaction::new_signed_with_payer(
+        &[enable_cpi_guard_instruction],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        client.get_latest_blockhash().await?,
+    );
+    client
+        .send_and_confirm_transaction(&enable_transaction)
+        .await?;
+
+    let enabled_token_account_data = client.get_account(&token_account.pubkey()).await?;
+    let enabled_token_account_state =
+        StateWithExtensions::<Account>::unpack(&enabled_token_account_data.data)?;
+    let enabled_cpi_guard = enabled_token_account_state.get_extension::<CpiGuard>()?;
+
+    let disable_cpi_guard_instruction = disable_cpi_guard(
+        &TOKEN_2022_PROGRAM_ID, // Token program that owns the token account.
+        &token_account.pubkey(), // Token account that stores the CpiGuard extension.
+        &fee_payer.pubkey(), // Token account owner authorized to disable CPI guard.
+        &[], // Additional multisig signers.
+    )?;
+
+    let disable_transaction = Transaction::new_signed_with_payer(
+        &[disable_cpi_guard_instruction],
+        Some(&fee_payer.pubkey()),
+        &[&fee_payer],
+        client.get_latest_blockhash().await?,
+    );
+    client
+        .send_and_confirm_transaction(&disable_transaction)
+        .await?;
+
+    let disabled_token_account_data = client.get_account(&token_account.pubkey()).await?;
+    let disabled_token_account_state =
+        StateWithExtensions::<Account>::unpack(&disabled_token_account_data.data)?;
+    let disabled_cpi_guard = disabled_token_account_state.get_extension::<CpiGuard>()?;
+
+    println!("\nMint Address: {}", mint.pubkey());
+    println!("\nToken Account: {}", token_account.pubkey());
+    println!("\nEnabled CPI Guard: {:#?}", enabled_cpi_guard);
+    println!("\nDisabled CPI Guard: {:#?}", disabled_cpi_guard);
+
+    Ok(())
+}
+```
+
+### Web3.js (레거시)
+
+이 예제들은 레거시 `@solana/web3.js`와 `@solana/spl-token`을 사용합니다.
+
+<LegacyWeb3jsNotice />
+
+```bash Terminal
+npm install @solana/web3.js@1 @solana/spl-token
+```
+
+```ts Instructions highlight={92-97,114-119}
+import {
+  Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  sendAndConfirmTransaction,
+  SystemProgram,
+  Transaction
+} from "@solana/web3.js";
+import {
+  createDisableCpiGuardInstruction,
+  createEnableCpiGuardInstruction,
+  createInitializeAccountInstruction,
+  createInitializeMintInstruction,
+  ExtensionType,
+  getAccountLen,
+  getAccount,
+  getCpiGuard,
+  getMintLen,
+  TOKEN_2022_PROGRAM_ID
+} from "@solana/spl-token";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const latestBlockhash = await connection.getLatestBlockhash();
+
+const feePayer = Keypair.generate();
+const mint = Keypair.generate();
+const tokenAccount = Keypair.generate();
+
+const airdropSignature = await connection.requestAirdrop(
+  feePayer.publicKey,
+  5 * LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction({
+  blockhash: latestBlockhash.blockhash,
+  lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  signature: airdropSignature
+});
+
+const mintSpace = getMintLen([]);
+const mintRent = await connection.getMinimumBalanceForRentExemption(mintSpace);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    SystemProgram.createAccount({
+      fromPubkey: feePayer.publicKey, // Account funding account creation.
+      newAccountPubkey: mint.publicKey, // New mint account to create.
+      space: mintSpace, // Account size in bytes for the mint account.
+      lamports: mintRent, // Lamports funding the mint account rent.
+      programId: TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+    }),
+    createInitializeMintInstruction(
+      mint.publicKey, // Mint account to initialize.
+      0, // Number of decimals for the token.
+      feePayer.publicKey, // Authority allowed to mint new tokens.
+      feePayer.publicKey, // Authority allowed to freeze token accounts.
+      TOKEN_2022_PROGRAM_ID // Program that owns the mint account.
+    )
+  ),
+  [feePayer, mint],
+  { commitment: "confirmed" }
+);
+
+const tokenAccountSpace = getAccountLen([ExtensionType.CpiGuard]);
+const tokenAccountRent =
+  await connection.getMinimumBalanceForRentExemption(tokenAccountSpace);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    SystemProgram.createAccount({
+      fromPubkey: feePayer.publicKey, // Account funding account creation.
+      newAccountPubkey: tokenAccount.publicKey, // New token account to create.
+      space: tokenAccountSpace, // Account size in bytes for the token account plus CpiGuard.
+      lamports: tokenAccountRent, // Lamports funding the token account rent.
+      programId: TOKEN_2022_PROGRAM_ID // Program that owns the token account.
+    }),
+    createInitializeAccountInstruction(
+      tokenAccount.publicKey, // Token account to initialize.
+      mint.publicKey, // Mint for the token account.
+      feePayer.publicKey, // Owner allowed to control the token account.
+      TOKEN_2022_PROGRAM_ID // Program that owns the token account.
+    )
+  ),
+  [feePayer, tokenAccount],
+  { commitment: "confirmed" }
+);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createEnableCpiGuardInstruction(
+      tokenAccount.publicKey, // Token account that stores the CpiGuard extension.
+      feePayer.publicKey, // Token account owner authorized to enable CPI guard.
+      [], // Additional multisig signers.
+      TOKEN_2022_PROGRAM_ID // Token program that owns the token account.
+    )
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+const enabledTokenAccount = await getAccount(
+  connection,
+  tokenAccount.publicKey,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+const enabledCpiGuard = getCpiGuard(enabledTokenAccount);
+
+await sendAndConfirmTransaction(
+  connection,
+  new Transaction().add(
+    createDisableCpiGuardInstruction(
+      tokenAccount.publicKey, // Token account that stores the CpiGuard extension.
+      feePayer.publicKey, // Token account owner authorized to disable CPI guard.
+      [], // Additional multisig signers.
+      TOKEN_2022_PROGRAM_ID // Token program that owns the token account.
+    )
+  ),
+  [feePayer],
+  { commitment: "confirmed" }
+);
+
+const disabledTokenAccount = await getAccount(
+  connection,
+  tokenAccount.publicKey,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+const disabledCpiGuard = getCpiGuard(disabledTokenAccount);
+
+console.log("\nMint Address:", mint.publicKey.toBase58());
+console.log("\nToken Account:", tokenAccount.publicKey.toBase58());
+console.log("\nEnabled CPI Guard:", enabledCpiGuard);
+console.log("\nDisabled CPI Guard:", disabledCpiGuard);
+```

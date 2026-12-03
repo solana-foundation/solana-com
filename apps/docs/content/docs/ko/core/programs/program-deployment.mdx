@@ -1,0 +1,87 @@
+---
+title: 프로그램 배포
+sidebarTitle: "프로그램 배포"
+description: Solana 프로그램의 배포, 업그레이드 및 검증.
+type: reference
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/builtin-programs
+  - /developers/docs/core/transactions
+---
+
+<Info>
+  **요약**
+
+  loader-v3를 통해 배포된 프로그램은 업그레이드 권한이 설정되어 있으면 업그레이드할 수 있습니다. 권한을 해제하면 프로그램은 불변 상태가 됩니다. 업그레이드 메커니즘, loader-v3 배포 및 업그레이드 명령어, 빌드 검증, 사용 가능한 로더 프로그램을 다룹니다.
+</Info>
+
+## 프로그램 배포하기
+
+<Columns cols={2}>
+  <Card title="네이티브 Rust" href="/developers/docs/programs/deploying">
+    `solana program deploy`를 사용하여 Solana CLI로 배포합니다.
+  </Card>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs/quickstart/local">
+    `anchor program deploy`를 사용하여 Anchor 프레임워크로 배포합니다.
+  </Card>
+</Columns>
+
+## 프로그램 업그레이드하기
+
+프로그램을 업그레이드하려면 계정이 업그레이드 권한을 보유해야 합니다(일반적으로 원래 [프로그램을 배포한](/developers/docs/programs/deploying) 계정).
+배포 또는 업그레이드 중에 새 바이트코드는 임시 버퍼 계정에 업로드된 후 program data account에 기록됩니다. 업그레이드 권한을 `None`으로 설정하면 프로그램이 불변 상태가 되며, 이후 업데이트가 영구적으로 차단됩니다.
+
+### 업그레이드 메커니즘
+
+[`UpgradeableLoaderInstruction::Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)가 처리되면 런타임은 다음을 수행합니다:
+
+1. Program account가 쓰기 가능하고 loader-v3가 소유하고 있는지 확인합니다.
+2. Buffer account에 올바른 권한을 가진 `Buffer` 상태가 있는지 확인합니다.
+3. ProgramData account의 `upgrade_authority_address`가 일치하고 `None`이 아닌지 확인합니다.
+4. 현재 slot에서 프로그램이 이미 배포되지 않았는지 확인합니다 (`clock.slot != slot`).
+5. 버퍼에서 새 ELF 바이트를 로드하고 검증합니다.
+6. 버퍼의 새 바이트코드를 ProgramData account로 복사하고 나머지 바이트는 0으로 채웁니다.
+7. ProgramData account가 rent 면제 상태가 되도록 자금을 채웁니다.
+8. 버퍼 계정을 비우고(lamport를 0으로 설정) 데이터를 잘라냅니다.
+9. 새 버전은 다음 slot(`deployment_slot + 1`)부터 적용됩니다.
+
+`Program` account 자체(상태와 `programdata_address` 포인터)는 업그레이드 중에 변경되지 않습니다. `ProgramData` account의 바이트코드와 slot 메타데이터만 업데이트됩니다.
+
+## Loader-v3 명령어 레퍼런스
+
+Loader-v3(BPF Loader Upgradeable)는 Solana에서 프로그램을 배포하기 위한 현재 기본 로더입니다.
+
+| 명령어                                                                                                  | 설명                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`InitializeBuffer`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L454)      | 버퍼 계정의 상태를 지정된 권한을 가진 `Buffer`로 설정합니다. 이미 초기화된 경우 실패합니다.                                                                                                                                        |
+| [`Write`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L469)                 | 버퍼 계정의 지정된 오프셋에 바이트를 기록합니다. 권한이 서명해야 합니다.                                                                                                                                                               |
+| [`DeployWithMaxDataLen`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L498)  | 새 프로그램을 생성합니다. ProgramData 주소를 도출하고, System Program에 대한 CPI를 통해 ProgramData account를 생성하며, 버퍼의 ELF를 검증하고 배포한 뒤, Program account의 상태를 설정하고 실행 가능으로 표시합니다.                   |
+| [`Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)               | 버퍼의 내용으로 기존 프로그램의 ProgramData account에 있는 바이트코드를 교체합니다.                                                                                                                                                            |
+| [`SetAuthority`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L835)          | Buffer 또는 ProgramData account의 권한을 변경합니다. ProgramData에서 `None`으로 설정하면 프로그램이 불변 상태가 됩니다. Buffer 권한은 `None`으로 설정할 수 없습니다.                                                                            |
+| [`SetAuthorityChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L892)   | `SetAuthority`와 같지만 새 권한도 트랜잭션에 서명해야 합니다.                                                                                                                                                            |
+| [`Close`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L960)                 | 버퍼, 초기화되지 않은 계정 또는 ProgramData account를 닫고 해당 lamport를 수령인에게 전송합니다. ProgramData를 닫으면 프로그램 캐시에도 `Closed` 툼스톤이 기록됩니다. 현재 slot에서 배포된 프로그램은 닫을 수 없습니다. |
+| [`ExtendProgram`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1058)        | ProgramData account의 할당 크기를 추가 바이트만큼 확장합니다. 권한 없이 호출 가능: 서명하는 권한이 없으며, 추가 rent는 수수료 지불자(payer)가 부담합니다. [SIMD-0431](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0431-minimum-extend-program-size.md) 이후에는 계정을 최대 크기로 확장하는 경우를 제외하고, 각 호출마다 최소 10,240바이트를 추가해야 합니다. `solana program extend`와 `solana program deploy`(업그레이드에 더 많은 공간이 필요한 경우)가 이 명령어를 전송합니다. |
+| [`ExtendProgramChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1071) | `ExtendProgram`과 같지만 업그레이드 권한이 서명해야 합니다. 기능 게이트 적용: 해당 기능이 Mainnet과 Devnet에서 비활성 상태이므로 명령어가 `InvalidInstructionData`로 실패합니다.                                                            |
+
+## 프로그램 검증하기
+
+Solana는 사용자가 프로그램의 온체인 바이트코드가 공개 소스 코드와 일치하는지 확인할 수 있는 [검증 가능한 빌드](/developers/docs/programs/verified-builds)를 지원합니다.
+Anchor 프레임워크는 검증 가능한 빌드를 위한
+[기본 지원](https://www.anchor-lang.com/docs/verifiable-builds)을 제공합니다.
+
+배포된 프로그램의 검증 상태를 확인하려면
+[Solana Explorer](https://explorer.solana.com/address/PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY)에서 프로그램 ID를 검색하거나,
+[Solana Verifiable Build CLI](https://github.com/solana-foundation/solana-verifiable-build)를
+사용하여 온체인 프로그램을 직접 검증하세요.
+
+## 로더 프로그램
+
+| 로더                     | 주소                                       | 업그레이드 가능 여부                         | 설명                                           |
+| -------------------------- | --------------------------------------------- | ----------------------------------- | ----------------------------------------------------- |
+| **Native Loader**          | `NativeLoader1111111111111111111111111111111` | validator 소프트웨어 업그레이드를 통해서만 가능 | 빌트인(System, Vote, Compute Budget) 및 다른 로더를 소유 |
+| **BPF Loader (v1)**        | `BPFLoader1111111111111111111111111111111111` | 아니요 (로더 관리 비활성화됨)     | 레거시 프로그램                                       |
+| **BPF Loader (v2)**        | `BPFLoader2111111111111111111111111111111111` | 아니요 (로더 관리 비활성화됨)     | 레거시 프로그램                                       |
+| **BPF Loader Upgradeable** | `BPFLoaderUpgradeab1e11111111111111111111111` | 예, 업그레이드 권한이 설정된 경우    | 새로 배포된 모든 프로그램을 소유                      |

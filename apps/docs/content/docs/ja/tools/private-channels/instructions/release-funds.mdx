@@ -1,0 +1,91 @@
+---
+title: 資金の解放
+description:
+  SMT 非包含証明を検証したうえで、エスクローからユーザーのウォレットへトークンを解放します
+---
+
+プロビジョニング済みのオペレーターが呼び出し、出金ノンスに対する有効な Sparse Merkle Tree 非包含証明を条件として、
+エスクロー内のトークンをユーザーの Mainnet ウォレットへ解放します。
+
+<Info>
+  このページでは、solana-private-channels のコミット `c9e2240` 時点の Sparse Merkle Tree 設計について説明します。
+  これは devnet にデプロイされたプログラムのソースです([Installation](/developers/docs/tools/private-channels/quickstart/installation)を参照)。
+  コミット `46a8e24`(2026-09-09)以降、アップストリームの `main` は代わりにオンチェーンの
+  出金ビットマップを使用しており、`main` から生成されたクライアントには
+  SMT パラメータや `ResetSmtRoot` が含まれません。
+</Info>
+
+## アカウント
+
+| アカウント                          | 書き込み可 | 署名者 | 説明                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | 手数料の支払者                                                          |
+| `operator`                       |          | ✓      | オペレーターの署名者                                                    |
+| `instance`                       | ✓        |        | エスクローインスタンス PDA(ルートはオンチェーンで更新)                        |
+| `operator_pda`                   |          |        | 署名者がプロビジョニング済みであることを証明するオペレーター PDA                     |
+| `mint`                           |          |        | SPL トークンのミント                                                     |
+| `allowed_mint`                   |          |        | AllowedMint PDA - このインスタンスでミントが許可されていることを検証します |
+| `user_ata`                       | ✓        |        | 受取人の associated token account(宛先)                 |
+| `instance_ata`                   | ✓        |        | エスクローの associated token account(送金元)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | `EmitEvent` CPI 用のイベント権限 PDA                            |
+| `private_channel_escrow_program` |          |        | エスクロープログラム(CPI 用の自己参照)                            |
+
+## パラメータ
+
+| パラメータ             | 型        | 説明                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | 解放するトークンの量                                   |
+| `user`                | `Pubkey`    | Mainnet 上の受取人ウォレット                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | この出金のノンスを含めた後の更新済み SMT ルート      |
+| `transaction_nonce`   | `u64`       | SMT 内でこの出金のリーフを識別する一意のノンス      |
+| `sibling_proofs`      | `[u8; 512]` | SMT 非包含証明用の 16 個の兄弟ハッシュ(各 32 バイト) |
+
+## 戻り値
+
+トランザクションの構築と送信に使用できる `TransactionBuilder` を返します。
+
+## 例
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## 重要な注意事項
+
+- 呼び出し元はプロビジョニング済みのオペレーターである必要があります。`operator_pda` が存在していなければならず(`AddOperator` で作成)、
+  無効な PDA の場合は `InvalidOperatorPda` がスローされます
+- `sibling_proofs` はちょうど 512 バイトです(16 × 32 バイトのハッシュで、SMT のツリーの高さ 16 に対応)。
+  生成されたクライアントは `siblingProofs` と `newWithdrawalRoot` を `number[]` として型付けするため、
+  `Uint8Array` は `Array.from(...)` で変換してください
+- `new_withdrawal_root` は、この出金のノンスを含めた後の更新済み SMT ルートです。
+  呼び出す前にオフチェーンで計算してください
+- `transaction_nonce` は `Instance.current_tree_index` に対して有効でなければなりません。
+  無効なノンスの場合は `InvalidTransactionNonceForCurrentTreeIndex` がスローされます
+- プログラムはまず `verify_smt_exclusion_proof` を実行し、現在のルートに対してノンスがまだ存在しないことを証明します。
+  続いて別途 `verify_smt_inclusion_proof` を実行し、呼び出し元が指定した `new_withdrawal_root` にノンスが存在することを証明します。
+  いずれかの検証が失敗すると `InvalidSmtProof` がスローされます
+- 両方の検証に成功した後にのみ、`Instance.withdrawal_transactions_root` がアトミックに更新されます。
+  ノンスを再利用することはできません
+- `EmitEvent` CPI を介してイベントを発行します

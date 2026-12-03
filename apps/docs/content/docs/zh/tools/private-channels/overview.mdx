@@ -1,0 +1,196 @@
+---
+title: 概览
+description: Private Channels 协议的架构与数据流
+---
+
+<Warning>
+  OtterSec 对 Private Channels 进行了审计(共三份报告,日期为 2026 年 9 月 2 日,对应提交 `977327b` 和 `d2a25b3`),Cantina 随后进行了复审(2026 年 10 月 19 日,对应提交 `641a5f1b`);相关报告位于代码仓库的 [`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits) 文件夹中。本文档针对的是提交 `c9e2240`,即 devnet 程序的源代码,而针对审计发现的许多修复是在此之后才合入的。在将其用于真实资金之前,请务必让第三方审查你所部署的确切提交和配置。
+</Warning>
+
+<Info>
+  **要部署实例?** 请前往[运营者指南](/developers/docs/tools/private-channels/operators)。**要集成现有实例?** 请前往[快速入门](/developers/docs/tools/private-channels/quickstart/installation)。本页面是面向这两类读者的架构参考。
+</Info>
+
+## 架构
+
+Private Channels 由四个组件构成:两个链上 Solana 程序(Escrow 和 Withdraw)以及两个链下服务(Gateway 和 Auth Service)。它们共同构成一个状态通道协议:资金存放在主网上,而转账在链下结算。
+
+### Escrow 程序
+
+Escrow 程序是一个链上 Solana 程序,用于持有已存入的 SPL 代币。它是整个系统的信任锚点:所有资金最终都存放在托管中,直到运营者提供有效的稀疏默克尔树(Sparse Merkle Tree)排除证明后才会释放。
+
+- 程序 ID:`9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- 该 ID 通过 `declare_id!()` 编译进程序二进制文件。链下服务在编译时从生成的客户端 crate 中读取同一个 ID,而不是从环境变量中读取。
+- 管理 `Instance`、`AllowedMint` 和 `Operator` PDA
+- 指令:`CreateInstance`、`AllowMint`、`BlockMint`、`AddOperator`、`RemoveOperator`、`SetNewAdmin`、`Deposit`、`ReleaseFunds`、`ResetSmtRoot`
+
+### Withdraw 程序
+
+Withdraw 程序运行在私有通道网络上,而不是 Solana 主网上。用户调用 `WithdrawFunds` 来销毁其在通道内的代币余额。此次销毁不会自动释放资金,它只是向运营者发出有一笔提现待处理的信号。随后,运营者使用有效的 SMT 证明调用 Escrow 程序上的 `ReleaseFunds` 来完成结算。
+
+- 程序 ID:`J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- 该 ID 已编译进程序二进制文件。链下服务在编译时从生成的客户端 crate 中读取同一个 ID,而不是从环境变量中读取。
+
+### Gateway
+
+Gateway 是一个兼容 Solana JSON-RPC 的代理,它将客户端请求路由到通道网络的写入节点(用于提交交易)和读取节点(用于查询)。它通过环境变量进行配置:`GATEWAY_PORT`、`GATEWAY_WRITE_URL`、`GATEWAY_READ_URL`。
+
+健康检查端点(无需身份验证):
+
+- `GET /health` - 存活检查;返回 `200 {"status":"ok"}`
+- `GET /ready` - 深度就绪检查,会探测写入节点和读取节点;返回 `200 {"status":"ready"}` 或 `503 {"status":"degraded"}`
+
+#### RPC 方法路由与访问
+
+Gateway 将 `sendTransaction` 路由到写入节点,并将所有其他方法路由到读取节点。超过 64 KB 的请求会被拒绝,并返回 HTTP 413。启用身份验证后,方法访问权限由 JWT 角色控制。完整的方法矩阵请参见 **[身份验证 & 角色](/developers/docs/tools/private-channels/concepts/auth)**。
+
+### Auth Service
+
+Auth Service 是一个可选组件,用于签发 HS256 JWT(有效期 24 小时),以实现 Gateway 的访问控制。设置 `JWT_SECRET` 环境变量后即会启用。如果未设置,Gateway 将接受所有连接。
+
+JWT 声明(claims):`sub`(用户 UUID)、`role`(`"user"` 或 `"operator"`)、`iss`(`"private-channel-auth"`)、`aud`(`"private-channel-gateway"`)、`exp`(Unix 时间戳)。`iss` 和 `aud` 由 Gateway 的 JWT 配置进行验证,不会反序列化到应用层的 claims 结构体中:应用层代码只能获取 `sub`、`role` 和 `exp`。
+
+角色:
+
+- `user` - 访问权限仅限于其自己已验证的钱包;不能调用 `getBlock`、`getTransaction` 或 `simulateTransaction`
+- `operator` - 绕过所有所有权检查;可访问全部 RPC 方法;必须在数据库中预先配置(不支持自助提权)
+
+### Streamer
+
+Streamer 是一个 WebSocket 服务器,它将通道状态更新实时推送给已连接的客户端,从而无需轮询 RPC。它会轮询 PostgreSQL 以获取状态变更。它属于基础 Docker Compose 栈,而不属于本指南所部署的 devnet 栈;请参阅[配置参考](/developers/docs/tools/private-channels/operators/configuration#service-port-reference)。
+
+- 端口:`8902`,可通过 `STREAMER_PORT` 配置
+- 连接:`ws://localhost:8902`
+- 健康检查端点:`GET /health` - 如果任何内部轮询循环停滞超过 30 秒,则返回 `503`
+
+<Warning>
+  WebSocket 事件模式(schema)尚未公开记录。在正式文档发布之前,请参阅 [`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs) 了解实现细节。
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## 交易管道
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+提交到 Gateway 的交易在状态被提交之前,会依次经过一个五阶段管道:
+
+1. **Dedup** - 在重复交易进入管道之前将其过滤掉
+2. **SigVerify** - 使用签名者的公钥验证交易签名
+3. **Sequencer** - 对有效交易进行确定性排序,以建立规范的历史记录
+4. **Executor** - 针对通道的账户层(BOB Cache + AccountsDB)执行交易,在链下更新余额
+5. **Settler** - 将累积的交易结果提交到 PostgreSQL 并更新 Redis 缓存;为下一个区块周期生成新的 blockhash。主网结算(调用 `ReleaseFunds`)由 `operator-private-channel` 服务单独处理
+
+## 主要特性
+
+### 隐私
+
+通道参与者之间的转账不会记录在 Solana 主网上。只有存款(进入通道)和最终提现(离开通道)会出现在链上。在通道运行期间,外部观察者无法看到交易对手的身份和转账金额。
+
+### 性能
+
+链下管道将 Solana 的出块时间从关键路径中移除。转账在 Sequencer 处理时即确认,而无需等待 Solana 区块确认。这使得应用层转账能够实现亚秒级最终性,吞吐量也超过 Solana 原生 TPS。
+
+### 结算
+
+每一笔提现都由链上的稀疏默克尔树证明提供保护。SMT 根存储在 Escrow 程序的 `Instance.withdrawal_transactions_root` 中。调用 `ReleaseFunds` 时,程序首先针对当前链上根验证一个未使用 nonce 的排除证明,然后针对调用者提供的新根验证该 nonce 的另一个包含证明。只有两项检查都通过后,才会存储新根,因此即使运营者密钥被泄露,也不可能发生双花。
+
+## 安全模型
+
+**管理员密钥** - 控制实例创建(`CreateInstance`)和运营者配置(`AddOperator` / `RemoveOperator`)。管理员密钥一旦泄露,攻击者即可任意配置运营者。`SetNewAdmin` 会一步完成且不可逆地转移管理员权限,请据此妥善保护管理员密钥。
+
+**运营者密钥** - 可以调用 `ReleaseFunds` 和 `ResetSmtRoot`。没有针对当前链上根的有效 SMT 排除证明,它们无法释放资金。链上的 `verify_smt_exclusion_proof` 检查是防范未授权提现的最后一道防线:仅凭一个被泄露的运营者密钥,不足以掏空托管资金。
+
+**SMT 根** - 存储在链上的 `Instance.withdrawal_transactions_root` 中。每次调用 `ReleaseFunds` 时会以原子方式更新。由于每个证明都必须引用一个未使用的 nonce,因此即使运营者密钥被泄露,也不可能对同一通道余额进行双花。
+
+**树轮换** - `Instance.current_tree_index` 用于跟踪树的周期。调用 `ResetSmtRoot` 时,它会递增树索引,并使上一个树周期中的所有 nonce 失效,从而为新的结算周期提供一个干净的起点。
+
+## 运行密钥安全
+
+<Warning>
+  链下服务使用其自有的签名者体系,与上文“安全模型”中描述的链上管理员/运营者权限无关。每个运营者服务都需要 `ADMIN_PRIVATE_KEY`,并用它支付交易费用;另有一个可选的 `OPERATOR_PRIVATE_KEY`,用于为 `ReleaseFunds` 和 `ResetSmtRoot` 提供链上 Operator 签名,未设置时会回退使用 `ADMIN_PRIVATE_KEY` 的值。切勿将协议级的实例管理员密钥(用于 `CreateInstance` / `AddOperator` / `SetNewAdmin`)放入任一变量,也不要在运行时暴露它;请将该密钥保持冷存储并离线保管。
+</Warning>
+
+`ReleaseFunds` 和 `ResetSmtRoot` 需要两个链上签名:手续费支付者(来自 `ADMIN_PRIVATE_KEY`)和 Operator PDA 的授权方(来自 `OPERATOR_PRIVATE_KEY`,若未设置则来自 `ADMIN_PRIVATE_KEY`)。本部署指南的 devnet 演练会将生成的运营者 keypair 放入 `ADMIN_PRIVATE_KEY` 并保持 `OPERATOR_PRIVATE_KEY` 未设置,因此同一个 keypair 同时承担两种签名者角色。无论最终哪个密钥存放在 `ADMIN_PRIVATE_KEY` 中,都应按热钱包私钥的同等标准进行管控:
+
+- 仅将其存放在已加入 gitignore 的 `.env` 文件中,切勿放入 `.env.devnet` 或任何会被提交的配置中
+- 对于生产环境部署,建议使用密钥管理器(AWS Secrets Manager、HashiCorp Vault),而不是明文环境变量
+- 协议级的实例管理员 keypair(用于调用 `AddOperator` / `SetNewAdmin`)应保持冷存储;它仅在实例设置和运营者配置期间需要,运行时不需要
+
+`SetNewAdmin` 会**在单笔交易中不可逆地**转移管理员权限:在没有新管理员配合的情况下,当前管理员无法恢复权限。在未核实目标地址之前,请勿调用该指令。
+
+## 后续步骤
+
+<Columns cols={2}>
+  <Card
+    title="快速入门"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    搭建你的环境并生成 TypeScript 客户端。
+  </Card>
+  <Card title="通道" href="/developers/docs/tools/private-channels/concepts/channels">
+    了解参与者和通道生命周期。
+  </Card>
+  <Card
+    title="稀疏默克尔树"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    了解提现证明如何在链上验证。
+  </Card>
+  <Card
+    title="指令"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    所有程序的完整指令参考。
+  </Card>
+</Columns>

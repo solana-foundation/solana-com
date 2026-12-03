@@ -1,0 +1,274 @@
+---
+title: Конфигурация
+description: Методы-сеттеры для настройки LiteSVM в Go
+---
+
+Каждый сеттер соответствует одноимённому builder-методу типа `LiteSVM` в Rust.
+Вызовы вступают в силу немедленно и возвращают `error`. Новый handle уже содержит
+sysvar по умолчанию, builtins, набор программ по умолчанию, а также включённые проверку подписей
+и проверку blockhash и историю транзакций на 32 записи.
+
+## Типичная настройка тестов
+
+```go
+svm, err := litesvm.New()
+if err != nil {
+    t.Fatal(err)
+}
+defer svm.Close()
+
+// Each setter returns an error. The calls below are infallible in practice,
+// so the docs use _ = ... for brevity; check the error in production code.
+_ = svm.SetSigverify(false)        // skip signature verification (faster)
+_ = svm.SetBlockhashCheck(false)   // skip blockhash validation (simpler)
+_ = svm.SetSysvars()               // reset Clock, Rent, etc. to defaults
+_ = svm.SetBuiltins()              // reload built-in programs
+_ = svm.SetTransactionHistory(100) // keep the last 100 transactions
+```
+
+## Подпись и blockhash
+
+### SetSigverify
+
+```go
+func (s *LiteSVM) SetSigverify(enabled bool) error
+```
+
+Включает или отключает проверку подписей транзакций.
+
+```go
+if err := svm.SetSigverify(false); err != nil { // accept unsigned / badly-signed txs
+    t.Fatal(err)
+}
+if err := svm.SetSigverify(true); err != nil {  // restore production-like behavior
+    t.Fatal(err)
+}
+```
+
+<Info>
+  Отключение проверки подписей ускоряет тесты, но делает их менее реалистичными.
+</Info>
+
+### Sigverify
+
+```go
+func (s *LiteSVM) Sigverify() (bool, error)
+```
+
+Возвращает текущее значение настройки.
+
+### SetBlockhashCheck
+
+```go
+func (s *LiteSVM) SetBlockhashCheck(enabled bool) error
+```
+
+Включает или отключает проверку недавнего blockhash для отправляемых транзакций.
+
+```go
+if err := svm.SetBlockhashCheck(false); err != nil { // accept any blockhash
+    t.Fatal(err)
+}
+```
+
+## Программы и sysvar
+
+### SetSysvars
+
+```go
+func (s *LiteSVM) SetSysvars() error
+```
+
+Повторно инициализирует встроенные sysvar (Clock, Rent, EpochSchedule, ...) значениями
+по умолчанию.
+
+### SetBuiltins
+
+```go
+func (s *LiteSVM) SetBuiltins() error
+```
+
+Загружает набор встроенных программ по умолчанию.
+
+### SetDefaultPrograms
+
+```go
+func (s *LiteSVM) SetDefaultPrograms() error
+```
+
+Загружает стандартные программы SPL (System Program, SPL Token, Memo, ...).
+
+### SetPrecompiles
+
+```go
+func (s *LiteSVM) SetPrecompiles() error
+```
+
+Включает предкомпилированные программы ed25519 / secp256k1.
+
+### WithNativeMints
+
+```go
+func (s *LiteSVM) WithNativeMints() error
+```
+
+Заполняет аккаунты native mint для SPL Token / Token-2022 (wrapped SOL). Native mint
+включаются по желанию. Mint пропускается, если соответствующий token program account
+не установлен, чего не происходит в новом handle.
+
+## Лимиты ресурсов
+
+### SetLamports
+
+```go
+func (s *LiteSVM) SetLamports(lamports uint64) error
+```
+
+Сбрасывает баланс внутреннего аккаунта пула airdrop, из которого берёт средства `Airdrop`
+(около 1 000 000 SOL в новом handle, чуть меньше, поскольку аккаунт пула
+должен оставаться rent-exempt).
+
+```go
+if err := svm.SetLamports(1 << 40); err != nil { // airdrop pool of ~1.1 trillion lamports (~1,100 SOL)
+    t.Fatal(err)
+}
+```
+
+### SetLogBytesLimit
+
+```go
+func (s *LiteSVM) SetLogBytesLimit(limit int) error
+```
+
+Ограничивает общий объём байтов логов, сохраняемых для каждой транзакции. Передайте
+отрицательное значение, чтобы снять ограничение.
+
+```go
+if err := svm.SetLogBytesLimit(10_000); err != nil { // 10 KB cap
+    t.Fatal(err)
+}
+if err := svm.SetLogBytesLimit(-1); err != nil {     // unlimited
+    t.Fatal(err)
+}
+```
+
+### SetTransactionHistory
+
+```go
+func (s *LiteSVM) SetTransactionHistory(capacity int) error
+```
+
+Задаёт ёмкость хранящейся в памяти истории транзакций. Передайте `0`, чтобы отключить
+дедупликацию и разрешить повторную отправку идентичных транзакций.
+
+```go
+if err := svm.SetTransactionHistory(100); err != nil { // cap at 100 entries
+    t.Fatal(err)
+}
+if err := svm.SetTransactionHistory(0); err != nil {   // disable dedup entirely
+    t.Fatal(err)
+}
+```
+
+## Compute budget
+
+```go
+type ComputeBudget struct {
+    // Only ComputeUnitLimit and HeapSize can differ from the defaults.
+    // usize fields are normalized to uint64; HeapSize stays uint32.
+    ComputeUnitLimit uint64
+    HeapSize         uint32
+    // ... VM cost constants, see DefaultComputeBudget()
+}
+
+func DefaultComputeBudget() ComputeBudget
+```
+
+### ComputeBudget
+
+```go
+func (s *LiteSVM) ComputeBudget() (ComputeBudget, bool, error)
+```
+
+Возвращает текущий compute budget. Второе возвращаемое значение показывает, был ли
+budget задан явно; если `false`, структура содержит нулевое значение (а не
+значения по умолчанию), и действуют значения runtime по умолчанию. Начинайте с
+`litesvm.DefaultComputeBudget()`, если хотите изменить одно поле.
+
+```go
+budget, set, err := svm.ComputeBudget()
+if err != nil {
+    t.Fatal(err)
+}
+if !set {
+    // No custom budget yet: budget is the zero value, so start from the
+    // defaults before changing a field.
+    budget = litesvm.DefaultComputeBudget()
+}
+budget.ComputeUnitLimit = 200_000
+if err := svm.SetComputeBudget(budget); err != nil {
+    t.Fatal(err)
+}
+```
+
+### SetComputeBudget
+
+```go
+func (s *LiteSVM) SetComputeBudget(b ComputeBudget) error
+```
+
+Устанавливает compute budget для последующих транзакций. От `DefaultComputeBudget()`
+могут отличаться только `ComputeUnitLimit` (не более 1 400 000) и `HeapSize` (кратно 1024,
+от 32 KiB до 256 KiB); любое другое поле с нестандартным значением
+приводит к ошибке с указанием имени поля. Лимит применяется к
+транзакциям, не содержащим собственных инструкций compute budget.
+
+## Наборы функций
+
+`FeatureSet` — это обычное значение Go: создайте его, измените с помощью `Activate` /
+`Deactivate`, затем установите через `SetFeatureSet`. (`Close` по-прежнему существует, но
+является устаревшей no-op-функцией.)
+
+```go
+// Start with all features off, then activate what you care about.
+fs, err := litesvm.NewFeatureSet()
+if err != nil {
+    t.Fatal(err)
+}
+if err := fs.Activate(featureID, 0); err != nil {
+    t.Fatal(err)
+}
+
+// Or start from "everything enabled" and flip specific features off.
+fs2, err := litesvm.NewFeatureSetAllEnabled()
+if err != nil {
+    t.Fatal(err)
+}
+if err := fs2.Deactivate(featureID); err != nil {
+    t.Fatal(err)
+}
+
+if err := svm.SetFeatureSet(fs); err != nil {
+    t.Fatal(err)
+}
+```
+
+| Метод                                                   | Описание                       |
+| -------------------------------------------------------- | --------------------------------- |
+| `litesvm.NewFeatureSet() (*FeatureSet, error)`           | Пустой набор (все функции неактивны) |
+| `litesvm.NewFeatureSetAllEnabled() (*FeatureSet, error)` | Все функции активны               |
+| `fs.Activate(featureID, slot) error`                     | Отметить функцию как активную начиная с slot       |
+| `fs.Deactivate(featureID) error`                         | Отметить функцию как неактивную             |
+| `fs.IsActive(featureID) bool`                            | Проверка активности                      |
+| `fs.ActivatedSlot(featureID) (uint64, bool)`             | Slot, в котором функция была активирована   |
+| `fs.ActiveCount() int`                                   | Количество активных функций              |
+| `fs.InactiveCount() int`                                 | Количество неактивных функций            |
+| `fs.ActiveFeatures() []solana.PublicKey`                 | Список идентификаторов активных функций           |
+| `fs.InactiveFeatures() []solana.PublicKey`               | Список идентификаторов неактивных функций         |
+| `svm.SetFeatureSet(*FeatureSet) error`                   | Установить в SVM                |
+
+<Info>
+  Используйте feature gating, чтобы проверить поведение программ в конкретной версии Solana:
+  активируйте функции, вошедшие в целевой релиз, а затем
+  деактивируйте те, что появились позже.
+</Info>

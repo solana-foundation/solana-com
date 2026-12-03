@@ -1,0 +1,403 @@
+---
+title: Delivery vs Payment (DvP)-programma
+sidebarTitle: "Delivery vs Payment (DvP)-programma"
+description:
+  Het DvP-programma van de Solana Foundation houdt een asset-leg en een cash-leg vast in een escrow die eigendom is van het programma, totdat een in de trade genoemde afwikkelautoriteit beide legs in één transactie afwikkelt. Behandelt de program-ID, rollen, accountindeling, fouten, ondersteunde tokens en stapsgewijze handleidingen in TypeScript en Rust.
+type: reference
+related:
+  - /developers/docs/defi/dvp-program/create-a-trade
+  - /developers/docs/tokenization/dvp
+  - /developers/docs/tokenization/token-acl
+"og:title": Solana DvP Program for Atomic Delivery versus Payment
+"twitter:title": Solana DvP Program for Atomic Delivery versus Payment
+---
+
+Het DvP-programma is het standaardprogramma voor levering tegen betaling (delivery versus payment) op Solana,
+onderhouden door de Solana Foundation en geaudit door Cantina. Twee partijen komen
+een trade overeen, elk stuurt zijn leg met een gewone tokenoverdracht naar een
+escrow-account, en een afwikkelautoriteit wikkelt beide legs af in één transactie, zodat
+ofwel beide legs worden verplaatst, ofwel geen van beide. De afwikkelautoriteit is een derde adres
+dat in de trade wordt genoemd, zoals de venue of agent die de trade heeft geregeld. Geen van beide partijen
+schrijft of deployt een programma, en een wallet of custodian die een standaard
+tokenoverdracht (`TransferChecked`) kan versturen, kan een leg funden zonder DvP-specifieke
+integratie. Tot de afwikkeling kan elke partij zijn eigen leg terugnemen of de
+trade ongedaan maken.
+
+<Warning>
+
+**Lees het record voordat je erop handelt**
+
+Het aanmaken van een traderecord is permissionless, dus een record is geen bewijs van
+overeenstemming. Elke partij leest de opgeslagen voorwaarden voordat zij fundt, en de afwikkelautoriteit
+voordat zij afwikkelt (zie
+[verificatie](#verification-before-funding-and-settlement)).
+
+</Warning>
+
+## Hoe het werkt
+
+Elke trade krijgt een record dat eigendom is van het programma en twee escrow-accounts, één per leg. De
+partij van de asset-leg (`user_a`) en de partij van de cash-leg (`user_b`) funden elk een leg door
+tokens over te maken naar het escrow-account van die leg. De afwikkelautoriteit
+is de enige ondertekenaar die kan afwikkelen. Bij afwikkeling wordt het overeengekomen
+bedrag van elke leg naar de andere kant overgemaakt, wordt een eventueel overschot teruggegeven aan de partij die eigenaar is van
+de leg, en worden het record en beide escrows gesloten. De atomiciteit komt voort uit Solana-
+[transacties](/developers/docs/core/transactions): beide overdrachten zitten in één transactie,
+dus ofwel worden beide uitgevoerd, ofwel geen van beide.
+
+Elke terugbetaling, elk terugvorderen en elke teruggave van overschot gaat naar het eigen associated
+token account van de partij: het account van `user_a` voor `mint_a`, dat van `user_b` voor `mint_b`. Een
+custodian of treasury-systeem kan een leg funden vanuit een eigen account, maar alles wat
+wordt teruggegeven, komt terecht in het account van de partij, niet terug bij de custodian. Elke trade
+laat bovendien een permanent markeringsaccount achter (zie [State](#state)).
+
+## Handleidingen
+
+De stappenpagina's volgen één trade van aanmaak tot afwikkeling, met TypeScript en
+Rust voor elke instructie.
+
+<Columns cols={2}>
+  <Card title="Een trade aanmaken" href="/developers/docs/defi/dvp-program/create-a-trade">
+    Installeer de clients en leg de voorwaarden van de trade vast met CreateDvp
+  </Card>
+  <Card title="De legs funden" href="/developers/docs/defi/dvp-program/fund-the-legs">
+    Controleer de opgeslagen voorwaarden en fund vervolgens elke leg met een gewone overdracht
+  </Card>
+  <Card title="De trade afwikkelen" href="/developers/docs/defi/dvp-program/settle-the-trade">
+    Wikkel beide legs af in één transactie als afwikkelautoriteit
+  </Card>
+  <Card title="Een trade ongedaan maken" href="/developers/docs/defi/dvp-program/unwind-a-trade">
+    Neem een leg terug, annuleer of weiger de trade en haal late stortingen terug
+  </Card>
+</Columns>
+
+Een [devnet-demo](https://solana.com/delivery-vs-payment/demo) voert een trade
+volledig uit: de demo maakt de trade aan, fundt beide escrows met standaard tokenoverdrachten en
+wikkelt beide legs af in één transactie.
+
+## Kiezen tussen het programma en delegatie
+
+[Delivery vs Payment (DvP) via delegatie](/developers/docs/tokenization/dvp) wikkelt dezelfde
+uitwisseling af zonder programma: elke kant delegeert zijn positie aan een
+afwikkelagent, die beide legs in één transactie verplaatst.
+
+- **Het programma** vereist geen delegatie, dus de limiet van één delegate per token
+  account is niet van toepassing, en de afwikkelautoriteit kan de opbrengsten niet omleiden.
+  Elke trade is afhankelijk van een upgradeable programma en de bijbehorende upgrade authority.
+- **Het delegatiepatroon** heeft geen programma-afhankelijkheid en werkt met mints die
+  Scaled UI Amount hebben. Het programma weigert die mints, waardoor elke
+  mint die is aangemaakt met de `tokenized-security`-template van Mosaic is uitgesloten (zie
+  [beperkingen voor mintconfiguratie](#mint-configuration-constraints)).
+
+## Rollen
+
+Het programma is symmetrisch. In de interface zijn de twee partijen `user_a`, die
+`mint_a` levert, en `user_b`, die `mint_b` levert. De README en de
+gegenereerde clients noemen `mint_a` de asset-leg en `mint_b` de cash-leg, en
+deze pagina's volgen die conventie, maar niets in het programma vereist dat de cash-
+leg een cashinstrument is. Twee assets, of twee stablecoins, worden op dezelfde
+manier afgewikkeld.
+
+| Rol                 | Wie                               | Ondertekent                                              | Opmerkingen                                                                                                                                                                                                     |
+| -------------------- | --------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Partij van de asset-leg      | `user_a`, levert `mint_a`       | Eigen fundingoverdracht; Reclaim, Reject, Recover | Een keypair-wallet, of een smart wallet op basis van een PDA, zoals een multisig-vault. Een SPL Token-multisigaccount of een program account kan geen partij zijn: Create mislukt met `PartyNotSignerCapable`                   |
+| Partij van de cash-leg       | `user_b`, levert `mint_b`       | Eigen fundingoverdracht; Reclaim, Reject, Recover | Dezelfde vereiste                                                                                                                                                                                          |
+| Afwikkelautoriteit | Een derde adres dat bij het aanmaken wordt genoemd | Settle, Cancel                                     | De enige ondertekenaar die kan afwikkelen. Zij kan de opbrengsten, die bij het aanmaken vastliggen, niet omleiden. Zij ontvangt de rent van de gesloten accounts wanneer zij afwikkelt of annuleert                                         |
+| Rent-betaler           | Wie `CreateDvp` ondertekent         | Create                                             | Betaalt de rent (de SOL-borg die een account open houdt) voor het record, de nonce-tombstone en beide escrows. Wordt niet vastgelegd als rent-ontvanger: de rent van gesloten accounts gaat naar wie de trade sluit |
+
+## Program-ID
+
+```text
+dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq
+```
+
+| Cluster      | Programma                                       | Upgrade authority                              | Laatst gedeployde slot |
+| ------------ | --------------------------------------------- | ---------------------------------------------- | ------------------ |
+| mainnet      | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `DXtFpbPjcn2hxPnw79x1Pfoj35vXh5AsWBkS37YnXMVv` | 452,058,374        |
+| devnet       | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `5EX1zFeJWj4rGYZv432WnYw8CbaSUeTdxPx4r573UgYU` | 479,376,863        |
+
+Het programma is op beide clusters upgradeable. De cijfers hierboven zijn wat
+`solana program show` op 2 oktober 2026 meldde; voer dezelfde opdracht uit voor
+de actuele waarden. De devnet-build is ouder dan de commit waartegen de stappenpagina's
+zijn geschreven (zie [Installatie](/developers/docs/defi/dvp-program/create-a-trade#install)),
+met dezelfde set instructies en fouten.
+
+## Levenscyclus
+
+```mermaid
+flowchart TD
+  accTitle: DvP trade lifecycle
+  accDescr: CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open.
+  C["CreateDvp<br/>anyone; the rent payer signs"] --> FA["Fund escrow A<br/>asset-leg party, TransferChecked"]
+  C --> FB["Fund escrow B<br/>cash-leg party, TransferChecked"]
+  FA --> G{Both legs<br/>funded?}
+  FB --> G
+  G -->|settlement authority| S["SettleDvp<br/>cash to A, asset to B;<br/>surplus refunded;<br/>accounts closed"]
+  G -->|settlement authority| X["CancelDvp<br/>both legs refunded;<br/>accounts closed"]
+  G -->|either party| R["RejectDvp<br/>both legs refunded;<br/>accounts closed"]
+  FA -.->|asset-leg party, while open| L["ReclaimDvp<br/>own leg back;<br/>trade stays open"]
+  S -.->|escrow recreated after close| V["RecoverDvp<br/>drain the recreated escrow"]
+  class S focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7ac83b34b476">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+</div>
+
+Een trade is open vanaf `CreateDvp` totdat Settle, Cancel of Reject de trade
+sluit. Funding heeft geen eigen instructie: een leg is gefund wanneer het escrow-
+account minstens het overeengekomen bedrag bevat. Reclaim geldt per leg en laat de
+trade open, zodat een probleem met één leg de andere partij niet dwingt om
+de hele trade te annuleren.
+
+## State
+
+Elke trade heeft één `SwapDvp`-account van 458 bytes, dat eigendom is van het programma. Het
+adres wordt afgeleid van de afwikkelautoriteit, de twee partijen, de twee
+mints en een nonce (de seeds
+`["dvp", settlement_authority, user_a, user_b, mint_a, mint_b, nonce]`). De
+bedragen en tijden worden in het account opgeslagen en hebben geen invloed op het adres,
+waardoor ze moeten worden gelezen in plaats van afgeleid. Een klein markeringsaccount,
+de nonce-tombstone op `["nonce", swap_dvp]`, wordt samen met de trade aangemaakt en
+nooit gesloten, zodat elke combinatie van partijen, mints, autoriteit en nonce
+maar voor één trade kan worden gebruikt.
+
+```mermaid
+flowchart TD
+  accTitle: Accounts of one DvP trade
+  accDescr: The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed.
+  R["SwapDvp record, 458 bytes<br/>PDA of #quot;dvp#quot;, settlement_authority,<br/>user_a, user_b, mint_a, mint_b, nonce"]
+  R -->|token account owner| EA["Escrow A<br/>ATA of the record for mint_a"]
+  R -->|token account owner| EB["Escrow B<br/>ATA of the record for mint_b"]
+  R -.->|created with the trade| N["Nonce tombstone<br/>PDA of #quot;nonce#quot;, the record<br/>no data, never closed"]
+  class R focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="ca23f17b3234">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+</div>
+
+| Veld                                  | Type          | Betekenis                                                                                                 |
+| -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `bump`                                 | `u8`          | PDA-bump                                                                                                |
+| `user_a`, `user_b`                     | `Pubkey`      | De twee partijen                                                                                         |
+| `mint_a`, `mint_b`                     | `Pubkey`      | De mints van de asset-leg en de cash-leg                                                                        |
+| `settlement_authority`                 | `Pubkey`      | De enige ondertekenaar die kan afwikkelen of annuleren                                                               |
+| `token_program_a`, `token_program_b`   | `Pubkey`      | Het token program dat eigenaar is van elke mint; een trade kan SPL Token- en Token-2022-legs combineren                    |
+| `amount_a`, `amount_b`                 | `u64`         | Het overeengekomen bedrag van elke leg, in de kleinste eenheid van de mint (basiseenheden)                                 |
+| `expiry_timestamp`                     | `i64`         | Na dit netwerktijdstip (de onchain-klok) wordt Settle geweigerd. Reclaim, Cancel en Reject werken nog steeds |
+| `nonce`                                | `u64`         | Maakt onderscheid tussen trades die de andere seeds delen. Eenmalig te gebruiken                                             |
+| `ref_string`                           | `[u8; 64]`    | Een ondoorzichtige clientreferentie, aangevuld met nullen; het programma leest deze nooit                                     |
+| `user_a_settlement_destination`        | `Pubkey`      | Ontvangt de cash-leg bij Settle; standaard `user_a`                                                   |
+| `user_b_settlement_destination`        | `Pubkey`      | Ontvangt de asset-leg bij Settle; standaard `user_b`                                                  |
+| `mint_a_authority`, `mint_b_authority` | `Pubkey`      | De mint authorities zoals vastgelegd bij het aanmaken; Settle mislukt als een van beide is gewijzigd                           |
+| `earliest_settlement_timestamp`        | `Option<i64>` | Indien ingesteld, wordt Settle vóór dit netwerktijdstip geweigerd                                                     |
+
+De veldenlijst is afkomstig uit de IDL van het programma bij de commit die wordt genoemd onder
+[Een trade aanmaken](/developers/docs/defi/dvp-program/create-a-trade#install).
+
+## Instructies
+
+| Instructie  | Ondertekenaar               | Effect                                                                                                                                                              |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CreateDvp`  | Elke betaler            | Maakt het `SwapDvp`-record, de nonce-tombstone en beide escrow-accounts aan. Verplaatst geen tokens                                                                        |
+| `ReclaimDvp` | `user_a` of `user_b` | Geeft de eigen leg van de ondertekenaar terug uit de escrow. De trade blijft open en de leg kan opnieuw worden gefund                                                                      |
+| `SettleDvp`  | Afwikkelautoriteit | Maakt `amount_a` over naar de bestemming van `user_b` en `amount_b` naar de bestemming van `user_a`, geeft een eventueel overschot terug aan de partij van de leg, sluit het record en beide escrows |
+| `CancelDvp`  | Afwikkelautoriteit | Betaalt wat escrow A bevat terug aan `user_a` en wat escrow B bevat aan `user_b`, sluit het record en beide escrows                                                            |
+| `RejectDvp`  | `user_a` of `user_b` | Zelfde effect als Cancel, maar ondertekend door een partij                                                                                                                            |
+| `RecoverDvp` | `user_a` of `user_b` | Nadat de trade is gesloten: leegt een opnieuw aangemaakte escrow naar het eigen token account van de ondertekenaar en sluit deze. Dekt een storting die is aangekomen na Settle, Cancel of Reject  |
+
+Elke terugbetaling gaat naar het eigen associated token account van de partij voor de
+mint van die leg, ongeacht wie de escrow heeft gefund.
+
+De accounts en argumenten van elke instructie staan op de pagina van die stap.
+
+## Fouten
+
+| Code | Fout                            | Wanneer                                                                                                   |
+| ---- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 0    | `SignerNotParty`                 | Reclaim, Reject of Recover ondertekend door een adres dat niet `user_a` of `user_b` is                      |
+| 1    | `DvpExpired`                     | Settle na `expiry_timestamp`                                                                        |
+| 2    | `SettlementAuthorityMismatch`    | Settle of Cancel ondertekend door een ander adres dan de afwikkelautoriteit                              |
+| 3    | `SettlementTooEarly`             | Settle vóór `earliest_settlement_timestamp`                                                          |
+| 4    | `LegNotFunded`                   | Settle terwijl een escrow minder bevat dan het overeengekomen bedrag                                               |
+| 5    | `ExpiryNotInFuture`              | Create met een vervaldatum op of vóór het huidige netwerktijdstip                                            |
+| 6    | `EarliestAfterExpiry`            | Create met een vroegste afwikkeltijd na de vervaldatum                                               |
+| 7    | `SelfDvp`                        | Create met `user_a` gelijk aan `user_b`                                                                 |
+| 8    | `SameMint`                       | Create met `mint_a` gelijk aan `mint_b`                                                                 |
+| 9    | `ZeroAmount`                     | Create met een bedrag van nul op een van beide legs                                                                |
+| 10   | `BlockedMintExtension`           | Create of Settle met een mint met TransferFee, InterestBearing, ScaledUiAmount of NonTransferable |
+| 11   | `SettlementAuthorityIsParty`     | Create met een afwikkelautoriteit die gelijk is aan een partij                                                  |
+| 12   | `SettlementAuthorityExecutable`  | Create met een uitvoerbare afwikkelautoriteit                                                         |
+| 13   | `NonceAlreadyUsed`               | Create dat een `(seeds, nonce)` hergebruikt waarvoor al een tombstone bestaat                                         |
+| 14   | `ExpiryTooFarInFuture`           | Create met een vervaldatum die meer dan een jaar vooruit ligt                                                         |
+| 15   | `RefStringTooLong`               | Create met een referentie langer dan 64 bytes                                                           |
+| 16   | `DvpStillOpen`                   | Recover terwijl de trade nog open is; gebruik Reclaim                                                     |
+| 17   | `DvpNeverCreated`                | Recover met seeds waarvoor geen tombstone bestaat                                                              |
+| 18   | `EscrowPreloadedWithLamports`    | Create wanneer een niet-native escrow meer lamports bevat dan het rent-exempt minimum                           |
+| 19   | `SettlementDestinationIsSwapDvp` | Create met een afwikkelbestemming die gelijk is aan het traderecord                                         |
+| 20   | `SwapDvpPreloadedWithLamports`   | Create wanneer het recordadres meer lamports bevat dan de rent-reserve                                   |
+| 21   | `RecipientAtaMismatch`           | Een token account van een ontvanger of voor terugbetaling hoort niet langer bij de verwachte wallet en mint                  |
+| 22   | `PartyNotSignerCapable`          | Create met een partij die geen systeemeigen, niet-uitvoerbaar account is                                 |
+| 23   | `MintAuthorityChanged`           | Settle wanneer de mint authority van een leg afwijkt van de waarde die bij het aanmaken is vastgelegd                         |
+
+## Events en indexering
+
+Het programma zendt geen onchain events uit. Een indexer of reconciliatiesysteem leest
+de state van het `SwapDvp`-account en de tokensaldi van de twee escrows, en gebruikt
+`ref_string` om een trade te koppelen aan de bijbehorende offchain-order. Omdat het record
+bij afwikkeling wordt gesloten, slaat een systeem dat achteraf de voorwaarden nodig heeft
+de voorwaarden op op het moment dat het ze leest, of reconstrueert het ze uit de transactie waarmee
+de trade is aangemaakt.
+
+## Ondersteunde tokens
+
+Een trade kan een SPL Token-leg combineren met een Token-2022-leg; elke leg heeft een
+eigen token program. Wrapped SOL-legs worden ondersteund.
+
+| Token-2022-extensie op de mint van een leg                                                     | Gedrag van het programma                                                  |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| TransferFee, InterestBearing, ScaledUiAmount, NonTransferable                            | Geweigerd bij Create en Settle met `BlockedMintExtension`         |
+| PermanentDelegate, Pausable, DefaultAccountState, een freeze authority, MintCloseAuthority | Geaccepteerd; elke authority kan handelen op de in escrow gehouden tokens           |
+| ConfidentialTransfer                                                                     | Geaccepteerd; bedragen op die leg zijn openbaar                          |
+| TransferHook                                                                             | Ondersteund, tot 32 extra accounts per leg                        |
+| MemoTransfer op een bestemmings- of terugbetalingsaccount                                          | Geaccepteerd; het programma zendt de vereiste memo uit vóór de overdracht |
+
+Een transferfee zou de ontvangende kant tekort laten komen ten opzichte van het overeengekomen bedrag.
+Interest Bearing en Scaled UI Amount veranderen de ruwe bedragen niet, maar hun rente
+of multiplier kan tussen het aanmaken en het afwikkelen van een trade veranderen, waardoor
+de weergave van de overeengekomen bedragen verandert. NonTransferable zou beide legs vastzetten.
+
+De geaccepteerde authorities kunnen de in escrow gehouden tokens verplaatsen, bevriezen of stilzetten gedurende de
+looptijd van de trade (zie hieronder). De escrow kan niet worden geconfigureerd om
+vertrouwelijke overdrachten te ontvangen, dus de in escrow gehouden en afgewikkelde bedragen op een vertrouwelijke
+leg zijn openbaar.
+
+Voor een mint met hook lost de client de extra accounts van de hook op en voegt
+ze toe aan Settle, Cancel, Reject, Reclaim en Recover. De limiet van 32 per leg
+telt het hookprogramma en het bijbehorende validatieaccount mee. Als de hook authority
+de accountlijst van de hook uitbreidt tot boven die limiet, mislukt elke overdracht op die leg,
+inclusief Reclaim, Cancel, Reject en Recover, totdat de authority dit
+terugdraait. De accountlimiet van de transactie kan eerder worden bereikt dan de limiet per leg wanneer
+beide legs hooks hebben.
+
+Wanneer een bestemmings- of terugbetalingsaccount memo's vereist, roept het programma het Memo-
+programma aan vóór de overdracht, en daarom heeft elke instructie die tokens
+uit de escrow verplaatst een `memo_program`-account nodig.
+
+### Beperkingen voor mintconfiguratie
+
+**Scaled UI Amount.** De `tokenized-security`-template in
+[Mosaic](https://github.com/solana-foundation/mosaic), de issuance-toolkit van de Solana Foundation,
+voegt altijd Scaled UI Amount toe, dus het programma accepteert geen
+mint die uit die template is aangemaakt als leg. Een mint die voor dit programma is bedoeld, kan
+zonder de extensie worden aangemaakt (zie
+[Token Extensions](/developers/docs/tokens/extensions));
+[DvP via delegatie](/developers/docs/tokenization/dvp) wikkelt af via gedelegeerde
+autoriteit en past deze controle niet toe.
+
+**Standaard bevroren mints.** De escrow van elke trade is een associated token account
+dat eigendom is van een program-derived address dat nieuw is voor die trade. Bij een mint waarvan
+Default Account State op frozen staat, wordt de escrow bevroren aangemaakt en mislukt een funding-
+overdracht ernaartoe totdat deze is ontdooid. Onder
+[Token ACL](/developers/docs/tokenization/token-acl) betekent dat dat de uitgever of zijn transfer
+agent de escrow van de trade toelaat vóór de funding: ofwel door het adres van het
+traderecord (de eigenaar van de escrow) aan de allowlist toe te voegen, zodat iedereen de
+escrow kan ontdooien als de Token ACL-config van de mint permissionless thaw inschakelt, ofwel door
+de freeze authority deze direct te laten ontdooien. Een bevroren escrow blokkeert ook
+Settle, Reclaim, Cancel, Reject en Recover op die leg, dus de freeze
+authority, en bij een mint met hook de hook authority, is gedurende de looptijd van de trade een vertrouwde partij.
+Het pad met een bevroren escrow wordt hier beschreven en wordt niet
+uitgeoefend in de devnet-snippets.
+
+## Beperkingen
+
+- Geen matching, prijsontdekking of orderboek. De partijen komen de voorwaarden buiten
+  het grootboek overeen en een van hen legt ze vast.
+- Geen netting, en alleen bilateraal: één record is één trade tussen twee partijen.
+- Geen gedeeltelijke uitvoering. Settle verplaatst exact het overeengekomen bedrag van elke leg en
+  geeft een eventueel overschot terug aan de partij van de leg.
+- Geen leg buiten het grootboek. Beide legs zijn token accounts op Solana; een cash-leg via
+  bestaande rails wordt apart afgewikkeld en gereconcilieerd.
+- Geen geschiktheidscontrole, allowlist of KYC. De eigen controles van de mint dwingen de
+  geschiktheid van houders af.
+- Geen automatische afwikkeling. De afwikkelautoriteit moet ondertekenen.
+- Geen events, en geen protocolkosten behalve transactiekosten en rent.
+
+Het programma neemt het principalrisico tussen de twee partijen weg: geen van beide legs wordt verplaatst
+tenzij beide dat worden. Het neemt niet het krediet- of inwisselrisico van de uitgever op beide
+tokens weg, evenmin als de mogelijkheid van de freeze-, pause- of permanent delegate-authority van een mint om
+te handelen op tokens in escrow (zie [ondersteunde tokens](#supported-tokens)), of de
+afhankelijkheid van de beschikbaarheid van de afwikkelautoriteit om te ondertekenen.
+
+## Verificatie vóór funding en afwikkeling
+
+`CreateDvp` is permissionless: alleen de betaler ondertekent, de partijen en de
+afwikkelautoriteit niet. Iedereen kan dus een record aanmaken met willekeurige
+partijen en voorwaarden. Lees vóór het funden, en nogmaals vóór het afwikkelen, het
+`SwapDvp`-account en controleer:
+
+1. Het account is eigendom van het DvP-programma en is precies 458 bytes groot. Een account
+   dat geen eigendom is van het programma kan worden gevuld met bytes die decoderen als een
+   echt record.
+2. `user_a`, `user_b`, `mint_a`, `mint_b` en `settlement_authority` komen overeen met de
+   afgesproken trade.
+3. `amount_a`, `amount_b`, `expiry_timestamp` en
+   `earliest_settlement_timestamp` komen overeen met de afgesproken voorwaarden.
+4. Beide afwikkelbestemmingen zijn de afgesproken adressen. Een vervalst record kan
+   de opbrengsten omleiden.
+
+[De legs funden](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms) toont de gecontroleerde readers van de
+gegenereerde clients en laat de controle in code zien.
+
+Beschouw een trade als afgewikkeld wanneer de Settle-transactie het niveau
+[`finalized`](/developers/docs/rpc#configuring-state-commitment) bereikt. Dat is een
+commitment-niveau van het netwerk; of het ook de definitieve afwikkeling in juridische zin markeert,
+hangt af van de afspraken tussen de partijen en de van toepassing zijnde regelgeving.
+[Settlement en finality](/developers/docs/defi/finality) behandelt beide.
+
+## Versiebeheer
+
+Het `SwapDvp`-account heeft geen versieveld. De structuur ligt vast op 458 bytes
+(`SwapDvp::LEN`), en de gecontroleerde readers weigeren een account met een andere lengte.
+De IDL heeft een eigen versie: `0.1.0` per 2 oktober 2026.
+
+Het programma is upgradebaar op beide clusters (zie [Program ID](#program-id)). Een
+traderecord bestaat alleen totdat het is afgewikkeld, geannuleerd of afgewezen. Controleer
+daarom in de repository hoe een upgrade met openstaande trades omgaat, en genereer clients opnieuw
+vanuit de IDL van de gedeployde build.
+
+## Repository en audit
+
+Broncode, IDL, gegenereerde clients en tests staan in
+[`solana-foundation/dvp`](https://github.com/solana-foundation/dvp) onder de
+MIT-licentie. Het programma is een `no_std` Pinocchio-programma; de clients worden
+met Codama gegenereerd vanuit de IDL. Kwetsbaarheden meld je via de
+link naar de security advisory van de repository, conform de `SECURITY.md`.
+
+Het programma is geaudit door
+[Cantina](https://cantina.xyz/portfolio/fe870bb4-d96d-4902-8aec-9dfcfa2d6a79).
+
+## Gerelateerd
+
+- [De cash leg kiezen](/developers/docs/defi/cash-leg): welk cash-
+  instrument tegen het asset wordt afgewikkeld en hoe dit samenwerkt met de controles
+  van de mint
+- [Delivery vs Payment (DvP) met delegatie](/developers/docs/tokenization/dvp): het
+  delegatiepatroon zonder programma
+- [Token ACL](/developers/docs/tokenization/token-acl): hoe een afgeschermde mint samenwerkt met de
+  escrow-accounts
+- [Settlement en finality](/developers/docs/defi/finality): wanneer de trade is
+  afgewikkeld

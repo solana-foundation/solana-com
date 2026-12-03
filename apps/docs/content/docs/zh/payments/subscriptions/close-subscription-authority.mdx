@@ -1,0 +1,137 @@
+---
+title: 关闭订阅授权
+sidebarTitle: "关闭订阅授权"
+description: 关闭用户订阅授权（Subscription Authority）账户的指南。
+---
+
+订阅授权（Subscription Authority）是程序用作用户 token account 的 SPL Token 委托方的 PDA。当用户在该 mint 下不再有活跃的固定委托、周期性委托或订阅委托时，即可将其关闭。
+
+关闭后，账户的 rent 会退还给其出资方（用户，或为其出资的付款方）。请先关闭所有活跃的委托。
+
+关闭操作**不会**清除 SPL Token 的委托授权。PDA 一旦消失，该授权即失效，但在被撤销之前仍会保留在 token account 上，请参阅 [撤销委托授权](#revoke-the-delegate-approval)。
+
+要在本地网络上运行这些代码片段，请先[设置本地环境](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment)。
+
+## 关闭授权
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import {
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    await client.subscriptions.instructions
+      .closeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        // Include this only when a sponsor funded the Subscription Authority.
+        receiver: sponsorSigner.address,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use solana_instruction::AccountMeta;
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let rent_receiver: Address = address!("ACCOUNT_THAT_FUNDED_RENT_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let close_ix = CloseSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .subscription_authority(subscription_authority)
+        // Include this only when a sponsor funded the Subscription Authority.
+        .add_remaining_account(AccountMeta::new(rent_receiver, false))
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 撤销委托授权
+
+`RevokeSubscriptionAuthority` 通过调用 token program 的 `Revoke`（由用户签名），清除用户 token account 上的委托授权。如果订阅授权仍处于开启状态，它还会将其关闭并退还其 rent（若由赞助方出资，请传入 `receiver`）。这决定了操作顺序：
+
+- 若要彻底关闭，请先发送 `CloseSubscriptionAuthority`，再发送 `RevokeSubscriptionAuthority`，可分为两笔交易，也可按此顺序放在同一笔交易中。
+- 单独发送 `RevokeSubscriptionAuthority` 也会关闭订阅授权。仅当用户在该 mint 下没有活跃的委托或订阅时才应这样做，因为订阅授权一旦关闭，它们将停止工作。
+- 切勿在 `RevokeSubscriptionAuthority` 之后再发送 `CloseSubscriptionAuthority`。该账户已被关闭，因此关闭操作会因账户所有者无效而失败。
+
+请传入拥有该 mint 的 token program：SPL Token mint 使用 `TOKEN_PROGRAM_ADDRESS`，Token-2022 mint 则使用 `TOKEN_2022_PROGRAM_ADDRESS`（来自 `@solana-program/token-2022`）。
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+    await client.subscriptions.instructions
+      .revokeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let revoke_ix = RevokeSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .user_ata(user_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .subscription_authority(subscription_authority)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 注意事项
+
+- 关闭交易由用户签名。
+- 如果订阅授权由赞助方出资，请将该赞助方账户作为 `receiver` 传入，以便 rent 退还给记录在案的付款方。
+- 在关闭订阅授权之前，请先关闭固定委托、周期性委托和订阅委托的 PDA。
+- 如果用户之后创建新的委托，请为同一 mint 初始化新的订阅授权。
+- 关闭操作不会清除 token 委托授权。请在关闭之后发送 `RevokeSubscriptionAuthority`，以将其从用户的 token account 中移除。

@@ -1,0 +1,229 @@
+---
+title: Halter per Gate zulassen
+sidebarTitle: "2. Halter per Gate zulassen"
+description:
+  Setze eine Adresse auf eine Onchain-Allowlist, damit ihr token account über das Gate aufgetaut werden kann, und bestätige, dass eine Adresse, die nicht auf der Liste steht, den Token nicht halten kann.
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/create-the-mint
+related:
+  - /developers/docs/tokenization/token-acl
+  - /developers/docs/tokens/extensions/default-state
+  - /developers/docs/tokenization/tutorials/issuing/operate-the-token
+"og:title": Allowlist Token Holders with Token ACL on Solana
+"twitter:title": Allowlist Token Holders with Token ACL on Solana
+---
+
+import WireGate from "/snippets/examples/paths/assets/gated-token/wire-gate.mdx";
+import AllowlistAdd from "/snippets/examples/paths/assets/gated-token/allowlist-add.mdx";
+import FetchList from "/snippets/examples/paths/assets/gated-token/fetch-list.mdx";
+import Mint from "/snippets/examples/paths/assets/gated-token/mint.mdx";
+import TransferBlocked from "/snippets/examples/paths/assets/gated-token/transfer-blocked.mdx";
+
+Dein Mint erstellt jeden token account im eingefrorenen Zustand. Dieser Schritt nutzt das Gate:
+Der token account einer von dir freigegebenen Adresse kann anhand einer Onchain-Liste aufgetaut werden,
+der einer nicht freigegebenen Adresse dagegen nicht.
+
+## Wie die Teile zusammenspielen
+
+Drei Programme arbeiten zusammen:
+
+1. **Token-2022** verwaltet den Mint und legt alle neuen Konten eingefroren an.
+2. **Das Token-ACL-Programm** hält die delegierte Freeze Authority über
+   Konfigurationskonten pro Mint und stellt ein permissionless Thaw bereit. Es entscheidet
+   nicht, wer sich qualifiziert.
+3. **Ein Gate-Programm** trifft diese Entscheidung. Bei einer adressbasierten Liste als
+   Gate bedeutet Qualifikation, auf der Liste zu stehen.
+
+Drei Overrides bleiben beim Issuer: Konten direkt einfrieren oder auftauen,
+das Gate-Programm austauschen oder die Freeze Authority von Token ACL zurückholen.
+
+```mermaid
+flowchart TD
+  accTitle: How Token ACL thaws a holder's account
+  accDescr: A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations.
+  H["New holder account<br/>Opens frozen"] -->|permissionless thaw| ACL["Token ACL program<br/>Holds the freeze authority<br/>Does not decide who qualifies"]
+  CA["Token ACL config authority<br/>Fee payer in this tutorial<br/>Can freeze or thaw directly, swap the gate, or reclaim the freeze authority"] -.-> ACL
+  ACL -->|asks| G["Gate program<br/>Does the wallet qualify?"]
+  ACL -.->|or asks| CG["Custom gate<br/>Issuer-written logic, for example<br/>onchain identity checks"]
+  G -.-> L["List, one entry per wallet<br/>Allowlist mode: listed wallets qualify<br/>Blocklist mode: unlisted wallets qualify"]
+  K["Offchain checks<br/>KYC and sanctions screening<br/>Attestations"] --> LO["List operator<br/>Issuer, transfer agent, or provider"]
+  LO -->|adds and removes wallets| L
+  G -->|yes| OK["Account thawed<br/>Later transfers are ordinary transfers"]
+  G -->|no| NO["Account stays frozen<br/>The transaction fails"]
+  class G focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2b7f15c6b6bf">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2b7f15c6b6bf-light.svg" alt="How Token ACL thaws a holder's account. A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2b7f15c6b6bf.svg" alt="How Token ACL thaws a holder's account. A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2b7f15c6b6bf-sm-light.svg" alt="How Token ACL thaws a holder's account. A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2b7f15c6b6bf-sm.svg" alt="How Token ACL thaws a holder's account. A new holder account opens frozen. Anyone can send a permissionless thaw to the Token ACL program, which asks the gate program; the Token ACL config authority can also freeze or thaw directly, swap the gate, or reclaim the freeze authority. The gate reads the list and approves the thaw only if the wallet qualifies; otherwise the account stays frozen and the transaction fails. In allowlist mode only listed wallets qualify; in blocklist mode every wallet qualifies except listed ones. An issuer can also write a custom gate. The list operator maintains the list, driven by offchain checks such as KYC and sanctions screening, and by attestations." />
+</div>
+
+<Steps titleSize="h3">
+
+<Step title="Prüfen, ob das Gate eingerichtet ist">
+
+Die Create-Transaktion im vorherigen Schritt hat die Freeze
+Authority bereits an die Token-ACL-Mint-Config übergeben, die Allowlist erstellt, das Gate
+auf sie verwiesen und das permissionless Thaw aktiviert. Die
+[Ausgabe von inspect-mint](/developers/docs/tokenization/tutorials/issuing/create-the-mint#confirm-what-you-built)
+bestätigt das: Die Freeze Authority ist `$MINT_CONFIG`, eine program-derived address
+des Token-ACL-Programms (`TACLkU6CiCdkQN2MjoyDkVg2yAH9zkxiHDsiztQ52TP`), nicht
+die Program-ID selbst.
+
+Ist die Freeze Authority etwas anderes, wurde der Mint ohne Token
+ACL erstellt, und über das Gate lassen sich keine Konten auftauen. Ob sich das
+beheben lässt, hängt davon ab, was die Freeze Authority ist.
+
+<Accordion title="Das Gate bei einem Mint einrichten, der ohne Gate erstellt wurde">
+
+Geh von der Freeze Authority in der `inspect-mint`-Ausgabe aus:
+
+- **Dein eigener Key**: wiederherstellbar. Die Create-Config-Anweisung von Token ACL, signiert
+  mit diesem Key, übernimmt die Freeze Authority. Führe das untenstehende Skript aus.
+- **Keine**: Eine Freeze Authority lässt sich nach dem Entfernen nicht wiederherstellen. Konten
+  lassen sich nicht auftauen, daher kann der Mint nicht per Gate gesteuert werden. Erstelle einen neuen.
+- **Jede andere Adresse**: Wer diesen Key besitzt, muss die Create-Config-Anweisung
+  signieren. Kann niemand dafür signieren, erstelle einen neuen Mint.
+
+Das Skript macht das, was `enableSrfc37: true` bei der Erstellung bewirkt, in einer Transaktion,
+die vom Fee Payer als aktuelle Freeze Authority signiert wird. Es ist für das
+Mosaic-SDK-Projekt von
+[vor dem Start](/developers/docs/tokenization/tutorials/issuing#before-you-start) geschrieben.
+Speichere es als `wire-gate.ts` und führe es mit exportiertem `$MINT` aus:
+
+<WireGate />
+
+Exportiere die beiden ausgegebenen Adressen und führe dann erneut `inspect-mint` aus, um zu bestätigen,
+dass die Freeze Authority jetzt die Token-ACL-Mint-Config ist:
+
+```bash Terminal
+export LIST=<the allowlist>
+export MINT_CONFIG=<the freeze authority>
+```
+
+<Warning>
+Verschiebe die Freeze Authority nicht vorher von Hand, zum Beispiel mit
+`spl-token authorize $MINT freeze <address>`. Die Create-Config-Anweisung
+von Token ACL muss von der aktuellen Freeze Authority signiert werden und verschiebt die
+Authority selbst. Eine von Hand auf das Token-ACL-Programm oder auf
+die Mint-Config-Adresse gesetzte Freeze Authority kann nicht signieren: Create Config scheitert dann mit dem Custom
+Program Error `0x0` (`InvalidAuthority`), nichts kann die Freeze Authority
+mehr verschieben, und der Mint kann nicht per Gate gesteuert werden.
+</Warning>
+
+</Accordion>
+
+</Step>
+
+<Step title="Einen Halter zur Freigabe erstellen">
+
+Erzeuge einen Key für einen onboardeten Client und lade ihn vom Fee Payer auf, damit er
+seine eigenen Transaktions-Fee bezahlen kann. `${RPC_URL:-devnet}` richtet die Solana CLI auf
+dasselbe Netzwerk aus wie die Skripte.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-holder.json
+export HOLDER=$(solana-keygen pubkey ~/.config/solana/demo-holder.json)
+solana transfer $HOLDER 0.1 --allow-unfunded-recipient \
+  --keypair ~/.config/solana/tokenization-demo.json --url ${RPC_URL:-devnet}
+```
+
+</Step>
+
+<Step title="Den Halter zur Allowlist hinzufügen">
+
+Dies hält die Onboarding-Entscheidung fest. Speichere dies als `allowlist-add.ts` (in
+Rust `src/bin/allowlist-add.rs`) und führe es mit `$HOLDER` aus.
+
+<AllowlistAdd />
+
+Lies die Liste zur Bestätigung wieder aus. Das Skript nimmt die Liste aus `$LIST`, der
+Allowlist-Adresse, die `create-the-mint` ausgegeben hat.
+
+<FetchList />
+
+</Step>
+
+<Step title="An den Halter minten">
+
+Das Minten erstellt den token account des Halters und taut ihn in derselben
+Transaktion auf: Das Skript fügt das permissionless Thaw von Token ACL zwischen die Erstellung des
+token account und das Minten ein, und das Gate-Programm genehmigt es, weil der
+Halter auf der Liste steht. Steht der Halter nicht auf der Liste, schlägt die gesamte Transaktion
+fehl, sodass es keinen teilweise gemintet Zustand gibt. Speichere dies als `mint.ts` (in Rust
+`src/bin/mint.rs`) und führe es mit `$HOLDER 1000` aus.
+
+<Mint />
+
+Der Fee Payer signiert, weil er bei diesem Mint die Mint Authority hält. Liegt
+die Mint Authority auf einem eigenen Key, ist dies das Skript, das sie verwendet, und kein
+anderer Key kann Supply erzeugen.
+
+Die Ausgabe des Mosaic SDK beginnt mit einer dekodierten Token-ACL-Mint-Config und einer
+Adresse. `@solana/token-acl-sdk` 0.4.0 gibt sie aus, während es das
+permissionless Thaw aufbaut; sie sind nicht Teil der Transaktion.
+
+</Step>
+
+<Step title="Zeigen, dass das Gate einen Nicht-Halter ablehnt">
+
+Erzeuge einen dritten Key, lass ihn nicht auf der Liste und lass den Halter Tokens an
+ihn senden. Speichere dies als `transfer.ts` (in Rust `src/bin/transfer.rs`) und führe es mit
+`$OUTSIDER 1` aus.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-outsider.json
+export OUTSIDER=$(solana-keygen pubkey ~/.config/solana/demo-outsider.json)
+```
+
+<TransferBlocked />
+
+Es schlägt fehl. Der Transfer erstellt den token account des Außenstehenden und fügt dafür ein
+permissionless Thaw ein; Token ACL übergibt die Entscheidung an das Gate-Programm,
+und das Gate lehnt eine Wallet, die nicht auf der Liste steht, mit dem Custom Program Error
+`0x1002` (4098) ab. Die Transfer-Anweisung wird nie ausgeführt, und da der RPC-Node
+die Transaktion in der Simulation ablehnt, wird sie nie aufgenommen und es fällt keine Fee an.
+
+Füge nun den Außenstehenden mit `allowlist-add` zur Liste hinzu und führe denselben Transfer
+erneut aus:
+
+```bash Terminal
+npx tsx allowlist-add.ts $OUTSIDER
+npx tsx transfer.ts $OUTSIDER 1
+```
+
+Führe in Rust `cargo run --release --bin allowlist-add -- $OUTSIDER` und dann
+`cargo run --release --bin transfer -- $OUTSIDER 1` aus. Der Transfer gelingt und
+gibt seine Signatur aus. Die einzige Änderung war die auf der Liste
+festgehaltene Onboarding-Entscheidung.
+
+Lass den Außenstehenden auf der Liste. Das Entfernen einer Wallet ist der
+[Offboarding-Schritt](/developers/docs/tokenization/tutorials/issuing/operate-the-token#offboard-a-holder)
+am Ende der nächsten Seite, und er macht mehr, als das Hinzufügen rückgängig zu machen: Er
+friert auch den bestehenden token account der Wallet ein.
+
+</Step>
+
+</Steps>
+
+## Blocklists
+
+Dasselbe Gate-Programm unterstützt statt einer Allowlist auch eine Blocklist, bei der jede
+Adresse qualifiziert ist, außer den von dir benannten. Eine Allowlist ist fail-closed: Eine
+Adresse kann den Token erst halten, nachdem sie hinzugefügt wurde. Eine Blocklist ist fail-open:
+Eine Adresse kann den Token halten, solange sie nicht benannt wurde. Eine Blocklist eignet sich für Fälle,
+in denen offenes Halten das beabsichtigte Design ist und die Liste als Sanktions-Overlay dient. [Token ACL](/developers/docs/tokenization/token-acl) zeigt, wie man
+eine erstellt.
+
+## Nächste Schritte
+
+- [Den Token betreiben](/developers/docs/tokenization/tutorials/issuing/operate-the-token):
+  einfrieren, pausieren, einen Transfer erzwingen, burnen und einen Halter offboarden

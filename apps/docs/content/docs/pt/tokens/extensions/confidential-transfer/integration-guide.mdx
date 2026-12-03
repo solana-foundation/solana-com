@@ -1,0 +1,605 @@
+---
+title: Guia de integração do Confidential Balances
+sidebarTitle: "Guia de integração do Confidential Balances"
+description:
+  Saiba como integrar tokens que usam o Confidential Balances em carteiras, exploradores, exchanges e outros aplicativos.
+---
+
+## Contexto
+
+A extensão Confidential Balances permite que mints do Token-2022 mantenham os valores das transferências
+e os saldos das contas criptografados onchain. Como os saldos são criptografados, exibi-los
+exige as chaves de descriptografia do proprietário, e o envio exige a geração de
+provas de conhecimento zero no cliente.
+
+Este guia é destinado a equipes que estão **integrando** tokens do Confidential Balances (carteiras,
+exploradores, exchanges, custodiantes, indexadores), e não a emissores que configuram um
+mint. Se você está construindo o fluxo subjacente do zero, comece pelas
+páginas passo a passo indicadas abaixo; este guia se concentra no que o seu produto precisa
+fazer para oferecer um bom suporte a esses tokens.
+
+Os endereços das contas, o mint e o proprietário de cada conta permanecem **públicos**. Apenas
+os valores e os saldos são criptografados, portanto todo o resto, incluindo quem transaciona
+com quem, continua visível. Isso garante confidencialidade em relação a observadores públicos,
+não anonimato.
+
+### Recursos
+
+- [Visão geral do Confidential Balances e guias passo a passo](/developers/docs/tokens/extensions/confidential-transfer)
+- [Código Rust da extensão](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [Cliente JS `@solana-program/token-2022`](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (instruções, análise do estado das contas, derivação de chaves e funções auxiliares
+  de alto nível para transferências confidenciais)
+- [SDK WASM `@solana/zk-sdk`](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (primitivas de criptografia e geração de dados de prova)
+- [Cliente JS `@solana-program/zk-elgamal-proof`](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (instruções de verificação de provas)
+- [Crate Rust `spl-token-client`](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (funções auxiliares de alto nível de ponta a ponta em Rust)
+
+## Resumo
+
+- Toda conta confidencial de token ainda tem um **saldo público** além de um saldo
+  **pendente** e um saldo **disponível** criptografados. Um token pode circular livremente
+  entre os estados público e confidencial.
+- Para **exibir** um saldo confidencial, você precisa das chaves do proprietário. A
+  abordagem recomendada é derivá-las da carteira do proprietário, descriptografar o
+  saldo disponível com a chave AES (rápido) e descriptografar os valores pendentes com
+  a chave ElGamal quando necessário.
+- Para **enviar** de forma confidencial, você gera provas ZK no cliente (igualdade,
+  validade do texto cifrado, intervalo), normalmente colocadas em **contas de estado de contexto de prova**
+  temporárias, e então envia a transferência. Tanto o `@solana-program/token-2022` (JS)
+  quanto o `spl-token-client` (Rust) oferecem funções auxiliares de alto nível que montam as provas
+  e organizam a sequência de transações para você.
+- Historicamente, as transferências confidenciais abrangiam algumas transações dependentes
+  porque as provas excediam o limite de tamanho da transação. O formato de transação v1
+  eleva esse limite, o que permite que uma transferência confidencial seja executada em
+  uma única transação onchain.
+- Uma carteira que não adiciona suporte continua funcionando: ela mostra o saldo público e
+  as transferências padrão seguem operando. Os fundos confidenciais permanecem acessíveis a qualquer
+  cliente compatível com recursos confidenciais que tenha as chaves do proprietário.
+
+## Termos
+
+- **keypair ElGamal**: a keypair de chave pública do proprietário usada para criptografar saldos
+  e montar provas ZK. A chave pública é armazenada em cada conta configurada.
+- **Chave AES**: a chave simétrica do proprietário usada para criptografar o "saldo
+  disponível descriptografável", de modo que o proprietário possa ler seu saldo disponível em tempo
+  constante, sem resolver um logaritmo discreto.
+- **Saldo pendente**: saldo criptografado dos fundos recebidos por meio de depósitos ou
+  transferências recebidas que ainda não foram aplicados. Não pode ser gasto diretamente.
+- **Saldo disponível**: saldo criptografado que pode ser transferido ou sacado.
+- **Aplicar**: a etapa que move o saldo pendente para o disponível.
+- **Conta de estado de contexto de prova**: uma conta onchain temporária que contém uma
+  prova ZK previamente verificada, referenciada por uma instrução confidencial e depois
+  encerrada para recuperar o rent.
+- **Auditor**: uma chave ElGamal global opcional no mint; quando definida, cada
+  transferência criptografa adicionalmente seu valor com essa chave, para que uma parte designada
+  possa descriptografá-lo.
+
+## Modelo de conta e saldos
+
+Quando uma conta é configurada para o Confidential Balances, a extensão
+`ConfidentialTransferAccount` armazena (entre outros campos):
+
+- `elgamal_pubkey`: a chave pública ElGamal da conta.
+- `pending_balance_lo` / `pending_balance_hi`: textos cifrados ElGamal do
+  saldo pendente, divididos em bits baixos e altos (a descriptografia dos bits altos é
+  mais custosa, por isso eles são mantidos separados).
+- `available_balance`: texto cifrado ElGamal do saldo gastável.
+- `decryptable_available_balance`: um texto cifrado **AES** do mesmo saldo
+  disponível que o proprietário pode descriptografar instantaneamente. Este é o campo a ser usado
+  para exibição.
+- `allow_confidential_credits` / `allow_non_confidential_credits`: indicam se a
+  conta aceita atualmente créditos confidenciais ou públicos recebidos.
+- `pending_balance_credit_counter` e `maximum_pending_balance_credit_counter`:
+  quantos créditos foram acumulados no saldo pendente e o limite a partir do qual é
+  necessário aplicar o saldo.
+
+Todos esses campos são retornados no estado analisado da conta via RPC padrão.
+Qualquer pessoa pode ler os textos cifrados, mas somente quem possui as chaves pode recuperar os
+valores subjacentes.
+
+## Gerenciamento de chaves
+
+Cada conta confidencial usa duas chaves: uma **keypair ElGamal** para criptografia
+e provas, e uma **chave AES** para a descriptografia rápida de saldos. A forma como você gera e
+armazena essas chaves é uma escolha de integração. Algumas opções comuns:
+
+- **Derivar a partir de uma assinatura da carteira (padrão recomendado).** O proprietário assina uma
+  mensagem canônica, com separação de domínio, e as chaves são derivadas dessa
+  assinatura, de modo que podem ser reproduzidas apenas com a carteira e você não precisa
+  armazená-las. A derivação padrão vincula as chaves somente à carteira principal
+  e não usa nenhum seed, portanto os clientes não conseguem derivar chaves diferentes
+  por acidente: uma carteira corresponde a uma keypair ElGamal e a uma chave AES em todos os mints
+  e token accounts.
+- **Derivar a partir de material de chave independente.** Para passkeys, enclaves seguros ou
+  configurações MPC, derive as chaves a partir de uma saída WebAuthn PRF ou de outro material
+  de chave de entrada, de modo que as chaves confidenciais não estejam vinculadas à chave de
+  assinatura da conta. O `@solana/zk-sdk` expõe `ConfidentialKeys.fromIkm` e
+  `ConfidentialKeys.fromPrf` para isso.
+- **Gerar e gerenciar diretamente.** Provedores de custódia e MPC podem preferir
+  gerar as chaves e gerenciá-las como qualquer outro material de chave sensível.
+
+O cliente `@solana-program/token-2022` inclui funções auxiliares para o caminho recomendado:
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  As chaves confidenciais são chaves de descriptografia. Trate uma solicitação para assinar a mensagem
+  de derivação como o desbloqueio de uma visão privada dos saldos do usuário. Prefira derivar
+  sob demanda em vez de armazenar; se você de fato as armazenar (por exemplo, em um serviço
+  de custódia), proteja-as com o mesmo rigor aplicado às chaves de assinatura. As carteiras devem
+  expor essa assinatura por meio de um fluxo de derivação dedicado e recusar solicitações genéricas de
+  signMessage para mensagens iniciadas por `solana-conf-bal/v1`, pois
+  essa assinatura é o material de chave de entrada para as chaves de descriptografia do usuário.
+</Warning>
+
+As funções auxiliares de derivação retornam material de chave serializado. As funções auxiliares
+de operação de alto nível (mostradas mais adiante) recebem objetos WASM `ElGamalKeypair` e `AeKey`, portanto reconstrua-os
+a partir dos bytes quando precisar deles:
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## Criação e configuração de contas
+
+Antes de uma conta poder manter um saldo confidencial, ela precisa da extensão
+`ConfidentialTransferAccount`, que adiciona aproximadamente 295 bytes à
+token account (da ordem de 0,0015 SOL em rent adicional). A configuração tem duas etapas:
+criar a token account e, em seguida, configurar a extensão.
+
+A configuração normalmente exige que o **proprietário da conta** assine e forneça uma prova
+de que possui a chave pública ElGamal que está sendo definida na conta. Uma carteira ou
+exchange pode criar e financiar a token account básica para um usuário, mas não pode
+configurar a extensão confidencial em nome do usuário sem essa
+assinatura.
+
+Por isso, evite provisionar silenciosamente contas confidenciais para todos os
+usuários: isso gera rent adicional e ainda exige o envolvimento do proprietário. Configure no primeiro
+uso ou quando o usuário optar pelo Confidential Balances.
+
+O **registro ElGamal** elimina a etapa do proprietário por conta. O usuário registra
+sua chave pública ElGamal uma única vez (assinando uma prova no registro), e a
+entrada do registro pode ser reutilizada em todos os mints. Depois disso, um terceiro pode
+configurar contas confidenciais para o usuário com
+`ConfigureAccountWithRegistry`, que não exige assinatura do proprietário nem prova no momento
+da configuração, apenas um pagador para o rent. Este é o mecanismo a ser usado se você
+quiser provisionar contas confidenciais para os usuários de forma fluida.
+
+O programa de registro ElGamal (`spl-elgamal-registry`) está implantado em
+`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg` na mainnet e na devnet.
+
+<Info>
+  O `spl-token-client` em Rust tem uma função auxiliar que configura uma token account a partir
+  do registro (`confidential_transfer_configure_token_account_with_registry`).
+  O cliente JS `@solana-program/token-2022` tem apenas o construtor de baixo nível
+  `getConfigureConfidentialTransferAccountWithRegistryInstruction`: ele
+  não tem cliente para o programa de registro nem função auxiliar que monte a prova
+  de registro. Crie e atualize contas de registro a partir do Rust com as
+  instruções `create_registry` e `update_registry` em
+  `spl-elgamal-registry-interface`.
+</Info>
+
+## Exibição de saldos
+
+Uma integração robusta mostra o saldo público usando o saldo de token padrão,
+detecta a extensão confidencial e, quando o usuário desbloqueou suas chaves,
+descriptografa e mostra o saldo disponível.
+
+O saldo disponível deve ser lido preferencialmente em `decryptable_available_balance` usando
+a chave AES, o que é feito em tempo constante. Descriptografar diretamente o `available_balance` ElGamal
+exige resolver um logaritmo discreto e deve ser evitado na
+exibição rotineira.
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+Quando o usuário não desbloqueou suas chaves, mostre o saldo público e indique
+que existe um saldo confidencial, mas que ele está bloqueado, em vez de mostrar zero.
+
+## Recebimento de transferências
+
+Depósitos e transferências recebidos entram no saldo **pendente** e não podem
+ser gastos até serem aplicados. Cada crédito incrementa
+`pending_balance_credit_counter`; quando ele atinge
+`maximum_pending_balance_credit_counter`, a conta não pode receber mais
+créditos confidenciais até que o proprietário aplique o saldo pendente.
+
+As integrações que mantêm fundos em nome de usuários devem:
+
+- Exibir o saldo pendente e o disponível separadamente, para que os usuários entendam por que um
+  valor recém-recebido ainda não pode ser gasto.
+- Aplicar o saldo pendente em nome do usuário em momentos oportunos (por exemplo,
+  antes de um envio), para que os saldos não fiquem travados.
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Consulte a página
+[Aplicar saldo pendente](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance)
+para ver o fluxo completo.
+
+## Envio de transferências
+
+Uma transferência confidencial exige três provas de conhecimento zero geradas no
+cliente:
+
+- **Prova de igualdade** de que o texto cifrado do novo saldo do remetente criptografa o mesmo
+  valor que um novo compromisso (commitment) que o remetente consegue abrir.
+- **Prova de validade do texto cifrado** de que os textos cifrados do valor da transferência
+  estão bem formados sob as chaves de origem, de destino e (se definida) do auditor.
+- **Prova de intervalo** de que o valor e o saldo restante do remetente são
+  inteiros não negativos válidos, o que impede a criação de valor do nada.
+
+Essas provas são maiores do que o limite de tamanho de transação legada e v0 permite
+incluir diretamente, então o padrão habitual é criar **contas de estado de contexto de prova**,
+verificar cada prova nelas, referenciá-las na instrução de transferência e depois
+encerrá-las para recuperar o rent. Isso abrange algumas transações dependentes. O formato
+de transação v1 eleva esse limite, o que permite que uma transferência confidencial seja executada
+em uma única transação onchain e simplifica esse fluxo.
+
+Você não precisa montar as provas manualmente. Ambos os clientes oferecem uma
+função auxiliar de alto nível que monta as provas e produz as instruções a serem
+enviadas:
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Se precisar de um controle mais fino, os blocos de construção de nível mais baixo também estão disponíveis:
+o `@solana/zk-sdk` gera os dados de cada prova
+(`CiphertextCommitmentEqualityProofData`,
+`BatchedGroupedCiphertext3HandlesValidityProofData`,
+`BatchedRangeProofU128Data`), o `@solana-program/zk-elgamal-proof` fornece as
+instruções de verificação de provas, e o `@solana-program/token-2022` fornece as
+instruções `confidentialTransfer` e de contas de estado de contexto.
+
+Consulte a página
+[Transferir tokens](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens)
+para ver a sequência detalhada de instruções.
+
+## Saque
+
+O saque move fundos do saldo disponível confidencial de volta para o
+saldo público, e a partir daí eles se comportam como qualquer saldo de token normal.
+O saque também exige provas (uma prova de igualdade e uma de intervalo), expostas como
+`getConfidentialWithdrawInstructionPlan` no cliente JS e
+`confidential_transfer_withdraw` no cliente Rust. Aplique primeiro qualquer saldo pendente
+para que o valor total esteja disponível. Consulte
+[Sacar tokens](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens).
+
+## Extensões confidenciais relacionadas
+
+Duas extensões opcionais complementam o Confidential Balances. Ambas são principalmente de
+responsabilidade do emissor, mas cada uma altera algo que o integrador deve tratar:
+
+- **Taxas de transferência confidencial.** Quando um mint combina transferências confidenciais com
+  uma [taxa de transferência](/developers/docs/tokens/extensions/transfer-fees), os envios usam um caminho de transferência com taxa
+  (`confidential_transfer_transfer_with_fee` no cliente Rust),
+  e a taxa retida é criptografada como o valor. A coleta das taxas retidas
+  (harvest e saque) é tarefa da autoridade de taxas, não do integrador.
+- **Emissão e queima confidenciais (mint e burn).** Um mint com essa extensão emite e queima
+  o suprimento de forma confidencial, o que desativa o caminho público de depósito e saque.
+  Os tokens não podem circular entre os saldos público e confidencial em um mint desse tipo,
+  portanto não exiba as opções de depósito ou saque para ele.
+
+Para os detalhes em nível de protocolo de ambas, consulte a
+[documentação do Confidential Balances](https://www.solana-program.com/docs/confidential-balances).
+
+## Análise de transações de transferência confidencial
+
+Exploradores e indexadores precisam reconhecer e rotular a atividade de transferência
+confidencial sem conseguir ler os valores. O cliente
+`@solana-program/token-2022` expõe `identifyToken2022Instruction` para
+classificar cada instrução do Token-2022, além de analisadores por instrução (por exemplo,
+`parseConfidentialTransferInstruction`) para decodificar contas e campos
+não secretos. Os valores criptografados permanecem como textos cifrados: exiba-os como confidenciais
+em vez de renderizar os bytes como um número.
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+Limitações de indexação a serem consideradas:
+
+- **Sem valores nas transferências confidenciais.** Uma `ConfidentialTransfer` contém
+  valores criptografados, portanto não é possível calcular análises de volume, fluxo e tamanho de transferência
+  a partir dela. Marque essas transferências como confidenciais em vez de registrar
+  zero ou um texto cifrado bruto.
+- **Sem variações de saldo.** As movimentações confidenciais não alteram o saldo público do token,
+  portanto a comparação de saldos de token antes/depois, que sustenta a maior parte da indexação de
+  transferências, não as captura. Os saldos pendente e disponível são
+  textos cifrados.
+- **Depósitos e saques são em texto claro.** `ConfidentialDeposit` e
+  `ConfidentialWithdraw` contêm valores em texto claro, de modo que você ainda pode indexar o
+  fluxo de entrada e saída do pool confidencial, mas não as transferências dentro dele.
+- **Hoje, uma transferência abrange várias transações.** As contas de estado de contexto de prova
+  são criadas, usadas e encerradas em torno da transferência, portanto correlacione as
+  transações relacionadas em vez de tratar cada uma isoladamente. Isso deixa de ocorrer
+  quando as transferências confidenciais em uma única transação forem lançadas (veja acima).
+- **Mints com auditor são descriptografáveis.** Se um mint tem um auditor global e você possui
+  a chave do auditor, é possível descriptografar os valores das transferências desse mint (veja abaixo).
+
+## Auditores e conformidade
+
+Um mint pode configurar uma chave pública ElGamal de **auditor global**. Quando definida, toda
+transferência confidencial deve incluir o valor criptografado com a chave do auditor,
+de modo que o detentor da chave secreta do auditor possa descriptografar todos os valores de transferência
+desse mint. A prova de validade cobre o texto cifrado do auditor, portanto, como integrador,
+você não precisa fazer nada de especial no caminho de envio além de passar a chave do auditor
+da configuração do mint (as funções auxiliares de alto nível a leem para você).
+
+Se o seu produto é o auditor (por exemplo, um emissor regulado ou um provedor de
+conformidade), você descriptografa os valores das transferências com a chave secreta do auditor da mesma forma
+que um proprietário descriptografa o próprio saldo. Os proprietários também podem compartilhar seletivamente
+suas chaves com uma parte específica sem expô-las publicamente — embora, sob a
+derivação padrão vinculada à carteira, as mesmas chaves cubram todos os saldos
+confidenciais do proprietário, de modo que compartilhá-las revela todas as contas confidenciais, não
+apenas uma.
+
+### Monitoramento de transações (KYT)
+
+Para provedores de know-your-transaction e AML, as transferências confidenciais mudam o que
+é observável, não o modelo geral:
+
+- **A análise de endereços e de grafos não é afetada.** Remetentes, destinatários, mints e
+  proprietários de contas continuam públicos, portanto a triagem de endereços, a verificação de sanções e a
+  análise de grafos de contrapartes funcionam como para qualquer token.
+- **Heurísticas baseadas em valores precisam da chave do auditor.** Detecção de fracionamento (structuring), relatórios
+  por limite e pontuação de risco baseada em volume não conseguem ler sozinhos os valores das transferências confidenciais.
+  Os valores de depósito e saque permanecem em texto claro, portanto o
+  tamanho dos fluxos que entram e saem do pool confidencial continua visível.
+- **A cobertura vem do modelo de auditor.** Em mints que configuram um auditor
+  global, um provedor que opera com a chave do auditor (ou que recebe divulgação
+  seletiva do usuário ou do emissor) pode recuperar os valores das transferências. Emissores em
+  contextos regulados devem planejar a configuração de um auditor ou o suporte à divulgação
+  seletiva, para que o monitoramento seja possível.
+
+## Compatibilidade com versões anteriores
+
+- Uma token account confidencial sempre tem um saldo público. Carteiras e aplicativos
+  que não oferecem suporte à extensão continuam funcionando e exibem o saldo público.
+- As transferências padrão continuam funcionando para o saldo público desde que o
+  destino permita créditos não confidenciais.
+- Os saldos confidenciais não são visíveis para ferramentas sem suporte, mas os fundos
+  não são perdidos: qualquer cliente compatível com recursos confidenciais pode acessá-los com as chaves do proprietário.
+- Como os valores são criptografados, as análises de suprimento e de volume que dependem da
+  leitura dos valores das transferências não enxergarão a atividade confidencial. Planeje painéis
+  e contabilidade levando isso em conta.
+
+## Prioridades de integração recomendadas por plataforma
+
+### Requisitos gerais
+
+| Requisito                   | Descrição                                                                                                                                                     | Prioridade |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Detectar a extensão          | Reconheça o Confidential Balances em mints e contas e trate esses tokens de forma explícita, em vez de presumir um modelo exclusivamente público.                              | **P0**   |
+| Nunca perder fundos confidenciais | Mesmo sem suporte completo, indique que existe um saldo confidencial, para que os usuários não presumam que a conta está vazia.                                            | **P0**   |
+| Gerenciamento de chaves sólido          | Escolha uma estratégia de chaves para as chaves ElGamal e AES. Derivá-las da carteira do proprietário é a opção padrão recomendada; se você armazenar as chaves, proteja-as como chaves de assinatura. | **P0**   |
+
+---
+
+### Carteiras
+
+| Requisito                          | Descrição                                                                                                          | Prioridade |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| Exibir o saldo público               | Mostre sempre o saldo público usando as leituras de saldo de token padrão.                                                   | **P0**   |
+| Desbloquear e exibir o saldo disponível | Permita que o usuário desbloqueie as chaves por meio de uma assinatura e mostre o saldo disponível descriptografado (por meio do saldo descriptografável com AES). | **P0**   |
+| Mostrar saldo pendente e disponível            | Exiba os saldos pendentes separadamente e solicite a aplicação quando os fundos forem recebidos.                                     | **P1**   |
+| Aplicar saldo pendente automaticamente          | Aplique os saldos pendentes em momentos adequados (por exemplo, antes de um envio) para que os fundos não fiquem retidos.                           | **P1**   |
+| Enviar de forma confidencial                  | Suporte os fluxos de depósito, transferência e saque com geração de provas no lado do cliente.                                     | **P1**   |
+| UX no estado bloqueado                      | Quando as chaves não estiverem desbloqueadas, indique claramente que existe um saldo confidencial, em vez de mostrar zero.                 | **P1**   |
+| Onboarding / educação               | Ajude os usuários a entender o que permanece privado (valores e saldos) e a etapa de desbloqueio das chaves.                             | **P2**   |
+
+---
+
+### Exploradores e indexadores
+
+| Requisito                                 | Descrição                                                                                                     | Prioridade |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| Identificar contas e mints confidenciais       | Marque claramente as contas e os mints que usam a extensão e mostre o saldo público.                            | **P0**   |
+| Interpretar instruções confidenciais             | Decodifique as instruções de configuração, depósito, aplicação, transferência e saque e exiba o tipo delas (não os valores). | **P0**   |
+| Não exibir valores criptografados como números | Nunca renderize campos de texto cifrado como se fossem saldos em texto simples; mostre-os como confidenciais.                   | **P0**   |
+| Indexar fluxos públicos de depósito/saque         | Registre os valores em texto simples nos depósitos e saques para acompanhar o fluxo de entrada e saída do pool confidencial.         | **P1**   |
+| Correlacionar transferências de várias transações       | Agrupe as transações de preparação da prova, de transferência e de limpeza que compõem uma única transferência confidencial.               | **P1**   |
+| Mostrar a configuração do auditor                  | Indique se um mint tem um auditor global configurado.                                                         | **P1**   |
+| Ciclo de vida da conta de prova                     | Reconheça a criação e o fechamento das contas de estado de contexto de prova, para que as transações sejam exibidas de forma compreensível.                       | **P2**   |
+
+---
+
+### Corretoras e custodiantes
+
+| Requisito                         | Descrição                                                                                                                                                            | Prioridade |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Acompanhar o estado público e o confidencial | Considere os saldos públicos e confidenciais ao creditar depósitos e calcular as posições.                                                                      | **P0**   |
+| Aplicar saldo pendente nos depósitos           | Aplique os saldos pendentes quando chegarem depósitos confidenciais, para que os valores creditados sejam precisos.                                                                             | **P0**   |
+| Manuseio seguro das chaves                 | Se mantiver fundos confidenciais sob custódia, gerencie as chaves ElGamal/AES com o mesmo rigor das chaves de assinatura.                                                                | **P0**   |
+| Provisionamento de contas via registro   | Para configurar contas confidenciais para os usuários, peça que eles registrem uma chave ElGamal uma única vez e faça o provisionamento pelo caminho do registro, em vez de exigir uma assinatura por conta. | **P1**   |
+| Saques para usuários                | Suporte saques confidenciais ou públicos, conforme a configuração da conta de destino.                                                                         | **P1**   |
+| Suporte a conformidade / auditoria        | Quando exigido, use chaves de auditor ou divulgação seletiva para cumprir as obrigações de relatório.                                                                                | **P1**   |
+| Contabilidade interna sobre valores brutos  | Faça a conciliação com os valores descriptografados na borda e armazene-os; não tente agregar textos cifrados.                                                               | **P1**   |
+
+---
+
+### Provedores de conformidade e KYT
+
+| Requisito                   | Descrição                                                                                                      | Prioridade |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| Triagem de endereços e grafos   | Faça a triagem de remetentes, destinatários, mints e proprietários e execute a análise de grafos de contrapartes; esses dados permanecem públicos.            | **P0**   |
+| Acompanhar depósitos/saques públicos | Monitore os valores em texto simples de depósitos e saques como os pontos observáveis de entrada e saída do pool confidencial. | **P0**   |
+| Visibilidade dos valores pela chave do auditor | Para mints com auditor habilitado, descriptografe os valores das transferências usando a chave do auditor para viabilizar a detecção baseada em valores.     | **P1**   |
+| Recebimento de divulgação seletiva   | Suporte divulgações de valores compartilhadas por usuários ou emissores por meio das chaves do proprietário.                                      | **P2**   |

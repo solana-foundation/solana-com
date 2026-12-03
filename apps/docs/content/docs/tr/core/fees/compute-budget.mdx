@@ -1,0 +1,219 @@
+---
+title: Hesaplama Bütçesi
+sidebarTitle: "Hesaplama bütçesi"
+description:
+  Solana'da compute unit limitleri, ComputeBudgetInstruction varyantları, scheduler maliyet modeli, blok limitleri ve yürütme bütçesi sabitleri.
+type: reference
+prerequisites:
+  - /developers/docs/core/fees
+  - /developers/docs/core/fees/fee-structure
+related:
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: Compute unit limit, Compute budget instructions, Scheduler cost model, Block limits, Execution budget constants */}
+
+<Info>
+  **Özet**
+
+Varsayılan olarak instruction başına 200 bin CU, işlem başına en fazla 1,4 milyon CU tanımlıdır. Optimize etmek için `SetComputeUnitLimit` ve `SetComputeUnitPrice` instruction'larını kullanın.
+Öncelik ücreti, gerçek kullanıma göre değil, talep edilen CU'ya göre belirlenir.
+
+</Info>
+
+<Warning>
+  **ComputeBudget instruction'ları v1 işlemleri için geçerli değildir**
+
+Bu sayfa legacy ve v0 işlemlerini açıklar. [v1
+formatında](/developers/docs/core/transactions/versioned-transactions#v1-format)
+ComputeBudget instruction'ları yapılandırma için yok sayılır (yine 150 CU ve bir instruction yuvası maliyetiyle işlem yapmayan (no-op) komutlar olarak yürütülür); limitler ve
+öncelik ücreti doğrudan mesaj yapılandırmasında belirlenir ve ayarlanmayan limitler varsayılan olarak aşağıdaki değerler değil, **sıfır** olur.
+
+</Warning>
+
+## Compute unit limiti
+
+Her instruction'a
+[varsayılan olarak 200.000 CU](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)
+tahsis edilir ve her işlem en fazla
+[1.400.000 CU](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)
+ile sınırlandırılır.
+Açık bir `SetComputeUnitLimit` instruction'ı bulunmadığında
+[varsayılan değer](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L196-L219)
+instruction türüne göre hesaplanır:
+
+```text title="Default CU limit calculation"
+default_cu_limit = (num_non_migratable_builtin_instructions * 3,000)
+                 + (num_not_migrated_builtin_instructions * 3,000)
+                 + (num_non_builtin_instructions * 200,000)
+                 + (num_migrated_builtin_instructions * 200,000)
+```
+
+- **Yerleşik (builtin) instruction'lar** (System Program, Vote, Compute Budget ve SBF'ye taşınmamış diğer
+  yerleşik programlar): her birine
+  [`MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L47)
+  = 3.000 CU tahsis edilir
+  ([SIMD-0170](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0170-builtin-instruction-cost-and-budget.md) uyarınca).
+- **Yerleşik olmayan instruction'lar** (kullanıcı tarafından dağıtılan SBF programları): her birine
+  [`DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)
+  = 200.000 CU tahsis edilir.
+- SBF'ye geçişi tamamlamış **taşınan yerleşik programlar** (feature-gated):
+  yerleşik olmayan olarak değerlendirilir (her biri 200.000 CU). Stake, Config ve Address Lookup
+  Table artık loader-v3 sahipliğindeki Core BPF programlarıdır; bu nedenle instruction'ları
+  200.000 CU varsayılan değerini alır.
+
+Sonuç `MAX_COMPUTE_UNIT_LIMIT` (1.400.000) değerine sabitlenir.
+
+İşleminize bir
+[`SetComputeUnitLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L32)
+instruction'ı ekleyerek bu varsayılan değeri geçersiz kılabilirsiniz.
+
+Uygun CU limitini belirlemek için:
+
+1. CU tüketimini ölçmek için işlemi simüle edin.
+2. Simüle edilen değere %10 güvenlik payı ekleyin.
+
+<Warning>
+  Öncelik ücreti, kullanılan gerçek compute unit sayısına göre *değil*, işlemde talep edilen
+  compute unit limitine göre belirlenir. Çok yüksek bir compute unit limiti ayarlarsanız veya
+  varsayılan miktarı kullanırsanız, kullanılmayan compute unit'ler için de ödeme yaparsınız.
+</Warning>
+
+## Compute budget instruction'ları
+
+[Compute Budget Program](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L155-L189)
+(`ComputeBudget111111111111111111111111111111`) dört instruction içerir.
+
+| Varyant                          | Discriminator | Parametre        | Tür  | Açıklama                                                      |
+| -------------------------------- | ------------- | ---------------- | ----- | ---------------------------------------------------------------- |
+| `RequestHeapFrame`               | `1`           | `bytes`          | `u32` | İşlemdeki her program için bayt cinsinden talep edilen heap boyutu |
+| `SetComputeUnitLimit`            | `2`           | `units`          | `u32` | İşlemin tüketebileceği en fazla CU                              |
+| `SetComputeUnitPrice`            | `3`           | `micro_lamports` | `u64` | micro-lamport cinsinden CU fiyatı                                       |
+| `SetLoadedAccountsDataSizeLimit` | `4`           | `bytes`          | `u32` | İşlemin yükleyebileceği toplam hesap verisi için en fazla bayt         |
+
+[Kaynak: `ComputeBudgetInstruction` enum'u](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L24)
+
+### Kısıtlamalar ve hata durumları
+
+[Compute budget instruction'ları işlenirken](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L101-L153)
+aşağıdaki kurallar geçerlidir:
+
+- **Türü başına bir tane**: her instruction varyantından işlem başına yalnızca bir tane
+  kullanılabilir. Yinelenenlerin eklenmesi `DuplicateInstruction` hatasına neden olur
+  (işlemin tamamı başarısız olur).
+- **`RequestHeapFrame`**: değer
+  [`MIN_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L49)
+  (32 KiB) ile
+  [`MAX_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L48)
+  (256 KiB) arasında olmalı ve
+  [1.024'ün katı](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L192-L194)
+  olmalıdır.
+  Aksi halde işlem `InvalidInstructionData` hatasıyla başarısız olur. Heap
+  boyutu, işlemde çağrılan her program için geçerlidir (CPI'lar dahil).
+- **`SetComputeUnitLimit`**: herhangi bir `u32` değeri kabul edilir. Etkin limit
+  [`MAX_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)
+  (1.400.000) değerine sabitlenir.
+- **`SetComputeUnitPrice`**: herhangi bir `u64` değeri kabul edilir (0 ile `u64::MAX` arası).
+- **`SetLoadedAccountsDataSizeLimit`**: değer 0'dan büyük olmalıdır
+  (`NonZeroU32`). 0 değeri
+  [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L141)
+  hatasına neden olur.
+  Etkin limit
+  [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+  (64 MiB) değerine sabitlenir.
+- **Tanınmayan veri**: Compute Budget Program'a gönderilen ve bilinen bir varyanta
+  deserialize edilemeyen herhangi bir instruction `InvalidInstructionData`
+  hatasıyla başarısız olur.
+
+<Note>
+  Aşağıdaki scheduler maliyet modeli, validator'a özgü yürütme öncesi maliyet
+  tahminini açıklar. Çoğu geliştirici için yukarıdaki compute budget instruction'ları yeterlidir.
+</Note>
+
+## Scheduler maliyet modeli
+
+Validator'ın
+[scheduler](https://github.com/anza-xyz/agave/blob/v3.1.8/core/src/banking_stage/transaction_scheduler/receive_and_buffer.rs)'ı,
+**yürütmeden önce** işlem kaynak kullanımını tahmin etmek için bir
+[maliyet modeli](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs)
+kullanır. Bu yürütme öncesi maliyet tahminleri, bir işlemin bloğun kalan
+kapasitesine sığıp sığmadığını belirler. Bunlar, yürütme sırasında gerçekleşen CU ölçümünden ayrıdır.
+
+Toplam scheduler maliyeti beş bileşenin toplamıdır
+([`UsageCostDetails::sum`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/transaction_cost.rs#L168-L174)):
+
+```text title="Scheduler cost formula"
+total_cost = signature_cost
+           + write_lock_cost
+           + data_bytes_cost
+           + programs_execution_cost
+           + loaded_accounts_data_size_cost
+```
+
+### Maliyet bileşenleri
+
+| Bileşen                                                                                                             | Açıklama                                |
+| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| [**İmza maliyeti**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L144-L179)            | Her imza türü için imza başına maliyet |
+| [**Yazma kilidi maliyeti**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L182-L184)           | Yazılabilir hesap başına                       |
+| [**Instruction data maliyeti**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L211-L213)     | Toplam instruction data bayt sayısına göre      |
+| [**Program yürütme maliyeti**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L187-L208)   | Compute budget'tan veya varsayılan olarak belirlenen CU limiti    |
+| [**Yüklenen hesap verisi maliyeti**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L215-L219) | Yüklenen toplam hesap verisi boyutuna göre    |
+
+Tüm değerler compute unit cinsindendir.
+
+### Scheduler maliyet sabitleri
+
+| Sabit                                                                                                               | Değer     |
+| ---------------------------------------------------------------------------------------------------------------------- | --------- |
+| [`COMPUTE_UNIT_TO_US_RATIO`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L8)     | 30        |
+| [`SIGNATURE_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L10)              | 720 CU   |
+| [`SECP256K1_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L12)       | 6.690 CU |
+| [`ED25519_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L14)         | 2.280 CU |
+| [`ED25519_VERIFY_STRICT_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L16)  | 2.400 CU |
+| [`SECP256R1_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L18)       | 4.800 CU |
+| [`WRITE_LOCK_UNITS`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L20)            | 300 CU   |
+| [`INSTRUCTION_DATA_BYTES_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L22) | 4         |
+
+### Blok limitleri
+
+Scheduler blok başına limitler uygular. Bir işlemin eklenmesi herhangi bir limiti
+aşacaksa, işlem bloğa dahil edilmez.
+
+Blok limitleri slot süresine göre ölçeklenir
+([SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md)).
+Mainnet, [SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md)
+aktifken 200 ms'lik slot'larla çalışır; dolayısıyla limitler şöyledir:
+
+| Limit                                                                                                                            | Değer      |
+| -------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| [Blok başına compute unit](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L171)                     | 50.000.000 |
+| [Blok başına yazılabilir hesap başına compute unit](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L94) | 20.000.000 |
+| [Blok başına hesap verisi boyutu artışı](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L171)         | 50 MB      |
+
+SIMD-0286 ile özgün 400 ms slot süresinde aynı limitler
+100.000.000, 40.000.000 ve 100 MB idi.
+
+## Yürütme bütçesi sabitleri
+
+[`execution_budget.rs`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs)
+dosyasındaki aşağıdaki sabitler, işlem yürütme sırasındaki çalışma zamanı limitlerini tanımlar:
+
+| Sabit                                                                                                                                 | Değer       | Açıklama                                                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------ |
+| [`MAX_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)                    | 1.400.000   | İşlem başına en yüksek CU limiti                                                                                   |
+| [`DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)    | 200.000     | Yerleşik olmayan instruction başına varsayılan CU                                                                            |
+| [`MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L47) | 3.000       | Yerleşik instruction başına varsayılan CU (SIMD-0170)                                                                    |
+| [`DEFAULT_HEAP_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L43)                         | 8 CU       | 32 KiB'lık heap sayfası başına maliyet                                                                                          |
+| [`INVOKE_UNITS_COST_SIMD_0339`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L23)               | 946 CU     | Bir CPI çağrısının maliyeti (SIMD-0339; Mainnet, Devnet ve Testnet'te aktiftir)                                  |
+| [`DEFAULT_INVOCATION_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L21)                   | 1.000 CU   | SIMD-0339 öncesindeki CPI çağrı maliyeti                                                                               |
+| [`MIN_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L49)                      | 32.768      | En düşük heap boyutu (32 KiB)                                                                                         |
+| [`MAX_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L48)                      | 262.144     | En yüksek heap boyutu (256 KiB)                                                                                        |
+| [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)       | 67.108.864  | İşlem başına yüklenebilecek en fazla hesap verisi (64 MiB)                                                               |
+| [`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)                | 5           | En yüksek instruction yığın derinliği (üst düzey + CPI'lar)                                                                 |
+| [`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10)     | 9           | [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth) ile en yüksek instruction yığın derinliği (üst düzey + CPI'lar) |
+| [`MAX_CALL_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L34)                            | 64          | Bir program içindeki en yüksek SBF'den SBF'ye çağrı derinliği                                                                     |
+| [`STACK_FRAME_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L37)                          | 4.096 bayt | Bir SBF yığın çerçevesinin boyutu                                                                                        |

@@ -1,0 +1,422 @@
+---
+title: Transaktioiden sisällyttäminen lohkoon
+sidebarTitle: "Transaktioiden sisällyttäminen lohkoon"
+description:
+  "Näin transaktiot saadaan mukaan mainnetissa: RPC-palveluntarjoajat, lähetysasetukset, prioriteettimaksut, laskentarajat, uudelleenyritykset, vahvistustasot ja virheidenkäsittely."
+---
+
+## RPC-infrastruktuuri
+
+[Julkiset päätepisteet](/developers/docs/references/clusters#solana-public-rpc-endpoints)
+(`api.mainnet.solana.com`) ovat nopeusrajoitettuja, eikä niihin liity SLA-sopimusta. Ne sopivat
+kehitykseen, mutta niitä ei ole tarkoitettu tuotantokuormille. Käytä tuotannossa
+[yksityistä RPC-palveluntarjoajaa](https://solana.com/rpc).
+
+RPC-palveluntarjoajaa valitessasi vertaile seuraavia:
+
+- **Luotettavuus**: SLA-sopimus, johon sisältyy käyttöaikalupaus
+- **Viive**: maantieteellinen läheisyys käyttäjiisi ja palvelimiisi
+- **Menetelmien kattavuus**: kuormasi tarvitsemat RPC-menetelmät sekä historiatiedon
+  syvyys, joka kattaa täsmäytysjaksosi
+- **Transaktioiden sisällyttäminen**: stake-yhteydet, prioriteettimaksujen rajapinnat ja bundle-tuki,
+  jos kuormasi tarvitsee niitä
+- **Tunnistetietojen hallinta**: erilliset avaimet kullekin ympäristölle ja tapa kierrättää
+  ne
+
+Täydellisen luettelon RPC-palveluntarjoajista löydät oppaasta
+[RPC-infrastruktuurin palveluntarjoajat](https://solana.com/rpc).
+
+### Varmennettu RPC-konfiguraatio
+
+Kuten mikä tahansa verkkopalvelun tarjoaja, myös RPC-palveluntarjoajat voivat kokea käyttökatkoja tai
+heikentyneen suorituskyvyn jaksoja. Jotta sovelluksesi kestää häiriöt, kannattaa se
+määrittää käyttämään useita RPC-palveluntarjoajia.
+
+[Solana Kit](https://github.com/anza-xyz/kit/tree/main/packages/rpc-transport-http)
+tarjoaa kirjaston RPC-kuljetusten mukauttamiseen, jonka avulla voit rakentaa
+omen varmennetun RPC-asiakkaan. Tässä esimerkki siitä, miten sen avulla voi rakentaa
+varmennetun RPC-asiakkaan:
+
+```ts
+import { RpcTransport } from "@solana/rpc-spec";
+import { RpcResponse } from "@solana/rpc-spec-types";
+import { createHttpTransport } from "@solana/rpc-transport-http";
+
+// Create a transport for each RPC server
+const transports = [
+  createHttpTransport({ url: "https://mainnet-beta.my-server-1.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-2.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-3.com" })
+];
+
+// Create a wrapper transport that distributes requests to them
+let nextTransport = 0;
+async function roundRobinTransport<TResponse>(
+  ...args: Parameters<RpcTransport>
+): Promise<RpcResponse<TResponse>> {
+  const transport = transports[nextTransport];
+  nextTransport = (nextTransport + 1) % transports.length;
+  return await transport(...args);
+}
+```
+
+Jos et halua rakentaa omia reititystyökaluja, voit käyttää kolmannen
+osapuolen palvelua, kuten [Iron Forgea](https://www.ironforge.sanctum.so/), joka hoitaa
+reitityksen puolestasi.
+
+## Transaktioiden sisällyttäminen lohkoon
+
+Devnetissä transaktiot menevät läpi melko helposti. Mainnetissa kilpailet
+lohkotilasta. Jotta transaktiosi päätyisi todennäköisemmin
+lohkoon, varmista, että olet koonnut transaktion oikein. Tämä
+tarkoittaa seuraavaa:
+
+- tuoreen blockhashin lisääminen ennen transaktion lähettämistä
+- prioriteettimaksuohjeen lisääminen transaktioon kilpailukykyisellä
+  prioriteettimaksulla
+- laskentayksikköraja-ohjeen lisääminen transaktioon siten, että raja perustuu
+  transaktion arvioituun laskentayksikkötarpeeseen
+
+Lisäksi kannattaa harkita muita työkaluja, kuten Jito Bundleja, jotta
+transaktiosi päätyisi todennäköisemmin lohkoon. Tutustutaan näihin työkaluihin
+tarkemmin.
+
+### Transaktioiden lähetysasetukset
+
+Kun lähetät transaktioita Mainnetissa, määritä nämä parametrit parhaan
+läpimenoasteen saavuttamiseksi:
+
+**Blockhashin hallinta:**
+
+- Hae `confirmed`-sitoumustasolla
+- Tallenna `getLatestBlockhash`-kutsun palauttama `lastValidBlockHeight`—se kertoo,
+  milloin transaktiosi vanhenee
+- Blockhash on voimassa 150 lohkoa, eli noin 30 sekuntia, kun slot-aika on 200 ms. Lisätietoja
+  slot-yksiköiden muuntamisesta kelloajaksi on osiossa
+  [selvitys ja lopullisuus](/developers/docs/defi/finality)
+
+**Lähetysasetukset:**
+
+- `maxRetries: 0` — Poista automaattiset RPC-uudelleenyritykset käytöstä. Hoida uudelleenyritykset itse,
+  jotta voit päivittää blockhashin tarvittaessa.
+- `skipPreflight: true` — Ohita simulaatio ennen lähettämistä. Käytä tätä vain, kun
+  transaktio on jo simuloitu, esimerkiksi sen laskentayksiköiden
+  arvioimiseksi. Muuten pidä asetus arvossa `false`, jotta simulaatio havaitsee virheet ennen kuin maksua
+  kuluu.
+
+```typescript
+import { createSolanaRpc } from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+
+// 1. Get blockhash with confirmed commitment
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// 2. Build and sign your transaction with the blockhash
+// ... (transaction building code)
+
+// 3. Send with production settings
+const signature = await rpc
+  .sendTransaction(encodedTransaction, {
+    encoding: "base64",
+    maxRetries: 0n, // Handle retries yourself
+    skipPreflight: true, // Only after the transaction has been simulated
+    preflightCommitment: "confirmed"
+  })
+  .send();
+
+// 4. Track expiration using lastValidBlockHeight
+const { lastValidBlockHeight } = latestBlockhash;
+// Stop retrying when current block height exceeds lastValidBlockHeight
+```
+
+### Käytä prioriteettimaksuja
+
+Jokainen Solana-transaktio vaatii transaktiomaksun, joka maksetaan SOL-tokeneina. Transaktiomaksut
+jakautuvat kahteen osaan: perusmaksuun ja prioriteettimaksuun. Puolet
+perusmaksusta poltetaan ja puolet menee transaktion käsittelevälle
+validator-solmulle. Prioriteettimaksu on valinnainen maksu, joka lisää todennäköisyyttä, että
+nykyinen leader käsittelee transaktiosi.
+
+**Miten maksut toimivat:**
+
+```
+Total fee = Base fee (5,000 lamports per signature) + Priority fee
+Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
+Priority fee (v1 only) = Absolute total in lamports set in the message config
+```
+
+Perusmaksu on protokollan vakio; katso
+[transaktiomaksut](/developers/docs/core/fees). Prioriteettimaksutasot vaihtelevat
+kysynnän mukaan, joten lue nykyinen jakauma
+[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)-kutsusta
+tai palveluntarjoajan maksurajapinnasta äläkä dokumentaatiosta.
+
+**Esimerkkitoteutus:**
+
+[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)
+-paketti tarjoaa apufunktion, jonka avulla transaktion laskentayksikön
+hintaohjeen (mikrolamporteina) voi helposti päivittää tai lisätä.
+
+```typescript
+import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
+
+const tx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([myInstructions], m),
+  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+);
+```
+
+**Maksuarvioiden hakeminen:** Useimmat RPC-palveluntarjoajat tarjoavat prioriteettimaksujen rajapintoja:
+
+- [Carbium Priority Fee API](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
+- [Helius Priority Fee API](https://docs.helius.dev/solana-apis/priority-fee-api)
+- [QuickNode Priority Fee Add-on](https://marketplace.quicknode.com/add-on/solana-priority-fee)
+- [Triton Priority Fees API](https://docs.triton.one/chains/solana/improved-priority-fees-api)
+
+Maksujen täydellinen toimintalogiikka on kuvattu osiossa [Transaktiomaksut](/developers/docs/core/fees) ja oppaassamme:
+[Prioriteettimaksujen lisääminen transaktioon](/developers/cookbook/transactions/add-priority-fees).
+
+### Optimoi laskentayksiköt
+
+Solanan laskenta on käytännössä mittari sille, kuinka paljon työtä ohjelma
+tekee. Yksi transaktio voi käyttää enintään 1,4 miljoonaa laskentayksikköä, mikä on kiinteä yläraja. Lohko- ja
+kirjoitettavakohtaiset tilirajat ovat ominaisuuskytkimien takana
+([SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md),
+[SIMD-0306](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0306-raise-account-cu-limits.md))
+ja skaalautuvat slot-ajan mukaan standardin
+[SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md) mukaisesti.
+Nykyisellä 200 ms:n tavoitteella ne ovat 50 miljoonaa laskentayksikköä lohkoa kohti ja 20
+miljoonaa kirjoitettavaa tiliä kohti lohkossa. Tarkista nykyiset arvot
+aktiivisista ominaisuuskytkimistä; [laskentabudjetti](/developers/docs/core/fees/compute-budget)
+selittää mekanismin.
+
+Kun lähetät transaktion, sinun on arvioitava, kuinka paljon laskentaa
+käytetään, ja asetettava laskentayksikköraja sen mukaisesti – tämä on käytännössä
+pyyntö siitä, kuinka suuri osa kokonaiskapasiteetista varataan
+transaktiollesi. Käytännössä tämä tarkoittaa, että transaktion tarvitsemien laskentayksiköiden
+oikea arviointi on ratkaisevaa, jotta transaktiosi päätyy
+lohkoon (ja tärkeää prioriteettimaksujen hallinnan kannalta).
+
+Solanan JSON RPC -rajapinnassa on
+[`simulatetransaction`](/developers/docs/rpc/http/simulatetransaction)-menetelmä, jolla voi
+arvioida transaktion tarvitsemat laskentayksiköt ja joka sisältää
+arvion käytettävistä laskentayksiköistä.
+[`@solana/kit`](https://github.com/anza-xyz/kit) tarjoaa apufunktioita, jotka
+arvioivat transaktion resurssirajat ja asettavat ne viestiin yhdellä kertaa
+(käyttäen taustalla `simulatetransaction`-menetelmää). Version 1
+-transaktioille nämä apufunktiot arvioivat myös ladattujen tilien datakoon rajan.
+
+```ts
+import {
+  estimateResourceLimitsFactory,
+  estimateAndSetResourceLimitsFactory
+} from "@solana/kit";
+
+const estimateResourceLimits = estimateResourceLimitsFactory({ rpc });
+const estimateAndSetResourceLimits = estimateAndSetResourceLimitsFactory(
+  estimateResourceLimits
+);
+const txWithResourceLimits = await estimateAndSetResourceLimits(tx);
+```
+
+<Info>
+  Jos rakennat ja lähetät transaktioita kit-plugin-asiakkaalla, et yleensä
+  tarvitse tätä vaihetta — asiakas lisää laskentabudjettiohjeet puolestasi,
+  kun se lähettää transaktion (`.sendTransaction()`). Yllä kuvattu manuaalinen kulku on tarkoitettu tilanteisiin, joissa
+  kokoat transaktiot suoraan `@solana/kit`-kirjastolla.
+</Info>
+
+Jos tuotannossa toistat samaa transaktiotyyppiä useita kertoja,
+kannattaa harkita laskentaarvion välimuistiin tallentamista transaktiotyypille, jotta
+vältät laskentayksiköiden arvioinnin aiheuttaman lisäkuorman joka kerta.
+
+### Jito Bundlet
+
+Jito bundlet ryhmittelevät useita transaktioita siten, että ne suoritetaan atomisesti ja
+järjestyksessä, kun Jito-yhteydessä oleva leader sisällyttää ne lohkoon. Bundlet lähetetään
+Jito-verkkoon tipin kanssa, joka on kannustin sisällyttämiseen eikä
+takuu siitä.
+
+**Resurssit:**
+
+- [Jito-dokumentaatio](https://docs.jito.wtf/lowlatencytxnsend/)
+- [🎥 Video: Jito Bundles](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
+- [QuickNodein opas Jito bundleihin](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+
+### Uudelleenyritysstrategiat
+
+Transaktiot voivat epäonnistua monesta syystä. Toisin kuin perinteiset maksurajapinnat,
+jotka palauttavat onnistumisen tai epäonnistumisen heti, Solana-transaktio vaatii vahvistuksen
+seurantaa.
+
+**Keskeiset käsitteet:**
+
+- **Blockhashin vanheneminen**: Transaktio on voimassa 150 lohkoa blockhashistaan lukien,
+  eli noin 30 sekuntia, kun slot-aika on 200 ms. Aika vaihtelee lohkojen
+  tuotannon mukaan, joten käytä `lastValidBlockHeight`-arvoa selvittääksesi, onko blockhash
+  vanhentunut
+- **Idempotenssi**: Saman allekirjoitetun transaktion uudelleenlähetys on turvallista; sillä on
+  sama allekirjoitus, ja se suoritetaan korkeintaan kerran. Uudella
+  blockhashilla uudelleenrakennettu transaktio on uusi transaktio, joten rakenna uudelleen vasta, kun alkuperäisen blockhash
+  on vanhentunut
+- **Eksponentiaalinen viive (backoff)**: Vältä verkon ylikuormittamista nopeilla uudelleenyrityksillä
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  sendAndConfirmTransactionFactory,
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED
+} from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+const rpcSubscriptions = createSolanaRpcSubscriptions(process.env.RPC_WSS_URL!);
+
+const sendAndConfirmTransaction = sendAndConfirmTransactionFactory({
+  rpc,
+  rpcSubscriptions
+});
+
+// Send with automatic confirmation tracking and block height monitoring
+try {
+  await sendAndConfirmTransaction(signedTransaction, {
+    commitment: "confirmed",
+    // Optional: abort after 45 seconds
+    abortSignal: AbortSignal.timeout(45_000)
+  });
+} catch (e) {
+  if (isSolanaError(e, SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED)) {
+    // Blockhash expired—rebuild transaction with fresh blockhash and retry
+    rebuildAndRetryTransaction(); // implement your own logic for rebuilding and retrying the transaction
+  }
+  throw e;
+}
+```
+
+`@solana/kit`-kirjaston `sendAndConfirmTransactionFactory` hoitaa vahvistuksen
+kyselyn ja lohkokorkeuden seurannan automaattisesti. Se heittää
+`SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED`-virheen, kun transaktion blockhash vanhenee,
+mikä tarkoittaa, että transaktio on rakennettava uudelleen tuoreella blockhashilla.
+
+### Lisäresurssit
+
+- [Vahvistus ja lopullisuus](/developers/docs/core/transactions/confirmation)
+- [Helius: How to Land Transactions on Solana](https://www.helius.dev/blog/how-to-land-transactions-on-solana)
+- [QuickNode: Strategies to Optimize Solana Transactions](https://www.quicknode.com/docs/solana/transactions)
+
+## Vahvistustasojen ymmärtäminen
+
+Solanassa on kolme sitoumustasoa:
+
+| Taso       | Määritelmä                | Käyttötapaus                             |
+| ----------- | ------------------------- | ------------------------------------ |
+| `processed` | Lohkossa, ei vielä äänestetty | Vain välitön palaute käyttöliittymässä    |
+| `confirmed` | Sama kuin `finalized`       | Olemassa oleva koodi; suunniteltu poistettavaksi   |
+| `finalized` | validator-solmujen sertifioima   | Käyttäjille näytettävät tiedot ja kirjanpito      |
+
+Lohko finalisoituu noin 150 millisekuntia sen tuottamisen jälkeen, ja
+`confirmed` raportoi saman lohkon, joten `finalized`-tilan odottaminen ei maksa
+mitään ylimääräistä. Käytä `finalized`-tasoa kaikessa, mikä syöttää viralliseen kirjanpitoon. Lyhennä kaikki
+aikakatkaisut, uudelleenyritykset tai käyttöliittymän viiveet, jotka on mitoitettu usean sekunnin odotukselle.
+[Selvitys ja lopullisuus](/developers/docs/defi/finality) käsittelee, miten lopullisuus
+toimii, mitä tasoa käytetään blockhashille ja mitä tulokselle, ja miksi
+protokollatason lopullisuus ei ole oikeudellista lopullisuutta.
+
+Lisätietoja transaktion tilan tarkistamisesta on osiossa
+[Vuorovaikutus Solanan kanssa](/developers/docs/payments/interacting-with-solana).
+
+## Virheidenkäsittely
+
+Solana Kit tarjoaa tyypitetyt virheet `isSolanaError()`-funktion kautta. Käytä tarkkoja virhekoodeja
+merkkijonovertailun sijaan:
+
+```typescript
+import {
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE,
+  SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+  SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND,
+  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  type SolanaErrorCode
+} from "@solana/kit";
+
+function handlePaymentError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  // Errors arrive wrapped, sometimes several levels deep (for example
+  // "Transaction simulation failed" from client.sendTransaction), with the
+  // specific code further down the `cause` chain. Check every level.
+  const chain: unknown[] = [];
+  for (let c: unknown = error; c; c = isSolanaError(c) ? c.cause : undefined) {
+    chain.push(c);
+  }
+  const has = (code: SolanaErrorCode) =>
+    chain.some((c) => isSolanaError(c, code));
+
+  // Blockhash expired—rebuild and retry
+  if (
+    has(SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED) ||
+    has(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+  ) {
+    return { message: "Transaction expired—rebuilding", retryable: true };
+  }
+
+  // Insufficient SOL for fees
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE)) {
+    return { message: "Not enough SOL for fees", retryable: false };
+  }
+
+  // Fee payer account has never been funded ("no record of a prior credit")
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND)) {
+    return { message: "Fee payer account is not funded", retryable: false };
+  }
+
+  // Insufficient SOL or token balance: the System Program and the Token
+  // programs both return custom error 1. Other programs use code 1 for
+  // other errors, so check `context.index` if your transaction calls them.
+  if (
+    chain.some(
+      (c) =>
+        isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) &&
+        c.context.code === 1
+    )
+  ) {
+    return { message: "Insufficient balance", retryable: false };
+  }
+
+  // Unknown error
+  console.error("Payment error:", error);
+  return { message: "Payment failed—please retry", retryable: true };
+}
+```
+
+Preflight-simulaation virheet hylätään ylätason `Transaction simulation
+failed` -virheellä, ja tarkka koodi löytyy syvemmältä `cause`-ketjusta, minkä
+vuoksi käsittelijä tarkistaa jokaisen tason. `BLOCK_HEIGHT_EXCEEDED` heitetään
+ylätasolla.
+
+**Yleiset virhekoodit:**
+
+| Virhekoodi                   | Syy                 | Korjaus                                                                                                 |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `BLOCK_HEIGHT_EXCEEDED`      | Blockhash vanhentunut     | Rakenna uudelleen tuoreella blockhashilla                                                                             |
+| `BLOCKHASH_NOT_FOUND`        | Blockhashia ei löytynyt   | Rakenna uudelleen tuoreella blockhashilla                                                                             |
+| `INSUFFICIENT_FUNDS_FOR_FEE` | SOL-saldo ei riitä        | Lisää varoja maksun suorittavalle tilille tai käytä [maksujen abstraktiota](/developers/docs/payments/send-payments/payment-processing/fee-abstraction) |
+| `INSTRUCTION_ERROR__CUSTOM` (koodi 1) | SOL- tai token-saldo ei riitä siirtoon | Käyttäjän tarvitsee lisätä saldoa                                                          |
+| `ACCOUNT_NOT_FOUND`          | Tiliä ei löydy tai maksun suorittavalla tilillä ei ole varoja | Lisää varoja maksun suorittavalle tilille tai luo ATA transaktiossa |
+
+## Kaasuttomat transaktiot
+
+Käyttäjät odottavat voivansa maksaa stablecoineilla eivätkä halua hankkia SOL-tokeneita verkkomaksuja varten. Kaasuttomat
+transaktiot ratkaisevat tämän—samaan tapaan kuin Venmon käyttäjät eivät ajattele ACH-maksuja.
+Katso täydellinen toteutus osiosta
+[Maksujen abstraktio](/developers/docs/payments/send-payments/payment-processing/fee-abstraction).

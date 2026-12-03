@@ -1,0 +1,211 @@
+---
+title: Sự kiện Runtime
+description:
+  Quan sát giao dịch, tick của slot, streaming tài khoản và lỗi runtime ngay từ bên trong một bài kiểm thử. Rust cung cấp một channel; JS cung cấp một phương thức drain.
+---
+
+Runtime Surfnet phát ra một luồng sự kiện có cấu trúc, bao gồm xử lý giao dịch,
+tick của slot, streaming tài khoản, du hành thời gian và lỗi. SDK cung cấp luồng
+này để các bài kiểm thử có thể xác nhận hành vi của runtime mà không cần phân
+tích log.
+
+## Rust: Receiver của Channel
+
+`Surfnet::events()` trả về một tham chiếu đến
+`crossbeam_channel::Receiver<SimnetEvent>` mà runtime dùng để phát sự kiện. Hãy drain
+nó bằng `try_iter()` (không chặn) hoặc đọc từng sự kiện bằng `recv()` /
+`recv_timeout()`.
+
+```rust
+use surfpool_sdk::{SimnetEvent, Surfnet};
+
+let surfnet = Surfnet::start().await?;
+
+// Drain whatever has accumulated so far.
+for event in surfnet.events().try_iter() {
+    match event {
+        SimnetEvent::TransactionProcessed(_ts, metadata, error) => {
+            println!("tx {} -> {:?}", metadata.signature, metadata.logs);
+            if let Some(err) = error {
+                eprintln!("  failed: {err:?}");
+            }
+        }
+        SimnetEvent::ErrorLog(_ts, message) => {
+            eprintln!("runtime error: {message}");
+        }
+        other => {
+            println!("event: {other:?}");
+        }
+    }
+}
+```
+
+<Warning>
+  **Receiver được dùng chung**
+
+  Nếu bạn tạo một tác vụ nền để tiêu thụ sự kiện, đừng gọi thêm `try_iter`
+  từ luồng chính. Các sự kiện sẽ bị chia ngẫu nhiên giữa hai bên tiêu thụ.
+</Warning>
+
+## JS: Phương thức Drain
+
+Các binding JS đệm sự kiện bên trong và cung cấp chúng thông qua `drainEvents`.
+Mỗi lần gọi sẽ trả về những gì đã tích lũy kể từ lần gọi trước, sau đó xóa
+bộ đệm.
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  // ... do test setup that triggers events ...
+
+  const events = surfnet.drainEvents();
+  for (const event of events) {
+    switch (event.kind) {
+      case "transactionProcessed":
+        console.log("tx", event.transactionSignature, event.logs);
+        break;
+      case "errorLog":
+        console.error("runtime error:", event.message);
+        break;
+      default:
+        console.log(event.kind, event.message ?? "");
+    }
+  }
+} finally {
+  surfnet.stop();
+}
+```
+
+<Warning>
+  **Bộ đệm không giới hạn**
+
+  Nếu bạn không bao giờ gọi `drainEvents`, bộ đệm sẽ tăng dần trong suốt vòng đời
+  của instance. Điều này không sao với các bài kiểm thử ngắn, nhưng hãy gọi định kỳ
+  đối với các fixture chạy lâu để bộ nhớ không bị phình to.
+</Warning>
+
+## Cấu trúc SimnetEventValue (JS)
+
+Kiểu sự kiện JS là một đối tượng phẳng với trường phân biệt `kind` và các trường
+tùy chọn. Không phải biến thể nào cũng có đủ mọi trường — hãy destructure dựa trên `kind`.
+
+```ts
+interface SimnetEventValue {
+  kind: string; // discriminator, e.g. "transactionProcessed"
+  message?: string; // human-readable message
+  timestamp?: string; // ISO timestamp
+
+  // startup
+  initialTransactionCount?: number;
+  clock?: ClockValue;
+
+  // slot / clock
+  epochInfo?: EpochInfoValue;
+  clockCommand?: string;
+  slotIntervalMs?: number;
+
+  // accounts
+  accountPubkey?: string;
+
+  // transactions
+  transactionSignature?: string;
+  logs?: string[];
+  computeUnitsConsumed?: number;
+  fee?: number;
+
+  // errors
+  errorMessage?: string;
+
+  // misc
+  tag?: string;
+  profileKey?: string;
+  profileSlot?: number;
+  runbookId?: string;
+  runbookErrors?: string[];
+}
+```
+
+## Các loại sự kiện
+
+Các chuỗi kind ở phía JS dùng camelCase; biến thể Rust tương ứng dùng
+PascalCase. Hãy so khớp chính xác các chuỗi này — chúng phân biệt chữ hoa chữ thường và ổn định
+giữa các phiên bản.
+
+| `kind` trong JS                                       | Biến thể Rust                                                 | Được phát ra khi                                                                                                                                   |
+| ----------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ready`                                         | `SimnetEvent::Ready`                                         | Runtime khởi động xong; kèm theo `initialTransactionCount`.                                                                               |
+| `connected`                                     | `SimnetEvent::Connected`                                     | Đã kết nối với RPC từ xa ở thượng nguồn; kèm theo `message` (URL).                                                                             |
+| `aborted`                                       | `SimnetEvent::Aborted`                                       | Quá trình khởi động bị hủy; kèm theo `message` (lý do).                                                                                           |
+| `shutdown`                                      | `SimnetEvent::Shutdown`                                      | Bắt đầu tắt một cách an toàn.                                                                                                                    |
+| `systemClockUpdated`                            | `SimnetEvent::SystemClockUpdated`                            | Đồng hồ hệ thống đã tiến lên; kèm theo `clock`.                                                                                                    |
+| `clockUpdate`                                   | `SimnetEvent::ClockUpdate`                                   | Một lệnh đồng hồ đã chạy (tạm dừng/tiếp tục/cập nhật khoảng thời gian); kèm theo `clockCommand` và tùy chọn `slotIntervalMs`.                                    |
+| `epochInfoUpdate`                               | `SimnetEvent::EpochInfoUpdate`                               | Có một ảnh chụp thông tin epoch mới; kèm theo `epochInfo`.                                                                                   |
+| `blockHashExpired`                              | `SimnetEvent::BlockHashExpired`                              | Một blockhash đang được sử dụng đã hết hạn.                                                                                                       |
+| `transactionReceived`                           | `SimnetEvent::TransactionReceived`                           | Một giao dịch đã được đưa vào hàng đợi; kèm theo `timestamp`, `transactionSignature`.                                                                         |
+| `transactionProcessed`                          | `SimnetEvent::TransactionProcessed`                          | Một giao dịch đã được thực thi; kèm theo `timestamp`, `transactionSignature`, `logs`, `computeUnitsConsumed`, `fee` và `errorMessage` khi thất bại. |
+| `accountUpdate`                                 | `SimnetEvent::AccountUpdate`                                 | Một tài khoản đã thay đổi — bao gồm các tài khoản được streaming và các thay đổi do cheatcode thực hiện; kèm theo `timestamp` và `accountPubkey`.                         |
+| `infoLog` / `warnLog` / `errorLog` / `debugLog` | `SimnetEvent::InfoLog` / `WarnLog` / `ErrorLog` / `DebugLog` | Runtime đã phát ra một dòng log; kèm theo `timestamp` và `message`.                                                                             |
+| `pluginLoaded`                                  | `SimnetEvent::PluginLoaded`                                  | Một plugin Geyser đã được tải; kèm theo `message` (tên plugin).                                                                                   |
+| `taggedProfile`                                 | `SimnetEvent::TaggedProfile`                                 | Một kết quả profiler đã được gắn thẻ; kèm theo `tag`, `profileKey`, `profileSlot`, `logs`, `computeUnitsConsumed`.                                      |
+| `runbookStarted` / `runbookCompleted`           | `SimnetEvent::RunbookStarted` / `RunbookCompleted`           | Một runbook đã bắt đầu hoặc kết thúc; kèm theo `runbookId` và (khi hoàn thành) tùy chọn `runbookErrors`.                                               |
+
+## Các mẫu xác nhận
+
+### Xác nhận một giao dịch đã được ghi nhận
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  const sig = await sendTransaction(surfnet.rpcUrl /* ... */);
+  // ... wait for confirmation via RPC ...
+
+  const landed = surfnet
+    .drainEvents()
+    .some(
+      (e) => e.kind === "transactionProcessed" && e.transactionSignature === sig
+    );
+
+  console.assert(landed, "expected transaction to land");
+} finally {
+  surfnet.stop();
+}
+```
+
+### Xác nhận không có lỗi runtime nào xảy ra
+
+```rust
+use surfpool_sdk::{SimnetEvent, Surfnet};
+
+let mut surfnet = Surfnet::start().await?;
+
+// ... run the test ...
+
+let errors: Vec<_> = surfnet
+    .events()
+    .try_iter()
+    .filter(|e| matches!(e, SimnetEvent::ErrorLog(_, _)))
+    .collect();
+
+assert!(errors.is_empty(), "runtime errors: {errors:?}");
+
+surfnet.stop()?;
+```
+
+## Vì sao sự kiện tốt hơn việc phân tích log
+
+<Info>
+**Nên ưu tiên luồng sự kiện hơn stdout**
+
+Runtime in các sự kiện có cấu trúc thông qua `tracing`, và bạn có thể muốn bắt và phân tích chúng từ stdout. Đừng làm vậy. Luồng sự kiện có cấu trúc:
+
+- **Không bị ảnh hưởng khi đổi mức log** — sự kiện được phát ra bất kể `RUST_LOG`.
+- **Có payload được định kiểu** — không cần phân tích chuỗi, không bị lệch định dạng
+  giữa các phiên bản.
+- **Có các kind ổn định** — dòng log được định dạng cho con người đọc và có thể thay đổi tùy ý;
+  các kind của sự kiện là một phần của hợp đồng SDK.
+
+</Info>

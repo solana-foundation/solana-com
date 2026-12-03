@@ -1,0 +1,305 @@
+---
+title: Ohjelmien käyttöönotto
+description: Opi ottamaan ohjelmia käyttöön LiteSVM-testi-instanssissa
+---
+
+## Aloittaminen
+
+```rust
+let mut svm = LiteSVM::new();
+```
+
+Tämä luo perustason litesvm-testi-instanssin, joka ottaa käyttöön mainnet-betassa
+parhaillaan aktiiviset runtime-ominaisuudet, oletusarvoiset sysvarit, spl-ohjelmat,
+sigverifyn ja kaikki sisäänrakennetut ohjelmat, kuten system program. Precompile-ohjelmat
+(ed25519, secp256k1, secp256r1) sisältyvät mukaan, kun `litesvm`-kirjaston
+`precompiles`-ominaisuus on otettu käyttöön. Jos haluat testata toista ominaisuusjoukkoa,
+kuten `FeatureSet::all_enabled()`, rakenna ympäristö kutsulla `LiteSVM::default()`
+kuten [pikaoppaassa](/developers/docs/tools/litesvm/testing-your-program) on esitetty.
+
+Jotta voit olla vuorovaikutuksessa minkä tahansa muun ohjelman kanssa testeissäsi,
+sinun on otettava kyseinen ohjelma käyttöön testiympäristössäsi.
+
+1. Rakenna ja ota käyttöön ohjelma, jota haluat testata
+
+2. Etsi kaikki ohjelmat, joihin yllä oleva ohjelma tekee CPI-kutsuja, ja ota ne
+   käyttöön
+
+<Info>
+  **Esimerkki:** Jos ohjelmasi käyttää Pythin datasyötteitä, Pyth-ohjelma on
+  otettava käyttöön testi-instanssissasi.
+</Info>
+
+## Ohjelman peruskäyttöönotto
+
+### Tapa 1: Käyttöönotto tavuista
+
+Ota ohjelmat käyttöön suoraan tavutaulukoista nopeinta testien suoritusta varten:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read the program's keypair to get correct ID
+let program_keypair = read_keypair_file("target/deploy/my_program-keypair.json")
+    .expect("Program keypair file not found");
+let program_id = program_keypair.pubkey();
+
+// Include bytes at compile time
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+// Deploy from bytes
+svm.add_program(program_id, program_bytes)
+    .expect("Failed to deploy program");
+
+// Verify deployment
+assert!(svm.get_account(&program_id).is_some(), "Program account not created");
+assert!(svm.get_account(&program_id).unwrap().executable, "Program not executable");
+```
+
+`include_bytes!` upottaa binäärin suoraan testin suoritettavaan tiedostoon
+käännösaikana, mikä poistaa I/O-toiminnot testien suorituksen ajalta.
+
+<Columns cols={2}>
+  <Card title="Edut" icon="check">
+    - Nopeampi suorituksen aikana (ei levylukuja)
+    - Itsenäinen testibinääri
+    - Toimii, vaikka .so-tiedosto poistettaisiin käännöksen jälkeen
+  </Card>
+
+  <Card title="Haitat" icon="x">
+    - Suurempi testibinäärin koko
+    - Testit on käännettävä uudelleen, kun .so muuttuu
+  </Card>
+</Columns>
+
+### Tapa 2: Käyttöönotto tiedostosta (.so)
+
+Lataa ohjelmat tiedostojärjestelmästä, kun ne muuttuvat usein:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read keypair for correct program ID
+let program_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = program_keypair.pubkey();
+
+// Deploy from file
+svm.add_program_from_file(program_id, "target/deploy/program.so")
+    .expect("Failed to deploy program from file");
+
+// Always verify
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+<Columns cols={2}>
+  <Card title="Edut" icon="check">
+    - Pienempi testibinääri
+    - .so-muutokset voidaan ottaa käyttöön ilman testien uudelleenkäännöstä
+    - Joustavampi CI/CD-putkissa
+  </Card>
+
+  <Card title="Haitat" icon="x">
+    - Hitaampi (levyn I/O suorituksen aikana)
+    - Edellyttää, että .so-tiedosto on olemassa testin suoritushetkellä
+    - Tiedostopolun on oltava oikea testin suoritushakemistoon nähden
+  </Card>
+</Columns>
+
+## Ohjelmien hakeminen Mainnetistä/Devnetistä
+
+Kun tarvitset ohjelman, jonka koodia sinulla ei ole, käytä Solana CLI:tä
+ohjelmien vetämiseen live-klustereista ja käytä niitä testeissä:
+
+```bash
+# Dump a program from mainnet
+solana program dump gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s pyth.so --url mainnet-beta
+
+# Dump from devnet
+solana program dump YourProgramID program.so --url devnet
+```
+
+Lataa se sitten testeissäsi:
+
+```rust
+use solana_sdk::pubkey;
+
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+```
+
+## Parhaat käytännöt
+
+### 1. Valitse oikea käyttöönottotapa
+
+- **Käytä `add_program()`-funktiota**, kun:
+  - Ohjelmat on upotettu testibinääriisi käännösaikana
+  - Haluat nopeamman testien suorituksen (ei I/O:ta suorituksen aikana)
+  - Testit ovat itsenäisiä
+
+- **Käytä `add_program_from_file()`-funktiota**, kun:
+  - Ohjelmat rakennetaan erikseen (esim. haetaan devnetistä)
+  - Ohjelma muuttuu usein kehityksen aikana (testit voi ajaa uudelleen ilman
+    uudelleenkäännöstä)
+  - Käytössäsi on CI/CD-ympäristöjä, joissa .so-tiedostot ovat artefakteja
+
+### Ohjelman keypairien ymmärtäminen
+
+Kun rakennat Solana-ohjelman:
+
+1. **Anchor** luo tiedoston `target/deploy/program-keypair.json`
+2. **Natiivit** buildit luovat keypair-tiedoston `.so`-tiedoston viereen
+3. Ohjelman **onchain-osoite** on tämän keypairin julkinen avain, joka tunnetaan
+   myös ohjelman tunnuksena (program ID).
+4. **PDA-osoitteissa** `find_program_address()` vaatii ohjelman tunnuksen seed-arvona
+5. **CPI-kutsuissa** ohjelman tunnusta käytetään muiden ohjelmien kutsumiseen
+
+## Yleisiä ongelmia ja ratkaisuja
+
+### Hiljaiset käyttöönottovirheet
+
+**Ongelma**: Ohjelma näyttää tulleen käyttöön, mutta transaktiot epäonnistuvat
+virheeseen "InvalidProgramForExecution".
+
+**Syy**: Ohjelman tunnus ei vastaa keypairia.
+
+**Ratkaisu**:
+
+```rust
+// Always use the keypair-derived ID
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// Verify with detailed checks
+let account = svm.get_account(&program_id)
+    .expect("Program account doesn't exist");
+
+assert!(account.executable, "Program not executable");
+// LiteSVM deploys programs through the upgradeable loader
+// (add it with `cargo add --dev solana-sdk-ids`)
+assert_eq!(
+    account.owner,
+    solana_sdk_ids::bpf_loader_upgradeable::id(),
+    "Wrong owner"
+);
+assert!(!account.data.is_empty(), "Program data is empty");
+
+println!("✅ Program verified at {}", program_id);
+```
+
+### Ohjelmaa ei löytynyt -virhe
+
+**Virhe**: `TransactionError::InvalidProgramForExecution`
+
+**Yleiset syyt**:
+
+1. Ohjelmaa ei ole otettu käyttöön
+2. Instruktiossa käytetty väärää ohjelman tunnusta
+3. Ohjelman tunnus ei vastaa keypairia
+
+**Virheenkorjausvaiheet**:
+
+```rust
+// Step 1: Check if program exists
+if let Some(account) = svm.get_account(&program_id) {
+    println!("Program exists");
+    println!("  Executable: {}", account.executable);
+    println!("  Owner: {}", account.owner);
+    println!("  Data length: {}", account.data.len());
+} else {
+    println!("Program does not exist at {}", program_id);
+}
+
+// Step 2: Verify the ID matches keypair
+let expected_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let expected_id = expected_keypair.pubkey();
+
+if program_id != expected_id {
+    println!("  ID mismatch!");
+    println!("  Used: {}", program_id);
+    println!("  Expected: {}", expected_id);
+}
+
+// Step 3: Check instruction program ID
+println!("Instruction program_id: {}", instruction.program_id);
+assert_eq!(instruction.program_id, program_id, "Instruction uses wrong program ID");
+```
+
+### CPI-kutsu käyttöön ottamattomiin ohjelmiin
+
+**Ongelma**: Ohjelmasi tekee CPI-kutsun ohjelmaan, jota ei ole otettu käyttöön.
+
+**Ratkaisu**: Ota käyttöön kaikki riippuvuusohjelmat:
+
+```rust
+use solana_sdk::pubkey;
+
+// Find all dependency programs and make sure they are deployed
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+
+```
+
+Jos sinun täytyy hakea ohjelma klusterista, katso
+[tämä osio](#pulling-programs-from-mainnet/devnet).
+
+### Liian vähän lamporteja käyttöönottoon
+
+**Huomio**: LiteSVM hoitaa ohjelmien vuokravapaan saldon automaattisesti.
+
+```rust
+// No need to manually fund - LiteSVM handles this
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// But you can check the rent if needed
+let program_len = program_bytes.len();
+let required_lamports = svm.minimum_balance_for_rent_exemption(program_len);
+println!("Program requires {} lamports for rent exemption", required_lamports);
+```
+
+## Käyttöönoton tarkistuslista
+
+<Steps>
+<Step title="Lue ohjelman keypair">
+```rust
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+```
+
+</Step>
+
+<Step title="Ota käyttöön vastaavalla tunnuksella">
+```rust
+svm.add_program(program_id, &program_bytes).unwrap();
+```
+
+</Step>
+
+<Step title="Varmista käyttöönotto">
+```rust
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+</Step>
+
+<Step>
+Ota litesvm-testi-instanssissa käyttöön kaikki ohjelmat, joita ohjelmasi kutsuu CPI:n kautta
+
+</Step>
+</Steps>
+
+## Seuraavat vaiheet
+
+Seuraavassa osiossa opimme suorittamaan ohjelman instruktioita ja käsittelemään
+monimutkaisia transaktiomalleja.

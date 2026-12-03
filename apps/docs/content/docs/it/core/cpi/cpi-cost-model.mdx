@@ -1,0 +1,179 @@
+---
+title: Modello di costo delle CPI e sincronizzazione dei dati
+sidebarTitle: "Modello di costo delle CPI e sincronizzazione dei dati"
+description:
+  Costi di calcolo delle CPI, sincronizzazione dei dati degli account tra caller e callee, meccanismo di firma dei PDA e dati di ritorno su Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **Riepilogo**
+
+  Ogni CPI costa 946 CU di base più i costi di serializzazione. I dati degli
+  account vengono sincronizzati prima e dopo l'esecuzione del callee. La firma
+  dei PDA usa il program ID del caller. I dati di ritorno sono limitati a 1.024 byte.
+</Info>
+
+## Modello di costo delle CPI
+
+I costi delle CPI vengono prelevati dallo stesso budget di calcolo della transazione (contatore condiviso). La
+formula completa del costo per ogni chiamata `invoke` / `invoke_signed`:
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### Dettaglio dei costi
+
+| Componente di costo                         | Formula                                                                                                                                       | Origine                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Invocazione (fissa)                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU (1.000 prima di SIMD-0339) | Addebitato all'[ingresso della CPI](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)                                                                                                                                                                                       |
+| Serializzazione degli instruction data         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250. Addebitato in [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).                                                |
+| Serializzazione degli account meta (SIMD-0339) | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | Ogni `AccountMeta` è di 34 byte (32 pubkey + 1 is_signer + 1 is_writable). Addebitato in [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567).                                                                                                |
+| Traduzione degli account info (SIMD-0339)   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80 byte (32 key + 32 owner + 8 lamports + 8 data_len). Addebitato in [translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981). |
+| Dati per account                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | Addebitato per ogni account in [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374) e per gli [account eseguibili](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060).                               |
+| Esecuzione del callee                       | Tutte le CU consumate dal programma callee                                                                                                      | Detratte dal contatore condiviso durante l'esecuzione del callee.                                                                                                                                                                                                                                          |
+
+### Esempio di calcolo dei costi
+
+Una CPI con 100 byte di instruction data, 5 account meta e 5 account info (ciascuno
+con 1.000 byte di dati):
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## Sincronizzazione dei dati degli account
+
+Lo stato dell'account viene sincronizzato tra caller e callee in due momenti
+durante una CPI. Questo garantisce che entrambe le parti vedano una vista coerente dei dati dell'account.
+
+### Sincronizzazione pre-CPI (da caller a callee)
+
+Prima che il callee venga eseguito,
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+copia le modifiche in corso del caller nella vista dell'account del callee:
+
+| Campo        | Direzione        | Quando                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | Caller -> Callee | Se il valore differisce dalla vista corrente del callee                                                                |
+| Lunghezza dei dati  | Caller -> Callee | Se il caller ha ridimensionato l'account. Non deve superare `original_data_len + MAX_PERMITTED_DATA_INCREASE` (10 KiB). |
+| Contenuto dei dati | Caller -> Callee | Se i dati dell'account sono modificabili (il controllo `can_data_be_changed` ha esito positivo)                                                 |
+| Proprietario        | Caller -> Callee | Impostato per ultimo, così le modifiche a dati/lamport sono consentite sotto il vecchio proprietario                                                |
+
+### Sincronizzazione post-CPI (da callee a caller)
+
+Dopo il ritorno del callee,
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+copia le modifiche del callee nella vista del caller. Viene eseguita solo per
+gli account contrassegnati come scrivibili:
+
+| Campo        | Direzione        | Quando                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | Callee -> Caller | Sempre copiati indietro                                                                                                                                                                                                                       |
+| Proprietario        | Callee -> Caller | Sempre copiato indietro                                                                                                                                                                                                                       |
+| Lunghezza dei dati  | Callee -> Caller | Se modificata. Il puntatore allo slice di dati della VM e il campo della lunghezza serializzata vengono aggiornati. Se l'account è stato ridotto, la memoria liberata viene azzerata. Se la nuova lunghezza supera `original_data_len + MAX_PERMITTED_DATA_INCREASE`, restituisce `InvalidRealloc`. |
+| Contenuto dei dati | Callee -> Caller | Copiato dal buffer di dati del callee nella regione dei dati serializzati del caller                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  Il runtime sincronizza i byte dell'account con il tuo programma. Non
+  aggiorna una struct deserializzata prima della CPI. Il codice che legge un saldo,
+  chiama il Token Program e poi usa il vecchio valore lavora su dati obsoleti, e
+  riscrivere quella struct può sovrascrivere le modifiche del callee.
+
+  Dopo la CPI, deserializza di nuovo (Rust nativo, Pinocchio) oppure chiama
+  `ctx.accounts.vault.reload()?` (Anchor) prima di leggere o scrivere
+  l'account. Per sapere cosa ha effettivamente spostato un trasferimento di token, confronta i
+  saldi prima e dopo la CPI.
+</Security>
+
+### Limiti di realloc
+
+I dati dell'account possono essere ridimensionati durante una CPI fino a
+[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17)
+= 10.240 byte (10 KiB) oltre la lunghezza dei dati dell'account all'inizio
+dell'istruzione di primo livello corrente. Questo limite viene applicato sia in
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)
+(pre-CPI) sia in
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)
+(post-CPI). Superarlo restituisce `InvalidRealloc`.
+
+## Firma dei PDA
+
+Quando viene chiamata `invoke_signed`, il runtime deriva gli indirizzi dei PDA dai
+seed forniti e dal program ID del caller. Ciò avviene in
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661):
+
+1. L'array dei signer seed viene validato: al massimo
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16) set di signer seed.
+2. Ogni set di seed viene validato: al massimo
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16) seed per set, ciascun seed di al massimo
+   [`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)
+   (32) byte.
+3. [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   viene chiamata con i seed e il **program ID del caller** (non quello del callee).
+4. Se i seed non producono un PDA valido (cioè il punto risultante si trova sulla
+   curva ed25519), la CPI fallisce con
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+5. I pubkey dei PDA derivati vengono raccolti e passati a
+   `prepare_next_instruction` come signer validi. Durante il controllo dei privilegi, se un
+   account del callee è contrassegnato come signer e il suo pubkey corrisponde a uno di questi
+   PDA derivati, il controllo del signer ha esito positivo.
+
+<Note>
+  Il PDA viene derivato usando il program ID del **caller**, non quello del callee. Ciò
+  significa che solo il programma proprietario del PDA (quello il cui ID è stato usato per derivarlo)
+  può firmare per suo conto. Un programma non può firmare per PDA derivati da altri
+  programmi.
+</Note>
+
+## Dati di ritorno
+
+I programmi possono restituire dati ai caller tramite il meccanismo dei dati di ritorno. Questo
+utilizza due syscall:
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439):
+  Imposta fino a
+  [`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)
+  (1.024) byte di dati di ritorno per l'istruzione corrente. Il costo è
+  `data_len / cpi_bytes_per_unit + syscall_base_cost` CU.
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440):
+  Legge i dati di ritorno impostati dall'istruzione eseguita più di recente. Restituisce
+  i dati insieme al program ID che li ha impostati. Il costo è
+  `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` CU (32 byte per
+  il program ID).
+
+I dati di ritorno sono memorizzati per transazione e vengono sovrascritti da ogni istruzione
+che chiama `sol_set_return_data`. All'inizio di ogni invocazione di un programma, il
+runtime
+[reimposta i dati di ritorno](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)
+a vuoto. Dopo il ritorno di una CPI, il caller può leggere gli ultimi dati di ritorno impostati dal
+callee (o da qualsiasi programma chiamato dal callee).
+
+<Note>
+  I dati di ritorno sono limitati a 1.024 byte. Solo l'**ultimo** programma che chiama
+  `sol_set_return_data` nella catena di chiamate determina ciò che vede il caller. Se un
+  callee effettua ulteriori CPI che impostano dati di ritorno, i dati di ritorno del callee stesso
+  vengono sovrascritti.
+</Note>

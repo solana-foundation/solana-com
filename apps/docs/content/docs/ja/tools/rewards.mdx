@@ -1,0 +1,96 @@
+---
+title: Rewards プログラム
+description:
+  SPL Token と Token-2022 のトークンを、受取人ごとのアカウントまたはマークルルートを使ってベスティングスケジュール付きで配布します。取り消しや回収もオプションで設定できます。
+"og:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+"twitter:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+---
+
+Rewards プログラムは、プログラムが所有するボールトから複数の受取人へトークンを配布し、各受取人にベスティングスケジュールを適用します。オーソリティがボールトに資金を入れ、誰が何を受け取るかを定義します。受取人はベスト済みのトークンを時間の経過に応じてクレームします。配布設定で許可されている場合、オーソリティは受取人の権利を取り消したり、残りのトークンを回収したりできます。このプログラムは Solana Foundation が管理する Pinocchio で構築されており、transfer hook 拡張機能を持つ Token-2022 ミントを除き、SPL Token と Token-2022 の両方のミントに対応しています。
+
+プログラム ID(メインネットおよびデブネット):
+
+```text
+REWArDioXgQJ2fZKkfu9LCLjQfRwYWVVfsvcsR5hoXi
+```
+
+<Info>
+  このプログラムは OtterSec による監査を受けています。監査対象のコミットについては [AUDIT_STATUS.md](https://github.com/solana-foundation/rewards/blob/main/audits/AUDIT_STATUS.md) を参照してください。
+</Info>
+
+## 配布タイプを選ぶ
+
+このプログラムは 2 種類の配布タイプをサポートしています。どちらも同じベスティングスケジュールと取り消しモードを使用します。
+
+|                  | Direct                                       | Merkle                                                                   |
+| ---------------- | -------------------------------------------- | ------------------------------------------------------------------------ |
+| **仕組み** | 受取人ごとにオンチェーンアカウントを作成します     | 単一のマークルルートをオンチェーンに保存し、受取人はプルーフを提示してクレームします  |
+| **初期コスト** | 支払者がすべての受取人アカウントの rent を負担します | 誰かがクレームするまで、受取人ごとのアカウントは作成されません                           |
+| **スケール**        | 受取人数が数千人程度までが現実的です  | 数百万人規模の受取人にスケール可能で、ストレージは受取人がクレームした分だけ増加します |
+| **可変性**   | 作成後に受取人を追加できます       | 受取人のセットは作成時に固定されます                                       |
+| **適した用途**   | 時間とともに変化する小規模な配布    | エアドロップなど、大規模で固定的な配布                              |
+
+## ベスティングスケジュール
+
+各割り当てには、次の 4 つのスケジュールのいずれかが設定されます。タイムスタンプは Unix 秒です。
+
+| スケジュール      | 動作                                                                                                               |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `Immediate`   | すべてのトークンをすぐにクレームできます                                                                                    |
+| `Linear`      | `startTs` から `endTs` にかけて、トークンが比例的にアンロックされます                                                             |
+| `Cliff`       | `cliffTs` まで何もアンロックされず、その時点ですべてが一度にアンロックされます                                                       |
+| `CliffLinear` | `startTs` から `endTs` まで線形にベスティングされますが、`cliffTs` まではクレームできません。それ以前に累積された分はクリフ時点でアンロックされます |
+
+## アカウント
+
+| アカウント              | PDA seed                                        | 保存内容                                       |
+| -------------------- | ------------------------------------------------ | -------------------------------------------- |
+| `DirectDistribution` | `["direct_distribution", mint, authority, seed]` | オーソリティ、ミント、割り当て合計       |
+| `DirectRecipient`    | `["direct_recipient", distribution, recipient]`  | 1 人の受取人の割り当てとベスティング       |
+| `MerkleDistribution` | `["merkle_distribution", mint, authority, seed]` | オーソリティ、ミント、合計、マークルルート |
+| `MerkleClaim`        | `["merkle_claim", distribution, claimant]`       | 1 人のクレーム者がこれまでにクレームした金額        |
+| `Revocation`         | `["revocation", distribution, user]`             | 取り消されたマークルのクレーム者をブロックするマーカー |
+
+`seed` は作成時に渡される追加署名者のアドレスで、これにより 1 つのオーソリティが同じミントに対して複数の配布を実行できます。各配布のボールトは、そのミントに対する配布 PDA の associated token account です。
+
+## instructions
+
+### Direct 配布
+
+1. オーソリティが `CreateDirectDistribution` を呼び出し、配布 PDA とそのボールトを作成します。
+2. オーソリティは受取人ごとに 1 回ずつ `AddDirectRecipient` を呼び出し、金額とベスティングスケジュールを指定します。各呼び出しで、オーソリティの token account からボールトにその金額が転送されます。
+3. 受取人は `ClaimDirect` を呼び出して、ベスト済みのトークンを引き出します。`amount: 0` を渡すと、現在ベスト済みのトークンをすべてクレームします。
+4. 受取人がすべてクレームし終えたとき、または配布がクローズされたときは、`CloseDirectRecipient` が受取人アカウントをクローズし、その作成費用を支払ったアカウントに rent を返金します。
+5. オーソリティは `CloseDirectDistribution` を呼び出して、ボールトの残高と rent を回収します。`clawbackTs` が設定されている場合、クローズはその時刻以降にのみ可能です。
+
+### Merkle 配布
+
+1. オーソリティはオフチェーンでマークルツリーを構築します。各リーフには、クレーム者、そのクレーム者の合計金額、およびベスティングスケジュールがコミットされます。
+2. オーソリティは、ルート、クレーム可能な合計金額、`clawbackTs` を指定して `CreateMerkleDistribution` を呼び出し、同じ instruction 内でボールトに資金を入れます。
+3. クレーム者はリーフデータとプルーフを指定して `ClaimMerkle` を呼び出します。最初のクレームで、そのクレーム者の `MerkleClaim` アカウントが作成されます。`amount: 0` を渡すと、現在ベスト済みのトークンをすべてクレームします。
+4. `clawbackTs` の経過後、オーソリティは `CloseMerkleDistribution` を呼び出して、ボールトの残高と rent を回収します。
+5. 配布がクローズされた後、クレーム者は `CloseMerkleClaim` を呼び出して、自分のクレームアカウントの rent を回収します。
+
+このプログラムは、リーフを Keccak-256 で `keccak256(0x00 || keccak256(claimant || totalAmount || schedule))` のようにハッシュ化します。ここで `totalAmount` はリトルエンディアンの `u64` で、`schedule` は instruction の `VestingSchedule` 引数と同じエンコーディングを使用します。プルーフのノードは、ソート済みのペア(小さいハッシュが先)としてハッシュ化されます。
+
+### 取り消し
+
+取り消しはオプトイン方式です。作成時に設定する `revocable` ビットマスクで、オーソリティが使用できるモードを選択します。ビット 0 は `NonVested` を、ビット 1 は `Full` を有効にし、`0` は取り消しを無効にします。
+
+| モード        | instruction                                    | 結果                                                                           |
+| ----------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
+| `NonVested` | `RevokeDirectRecipient` または `RevokeMerkleClaim` | ベスト済みで未クレームのトークンはユーザーに渡され、未ベストのトークンはオーソリティに返却されます |
+| `Full`      | `RevokeDirectRecipient` または `RevokeMerkleClaim` | 未クレームのトークンは、ベスト済みか未ベストかを問わず、すべてオーソリティに返却されます               |
+
+マークルのクレーム者を取り消すと `Revocation` マーカーが作成され、一度もクレームしていない場合でも、以後のクレームがブロックされます。Direct の受取人を取り消すと、その `DirectRecipient` アカウントがクローズされ、rent が返金されます。
+
+## クライアント
+
+リポジトリの [`clients/`](https://github.com/solana-foundation/rewards/tree/main/clients) には、Codama でプログラム IDL から生成した [`@solana/kit`](/developers/docs/clients/official/javascript) クライアントと Rust クライアントが含まれています。クライアントはまだ npm に公開されていません。`just generate-clients` を使ってソースからビルドしてください。
+
+## リソース
+
+- [ソースコード](https://github.com/solana-foundation/rewards)
+- [OtterSec 監査レポート](https://github.com/solana-foundation/rewards/blob/main/audits/2026-ottersec-solana-foundation-rewards-audit.pdf)
+- [問題を報告する](https://github.com/solana-foundation/rewards/issues/new)
+- [Solana StackExchange](https://solana.stackexchange.com/)、タグ `rewards-program`

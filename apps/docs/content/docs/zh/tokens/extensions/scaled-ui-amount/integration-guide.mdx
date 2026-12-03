@@ -1,0 +1,763 @@
+---
+title: Scaled UI Amount 集成指南
+sidebarTitle: "Scaled UI Amount 集成指南"
+description:
+  了解如何在您的应用中集成使用 Scaled UI Amount 扩展的代币。
+---
+
+## 背景
+
+Scaled UI Amount 扩展允许代币发行方指定一个乘数，用于计算用户代币余额的 UI 数量。这使发行方能够创建弹性供应（rebasing）代币，并支持股票拆分等场景。与计息代币扩展一样，该扩展提供的 UI 数量纯粹用于展示，这意味着团队需要做一些额外工作才能提供良好的体验。底层的计算和转账都使用程序中的原始数量进行。
+
+### 资源：
+
+- [开发者文档](https://www.solana-program.com/docs/token-2022/extensions#scaled-ui-amount)
+- [扩展 Rust 代码](https://github.com/solana-program/token-2022/tree/program%40v11.1.0/program/src/extension/scaled_ui_amount)
+- [Amount 转 UI Amount 的 Rust 代码](https://github.com/solana-program/token-2022/blob/program%40v11.1.0/program/src/processor.rs#L1547-L1571)
+
+## 太长不看
+
+- 终端用户在查看代币价格、代币余额和代币数量时，应尽可能使用 UIAmount（原始数量 \* 乘数）
+- dApp 和服务提供商应使用原始数量和未缩放价格进行所有计算，并在面向用户的边缘环节进行转换
+- 历史价格数据需要同时提供缩放和未缩放两种数量对应的版本，以便更容易集成
+- 历史乘数值需要可被访问，以获得准确的历史数据
+
+## 术语定义
+
+- 乘数（Multiplier）：可更新的静态乘数，用于 UI 数量的计算
+- UIAmount：乘数 \* 原始数量（又称：缩放后数量）
+- 原始数量（Raw Amount）：数量（又称：未缩放数量）
+
+## 当前余额
+
+### 用于显示的当前数量
+
+- 每当向终端用户显示使用 Scaled UI Amount 扩展的代币数量时，您应使用以下方式之一：
+  - UIAmount/UIAmountString（**_推荐_**）
+  - 手动计算：原始数量 \* 乘数
+  - 我们建议根据代币的小数位数对该值进行截断。
+    - 例如：如果 yUSD 有 6 位小数，而用户的 UIAmount 为 1.123456789，则应显示“1.123456”
+
+### 从哪里获取这些数据：
+
+- 对于用户的实时余额，您可以通过调用 getTokenAccountBalance 或 getAccountInfo 获取上述数量的最新信息
+- 如果您需要知道任意数量对应的 UI Amount，可以调用 [`amountToUiAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L287-L333) 函数，或使用 amountToUiAmount 模拟一笔交易来完成该计算。`@solana-program/token-2022`（接受 Kit RPC）和 `@solana/spl-token`（接受旧版 web3.js 的 `Connection`）都导出了同名函数。
+  - 注意：amountToUiAmount 需要进行交易模拟，这意味着它还需要一个有余额的有效手续费支付者。因此，不应将其作为获取余额的默认方式。
+
+#### RPC 调用
+
+本页的示例查询的是一个 devnet 上的 token account（`2uuv…`）及其 mint（`BZCd…`）。示例输出是在撰写本页时捕获的，因此您得到的数量、乘数和 slot 会有所不同。
+
+- `getTokenAccountBalance`
+  - 返回 token account 余额和 mint 信息
+
+<CodeGroup>
+
+```txt curl-getTokenAccountBalance.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getTokenAccountBalance", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381130751
+    },
+    "value": {
+      "amount": "10000000",
+      "decimals": 6,
+      "uiAmount": 20.0,
+      "uiAmountString": "20"
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+let tokenAddress = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+
+let tokenBalance = await rpc.getTokenAccountBalance(tokenAddress).send();
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711 },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+</CodeGroup>
+
+- `getAccountInfo`
+  - 返回账户信息和 mint 信息
+
+<CodeGroup>
+
+```console curl-getAccountInfo.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk", {"encoding": "jsonParsed"}]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381131001
+    },
+    "value": {
+      "data": {
+        "parsed": {
+          "info": {
+            "extensions": [
+              {
+                "extension": "immutableOwner"
+              },
+              {
+                "extension": "pausableAccount"
+              }
+            ],
+            "isNative": false,
+            "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+            "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+            "state": "initialized",
+            "tokenAmount": {
+              "amount": "10000000",
+              "decimals": 6,
+              "uiAmount": 20.0,
+              "uiAmountString": "20"
+            }
+          },
+          "type": "account"
+        },
+        "program": "spl-token-2022",
+        "space": 174
+      },
+      "executable": false,
+      "lamports": 2101920,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "rentEpoch": 18446744073709551615,
+      "space": 174
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log("Account Info:", JSON.stringify(accountInfo, null, 2));
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": 511356960
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": 174
+    },
+    "executable": false,
+    "lamports": 2101920,
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": 18446744073709552000,
+    "space": 174
+  }
+} */
+```
+
+</CodeGroup>
+
+### 更新当前数量
+
+由于发行方可以随时更新乘数，您可以考虑定期轮询，以保持账户余额为最新。发行方不太可能每天多次更新该乘数。如果乘数被设置为在未来某个日期生效，您可以在该生效时间自动进行轮询
+
+## 交易中的代币数量（转账 / 兑换等）
+
+- 用户输入的数量应被理解为缩放后的“UIAmount”。负责处理的应用需要将其转换为交易所需的原始代币数量。
+  - 如果存在舍入问题，请向下取整，宁可留下极少量的零碎余额（dust），也不要冒交易失败的风险
+  - 要进行此转换，您可以使用 [`uiAmountToAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L415-L460) 函数（由用于 Kit 的 `@solana-program/token-2022` 以及 `@solana/spl-token` 导出），或使用 amountToUiAmount 模拟一笔交易。在 web3.js v3 上，您还可以从解码后的 mint 中读取乘数，使用集群 Clock sysvar 的时间戳选出当前生效的乘数，并如下所示使用 `uiAmountToAmountForScaledUiAmountMintWithoutSimulation` 在本地完成转换。
+
+<Note>
+  本页代码从 `@solana/sysvars` 导入 Clock sysvar 辅助函数，而 `@solana/kit` 不会重新导出这些函数。请显式安装：`npm i @solana/sysvars`。
+</Note>
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana-program/token-2022";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  rpc,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import {
+  getMintDecoder,
+  uiAmountToAmountForScaledUiAmountMintWithoutSimulation
+} from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+if (!scaledUiAmountConfig) {
+  throw new Error("ScaledUiAmountConfig not found");
+}
+
+const multiplier =
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig.multiplier;
+
+const rawAmount = uiAmountToAmountForScaledUiAmountMintWithoutSimulation(
+  uiAmount,
+  mintAccount.decimals,
+  multiplier
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana/spl-token";
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  connection as unknown as Connection,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+</CodeGroup>
+
+- 当用户请求对其余额的“最大值”或“全部”执行操作时，应用应使用完整的原始数量。这样可以确保不会残留零碎余额（dust）。
+  - 可选：您可以考虑在使用“最大值”时自动关闭账户，以便将存储押金退还给用户
+
+<Security title="Keep program logic on raw amounts">
+
+链上程序应基于原始 `amount` 计算余额、份额和价格。乘数会在发行方更新时发生变化，因此根据 UI 数量计算出的值在交易落地时可能已经不准确。请仅在显示时才转换为 UI 数量，并在将用户输入转换为原始数量时向下取整。
+
+</Security>
+
+## 代币价格
+
+- 代币价格应尽可能始终以缩放后的价格显示。
+- 如果您是价格数据服务提供商（例如预言机），则应同时提供缩放和未缩放的价格。
+  - 请尽可能提供 SDK/API，将 Scaled UI Amount 扩展的复杂性抽象掉。
+
+## 当前乘数
+
+- 您可以随时通过调用 `getAccountInfo` 从代币 mint 中读取当前乘数。此外，如果设置了未来的乘数，该信息同样可以从代币 mint 中获取。我们建议不要展示该乘数，因为这可能会造成用户体验上的困惑。
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchSysvarClock } from "@solana/sysvars";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+const { unixTimestamp } = await fetchSysvarClock(rpc);
+
+const mintData = accountInfo.value?.data as Readonly<{
+  parsed: {
+    info?: {
+      extensions: {
+        extension: string;
+        state: object;
+      }[];
+    };
+    type: string;
+  };
+  program: string;
+  space: bigint;
+}>;
+
+const scaledUiAmountConfig = mintData.parsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000n
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import { getMintDecoder } from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+
+const currentMultiplier =
+  scaledUiAmountConfig &&
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig?.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  __kind: 'ScaledUiAmountConfig',
+  authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+  multiplier: 2,
+  newMultiplierEffectiveTimestamp: 1743000000n,
+  newMultiplier: 2
+}
+Current Multiplier: 2
+*/
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  type AccountInfo,
+  Connection,
+  type ParsedAccountData,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const accountInfo = await connection.getParsedAccountInfo(mint);
+const clockAccountInfo =
+  await connection.getParsedAccountInfo(SYSVAR_CLOCK_PUBKEY);
+const { unixTimestamp } = (clockAccountInfo.value?.data as ParsedAccountData)
+  .parsed.info as { unixTimestamp: number };
+const mintData = accountInfo?.value as AccountInfo<ParsedAccountData>;
+const mintDataParsed = mintData?.data.parsed as Readonly<{
+  info?: {
+    extensions: {
+      extension: string;
+      state: object;
+    }[];
+  };
+  type: string;
+}>;
+
+const scaledUiAmountConfig = mintDataParsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+</CodeGroup>
+
+## 历史数据
+
+### 价格数据的历史记录
+
+- 提供历史数据的服务应存储并**同时展示 Scaled UI Amount 扩展对应的缩放价格和未缩放价格**。
+- 我们预计缩放后的数量将被最频繁地使用，因为这与传统金融领域处理涉及股票拆分的代币相关图表的方式一致。
+- 乘数更新可能包含一个过去的时间戳。我们建议历史数据使用区块时间戳。
+- 请注意，根据当前时间戳以及新乘数被设置生效的时间，当前生效的乘数可能是“multiplier”，也可能是“newMultiplier”。
+
+### 数量的历史数据
+
+- 如果您想显示过去转移的余额，则需要获取该 slot 当时的乘数。您也可以在处理交易时保存转账的 UiAmount，以避免日后再进行这一计算。
+
+## 向后兼容性
+
+- 默认情况下，不支持 Scaled UI Amount 扩展的钱包和应用，会通过未缩放价格 \* 原始数量来显示某项活动的正确总价。
+- 不过，它们会显示未缩放的价格，这可能会造成一些用户困惑。
+- 我们希望这能鼓励各团队更新其 dApp，以兼容使用 Scaled UI Amount 扩展的代币，并乐于在此过程中提供支持。
+
+## 各平台推荐的集成优先级
+
+### **通用要求**
+
+| 要求                         | 描述                                                                                                                                                                              | 优先级 |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 支持使用 UiAmount 的用户操作 | 当应用中全面启用 UiAmount 时，所有用户操作都应以 UiAmount 输入。如果应用中不显示 UiAmount，则在应用更新之前应使用原始数量。 | **P0**   |
+
+---
+
+### **钱包**
+
+| 要求                                    | 描述                                                                                                        | 优先级 |
+| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :------- |
+| 显示缩放后余额                         | 将缩放后的数量（uiAmount）作为主要余额显示。                                                          | **P0**   |
+| 支持代币转账                    | 终端用户应使用其缩放后的余额（原始数量 \* 乘数）输入转账数量。                     | **P0**   |
+| 显示现货价格                             | 向用户显示缩放后的现货价格                                                                            | **P0**   |
+| 交易历史元数据                   | 尽可能为每笔转账显示缩放后的数量（UIAmount）。                                             | **P1**   |
+| 在交易历史中显示乘数更新 | 当乘数更新发生时，在用户的交易历史中将其显示为一个事件，并包含所获得的数量 | **P2**   |
+| 显示价格历史图表                    | 在价格图表中反映缩放后的价格                                                                       | **P1**   |
+| 新手引导/提示气泡                            | 提供提示气泡或新手引导，帮助用户了解使用 Scaled UI Amount 扩展的代币                 | **P2**   |
+
+---
+
+### **区块浏览器**
+
+| 要求                                               | 描述                                                                          | 优先级 |
+| :-------------------------------------------------------- | :----------------------------------------------------------------------------------- | :------- |
+| 增强代币详情页                           | 显示元数据，例如缩放后的总市值和当前乘数              | **P0**   |
+| 余额显示缩放后余额                       | 当前余额显示缩放后的余额（UiAmount）。                             | **P0**   |
+| 交易显示缩放后余额                   | 历史交易的转账数量显示缩放后的余额（UiAmount）。 | **P0**   |
+| 交易显示缩放后价格                     | 历史交易显示缩放后的价格                                      | **P1**   |
+| 正确解析并显示乘数更新交易 | 正确显示乘数更新的详细信息                                    | **P2**   |
+
+---
+
+### **市场数据聚合平台（例如：CoinGecko、Birdeye）**
+
+| 要求                         | 描述                                                                                                                                                                                                                                                                    | 优先级 |
+| :---------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 为缩放数据更新 API         | 扩展 API 功能，以包含乘数随时间的变化以及缩放后的价格数据。                                                                                                                                                                             | **P0**   |
+| 考虑缩放调整的总供应量 | 在显示总供应量和总市值时，需将缩放后的余额考虑在内                                                                                                                                                                                       | **P0**   |
+| 历史价格追踪           | 提供使用缩放后价格随时间变化的历史价格图表。                                                                                                                                                                                                         | **P1**   |
+| 历史乘数追踪      | 为 Scaled UI Amount 代币提供乘数更新的历史标记。请注意，乘数更新可能包含一个过去的时间戳。对于历史数据，我们建议使用区块时间戳，而不是乘数更新中指示的时间戳。 | **P2**   |
+| 教育内容或说明 | 加入简短的说明或提示气泡，解释缩放代币的工作原理。                                                                                                                                                                                                      | **P2**   |
+
+---
+
+### **价格数据提供商**
+
+| 要求                     | 描述                                                                                                                                                                                                                                     | 优先级 |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 缩放与未缩放价格数据 | 同时提供缩放价格和未缩放价格的价格数据。                                                                                                                                                                                      | **P0**   |
+| 历史乘数数据      | 提供包含历史乘数变化的 API。请注意，乘数更新可能包含一个过去的时间戳。对于历史数据，我们建议使用区块时间戳，而不是乘数更新中指示的时间戳。 | **P0**   |
+| 历史价格数据           | 提供基于缩放和未缩放数量的历史价格 API。                                                                                                                                                                  | **P0**   |
+
+---
+
+### **DEX（去中心化交易所）**
+
+| 要求                    | 描述                                                                                            | 优先级 |
+| :----------------------------- | :----------------------------------------------------------------------------------------------------- | :------- |
+| 显示 Rebase 后的代币余额 | 在 UI 上为交易或流动性提供显示缩放后的余额。（后端仍可使用原始数量） | **P0**   |
+| 支持代币操作      | 终端用户应使用其 UiAmount 余额（乘数 \* 原始数量）输入操作数量。         | **P0**   |
+| 价格数据适配          | 凡是使用价格数据来显示当前价格的地方，都应向终端用户提供缩放后的价格。         | **P1**   |
+| 显示价格历史图表    | 在价格图表中反映缩放后的价格                                                           | **P1**   |
+
+---
+
+### **CEX（中心化交易所）**
+
+| 要求                               | 描述                                                                                                                               | 优先级 |
+| :---------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 追踪乘数更新                  | 追踪使用 Scaled UI Amount 扩展的代币的乘数更新。                                                              | **P0**   |
+| 显示 Rebase 后的代币余额            | 在 UI 上为交易或流动性提供显示缩放后的余额。（后端仍可使用原始数量）                                    | **P0**   |
+| 支持代币操作                 | 终端用户应使用其 UiAmount 余额（乘数 \* 原始数量）输入操作数量。                                            | **P0**   |
+| 历史操作不应被重新缩放 | 交易等历史操作应使用操作发生时准确的缩放后数量和价格来显示。                       | **P1**   |
+| 在内部追踪原始余额             | 对链上交易追踪原始余额，而不是缩放后的余额。从长远来看，这样会更准确，也更易于管理。 | **P1**   |
+| 价格数据适配                     | 凡是使用价格数据来显示当前价格的地方，都应向终端用户提供缩放后的价格。                                            | **P1**   |
+| 显示价格历史图表               | 在价格图表中反映缩放后的价格。这包括将历史价格按当前乘数重新缩放。                        | **P1**   |
+| 缩放成本基础                          | 每股成本应按当前乘数进行缩放。                                                                                | **P1**   |

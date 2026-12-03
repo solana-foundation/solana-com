@@ -1,0 +1,103 @@
+---
+title: Best Practices für den Produktivbetrieb
+description:
+  "Keychain-Signing-Backends sicher in der Produktion betreiben: Aufgabentrennung, Schlüsselrotation, Zugriff nach dem Prinzip der minimalen Rechte, Verfügbarkeit, Transportsicherheit, Monitoring und Audit."
+related:
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
+---
+
+Keychain abstrahiert das Signing-Backend, doch der Betrieb eines Signers in der Produktion
+bleibt Aufgabe des Betreibers. Diese Praktiken gelten für alle Backends;
+Hinweise zur Auswahl finden Sie unter [Ein Backend auswählen](/developers/docs/tools/keychain/choosing-a-backend).
+
+## Hot und Cold Signer trennen
+
+Verwenden Sie einen operativen („Hot“) Signer mit geringem Guthaben für häufige, automatisierte
+Transaktionen und einen separaten Signer für hohe Werte („Cold“) für Treasury-Bewegungen.
+Sichern Sie den Cold Signer mit MPC-Custody oder einem Cloud-HSM ab und verlangen Sie Freigaberichtlinien,
+bevor er signiert. Da die Schnittstelle identisch ist, kann jede Rolle
+ein anderes Backend nutzen, ohne dass die Aufrufstellen geändert werden müssen.
+
+## Schlüssel gezielt rotieren
+
+Bei keypair-Konten ist die Adresse der öffentliche Schlüssel, daher erzeugt eine Schlüsselrotation
+eine neue Adresse. Planen Sie die Rotation als Migration: Stellen Sie einen neuen Schlüssel bereit, weisen Sie die
+relevanten Berechtigungen (oder Guthaben) der neuen Adresse zu und setzen Sie den alten
+Schlüssel anschließend außer Betrieb. Verwenden Sie pro Umgebung eigene Schlüssel, damit Devnet-Schlüssel nie im
+Mainnet wiederverwendet werden.
+
+## Zugriff nach dem Prinzip der minimalen Rechte gewähren
+
+Beschränken Sie die Zugangsdaten jedes Backends auf das Minimum, das zum Signieren nötig ist. Für AWS KMS
+sind das `kms:Sign`, `kms:DescribeKey` und `kms:GetPublicKey` für den jeweiligen Schlüssel
+(die Verfügbarkeitsprüfung nutzt die letzten beiden); bevorzugen Sie IAM-Rollen gegenüber statischen
+Zugangsdaten. Wenden Sie dasselbe Prinzip auf Vault-Richtlinien und API-Schlüssel
+verwalteter Wallets an.
+
+## Verfügbarkeit einplanen
+
+Remote-Backends hängen von einem Netzwerkdienst ab. Prüfen Sie die Verfügbarkeit, bevor Sie sich
+auf einen Signer verlassen (`isAvailable()` in TypeScript, `is_available()` in Rust und
+Python sowie `IsAvailable(ctx)` in Go), wiederholen Sie fehlgeschlagene reine Signiervorgänge mit Backoff
+und definieren Sie einen Fallback-Pfad für Ausfälle. Wiederholen Sie bei einem Backend, das selbst sendet
+(Crossmint, Fordefi im nativen Auto-Modus), den Vorgang nicht blind: siehe
+[Unbestätigte Broadcasts behandeln](#handle-unconfirmed-broadcasts).
+
+## Unbestätigte Broadcasts behandeln
+
+Crossmint und Fordefi im nativen Auto-Modus signieren und senden serverseitig, daher bedeutet ein
+fehlgeschlagener Aufruf nicht, dass nichts angekommen ist. Wenn der Anbieter die Transaktion
+möglicherweise akzeptiert hat, meldet Keychain `BROADCAST_UNCONFIRMED`
+(`SignerError::BroadcastUnconfirmed` in Rust). Der Fehler enthält die Transaktions-ID des Anbieters,
+sofern das Erstellen akzeptiert wurde, und stets den Idempotenzschlüssel,
+unter dem das Erstellen gesendet wurde und der aus der Nachricht abgeleitet wird.
+
+- Gleichen Sie den Status mit dem Anbieter anhand der Transaktions-ID ab, bevor Sie etwas
+  anderes tun.
+- Das erneute Senden der byte-identischen Transaktion ist sicher: Der Idempotenzschlüssel
+  dedupliziert sie.
+- Wenn Sie die Transaktion neu aufbauen (z. B. mit einem neuen Blockhash), entsteht ein neuer Schlüssel
+  und damit eine neue Überweisung.
+
+## Geheimnisse und Transport schützen
+
+- Remote-Backends erzwingen HTTPS für konfigurierte Basis-URLs, lehnen Weiterleitungen ab und
+  wenden ein Standard-Timeout für Anfragen an. Vault bildet da keine Ausnahme: Jede Sprache lehnt
+  eine reine HTTP-Adresse standardmäßig ab, auch einen Loopback-`vault server -dev`. Führen Sie für
+  die lokale Entwicklung `vault server -dev-tls` aus und vertrauen Sie dem CA-Zertifikat, das ausgegeben wird,
+  als `VAULT_CACERT`. Nur Rust und Go können sich für reines HTTP entscheiden:
+  - Rust: Erstellen Sie den Signer mit `VaultSigner::with_client_builder`. Die
+    Richtlinie ohne Weiterleitungen bleibt erhalten, TLS überlässt sie dem übergebenen Builder.
+  - Go: Setzen Sie `HTTPClient` in `vault.Config`. Ein von Ihnen bereitgestellter Client überspringt die HTTPS-
+    und Weiterleitungsprüfungen, daher sollten Sie Weiterleitungen in dessen `CheckRedirect` ablehnen.
+  - TypeScript und Python bieten keine Option für reines HTTP. Verwenden Sie `vault server -dev-tls`.
+- Beziehen Sie API-Schlüssel, Tokens und Zugangsdaten aus einem Secret Manager oder aus Umgebungsvariablen.
+  Codieren Sie sie niemals fest im Code und committen Sie sie nie in die Versionsverwaltung.
+- Keychain bereinigt Fehlerantworten, damit keine Geheimnisse in Logs gelangen; halten Sie
+  Ihr eigenes Logging frei von rohen Zugangsdaten und Schlüsselmaterial.
+
+## Signierungen überwachen und prüfen
+
+Verfolgen Sie Erfolgsrate, Latenz und Fehleranzahl des Signierens und lösen Sie bei Spitzen Alarme aus.
+Siehe die Metriken unter
+[Produktionsreife](/developers/docs/tools/security#monitoring).
+Aktivieren Sie anbieterseitige Audit-Logs (KMS, Vault oder Custodian) und gleichen Sie sie
+mit den Transaktionen ab, die Ihre Anwendung einreicht.
+
+## Wissen, was Keychain prüft
+
+- Keychain validiert den Signierschritt, nicht Ihre Transaktion: Es gibt keine
+  Simulation, keine Prüfung des Transaktionsinhalts und keine Policy-Engine. Setzen Sie diese
+  in Ihrer Anwendung oder in den Richtlinienkontrollen des Anbieters durch.
+- Der native manuelle Modus von Fordefi schreibt die Transaktion um (Blockhash, Compute-Budget-
+  Gebühren-Anweisungen), bevor sie signiert wird. Arbeiten Sie mit der zurückgegebenen Transaktion weiter,
+  niemals mit der von Ihnen eingereichten, und führen Sie sie vor jedem anderen Signer aus.
+- Rust überschreibt Zwischenpuffer für Schlüssel mit Nullen (Zeroize); Python und Go können das nicht. Betrachten Sie bei Verwendung des Memory-
+  Backends in diesen Sprachen den gesamten Prozessspeicher als sensibel.
+- Bei Ledger ist der Geräte-Bildschirm die einzig vertrauenswürdige Beschreibung dessen, was
+  signiert wird. Aktivieren Sie in der Produktion weder das Feature `unsafe-debug` noch das `TRACE`-Logging für
+  `solana_remote_wallet`, da beide Geräte- und Transaktionsdetails protokollieren.
+
+Das Gesamtbild finden Sie im
+[Sicherheitsmodell](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md).

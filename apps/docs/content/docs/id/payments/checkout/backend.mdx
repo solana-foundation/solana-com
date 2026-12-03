@@ -1,0 +1,255 @@
+---
+title: "Konfirmasi pembayaran dari backend Anda"
+sidebarTitle: "Konfirmasi dari backend Anda"
+description: "Kirim pesanan hanya setelah server Anda memeriksa pembayaran di jaringan dan memverifikasi jumlah, penerima, dan referensi pesanan."
+---
+
+import Stepper from "/snippets/paths/en/checkout/stepper-3.mdx";
+import RpcConcept from "/snippets/concepts/en/rpc.mdx";
+import CommitmentConcept from "/snippets/concepts/en/commitment.mdx";
+import ConfigExample from "/snippets/examples/paths/payments/checkout/config.mdx";
+import PayExample from "/snippets/examples/paths/payments/checkout/pay.mdx";
+import VerifyExample from "/snippets/examples/paths/payments/checkout/verify.mdx";
+import OrdersExample from "/snippets/examples/paths/payments/checkout/orders.mdx";
+import RouteExample from "/snippets/examples/paths/payments/checkout/route.mdx";
+import RunExample from "/snippets/examples/paths/payments/checkout/run.mdx";
+
+<Stepper />
+
+Checkout di browser memberi Anda sebuah signature. Server Anda mengambil
+transaksi tersebut dan memeriksa bahwa transaksi itu membayar Anda dengan jumlah USDC yang tepat untuk pesanan ini
+sebelum menandai pesanan sebagai lunas. Langkah ini membangun server tersebut dan menjalankannya
+pada jaringan uji lokal atau devnet.
+
+## 1. Buat proyek
+
+Anda memerlukan Node.js 20.18 atau yang lebih baru. Buat folder proyek, `solana-payments`,
+dengan folder `checkout` di dalamnya. Setiap file dalam tutorial ini disimpan di
+`checkout/`, dan Anda menjalankan setiap perintah dari `solana-payments`. (Tutorial Pasang paywall pada
+endpoint menambahkan folder `paywall-api/` di sebelahnya.)
+
+```bash Terminal
+mkdir -p solana-payments/checkout && cd solana-payments
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token
+npm install --save-dev tsx
+```
+
+`"type": "module"` memungkinkan skrip menggunakan `await` tingkat atas. `tsx` menjalankan
+file TypeScript secara langsung. Contoh-contoh ini diuji dengan `@solana/kit` 8.4 dan
+`@solana-program/token` 0.17.
+
+Server Anda membaca jaringan melalui RPC:
+
+<RpcConcept />
+
+Kode ini membaca pengaturan jaringannya dari variabel lingkungan dan secara default
+menggunakan devnet. Simpan sebagai `checkout/config.ts`:
+
+<ConfigExample />
+
+Simpan kode pembayaran dari langkah sebelumnya sebagai `checkout/pay.ts`:
+
+<PayExample />
+
+## 2. Verifikasi pembayaran
+
+Dengan signature dan pesanan yang diberikan, ambil transaksi dan periksa tiga
+hal: transaksi berhasil, membawa referensi pesanan, dan saldo USDC
+toko bertambah tepat sebesar jumlah pesanan. Saldo hanya dibaca untuk
+mint USDC, sehingga pembayaran dengan token lain tidak dihitung. Simpan sebagai
+`checkout/verify-payment.ts`:
+
+<VerifyExample />
+
+Pemeriksaan ini meminta transaksi pada commitment `confirmed`:
+
+<CommitmentConcept />
+
+## 3. Tambahkan endpoint konfirmasi
+
+Endpoint ini mencari pesanan, sehingga memerlukan tempat untuk menyimpan pesanan. Penyimpanan
+dalam memori ini menggantikan database Anda. Simpan sebagai `checkout/orders.ts`:
+
+<OrdersExample />
+
+Di lingkungan produksi, jadikan `markPaidOnce` sebagai satu transaksi database dengan unique
+constraint pada signature dan pada signature pembayaran setiap pesanan, sehingga dua
+permintaan bersamaan tidak dapat sama-sama berhasil.
+
+Endpoint ini menerima `{ "signature": "…" }` untuk sebuah pesanan, menjalankan
+`verifyPayment`, dan menandai pesanan sebagai lunas. Endpoint menolak signature yang
+sudah digunakan, sehingga satu pembayaran tidak dapat melunasi dua pesanan. Simpan versi Node.js
+sebagai `checkout/server.ts`. Versi ini tidak menggunakan framework, sehingga handler-nya dapat langsung dipindahkan ke
+Express, Fastify, atau Hono. Tab Next.js adalah handler yang sama sebagai route
+App Router: simpan di `app/api/orders/[orderId]/confirm/route.ts` dan arahkan
+impor-nya ke file `config`, `orders`, dan `verify-payment` Anda.
+
+<RouteExample />
+
+<Note>
+  `reference` bersifat opsional di `verifyPayment`, tetapi tetap sertakan. Transaksi bersifat
+  publik, sehingga tanpa referensi, siapa pun yang melihat pembayaran ke toko Anda dapat mengirimkan
+  signature-nya untuk pesanan mereka sendiri dengan jumlah yang sama. Jika checkout Anda tidak dapat
+  melampirkan referensi, periksa juga siapa yang membayar, misalnya bahwa penanda tangan adalah
+  wallet pelanggan.
+</Note>
+
+Output menunjukkan tiga kasus yang harus ditangani endpoint Anda:
+
+- **200** untuk pembayaran terkonfirmasi dengan jumlah yang benar.
+- **402 `already used`** ketika signature yang sama dikirim lagi.
+- **402 `amount mismatch`** ketika pesanan 2 USDC dibayar dengan 1 USDC.
+
+## 4. Panggil dari checkout
+
+Bangun pembayaran pelanggan dengan `payStore`, yang melampirkan referensi
+pesanan yang diwajibkan oleh endpoint ini.
+
+1. Saat pelanggan checkout, buat pesanan di server Anda dengan referensi baru
+   (`(await generateKeyPairSigner()).address`) dan kirim `storeOwner`,
+   `amount`, dan `reference` pesanan tersebut ke browser.
+2. Di browser, panggil `payStore(customer, order)`, di mana `customer` adalah
+   `TransactionSigner` milik wallet (misalnya dari
+   `useWalletAccountTransactionSigner` di
+   [`@solana/react`](/developers/docs/clients/official/javascript)). Fungsi ini menghasilkan signature transaksi setelah pembayaran
+   terkonfirmasi.
+3. Kirim signature tersebut dengan `POST` ke `/api/orders/<order-id>/confirm` dengan body JSON
+   berupa `{ "signature": "…" }`.
+
+Tampilkan halaman konfirmasi hanya jika responsnya `200` dengan
+`"paid": true`. Perlakukan respons lainnya sebagai belum dibayar, dan biarkan pelanggan
+mencoba lagi.
+
+<Warning>
+  Komponen kode QR dari langkah 2 membuat referensinya sendiri di browser, sehingga
+  `verifyPayment` menjawab `reference not found` untuk pembayarannya dan
+  endpoint mengembalikan `402`. Untuk mengonfirmasi pembayaran kode QR, berikan `reference`
+  pesanan dari server Anda kepada `encodeURL` dan `watchReference`, lalu kirim
+  signature yang dikembalikan oleh `watchReference`.
+</Warning>
+
+## 5. Jalankan di mesin Anda
+
+Sekarang Anda memiliki lima file di `checkout/`: `config.ts`, `pay.ts`,
+`verify-payment.ts`, `orders.ts`, dan `server.ts`. Skrip ini memerankan kedua
+sisi: menjalankan server di port 3000, membuat wallet toko beserta akun USDC-nya,
+membuat pesanan `order-1001` senilai 1 USDC, membayarnya sebagai pelanggan dengan
+`payStore`, lalu mengirim signature ke endpoint konfirmasi sebanyak dua kali. Simpan sebagai
+`checkout/run.ts`:
+
+<RunExample />
+
+Skrip membayar sebagai pelanggan dengan file kunci: file yang disebutkan di
+`CUSTOMER_KEYPAIR`, atau default Solana CLI `~/.config/solana/id.json`. Jika
+Anda belum memilikinya, simpan ini sebagai `keygen.ts` di `solana-payments`. Skrip ini
+menulis file kunci baru dengan format yang sama dan menampilkan alamatnya:
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath = join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+File kunci adalah kunci privat. Jangan sertakan dalam version control.
+
+Pelanggan memerlukan SOL untuk biaya dan setidaknya 1 USDC pada mint USDC yang sama dengan yang
+digunakan kode. Pilih jaringan:
+
+<Tabs>
+<Tab title="Local (Surfpool)">
+
+1. Instal [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+   dan mulai jaringan lokal yang menyalin akun dari devnet, sehingga mint
+   USDC devnet yang digunakan kode tersedia secara lokal. Surfpool meng-airdrop SOL ke
+   `~/.config/solana/id.json` saat dimulai (buat file kunci terlebih dahulu):
+
+   ```bash Terminal
+   surfpool start --network devnet
+   ```
+
+2. Di terminal lain, di `solana-payments`, berikan 10 USDC uji kepada pelanggan
+   dengan cheatcode
+   [`surfnet_setTokenAccount`](/developers/docs/tools/surfpool/rpc/cheatcodes)
+   milik Surfpool. Ganti `<customer address>` dengan alamat file kunci Anda:
+
+   ```bash Terminal
+   curl http://127.0.0.1:8899 -s -X POST -H "Content-Type: application/json" -d '
+     {"jsonrpc": "2.0", "id": 1, "method": "surfnet_setTokenAccount",
+      "params": ["<customer address>", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+                 {"amount": 10000000, "state": "initialized"},
+                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"]}'
+   ```
+
+3. Arahkan kode ke Surfpool:
+
+   ```bash Terminal
+   export RPC_URL=http://127.0.0.1:8899
+   export RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+   ```
+
+</Tab>
+<Tab title="Devnet">
+
+Biarkan `RPC_URL` dan `RPC_SUBSCRIPTIONS_URL` tidak diatur. Tempelkan alamat
+pelanggan ke [Solana Faucet](https://faucet.solana.com/) untuk mendapatkan SOL devnet,
+dan ke [faucet Circle](https://faucet.circle.com/) dengan **Solana Devnet**
+dipilih untuk mendapatkan USDC devnet.
+
+</Tab>
+</Tabs>
+
+Kemudian jalankan skrip:
+
+```bash Terminal
+npx tsx checkout/run.ts
+```
+
+Harapkan output seperti yang ditampilkan di bawah skrip, dengan alamat dan
+signature Anda sendiri: `200` dengan `"paid": true` untuk pembayaran, lalu `402` dengan
+`already used` untuk signature yang sama yang dikirim lagi. Setiap eksekusi membuat wallet
+toko baru, sehingga Anda dapat menjalankannya sesering saldo USDC pelanggan memungkinkan.
+
+<Note>
+  Port 3000 sedang digunakan? Atur port lain untuk eksekusi ini, misalnya
+  `PORT=3001 npx tsx checkout/run.ts`.
+</Note>
+
+### Jalankan pengujian sebagai gantinya
+
+Kode di halaman ini beserta pengujiannya ada di repositori dokumentasi pada
+`packages/docs-examples/paths/payments/checkout`. Pengujian ini memulai jaringan
+Surfpool sendiri dan mendanai pelanggan uji, sehingga Anda tidak memerlukan Surfpool CLI, kunci,
+SOL, atau USDC. Pengujian ini juga memeriksa bahwa `verifyPayment` menolak jumlah, mint,
+penerima, atau referensi yang salah:
+
+```bash Terminal
+git clone https://github.com/solana-foundation/solana-com.git
+cd solana-com
+corepack enable
+pnpm install
+pnpm --filter @workspace/docs-examples exec vitest run paths/payments/checkout
+```
+
+<Note>
+  Contoh lengkapnya ada di
+  [`packages/docs-examples/paths/payments/checkout`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/payments/checkout).
+</Note>

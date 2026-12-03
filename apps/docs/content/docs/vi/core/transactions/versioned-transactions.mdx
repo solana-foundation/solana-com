@@ -1,0 +1,321 @@
+---
+title: Giao dịch có phiên bản
+sidebarTitle: "Giao dịch có phiên bản"
+description:
+  Các định dạng giao dịch legacy, v0 và v1 trên Solana, bao gồm Address Lookup Tables (ALTs), phát hiện phiên bản, cấu hình giao dịch v1 và các giới hạn tài nguyên.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **Tóm tắt**
+
+  Solana có ba định dạng giao dịch: legacy, v0 và v1. **v0** bổ sung Address
+  Lookup Tables (ALTs) để tham chiếu tài khoản thông qua chỉ mục 1 byte. **v1**
+  nâng giới hạn kích thước lên 4.096 byte, đưa các giới hạn tài nguyên vào
+  chính message và loại bỏ ALT.
+</Info>
+
+Solana hỗ trợ ba định dạng giao dịch: **legacy**, **v0** và **v1**. Mỗi định
+dạng được mô tả bên dưới theo cùng ba phần: cách sắp xếp các byte khi truyền
+trên mạng, cách tham chiếu tài khoản và nguồn gốc của các giới hạn tài nguyên.
+
+<Warning>
+  **Trạng thái kích hoạt v1**
+
+  [Định dạng v1](https://solana.com/upgrades/larger-transaction-sizes) đã được
+  kích hoạt trên mainnet, devnet và testnet. Việc đọc giao dịch là một thay đổi
+  gây phá vỡ tương thích: các client không chủ động đăng ký (opt in) sẽ bị lỗi
+  khi gặp giao dịch v1. Các ứng dụng hiện có nên xem
+  [chuẩn bị cho v1](#preparing-for-v1).
+</Warning>
+
+## So sánh các định dạng
+
+| Giới hạn                 | legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| Kích thước giao dịch tối đa  | 1.232 byte                | 1.232 byte                | **4.096 byte**                                                                    |
+| Địa chỉ tài khoản     | ~32, bị giới hạn bởi kích thước            | 64, qua bảng tra cứu      | **64, nội tuyến** (96 với [SIMD-0596](https://solana.com/upgrades/v1-account-limit)) |
+| Bảng tra cứu địa chỉ | không hỗ trợ              | có hỗ trợ                  | **không hỗ trợ**                                                                  |
+| Giới hạn tài nguyên       | Các instruction ComputeBudget | Các instruction ComputeBudget | **cấu hình trong message**                                                                 |
+
+Chuyển đến: [Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Định dạng legacy
+
+Đây là định dạng gốc và vẫn là mặc định trong hầu hết các công cụ. Định dạng
+này hoàn toàn không có tiền tố phiên bản: byte đầu tiên của giao dịch là số
+lượng compact-u16 của mảng chữ ký, và byte đầu tiên của message là
+`num_required_signatures`, với bit cao luôn không được đặt.
+
+### Cấu trúc byte của legacy
+
+| Trường              | Kích thước                          | Mô tả                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | Số lượng chữ ký                             |
+| `signatures`       | `num_signatures` x 64 byte   | Chữ ký Ed25519                               |
+| `header`           | 3 byte                       | MessageHeader — byte đầu tiên không đặt bit phiên bản |
+| `num_account_keys` | compact-u16                   | Số lượng khóa tài khoản                           |
+| `account_keys`     | `num_account_keys` x 32 byte | Khóa công khai, tất cả đều nội tuyến                          |
+| `recent_blockhash` | 32 byte                      | Bộ chỉ định thời hạn hiệu lực                               |
+| `num_instructions` | compact-u16                   | Số lượng instruction                           |
+| `instructions`     | thay đổi                      | Mỗi instruction được tuần tự hóa liền kề nhau         |
+
+Mọi mảng có độ dài thay đổi đều có tiền tố độ dài compact-u16: 1 byte cho các
+giá trị 0–127, 2–3 byte cho các giá trị lớn hơn. Để xem cấu trúc của từng
+instruction và ví dụ tính kích thước chi tiết, hãy xem
+[định dạng nhị phân của giao dịch](/developers/docs/core/transactions/transaction-structure#transaction-binary-format).
+
+### Tài khoản trong legacy
+
+Mỗi tài khoản được ghi đầy đủ dưới dạng khóa công khai 32 byte trong
+`account_keys`, và các instruction tham chiếu chúng bằng chỉ mục 1 byte vào mảng
+đó. Không có cách nào để tham chiếu một tài khoản không được ghi rõ trong giao
+dịch, và đó là điều giới hạn một giao dịch legacy ở khoảng 32 tài khoản trước
+khi hết 1.232 byte.
+
+### Giới hạn tài nguyên trong legacy
+
+Giới hạn compute unit, giới hạn kích thước dữ liệu tài khoản được tải, kích
+thước heap và phí ưu tiên đều được yêu cầu bằng cách đưa
+[các instruction của chương trình ComputeBudget](/developers/docs/core/fees/compute-budget) vào giao dịch. Mỗi
+instruction tốn một slot instruction và 150 compute unit. Bạn có thể bỏ qua
+chúng một cách an toàn: runtime sẽ dùng các giá trị mặc định là 200.000 CU cho
+mỗi instruction (tối đa 1,4M), giới hạn kích thước dữ liệu 64 MiB, heap 32 KiB
+và phí ưu tiên bằng 0.
+
+## Định dạng v0
+
+v0 là một message legacy cộng thêm hai thứ: byte tiền tố phiên bản `0x80` và
+mảng `address_table_lookups` được nối thêm sau các instruction. Mọi phần trước
+đó giống hệt legacy từng byte.
+
+### Cấu trúc byte của v0
+
+| Trường                   | Kích thước                          | Mô tả                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | Số lượng chữ ký                            |
+| `signatures`            | `num_signatures` x 64 byte   | Chữ ký Ed25519                              |
+| `0x80`                  | 1 byte                        | Byte tiền tố phiên bản — byte đầu tiên của message |
+| `header`                | 3 byte                       | MessageHeader (giống legacy)                  |
+| `num_account_keys`      | compact-u16                   | Số lượng khóa tài khoản tĩnh                   |
+| `static_account_keys`   | `num_account_keys` x 32 byte | Các khóa xuất hiện trực tiếp trong giao dịch   |
+| `recent_blockhash`      | 32 byte                      | Bộ chỉ định thời hạn hiệu lực                              |
+| `num_instructions`      | compact-u16                   | Số lượng instruction                          |
+| `instructions`          | thay đổi                      | Cùng định dạng với legacy                           |
+| `address_table_lookups` | compact-u16 + thay đổi        | Tham chiếu ALT (xem bên dưới)                      |
+
+Mỗi mục tra cứu bảng địa chỉ chứa:
+
+| Trường              | Kích thước                     | Mô tả                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32 byte                 | Khóa công khai của tài khoản ALT                |
+| `writable_indexes` | compact-u16 + N x 1 byte | Các chỉ mục trong ALT cho tài khoản có thể ghi  |
+| `readonly_indexes` | compact-u16 + N x 1 byte | Các chỉ mục trong ALT cho tài khoản chỉ đọc |
+
+### Bảng tra cứu địa chỉ
+
+ALT là một tài khoản onchain lưu trữ tối đa 256 khóa công khai. Bằng cách tham
+chiếu một ALT, giao dịch có thể đưa thêm tài khoản bằng chỉ mục 1 byte thay vì
+khóa công khai 32 byte, giúp giảm đáng kể chi phí dung lượng cho mỗi tài khoản.
+
+Khi chạy, trước khi quá trình thực thi bắt đầu, validator sẽ phân giải tất cả
+tham chiếu ALT thành các khóa công khai đầy đủ. Các địa chỉ đã phân giải được
+nối vào sau các khóa tài khoản tĩnh để tạo thành danh sách khóa tài khoản hoàn
+chỉnh. Các tài khoản được phân giải từ ALT tuân theo cùng thứ tự như tài khoản
+tĩnh: các tra cứu có thể ghi đứng trước các tra cứu chỉ đọc.
+
+<Note>
+  Bảng tra cứu địa chỉ chỉ ảnh hưởng đến cách các tài khoản được tham chiếu trong
+  giao dịch khi truyền trên mạng. Tại thời điểm thực thi, runtime sẽ phân giải
+  tất cả chỉ mục thành địa chỉ tài khoản đầy đủ. Các tài khoản được phân giải từ
+  ALT chỉ có thể là có thể ghi hoặc chỉ đọc (không phải bên ký); chúng không thể
+  là bên ký.
+</Note>
+
+### Tạo và sử dụng bảng tra cứu địa chỉ
+
+Ví dụ này tạo một bảng tra cứu, thêm một địa chỉ và dùng bảng đó để biên dịch
+và gửi một giao dịch v0.
+
+<VersionedTransactionAlt />
+
+Chỉ các tài khoản không phải bên ký mới có thể được tải từ bảng tra cứu. Bên
+trả phí và mọi bên ký bắt buộc vẫn nằm trong danh sách tài khoản tĩnh của
+message. Ngoài ra, một địa chỉ không thể được tra cứu trong cùng slot mà nó được
+thêm vào, vì vậy ví dụ sẽ chờ slot được xác nhận tiếp theo trước khi biên dịch
+message v0.
+
+### Giới hạn tài nguyên trong v0
+
+Không thay đổi so với legacy: dùng các instruction ComputeBudget, với cùng các
+giá trị mặc định khi bỏ qua chúng.
+
+## Định dạng v1
+
+v1 nâng giới hạn kích thước lên 4.096 byte và tái cấu trúc message xoay quanh
+**cấu hình giao dịch (transaction config)**: các giới hạn tài nguyên được chuyển
+từ các instruction ComputeBudget vào các trường có vị trí cố định trong chính
+message. Nhờ đó mạng có thể xếp hạng giao dịch theo phí ưu tiên chỉ bằng một lần
+đọc tại vị trí cố định thay vì phải quét và giải tuần tự hóa danh sách
+instruction.
+
+### Cấu trúc byte của v1
+
+| Trường                  | Kích thước         | Mô tả                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1 byte       | Byte tiền tố phiên bản — byte đầu tiên của giao dịch                            |
+| `header`               | 3 byte      | MessageHeader (giống legacy)                                                     |
+| `config_mask`          | 4 byte      | Bitmask `u32` LE đánh dấu các giá trị cấu hình có mặt                           |
+| `recent_blockhash`     | 32 byte     | Bộ chỉ định thời hạn hiệu lực                                                                 |
+| `num_instructions`     | 1 byte       | Số lượng có độ rộng cố định, tối đa 64                                                          |
+| `num_addresses`        | 1 byte       | Số lượng có độ rộng cố định, tối đa 64 (96 với SIMD-0596)                                      |
+| `addresses`            | N x 32 byte | Địa chỉ tài khoản, tất cả đều nội tuyến — không có tham chiếu bảng tra cứu                         |
+| `config_values`        | 0–20 byte   | Một giá trị cho mỗi bit mask được đặt, theo thứ tự bit (xem bên dưới)                               |
+| `instruction_headers`  | N x 4 byte  | Cho mỗi instruction: `program_id_index` (u8), `num_accounts` (u8), `data_len` (u16 LE) |
+| `instruction_payloads` | thay đổi     | Cho mỗi instruction: các chỉ mục tài khoản, sau đó là instruction data                            |
+| `signatures`           | N x 64 byte | Ở cuối, không có tiền tố độ dài — số lượng lấy từ header               |
+
+Khi viết bộ giải mã (decoder), cần lưu ý hai khác biệt về cấu trúc so với
+legacy và v0. Các số lượng là trường `u8` có độ rộng cố định thay vì
+compact-u16, và các instruction được tách thành hai nhóm: toàn bộ header có
+kích thước cố định trước, sau đó là toàn bộ payload có độ dài thay đổi, thay vì
+mỗi instruction nằm liền kề nhau.
+
+### Tài khoản trong v1: không có bảng tra cứu địa chỉ
+
+v1 cố ý loại bỏ hỗ trợ ALT. 64 địa chỉ thô là 2.048 byte, và 96 địa chỉ được
+phép sau [SIMD-0596](https://solana.com/upgrades/v1-account-limit) là 3.072 byte, cả hai
+đều nằm gọn trong giới hạn 4.096 byte, nên mọi địa chỉ đều nội tuyến như trong
+legacy. Nếu ứng dụng của bạn phụ thuộc vào bảng tra cứu, việc chuyển sang v1
+nghĩa là phải đưa các địa chỉ đó vào trực tiếp trong giao dịch.
+
+### Giới hạn tài nguyên trong v1: cấu hình giao dịch
+
+Cấu hình là một bitmask `u32` theo sau bởi các giá trị có độ rộng cố định cho
+mỗi trường có bit được đặt:
+
+| Bit | Trường                           | Độ rộng | Ghi chú                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | Phí ưu tiên                    | u64   | **Tổng số lamports** — cả hai bit được đặt cùng nhau |
+| 2      | Giới hạn compute unit              | u32   |                                             |
+| 3      | Giới hạn kích thước dữ liệu tài khoản được tải | u32   |                                             |
+| 4      | Kích thước heap được yêu cầu             | u32   |                                             |
+
+Các bit không xác định sẽ bị từ chối. Vì message đã được ký, các trường cấu hình
+không được nhận diện không thể bị âm thầm bỏ qua.
+
+<Warning>
+  **Phí ưu tiên là tổng số lamports, không phải đơn giá**
+
+  Trong legacy và v0, phí ưu tiên được đặt thông qua `SetComputeUnitPrice` dưới
+  dạng **micro-lamports trên mỗi compute unit**, nhân với giới hạn compute unit.
+  Trong v1, đó là **tổng tuyệt đối tính bằng lamports** — không nhân, không làm
+  tròn. Đừng mang cách tính theo từng CU sang. Công thức tổng phí còn lại không
+  thay đổi: `(signatures × lamports_per_signature) + priority_fee`.
+</Warning>
+
+#### Các instruction ComputeBudget không có tác dụng trong v1
+
+Giao dịch v1 không từ chối các instruction ComputeBudget — nó **bỏ qua** chúng
+về mặt cấu hình. Chúng vẫn được thực thi thành công nhưng không có tác dụng,
+tiêu tốn 150 compute unit và một trong 64 slot instruction mà không ảnh hưởng
+đến ngân sách. Hãy loại bỏ chúng khi xây dựng giao dịch v1, và ngừng quét tìm
+chúng khi đọc giao dịch v1: các giá trị nằm trong cấu hình của message.
+
+#### Các trường cấu hình phải được đặt tường minh
+
+Thay đổi hành vi quan trọng nhất đối với bên gửi: không giống legacy và v0, các
+giao dịch v1 phải đặt tường minh giới hạn compute unit và giới hạn kích thước dữ
+liệu tài khoản được tải, nếu không giao dịch của bạn sẽ thất bại.
+
+| Trường chưa đặt               | legacy / v0                    | v1          | Triệu chứng nếu bỏ qua                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| Giới hạn compute unit        | 200k cho mỗi instruction, tối đa 1,4M | **0 CU**    | Thất bại ngay lập tức, hết ngân sách                                |
+| Kích thước dữ liệu tài khoản được tải | 64 MiB                         | **0 byte** | `MaxLoadedAccountsDataSizeExceeded` ngay ở tài khoản đầu tiên được tải |
+| Phí ưu tiên              | 0                              | 0           | —                                                               |
+| Kích thước heap                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+Cách tiếp cận được khuyến nghị là mô phỏng một lần với cả hai giới hạn ở mức
+tối đa, sau đó ghi các giá trị `unitsConsumed` và `loadedAccountsDataSize` trả
+về vào cấu hình, làm tròn kích thước dữ liệu lên trang 32 KiB kế tiếp để có dư
+địa (mô hình chi phí block tính phí theo trang 32 KiB, nên phần dư địa nằm dưới
+ranh giới trang kế tiếp là miễn phí).
+
+### Xây dựng giao dịch v1
+
+Message v1 được lắp ráp qua cùng một quy trình như message legacy hoặc v0. Điểm
+khác biệt là `setTransactionMessageConfig`: các giới hạn tài nguyên là thuộc
+tính của message, nên danh sách instruction chỉ chứa các instruction của chương
+trình.
+
+<V1TransactionsBuild />
+
+Kit cũng cung cấp một hàm setter cho từng trường cấu hình —
+`setTransactionMessagePriorityFeeLamports`,
+`setTransactionMessageComputeUnitLimit`,
+`setTransactionMessageLoadedAccountsDataSizeLimit` và
+`setTransactionMessageHeapSize` — để đặt từng giá trị một.
+
+### Xác định giới hạn bằng mô phỏng
+
+Thay vì đoán hai giới hạn bắt buộc, hãy đo chúng. Mô phỏng chạy với cả hai giới
+hạn được nâng lên mức tối đa của runtime, nên nó không thể thất bại vì thiếu
+tài nguyên đang được đo. Con số trả về là chi phí chính xác của một lần chạy mô
+phỏng, vì vậy hãy cộng thêm biên an toàn trước khi dựa vào nó.
+
+<V1TransactionsEstimate />
+
+## Chuẩn bị cho v1
+
+v1 thay đổi việc **đọc** giao dịch, không chỉ việc gửi. Bất kỳ client nào gọi
+`getTransaction` hoặc `getBlock` mà không đăng ký (opt in) sẽ bị lỗi với các
+giao dịch v1:
+
+- Truyền `maxSupportedTransactionVersion: 1` — **số nguyên** JSON `1`, không phải
+  chuỗi `"1"` — vào [`getTransaction`](/developers/docs/rpc/http/gettransaction) và
+  [`getBlock`](/developers/docs/rpc/http/getblock). Truyền `0` sẽ thất bại với giao dịch v1 giống hệt như bỏ
+  qua tham số, vì vậy mã nguồn được cập nhật trong đợt triển khai v0 vẫn cần đổi
+  giá trị này.
+- `getTransaction` thất bại với giao dịch v1 và trả về lỗi `-32015`, và chỉ một
+  giao dịch v1 cũng làm **toàn bộ** phản hồi `getBlock` thất bại với cùng lỗi —
+  không có kết quả một phần.
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe) phát ra `block: null` và
+  ngừng tiến lên, vì vậy bên tiêu thụ coi giá trị đó là block rỗng sẽ âm thầm bị
+  tụt lại phía sau kể từ slot v1 đầu tiên trở đi.
+- `getSignaturesForAddress` không bao giờ kiểm tra nội dung giao dịch, nên chữ ký
+  v1 vẫn được liệt kê bình thường.
+- Các phản hồi đã đăng ký (opt in) bao gồm một đối tượng `transactionConfig` trong
+  message của giao dịch v1 (hoàn toàn không có với legacy và v0). Các pipeline
+  suy ra phí ưu tiên hoặc giới hạn compute bằng cách quét các instruction
+  ComputeBudget sẽ âm thầm báo cáo **bằng không** cho mọi giao dịch v1.
+- Hãy dùng `encoding: 'base64'` khi bạn giải mã giao dịch ở phía client, và cho
+  `sendTransaction`/`simulateTransaction` với các giao dịch lớn hơn 1.232 byte —
+  mã hóa base58 vẫn bị giới hạn ở kích thước cũ.
+- Hỗ trợ từ thư viện client yêu cầu các phiên bản mới: `@solana/kit` 8.0+, các
+  Rust crate thuộc thế hệ Agave 4.2.x, hoặc web3.js v3. web3.js v1 đọc được v1 từ
+  1.99.0 trở đi, nhưng không thể xây dựng hay gửi giao dịch v1.
+
+### Đọc giao dịch v1
+
+Việc đăng ký (opt in) yêu cầu số nguyên JSON `1`. Giải mã các byte trả về sẽ cho
+bạn phiên bản và cấu hình, nơi chứa các giới hạn tài nguyên — quét danh sách
+instruction để tìm các instruction ComputeBudget sẽ không thấy gì.
+
+<V1TransactionsRead />
+
+Để xem hướng dẫn di chuyển đầy đủ — bao gồm hỗ trợ thư viện client, phát hiện
+phiên bản khi streaming (Geyser/gRPC) và hành vi mô phỏng — hãy xem
+[trang nâng cấp Transaction Format v1](https://solana.com/upgrades/larger-transaction-sizes).
+Các ví dụ có thể chạy được bằng TypeScript, Rust, Python và Go nằm trong
+[solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1).

@@ -1,0 +1,112 @@
+---
+title: Durable Nonces
+sidebarTitle: "Durable nonces"
+description:
+  Cara kerja durable nonce di Solana untuk penandatanganan offline dan pengiriman transaksi yang tertunda, termasuk siklus hidup nonce, deteksi, validasi, dan perilaku saat gagal.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **Ringkasan**
+
+  Transaksi durable nonce menggantikan blockhash terbaru dengan nilai nonce
+  yang tersimpan, sehingga menghilangkan jendela kedaluwarsa 150 slot pada
+  sebuah transaksi. Hal ini memungkinkan penandatanganan offline dan pengiriman
+  yang tertunda.
+</Info>
+
+<Warning>
+  Durable nonce mungkin akan dihentikan penggunaannya pada rilis mendatang. Lihat [diskusi
+  SIMD](https://github.com/solana-foundation/solana-improvement-documents/discussions/415)
+  untuk detailnya.
+</Warning>
+
+## Durable nonces
+
+Transaksi durable nonce menggantikan blockhash terbaru dengan nilai nonce
+yang tersimpan, sehingga menghilangkan jendela kedaluwarsa 150 slot. Hal ini
+memungkinkan penandatanganan offline dan pengiriman yang tertunda.
+
+### Cara kerja transaksi nonce
+
+Akun nonce adalah akun milik System Program yang menyimpan nilai
+`State::Initialized` yang berisi tiga bidang: pubkey **authority**
+(pihak yang dapat memajukan nonce), nilai **durable nonce** (hash yang
+diturunkan dari blockhash terbaru), dan **lamports per signature** (tarif biaya
+saat nonce terakhir dimajukan).
+
+Untuk menggunakan durable nonce:
+
+1. Buat dan inisialisasi akun nonce menggunakan `CreateAccount` +
+   `InitializeNonceAccount`
+2. Susun transaksi dengan `AdvanceNonceAccount` sebagai **instruksi
+   pertama** dan nilai nonce sebagai `recent_blockhash`
+3. Tandatangani transaksi (dapat dilakukan secara offline, karena nonce tidak kedaluwarsa)
+4. Kirim saat sudah siap
+
+### Membuat dan menggunakan akun nonce
+
+Contoh ini membuat akun nonce, membaca nonce yang tersimpan, lalu menggunakan
+nonce tersebut untuk mengirim transfer SOL. Contoh ini menggunakan validator
+lokal sehingga payer dapat didanai secara otomatis.
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce` menetapkan nonce yang
+tersimpan sebagai masa berlaku transaksi dan menambahkan instruksi
+`AdvanceNonceAccount` yang diperlukan di bagian awal. Tambahkan instruksi lain
+dari transaksi setelah menerapkan masa berlaku durable nonce agar instruksi
+advance tetap menjadi yang pertama.
+
+Setelah transaksi ini diproses, akun nonce berisi nilai baru. Ambil ulang akun
+tersebut sebelum menyusun transaksi lain; transaksi yang ditandatangani dengan
+nonce sebelumnya tidak dapat dikirim lagi.
+
+### Deteksi nonce
+
+Runtime mendeteksi transaksi nonce dengan memeriksa apakah instruksi pertama
+(indeks
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0) adalah panggilan ke System Program dengan instruksi `AdvanceNonceAccount`.
+Akun nonce harus menjadi akun pertama dari instruksi tersebut dan harus dapat
+ditulis (writable). Lihat
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121).
+
+### Alur validasi nonce
+
+Ketika `recent_blockhash` sebuah transaksi tidak ditemukan di `BlockhashQueue`,
+validator memeriksa apakah transaksi tersebut merupakan transaksi nonce yang valid melalui
+[`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180):
+
+1. `durable_nonce` yang tersimpan pada nonce harus berbeda dari durable nonce
+   berikutnya (yang diturunkan dari blockhash saat ini). Hal ini memastikan nonce
+   belum digunakan dalam blok ini
+2. Akun nonce harus berhasil dimuat dan harus dapat diurai sebagai `State::Initialized`
+3. `durable_nonce` yang tersimpan harus cocok dengan `recent_blockhash` milik transaksi
+
+Pemeriksaan tanda tangan authority nonce dilakukan kemudian
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)).
+
+Jika semua pemeriksaan lolos, nonce dimajukan ke nilai durable nonce berikutnya
+sebelum eksekusi dimulai. Jika eksekusi gagal, nonce yang telah dimajukan dan
+fee payer yang sudah dipotong biayanya tetap di-commit (mencegah pemutaran
+ulang sambil tetap menagih biaya).
+
+### Perilaku kegagalan nonce
+
+Jika transaksi nonce **gagal validasi** (nonce sudah digunakan, authority tidak
+menandatangani, akun tidak ditemukan), seluruh transaksi akan dibuang. Tidak ada
+biaya yang ditagih dan tidak ada perubahan state.
+
+Jika transaksi nonce **lolos validasi tetapi eksekusinya gagal** (sebuah
+instruksi mengembalikan error), nonce tetap dimajukan dan biaya tetap ditagih.
+Hal ini mencegah transaksi diputar ulang sekaligus memastikan validator
+mendapatkan kompensasi.

@@ -1,0 +1,254 @@
+---
+title: الاختبار المعتمد على الوقت
+description: اختبر المنطق المعتمد على الوقت عبر التحكم في الساعة باستخدام litesvm-go
+---
+
+يوضح كيفية استخدام `WarpToSlot` و`SetClock` لاختبار منطق البرنامج
+المعتمد على الوقت.
+
+## التحكم الأساسي في الساعة
+
+```go
+package mytest
+
+import (
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+)
+
+func TestClockWarp(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    // Read the initial clock.
+    initial, err := svm.Clock()
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("initial state:")
+    t.Logf("  slot:           %d", initial.Slot)
+    t.Logf("  epoch:          %d", initial.Epoch)
+    t.Logf("  unix timestamp: %d", initial.UnixTimestamp)
+
+    // Warp to slot 1_000.
+    if err := svm.WarpToSlot(1_000); err != nil {
+        t.Fatal(err)
+    }
+
+    after, err := svm.Clock()
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("after warpToSlot(1000):")
+    t.Logf("  slot:  %d", after.Slot)
+    t.Logf("  epoch: %d", after.Epoch)
+
+    // Warp further.
+    if err := svm.WarpToSlot(100_000); err != nil {
+        t.Fatal(err)
+    }
+
+    after2, err := svm.Clock()
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("after warpToSlot(100000):")
+    t.Logf("  slot:  %d", after2.Slot)
+    t.Logf("  epoch: %d", after2.Epoch)
+}
+```
+
+## اختبار المنطق المقيَّد بقفل زمني
+
+```go
+package mytest
+
+import (
+    "encoding/binary"
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+    solana "github.com/gagliardetto/solana-go"
+)
+
+func TestTimeLockedVault(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    // Setters are infallible in practice; discarding the return keeps the
+    // example readable.
+    _ = svm.SetSigverify(false)
+    _ = svm.SetBlockhashCheck(false)
+    _ = svm.SetSysvars()
+
+    // Fund a payer.
+    priv, err := solana.NewRandomPrivateKey()
+    if err != nil {
+        t.Fatal(err)
+    }
+    payer := priv.PublicKey()
+    if err := svm.Airdrop(payer, 10_000_000_000); err != nil {
+        t.Fatal(err)
+    }
+
+    // Set up a time-locked vault account.
+    // Layout: [u8 discriminator, u64 unlock_slot, u64 amount]
+    const unlockSlot = uint64(10_000)
+    const lockedAmount = uint64(5_000_000_000)
+
+    vaultData := make([]byte, 1+8+8)
+    vaultData[0] = 0x01
+    binary.LittleEndian.PutUint64(vaultData[1:9], unlockSlot)
+    binary.LittleEndian.PutUint64(vaultData[9:17], lockedAmount)
+
+    programID := solana.NewWallet().PublicKey()
+    vaultAddr := solana.NewWallet().PublicKey()
+    minBalance, err := svm.MinimumBalanceForRentExemption(len(vaultData))
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    acct, err := litesvm.NewAccount(minBalance+lockedAmount, vaultData, programID, false, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    if err := svm.SetAccount(vaultAddr, acct); err != nil {
+        t.Fatal(err)
+    }
+
+    t.Logf("vault created: unlock slot=%d, locked=%.3f SOL",
+        unlockSlot, float64(lockedAmount)/1e9)
+
+    // --- Test 1: Before unlock ---
+    cBefore, err := svm.Clock()
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("current slot: %d", cBefore.Slot)
+    // In a real test you would build a withdraw instruction here and assert
+    // it fails because the current slot < unlock_slot.
+    t.Log("withdrawal attempt: EXPECTED TO FAIL (too early)")
+
+    // --- Test 2: After unlock ---
+    if err := svm.WarpToSlot(unlockSlot + 100); err != nil {
+        t.Fatal(err)
+    }
+
+    cAfter, err := svm.Clock()
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("current slot: %d", cAfter.Slot)
+    // Build and submit the withdraw instruction; assert it succeeds.
+    t.Log("withdrawal attempt: EXPECTED TO SUCCEED (after unlock)")
+
+    // Verify vault state.
+    updated := svm.GetAccount(vaultAddr)
+    if updated == nil {
+        t.Fatal("vault missing")
+    }
+    t.Logf("vault balance: %d lamports", updated.Lamports)
+
+    _ = payer // payer would be referenced when building the withdraw ix
+}
+```
+
+## قراءة جدول epoch
+
+```go
+func TestReadEpochSchedule(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    es, err := svm.EpochSchedule()
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("slots per epoch:    %d", es.SlotsPerEpoch)
+    t.Logf("first normal epoch: %d", es.FirstNormalEpoch)
+    t.Logf("first normal slot:  %d", es.FirstNormalSlot)
+}
+```
+
+<Warning>
+  يقدّم `WarpToSlot` حقل `Slot` في الساعة لكنه **لا** يحدّث `Epoch` أو `UnixTimestamp`
+  تلقائيًا. استخدم `SetClock` للتحكم الكامل في حقول الساعة.
+</Warning>
+
+## التحكم اليدوي في الساعة
+
+عندما يقرأ برنامجك `Epoch` أو `UnixTimestamp` من sysvar الخاص بـ Clock، عيّن
+هذه الحقول مباشرةً باستخدام `SetClock`:
+
+```go
+func TestSetClock(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    c, err := svm.Clock()
+    if err != nil {
+        t.Fatal(err)
+    }
+    c.Slot = 50_000
+    c.Epoch = 5
+    c.UnixTimestamp = 1_700_000_000
+    if err := svm.SetClock(c); err != nil {
+        t.Fatal(err)
+    }
+
+    after, err := svm.Clock()
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("slot:  %d", after.Slot)           // 50000
+    t.Logf("epoch: %d", after.Epoch)          // 5
+    t.Logf("unix:  %d", after.UnixTimestamp)  // 1700000000
+}
+```
+
+يحاكي هذا نمط `set_sysvar(&clock)` في Rust. استخدم `WarpToSlot` لتقديم
+slot بشكل بسيط، و`SetClock` عندما تحتاج إلى التحكم في epoch أو الطابع الزمني.
+
+## حالات الاستخدام
+
+التحكم في الوقت مفيد لاختبار:
+
+| السيناريو                | الأسلوب                             |
+| ----------------------- | ------------------------------------ |
+| استحقاق الرموز تدريجيًا (Token vesting)           | القفز زمنيًا إلى ما بعد cliff الاستحقاق / المراحل |
+| انتهاء المزادات         | القفز زمنيًا إلى ما بعد slot انتهاء المزاد           |
+| مكافآت الستيكينغ         | استخدم `SetClock` لتعيين epoch          |
+| السحوبات المقفلة زمنيًا | القفز زمنيًا إلى ما بعد slot فك القفل                |
+| تحديد معدل الطلبات           | القفز زمنيًا بين الفترات المسموح بها       |
+| الطلبات المنتهية الصلاحية         | القفز زمنيًا إلى ما بعد انتهاء صلاحية الطلب           |
+
+<Info>
+  يغيّر `WarpToSlot` الـ slot فقط. قد لا يتحدّث الطابع الزمني بنظام Unix
+  بشكل متناسب - استخدم `SetClock` إذا كان برنامجك يقرأ `UnixTimestamp`.
+</Info>
+
+## النقاط الرئيسية
+
+1. **متغيرات sysvars الافتراضية مفعّلة** - تُرجع `litesvm.New()` مؤشرًا مع sysvars
+   مُهيّأة؛ استدعِ `SetSysvars()` لإعادة الضبط إلى الإعدادات الافتراضية إذا قمت
+   بتعديلها.
+2. **القفز إلى الأمام** - يقدّم `WarpToSlot(slot)` حقل slot فقط.
+3. **تحكم كامل** - يتيح لك `SetClock(Clock{...})` تعيين `Epoch`،
+   و`UnixTimestamp`، والحقول الأخرى.
+4. **القراءة** - تقرأ `svm.Clock()` القيم الحالية.
+5. **نمط الاختبار** - اختبر قبل الحد الزمني وبعده؛ توقّع الفشل في أحد
+   الجانبين والنجاح في الآخر.

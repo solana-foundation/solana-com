@@ -1,0 +1,54 @@
+---
+title: "取引コードを読む"
+sidebarTitle: "コードを読む"
+description: "Pyth フィードから取引の価格を算出し、DvP プログラムに記録し、1 つのトランザクションで両レッグを決済するコードを読み、その出力を順に確認します。"
+---
+
+import Stepper from "/snippets/paths/en/settle-trade/stepper-2.mdx";
+import Price from "/snippets/examples/paths/defi/settle-trade/price.mdx";
+import Trade from "/snippets/examples/paths/defi/settle-trade/trade.mdx";
+import Program from "/snippets/concepts/en/program.mdx";
+import Cpi from "/snippets/concepts/en/cpi.mdx";
+
+<Stepper />
+
+これは前のステップの取引の裏側にあるコードで、2 つのファイルで構成されています。`price.ts` は価格を読み取り、株式を USDC に換算します。`trade.ts` は取引を記録し、入金し、決済します。各ブロックの下にある **実行** を押すと、ローカルテストネットワーク（Surfpool）上でその出力を順に確認できます。ブラウザーからは何も送信されず、インストールも不要です。
+
+## 1. 取引の価格を算出する
+
+<Price />
+
+Pyth 価格フィードアカウントには、1 つのフィードに対する Pyth の最新価格が保存されており、誰でも通常のアカウント参照で読み取れます。コードは USDC/USD フィードアカウント
+<span className="sol-address" data-address="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX"><Tooltip headline="Pyth USDC/USD price feed account" tip="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX" cta="View on Solana Explorer" href="https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX">`Dpw1…eFbX`</Tooltip><span className="nojs-only">（[Pyth USDC/USD 価格フィードアカウント](https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX)）</span></span>
+を読み取り、価格を使用する前に次の点を確認します。
+
+1. **オーナー。** アカウントは Pyth のレシーバープログラム（`rec5EKMG…LtFJ`）に属している必要があります。価格のように見えるバイト列を持つアカウントは誰でも作成できますが、自身が所有するアカウントに書き込めるのはそのプログラムだけです。
+2. **レイアウトとフィード。** 先頭の 8 バイトで `PriceUpdateV2` アカウントであることを識別し、その中のフィード ID は USDC/USD である必要があります。
+3. **検証。** 更新は完全に検証済みである必要があります（40 バイト目が `1`）。
+4. **経過時間。** `publishTime` は `MAX_PRICE_AGE_SECONDS` 以内（デフォルトは 120 秒）でなければなりません。Pyth はメインネットでこのフィードを 55 秒ごと、または価格が 0.5% 変動したときにそれより早く更新します（[スポンサー付きフィード](https://docs.pyth.network/price-feeds/core/push-feeds/solana)）。
+5. **信頼区間。** Pyth は各価格とともに信頼区間を公開します。コードは、区間が価格の 0.5% より広い価格を拒否します。
+
+続いて `priceTrade` が、その価格でドル額を USDC に換算し、次の最小単位に切り上げます。Pyth の値は指数付きの整数で、`price` が `99987452`、指数が `-8` の場合は 0.99987452 です。
+
+フィードアドレスとレシーバープログラムのアドレスは、メインネットと devnet で同じです（Pyth の[コントラクトアドレス](https://docs.pyth.network/price-feeds/core/contract-addresses/solana)を参照）。
+
+## 2. 記録、入金、決済
+
+<Trade />
+
+`trade.ts` は、DvP プログラムの IDL から生成されたクライアント（`./dvp`）を使用します。
+
+- **`createTrade`** は、エージェント、両当事者、2 つのミント、ランダムなノンスから取引レコードのアドレスを導出し、両方の金額と 1 日後の有効期限を指定して `CreateDvp` を送信します。エージェントがレコードと両エスクローのデポジットを支払い、決済時に返還を受けます。その後 `verifyTrade` がレコードを読み戻します。
+- **`verifyTrade`** は、レコードが DvP プログラムに所有されていること、ちょうど 458 バイトであること、条件から導出されるアドレスにあること、合意された当事者、ミント、金額、支払先アドレスを保持していることを確認します。レコードの作成は誰でも行えるため、各当事者は処理を進める前にそれを確認します（[条件を検証する](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms)を参照）。`settle` はエージェントが署名する前に同じ確認を実行します。
+- **`approveEscrow`** は、発行者のフリーズ権限で LSF エスクローのフリーズを解除します。これがないと、売り手によるフリーズ状態のアカウントへの転送は失敗します。
+- **`fundAssetLeg`** と **`fundCashLeg`** は、エスクローへの単純な `TransferChecked` 転送です。LSF は Token-2022 トークン、USDC は SPL Token のトークンで、1 つの取引で両者を混在させることができます。
+- **`settle`** は、決済の支払先となる 4 つの token account が存在しなければ作成し、エージェントが署名した `SettleDvp` を送信します。プログラムは両エスクローを確認し、4 LSF を買い手に、USDC を売り手に移動し、余剰分を返却して、レコードと両エスクローをクローズします。
+- **`settleUnfunded`** は `skipPreflight` を付けて同じ決済を送信するため、失敗した試行もオンチェーンに記録され、コードがそのエラーを読み取れます。
+
+<Program />
+
+<Cpi />
+
+DvP プログラムは、1 回の決済トランザクション内で、LSF レッグには Token-2022 プログラムを、USDC レッグには Token Program を呼び出してトークンを移動します。
+
+このコードを自分で実行して取引を変更するには、次のステップに進んでください。

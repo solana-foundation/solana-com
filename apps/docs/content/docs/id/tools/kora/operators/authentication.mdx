@@ -1,0 +1,270 @@
+---
+title: Autentikasi
+description: Panduan referensi operator untuk autentikasi
+anchorAliases:
+  typescript-examples: client-implementation
+---
+
+Kora mendukung dua metode autentikasi opsional untuk mengamankan endpoint RPC
+Anda: autentikasi API Key dan HMAC. Panduan ini mencakup pengaturan,
+implementasi, dan praktik terbaik keamanan.
+
+Autentikasi bersifat opsional, tetapi **sangat direkomendasikan** untuk
+deployment produksi. Tanpa autentikasi, siapa pun yang menemukan endpoint Kora Anda dapat
+mengirimkan transaksi dan menghabiskan saldo SOL Anda.
+
+| Metode      | Tingkat Keamanan | Kasus Penggunaan                                  | Kompleksitas |
+| ----------- | -------------- | ----------------------------------------- | ---------- |
+| **Tidak Ada**    | ⚠️ Tidak Ada        | Pengembangan, pengujian, harga dengan margin tinggi | Tidak Ada       |
+| **API Key** | Dasar          | Aplikasi internal, klien tepercaya            | Rendah        |
+| **HMAC**    | Tinggi           | API publik, jaringan tidak tepercaya           | Sedang     |
+| **Keduanya**    | Maksimum        | Lingkungan dengan keamanan tinggi                | Sedang     |
+
+Autentikasi Kora dikonfigurasi di file `kora.toml` pada bagian `[kora.auth]`.
+
+Dalam dokumen ini:
+
+- [Autentikasi API Key](#api-key-authentication)
+- [Autentikasi HMAC](#hmac-authentication)
+- [Autentikasi Gabungan](#combined-authentication)
+- [Praktik Terbaik Keamanan](#security-best-practices)
+- [Endpoint yang Dikecualikan](#exempt-endpoints)
+- [Pemecahan Masalah](#troubleshooting)
+
+## Autentikasi API Key
+
+Autentikasi sederhana dengan secret bersama menggunakan header HTTP. Anda dapat membuat
+API key baru menggunakan perintah `openssl` (atau perintah serupa) di terminal Anda:
+
+```bash
+openssl rand -hex 32
+```
+
+### Konfigurasi Server
+
+- Tambahkan `KORA_API_KEY` ke file .env (variabel lingkungan) Anda (diprioritaskan), atau
+- Tambahkan `api_key` ke `kora.toml` Anda:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"  # Use a strong, unique key
+```
+
+Key ini akan diwajibkan secara global untuk semua permintaan ke endpoint RPC Kora.
+
+### Implementasi Klien
+
+Sertakan API key pada header `x-api-key` di setiap permintaan:
+
+**Contoh cURL:**
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: kora_live_sk_1234567890abcdef" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+Contoh JavaScript di halaman ini adalah modul ES yang menggunakan `await`
+tingkat atas. Simpan sebagai file `.mjs`, atau atur `"type": "module"` di
+`package.json` Anda.
+
+**Contoh JavaScript menggunakan Kora SDK:**
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  apiKey: process.env.KORA_API_KEY
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**Contoh JavaScript menggunakan fetch:**
+
+```javascript
+async function callKora(method, params = []) {
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.KORA_API_KEY //'kora_live_sk_1234567890abcdef'
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method,
+      params,
+      id: 1
+    })
+  });
+
+  return response.json();
+}
+
+const config = await callKora("getConfig");
+console.log(config);
+```
+
+## Autentikasi HMAC
+
+Alih-alih mengirim API key di setiap permintaan, HMAC membuat tanda tangan
+kriptografis unik yang membuktikan Anda mengetahui sebuah secret tanpa mengungkapkannya. Setiap
+tanda tangan menyertakan stempel waktu dan kedaluwarsa setelah 5 menit, sehingga permintaan
+yang disadap tidak dapat diputar ulang. Penyerang tidak dapat membuat permintaan baru karena
+mereka tidak memiliki secret key Anda.
+
+### Konfigurasi Server
+
+- Tambahkan `KORA_HMAC_SECRET` ke file .env (variabel lingkungan) Anda (diprioritaskan), atau
+- Tambahkan `hmac_secret` global ke `kora.toml` Anda (minimal 32 karakter--Anda dapat
+  membuatnya dengan `openssl rand -hex 32` atau perintah serupa):
+
+```toml
+[kora.auth]
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+### Cara Kerja HMAC
+
+1. Klien membuat pesan dengan menggabungkan: `{timestamp}{request_body}`
+2. Klien menandatangani pesan menggunakan HMAC-SHA256 dengan secret bersama
+3. Klien mengirim permintaan dengan header stempel waktu dan tanda tangan
+4. Server memvalidasi tanda tangan dan stempel waktu (harus dalam rentang 5 menit)
+
+### Implementasi Klien
+
+Untuk menggunakan HMAC di sisi klien, Anda dapat menggunakan Kora SDK atau library `crypto` di
+JavaScript:
+
+1. Buat stempel waktu
+2. Buat isi permintaan
+3. Buat pesan dengan menggabungkan stempel waktu dan isi permintaan (misalnya,
+   `message = timestamp + body`)
+4. Buat tanda tangan dengan menandatangani pesan menggunakan secret HMAC (dengan
+   metode `crypto.createHmac`)
+5. Kirim permintaan dengan header stempel waktu (`x-timestamp`) dan tanda tangan
+   (`x-hmac-signature`)
+
+**Contoh JavaScript menggunakan Kora SDK:**
+
+Kora SDK mengabstraksikan proses autentikasi HMAC, sehingga Anda cukup
+memanggil metode yang diinginkan dan SDK akan menangani autentikasi
+untuk Anda.
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  hmacSecret: process.env.KORA_HMAC_SECRET
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**Contoh JavaScript menggunakan library `crypto`:**
+
+```javascript
+import crypto from "node:crypto";
+
+async function callKoraHMAC(method, params = []) {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    method,
+    params,
+    id: 1
+  });
+
+  // Create HMAC signature
+  const message = timestamp + body;
+  const signature = crypto
+    .createHmac("sha256", process.env.KORA_HMAC_SECRET) // kora_hmac_your-strong-hmac-secret-key
+    .update(message)
+    .digest("hex");
+
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-timestamp": timestamp,
+      "x-hmac-signature": signature
+    },
+    body: body
+  });
+
+  return response.json();
+}
+
+const config = await callKoraHMAC("getConfig");
+console.log(config);
+```
+
+## Autentikasi Gabungan
+
+Anda dapat mengaktifkan kedua metode autentikasi secara bersamaan untuk keamanan maksimum:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+Jika keduanya dikonfigurasi, klien harus mengirim header `x-api-key`, `x-timestamp`, dan
+`x-hmac-signature`.
+
+## Praktik Terbaik Keamanan
+
+- **Gunakan key yang kuat dan acak**: Minimal 32 karakter dengan entropi tinggi
+- **Rotasi secara berkala**: Ganti key secara periodik (bulanan/kuartalan)
+- **Penyimpanan aman**: Gunakan variabel lingkungan atau manajemen secret (Railway
+  secrets, AWS Secrets Manager, dll.)
+- **Jangan di-hardcode**: Jauhkan key dari kode sumber dan log
+- **Gunakan HTTPS**: Selalu gunakan TLS di produksi untuk melindungi key saat transmisi
+- **Pantau akses**: Waspadai pola autentikasi yang tidak biasa atau kegagalan
+  berulang
+
+## Endpoint yang Dikecualikan
+
+Health check dikecualikan dari autentikasi. Kora menyediakan `liveness` sebagai
+metode JSON-RPC, dan juga menyajikannya sebagai path HTTP `GET /liveness` biasa yang
+dikonversi server menjadi panggilan JSON-RPC `liveness`. Pemeriksaan API key dan HMAC
+melewati setiap permintaan yang metode JSON-RPC-nya adalah `liveness`, sehingga kedua bentuk dapat berfungsi
+tanpa header autentikasi:
+
+```bash
+# Both work even with authentication enabled
+curl http://localhost:8080/liveness
+
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"liveness"}'
+```
+
+Pemeriksaan yang berhasil mengembalikan HTTP 200. Metode `liveness` harus tetap diaktifkan di
+[`[kora.enabled_methods]`](/developers/docs/tools/kora/operators/configuration)
+(diaktifkan secara default). Jika Anda menonaktifkannya, kedua bentuk akan ditolak. Pembatasan
+rate tetap berlaku untuk health check.
+
+## Pemecahan Masalah
+
+Respons 401 memiliki isi kosong, sehingga `response.json()` dan Kora SDK gagal
+dengan `SyntaxError: Unexpected end of JSON input`. Periksa `response.status` sebelum
+mem-parsing saat Anda memanggil Kora dengan `fetch`.
+
+**401 Unauthorized dengan API Key:**
+
+- Pastikan API key benar dan sesuai dengan konfigurasi server
+- Periksa apakah header `x-api-key` dikirim
+- Pastikan tidak ada spasi tambahan pada key
+
+**401 Unauthorized dengan HMAC:**
+
+- Pastikan stempel waktu masih berlaku (dalam 5 menit)
+- Periksa apakah pembuatan pesan sesuai: `{timestamp}{body}`
+- Pastikan secret HMAC sesuai dengan konfigurasi server
+- Pastikan tanda tangan berupa hex huruf kecil

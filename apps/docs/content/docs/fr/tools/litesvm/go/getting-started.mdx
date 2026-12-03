@@ -1,0 +1,309 @@
+---
+title: Premiers pas
+description:
+  Utilisez LiteSVM depuis Go avec litesvm-go pour des tests Solana rapides, exécutés in-process
+---
+
+Les suites de tests Solana qui lancent `solana-test-validator` prennent plusieurs secondes par test -
+vous attendez le démarrage du processus, les connexions RPC et les allers-retours réseau.
+LiteSVM exécute les mêmes tests en quelques millisecondes. Aucun processus externe, aucun réseau,
+tout se passe en mémoire dans votre exécuteur de tests.
+
+`litesvm-go` est le binding Go officiel. Les types de base (`PublicKey`, `Hash`,
+`Signature`) proviennent directement de
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go), de sorte que les valeurs
+circulent naturellement entre `litesvm-go` et le reste de l'écosystème Solana en Go.
+
+<Info>
+  **Prérequis :** Go 1.25.7+. `litesvm-go` v0.3.0 et les versions ultérieures sont en pur Go, sans
+  cgo : il n'y a donc ni chaîne d'outils Rust, ni archives vendorisées, ni build tags,
+  et la compilation croisée fonctionne avec de simples `GOOS` / `GOARCH`.
+</Info>
+
+Un nouveau handle `LiteSVM` expose les airdrops, les transactions (legacy + v0),
+la simulation, la lecture/écriture de comptes, les sysvars, le budget de calcul, les feature gates, le voyage
+dans le temps, les programmes personnalisés et l'historique des transactions. Le moteur est la SVM de
+[mithril](https://github.com/Overclock-Validator/mithril), exécutée en pur Go
+au sein de votre processus de test.
+
+## Démarrage rapide
+
+<Steps titleSize="h3">
+
+<Step title="Installer le module">
+`go get` résout les dépendances dans un module Go ; initialisez-en donc un d'abord si vous
+n'avez pas encore de `go.mod` :
+
+```bash
+go mod init mytest
+```
+
+Ajoutez ensuite le module :
+
+```bash
+go get github.com/LiteSVM/litesvm-go
+```
+
+Récupérez également `solana-go` pour la création de keypair, d'instructions et de transactions :
+
+```bash
+go get github.com/gagliardetto/solana-go
+```
+
+<Warning>
+  `go get github.com/LiteSVM/litesvm-go` installe le dernier tag. La v0.3.0 est une
+  réécriture en pur Go dont l'API diffère des bindings cgo v0.1 / v0.2 :
+  les comptes sont de simples valeurs `*solana.Account` (sans handles ni `Close`), et
+  les sysvars utilisent les types `github.com/gagliardetto/solana-go/sysvar`. Ces pages
+  décrivent la v0.3.0 et les versions ultérieures.
+</Warning>
+
+</Step>
+
+<Step title="Créer votre SVM">
+Enregistrez ce test sous le nom `setup_test.go` dans votre module, puis exécutez-le avec
+`go test ./...` (ajoutez `-v` pour afficher le solde journalisé) :
+
+```go
+package mytest
+
+import (
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+    solana "github.com/gagliardetto/solana-go"
+)
+
+func TestSetup(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    // Fund a payer
+    priv, err := solana.NewRandomPrivateKey()
+    if err != nil {
+        t.Fatal(err)
+    }
+    payer := priv.PublicKey()
+
+    if err := svm.Airdrop(payer, 5_000_000_000); err != nil {
+        t.Fatal(err)
+    }
+
+    // Check the balance
+    lamports, ok, err := svm.Balance(payer)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if !ok {
+        t.Fatal("payer account missing")
+    }
+    t.Logf("balance: %d lamports", lamports)
+}
+```
+
+<Info>
+  `litesvm.New()` renvoie un `*LiteSVM` et une `error`. Chaque point d'entrée de
+  `litesvm-go` suit la même forme `(value, error)`, et chaque erreur encapsule
+  la sentinelle `litesvm.ErrLiteSVM`, ce qui permet de la détecter avec `errors.Is`.
+  `svm.Close()` est une opération sans effet, conservée pour que `defer svm.Close()` reste valide.
+</Info>
+
+</Step>
+
+</Steps>
+
+## Comprendre le handle
+
+Après `litesvm.New()`, le `*LiteSVM` renvoyé expose ces groupes de fonctionnalités :
+
+| Groupe                | Méthodes                                                                                                                            |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Comptes             | `Airdrop`, `Balance`, `GetAccount`, `SetAccount`, `MinimumBalanceForRentExemption`                                                 |
+| Transactions         | `SendLegacyTransaction`, `SendVersionedTransaction`, `SimulateLegacyTransaction`, `SimulateVersionedTransaction`, `GetTransaction` |
+| Blockhash            | `LatestBlockhash`, `ExpireBlockhash`                                                                                               |
+| Programmes             | `AddProgram`, `AddProgramFromFile`, `AddProgramWithLoader`                                                                         |
+| Temps et sysvars     | `WarpToSlot`, `Clock`, `SetClock`, `Rent`, `SetRent`, `EpochSchedule`, `SetEpochSchedule`, `EpochRewards`, ...                     |
+| Configuration        | `SetSigverify`, `SetBlockhashCheck`, `SetTransactionHistory`, `SetLogBytesLimit`, `SetSysvars`, `SetBuiltins`, ...                 |
+| Calcul et fonctionnalités | `ComputeBudget`, `SetComputeBudget`, `SetFeatureSet`                                                                               |
+
+Un nouveau `LiteSVM` est livré avec les programmes Solana essentiels (System Program, SPL
+Token, etc.) préchargés, de sorte que les transferts simples fonctionnent immédiatement.
+
+## Envoyer des transactions
+
+Construisez les instructions avec `solana-go`, sérialisez la transaction, puis soumettez
+les octets. `litesvm-go` accepte les octets encodés en bincode produits par
+`(*solana.Transaction).MarshalBinary` :
+
+```go
+package mytest
+
+import (
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+    solana "github.com/gagliardetto/solana-go"
+    "github.com/gagliardetto/solana-go/programs/system"
+)
+
+func TestTransfer(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    priv, err := solana.NewRandomPrivateKey()
+    if err != nil {
+        t.Fatal(err)
+    }
+    payer := priv.PublicKey()
+    recipient := solana.NewWallet().PublicKey()
+
+    if err := svm.Airdrop(payer, 2_000_000_000); err != nil {
+        t.Fatal(err)
+    }
+
+    blockhash, err := svm.LatestBlockhash()
+    if err != nil {
+        t.Fatal(err)
+    }
+    ix := system.NewTransferInstruction(1_000_000_000, payer, recipient).Build()
+    tx, err := solana.NewTransaction(
+        []solana.Instruction{ix},
+        blockhash,
+        solana.TransactionPayer(payer),
+    )
+    if err != nil {
+        t.Fatal(err)
+    }
+    if _, err := tx.Sign(func(k solana.PublicKey) *solana.PrivateKey {
+        if k.Equals(payer) {
+            return &priv
+        }
+        return nil
+    }); err != nil {
+        t.Fatal(err)
+    }
+    txBytes, err := tx.MarshalBinary()
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    out, err := svm.SendLegacyTransaction(txBytes)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    if !out.IsOk() {
+        t.Fatalf("tx failed: %s\nlogs: %v", out.Error(), out.Logs())
+    }
+
+    lamports, _, err := svm.Balance(recipient)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if lamports != 1_000_000_000 {
+        t.Fatalf("recipient balance = %d, want 1_000_000_000", lamports)
+    }
+}
+```
+
+<Info>
+  `SendLegacyTransaction` et `SendVersionedTransaction` renvoient tous deux un
+  `*TxOutcome`, que la transaction ait réussi ou échoué. Appelez `IsOk()` avant
+  de lire les champs propres au succès.
+</Info>
+
+## Travailler avec TxOutcome
+
+Chaque point d'entrée d'envoi / de simulation renvoie un `*TxOutcome`. Le même handle
+contient les métadonnées en cas de succès comme d'échec :
+
+```go
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !out.IsOk() {
+    t.Fatalf("error: %s", out.Error())
+}
+
+_ = out.Signature()    // solana.Signature
+_ = out.ComputeUnits() // uint64
+_ = out.Fee()          // uint64
+_ = out.Logs()         // []string
+_ = out.InnerInstructions()
+
+// Programs that call set_return_data expose it here.
+if pid, data, ok := out.ReturnData(); ok {
+    _ = pid
+    _ = data
+}
+```
+
+Pour `SimulateLegacyTransaction` / `SimulateVersionedTransaction`, le même
+`*TxOutcome` expose en plus `PostAccounts()` - l'état des comptes
+qui résulterait de l'exécution :
+
+```go
+sim, err := svm.SimulateLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+posts, err := sim.PostAccounts()
+if err != nil {
+    t.Fatal(err)
+}
+for _, p := range posts {
+    _ = p.Address
+    _ = p.Account.Lamports
+}
+```
+
+## Configuration
+
+`litesvm-go` expose les mêmes options de construction que la crate Rust, sous forme de
+méthodes `Set*` :
+
+```go
+// Each setter returns an error. In tests where the values are known good,
+// the calls are infallible and assigning to _ keeps the example readable;
+// in production code, check the error or wrap with require.NoError(t, ...).
+_ = svm.SetSigverify(false)        // accept unsigned / badly-signed txs
+_ = svm.SetBlockhashCheck(false)   // skip recent-blockhash enforcement
+_ = svm.SetTransactionHistory(0)   // 0 disables dedup; any N caps history
+_ = svm.SetLogBytesLimit(-1)       // negative = unlimited
+_ = svm.SetLamports(1 << 40)       // reset the airdrop pool balance
+_ = svm.SetSysvars()               // reset sysvars to defaults
+_ = svm.SetBuiltins()              // reload built-in programs
+_ = svm.SetDefaultPrograms()       // reload SPL Token, Memo, etc.
+_ = svm.SetPrecompiles()           // enable ed25519 / secp256k1 precompiles
+_ = svm.WithNativeMints()          // seed wrapped-SOL mint
+```
+
+## Remarques
+
+**Sécurité des threads.** Un handle `*LiteSVM` n'est pas sûr pour un usage concurrent depuis
+plusieurs goroutines (la plupart des méthodes modifient l'état interne). Limitez un handle à une
+seule goroutine, ou protégez-le avec un `sync.Mutex`. Des instances distinctes sont totalement
+isolées les unes des autres.
+
+**Chaînes d'erreur.** `TxOutcome.Error()` renvoie le JSON au format wire d'Agave pour
+l'échec, par exemple `"BlockhashNotFound"`,
+`{"InstructionError":[0,{"Custom":1}]}`, ou
+`{"InstructionError":[0,"SystemProgErrResultWithNegativeLamports"]}` pour un transfert de SOL
+avec des fonds insuffisants.
+
+## Et ensuite ?
+
+Cette page couvre le handle principal - créer des comptes, envoyer des instructions et
+lire l'état. Pour une référence complète méthode par méthode, consultez la
+[documentation de l'API](/developers/docs/tools/litesvm/go/api-reference). Pour des exemples exécutables (transfert de SOL,
+configuration de comptes, test de programmes, logique temporelle), consultez
+[Exemples](/developers/docs/tools/litesvm/go/examples).

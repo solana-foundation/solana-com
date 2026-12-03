@@ -1,0 +1,160 @@
+---
+title: Menutup Subscription Authority
+sidebarTitle: "Tutup Subscription Authority"
+description: Panduan untuk menutup akun Subscription Authority milik pengguna.
+---
+
+Subscription Authority adalah PDA yang digunakan program sebagai delegate SPL Token
+untuk token account milik pengguna. Tutup akun ini ketika pengguna tidak lagi memiliki
+delegasi tetap, delegasi berulang, atau delegasi langganan yang aktif untuk
+mint tersebut.
+
+Penutupan akan mengembalikan rent akun kepada pendananya (pengguna, atau pembayar mana pun
+yang mendanainya). Tutup semua delegasi yang aktif terlebih dahulu.
+
+Penutupan **tidak** menghapus persetujuan delegate SPL Token. Setelah PDA hilang,
+persetujuan tersebut tidak lagi berpengaruh, tetapi tetap melekat pada token account hingga dicabut — lihat
+[Cabut Persetujuan Delegasi](#revoke-the-delegate-approval).
+
+Untuk menjalankan cuplikan kode ini di jaringan lokal, terlebih dahulu
+[siapkan lingkungan lokal](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
+
+## Tutup Authority
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import {
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    await client.subscriptions.instructions
+      .closeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        // Include this only when a sponsor funded the Subscription Authority.
+        receiver: sponsorSigner.address,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use solana_instruction::AccountMeta;
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let rent_receiver: Address = address!("ACCOUNT_THAT_FUNDED_RENT_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let close_ix = CloseSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .subscription_authority(subscription_authority)
+        // Include this only when a sponsor funded the Subscription Authority.
+        .add_remaining_account(AccountMeta::new(rent_receiver, false))
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Cabut Persetujuan Delegasi
+
+`RevokeSubscriptionAuthority` menghapus persetujuan delegate dari
+token account milik pengguna dengan memanggil `Revoke` milik token program, yang ditandatangani oleh pengguna. Jika
+Subscription Authority masih terbuka, instruksi ini juga menutupnya dan mengembalikan rent-nya
+(sertakan `receiver` jika sponsor yang mendanainya). Hal itu menentukan urutannya:
+
+- Untuk menutup semuanya, kirim `CloseSubscriptionAuthority` terlebih dahulu dan
+  `RevokeSubscriptionAuthority` setelahnya, dalam transaksi terpisah atau dalam satu
+  transaksi dengan urutan tersebut.
+- Mengirim `RevokeSubscriptionAuthority` saja juga akan menutup Subscription
+  Authority. Lakukan ini hanya jika pengguna tidak memiliki delegasi atau
+  langganan aktif pada mint tersebut, karena semuanya berhenti berfungsi setelah akun ditutup.
+- Jangan pernah mengirim `CloseSubscriptionAuthority` setelah `RevokeSubscriptionAuthority`.
+  Akun sudah ditutup, sehingga penutupan gagal dengan error pemilik
+  akun tidak valid.
+
+Sertakan token program yang memiliki mint: `TOKEN_PROGRAM_ADDRESS` untuk mint
+SPL Token, atau `TOKEN_2022_PROGRAM_ADDRESS` (dari `@solana-program/token-2022`) untuk
+mint Token-2022.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+    await client.subscriptions.instructions
+      .revokeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let revoke_ix = RevokeSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .user_ata(user_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .subscription_authority(subscription_authority)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Catatan
+
+- Pengguna menandatangani transaksi penutupan.
+- Jika sponsor mendanai Subscription Authority, sertakan akun sponsor tersebut sebagai
+  `receiver` agar rent dikembalikan kepada pembayar yang tercatat.
+- Tutup PDA delegasi tetap, delegasi berulang, dan delegasi langganan sebelum menutup
+  Subscription Authority.
+- Jika pengguna membuat delegasi baru di kemudian hari, inisialisasi Subscription
+  Authority baru untuk mint yang sama.
+- Penutupan tidak menghapus persetujuan delegate token. Kirim
+  `RevokeSubscriptionAuthority` setelah penutupan untuk menghapusnya dari
+  token account milik pengguna.

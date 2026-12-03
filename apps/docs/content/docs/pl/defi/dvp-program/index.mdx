@@ -1,0 +1,400 @@
+---
+title: Program Delivery vs Payment (DvP)
+sidebarTitle: "Program Delivery vs Payment (DvP)"
+description:
+  Program DvP Solana Foundation przechowuje nogę aktywa i nogę gotówkową w escrow należącym do programu, dopóki podmiot rozliczający wskazany w transakcji nie rozliczy obu w jednej transakcji. Obejmuje ID programu, role, układ kont, błędy, obsługiwane tokeny oraz przewodniki krok po kroku w TypeScript i Rust.
+type: reference
+related:
+  - /developers/docs/defi/dvp-program/create-a-trade
+  - /developers/docs/tokenization/dvp
+  - /developers/docs/tokenization/token-acl
+"og:title": Solana DvP Program for Atomic Delivery versus Payment
+"twitter:title": Solana DvP Program for Atomic Delivery versus Payment
+---
+
+Program DvP to standardowy program do rozliczeń typu dostawa za płatność (delivery versus payment) na Solanie,
+utrzymywany przez Solana Foundation i audytowany przez Cantina. Dwie strony uzgadniają
+transakcję, każda wysyła swoją nogę na konto escrow zwykłym transferem
+tokenów, a podmiot rozliczający rozlicza obie nogi w jednej transakcji, więc
+albo przenoszą się obie, albo żadna. Podmiot rozliczający to trzeci adres
+wskazany w transakcji, na przykład platforma lub agent, który ją zorganizował. Żadna ze stron
+nie pisze ani nie wdraża programu, a portfel lub powiernik, który potrafi wysłać standardowy
+transfer tokenów (`TransferChecked`), może zasilić nogę bez żadnej
+integracji specyficznej dla DvP. Do momentu rozliczenia każda ze stron może odebrać własną nogę lub wycofać
+transakcję.
+
+<Warning>
+
+**Przeczytaj rekord, zanim na nim zadziałasz**
+
+Tworzenie rekordu transakcji nie wymaga uprawnień, więc rekord nie jest dowodem
+uzgodnienia. Każda ze stron odczytuje zapisane warunki, zanim zasili nogę, a podmiot
+rozliczający – zanim dokona rozliczenia (zobacz
+[weryfikacja](#verification-before-funding-and-settlement)).
+
+</Warning>
+
+## Jak to działa
+
+Każda transakcja otrzymuje rekord należący do programu i dwa konta escrow, po jednym na nogę. Strona
+nogi aktywa (`user_a`) i strona nogi gotówkowej (`user_b`) zasilają swoje nogi,
+przesyłając tokeny na konto escrow danej nogi. Podmiot
+rozliczający jest jedynym podpisującym, który może dokonać rozliczenia. Rozliczenie przesyła uzgodnioną
+kwotę każdej nogi drugiej stronie, zwraca nadwyżkę stronie, do której należy
+dana noga, oraz zamyka rekord i oba konta escrow. Atomowość wynika z [transakcji](/developers/docs/core/transactions)
+Solany: oba transfery są w jednej transakcji,
+więc albo oba odnoszą skutek, albo żaden.
+
+Każdy zwrot, odzyskanie i zwrot nadwyżki trafia na własne associated
+token account strony: konto `user_a` dla `mint_a`, konto `user_b` dla `mint_b`. System
+powiernika lub skarbca może zasilić nogę z własnego konta, ale wszystko, co
+zostanie zwrócone, trafia na konto strony, a nie z powrotem do powiernika. Każda transakcja
+pozostawia też trwałe konto znacznika (zobacz [Stan](#state)).
+
+## Przewodniki
+
+Strony kroków prowadzą jedną transakcję od utworzenia do rozliczenia, z kodem w TypeScript i
+Rust dla każdej instrukcji.
+
+<Columns cols={2}>
+  <Card title="Utwórz transakcję" href="/developers/docs/defi/dvp-program/create-a-trade">
+    Zainstaluj klientów i zapisz warunki transakcji za pomocą CreateDvp
+  </Card>
+  <Card title="Zasil nogi" href="/developers/docs/defi/dvp-program/fund-the-legs">
+    Zweryfikuj zapisane warunki, a następnie zasil każdą nogę zwykłym transferem
+  </Card>
+  <Card title="Rozlicz transakcję" href="/developers/docs/defi/dvp-program/settle-the-trade">
+    Rozlicz obie nogi w jednej transakcji jako podmiot rozliczający
+  </Card>
+  <Card title="Wycofaj transakcję" href="/developers/docs/defi/dvp-program/unwind-a-trade">
+    Odbierz nogę, anuluj lub odrzuć transakcję i odzyskaj spóźnione wpłaty
+  </Card>
+</Columns>
+
+[Demo na devnecie](https://solana.com/delivery-vs-payment/demo) przeprowadza transakcję od
+początku do końca: tworzy transakcję, zasila oba escrow standardowymi transferami tokenów i
+rozlicza obie nogi w jednej transakcji.
+
+## Wybór między programem a delegowaniem
+
+[Delivery vs Payment (DvP) z użyciem delegowania](/developers/docs/tokenization/dvp) rozlicza
+tę samą wymianę bez programu: każda strona deleguje swoją pozycję agentowi
+rozliczającemu, który przenosi obie nogi w jednej transakcji.
+
+- **Program** nie wymaga delegowania, więc limit jednego delegata na token
+  account nie obowiązuje, a podmiot rozliczający nie może przekierować środków.
+  Każda transakcja zależy od aktualizowalnego programu i jego upgrade authority.
+- **Wzorzec delegowania** nie ma zależności od programu i działa z mintami, które
+  mają Scaled UI Amount. Program odrzuca takie minty, co wyklucza każdy
+  mint utworzony z szablonu `tokenized-security` z Mosaic (zobacz
+  [ograniczenia konfiguracji mintu](#mint-configuration-constraints)).
+
+## Role
+
+Program jest symetryczny. W jego interfejsie dwie strony to `user_a`, który
+dostarcza `mint_a`, oraz `user_b`, który dostarcza `mint_b`. README i
+wygenerowani klienci nazywają `mint_a` nogą aktywa, a `mint_b` nogą gotówkową,
+i te strony stosują tę konwencję, ale nic w programie nie wymaga, aby noga gotówkowa
+była instrumentem gotówkowym. Dwa aktywa lub dwa stablecoiny rozlicza się
+tak samo.
+
+| Rola                 | Kto                               | Podpisuje                                              | Uwagi                                                                                                                                                                                                     |
+| -------------------- | --------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Strona nogi aktywa      | `user_a`, dostarcza `mint_a`       | Własny transfer zasilający; Reclaim, Reject, Recover | Portfel keypair lub inteligentny portfel oparty na PDA, taki jak skarbiec multisig. Konto multisig SPL Token ani program account nie mogą być stroną: Create kończy się błędem `PartyNotSignerCapable`                   |
+| Strona nogi gotówkowej       | `user_b`, dostarcza `mint_b`       | Własny transfer zasilający; Reclaim, Reject, Recover | To samo wymaganie                                                                                                                                                                                          |
+| Podmiot rozliczający | Trzeci adres wskazany przy tworzeniu | Settle, Cancel                                     | Jedyny podpisujący, który może dokonać rozliczenia. Nie może przekierować środków, które są ustalone przy tworzeniu. Otrzymuje rent z zamkniętych kont, gdy rozlicza lub anuluje transakcję                                         |
+| Płatnik rent           | Ten, kto podpisuje `CreateDvp`         | Create                                             | Finansuje rent (depozyt w SOL utrzymujący konto otwarte) dla rekordu, znacznika nonce i obu kont escrow. Nie jest zapisywany jako odbiorca rent: rent z zamkniętych kont trafia do tego, kto zamyka transakcję |
+
+## ID programu
+
+```text
+dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq
+```
+
+| Klaster      | Program                                       | Upgrade authority                              | Ostatni wdrożony slot |
+| ------------ | --------------------------------------------- | ---------------------------------------------- | ------------------ |
+| mainnet      | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `DXtFpbPjcn2hxPnw79x1Pfoj35vXh5AsWBkS37YnXMVv` | 452 058 374        |
+| devnet       | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `5EX1zFeJWj4rGYZv432WnYw8CbaSUeTdxPx4r573UgYU` | 479 376 863        |
+
+Program jest aktualizowalny na obu klastrach. Powyższe wartości pochodzą z wyniku
+`solana program show` z 2 października 2026 r.; uruchom to samo polecenie, aby poznać
+aktualne wartości. Kompilacja na devnecie jest starsza niż commit, względem którego
+napisano strony kroków (zobacz [Instalacja](/developers/docs/defi/dvp-program/create-a-trade#install)),
+ale ma ten sam zestaw instrukcji i błędów.
+
+## Cykl życia
+
+```mermaid
+flowchart TD
+  accTitle: DvP trade lifecycle
+  accDescr: CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open.
+  C["CreateDvp<br/>anyone; the rent payer signs"] --> FA["Fund escrow A<br/>asset-leg party, TransferChecked"]
+  C --> FB["Fund escrow B<br/>cash-leg party, TransferChecked"]
+  FA --> G{Both legs<br/>funded?}
+  FB --> G
+  G -->|settlement authority| S["SettleDvp<br/>cash to A, asset to B;<br/>surplus refunded;<br/>accounts closed"]
+  G -->|settlement authority| X["CancelDvp<br/>both legs refunded;<br/>accounts closed"]
+  G -->|either party| R["RejectDvp<br/>both legs refunded;<br/>accounts closed"]
+  FA -.->|asset-leg party, while open| L["ReclaimDvp<br/>own leg back;<br/>trade stays open"]
+  S -.->|escrow recreated after close| V["RecoverDvp<br/>drain the recreated escrow"]
+  class S focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7ac83b34b476">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+</div>
+
+Transakcja jest otwarta od `CreateDvp` do momentu, gdy jedna z instrukcji Settle, Cancel lub Reject ją
+zamknie. Zasilanie nie ma własnej instrukcji: noga jest zasilona, gdy jej konto
+escrow zawiera co najmniej uzgodnioną kwotę. Reclaim działa dla pojedynczej nogi i pozostawia
+transakcję otwartą, więc problem z jedną nogą nie zmusza drugiej strony do anulowania
+całej transakcji.
+
+## Stan
+
+Każda transakcja ma jedno konto `SwapDvp` o rozmiarze 458 bajtów, należące do programu. Jego
+adres jest wyprowadzany z podmiotu rozliczającego, dwóch stron, dwóch
+mintów i nonce (seedy
+`["dvp", settlement_authority, user_a, user_b, mint_a, mint_b, nonce]`). Kwoty
+i czasy są zapisane wewnątrz konta i nie wpływają na adres,
+dlatego trzeba je odczytać, a nie wnioskować. Małe konto znacznika,
+znacznik nonce pod adresem `["nonce", swap_dvp]`, jest tworzone razem z transakcją i
+nigdy nie jest zamykane, więc każda kombinacja stron, mintów, podmiotu i nonce może
+zostać użyta tylko do jednej transakcji.
+
+```mermaid
+flowchart TD
+  accTitle: Accounts of one DvP trade
+  accDescr: The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed.
+  R["SwapDvp record, 458 bytes<br/>PDA of #quot;dvp#quot;, settlement_authority,<br/>user_a, user_b, mint_a, mint_b, nonce"]
+  R -->|token account owner| EA["Escrow A<br/>ATA of the record for mint_a"]
+  R -->|token account owner| EB["Escrow B<br/>ATA of the record for mint_b"]
+  R -.->|created with the trade| N["Nonce tombstone<br/>PDA of #quot;nonce#quot;, the record<br/>no data, never closed"]
+  class R focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="ca23f17b3234">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+</div>
+
+| Pole                                  | Typ          | Znaczenie                                                                                                 |
+| -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `bump`                                 | `u8`          | PDA bump                                                                                                |
+| `user_a`, `user_b`                     | `Pubkey`      | Dwie strony                                                                                         |
+| `mint_a`, `mint_b`                     | `Pubkey`      | Minty nogi aktywa i nogi gotówkowej                                                                        |
+| `settlement_authority`                 | `Pubkey`      | Jedyny podpisujący, który może rozliczyć lub anulować transakcję                                                               |
+| `token_program_a`, `token_program_b`   | `Pubkey`      | Token program, do którego należy każdy mint; transakcja może łączyć nogi SPL Token i Token-2022                    |
+| `amount_a`, `amount_b`                 | `u64`         | Uzgodniona kwota każdej nogi, w najmniejszej jednostce mintu (jednostki bazowe)                                 |
+| `expiry_timestamp`                     | `i64`         | Po tym czasie sieci (zegar on-chain) Settle jest odrzucane. Reclaim, Cancel i Reject nadal działają |
+| `nonce`                                | `u64`         | Rozróżnia transakcje, które mają wspólne pozostałe seedy. Jednorazowy                                             |
+| `ref_string`                           | `[u8; 64]`    | Nieprzezroczysty odnośnik klienta, dopełniony zerami; program nigdy go nie odczytuje                                     |
+| `user_a_settlement_destination`        | `Pubkey`      | Otrzymuje nogę gotówkową przy Settle; domyślnie `user_a`                                                   |
+| `user_b_settlement_destination`        | `Pubkey`      | Otrzymuje nogę aktywa przy Settle; domyślnie `user_b`                                                  |
+| `mint_a_authority`, `mint_b_authority` | `Pubkey`      | Mint authority zapisane przy tworzeniu; Settle kończy się błędem, jeśli któreś się zmieniło                           |
+| `earliest_settlement_timestamp`        | `Option<i64>` | Jeśli ustawione, Settle jest odrzucane przed tym czasem sieci                                                     |
+
+Lista pól pochodzi z IDL programu w commicie wskazanym w sekcji
+[Utwórz transakcję](/developers/docs/defi/dvp-program/create-a-trade#install).
+
+## Instrukcje
+
+| Instrukcja  | Podpisujący               | Skutek                                                                                                                                                              |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CreateDvp`  | Dowolny płatnik            | Tworzy rekord `SwapDvp`, jego znacznik nonce i oba konta escrow. Nie przenosi żadnych tokenów                                                                        |
+| `ReclaimDvp` | `user_a` lub `user_b` | Zwraca z escrow własną nogę podpisującego. Transakcja pozostaje otwarta, a noga może zostać zasilona ponownie                                                                      |
+| `SettleDvp`  | Podmiot rozliczający | Przesyła `amount_a` na adres docelowy `user_b` i `amount_b` na adres docelowy `user_a`, zwraca nadwyżkę stronie danej nogi, zamyka rekord i oba konta escrow |
+| `CancelDvp`  | Podmiot rozliczający | Zwraca wszystko, co znajduje się w escrow A, do `user_a`, a z escrow B do `user_b`, zamyka rekord i oba konta escrow                                                            |
+| `RejectDvp`  | `user_a` lub `user_b` | Ten sam skutek co Cancel, podpisany przez stronę                                                                                                                            |
+| `RecoverDvp` | `user_a` lub `user_b` | Po zamknięciu transakcji: opróżnia ponownie utworzone escrow na własne token account podpisującego i je zamyka. Obejmuje wpłatę, która dotarła po Settle, Cancel lub Reject  |
+
+Każdy zwrot trafia na własne associated token account strony dla mintu danej
+nogi, niezależnie od tego, kto zasilił escrow.
+
+Konta i argumenty każdej instrukcji znajdują się na stronie danego kroku.
+
+## Błędy
+
+| Kod | Błąd                            | Kiedy                                                                                                   |
+| ---- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 0    | `SignerNotParty`                 | Reclaim, Reject lub Recover podpisane przez adres, który nie jest `user_a` ani `user_b`                      |
+| 1    | `DvpExpired`                     | Settle po `expiry_timestamp`                                                                        |
+| 2    | `SettlementAuthorityMismatch`    | Settle lub Cancel podpisane przez adres inny niż podmiot rozliczający                              |
+| 3    | `SettlementTooEarly`             | Settle przed `earliest_settlement_timestamp`                                                          |
+| 4    | `LegNotFunded`                   | Settle, gdy escrow zawiera mniej niż uzgodniona kwota                                               |
+| 5    | `ExpiryNotInFuture`              | Create z terminem wygaśnięcia równym bieżącemu czasowi sieci lub wcześniejszym                                            |
+| 6    | `EarliestAfterExpiry`            | Create z najwcześniejszym czasem rozliczenia późniejszym niż termin wygaśnięcia                                               |
+| 7    | `SelfDvp`                        | Create, gdzie `user_a` jest równe `user_b`                                                                 |
+| 8    | `SameMint`                       | Create, gdzie `mint_a` jest równe `mint_b`                                                                 |
+| 9    | `ZeroAmount`                     | Create z zerową kwotą na którejkolwiek nodze                                                                |
+| 10   | `BlockedMintExtension`           | Create lub Settle z mintem z rozszerzeniem TransferFee, InterestBearing, ScaledUiAmount lub NonTransferable |
+| 11   | `SettlementAuthorityIsParty`     | Create, gdzie podmiot rozliczający jest równy jednej ze stron                                                  |
+| 12   | `SettlementAuthorityExecutable`  | Create z wykonywalnym podmiotem rozliczającym                                                         |
+| 13   | `NonceAlreadyUsed`               | Create ponownie używające `(seeds, nonce)`, które ma już znacznik nonce                                         |
+| 14   | `ExpiryTooFarInFuture`           | Create z terminem wygaśnięcia odległym o ponad rok                                                         |
+| 15   | `RefStringTooLong`               | Create z odnośnikiem dłuższym niż 64 bajty                                                           |
+| 16   | `DvpStillOpen`                   | Recover, gdy transakcja jest nadal otwarta; użyj Reclaim                                                     |
+| 17   | `DvpNeverCreated`                | Recover z seedami, które nie mają znacznika nonce                                                              |
+| 18   | `EscrowPreloadedWithLamports`    | Create, gdy escrow niebędące natywnym zawiera lamports powyżej minimum zwalniającego z rent                           |
+| 19   | `SettlementDestinationIsSwapDvp` | Create z adresem docelowym rozliczenia równym rekordowi transakcji                                         |
+| 20   | `SwapDvpPreloadedWithLamports`   | Create, gdy adres rekordu zawiera lamports powyżej rezerwy na rent                                   |
+| 21   | `RecipientAtaMismatch`           | Token account odbiorcy lub zwrotu nie należy już do oczekiwanego portfela i mintu                  |
+| 22   | `PartyNotSignerCapable`          | Create ze stroną, która nie jest niewykonywalnym kontem należącym do systemu                                 |
+| 23   | `MintAuthorityChanged`           | Settle, gdy mint authority nogi różni się od wartości zapisanej przy tworzeniu                         |
+
+## Zdarzenia i indeksowanie
+
+Program nie emituje żadnych zdarzeń on-chain. Indeksator lub system uzgadniający odczytuje
+stan konta `SwapDvp` i salda tokenów obu escrow oraz używa
+`ref_string`, aby skorelować transakcję z jej zleceniem off-chain. Ponieważ rekord
+jest zamykany przy rozliczeniu, system, który potrzebuje warunków po fakcie, zapisuje
+je w chwili odczytu albo odtwarza je z transakcji, która utworzyła
+transakcję DvP.
+
+## Obsługiwane tokeny
+
+Transakcja może łączyć nogę SPL Token z nogą Token-2022; każda noga ma
+własny token program. Obsługiwane są nogi z wrapped SOL.
+
+| Rozszerzenie Token-2022 w mincie nogi                                                     | Zachowanie programu                                                  |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| TransferFee, InterestBearing, ScaledUiAmount, NonTransferable                            | Odrzucane przy Create i Settle z błędem `BlockedMintExtension`         |
+| PermanentDelegate, Pausable, DefaultAccountState, freeze authority, MintCloseAuthority | Akceptowane; każde uprawnienie może działać na tokenach w escrow           |
+| ConfidentialTransfer                                                                     | Akceptowane; kwoty na tej nodze są publiczne                          |
+| TransferHook                                                                             | Obsługiwane, do 32 dodatkowych kont na nogę                        |
+| MemoTransfer na koncie docelowym lub koncie zwrotu                                          | Akceptowane; program emituje wymagane memo przed transferem |
+
+Opłata transferowa spowodowałaby, że strona odbierająca otrzyma mniej niż uzgodniona kwota.
+Interest Bearing i Scaled UI Amount nie zmieniają kwot surowych, ale ich stopa
+lub mnożnik mogą się zmienić między utworzeniem a rozliczeniem transakcji, co zmienia
+sposób wyświetlania uzgodnionych kwot. NonTransferable unieruchomiłoby obie nogi.
+
+Akceptowane uprawnienia mogą przenosić, zamrażać lub wstrzymywać tokeny w escrow przez
+cały czas trwania transakcji (zobacz niżej). Escrow nie może zostać skonfigurowane do odbierania
+transferów poufnych, więc kwoty w escrow i rozliczone na nodze poufnej
+są publiczne.
+
+W przypadku mintu z hookiem klient rozwiązuje dodatkowe konta hooka i dołącza
+je do Settle, Cancel, Reject, Reclaim i Recover. Limit 32 na nogę
+obejmuje program hooka i jego konto walidacji. Jeśli hook authority
+rozszerzy listę kont hooka ponad ten limit, każdy transfer na tej nodze
+zakończy się błędem, w tym Reclaim, Cancel, Reject i Recover, dopóki uprawnienie
+nie cofnie zmiany. Limit kont w transakcji może zadziałać wcześniej niż limit na nogę, gdy
+obie nogi mają hooki.
+
+Gdy konto docelowe lub konto zwrotu wymaga memo, program wywołuje program Memo
+przed transferem, dlatego każda instrukcja, która przenosi tokeny
+z escrow, przyjmuje konto `memo_program`.
+
+### Ograniczenia konfiguracji mintu
+
+**Scaled UI Amount.** Szablon `tokenized-security` w
+[Mosaic](https://github.com/solana-foundation/mosaic), zestawie narzędzi do emisji Solana Foundation, zawsze dodaje Scaled UI Amount, więc program nie akceptuje
+mintu utworzonego z tego szablonu jako nogi. Mint przeznaczony dla tego programu można
+utworzyć bez tego rozszerzenia (zobacz
+[Token Extensions](/developers/docs/tokens/extensions));
+[DvP z użyciem delegowania](/developers/docs/tokenization/dvp) rozlicza przez delegowane
+uprawnienia i nie stosuje tej kontroli.
+
+**Minty domyślnie zamrożone.** Escrow każdej transakcji to associated token account
+należące do Program Derived Address, który jest nowy dla danej transakcji. W mincie z
+Default Account State ustawionym na frozen escrow jest tworzone jako zamrożone, a transfer zasilający
+do niego kończy się błędem, dopóki nie zostanie odmrożone. W ramach
+[Token ACL](/developers/docs/tokenization/token-acl) oznacza to, że emitent lub jego agent transferowy
+zatwierdza escrow transakcji przed zasileniem: albo dodając adres rekordu transakcji
+(właściciela escrow) do allowlisty, tak aby każdy mógł odmrozić
+escrow, jeśli konfiguracja Token ACL mintu włącza odmrażanie bez uprawnień, albo
+przez bezpośrednie odmrożenie przez freeze authority. Zamrożone escrow blokuje też
+Settle, Reclaim, Cancel, Reject i Recover na tej nodze, więc freeze
+authority, a w mincie z hookiem hook authority, jest zaufaną stroną przez cały czas
+trwania transakcji. Ścieżka zamrożonego escrow jest opisana tutaj i nie jest sprawdzana
+w fragmentach kodu na devnecie.
+
+## Limity
+
+- Brak dopasowywania, odkrywania cen ani księgi zleceń. Strony uzgadniają warunki poza
+  księgą, a jedna z nich je zapisuje.
+- Brak kompensowania (netting) i tylko dwustronnie: jeden rekord to jedna transakcja między dwiema stronami.
+- Brak częściowych realizacji. Settle przenosi dokładnie uzgodnioną kwotę każdej nogi i
+  zwraca nadwyżkę stronie danej nogi.
+- Brak nogi poza księgą. Obie nogi to token accounts na Solanie; noga gotówkowa w
+  istniejących systemach rozliczana jest osobno i uzgadniana.
+- Brak kontroli uprawnień, allowlisty ani KYC. Własne mechanizmy kontroli mintu egzekwują
+  uprawnienia posiadaczy.
+- Brak automatycznego rozliczenia. Podmiot rozliczający musi podpisać.
+- Brak zdarzeń i brak opłaty protokołu poza opłatami transakcyjnymi i rent.
+
+Program eliminuje ryzyko kapitałowe między dwiema stronami: żadna noga nie przenosi się,
+o ile nie przeniosą się obie. Nie eliminuje ryzyka kredytowego emitenta ani ryzyka wykupu w przypadku żadnego
+z tokenów, możliwości działania freeze, pause lub permanent delegate authority mintu
+na tokenach w escrow (zobacz [obsługiwane tokeny](#supported-tokens)) ani
+zależności od dostępności podmiotu rozliczającego do podpisania.
+
+## Weryfikacja przed zasileniem i rozliczeniem
+
+`CreateDvp` nie wymaga uprawnień: podpisuje tylko płatnik, a strony i
+podmiot rozliczający nie. Każdy może więc utworzyć rekord wskazujący dowolne
+strony i dowolne warunki. Przed zasileniem, a także ponownie przed rozliczeniem, odczytaj konto
+`SwapDvp` i potwierdź:
+
+1. Konto należy do programu DvP i ma dokładnie 458 bajtów. Konto,
+   które nie należy do programu, można wypełnić bajtami dekodującymi się jak
+   prawdziwy rekord.
+2. `user_a`, `user_b`, `mint_a`, `mint_b` i `settlement_authority` zgadzają się z
+   uzgodnioną transakcją.
+3. `amount_a`, `amount_b`, `expiry_timestamp` i
+   `earliest_settlement_timestamp` zgadzają się z uzgodnionymi warunkami.
+4. Oba adresy docelowe rozliczenia są uzgodnionymi adresami. Sfałszowany rekord może
+   przekierować środki.
+
+[Zasil nogi](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms) wymienia
+sprawdzające czytniki wygenerowanych klientów i pokazuje kontrolę w kodzie.
+
+Transakcję należy uznać za rozliczoną, gdy transakcja Settle osiągnie poziom
+[`finalized`](/developers/docs/rpc#configuring-state-commitment). Jest to poziom zatwierdzenia w sieci; to, czy oznacza on również ostateczność rozliczenia w rozumieniu prawa, zależy od umów stron i obowiązujących regulacji.
+[Rozliczenie i ostateczność](/developers/docs/defi/finality) omawia oba te zagadnienia.
+
+## Wersjonowanie
+
+Konto `SwapDvp` nie zawiera pola wersji. Jego układ jest stały i wynosi 458 bajtów
+(`SwapDvp::LEN`), a funkcje odczytu z walidacją odrzucają konto o jakiejkolwiek innej długości.
+IDL ma własną wersję: `0.1.0` według stanu na 2 października 2026 r.
+
+Program można aktualizować w obu klastrach (zob. [Program ID](#program-id)). Rekord
+transakcji istnieje tylko do momentu jej rozliczenia, anulowania lub odrzucenia, dlatego sprawdź
+w repozytorium, jak aktualizacja wpływa na otwarte transakcje, i wygeneruj klientów
+ponownie na podstawie IDL wdrożonej wersji.
+
+## Repozytorium i audyt
+
+Kod źródłowy, IDL, wygenerowani klienci i testy znajdują się w
+[`solana-foundation/dvp`](https://github.com/solana-foundation/dvp) na licencji
+MIT. Program jest programem Pinocchio typu `no_std`; klienci są
+generowani z IDL za pomocą Codama. Zgłoszenia podatności należy przekazywać przez
+link do zgłoszeń bezpieczeństwa w repozytorium, zgodnie z plikiem `SECURITY.md`.
+
+Program został zaudytowany przez
+[Cantina](https://cantina.xyz/portfolio/fe870bb4-d96d-4902-8aec-9dfcfa2d6a79).
+
+## Powiązane
+
+- [Wybór strony gotówkowej](/developers/docs/defi/cash-leg): który instrument
+  gotówkowy jest rozliczany względem aktywa i jak współdziała z mechanizmami kontroli
+  mint
+- [Dostawa za płatność (DvP) z wykorzystaniem delegowania](/developers/docs/tokenization/dvp): wzorzec
+  delegowania bez programu
+- [Token ACL](/developers/docs/tokenization/token-acl): jak mint z ograniczeniem dostępu współdziała z
+  kontami escrow
+- [Rozliczenie i ostateczność](/developers/docs/defi/finality): kiedy transakcja zostaje
+  rozliczona

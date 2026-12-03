@@ -1,0 +1,190 @@
+---
+title: Cykl życia kanału
+description:
+  Jak działają prywatne kanały płatnicze, kim są uczestnicy i kiedy warto z nich korzystać
+---
+
+<Info>
+  Ta strona dokumentuje projekt Sparse Merkle Tree w solana-private-channels
+  w commicie `c9e2240`, czyli źródle programu wdrożonego w devnecie (zob.
+  [Instalacja](/developers/docs/tools/private-channels/quickstart/installation)).
+  Od commita `46a8e24` (2026-09-09) gałąź `main` zamiast tego używa onchainowej
+  bitmapy wypłat, a klienci wygenerowani z `main` nie zawierają parametrów SMT ani `ResetSmtRoot`.
+</Info>
+
+## Czym jest kanał prywatny?
+
+Kanał prywatny to offchainowa sieć płatnicza zakotwiczona w Solanie. Użytkownicy
+wpłacają tokeny SPL do onchainowego programu escrow, a następnie dokonują transakcji offchain
+przez bramę (gateway) z dużą szybkością i bez opłat za pojedynczy transfer. Rozliczenie z powrotem
+w Solana Mainnet odbywa się za pomocą dowodu Sparse Merkle Tree, co gwarantuje, że środki zawsze
+można odzyskać, a podwójne wydanie jest niemożliwe.
+
+W odróżnieniu od natywnego przepływu płatności w Solanie transfery w ramach kanału nie pojawiają się
+onchain, dopóki użytkownik nie dokona wypłaty. Sieć kanału ma własny potok
+transakcji (dedup -> sig verify -> sequencer -> executor -> settler), który
+przetwarza transakcje niezależnie od czasu bloku Solany.
+
+## Uczestnicy
+
+### Administrator instancji
+
+Administrator wdraża PDA `Instance` za pomocą `CreateInstance` i kontroluje, które mint-y
+tokenów SPL są akceptowane (`AllowMint` / `BlockMint`). Administrator przyznaje i
+odbiera uprawnienia operatorów za pomocą `AddOperator` / `RemoveOperator` oraz może przekazać prawa administratora
+za pomocą `SetNewAdmin`. Na instancję przypada jeden administrator. Przekazanie praw administratora
+jest nieodwracalne w jednym kroku: obecny administrator nie może odzyskać tej roli
+bez współpracy nowego administratora.
+
+### Operatorzy
+
+Operatorzy są powoływani przez administratora. Posiadają PDA `Operator` i są
+jedynymi kontami uprawnionymi do wywoływania `ReleaseFunds` (rozliczanie wypłat w
+Mainnecie) oraz `ResetSmtRoot` (rotacja Sparse Merkle Tree). Operatorzy omijają
+wszystkie kontrole własności w bramie i mają dostęp do wszystkich metod JSON-RPC,
+w tym `getBlock`, `getTransaction` i `simulateTransaction`. Rola JWT:
+`"operator"`. Operatorów należy skonfigurować bezpośrednio w bazie danych; nie ma
+samoobsługowej eskalacji uprawnień. Szczegóły wdrożenia i
+konfiguracji znajdziesz w
+[przewodniku dla operatorów](/developers/docs/tools/private-channels/operators).
+
+### Użytkownicy
+
+Użytkownicy rejestrują się samodzielnie w usłudze Auth Service. Rola JWT: `"user"`. Użytkownicy mogą wywoływać
+`Deposit` bezpośrednio w programie Escrow oraz inicjować wypłaty za pomocą
+instrukcji `WithdrawFunds` po stronie kanału w programie Withdraw. Dostęp do bramy
+jest ograniczony do ich własnych zweryfikowanych portfeli; nie mogą wywoływać `getBlock`,
+`getTransaction` ani `simulateTransaction`.
+
+## Cykl życia kanału
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant Alice
+    participant Mainnet as Solana Mainnet
+    participant Channel as Private Channel Network
+
+    Note over Admin,Channel: SETUP (one time)
+    Admin->>Mainnet: CreateInstance
+    Admin->>Mainnet: AllowMint
+    Admin->>Mainnet: AddOperator
+
+    Note over Alice,Channel: DEPOSIT
+    Alice->>Mainnet: Deposit (tokens to escrow ATA)
+    Note over Channel: Indexer detects deposit event,<br/>credits Alice's channel balance
+
+    Note over Alice,Channel: OFFCHAIN TRANSFERS
+    Alice->>Channel: SPL token transfer (via gateway)
+    Channel-->>Alice: Confirmed (~100 ms, no Mainnet fee)
+
+    Note over Alice,Mainnet: WITHDRAWAL
+    Alice->>Channel: WithdrawFunds (burns channel balance)
+    Note over Channel: Indexer detects burn (~1 s),<br/>operator submits ReleaseFunds
+    Channel->>Mainnet: ReleaseFunds (with SMT exclusion proof)
+    Mainnet-->>Alice: Tokens released to Mainnet wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="769e8bf99c19">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm.svg" alt="Channel Lifecycle diagram" />
+</div>
+
+1. **Utworzenie instancji** - Administrator wywołuje `CreateInstance`, tworząc PDA `Instance`
+   i konfigurując dozwolone mint-y.
+2. **Wpłata** - Użytkownicy wpłacają tokeny SPL do escrow za pomocą instrukcji `Deposit`.
+   Tokeny trafiają na associated token account instancji.
+3. **Transfery offchain** - Użytkownicy wysyłają transfery przez bramę. Transfery
+   są sekwencjonowane i wykonywane w sieci kanału bez angażowania Mainnetu.
+4. **Inicjacja wypłaty** - Użytkownik wywołuje `WithdrawFunds` w programie Withdraw
+   (po stronie kanału), aby spalić swoje saldo i zasygnalizować wypłatę.
+5. **Rozliczenie w Mainnecie** - Operator przedstawia prawidłowy dowód wykluczenia SMT i
+   wywołuje `ReleaseFunds` w programie Escrow (Mainnet), uwalniając tokeny do
+   portfela użytkownika.
+6. **Rotacja drzewa** - Gdy SMT zbliża się do pojemności maksymalnej (65 536 liści),
+   operator wywołuje `ResetSmtRoot`, aby wymienić drzewo i rozpocząć nowy epoch.
+
+### Transfer
+
+```mermaid
+sequenceDiagram
+    participant Alice
+    participant Bob
+    participant GW as Gateway
+    participant Pipeline as Write Node Pipeline
+    participant DB as Channel State
+
+    Alice->>GW: SPL token transfer to Bob
+    GW->>Pipeline: Route to write node
+
+    Note over Pipeline: 1. Dedup - reject duplicates and replays<br/>2. SigVerify - validate signatures<br/>3. Sequencer - order into conflict-free batch<br/>4. Executor - apply to offchain account state<br/>5. Settler - commit to database, update blockhash
+
+    Pipeline->>DB: Commit updated balances
+    GW-->>Alice: Confirmed (offchain, not recorded on Mainnet)
+    Note over Bob: Balance updated in channel state
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9be46cc54c85">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85.svg" alt="Transfer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm.svg" alt="Transfer diagram" />
+</div>
+
+### Wypłata
+
+```mermaid
+sequenceDiagram
+    participant Bob
+    participant Channel as Private Channel Network
+    participant Indexer as indexer-private-channel
+    participant Operator as operator-private-channel
+    participant Mainnet as Solana Mainnet
+
+    Bob->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>Bob: Burn confirmed offchain
+
+    Note over Indexer: Polls gateway every 1 s
+    Indexer->>Channel: Detect burn event
+    Indexer->>Indexer: Write pending withdrawal to database
+
+    Operator->>Indexer: Pick up pending record
+    Operator->>Mainnet: ReleaseFunds (SMT exclusion proof)
+    Mainnet-->>Bob: Tokens transferred to Mainnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="fbdcc12b1f66">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66.svg" alt="Withdrawal diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm.svg" alt="Withdrawal diagram" />
+</div>
+
+## Kiedy używać kanałów prywatnych
+
+Używaj kanałów prywatnych, gdy Twoja aplikacja wymaga:
+
+- **Przepustowości offchain** - wolumen transferów przeciążyłby TPS Solany lub
+  potrzebujesz potwierdzenia w czasie krótszym niż sekunda
+- **Prywatności** - tożsamości kontrahentów i kwoty transferów nie mogą być widoczne
+  onchain
+- **Braku opłat za transfer** - częste transfery, w których koszt w SOL
+  za pojedynczą transakcję jest zaporowy
+
+Zamiast tego używaj natywnych transferów SPL, gdy:
+
+- Wymagana jest **kompozycyjność onchain** (DeFi, swapy, pożyczki; inne programy
+  muszą mieć możliwość obserwowania transferu lub reagowania na niego)
+- **Rozliczenie pojedynczego transferu** jest wystarczające, a prywatność nie ma znaczenia
+- **Infrastruktura bramy** jest niedostępna lub jej użycie jest nieopłacalne operacyjnie

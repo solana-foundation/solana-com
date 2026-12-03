@@ -1,0 +1,105 @@
+---
+title: Best practices voor productie
+description:
+  Gebruik Keychain-signing-backends veilig in productie, met aandacht voor functiescheiding, sleutelrotatie, toegang met minimale rechten, beschikbaarheid, transportbeveiliging, monitoring en audit.
+related:
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
+---
+
+Keychain abstraheert de signing-backend, maar het beheren van een signer in productie
+blijft de verantwoordelijkheid van de operator. Deze praktijken gelden voor alle backends;
+zie [Een backend kiezen](/developers/docs/tools/keychain/choosing-a-backend) om
+een backend te selecteren.
+
+## Scheid hot en cold signers
+
+Gebruik een operationele ("hot") signer met een laag saldo voor frequente, geautomatiseerde
+transacties en een aparte signer met hoge waarde ("cold") voor treasury-transacties.
+Laat de cold signer ondersteunen door MPC-custody of een cloud-HSM en eis goedkeuringsbeleid
+voordat er wordt ondertekend. Omdat de interface identiek is, kan elke rol
+een andere backend gebruiken zonder dat de aanroepen hoeven te veranderen.
+
+## Roteer sleutels weloverwogen
+
+Bij een keypair-account is het adres de publieke sleutel, dus het roteren van de sleutel
+levert een nieuw adres op. Plan rotatie als een migratie: richt een nieuwe sleutel in, wijs de
+relevante autoriteiten opnieuw toe (of verplaats de fondsen) naar het nieuwe adres en zet daarna de oude
+buiten gebruik. Gebruik aparte sleutels per omgeving, zodat devnet-sleutels nooit worden hergebruikt op
+mainnet.
+
+## Verleen toegang met minimale rechten
+
+Beperk de inloggegevens van elke backend tot het minimum dat nodig is om te ondertekenen. Voor AWS KMS
+zijn dat `kms:Sign`, `kms:DescribeKey` en `kms:GetPublicKey` op de specifieke sleutel
+(de beschikbaarheidscontrole gebruikt de laatste twee); geef de voorkeur aan IAM-rollen boven statische
+inloggegevens. Pas hetzelfde principe toe op Vault-beleid en API-sleutels van beheerde wallets.
+
+## Plan voor beschikbaarheid
+
+Remote backends zijn afhankelijk van een netwerkservice. Controleer de beschikbaarheid voordat je op
+een signer vertrouwt (`isAvailable()` in TypeScript, `is_available()` in Rust en
+Python, en `IsAvailable(ctx)` in Go), probeer mislukte aanroepen van signers die alleen ondertekenen opnieuw met backoff,
+en definieer een terugvaloptie voor storingen. Probeer een backend die ook uitzendt (Crossmint, Fordefi native auto-modus)
+niet blindelings opnieuw: zie
+[Onbevestigde broadcasts afhandelen](#handle-unconfirmed-broadcasts).
+
+## Onbevestigde broadcasts afhandelen
+
+Crossmint en Fordefi native auto-modus ondertekenen en verzenden aan de serverzijde, dus een
+mislukte aanroep betekent niet dat er niets is aangekomen. Wanneer de provider de transactie
+mogelijk heeft geaccepteerd, meldt Keychain `BROADCAST_UNCONFIRMED`
+(`SignerError::BroadcastUnconfirmed` in Rust). De fout bevat de transactie-id van de provider
+wanneer het aanmaken is geaccepteerd, en bevat altijd de idempotentiesleutel
+waaronder het aanmaken is verzonden, afgeleid van het bericht.
+
+- Stem eerst met de provider af aan de hand van de transactie-id voordat je iets
+  anders doet.
+- Het opnieuw verzenden van de byte-identieke transactie is veilig: de idempotentiesleutel
+  voorkomt duplicaten.
+- Het opnieuw opbouwen van de transactie (bijvoorbeeld met een nieuwe blockhash) levert een nieuwe sleutel
+  op en dus een nieuwe overboeking.
+
+## Bescherm geheimen en transport
+
+- Remote backends dwingen HTTPS af op geconfigureerde basis-URL's, weigeren redirects en
+  passen een standaard time-out voor verzoeken toe. Vault vormt geen uitzondering: elke taal weigert
+  standaard een gewoon HTTP-adres, ook een loopback `vault server -dev`. Voor
+  lokale ontwikkeling voer je `vault server -dev-tls` uit en vertrouw je het CA-certificaat dat het
+  afdrukt als `VAULT_CACERT`. Alleen Rust en Go kunnen kiezen voor gewoon HTTP:
+  - Rust: bouw de signer met `VaultSigner::with_client_builder`. Het behoudt het
+    no-redirect-beleid en laat TLS over aan de builder die je meegeeft.
+  - Go: stel `HTTPClient` in in `vault.Config`. Een client die je zelf aanlevert slaat de HTTPS-
+    en redirectcontroles over, dus weiger redirects in de `CheckRedirect` ervan.
+  - TypeScript en Python hebben geen optie voor gewoon HTTP. Gebruik `vault server -dev-tls`.
+- Lever API-sleutels, tokens en inloggegevens aan vanuit een secret manager of omgevingsvariabelen.
+  Hardcode ze nooit en commit ze nooit naar versiebeheer.
+- Keychain saneert foutreacties om te voorkomen dat geheimen in logs lekken; houd
+  je eigen logging vrij van onbewerkte inloggegevens en sleutelmateriaal.
+
+## Monitor en audit het ondertekenen
+
+Volg het slagingspercentage, de latentie en het aantal fouten van het ondertekenen en stel waarschuwingen in voor pieken.
+Zie de metrics in
+[Productieklaarheid](/developers/docs/tools/security#monitoring).
+Schakel auditlogs aan de providerzijde in (KMS, Vault of custodian) en stem ze af
+met de transacties die je applicatie indient.
+
+## Weet wat Keychain controleert
+
+- Keychain valideert de signing-stap, niet je transactie: er is geen
+  simulatie, geen controle van de transactie-inhoud en geen policy engine. Dwing die af
+  in je applicatie of in de beleidsinstellingen van de provider.
+- Fordefi native handmatige modus herschrijft de transactie (blockhash, Compute Budget-
+  feeinstructies) voordat deze wordt ondertekend. Ga verder met de transactie die wordt geretourneerd,
+  nooit met de transactie die je hebt ingediend, en voer die uit vóór elke andere signer.
+- Rust zet tussenliggende sleutelbuffers op nul; Python en Go kunnen dat niet. Behandel bij de Memory-
+  backend in die talen het volledige procesgeheugen als gevoelig.
+- Bij Ledger is het scherm van het apparaat de enige betrouwbare beschrijving van wat er
+  wordt ondertekend. Schakel de functie `unsafe-debug` of `TRACE`-logging voor
+  `solana_remote_wallet` niet in in productie, aangezien beide details van het apparaat en de transactie
+  loggen.
+
+Zie het
+[beveiligingsmodel](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)
+voor het volledige plaatje.

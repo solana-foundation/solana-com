@@ -1,0 +1,422 @@
+---
+title: ウォレット接続
+description: Wallet Standard を使用して Solana ウォレットを接続する
+---
+
+<Warning>
+  **Commerce Kit は今後メンテナンスされません**
+
+  Commerce Kit パッケージは、今後更新や修正が提供されません。新しい決済連携には [Solana Pay](/developers/docs/tools/solana-pay) をご利用ください。
+</Warning>
+
+`@solana-commerce/connector` パッケージは、[Wallet Standard](https://github.com/wallet-standard/wallet-standard) をベースにしたヘッドレスのウォレット接続機能を提供します。ウォレットの検出、接続状態、アカウント管理、自動再接続を管理します。このパッケージはフレームワークに依存しないよう設計されており、React バインディングも含まれています。Solana Commerce Kit 向けに構築されており、[@solana/kit](https://github.com/anza-xyz/kit) と互換性があります。
+
+<Frame caption="ウォレット接続">
+  ![ウォレット接続](/docs-assets/assets/docs/tools/commerce-kit/connector.png)
+</Frame>
+
+## インストール
+
+```bash
+npm install @solana-commerce/connector
+```
+
+## プロバイダーの設定
+
+### `ConnectorProvider`
+
+`ConnectorProvider` コンポーネントはアプリケーションをラップし、すべての子コンポーネントにウォレット接続状態を提供します。コンポーネントのマウント/アンマウントのサイクルをまたいで維持される、シングルトンの `ConnectorClient` インスタンスを管理します。
+
+#### Props
+
+すべての設定は `config` プロパティで渡します。
+
+- **`config`** (`ConnectorConfig`、省略可) - コネクター用の設定オブジェクト。すべてのフィールドは省略可能です。
+
+#### `ConnectorConfig`
+
+ウォレット接続の動作を設定するオブジェクトです。
+
+##### オプションフィールド
+
+- **`autoConnect`** (`boolean`) - `true` の場合、マウント時に最後に使用したウォレットへ自動的に再接続します。ウォレットの設定は、構成済みのストレージ(デフォルトは `localStorage`)に保存されます。デフォルト: `false`。
+
+- **`debug`** (`boolean`) - 接続フロー、アカウントの変更、エラーをデバッグするための詳細なコンソールログを有効にします。ログには `[Connector]` や `[ConnectorProvider]` などのプレフィックスが付きます。デフォルト: `false`。
+
+- **`accountPollingIntervalMs`** (`number`) - ウォレットが `standard:events` 機能をサポートしていない場合に、アカウントの変更を確認するポーリング間隔(ミリ秒)。最近のウォレットの多くはイベントをサポートしているため、ポーリングはフォールバックです。デフォルト: `1500`(1.5秒)。
+
+- **`storage`** (`Storage`) - ウォレットの設定を永続化するためのカスタムストレージアダプター。次のメソッドを実装する必要があります。
+  - `getItem(key: string): string | null`
+  - `setItem(key: string, value: string): void`
+  - `removeItem(key: string): void`
+
+  デフォルト: 利用可能な場合は `window.localStorage`(ブラウザのみ)。React Native(`AsyncStorage`)や、SSR に対応したカスタムストレージにはこれを使用します。
+
+#### プロバイダーのアーキテクチャ
+
+プロバイダーは、参照カウントを用いた**シングルトンパターン**を採用しています。
+
+- 複数の `ConnectorProvider` インスタンスが同じ `ConnectorClient` を共有します
+- クライアントは最初のマウント時に作成され、アンマウントされても維持されます
+- すべてのプロバイダーがアンマウントされると、素早い再マウントに対応するため、クリーンアップが5秒遅延されます
+- クリーンアップ時に、ウォレットが切断され、すべてのイベントリスナーが削除されます
+
+この設計により、ルート変更やコンポーネントの更新中にウォレットが切断されるのを防ぎます。
+
+---
+
+## フック
+
+### `useConnector()`
+
+ウォレット接続状態とアクションにアクセスするための主要なフックです。`ConnectorProvider` 内で使用する必要があります。
+
+次の内容を含む `ConnectorSnapshot` オブジェクトを返します。
+
+#### 状態プロパティ
+
+- **`wallets`** (`WalletInfo[]`) - 検出された、Wallet Standard 互換のすべてのウォレットの配列。ウォレットがインストールまたはアンインストールされると自動的に更新されます。各ウォレットには、名前、アイコン、機能などのメタデータが含まれます。[WalletInfo](#walletinfo) を参照してください。
+
+- **`selectedWallet`** (`Wallet | null`) - 現在接続されている Wallet Standard のウォレットオブジェクト。切断時は `null` です。これは Wallet Standard API から取得した生のウォレットインスタンスです。
+
+- **`connected`** (`boolean`) - 接続ステータス。ウォレットが接続されていてアカウントが利用可能な場合は `true` です。UI の条件付きレンダリングに使用します。
+
+- **`connecting`** (`boolean`) - ウォレット接続中のローディング状態。`select()` を呼び出してから接続結果を受け取るまでの間は `true` です。ローディングインジケーターの表示やボタンの無効化に使用します。
+
+- **`accounts`** (`AccountInfo[]`) - 接続されたウォレットのアカウントの配列。ほとんどのウォレットは1つのアカウントを提供しますが、複数をサポートするものもあります。ウォレットイベントまたはポーリングにより自動的に更新されます。[AccountInfo](#accountinfo) を参照してください。
+
+- **`selectedAccount`** (`string | null`) - 現在選択されているアカウントのアドレス(base58 エンコードされた公開鍵)。ウォレットが新しいアカウントで接続した場合、そのアカウントが自動的に選択されます。それ以外の場合は、以前に選択されたアカウントが維持されます。
+
+#### アクションメソッド
+
+- **`select`** (`(walletName: string) => Promise<void>`) - 名前を指定してウォレットに接続します(例: `"Phantom"`、`"Solflare"`)。ウォレット名は、検出されたウォレットの `name` フィールドと完全に一致する必要があります。
+
+  **処理の流れ:**
+  1. `connecting: true` を設定する
+  2. ウォレットの `standard:connect` 機能を呼び出す
+  3. ウォレットからアカウントを取得する
+  4. ウォレットイベントをサブスクライブする(イベントが利用できない場合はポーリングを開始する)
+  5. ウォレットの設定を構成済みのストレージに保存する
+  6. アカウントと選択中のアカウントで状態を更新する
+
+  **スロー:** ウォレットが見つからない場合、ウォレットが connect をサポートしていない場合、またはユーザーが接続を拒否した場合にエラーをスローします。
+
+- **`disconnect`** (`() => Promise<void>`) - 現在のウォレットを切断し、すべての状態をクリーンアップします。
+
+  **処理の流れ:**
+  1. ウォレットイベントのサブスクライブを解除する
+  2. アカウントのポーリングを停止する
+  3. 利用可能な場合、ウォレットの `standard:disconnect` 機能を呼び出す
+  4. 選択中のウォレット、アカウント、および選択中のアカウントをクリアする
+  5. ストレージからウォレットの設定を削除する
+
+  エラーをスローすることはありません(デバッグが有効な場合は、エラーがログに記録されます)。
+
+- **`selectAccount`** (`(address: string) => Promise<void>`) - 選択中のアカウントを、接続中のウォレットの別のアドレスに切り替えます。アドレスが現在のアカウント配列に存在しない場合は、再接続をトリガーして最新のアカウントを取得します。
+
+  **スロー:** ウォレットが接続されていない場合、または再接続後も指定したアカウントが見つからない場合にエラーをスローします。
+
+### `useConnectorClient()`
+
+高度なユースケース向けに、基盤となる `ConnectorClient` インスタンスへ直接アクセスできます。
+
+**戻り値:** `ConnectorClient | null` - シングルトンのクライアントインスタンス。`ConnectorProvider` の外で使用した場合は `null` です。
+
+**ユースケース:**
+
+- `getConnectorState()` に直接アクセスして、命令的に状態を読み取る
+- `subscribe(listener)` による手動サブスクリプションで、カスタムの状態リスナーを使用する
+- `destroy()` を呼び出して強制的にクリーンアップする(通常の使用では推奨されません)
+
+**例:**
+
+```tsx
+const client = useConnectorClient();
+
+// Get current state without triggering re-render
+const state = client?.getConnectorState();
+
+// Subscribe to state changes manually
+useEffect(() => {
+  if (!client) return;
+  const unsubscribe = client.subscribe((state) => {
+    console.log("Wallet state changed:", state);
+  });
+  return unsubscribe;
+}, [client]);
+```
+
+---
+
+## 型定義
+
+### `WalletInfo`
+
+検出されたウォレットに関するメタデータです。
+
+```typescript
+interface WalletInfo {
+  wallet: Wallet; // Raw Wallet Standard wallet object
+  name: string; // Display name (e.g., "Phantom", "Solflare")
+  icon?: string; // Data URL for wallet icon (base64 encoded)
+  installed: boolean; // Always true (only installed wallets are discovered)
+  connectable?: boolean; // Whether wallet supports required features
+}
+```
+
+**`connectable` の要件:** ウォレットは、次の条件をサポートしている場合に接続可能です。
+
+- `standard:connect` 機能
+- `standard:disconnect` 機能
+- Solana チェーン(`wallet.chains` に `"solana"` が含まれていることで検出)
+
+接続できないウォレットも `wallets` 配列には含まれますが、選択することはできません。
+
+### `AccountInfo`
+
+ウォレットアカウントに関する情報です。
+
+```typescript
+interface AccountInfo {
+  address: string; // Base58-encoded public key
+  icon?: string; // Account-specific icon (data URL)
+  raw: WalletAccount; // Raw WalletAccount object from Wallet Standard
+}
+```
+
+`raw` フィールドから、追加のアカウントプロパティにアクセスできます。
+
+- `address: string` - Base58 エンコードされた公開鍵
+- `publicKey: Uint8Array` - 生の公開鍵のバイト列
+- `label?: string` - アカウントのラベル(ウォレットが提供している場合)
+- `icon?: string` - アカウント固有のアイコン(データ URL)
+- `chains: string[]` - このアカウントがサポートするチェーン
+- `features: string[]` - このアカウントがサポートする機能
+
+### `ConnectorSnapshot`
+
+`useConnector()` の戻り値の型で、状態とアクションを組み合わせたものです。
+
+```typescript
+type ConnectorSnapshot = ConnectorState & {
+  select: (walletName: string) => Promise<void>;
+  disconnect: () => Promise<void>;
+  selectAccount: (address: string) => Promise<void>;
+};
+
+interface ConnectorState {
+  wallets: WalletInfo[];
+  selectedWallet: Wallet | null;
+  connected: boolean;
+  connecting: boolean;
+  accounts: AccountInfo[];
+  selectedAccount: string | null;
+}
+```
+
+---
+
+## アカウント変更の検出
+
+コネクターは、ウォレットのアカウントが変更されたとき(ユーザーがウォレットでアカウントを追加/削除した場合や、アカウントを切り替えた場合)に自動的に検出します。次の2つの方式が使用されます。
+
+### イベントベース(推奨)
+
+ウォレットが `standard:events` をサポートしている場合、コネクターは `change` イベントをサブスクライブします。
+
+- アカウントが変更されると、リアルタイムで通知を受け取ります
+- より効率的です(ポーリング不要)
+- イベントには選択中のアカウントしか含まれないウォレットに対応するため、イベントと `wallet.accounts` の両方からアカウントを集約します
+
+### ポーリングによるフォールバック
+
+イベントがサポートされていない場合、コネクターは `wallet.accounts` をポーリングします。
+
+- `accountPollingIntervalMs` ごとに確認します(デフォルト: 1500ms)
+- アカウントのアドレスを比較して変更を検出します
+- アカウントが実際に変更された場合にのみ再レンダリングをトリガーします
+
+**アカウント選択のロジック:**
+
+- アカウントが変更された場合、選択中のアカウントがまだ存在するなら、それを維持します
+- 選択中のアカウントが削除された場合は、利用可能な最初のアカウントを選択します
+- 新しいアカウント(以前のアカウントにないもの)で接続した場合は、その新しいアカウントを優先します
+
+---
+
+## ストレージと自動接続
+
+### ストレージの永続化
+
+コネクターは、構成済みのストレージに1つのキーを保存します。
+
+- **キー:** `arc-connector:lastWallet`
+- **値:** ウォレット名(例: `"Phantom"`)
+
+ストレージ操作は try-catch でラップされており、次のようなケースに対応します。
+
+- `localStorage` が例外をスローするサンドボックス化された iframe
+- `window` が未定義の SSR 環境
+- `localStorage` が存在しない React Native
+
+ストレージが失敗した場合、コネクターは永続化なしで動作を続けます(エラーはスローされません)。
+
+### 自動接続の動作
+
+`autoConnect: true` の場合:
+
+1. マウント時に、ストレージから最後のウォレット名を読み取ります
+2. 100ms 待機します(ウォレットが登録されるのを待つため)
+3. ウォレットが検出されていれば `select(walletName)` を呼び出します
+4. 自動接続に失敗した場合は、無効な設定をストレージから削除します
+
+**セキュリティに関する注意:** 保存される設定はウォレット名(文字列)のみで、機密データではありません。認証/認可は、ウォレット自身の UI を通じてウォレット側で処理されます。
+
+---
+
+## 使用例
+
+### 基本的なウォレットボタン
+
+```tsx
+import { ConnectorProvider, useConnector } from "@solana-commerce/connector";
+
+function App() {
+  return (
+    <ConnectorProvider config={{ autoConnect: true }}>
+      <WalletButton />
+    </ConnectorProvider>
+  );
+}
+
+function WalletButton() {
+  const { wallets, select, disconnect, connected, accounts, connecting } =
+    useConnector();
+
+  if (!connected) {
+    return (
+      <div>
+        <h3>Connect Wallet</h3>
+        {wallets.map((wallet) => (
+          <button
+            key={wallet.name}
+            onClick={() => select(wallet.name)}
+            disabled={!wallet.connectable || connecting}
+          >
+            {wallet.icon && (
+              <img src={wallet.icon} alt={wallet.name} width={24} />
+            )}
+            {wallet.name}
+            {!wallet.connectable && " (Unsupported)"}
+          </button>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <p>Connected: {accounts[0]?.address.slice(0, 8)}...</p>
+      <button onClick={disconnect}>Disconnect</button>
+    </div>
+  );
+}
+```
+
+### 複数アカウントのセレクター
+
+```tsx
+function AccountSelector() {
+  const { accounts, selectedAccount, selectAccount } = useConnector();
+
+  if (accounts.length <= 1) return null;
+
+  return (
+    <select
+      value={selectedAccount || ""}
+      onChange={(e) => selectAccount(e.target.value)}
+    >
+      {accounts.map((account) => (
+        <option key={account.address} value={account.address}>
+          {account.raw.label || `${account.address.slice(0, 8)}...`}
+        </option>
+      ))}
+    </select>
+  );
+}
+```
+
+### 接続のモニタリング
+
+```tsx
+function ConnectionMonitor() {
+  const { connected, selectedWallet, accounts } = useConnector();
+
+  useEffect(() => {
+    if (connected) {
+      console.log("Wallet connected:", selectedWallet?.name);
+      console.log(
+        "Accounts:",
+        accounts.map((a) => a.address)
+      );
+    }
+  }, [connected, selectedWallet, accounts]);
+
+  return null;
+}
+```
+
+---
+
+## 対応ウォレット
+
+コネクターは、[Wallet Standard](https://github.com/wallet-standard/wallet-standard) を実装しているすべてのウォレットをサポートしています。次のようなものが含まれます。
+
+- **Phantom**
+- **Solflare**
+- **Backpack**
+- **Glow**
+- **Brave Wallet**
+- **Coinbase Wallet**
+- その他の Wallet Standard 互換ウォレット
+
+ウォレットは、Wallet Standard API に登録されると自動的に検出されます(設定は不要です)。
+
+---
+
+## ヘッドレスでの使用(React なし)
+
+React を使用しないアプリケーションやサーバーサイドで使用する場合は、`ConnectorClient` を直接使用します。
+
+```typescript
+import { ConnectorClient } from "@solana-commerce/connector";
+
+const connector = new ConnectorClient({
+  autoConnect: true,
+  debug: true
+});
+
+// Get current state
+const state = connector.getConnectorState();
+console.log("Available wallets:", state.wallets);
+
+// Connect to a wallet
+await connector.select("Phantom");
+
+// Subscribe to state changes
+const unsubscribe = connector.subscribe((state) => {
+  console.log("Connected:", state.connected);
+  console.log("Accounts:", state.accounts);
+});
+
+// Switch account
+await connector.selectAccount("account-address-here");
+
+// Disconnect
+await connector.disconnect();
+
+// Cleanup (removes all listeners and timers)
+connector.destroy();
+```
+
+**注:** `ConnectorClient` は独自に状態を管理し、React の再レンダリングをトリガーすることはありません。状態の変更は手動でサブスクライブする必要があります。

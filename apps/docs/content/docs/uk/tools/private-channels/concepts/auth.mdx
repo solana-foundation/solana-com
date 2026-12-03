@@ -1,0 +1,325 @@
+---
+title: Автентифікація та ролі
+description:
+  JWT-автентифікація та рольовий контроль доступу в Private Channels
+---
+
+## Огляд
+
+Private Channels містить необов’язковий Auth Service, який обмежує доступ до шлюзу
+за допомогою JWT-автентифікації та рольового контролю доступу (RBAC). Якщо
+автентифікацію вимкнено, шлюз приймає всі підключення. Якщо ввімкнено,
+клієнти повинні надавати чинний JWT у кожному запиті.
+
+Ця сторінка стосується обох аудиторій:
+
+- **Розробники** — реєстрація, вхід, верифікація гаманця та виконання
+  автентифікованих запитів
+- **Оператори** — увімкнення Auth Service, налаштування `JWT_SECRET` та
+  надання ролі `operator`
+
+## Увімкнення автентифікації
+
+Автентифікація вмикається встановленням непорожнього значення `JWT_SECRET` як на
+шлюзі, так і в Auth Service. Auth Service також потребує
+`AUTH_DATABASE_URL`.
+
+Якщо `JWT_SECRET` не задано, шлюз працює у відкритому режимі; токен
+не потрібен.
+
+> **Docker Compose:** Auth Service — це профіль Docker Compose, який **не
+> запускається за замовчуванням**. Щоб його додати, передайте `--profile auth` у вашу
+> команду `docker compose`, а також `--env-file .env`, щоб секрети на кшталт
+> `JWT_SECRET` і `POSTGRES_PASSWORD` справді підставлялися (Compose вимикає своє
+> автоматичне завантаження `.env`, щойно передано будь-який прапорець `--env-file`):
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## API Auth Service
+
+Усі ендпоінти розташовані за шляхом `/auth`. Auth Service прослуховує порт `AUTH_PORT`
+(за замовчуванням `8903`).
+
+### `POST /auth/register`
+
+Створення нового облікового запису. Усі користувачі реєструються з роллю `user`.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- Ім’я користувача: 5–32 символи, буквено-цифрові, а також `_` та `-`
+- Пароль: 6–128 символів
+- Повертає створеного користувача; пароль ніколи не повертається
+
+### `POST /auth/login`
+
+Автентифікація та отримання підписаного JWT, чинного протягом 24 годин.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+Повертає `{ "token": "<jwt>" }`. І неправильне ім’я користувача, і неправильний пароль повертають
+`401`, щоб запобігти перебору імен користувачів.
+
+### `POST /auth/challenge-wallet`
+
+Запит підписного виклику (challenge) для підтвердження володіння гаманцем Solana. Потрібен
+чинний JWT; тіла запиту немає.
+
+Повертає повідомлення, nonce і строк дії. Виклик спливає через 10 хвилин. Підпишіть
+`message` точно в тому вигляді, в якому його повернуто; воно містить ідентифікатор користувача та nonce:
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+Надішліть підписаний виклик, щоб зареєструвати гаманець як верифікований. Потрібен чинний
+JWT.
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+Сервіс відтворює повідомлення виклику, перевіряє підпис Ed25519
+і зберігає гаманець. Кожен nonce можна використати лише один раз; повторні запити
+відхиляються з помилкою `400 invalid or expired challenge`.
+
+Повертає `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`.
+
+### `GET /auth/wallets`
+
+Повертає список усіх верифікованих гаманців автентифікованого користувача. Потрібен чинний JWT.
+
+### `DELETE /auth/wallets/{pubkey}`
+
+Видаляє верифікований гаманець з облікового запису автентифікованого користувача. Потрібен чинний
+JWT. У разі успіху повертає `204`, або `400 wallet not associated with this user`, якщо
+гаманець не прив’язано до користувача.
+
+### `GET /health`
+
+Перевірка працездатності. Повертає `200` з порожнім тілом. Автентифікація не потрібна.
+
+## Структура JWT
+
+Токени використовують алгоритм HS256 і спливають через 24 години після випуску.
+
+| Claim  | Значення                           |
+| ------ | ------------------------------- |
+| `sub`  | UUID користувача                       |
+| `role` | `"user"` або `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | Unix-мітка часу (24 год від випуску) |
+
+> `iss` і `aud` присутні в payload JWT, але перевіряються
+> конфігурацією JWT шлюзу і не десеріалізуються в структуру claims
+> застосунку. Код прикладного рівня має доступ лише до `sub`, `role` та `exp`.
+
+Передайте токен у заголовку `Authorization`:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## Ролі
+
+### user
+
+Роль за замовчуванням під час реєстрації.
+
+- Доступ обмежено власними верифікованими гаманцями користувача
+- Заборонено: `getBlock`, `getTransaction`, `simulateTransaction`
+- Дозволено: викликати `Deposit` в Escrow Program, ініціювати виведення коштів через
+  `WithdrawFunds`
+
+### operator
+
+Підвищена роль. Її потрібно надавати безпосередньо; шляху самообслуговування для
+підвищення з `user` до `operator` немає.
+
+**Надайте роль** за допомогою Admin CLI (`auth-admin`, встановлений у Docker-образі
+сервісів). Він зчитує URL бази даних автентифікації з `AUTH_DATABASE_URL` і
+ідентифікує користувачів за іменем користувача:
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+Прямий SQL також працює:
+
+<Warning>
+  Це привілейована операція з базою даних. Відповідно обмежте доступ до бази даних
+  Auth Service і проводьте аудит будь-яких змін ролей.
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**Реєстрація гаманця в обхід процесу самоверифікації (Admin CLI, `auth-admin`,
+ті самі змінні середовища, що й вище):**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+Це напряму вставляє верифікований гаманець у таблицю `verified_wallets`,
+минаючи процес challenge/verify. Застосовує обмеження унікальності для
+`(user_id, pubkey)`. Вона **не** надає роль `operator` сама по собі; для цього використайте
+`set-role` або SQL-оновлення вище. Ця команда призначена для прив’язування
+гаманця до облікового запису (наприклад, службового облікового запису) без потреби в
+інтерактивному процесі challenge/verify.
+
+**Можливості:**
+
+- Оминає всі перевірки володіння гаманцем
+- Повний доступ до всіх RPC-методів шлюзу, зокрема `getBlock`,
+  `getTransaction`, `simulateTransaction`
+- Необхідна для: `ReleaseFunds`, `ResetSmtRoot` (`RotateBitmap` в upstream `main`)
+
+## Повний процес автентифікації
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## Виконання автентифікованих запитів
+
+Надсилайте токен з кожним запитом до шлюзу. Цей приклад зчитує баланс
+token account каналу користувача, який роль `user` може запитувати, оскільки
+власник облікового запису — один із верифікованих гаманців користувача:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+RPC каналу обслуговує лише методи з
+[матриці доступу](#rpc-method-access-matrix) нижче. У ньому немає `getBalance`, тому
+читайте баланси токенів через `getTokenAccountBalance`.
+
+## Ендпоінти шлюзу
+
+Ці ендпоінти не потребують автентифікації:
+
+| Ендпоінт  | Метод | Опис                               | Успіх                  | Помилка                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | Перевірка працездатності                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | Глибока перевірка готовності; опитує вузли запису та читання | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+Довідник щодо `JWT_SECRET` і змінних середовища шлюзу див. у
+[довіднику з конфігурації](/developers/docs/tools/private-channels/operators/configuration).
+
+## Матриця доступу до RPC-методів
+
+Шлюз розпізнає наведені нижче методи. Коли встановлено `JWT_SECRET`,
+доступ залежить від ролі в JWT:
+
+| Метод                        | Маршрут      | Без JWT | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | Вузол запису | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | Вузол читання  | ✓      | ✓                | ✓          |
+| `getSlot`                     | Вузол читання  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | Вузол читання  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | Вузол читання  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | Вузол читання  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | Вузол читання  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | Вузол читання  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | Вузол читання  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | Вузол читання  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | Вузол читання  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | Вузол читання  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | Вузол читання  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | Вузол читання  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | Вузол читання  | ✓      | ✓                | ✓          |
+| `getSupply`                   | Вузол читання  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | Вузол читання  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | Вузол читання  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | Вузол читання  | 401    | перевірка власника¹ | ✓          |
+| `getTokenAccountBalance`      | Вузол читання  | 401    | перевірка власника¹ | ✓          |
+| `getSignaturesForAddress`     | Вузол читання  | 401    | перевірка власника¹ | ✓          |
+| `getBlock`                    | Вузол читання  | 401    | 403              | ✓          |
+| `getTransaction`              | Вузол читання  | 401    | 403              | ✓          |
+| `simulateTransaction`         | Вузол читання  | 401    | 403              | ✓          |
+
+¹ **Перевірка власника**: для облікового запису SPL Token (поле owner — `TokenkegQ...`
+або `TokenzQ...`, дані не менше 165 байтів) шлюз перевіряє, що
+поле `owner` або `delegate` збігається з одним із верифікованих гаманців автентифікованого
+користувача. Для будь-якого іншого типу облікового запису (гаманець System Program або невідомий
+PDA) натомість перевіряється, чи є сам запитуваний pubkey одним із верифікованих
+гаманців користувача, оскільки такі облікові записи не мають поля owner/delegate для перевірки.
+Якщо будь-яка з перевірок не пройдена, повертається 403.
+
+² Не обслуговується в коміті `c9e2240` — версії, на яку орієнтована ця документація;
+upstream `main` його додає.

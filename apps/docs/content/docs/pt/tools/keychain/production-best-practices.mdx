@@ -1,0 +1,106 @@
+---
+title: Boas práticas para produção
+description:
+  Opere com segurança os backends de assinatura do Keychain em produção, abrangendo separação de funções, rotação de chaves, acesso com privilégio mínimo, disponibilidade, segurança de transporte, monitoramento e auditoria.
+related:
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
+---
+
+O Keychain abstrai o backend de assinatura, mas operar um assinador em produção
+continua sendo responsabilidade do operador. Estas práticas se aplicam a todos os backends;
+consulte [Como escolher um backend](/developers/docs/tools/keychain/choosing-a-backend) para
+escolher um.
+
+## Separe os assinadores hot e cold
+
+Use um assinador operacional de saldo baixo ("hot") para transações frequentes e
+automatizadas, e um assinador separado de alto valor ("cold") para movimentações de tesouraria.
+Sustente o assinador cold com custódia MPC ou um HSM na nuvem e exija políticas de
+aprovação antes de ele assinar. Como a interface é idêntica, cada função pode usar
+um backend diferente sem alterar os pontos de chamada.
+
+## Faça a rotação de chaves de forma deliberada
+
+Em uma conta keypair, o endereço é a chave pública, portanto rotacionar a chave
+gera um novo endereço. Planeje a rotação como uma migração: provisione uma nova chave, reatribua as
+autoridades relevantes (ou mova os fundos) para o novo endereço e, em seguida, desative a
+antiga. Use chaves distintas por ambiente, para que as chaves da devnet nunca sejam reutilizadas na
+mainnet.
+
+## Conceda acesso com privilégio mínimo
+
+Limite as credenciais de cada backend ao mínimo necessário para assinar. No AWS KMS,
+isso significa `kms:Sign`, `kms:DescribeKey` e `kms:GetPublicKey` na chave específica
+(a verificação de disponibilidade usa as duas últimas); prefira funções do IAM a
+credenciais estáticas. Aplique o mesmo princípio às políticas do Vault e às chaves de API de
+carteiras gerenciadas.
+
+## Planeje a disponibilidade
+
+Os backends remotos dependem de um serviço de rede. Verifique a disponibilidade antes de confiar
+em um assinador (`isAvailable()` em TypeScript, `is_available()` em Rust e
+Python, e `IsAvailable(ctx)` em Go), tente novamente as falhas de assinatura pura com backoff
+e defina um caminho alternativo para indisponibilidades. Não repita às cegas um backend
+que faz broadcast (Crossmint, modo automático nativo da Fordefi): consulte
+[Tratar broadcasts não confirmados](#handle-unconfirmed-broadcasts).
+
+## Trate broadcasts não confirmados
+
+O Crossmint e o modo automático nativo da Fordefi assinam e fazem o broadcast no lado do servidor, então uma
+chamada com falha não significa que nada foi registrado. Quando o provedor pode ter aceitado
+a transação, o Keychain informa `BROADCAST_UNCONFIRMED`
+(`SignerError::BroadcastUnconfirmed` em Rust). O erro traz o ID da transação do
+provedor quando a criação foi aceita e sempre traz a chave de
+idempotência sob a qual a criação foi enviada, derivada da mensagem.
+
+- Concilie com o provedor usando o ID da transação antes de fazer qualquer outra
+  coisa.
+- Reenviar a transação byte a byte idêntica é seguro: a chave de idempotência
+  a deduplica.
+- Reconstruir a transação (com um novo blockhash, por exemplo) gera uma nova chave
+  e, portanto, uma nova transferência.
+
+## Proteja segredos e o transporte
+
+- Os backends remotos exigem HTTPS nas URLs base configuradas, rejeitam redirecionamentos e
+  aplicam um tempo limite de requisição padrão. O Vault não é exceção: todas as linguagens rejeitam
+  por padrão um endereço HTTP simples, inclusive um `vault server -dev` em loopback. Para
+  desenvolvimento local, execute `vault server -dev-tls` e confie no certificado da CA que ele
+  exibe como `VAULT_CACERT`. Somente Rust e Go podem optar por HTTP simples:
+  - Rust: crie o assinador com `VaultSigner::with_client_builder`. Ele mantém a
+    política de não redirecionamento e deixa o TLS a cargo do builder que você passar.
+  - Go: defina `HTTPClient` em `vault.Config`. Um cliente fornecido por você ignora as verificações
+    de HTTPS e de redirecionamento, então recuse redirecionamentos em seu `CheckRedirect`.
+  - TypeScript e Python não têm opção de HTTP simples. Use `vault server -dev-tls`.
+- Forneça chaves de API, tokens e credenciais a partir de um gerenciador de segredos ou de variáveis
+  de ambiente. Nunca as coloque diretamente no código nem as envie para o controle de versão.
+- O Keychain higieniza as respostas de erro para evitar o vazamento de segredos nos logs; mantenha
+  seus próprios logs livres de credenciais em texto puro e de material de chaves.
+
+## Monitore e audite as assinaturas
+
+Acompanhe a taxa de sucesso, a latência e o número de falhas das assinaturas, e configure alertas para picos.
+Consulte as métricas em
+[Prontidão para produção](/developers/docs/tools/security#monitoring).
+Ative os logs de auditoria do lado do provedor (KMS, Vault ou custodiante) e concilie-os
+com as transações enviadas pela sua aplicação.
+
+## Saiba o que o Keychain verifica
+
+- O Keychain valida a etapa de assinatura, não a sua transação: não há
+  simulação, verificação do conteúdo da transação nem mecanismo de políticas. Aplique essas medidas
+  na sua aplicação ou nos controles de política do provedor.
+- O modo manual nativo da Fordefi reescreve a transação (blockhash, instruções de taxa do
+  Compute Budget) antes de assiná-la. Continue a partir da transação que ele retorna,
+  nunca da que você enviou, e execute-o antes de qualquer outro assinador.
+- O Rust zera os buffers intermediários de chaves; o Python e o Go não conseguem. Com o backend
+  Memory nessas linguagens, trate toda a memória do processo como sensível.
+- Com o Ledger, a tela do dispositivo é a única descrição confiável do que está
+  sendo assinado. Não ative o recurso `unsafe-debug` nem o log `TRACE` de
+  `solana_remote_wallet` em produção, pois ambos registram detalhes do dispositivo e da
+  transação.
+
+Consulte o
+[modelo de segurança](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)
+para ter o panorama completo.

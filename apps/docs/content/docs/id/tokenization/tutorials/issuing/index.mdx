@@ -1,0 +1,210 @@
+---
+title: Menerbitkan token dengan gerbang akses
+sidebarTitle: "Ringkasan"
+description:
+  Bangun mint Token-2022 yang akunnya dibekukan sejak awal, batasi siapa yang boleh memegangnya dengan allowlist onchain, dan jalankan kontrol yang dioperasikan penerbit setiap hari.
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/design/choosing-controls
+related:
+  - /developers/docs/tokenization/tutorials/issuing/create-the-mint
+  - /developers/docs/tokens/extensions
+  - /developers/cookbook/tokens/create-mint-with-extensions
+"og:title": Issue a Gated Token-2022 Mint on Solana
+"twitter:title": Issue a Gated Token-2022 Mint on Solana
+---
+
+import Common from "/snippets/examples/paths/assets/gated-token/common.mdx";
+import Gate from "/snippets/examples/paths/assets/gated-token/gate.mdx";
+
+Tutorial ini membangun satu token dalam tiga langkah. Hasil akhirnya adalah mint Token-2022
+yang akunnya dibekukan sejak awal, pemegangnya dibatasi oleh allowlist onchain,
+dan kewenangan jeda (pause), transfer paksa, burn, serta metadata dipisahkan pada
+kunci yang berbeda. Keputusan desain di balik mint tersebut dijelaskan dalam
+[memilih kontrol token](/developers/docs/tokenization/design/choosing-controls).
+
+<Columns cols={2}>
+  <Card title="1. Buat mint" href="/developers/docs/tokenization/tutorials/issuing/create-the-mint">
+    Mint dengan metadata, jeda (pause), permanent delegate, burn berizin, allowlist
+    onchain, dan akun yang dibekukan secara default, dengan otoritas operasional
+    pada kunci yang berbeda.
+  </Card>
+  <Card title="2. Batasi para pemegang" href="/developers/docs/tokenization/tutorials/issuing/gate-the-holders">
+    Masukkan sebuah alamat ke allowlist, lihat akunnya dicairkan (thaw), dan pastikan bahwa
+    alamat yang tidak ada dalam daftar tidak dapat memegang token.
+  </Card>
+  <Card title="3. Operasikan token" href="/developers/docs/tokenization/tutorials/issuing/operate-the-token">
+    Bekukan satu akun, jeda token, paksa sebuah transfer, lakukan burn dengan dan
+    tanpa pemegang, lalu keluarkan sebuah dompet dari daftar.
+  </Card>
+</Columns>
+
+Setiap langkah adalah skrip singkat yang membaca file kunci dari `~/.config/solana` dan
+alamat mint dari variabel lingkungan, sehingga Anda menjalankannya satu
+demi satu dari terminal. Setiap blok kode di halaman ini sudah diuji. Sebagian besar langkah
+ditampilkan dalam keempat implementasi; jika suatu langkah hanya ditampilkan untuk sebagian
+implementasi, halaman akan menyebutkannya. Keluaran di bawahnya adalah hasil cetak skrip tersebut pada jaringan
+uji lokal ([Surfpool](/developers/docs/tools/surfpool)).
+
+## Sebelum memulai
+
+Anda memerlukan [Solana CLI](/developers/docs/quickstart) untuk file kunci
+dan transfer, serta Node.js 20.18 atau yang lebih baru untuk implementasi TypeScript, atau
+toolchain Rust untuk implementasi Rust.
+
+### 1. Buat proyek
+
+<Tabs>
+  <Tab title="Mosaic SDK">
+    Skrip menggunakan `await` tingkat atas, sehingga proyek harus berupa proyek
+    ES module. Mosaic SDK dan klien Token ACL yang digunakannya mendeklarasikan
+    `@solana/kit` 6 dan klien Token-2022 yang lebih lama; `overrides` menjaga
+    proyek tetap menggunakan satu salinan Kit 8 beserta `@solana/sysvars`-nya, dan memberi klien Token
+    ACL klien Token-2022 yang dibangun untuk Kit 8.
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/sysvars]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=^0.19.0'
+    npm install @solana/kit@8 @solana/mosaic-sdk@0.2.0
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Kit">
+    Skrip menggunakan `await` tingkat atas, sehingga proyek harus berupa proyek
+    ES module. Klien Token ACL mendeklarasikan `@solana/kit` 6 dan
+    `@solana-program/token-2022` yang lebih lama; `overrides` menjaga proyek tetap menggunakan satu salinan
+    dari masing-masing.
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=$@solana-program/token-2022'
+    npm install @solana/kit@8 @solana-program/system@0.15 \
+      @solana-program/token-2022@0.19 @solana/token-acl-sdk @solana/token-acl-gate-sdk
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Web3.js v3">
+    Skrip menggunakan `await` tingkat atas, sehingga proyek harus berupa proyek
+    ES module. Klien Token ACL mendeklarasikan `@solana/kit` 6 dan
+    `@solana-program/token-2022` yang lebih lama; `overrides` menjaga proyek tetap menggunakan salinan
+    Kit yang dipakai web3.js v3, serta satu salinan klien Token-2022.
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=$@solana-program/token-2022'
+    npm install @solana/web3.js @solana/kit@8 @solana-program/system@0.15 \
+      @solana-program/token-2022@0.19 @solana/token-acl-sdk @solana/token-acl-gate-sdk
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Rust">
+    Klien Rust yang dipublikasikan untuk Token ACL dan program gerbangnya mengunci
+    `spl-token-2022-interface` 2.x, yang lebih lama daripada ekstensi Permissioned Burn
+    yang digunakan mint ini, sehingga crate membangun instruksi tersebut sendiri
+    (`src/acl.rs`, di bawah).
+
+    ```bash Terminal
+    cargo new --lib gated-token && cd gated-token && mkdir src/bin
+    cargo add anyhow tokio --features tokio/full
+    cargo add solana-client@=4.2.2 solana-sdk@4 solana-commitment-config@3 \
+      solana-system-interface@3 solana-account-decoder-client-types@4 \
+      spl-token-2022-interface@3 spl-token-metadata-interface@1
+    ```
+
+    Setiap langkah adalah sebuah binary di `src/bin`, dijalankan dengan
+    `cargo run --release --bin <step> -- <arguments>`.
+  </Tab>
+</Tabs>
+
+<Warning>
+Mosaic SDK dan klien Token ACL masih berversi di bawah 1.0, dan rilis minor dapat
+mengubah API-nya. Tutorial ini diuji dengan `@solana/mosaic-sdk`
+0.2.0, `@solana/token-acl-sdk` 0.4.0, dan `@solana/token-acl-gate-sdk` 0.3.1.
+Pertahankan versi tersebut pada proyek apa pun yang bergantung padanya, dan periksa repositori
+[Mosaic](https://github.com/solana-foundation/mosaic) dan
+[Token ACL](https://github.com/solana-foundation/token-acl)
+sebelum Anda melakukan upgrade.
+</Warning>
+
+### 2. Buat kunci penerbit
+
+Pembayar biaya (fee payer), `tokenization-demo.json`, membuat mint dan memegang otoritas
+mint. Buat juga keempat kunci operasional sekarang; halaman berikutnya menjelaskan
+fungsi masing-masing kunci.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/tokenization-demo.json
+mkdir -p ~/.config/solana/demo-authorities
+for role in metadata pause delegate burn; do
+  solana-keygen new --no-bip39-passphrase --silent \
+    --outfile ~/.config/solana/demo-authorities/$role.json
+done
+```
+
+### 3. Pilih jaringan
+
+Skrip membaca jaringan dari dua variabel lingkungan dan menggunakan devnet
+jika keduanya tidak diatur.
+
+- **Lokal:** instal
+  [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+  (versi 1.6 atau lebih baru) dan jalankan `surfpool start`. Di terminal tempat Anda menjalankan skrip,
+  atur kedua variabel tersebut:
+
+  ```bash Terminal
+  export RPC_URL=http://127.0.0.1:8899 RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+  ```
+
+- **Devnet:** biarkan keduanya tidak diatur.
+
+Kemudian danai pembayar biaya.
+
+- **Lokal:** lakukan airdrop SOL dari Surfpool:
+
+  ```bash Terminal
+  solana airdrop 2 $(solana-keygen pubkey ~/.config/solana/tokenization-demo.json) \
+    --url $RPC_URL
+  ```
+
+- **Devnet:** RPC devnet publik tidak lagi melayani airdrop. Cetak alamat
+  pembayar biaya dengan
+  `solana-keygen pubkey ~/.config/solana/tokenization-demo.json` dan minta
+  SOL devnet untuknya dari [Solana Faucet](https://faucet.solana.com/).
+
+### 4. Tambahkan helper bersama
+
+Simpan ini sebagai `common.ts` (di Rust, `src/lib.rs`). Setiap skrip mengimpornya: file ini
+membuat koneksi, memuat file kunci, membaca `$MINT` dan `$LIST`, serta mengirim
+transaksi. Ketika transaksi ditolak, file ini mencetak
+error dari program yang gagal dan keluar dengan kode bukan nol.
+
+<Common />
+
+Implementasi Kit, Web3.js v3, dan Rust membangun instruksi Token ACL
+sendiri, sehingga membutuhkan satu file lagi: simpan sebagai `gate.ts`
+(di Rust, `src/acl.rs`). Akun baru pada mint dibekukan sejak awal, dan
+`openThroughGate` (`open_through_gate` di Rust) mengembalikan instruksi yang
+membuat akun pemegang dan mencairkannya (thaw) melalui gerbang. Thaw bersifat permissionless: siapa pun dapat mengirimnya, dan
+program gerbang hanya menyetujuinya untuk dompet yang ada di allowlist. Mosaic SDK
+melakukan hal yang sama di dalam pembangun transaksinya.
+
+<Gate />
+
+<Note>
+Mosaic juga menerbitkan CLI, `@solana/mosaic-cli`. Perintah tulisnya tidak
+mengirim transaksi pada versi 0.2.0 (Oktober 2026), sehingga tutorial ini menggunakan
+SDK.
+</Note>
+
+## Langkah berikutnya
+
+- [Buat mint](/developers/docs/tokenization/tutorials/issuing/create-the-mint):
+  mint Token-2022 dengan otoritas operasionalnya pada kunci yang terpisah

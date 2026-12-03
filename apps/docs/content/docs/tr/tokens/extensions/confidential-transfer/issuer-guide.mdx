@@ -1,0 +1,461 @@
+---
+title: Confidential Balances İhraççı Kılavuzu
+sidebarTitle: "Confidential Balances ihraççı kılavuzu"
+description:
+  Onay politikası, denetçiler, ücretler ile gizli mint ve burn dahil olmak üzere Confidential Balances kullanan bir token'ı nasıl ihraç edip işleteceğinizi öğrenin.
+---
+
+Bu kılavuz **ihraççılar** içindir: Confidential Balances kullanan bir Token-2022 mint'i
+oluşturan ve işleten ekipler. Mint oluşturma sırasında vereceğiniz kararları ve
+mint'in ömrü boyunca yürüteceğiniz işlemleri kapsar. Hesap sahibi tarafındaki akış
+(yatırma, uygulama, transfer, çekme) için adım adım sayfalara, bu token'ları bir
+ürününüzde desteklemek için ise [Entegrasyon Kılavuzu](/developers/docs/tokens/extensions/confidential-transfer/integration-guide)'na bakın.
+
+Confidential Balances, hesap adreslerini, mint'i ve sahipleri herkese açık bırakırken
+transfer tutarlarını ve hesap bakiyelerini şifreli tutar. Uzantı, zincir üstü kanıt
+doğrulaması için ZK ElGamal Proof Program'a dayanır; dolayısıyla mint, bu programın
+etkin olduğu cluster'larda kullanılabilir.
+
+## Oluşturma sırasında vereceğiniz kararlar
+
+Confidential Balances uzantısı, mint başlatılmadan önce başlatılmalıdır ve sonradan
+eklenemez. Oluşturma sırasında şunlara karar verirsiniz:
+
+- **Onay politikası**: Hesapların Confidential Balances'a izin gerekmeksizin (`auto`)
+  katılıp katılamayacağı ya da mint'in Confidential Balances yetkilisi tarafından
+  onaylanmasının gerekip gerekmediği (`manual`).
+- **Denetçi**: Belirlenen bir tarafın mint için her transfer tutarının şifresini
+  çözebilmesi amacıyla genel bir denetçi ElGamal açık anahtarı belirleyip
+  belirlemeyeceğiniz. İsteğe bağlıdır ve sonradan değiştirilebilir.
+- **İsteğe bağlı tamamlayıcı uzantılar**: gizli transfer ücretleri (transfer ücreti
+  uzantısıyla birlikte) ve gizli mint/burn; ikisi de aşağıda ele alınmıştır. Bunların
+  da oluşturma sırasında başlatılması gerekir.
+
+## Gizli bir mint oluşturma
+
+CLI, onay politikasını `--enable-confidential-transfers auto` veya `manual` ile
+ayarlar; `auto` her hesap sahibinin kendi hesabını yapılandırmasına izin verirken
+`manual` bunu Confidential Balances yetkilisinin (varsayılan olarak mint yetkilisi)
+onayına bağlar. İstemci yolları aynı ayarları `ConfidentialTransferMint`
+parametreleri üzerinden alır: bir yetkili, otomatik onay bayrağı ve isteğe bağlı bir
+denetçi anahtarı. Hem onay politikası hem de denetçi sonradan değiştirilebilir
+(bkz. [Denetçi yapılandırma](#configure-an-auditor)); oluşturma sırasında yalnızca
+uzantının varlığı sabitlenir.
+
+<CodeGroup>
+
+```bash create-confidential-mint.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --enable-confidential-transfers auto
+```
+
+```rust create-confidential-mint.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+let extensions = vec![ExtensionInitializationParams::ConfidentialTransferMint {
+    authority: Some(authority.pubkey().into()),
+    auto_approve_new_accounts: true, // false for a manual approve policy
+    auditor_elgamal_pubkey: None,    // Some(pubkey) to set a global auditor
+}];
+
+token
+    .create_mint(&mint_authority, freeze_authority.as_ref(), extensions, &[&mint_keypair])
+    .await?;
+```
+
+```ts create-confidential-mint.ts
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  extension,
+  getMintSize,
+  getInitializeConfidentialTransferMintInstruction,
+  getInitializeMintInstruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Size the mint account to include the Confidential Balances extension.
+const space = BigInt(
+  getMintSize([
+    extension("ConfidentialTransferMint", {
+      authority: authority.address,
+      autoApproveNewAccounts: true, // false for a manual approve policy
+      auditorElgamalPubkey: null // an ElGamal pubkey Address to set an auditor
+    })
+  ])
+);
+const rent = await rpc.getMinimumBalanceForRentExemption(space).send();
+
+// Create the account, initialize the extension, then initialize the mint, in one
+// transaction. The extension instruction must come before InitializeMint.
+const instructions = [
+  getCreateAccountInstruction({
+    payer,
+    newAccount: mint, // mint keypair signer
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  }),
+  getInitializeConfidentialTransferMintInstruction({
+    mint: mint.address,
+    authority: authority.address,
+    autoApproveNewAccounts: true,
+    auditorElgamalPubkey: null
+  }),
+  getInitializeMintInstruction({
+    mint: mint.address,
+    decimals,
+    mintAuthority: mintAuthority.address,
+    freezeAuthority: null
+  })
+];
+// Sign with the payer and mint keypair, then send.
+```
+
+</CodeGroup>
+
+## Denetçi yapılandırma
+
+Genel denetçi, mint üzerinde saklanan bir ElGamal açık anahtarıdır. Ayarlandığında
+her gizli transfer, tutarını ayrıca bu anahtar altında şifreler; böylece karşılık
+gelen gizli anahtarı elinde tutan kişi mint için tüm transfer tutarlarının şifresini
+çözebilir. Confidential Balances'ın denetim ve uyumluluk gereksinimleriyle uyumlu
+kalması bu şekilde sağlanır: kamuoyu hiçbir şey görmez, denetçi her şeyi görür.
+
+Confidential Balances yetkilisi denetçiyi istediği zaman ayarlayabilir, değiştirebilir
+(rotate) veya kaldırabilir. Aynı işlem onay politikasını da günceller. CLI'da denetçi
+anahtarı, bir ElGamal açık anahtarının base64 kodlamasıdır; kaldırmak için
+`--auditor-pubkey none`, politikayı değiştirmek için `--approve-policy auto|manual`
+kullanın.
+
+Anahtar rotasyonu yalnızca sonraki transferleri etkiler. Zincir üstünde zaten bulunan
+işlemlerdeki tutarlar, yürütüldükleri sırada hangi denetçi anahtarı etkinse onunla
+şifreli kalır; bu nedenle geçmiş etkinliğin şifresini çözmeniz gerekebilecekse eski
+denetçi anahtarlarını saklayın.
+
+<CodeGroup>
+
+```bash update-confidential-settings.sh
+spl-token update-confidential-transfer-settings <MINT_PUBKEY> --auditor-pubkey <AUDITOR_ELGAMAL_PUBKEY>
+```
+
+```rust update-confidential-settings.rs
+token
+    .confidential_transfer_update_mint(
+        &authority,
+        true,                         // auto_approve_new_account
+        Some(auditor_elgamal_pubkey), // None to clear the auditor
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts update-confidential-settings.ts
+import { getUpdateConfidentialTransferMintInstruction } from "@solana-program/token-2022";
+
+const ix = getUpdateConfidentialTransferMintInstruction({
+  mint,
+  authority, // Confidential Balances authority (signer)
+  autoApproveNewAccounts: true,
+  auditorElgamalPubkey // an ElGamal pubkey Address, or null to clear
+});
+```
+
+</CodeGroup>
+
+<Warning>
+  Denetçi gizli anahtarı, mint için her transfer tutarının şifresini çözebilir. Onu bir
+  imza anahtarı kadar titizlikle saklayın ve rotasyon planı yapın. Denetçiyi `None`
+  olarak ayarlamak, hesap sahiplerinin kendileri dışında herkes için tutar
+  görünürlüğünü kapatır.
+</Warning>
+
+## Hesapları onaylama (manuel politika)
+
+Manuel onay politikasında, Confidential Balances için yapılandırılmış bir hesap,
+Confidential Balances yetkilisi onaylayana kadar gizli işlem yapamaz. Bu, ihraççılara
+izin listesine alınmış veya KYC sürecinden geçmiş katılımcılar için bir geçit sağlar.
+spl-token-cli 5.7 ve sonrasında, Confidential Balances yetkilisi tarafından imzalanan
+(`--confidential-transfer-authority` vermediğiniz sürece CLI keypair'i)
+`approve-confidential-transfer-account` komutu bulunur. Önceki CLI sürümlerinde onay
+komutu yoktur, bu nedenle onayı bir istemci üzerinden yapın.
+
+<CodeGroup>
+
+```bash approve-account.sh
+# Requires spl-token-cli 5.7 or later.
+spl-token approve-confidential-transfer-account --address <TOKEN_ACCOUNT_ADDRESS>
+```
+
+```rust approve-account.rs
+token
+    .confidential_transfer_approve_account(
+        &token_account,
+        &authority,
+        &[&authority_keypair],
+    )
+    .await?;
+```
+
+```ts approve-account.ts
+import { getApproveConfidentialTransferAccountInstruction } from "@solana-program/token-2022";
+
+const ix = getApproveConfidentialTransferAccountInstruction({
+  token, // the token account to approve
+  mint,
+  authority // Confidential Balances authority (signer)
+});
+```
+
+</CodeGroup>
+
+## Gizli transfer ücretleri
+
+Mint'iniz bir [transfer ücreti](/developers/docs/tokens/extensions/transfer-fees) alıyorsa ve
+transferler gizliyse, ücretin de gizli olarak tutulması gerekir.
+`ConfidentialTransferFeeConfig` uzantısı bunu yönetir ve mint oluşturulurken hem
+transfer ücreti hem de Confidential Balances uzantılarıyla birlikte başlatılır.
+
+Tutulan ücretler alıcı hesaplarda şifreli olarak birikir, mint'e toplanır (harvest),
+ardından tutulan ücretleri çekme yetkilisi tarafından çekilir. Her ücret tutarı
+boyunca şifreli kalır. CLI'da `create-token` ücret yapılandırmasını kurar ve
+spl-token-cli 5.7 ve sonrası gizli ücretleri toplayıp çekebilir; önceki sürümler
+yapamaz. Tutulan ücretleri çekme yetkilisinin ElGamal gizli anahtarı, tutulan ücret
+tutarlarının şifresini çözebilir; bu da herkese açık ücret parametreleriyle
+birleştiğinde transfer tutarları hakkında bilgi ortaya çıkarabilir, bu nedenle o
+anahtarı hassas kabul edin.
+
+### Ücret yapılandırmasını başlatma
+
+Bunu, aynı mint oluşturma işleminde `ConfidentialTransferMint` ve transfer ücreti
+yapılandırmasıyla birlikte ekleyin. CLI'da `create-token`, `--enable-confidential-transfers`
+ile birlikte bir transfer ücreti verdiğinizde `ConfidentialTransferFeeConfig` ekler ve
+tutulan ücretleri çekme ElGamal anahtarını CLI keypair'inden türetir.
+
+<CodeGroup>
+
+```bash init-confidential-fee.sh
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-fee-basis-points 100 --transfer-fee-maximum-fee 50 \
+  --enable-confidential-transfers auto
+```
+
+```rust init-confidential-fee.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+ExtensionInitializationParams::ConfidentialTransferFeeConfig {
+    authority: Some(authority.pubkey().into()),
+    withdraw_withheld_authority_elgamal_pubkey: withdraw_withheld_elgamal_pubkey,
+};
+```
+
+```ts init-confidential-fee.ts
+import { getInitializeConfidentialTransferFeeInstruction } from "@solana-program/token-2022";
+
+const ix = getInitializeConfidentialTransferFeeInstruction({
+  mint,
+  authority, // authority allowed to change the withdraw withheld ElGamal key
+  withdrawWithheldAuthorityElGamalPubkey // ElGamal pubkey Address
+});
+```
+
+</CodeGroup>
+
+### Tutulan ücretleri toplama ve çekme
+
+Toplama, şifreli tutulan ücretleri hesaplardan mint'e taşır; çekme ise onları
+mint'ten seçilen bir hesaba taşır. İki yetkili söz konusudur ve her ikisi de mint
+yetkilisinden farklı olabilir:
+
+- **Gizli transfer ücreti yetkilisi** (`ConfidentialTransferFeeConfig` üzerinde
+  ayarlanan `authority`) toplamayı etkinleştirir veya devre dışı bırakır.
+- **Tutulan ücretleri çekme yetkilisi** (transfer ücreti uzantısının
+  `TransferFeeConfig` yapılandırmasından) toplanan ücretleri mint'ten çeker.
+
+Çekme işlemleri, satır içinde sağlanan veya bağlam durumu (context state)
+hesaplarına doğrulanan bir eşitlik kanıtı ve bir aralık kanıtı gerektirir.
+
+CLI'da, transfer ücreti olan bir mint üzerindeki gizli transfer için
+`--expected-fee <AMOUNT>` gerekir. Bu olmadan CLI düz bir gizli `Transfer` gönderir
+ve program bunu `InvalidInstructionData` ile reddeder.
+
+<CodeGroup>
+
+```bash harvest-withdraw-fees.sh
+# Requires spl-token-cli 5.7 or later.
+
+# Confidential transfer fee authority: allow (or stop) harvesting to the mint.
+spl-token enable-confidential-fee-harvesting <MINT_ADDRESS>
+
+# Permissionless: move withheld fees from accounts into the mint.
+spl-token harvest-withheld-confidential-tokens <MINT_ADDRESS> <TOKEN_ACCOUNT_ADDRESS>
+
+# Withdraw withheld authority: move the harvested fees into a token account
+# configured for Confidential Balances (--owner signs for that account if it
+# isn't the CLI keypair).
+spl-token withdraw-withheld-tokens <RECIPIENT_TOKEN_ACCOUNT> --include-mint --confidential
+```
+
+```rust harvest-withdraw-fees.rs
+// Permissionless: move withheld fees from accounts into the mint.
+token
+    .confidential_transfer_harvest_withheld_tokens_to_mint(&[&source_account])
+    .await?;
+
+// Withdraw withheld fees from the mint (requires the withdraw withheld authority).
+token
+    .confidential_transfer_withdraw_withheld_tokens_from_mint(
+        &destination_account,
+        &withdraw_withheld_authority,
+        None, // proof context state account, supplied inline if None
+        None, // withheld tokens info, fetched if None
+        &withdraw_withheld_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        &new_decryptable_available_balance,
+        &[&withdraw_withheld_authority_keypair],
+    )
+    .await?;
+```
+
+```ts harvest-withdraw-fees.ts
+import {
+  getEnableHarvestToMintInstruction,
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction
+} from "@solana-program/token-2022";
+
+// Allow accounts to harvest their withheld fees to the mint, signed by the
+// confidential transfer fee authority.
+const enableIx = getEnableHarvestToMintInstruction({ mint, authority });
+
+// Permissionless: move withheld fees from accounts into the mint.
+const harvestIx =
+  getHarvestWithheldTokensToMintForConfidentialTransferFeeInstruction({
+    mint,
+    sources: [sourceAccount]
+  });
+```
+
+</CodeGroup>
+
+JS istemcisinde, toplanan ücretleri mint'ten çekmek
+(`getWithdrawWithheldTokensFromMintForConfidentialTransferFeeInstruction`) ayrıca
+bağlam durumu hesaplarına doğrulanmış bir eşitlik ve bir aralık kanıtı gerektirir;
+dolayısıyla gizli bir transferle aynı kanıt hesabı desenini izler.
+
+## Gizli mint ve burn
+
+`ConfidentialMintBurn` uzantısı, mint yetkilisinin arzı doğrudan gizli bakiyelere
+karşı ihraç etmesine ve yakmasına olanak tanır; toplam arz şifreli kalır. Bu uzantıya
+sahip bir mint, herkese açık yatırma ve çekme yolunu devre dışı bırakır, çünkü
+token'lar yalnızca gizli olarak var olur. Tam model için
+[protokol belgelerine](https://www.solana-program.com/docs/confidential-balances) bakın.
+
+<Info>
+  Gizli mint/burn en kolay şekilde Rust `spl-token-client` veya spl-token-cli 5.7 ve
+  sonrası ile yapılır; bunlar gerekli kanıtları üretir ve işlemleri sizin için
+  sıralar. `@solana-program/token-2022` JS istemcisi alt düzey talimat oluşturucularıyla
+  (`getConfidentialMintInstruction`, `getConfidentialBurnInstruction` ve benzerleri)
+  gelir, ancak kanıtları oluşturan üst düzey bir yardımcı içermez; bu nedenle aşağıdaki
+  örnekler yalnızca CLI ve Rust içindir.
+</Info>
+
+Uzantıyı mint oluşturulurken başlatın, ardından arzı zaman içinde mint edin, yakın ve
+mutabık hale getirin. Mint etme, alıcının gizli bakiyesine şifreli bir tutar ihraç
+eder; yakma ise şifreli bir tutarı, daha sonra arza katılan bekleyen bir yakmaya
+taşır. Her ikisi de gizli transfer gibi kanıt üretir.
+
+<CodeGroup>
+
+```bash confidential-mint-burn.sh
+# Requires spl-token-cli 5.7 or later. The CLI derives the supply encryption
+# keys from the CLI keypair, so create the mint, mint, and apply the pending
+# burn with the same keypair (here it is also the holder).
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --enable-confidential-transfers auto --enable-confidential-mint-burn
+
+# The holder configures an account, as for any confidential mint.
+spl-token create-account <MINT_ADDRESS>
+spl-token configure-confidential-transfer-account <MINT_ADDRESS>
+
+# Mint into the account's pending balance, then apply it.
+spl-token mint <MINT_ADDRESS> 100
+spl-token apply-pending-balance <MINT_ADDRESS>
+
+# Burn from the available balance into the mint's pending burn, then fold the
+# pending burn into the confidential supply.
+spl-token burn <TOKEN_ACCOUNT_ADDRESS> 10
+spl-token apply-pending-burn <MINT_ADDRESS>
+```
+
+```rust confidential-mint-burn.rs
+use spl_token_client::token::ExtensionInitializationParams;
+
+// 1. Initialize at creation (alongside ConfidentialTransferMint).
+ExtensionInitializationParams::ConfidentialMintBurn {
+    supply_elgamal_pubkey, // encrypts the confidential supply
+    decryptable_supply,    // AES ciphertext of the initial supply (zero)
+};
+
+// 2. Mint an encrypted amount into a recipient's confidential balance.
+token
+    .confidential_transfer_mint(
+        &mint_authority,
+        &destination_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        mint_amount,
+        &supply_elgamal_keypair,
+        &destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &supply_aes_key,
+        None, // supply account info, fetched if None
+        &[&mint_authority_keypair],
+    )
+    .await?;
+
+// 3. Burn an encrypted amount from a holder's confidential balance into the
+//    mint's pending burn. Generates proofs like a confidential transfer.
+token
+    .confidential_transfer_burn(
+        &owner,
+        &source_account,
+        None, // equality proof account
+        None, // ciphertext validity proof account
+        None, // range proof account
+        burn_amount,
+        &source_elgamal_keypair,
+        &supply_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option
+        &source_aes_key,
+        None, // burn account info, fetched if None
+        &[&owner_keypair],
+    )
+    .await?;
+
+// 4. Fold the accumulated pending burn into the confidential supply.
+token
+    .confidential_transfer_apply_pending_burn(&mint_authority, &[&mint_authority_keypair])
+    .await?;
+```
+
+</CodeGroup>
+
+Arz şifreleme anahtarını `confidential_transfer_rotate_supply_elgamal_pubkey` ile
+değiştirin (önce bekleyen yakma sıfır olmalıdır) ve okunabilir arz şifreli metnini
+`confidential_transfer_update_decrypt_supply` ile yenileyin.
+
+## Operasyonel ve uyumlulukla ilgili hususlar
+
+- **Denetçi anahtarı saklama.** Bir denetçi belirlerseniz, denetçi gizli anahtarı
+  yüksek değerli bir şifre çözme anahtarıdır. Onu dikkatle saklayın ve değiştirin;
+  kuruluşunuzda kimin (veya hangi düzenleyicinin) elinde olacağına karar verin.
+- **Uyumluluk duruşu.** Adresler herkese açık kaldığı için adres taraması ve karşı
+  taraf grafiği analizi çalışmaya devam eder. Tutar bazlı izleme, denetçi anahtarına
+  veya hesap sahiplerinin seçici ifşasına bağlıdır. Yaklaşımınızı lansmandan önce
+  belirleyin.
+- **Hesap sahiplerini sisteme alma.** Gizli bir hesabı yapılandırmak sahibin imzasını
+  gerektirir. Kullanıcılar için hesapları sorunsuz hazırlamak amacıyla, onlardan bir
+  ElGamal anahtarını bir kez kaydetmelerini isteyin ve [Entegrasyon Kılavuzu](/developers/docs/tokens/extensions/confidential-transfer/integration-guide#creating-and-configuring-accounts)'nda
+  açıklanan kayıt defteri yolunu kullanın.
+- **İşlem sayısı.** Kanıtlar eski (legacy) işlem boyutu sınırını aştığı için gizli bir
+  transfer şu anda birbirine bağımlı birkaç işleme yayılır. İşlem v1 biçimi bu sınırı
+  yükseltir ve tek bir zincir üstü işleme izin verir.

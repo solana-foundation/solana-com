@@ -1,0 +1,401 @@
+---
+title: Program Delivery vs Payment (DvP)
+sidebarTitle: "Program Delivery vs Payment (DvP)"
+description:
+  Program DvP dari Solana Foundation menahan sisi aset dan sisi kas dalam escrow milik program hingga otoritas penyelesaian yang ditunjuk dalam perdagangan menyelesaikan keduanya dalam satu transaksi. Mencakup ID program, peran, tata letak akun, error, token yang didukung, serta panduan langkah demi langkah dalam TypeScript dan Rust.
+type: reference
+related:
+  - /developers/docs/defi/dvp-program/create-a-trade
+  - /developers/docs/tokenization/dvp
+  - /developers/docs/tokenization/token-acl
+"og:title": Solana DvP Program for Atomic Delivery versus Payment
+"twitter:title": Solana DvP Program for Atomic Delivery versus Payment
+---
+
+Program DvP adalah program standar untuk delivery versus payment di Solana,
+yang dikelola oleh Solana Foundation dan diaudit oleh Cantina. Dua pihak menyepakati
+sebuah perdagangan, masing-masing mengirim sisinya ke akun escrow melalui transfer
+token biasa, lalu otoritas penyelesaian menyelesaikan kedua sisi dalam satu transaksi, sehingga
+keduanya berpindah atau tidak sama sekali. Otoritas penyelesaian adalah alamat ketiga
+yang ditunjuk dalam perdagangan, seperti venue atau agen yang mengaturnya. Tidak ada pihak yang
+menulis atau men-deploy program, dan dompet atau kustodian yang dapat mengirim transfer
+token standar (`TransferChecked`) dapat mendanai sebuah sisi tanpa integrasi
+khusus DvP. Sebelum penyelesaian, salah satu pihak dapat menarik kembali sisinya sendiri atau membatalkan
+perdagangan.
+
+<Warning>
+
+**Baca catatannya sebelum bertindak**
+
+Pembuatan catatan perdagangan tidak memerlukan izin, sehingga sebuah catatan bukan bukti
+kesepakatan. Setiap pihak membaca ketentuan yang tersimpan sebelum mendanai, dan otoritas
+penyelesaian membacanya sebelum menyelesaikan (lihat
+[verifikasi](#verification-before-funding-and-settlement)).
+
+</Warning>
+
+## Cara kerjanya
+
+Setiap perdagangan mendapatkan satu catatan milik program dan dua akun escrow, satu per sisi. Pihak
+sisi aset (`user_a`) dan pihak sisi kas (`user_b`) masing-masing mendanai satu sisi dengan
+mentransfer token ke akun escrow untuk sisi tersebut. Otoritas penyelesaian
+adalah satu-satunya penanda tangan yang dapat menyelesaikan. Penyelesaian mentransfer jumlah yang disepakati
+dari tiap sisi ke pihak lawan, mengembalikan kelebihan ke pihak yang memiliki
+sisi tersebut, dan menutup catatan beserta kedua escrow. Atomisitas berasal dari [transaksi](/developers/docs/core/transactions) Solana: kedua transfer berada dalam satu transaksi,
+sehingga keduanya berlaku atau tidak sama sekali.
+
+Setiap pengembalian dana, penarikan kembali, dan pengembalian kelebihan masuk ke associated
+token account milik pihak itu sendiri: akun `user_a` untuk `mint_a`, akun `user_b` untuk `mint_b`. Sistem
+kustodian atau treasury dapat mendanai sebuah sisi dari akunnya sendiri, tetapi apa pun yang
+dikembalikan masuk ke akun pihak tersebut, bukan kembali ke kustodian. Setiap perdagangan
+juga meninggalkan akun penanda permanen (lihat [State](#state)).
+
+## Panduan
+
+Halaman-halaman langkah membawa satu perdagangan dari pembuatan hingga penyelesaian, dengan TypeScript dan
+Rust untuk setiap instruksi.
+
+<Columns cols={2}>
+  <Card title="Buat perdagangan" href="/developers/docs/defi/dvp-program/create-a-trade">
+    Instal klien dan catat ketentuan perdagangan dengan CreateDvp
+  </Card>
+  <Card title="Danai kedua sisi" href="/developers/docs/defi/dvp-program/fund-the-legs">
+    Verifikasi ketentuan yang tersimpan, lalu danai setiap sisi dengan transfer biasa
+  </Card>
+  <Card title="Selesaikan perdagangan" href="/developers/docs/defi/dvp-program/settle-the-trade">
+    Selesaikan kedua sisi dalam satu transaksi sebagai otoritas penyelesaian
+  </Card>
+  <Card title="Batalkan perdagangan" href="/developers/docs/defi/dvp-program/unwind-a-trade">
+    Tarik kembali satu sisi, batalkan atau tolak perdagangan, dan pulihkan setoran yang terlambat
+  </Card>
+</Columns>
+
+[Demo devnet](https://solana.com/delivery-vs-payment/demo) menjalankan perdagangan dari
+awal hingga akhir: membuat perdagangan, mendanai kedua escrow dengan transfer token standar, dan
+menyelesaikan kedua sisi dalam satu transaksi.
+
+## Memilih antara program dan delegasi
+
+[Delivery vs Payment (DvP) menggunakan delegasi](/developers/docs/tokenization/dvp) menyelesaikan
+pertukaran yang sama tanpa program: setiap pihak mendelegasikan posisinya ke
+agen penyelesaian, yang memindahkan kedua sisi dalam satu transaksi.
+
+- **Program** tidak memerlukan delegasi, sehingga batas satu delegasi per token
+  account tidak berlaku, dan otoritas penyelesaian tidak dapat mengalihkan hasil.
+  Setiap perdagangan bergantung pada program yang dapat di-upgrade dan otoritas upgrade-nya.
+- **Pola delegasi** tidak memiliki dependensi program dan bekerja dengan mint yang
+  memiliki Scaled UI Amount. Program menolak mint tersebut, sehingga mint apa pun yang
+  dibuat dari template `tokenized-security` milik Mosaic tidak dapat digunakan (lihat
+  [batasan konfigurasi mint](#mint-configuration-constraints)).
+
+## Peran
+
+Program ini simetris. Dalam antarmukanya, kedua pihak adalah `user_a`, yang
+menyerahkan `mint_a`, dan `user_b`, yang menyerahkan `mint_b`. README dan
+klien yang dihasilkan menyebut `mint_a` sebagai sisi aset dan `mint_b` sebagai sisi kas, dan
+halaman-halaman ini mengikuti konvensi tersebut, tetapi tidak ada ketentuan dalam program yang mengharuskan sisi kas
+berupa instrumen kas. Dua aset, atau dua stablecoin, diselesaikan dengan cara
+yang sama.
+
+| Peran                 | Siapa                               | Menandatangani                                              | Catatan                                                                                                                                                                                                     |
+| -------------------- | --------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pihak sisi aset      | `user_a`, menyerahkan `mint_a`       | Transfer pendanaannya sendiri; Reclaim, Reject, Recover | Dompet keypair, atau dompet pintar berbasis PDA seperti vault multisig. Akun multisig SPL Token atau program account tidak dapat menjadi pihak: Create gagal dengan `PartyNotSignerCapable`                   |
+| Pihak sisi kas       | `user_b`, menyerahkan `mint_b`       | Transfer pendanaannya sendiri; Reclaim, Reject, Recover | Persyaratan yang sama                                                                                                                                                                                          |
+| Otoritas penyelesaian | Alamat ketiga yang ditunjuk saat pembuatan | Settle, Cancel                                     | Satu-satunya penanda tangan yang dapat menyelesaikan. Tidak dapat mengalihkan hasil, yang ditetapkan saat pembuatan. Menerima rent dari akun yang ditutup saat menyelesaikan atau membatalkan                                         |
+| Pembayar rent           | Siapa pun yang menandatangani `CreateDvp`         | Create                                             | Mendanai rent (deposit SOL yang menjaga akun tetap terbuka) untuk catatan, nonce tombstone, dan kedua escrow. Tidak dicatat sebagai penerima rent: rent dari akun yang ditutup masuk ke siapa pun yang menutup perdagangan |
+
+## ID Program
+
+```text
+dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq
+```
+
+| Cluster      | Program                                       | Otoritas upgrade                              | Slot deploy terakhir |
+| ------------ | --------------------------------------------- | ---------------------------------------------- | ------------------ |
+| mainnet      | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `DXtFpbPjcn2hxPnw79x1Pfoj35vXh5AsWBkS37YnXMVv` | 452,058,374        |
+| devnet       | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `5EX1zFeJWj4rGYZv432WnYw8CbaSUeTdxPx4r573UgYU` | 479,376,863        |
+
+Program ini dapat di-upgrade di kedua cluster. Angka di atas adalah yang dilaporkan
+`solana program show` pada 2 Oktober 2026; jalankan perintah yang sama untuk
+mendapatkan nilai terkini. Build devnet lebih lama daripada commit yang menjadi acuan halaman-halaman langkah
+(lihat [Instal](/developers/docs/defi/dvp-program/create-a-trade#install)),
+dengan kumpulan instruksi dan error yang sama.
+
+## Siklus hidup
+
+```mermaid
+flowchart TD
+  accTitle: DvP trade lifecycle
+  accDescr: CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open.
+  C["CreateDvp<br/>anyone; the rent payer signs"] --> FA["Fund escrow A<br/>asset-leg party, TransferChecked"]
+  C --> FB["Fund escrow B<br/>cash-leg party, TransferChecked"]
+  FA --> G{Both legs<br/>funded?}
+  FB --> G
+  G -->|settlement authority| S["SettleDvp<br/>cash to A, asset to B;<br/>surplus refunded;<br/>accounts closed"]
+  G -->|settlement authority| X["CancelDvp<br/>both legs refunded;<br/>accounts closed"]
+  G -->|either party| R["RejectDvp<br/>both legs refunded;<br/>accounts closed"]
+  FA -.->|asset-leg party, while open| L["ReclaimDvp<br/>own leg back;<br/>trade stays open"]
+  S -.->|escrow recreated after close| V["RecoverDvp<br/>drain the recreated escrow"]
+  class S focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7ac83b34b476">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+</div>
+
+Sebuah perdagangan terbuka sejak `CreateDvp` hingga salah satu dari Settle, Cancel, atau Reject menutupnya.
+Pendanaan tidak memiliki instruksi tersendiri: sebuah sisi dianggap didanai ketika akun escrow-nya
+menyimpan setidaknya jumlah yang disepakati. Reclaim berlaku per sisi dan membiarkan
+perdagangan tetap terbuka, sehingga masalah pada satu sisi tidak memaksa pihak lain membatalkan
+seluruh perdagangan.
+
+## State
+
+Setiap perdagangan memiliki satu akun `SwapDvp` berukuran 458 byte, milik program. Alamatnya
+diturunkan dari otoritas penyelesaian, kedua pihak, kedua
+mint, dan sebuah nonce (seed
+`["dvp", settlement_authority, user_a, user_b, mint_a, mint_b, nonce]`). Jumlah
+dan waktu disimpan di dalam akun dan tidak memengaruhi alamat,
+sehingga harus dibaca, bukan disimpulkan. Sebuah akun penanda kecil,
+nonce tombstone di `["nonce", swap_dvp]`, dibuat bersama perdagangan dan
+tidak pernah ditutup, sehingga setiap kombinasi pihak, mint, otoritas, dan nonce hanya dapat
+digunakan untuk satu perdagangan.
+
+```mermaid
+flowchart TD
+  accTitle: Accounts of one DvP trade
+  accDescr: The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed.
+  R["SwapDvp record, 458 bytes<br/>PDA of #quot;dvp#quot;, settlement_authority,<br/>user_a, user_b, mint_a, mint_b, nonce"]
+  R -->|token account owner| EA["Escrow A<br/>ATA of the record for mint_a"]
+  R -->|token account owner| EB["Escrow B<br/>ATA of the record for mint_b"]
+  R -.->|created with the trade| N["Nonce tombstone<br/>PDA of #quot;nonce#quot;, the record<br/>no data, never closed"]
+  class R focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="ca23f17b3234">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+</div>
+
+| Field                                  | Tipe          | Arti                                                                                                 |
+| -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `bump`                                 | `u8`          | PDA bump                                                                                                |
+| `user_a`, `user_b`                     | `Pubkey`      | Kedua pihak                                                                                         |
+| `mint_a`, `mint_b`                     | `Pubkey`      | Mint sisi aset dan sisi kas                                                                        |
+| `settlement_authority`                 | `Pubkey`      | Satu-satunya penanda tangan yang dapat menyelesaikan atau membatalkan                                                               |
+| `token_program_a`, `token_program_b`   | `Pubkey`      | Token program yang memiliki setiap mint; sebuah perdagangan dapat mencampur sisi SPL Token dan Token-2022                    |
+| `amount_a`, `amount_b`                 | `u64`         | Jumlah yang disepakati untuk tiap sisi, dalam satuan terkecil mint (base unit)                                 |
+| `expiry_timestamp`                     | `i64`         | Setelah waktu jaringan ini (jam onchain), Settle ditolak. Reclaim, Cancel, dan Reject tetap berfungsi |
+| `nonce`                                | `u64`         | Membedakan perdagangan yang memiliki seed lain yang sama. Sekali pakai                                             |
+| `ref_string`                           | `[u8; 64]`    | Referensi klien yang bersifat opaque, diisi nol di sisa ruangnya; program tidak pernah membacanya                                     |
+| `user_a_settlement_destination`        | `Pubkey`      | Menerima sisi kas saat Settle; default ke `user_a`                                                   |
+| `user_b_settlement_destination`        | `Pubkey`      | Menerima sisi aset saat Settle; default ke `user_b`                                                  |
+| `mint_a_authority`, `mint_b_authority` | `Pubkey`      | Otoritas mint yang dicatat saat pembuatan; Settle gagal jika salah satunya berubah                           |
+| `earliest_settlement_timestamp`        | `Option<i64>` | Jika diatur, Settle ditolak sebelum waktu jaringan ini                                                     |
+
+Daftar field diambil dari IDL program pada commit yang disebutkan di
+[Buat perdagangan](/developers/docs/defi/dvp-program/create-a-trade#install).
+
+## Instruksi
+
+| Instruksi  | Penanda tangan               | Efek                                                                                                                                                              |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CreateDvp`  | Pembayar mana pun            | Membuat catatan `SwapDvp`, nonce tombstone-nya, dan kedua akun escrow. Tidak memindahkan token                                                                        |
+| `ReclaimDvp` | `user_a` atau `user_b` | Mengembalikan sisi milik penanda tangan dari escrow. Perdagangan tetap terbuka dan sisi tersebut dapat didanai lagi                                                                      |
+| `SettleDvp`  | Otoritas penyelesaian | Mentransfer `amount_a` ke tujuan `user_b` dan `amount_b` ke tujuan `user_a`, mengembalikan kelebihan ke pihak pemilik sisi tersebut, menutup catatan dan kedua escrow |
+| `CancelDvp`  | Otoritas penyelesaian | Mengembalikan apa pun yang dipegang escrow A ke `user_a` dan escrow B ke `user_b`, menutup catatan dan kedua escrow                                                            |
+| `RejectDvp`  | `user_a` atau `user_b` | Efek sama seperti Cancel, ditandatangani oleh salah satu pihak                                                                                                                            |
+| `RecoverDvp` | `user_a` atau `user_b` | Setelah perdagangan ditutup: mengosongkan escrow yang dibuat ulang ke token account milik penanda tangan dan menutupnya. Mencakup setoran yang masuk setelah Settle, Cancel, atau Reject  |
+
+Setiap pengembalian dana masuk ke associated token account milik pihak itu sendiri untuk
+mint sisi tersebut, siapa pun yang mendanai escrow.
+
+Akun dan argumen setiap instruksi ada di halaman untuk langkah tersebut.
+
+## Error
+
+| Kode | Error                            | Kapan                                                                                                   |
+| ---- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 0    | `SignerNotParty`                 | Reclaim, Reject, atau Recover ditandatangani oleh alamat yang bukan `user_a` atau `user_b`                      |
+| 1    | `DvpExpired`                     | Settle setelah `expiry_timestamp`                                                                        |
+| 2    | `SettlementAuthorityMismatch`    | Settle atau Cancel ditandatangani oleh alamat selain otoritas penyelesaian                              |
+| 3    | `SettlementTooEarly`             | Settle sebelum `earliest_settlement_timestamp`                                                          |
+| 4    | `LegNotFunded`                   | Settle saat sebuah escrow menyimpan kurang dari jumlah yang disepakati                                               |
+| 5    | `ExpiryNotInFuture`              | Create dengan expiry pada atau sebelum waktu jaringan saat ini                                            |
+| 6    | `EarliestAfterExpiry`            | Create dengan waktu penyelesaian paling awal setelah expiry                                               |
+| 7    | `SelfDvp`                        | Create dengan `user_a` sama dengan `user_b`                                                                 |
+| 8    | `SameMint`                       | Create dengan `mint_a` sama dengan `mint_b`                                                                 |
+| 9    | `ZeroAmount`                     | Create dengan jumlah nol pada salah satu sisi                                                                |
+| 10   | `BlockedMintExtension`           | Create atau Settle dengan mint yang memiliki TransferFee, InterestBearing, ScaledUiAmount, atau NonTransferable |
+| 11   | `SettlementAuthorityIsParty`     | Create dengan otoritas penyelesaian sama dengan salah satu pihak                                                  |
+| 12   | `SettlementAuthorityExecutable`  | Create dengan otoritas penyelesaian yang executable                                                         |
+| 13   | `NonceAlreadyUsed`               | Create yang memakai ulang `(seeds, nonce)` yang sudah memiliki tombstone                                         |
+| 14   | `ExpiryTooFarInFuture`           | Create dengan expiry lebih dari satu tahun ke depan                                                         |
+| 15   | `RefStringTooLong`               | Create dengan referensi lebih panjang dari 64 byte                                                           |
+| 16   | `DvpStillOpen`                   | Recover saat perdagangan masih terbuka; gunakan Reclaim                                                     |
+| 17   | `DvpNeverCreated`                | Recover dengan seed yang tidak memiliki tombstone                                                              |
+| 18   | `EscrowPreloadedWithLamports`    | Create saat escrow non-native menyimpan lamport di atas minimum rent-exempt                           |
+| 19   | `SettlementDestinationIsSwapDvp` | Create dengan tujuan penyelesaian sama dengan catatan perdagangan                                         |
+| 20   | `SwapDvpPreloadedWithLamports`   | Create saat alamat catatan menyimpan lamport di atas cadangan rent-nya                                   |
+| 21   | `RecipientAtaMismatch`           | Token account penerima atau pengembalian dana tidak lagi dimiliki oleh dompet dan mint yang diharapkan                  |
+| 22   | `PartyNotSignerCapable`          | Create dengan pihak yang bukan akun milik sistem dan non-executable                                 |
+| 23   | `MintAuthorityChanged`           | Settle saat otoritas mint sebuah sisi berbeda dari nilai yang dicatat saat pembuatan                         |
+
+## Event dan pengindeksan
+
+Program ini tidak memancarkan event onchain. Indexer atau sistem rekonsiliasi membaca
+state akun `SwapDvp` dan saldo token dari kedua escrow, serta menggunakan
+`ref_string` untuk mengorelasikan perdagangan dengan order offchain-nya. Karena catatan
+ditutup saat penyelesaian, sistem yang membutuhkan ketentuan setelahnya harus menyimpannya
+saat membacanya, atau merekonstruksinya dari transaksi yang membuat
+perdagangan tersebut.
+
+## Token yang didukung
+
+Sebuah perdagangan dapat memasangkan sisi SPL Token dengan sisi Token-2022; setiap sisi membawa
+token program-nya sendiri. Sisi Wrapped SOL didukung.
+
+| Ekstensi Token-2022 pada mint sebuah sisi                                                     | Perilaku program                                                  |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| TransferFee, InterestBearing, ScaledUiAmount, NonTransferable                            | Ditolak saat Create dan Settle dengan `BlockedMintExtension`         |
+| PermanentDelegate, Pausable, DefaultAccountState, otoritas freeze, MintCloseAuthority | Diterima; setiap otoritas dapat bertindak atas token yang di-escrow           |
+| ConfidentialTransfer                                                                     | Diterima; jumlah pada sisi tersebut bersifat publik                          |
+| TransferHook                                                                             | Didukung, hingga 32 akun tambahan per sisi                        |
+| MemoTransfer pada akun tujuan atau pengembalian dana                                          | Diterima; program memancarkan memo yang diperlukan sebelum transfer |
+
+Biaya transfer akan membuat pihak penerima menerima kurang dari jumlah yang disepakati.
+Interest Bearing dan Scaled UI Amount tidak mengubah jumlah mentah, tetapi tingkat suku bunga
+atau pengali-nya dapat berubah antara pembuatan dan penyelesaian perdagangan, yang mengubah
+cara jumlah yang disepakati ditampilkan. NonTransferable akan membuat kedua sisi terjebak.
+
+Otoritas yang diterima dapat memindahkan, membekukan, atau menghentikan token yang di-escrow selama
+masa perdagangan (lihat di bawah). Escrow tidak dapat dikonfigurasi untuk menerima
+transfer rahasia, sehingga jumlah yang di-escrow dan diselesaikan pada sisi
+confidential bersifat publik.
+
+Untuk mint dengan hook, klien me-resolve akun tambahan hook tersebut dan menambahkannya
+ke Settle, Cancel, Reject, Reclaim, dan Recover. Batas 32 per sisi
+mencakup program hook dan akun validasinya. Jika otoritas hook
+memperbesar daftar akun hook melewati batas itu, setiap transfer pada sisi tersebut
+gagal, termasuk Reclaim, Cancel, Reject, dan Recover, sampai otoritas
+membatalkannya. Batas akun transaksi dapat tercapai lebih dulu daripada batas per sisi ketika
+kedua sisi memiliki hook.
+
+Ketika akun tujuan atau pengembalian dana mewajibkan memo, program memanggil program Memo
+sebelum transfer, itulah sebabnya setiap instruksi yang memindahkan token
+keluar dari escrow menerima akun `memo_program`.
+
+### Batasan konfigurasi mint
+
+**Scaled UI Amount.** Template `tokenized-security` di
+[Mosaic](https://github.com/solana-foundation/mosaic), toolkit penerbitan Solana Foundation,
+selalu menambahkan Scaled UI Amount, sehingga program tidak menerima
+mint yang dibuat dari template tersebut sebagai sebuah sisi. Mint yang ditujukan untuk program ini dapat
+dibuat tanpa ekstensi tersebut (lihat
+[Token Extensions](/developers/docs/tokens/extensions));
+[DvP menggunakan delegasi](/developers/docs/tokenization/dvp) menyelesaikan melalui otoritas
+yang didelegasikan dan tidak menerapkan pemeriksaan ini.
+
+**Mint yang dibekukan secara default.** Escrow setiap perdagangan adalah associated token account
+yang dimiliki oleh program-derived address yang baru untuk perdagangan tersebut. Pada mint dengan
+Default Account State diatur ke frozen, escrow dibuat dalam keadaan beku, dan transfer
+pendanaan ke dalamnya gagal sampai dicairkan (thaw). Di bawah
+[Token ACL](/developers/docs/tokenization/token-acl), itu berarti penerbit atau transfer
+agent-nya mengizinkan escrow perdagangan sebelum pendanaan: baik dengan menambahkan alamat catatan
+perdagangan (pemilik escrow) ke allowlist, sehingga siapa pun dapat men-thaw
+escrow tersebut jika konfigurasi Token ACL mint mengaktifkan thaw tanpa izin, atau dengan
+meminta otoritas freeze men-thaw-nya secara langsung. Escrow yang beku juga memblokir
+Settle, Reclaim, Cancel, Reject, dan Recover pada sisi tersebut, sehingga otoritas
+freeze, dan pada mint dengan hook otoritas hook, menjadi pihak tepercaya selama
+masa perdagangan. Jalur escrow beku dijelaskan di sini dan tidak diuji
+dalam cuplikan devnet.
+
+## Batasan
+
+- Tidak ada pencocokan, penemuan harga, atau order book. Para pihak menyepakati ketentuan di luar
+  ledger dan salah satunya mencatatnya.
+- Tidak ada netting, dan hanya bilateral: satu catatan adalah satu perdagangan antara dua pihak.
+- Tidak ada partial fill. Settle memindahkan tepat jumlah yang disepakati dari setiap sisi dan
+  mengembalikan kelebihan ke pihak pemilik sisi tersebut.
+- Tidak ada sisi off-ledger. Kedua sisi adalah token account di Solana; sisi kas pada
+  rails yang sudah ada diselesaikan secara terpisah dan direkonsiliasi.
+- Tidak ada pemeriksaan kelayakan, allowlist, atau KYC. Kontrol bawaan mint
+  menegakkan kelayakan pemegang.
+- Tidak ada penyelesaian otomatis. Otoritas penyelesaian harus menandatangani.
+- Tidak ada event, dan tidak ada biaya protokol selain biaya transaksi dan rent.
+
+Program ini menghilangkan risiko pokok antara kedua pihak: tidak ada sisi yang berpindah
+kecuali keduanya berpindah. Program ini tidak menghilangkan risiko kredit penerbit atau risiko penebusan pada kedua
+token, kemampuan otoritas freeze, pause, atau permanent delegate sebuah mint untuk
+bertindak atas token yang di-escrow (lihat [token yang didukung](#supported-tokens)), maupun
+ketergantungan pada ketersediaan otoritas penyelesaian untuk menandatangani.
+
+## Verifikasi sebelum pendanaan dan penyelesaian
+
+`CreateDvp` tidak memerlukan izin: hanya pembayar yang menandatangani, sedangkan para pihak dan
+otoritas penyelesaian tidak. Oleh karena itu siapa pun dapat membuat catatan yang menyebutkan pihak
+dan ketentuan apa pun. Sebelum mendanai, dan sekali lagi sebelum menyelesaikan, baca akun
+`SwapDvp` dan pastikan:
+
+1. Akun dimiliki oleh program DvP dan berukuran tepat 458 byte. Akun
+   yang tidak dimiliki oleh program dapat diisi dengan byte yang ter-decode seperti
+   catatan asli.
+2. `user_a`, `user_b`, `mint_a`, `mint_b`, dan `settlement_authority` sesuai dengan
+   perdagangan yang disepakati.
+3. `amount_a`, `amount_b`, `expiry_timestamp`, dan
+   `earliest_settlement_timestamp` sesuai dengan ketentuan yang disepakati.
+4. Kedua tujuan penyelesaian adalah alamat yang disepakati. Catatan palsu dapat
+   mengalihkan hasil.
+
+[Danai kedua sisi](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms) mencantumkan
+reader terverifikasi dari klien yang dihasilkan dan menunjukkan pemeriksaannya dalam kode.
+
+Anggap perdagangan sudah diselesaikan ketika transaksi Settle mencapai
+[`finalized`](/developers/docs/rpc#configuring-state-commitment). Itu adalah tingkat komitmen jaringan; apakah tingkat tersebut juga menandai finalitas penyelesaian untuk keperluan hukum
+bergantung pada perjanjian para pihak dan rezim yang berlaku.
+[Penyelesaian dan finalitas](/developers/docs/defi/finality) membahas keduanya.
+
+## Pembuatan versi
+
+Akun `SwapDvp` tidak memiliki kolom versi. Tata letaknya tetap pada 458 byte
+(`SwapDvp::LEN`), dan pembaca yang terverifikasi menolak akun dengan panjang lain.
+IDL memiliki versinya sendiri, yaitu `0.1.0` per 2 Oktober 2026.
+
+Program ini dapat ditingkatkan (upgradeable) di kedua klaster (lihat [ID Program](#program-id)). Catatan
+perdagangan hanya ada sampai perdagangan tersebut diselesaikan, dibatalkan, atau ditolak, jadi periksa
+repositori untuk mengetahui bagaimana peningkatan menangani perdagangan yang masih terbuka, dan buat ulang klien
+dari IDL build yang di-deploy.
+
+## Repositori dan audit
+
+Kode sumber, IDL, klien yang dihasilkan, dan pengujian tersedia di
+[`solana-foundation/dvp`](https://github.com/solana-foundation/dvp) dengan lisensi
+MIT. Program ini adalah program Pinocchio `no_std`; klien
+dihasilkan dari IDL menggunakan Codama. Laporan kerentanan disampaikan melalui
+tautan security advisory repositori, sesuai `SECURITY.md`.
+
+Program ini telah diaudit oleh
+[Cantina](https://cantina.xyz/portfolio/fe870bb4-d96d-4902-8aec-9dfcfa2d6a79).
+
+## Terkait
+
+- [Memilih sisi kas](/developers/docs/defi/cash-leg): instrumen kas
+  mana yang diselesaikan terhadap aset, dan bagaimana interaksinya dengan kontrol
+  mint
+- [Delivery vs Payment (DvP) menggunakan delegasi](/developers/docs/tokenization/dvp): pola
+  delegasi tanpa program
+- [Token ACL](/developers/docs/tokenization/token-acl): bagaimana mint yang dibatasi berinteraksi dengan
+  akun escrow
+- [Penyelesaian dan finalitas](/developers/docs/defi/finality): kapan perdagangan
+  dinyatakan selesai

@@ -1,0 +1,374 @@
+---
+title: 签名消息并验证用户身份
+description:
+  使用 Solana 钱包对消息签名，以验证用户身份、记录用户同意或授权链下操作；采用链下消息签名，并为尚不支持该功能的钱包提供回退方案。
+sidebarTitle: "消息与身份验证"
+---
+
+对消息签名可以证明用户控制着某个钱包，无需交易、无需手续费，也无需网络调用。应用使用已签名的消息来让用户登录、记录用户已接受条款、将钱包关联到现有账户，或授权在链下发生的操作，例如下单。
+
+Solana 钱包通过两种方式对消息签名：
+
+- **链下消息**（`solana:signOffchainMessage`）会将你的文本包装成标准格式，该格式由链下消息签名（OCMS）[规范](https://docs.anza.xyz/proposals/off-chain-message-signing)定义。该格式绝不会被误认为交易，会指明必须签名的账户，并且是硬件钱包所签名的格式。
+- **原始消息**（`solana:signMessage`）会对你的应用传入的字节原样签名，没有前缀，也没有声明的签名者。大多数软件钱包都支持这种方式，但这些字节中没有任何标记表明它是消息而不是交易。
+
+在钱包支持链下消息时使用链下消息，不支持时回退到原始消息。本指南其余部分以登录为示例，但同样的签名和验证步骤适用于任何消息。
+
+## 选择消息格式
+
+|                           | 链下消息     | 原始消息   | 交易                   |
+| ------------------------- | --------------------- | ------------- | ----------------------------- |
+| 钱包功能            | `signOffchainMessage` | `signMessage` | `signTransaction`             |
+| 硬件钱包支持   | 取决于设备     | 否            | 是                           |
+| 用户可读      | 是                   | 仅限软件钱包 | 取决于设备             |
+| 声明必需的签名者 | 是                   | 否            | 是                           |
+| RPC 调用和费用        | 无                  | 无          | Blockhash、发送、费用、确认 |
+
+### 为什么不用交易？
+
+过去，硬件钱包无法对可读消息签名。许多应用转而要求这些用户签署一笔空操作（no-op）交易。这样可行，但会增加延迟、成本和风险：
+
+- **网络费用。** 即使交易什么都不做，也要支付费用。
+- **多次 RPC 调用。** 你的应用需要获取 blockhash、模拟、发送，然后轮询确认结果。
+- **额外延迟。** 在用户登录之前，每一次调用都是一次往返。
+- **内容不可读。** 用户批准的是交易字节，而不是对其所同意内容的说明。
+- **行为风险。** 仅为登录就要求用户签署交易，会让他们更容易被诱骗签署有害交易。
+
+链下消息可以省去所有这些。唯一的往返只发生在你自己的服务器上。
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-comparison-light.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-comparison.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-comparison-sm-light.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-comparison-sm.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+</Frame>
+
+## 钱包签名的内容
+
+链下消息以固定的签名域 `\xffsolana offchain` 开头。任何有效交易都不会以这些字节开头，因此已签名的消息绝不可能被当作交易使用。格式的第 1 版随后列出必需的签名者，并以 UTF-8 文本承载消息，没有长度上限。
+
+钱包构建这些字节、对其签名，并将其与签名一同返回。[规范](https://docs.anza.xyz/proposals/off-chain-message-signing)涵盖完整格式，包括旧版的第 0 版。
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/offchain-message-layout-light.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/offchain-message-layout.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/offchain-message-layout-sm-light.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/offchain-message-layout-sm.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+</Frame>
+
+## 选择登录方式
+
+并非所有钱包都已支持链下消息。请在请求签名之前检查已连接账户的功能，并在缺少该功能时回退：
+
+1. 如果账户支持消息版本 1 的 `solana:signOffchainMessage`，则对链下消息签名。
+2. 否则，使用 `solana:signMessage` 对同一质询签名。大多数软件钱包都支持它。
+3. 为不支持消息签名的硬件钱包用户提供明确的选择加入方式，例如“我正在使用硬件钱包”开关，改为签署登录交易。不要默认把他们引向这条路径。
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-decision-light.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-decision.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-decision-sm-light.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-decision-sm.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+</Frame>
+
+## 在浏览器中签名消息
+
+<Tabs>
+  <Tab title="Wallet Standard (Kit)">
+    与 Kit 一起安装 Wallet Standard 软件包：
+
+    ```bash Terminal
+    npm install @solana/kit @solana/wallet-standard-features @wallet-standard/ui @wallet-standard/ui-features @wallet-standard/ui-registry
+    ```
+
+    这些辅助函数接受一个 `UiWalletAccount`，例如 [React 指南](/developers/docs/frontend/react-hooks)中 `useConnectedWallet` 返回的 `account`：
+
+    ```ts offchain-message.ts
+    import {
+      SolanaSignOffchainMessage,
+      type SolanaSignOffchainMessageFeature
+    } from "@solana/wallet-standard-features";
+    import type { UiWalletAccount } from "@wallet-standard/ui";
+    import { getWalletAccountFeature } from "@wallet-standard/ui-features";
+    import { getWalletAccountForUiWalletAccount } from "@wallet-standard/ui-registry";
+
+    type OffchainMessageFeature =
+      SolanaSignOffchainMessageFeature[typeof SolanaSignOffchainMessage];
+
+    export function supportsOffchainMessages(account: UiWalletAccount) {
+      if (!account.features.includes(SolanaSignOffchainMessage)) return false;
+      const feature = getWalletAccountFeature(
+        account,
+        SolanaSignOffchainMessage
+      ) as OffchainMessageFeature;
+      return feature.supportedMessageVersions.includes(1);
+    }
+
+    export async function signOffchainMessage(
+      account: UiWalletAccount,
+      message: string
+    ) {
+      const feature = getWalletAccountFeature(
+        account,
+        SolanaSignOffchainMessage
+      ) as OffchainMessageFeature;
+      const [output] = await feature.signOffchainMessage({
+        messageVersion: 1,
+        account: getWalletAccountForUiWalletAccount(account),
+        message,
+        requiredSigners: [account.publicKey]
+      });
+      return output;
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Wallet Adapter">
+    只有当已连接账户支持 `solana:signOffchainMessage` 时，`@solana/wallet-adapter` 中的 `useWallet` 才会暴露 `signOffchainMessage`。它会以已连接账户作为必需的签名者，对第 1 版消息签名；如果钱包无法签署第 1 版，则会以 `WalletNotReadyError` 拒绝：
+
+    ```bash Terminal
+    npm install @solana/web3.js @solana/wallet-adapter
+    ```
+
+    ```tsx SignOffchainMessage.tsx
+    "use client";
+
+    import { useWallet } from "@solana/wallet-adapter";
+
+    export function SignOffchainMessage({ challenge }: { challenge: string }) {
+      const { publicKey, signOffchainMessage } = useWallet();
+
+      const onClick = async () => {
+        if (!publicKey || !signOffchainMessage) return;
+        const { signature, signedOffchainMessage } =
+          await signOffchainMessage(challenge);
+        const valid = await publicKey.verifySignature(
+          signature,
+          signedOffchainMessage
+        );
+        // Server logic
+      };
+
+      return (
+        <button onClick={onClick} disabled={!signOffchainMessage}>
+          Sign in
+        </button>
+      );
+    }
+    ```
+
+    `publicKey.verifySignature` 会在浏览器中对照已签名的字节检查签名。你的服务器仍需确认这些字节就是它所签发的质询。当 `signOffchainMessage` 为 `undefined` 时，请回退到同一 hook 中的 `signMessage`。
+
+  </Tab>
+</Tabs>
+
+`signOffchainMessage` 返回 `signedOffchainMessage`（钱包签名的完整字节）和 `signature`。将两者进行 Base64 编码，并连同钱包地址一起发送到你的服务器。
+
+请把质询写得在小屏幕上也易于阅读。写明你的应用和域名、签名的作用，并包含来自你服务器的一次性 nonce 和签发时间：
+
+```text
+swap.app wants you to sign in with your Solana account.
+
+Signing in costs nothing and does not submit a transaction.
+
+Nonce: 8f3a1c9e
+Issued at: 2026-09-29T17:04:00Z
+```
+
+## 在服务器上验证签名
+
+验证只是本地的签名检查，不需要 RPC 连接。解码钱包签名的字节，确认它们与你签发的质询一致，然后检查签名：
+
+```ts verify-sign-in.ts
+import {
+  address,
+  assertOffchainMessageV1Equal,
+  getBase64Encoder,
+  getOffchainMessageDecoder,
+  verifyOffchainMessageEnvelope,
+  type OffchainMessageBytes,
+  type SignatureBytes
+} from "@solana/kit";
+
+export async function verifySignIn(input: {
+  walletAddress: string;
+  expectedMessage: string;
+  signedOffchainMessage: string;
+  signature: string;
+}) {
+  const signer = address(input.walletAddress);
+  const base64 = getBase64Encoder();
+  const content = base64.encode(
+    input.signedOffchainMessage
+  ) as OffchainMessageBytes;
+  const signature = base64.encode(input.signature) as SignatureBytes;
+
+  const received = getOffchainMessageDecoder().decode(content);
+  if (received.version !== 1) {
+    throw new Error(`Expected a v1 message, got v${received.version}`);
+  }
+  assertOffchainMessageV1Equal(received, {
+    version: 1,
+    requiredSignatories: [{ address: signer }],
+    content: input.expectedMessage
+  });
+
+  await verifyOffchainMessageEnvelope({
+    content,
+    signatures: { [signer]: signature }
+  });
+}
+```
+
+如果内容或签名者与你的预期不一致，`assertOffchainMessageV1Equal` 会抛出错误。如果签名缺失或无效，`verifyOffchainMessageEnvelope` 会抛出错误。请在你的服务器上按 nonce 查找 `expectedMessage`，而不要信任客户端回传的副本。验证通过后立即消耗该 nonce，这样同一签名就无法登录两次。
+
+### 验证原始消息
+
+`signMessage` 的签名直接覆盖质询字节，因此客户端只需发送签名和钱包地址。请对照你签发的质询进行检查：
+
+```ts verify-raw-sign-in.ts
+import {
+  address,
+  getBase64Encoder,
+  getPublicKeyFromAddress,
+  getUtf8Encoder,
+  signatureBytes,
+  verifySignature
+} from "@solana/kit";
+
+export async function verifyRawSignIn(input: {
+  walletAddress: string;
+  expectedMessage: string;
+  signature: string;
+}) {
+  const publicKey = await getPublicKeyFromAddress(address(input.walletAddress));
+  const signature = signatureBytes(getBase64Encoder().encode(input.signature));
+  const message = getUtf8Encoder().encode(input.expectedMessage);
+  if (!(await verifySignature(publicKey, signature, message))) {
+    throw new Error("Invalid signature");
+  }
+}
+```
+
+同样的 nonce 规则适用：按 nonce 查找 `expectedMessage`，并在验证通过后消耗它。
+
+<Info>
+  `@solana/kit` 从 `@solana/offchain-messages` 重新导出了这些辅助函数。如果你的服务器不依赖 Kit，请使用独立软件包。
+</Info>
+
+<Security title="A signed challenge doesn't say which site asked">
+  `signMessage` 和 `signOffchainMessage` 会对页面传入的任何文本签名，因此仅凭签名并不能证明用户当时位于你的网站上。对于登录，建议优先使用 [Sign In With Solana](#sign-in-with-solana)，这样当 `domain` 与请求站点不匹配时，钱包可以向用户发出警告。
+</Security>
+
+## Sign In With Solana
+
+[Sign In With Solana](https://github.com/phantom/sign-in-with-solana)（SIWS）对质询本身进行了标准化。你的应用将结构化字段（如 `domain`、`statement`、`nonce` 和 `issuedAt`）传给钱包的 `solana:signIn` 功能。钱包会将其格式化为标准消息，必要时先进行连接，并一步完成签名。
+
+`solana:signIn` 的 `1.1.0` 版本新增了 `useOffchainMessage` 选项。当你传入 `useOffchainMessage: { messageVersion: 1 }` 时，钱包会将 SIWS 文本包装成第 1 版链下消息，并以签名账户作为唯一必需的签名者。硬件钱包可以显示并签署它，输出会报告 `signedMessageFormat: { kind: "offchainMessage", messageVersion: 1 }`。声明版本为 `1.0.0` 的钱包不认识该选项，因此请先检查功能版本，否则请省略该选项。
+
+<Tabs>
+  <Tab title="Wallet Standard">
+    `solana:signIn` 是钱包功能，而不是账户功能，因此这些辅助函数接受 `UiWallet`：
+
+    ```ts sign-in.ts
+    import {
+      SolanaSignIn,
+      type SolanaSignInFeature,
+      type SolanaSignInInput
+    } from "@solana/wallet-standard-features";
+    import type { UiWallet } from "@wallet-standard/ui";
+    import { getWalletFeature } from "@wallet-standard/ui-features";
+
+    type SignInFeature = SolanaSignInFeature[typeof SolanaSignIn];
+
+    export function supportsOffchainSignIn(wallet: UiWallet) {
+      if (!wallet.features.includes(SolanaSignIn)) return false;
+      const feature = getWalletFeature(wallet, SolanaSignIn) as SignInFeature;
+      return feature.version === "1.1.0";
+    }
+
+    export async function signIn(wallet: UiWallet, input: SolanaSignInInput) {
+      const feature = getWalletFeature(wallet, SolanaSignIn) as SignInFeature;
+      const [output] = await feature.signIn({
+        ...input,
+        ...(supportsOffchainSignIn(wallet) && {
+          useOffchainMessage: { messageVersion: 1 }
+        })
+      });
+      return output;
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Wallet Adapter">
+    当所选钱包支持 `solana:signIn` 时，`useWallet` 会暴露 `signIn`；当钱包声明版本为 `1.1.0` 时，则会暴露 `supportsSignInWithOffchainMessage`。向不支持 `useOffchainMessage` 的钱包传入该选项，会以 `WalletNotReadyError` 拒绝：
+
+    ```tsx SignIn.tsx
+    "use client";
+
+    import {
+      useWallet,
+      verifySignIn,
+      type SolanaSignInInput
+    } from "@solana/wallet-adapter";
+
+    export function SignIn({ input }: { input: SolanaSignInInput }) {
+      const { signIn, supportsSignInWithOffchainMessage } = useWallet();
+
+      const onClick = async () => {
+        if (!signIn) return;
+        const output = await signIn({
+          ...input,
+          ...(supportsSignInWithOffchainMessage && {
+            useOffchainMessage: { messageVersion: 1 }
+          })
+        });
+        const valid = await verifySignIn(input, output);
+      };
+
+      return (
+        <button onClick={onClick} disabled={!signIn}>
+          Sign in with Solana
+        </button>
+      );
+    }
+    ```
+
+    无论钱包签署的是纯 SIWS 文本还是链下消息，`verifySignIn` 都会检查已签名的消息是否复现了输入的每个字段，并且带有来自签名账户的有效签名。你也可以在服务器上通过从 `@solana/wallet-adapter/core` 导入它来执行同样的检查，该模块不依赖 React。
+
+  </Tab>
+</Tabs>
+
+在你的服务器上构建输入，包含一次性 `nonce` 和 `issuedAt` 时间，并保留一份以 nonce 为键的副本。登录验证通过后立即消耗该 nonce。
+
+不使用 Wallet Adapter 时，`@solana/wallet-standard-util` 中的 `verifySignIn` 只检查纯 SIWS 输出。当 `signedMessageFormat` 报告为链下消息时，`signedMessage` 是内容为 SIWS 文本的链下消息。请使用 `@solana/wallet-standard-util` 中的 `createSignInMessageText`，根据你保存的输入和签名地址重建预期文本，然后像验证其他链下消息一样进行验证，参见[在服务器上验证签名](#verify-the-signature-on-your-server)。[`@solana/offchain-messages` README](https://github.com/anza-xyz/kit/tree/main/packages/offchain-messages#verifying-a-signed-offchain-message) 介绍了 Kit 中的这一流程。
+
+<Security title="Check the sign-in on your server">
+  有效的签名只能证明钱包签署了该消息，是否接受它仍由你的服务器决定：
+
+  - 在你构建的输入中设置 `domain`。只有当输入设置了 `domain` 时，`verifySignIn` 才会对其进行比较。如果不设置，钱包会填入发起请求的任何站点，而签名仍然可以通过验证。
+  - 将 `expirationTime` 设置为 `issuedAt` 之后的几分钟，并自行对照当前时间检查这两个字段。仅比较字段并不会检查时钟。
+  - 登录验证通过后，启动你自己的会话，例如使用 `HttpOnly`、`Secure`、`SameSite` cookie。不要把签名或钱包地址当作 bearer 令牌使用。
+</Security>
+
+## 面向钱包
+
+钱包通过实现 `@solana/wallet-standard-features` 中的 `solana:signOffchainMessage` Wallet Standard 功能来添加支持：
+
+- 报告 `version: "1.0.0"`，并在 `supportedMessageVersions` 中列出你能够签署的消息版本。目前为 `[1]`。
+- 根据 `requiredSigners` 构建第 1 版前导部分，你需要对其排序并检查是否有重复。如果该账户不是必需的签名者之一，则拒绝该请求。
+- 在签名前向用户完整显示消息文本，硬件设备上也是如此。
+- 将你签署的确切字节作为 `signedOffchainMessage` 返回，并附上 Ed25519 `signature`。
+- 若要支持链下 Sign In With Solana，请为 `solana:signIn` 报告 `version: "1.1.0"`。当输入包含 `useOffchainMessage` 时，将 SIWS 文本作为第 1 版链下消息签名，把其字节作为 `signedMessage` 返回，并设置 `signedMessageFormat`。
+- 继续支持 `solana:signMessage`。它没有变化，应用仍会将其用作回退方案。

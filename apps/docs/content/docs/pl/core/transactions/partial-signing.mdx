@@ -1,0 +1,127 @@
+---
+title: Częściowe podpisywanie
+sidebarTitle: "Częściowe podpisywanie"
+description:
+  Zbuduj jedną niezmienną wiadomość transakcji Solana, zbierz jej podpisy od niezależnych podpisujących, zweryfikuj je i scal, a następnie prześlij transakcję.
+type: guide
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/signing-in-production
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/transactions/versioned-transactions
+---
+
+import PartialSigning from "/snippets/examples/cookbook/transactions/partial-signing/partial-signing.mdx";
+
+Częściowe podpisywanie pozwala wielu stronom podpisać tę samą transakcję w różnych
+momentach lub na różnych urządzeniach. Koordynator buduje wiadomość, każdy wymagany
+podpisujący podpisuje dokładnie te same zserializowane bajty wiadomości, a koordynator
+przed wysłaniem weryfikuje i scala podpisy.
+
+<Warning>
+  **Podpisy autoryzują bajty, a nie intencje**
+
+  Zmiana płatnika opłaty, blockhasha, kolejności instrukcji, listy kont lub dowolnych
+  instruction data tworzy inną wiadomość i unieważnia wszystkie dotychczas zebrane podpisy.
+</Warning>
+
+## Przebieg częściowego podpisywania
+
+1. Uzgodnij instrukcje transakcji i to, kto zapłaci opłatę.
+2. Ustaw okres ważności transakcji i płatnika opłaty.
+3. Zserializuj wiadomość tylko raz. Traktuj te bajty jako niezmienne.
+4. Przekaż bajty wiadomości oraz czytelne dla człowieka podsumowanie każdemu podpisującemu.
+5. Zbierz podpisy Ed25519 i zweryfikuj każdy z nich względem tych samych bajtów wiadomości.
+6. Przypisz podpisy do adresów wymaganych podpisujących.
+7. Upewnij się, że każdy wymagany podpis jest obecny i prawidłowy, a następnie prześlij transakcję.
+
+## Kompletny przykład
+
+Płatnik opłaty i nadawca SOL podpisują poniżej niezależnie od siebie. Koordynator weryfikuje
+oba podpisy, scala je i wysyła kompletną transakcję.
+
+<PartialSigning />
+
+Przykład używa surowego podpisywania Ed25519, aby wyraźnie pokazać granicę między
+koordynatorem a każdym podpisującym. Portfel, urządzenie sprzętowe, usługa custody
+lub podpisujący offline może zastąpić dowolny lokalny keypair, o ile podpisuje
+dokładnie te same bajty wiadomości.
+
+## Zamroź wiadomość przed podpisaniem
+
+Każdy podpis obejmuje zserializowaną wiadomość transakcji. Wiadomość zawiera
+wszystkie poniższe elementy:
+
+- płatnika opłaty
+- ostatni blockhash lub durable nonce
+- adres każdego programu i konta
+- uprawnienia konta: podpisujący i zapisywalne
+- kolejność instrukcji i instruction data
+
+Najpierw zbuduj te pola, zserializuj wiadomość tylko raz i przekaż tę tablicę bajtów
+każdemu podpisującemu. Warto przechowywać skrót wiadomości razem z każdym żądaniem
+podpisu, aby koordynator mógł odrzucić podpis zwrócony dla innej wiadomości.
+
+Nie deserializuj wiadomości, nie zmieniaj jej i nie oczekuj, że zebrane wcześniej
+podpisy pozostaną ważne. Nawet zmiana, która wydaje się operacyjna, np. zastąpienie
+wygasłego blockhasha lub zmiana płatnika opłaty, wymaga ponownego podpisania przez
+każdego podpisującego.
+
+## Skoordynuj płatnika opłaty
+
+Płatnik opłaty jest zawsze wymaganym podpisującym i musi zostać wybrany przed
+zamrożeniem wiadomości. Upewnij się, że konto ma wystarczająco dużo SOL na opłatę
+podstawową i ewentualną opłatę priorytetową. Jeśli opłatę pokryje sponsor lub backend,
+umieść jego adres w wiadomości przed zebraniem podpisu użytkownika; późniejsze dodanie
+sponsora zmienia podpisane bajty.
+
+Koordynator powinien sprawdzić, czy przychodzący podpis należy do adresu wymienionego
+jako wymagany podpisujący. Nigdy nie akceptuj dowolnego klucza publicznego i nie
+dołączaj go do transakcji.
+
+<Security title="Check what your fee payer signs">
+  Płatnik opłaty podpisuje całą wiadomość, więc każda zawarta w niej instrukcja może
+  korzystać z podpisu płatnika opłaty. Sponsor, który podpisuje wszystko, co wyśle klient,
+  może stracić swoje SOL przez instrukcję wskazującą płatnika opłaty jako źródło. Zanim
+  Twój backend podpisze jako płatnik opłaty:
+
+  - Zdekoduj wiadomość i zezwalaj tylko na programy i instrukcje, których używa Twoja
+    aplikacja.
+  - Odrzucaj instrukcje, które używają adresu płatnika opłaty w jakiejkolwiek innej roli,
+    chyba że zamierzasz pokryć również ten koszt, np. rent za nowe konto.
+  - Ogranicz cenę jednostki obliczeniowej i limit jednostek obliczeniowych.
+  - Ogranicz liczbę żądań na użytkownika lub klucz API.
+
+  [Kora](/developers/docs/tools/kora/operators/fees) stosuje te kontrole za pomocą polityki płatnika opłaty i ustawień
+  walidacji.
+</Security>
+
+## Zarządzaj okresem ważności transakcji
+
+Transakcja z ostatnim blockhashem jest ważna tylko dopóki jej blockhash pozostaje w kolejce
+ostatnich blockhashy prowadzonej przez validator. Przed rozpoczęciem wieloosobowego procesu
+podpisywania oszacuj, czy wszyscy podpisujący zdążą odpowiedzieć przed `lastValidBlockHeight`.
+
+Jeśli blockhash wygaśnie, zbuduj nową wiadomość ze świeżym blockhashem i zbierz
+wszystkie podpisy od nowa. W przypadku przepływów, które mogą trwać dłużej lub obejmować
+podpisujących offline, użyj [durable nonce](/developers/docs/core/transactions/durable-nonces). Durable nonce omija okno ostatniego
+blockhasha, ale przesunięcie lub inne zużycie tego nonce nadal unieważnia oczekującą
+transakcję.
+
+## Zweryfikuj przed wysłaniem
+
+Dla każdego zwróconego podpisu:
+
+1. Zweryfikuj podpis względem zamrożonych bajtów wiadomości i klucza publicznego
+   oczekiwanego podpisującego.
+2. Dołącz go do pozycji tego podpisującego w tablicy podpisów transakcji.
+3. Sprawdź, czy złożona transakcja ma prawidłowe podpisy wszystkich wymaganych
+   podpisujących.
+4. Prześlij zserializowaną transakcję bez ponownego budowania jej wiadomości.
+
+Po wysłaniu potwierdź transakcję, używając tych samych informacji o okresie ważności,
+które zawarto w podpisanej wiadomości. Jeśli potwierdzenie zgłosi wygasły blockhash lub
+zużyty nonce, nie ponawiaj próby ze zmodyfikowaną transakcją; rozpocznij proces
+podpisywania od nowa.

@@ -1,0 +1,194 @@
+---
+title: トランザクションパイプライン
+sidebarTitle: "トランザクションパイプライン"
+description:
+  Solana のトランザクションが送信からコミットまでどのように処理されるかを、8 ステージの検証パイプライン全体、ネットワークからのトランザクション詳細の読み取り、よくある検証エラーとあわせて解説します。
+type: reference
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+---
+
+<Info>
+  **概要**
+
+  トランザクションは、受信、sigverify、サニタイズ、バジェット/エイジチェック、手数料支払者の検証、アカウントのロード、instructions の実行、コミットの 8 つのステージを通過します。
+</Info>
+
+## トランザクション処理パイプライン
+
+トランザクションが validator に到着すると、一連の検証ステージと実行ステージを通過します。以下では、受信からコミットまでのパイプライン全体を、[agave](https://github.com/anza-xyz/agave/tree/v3.1.8) validator クライアントのソースファイルへの参照とともに説明します。
+
+### 1. 受信とデシリアライズ
+
+validator は UDP/QUIC 経由でトランザクションのバイト列を受信します。生のバイト列は 1 つのパケットに収まる必要があります(`PACKET_DATA_SIZE` = 1,232 バイト)。バイト列は `VersionedTransaction` にデシリアライズされます。これには署名の配列と `VersionedMessage`(レガシーまたは v0)が含まれます。
+
+[v1 フォーマット](/developers/docs/core/transactions/versioned-transactions#v1-format)では上限が 4,096 バイトに引き上げられます。QUIC はストリームサイズに上限を設けないため、MTU を超える v1 トランザクションは、拒否されるのではなく、取り込み時に複数の QUIC フレームに分割されます。
+
+### 2. 署名検証(sigverify)
+
+署名は、トランザクションがバンキングステージに入る前に、[sigverify ステージ](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)で検証されます。インデックス `i` の各署名について、検証処理は Ed25519(`signatures[i]`, `account_keys[i]`, `message_bytes`)を確認します。署名が 1 つでも無効な場合、そのパケットは破棄されます。
+
+検証は並列化されます。validator はパケットバッチを [`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)(128)単位のチャンクに分割し、並列に処理します。
+
+### 3. サニタイズ
+
+デシリアライズされたトランザクションはサニタイズされ、`SanitizedTransaction`(または [`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31))が生成されます。サニタイズでは、次のような構造上の不変条件が検証されます。
+
+- 署名の数がヘッダー内の `num_required_signatures` と一致していること
+- すべての instruction の `program_id_index` と `account_indices` が範囲内であること
+- 手数料支払者(アカウントインデックス 0)が書き込み可能な署名者であること
+
+`RuntimeTransaction` ラッパーは、[`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44) から事前計算されたメタデータをキャッシュします。具体的には、メッセージハッシュ、投票トランザクションフラグ、プリコンパイル署名数(Ed25519/secp256k1/secp256r1)、コンピュートバジェット instruction の詳細、instruction data の合計長です。
+
+### 4. コンピュートバジェット、エイジ、ステータスキャッシュのチェック
+
+[`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69) メソッドは、トランザクションごとにいくつかのチェックを実行します。
+
+**コンピュートバジェット**: トランザクションのコンピュートバジェット instructions が最初に解析・検証されます。手数料の詳細は、バジェット上限と優先手数料から計算されます。コンピュートバジェットが無効または矛盾している場合、トランザクションは `DuplicateInstruction`、`InstructionError(..., InvalidInstructionData)`、`InvalidLoadedAccountsDataSizeLimit` などのコンピュートバジェット解析エラーで失敗します。
+
+[v1 トランザクション](/developers/docs/core/transactions/versioned-transactions#v1-format)には解析対象のコンピュートバジェット instructions がありません。上限と優先手数料はメッセージの config から取得され、メッセージ内の ComputeBudget instructions は設定においては無視されます。未設定の config フィールドはデフォルトで 0 になり、これは後続の[アカウントのロード](#6-load-accounts)で問題として表面化します。
+
+**Blockhash のエイジ**: トランザクションの `recent_blockhash` が [`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33) で検索されます。ハッシュが見つかり、そのエイジが `MAX_PROCESSING_AGE`(150 slots)以内であれば、トランザクションは先に進みます。見つからない場合、validator は有効な[durable nonce](/developers/docs/core/transactions/durable-nonces)があるかを確認します。
+
+**ステータスキャッシュ**: トランザクションのメッセージハッシュがステータスキャッシュと照合されます。見つかった場合、トランザクションは `AlreadyProcessed` で拒否されます。
+
+### 5. nonce と手数料支払者の検証
+
+SVM の [`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620) メソッドは、2 つの検証を行います。
+
+**nonce の検証**(該当する場合): nonce トランザクションでは、validator が nonce アカウントをロードし、次の点を検証します。
+
+- アカウントが System Program によって所有されていること
+- `State::Initialized` として解析できること
+- 保存されている durable nonce がトランザクションの `recent_blockhash` と一致すること
+- nonce を進められること(現在の durable nonce が次の durable nonce と異なる、つまり現在のブロックで nonce がまだ使用されていないこと)
+- nonce authority がトランザクションに署名していること
+
+有効であれば、nonce は次の durable nonce の値に進められます。[`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729) を参照してください。
+
+**手数料支払者の検証**: 手数料支払者アカウント(常にインデックス 0)がロードされ、[`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417) によって次のようにチェックされます。
+
+- アカウントが存在すること(lamports > 0)。存在しない場合は `AccountNotFound`
+- アカウントがシステムアカウントまたは nonce アカウントであること。そうでない場合は `InvalidAccountForFee`
+- lamports が `min_balance + total_fee` を満たしていること。ここで `min_balance` は、システムアカウントでは 0、nonce アカウントでは `rent.minimum_balance(NonceState::size())` です。満たさない場合は `InsufficientFundsForFee`
+- 手数料の差し引き後、アカウントがレント免除状態からレント支払い対象状態に移行してはいけません。レント免除のままか、0 lamports まで空になっている必要があります。そうでない場合は `InsufficientFundsForRent`
+
+手数料はこのステージで手数料支払者から差し引かれます。手数料を差し引いた後の手数料支払者(および該当する場合は進められた nonce)のスナップショットが `RollbackAccounts` として保存されます。これは、実行が失敗した場合でもコミットされるアカウントです。
+
+### 6. アカウントのロード
+
+[`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455) は、トランザクションが参照するすべてのアカウントをロードします。[`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165) は外部のアカウントストアをラップし、バッチローカルなキャッシュを保持します。これにより、同じバッチ内の先行トランザクションによって変更されたアカウントが、後続のトランザクションから参照できるようになります。
+
+手数料支払者以外の各アカウントについて、ローダーは次の処理を行います。
+
+1. キャッシュまたは accounts-db からアカウントを取得する
+2. 必要に応じてレント免除ステータスを更新する
+3. アカウントのデータサイズを [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)(デフォルト 64 MiB)に対して加算する。各アカウントには、基本オーバーヘッドとして [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)(64 バイト)とデータ長が加算されます
+
+トランザクションの instructions によって呼び出される各プログラムについて、ローダーは program account が存在し、有効なローダー(`NativeLoader` または `PROGRAM_OWNERS` のいずれか)によって所有されていることを検証します。無効なプログラムは `ProgramAccountNotFound` または `InvalidProgramForExecution` で失敗します。
+
+LoaderV3(アップグレード可能)のプログラムは、関連する programdata account を暗黙的にロードします。これもロードされたデータサイズの上限に加算されます。
+
+<Warning>
+  **v1 トランザクションではこの上限のデフォルトが 0 になります**
+
+  64 MiB というデフォルトが適用されるのは、レガシーおよび v0 トランザクションです。[v1 フォーマット](/developers/docs/core/transactions/versioned-transactions#v1-format)では、ロードされるアカウントのデータサイズ上限はメッセージの config から読み取られ、未設定のフィールドは十分に大きなデフォルト値ではなく **0 バイト**になります。そのため、config が空の v1 トランザクションは、このステージで `MaxLoadedAccountsDataSizeExceeded` により失敗します。要求されたバジェットが最初にロードされるアカウントには小さすぎるためで、失敗は instruction が実行される前に発生し、v1 にも config にも言及しないエラーとなります。v1 トランザクションを構築する際は、コンピュートユニット上限とロードされるアカウントのデータサイズ上限を必ず明示的に設定してください。
+</Warning>
+
+アカウントのロードに失敗しても、手数料支払者の検証に成功していた場合、トランザクションは [`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152) の結果になります。手数料は徴収されますが、instructions は実行されません。
+
+### 7. instructions の実行
+
+[`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847) は、ロードされたすべてのアカウントを含む `TransactionContext` を作成し、[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs) を呼び出します。instructions は、メッセージに記載された順に順次実行されます。各 instruction の呼び出しでは `InvokeContext` が作成され、対象のプログラムが呼び出されます。
+
+#### instruction 処理の詳細
+
+ランタイムの [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15) 関数は、各 instruction を順に処理し、対象のプログラムを呼び出します。
+
+1. 各 instruction について、ランタイムは [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436) を呼び出し、[`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519) を構築します。このコンテキストには、instruction のアカウント(コンパイル済みインデックスから解決されたもの)、instruction data、および program account のインデックスへの参照が含まれます。
+2. ランタイムは、そのプログラムが[プリコンパイル](/developers/docs/core/programs/precompiles)(Ed25519、Secp256k1、Secp256r1)かどうかを確認します。プリコンパイルは BPF VM を呼び出さずに直接検証されます。
+3. それ以外のすべてのプログラムでは、ランタイムは [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477) を呼び出します。これはキャッシュからプログラムをロードし、BPF 仮想マシン上で実行します。
+4. instruction の完了後、ランタイムは、すべての instruction アカウントにわたる lamport 残高の合計が変化していないことを[検証](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)します(`UnbalancedInstruction` チェック)。
+5. いずれかの instruction が失敗した場合、トランザクション全体がロールバックされます。中間的な状態変更はコミットされません。
+
+各 instruction は instruction トレースをインクリメントします。トレースには、トップレベルの instructions と、それらが呼び出す [CPI](/developers/docs/core/cpi) の両方が含まれます。トレース長の合計(トップレベルの instructions とすべてのネストされた CPI の合計)は 64(`MAX_INSTRUCTION_TRACE_LENGTH`)を超えられません。この上限を超えると `InstructionError::MaxInstructionTraceLengthExceeded` が返されます。
+
+実行後、ランタイムは次の点を検証します。
+
+- すべてのアカウントの lamports の合計が変化していないこと
+- レント免除状態からレント支払い対象状態に移行したアカウントがないこと
+
+### 8. コミットまたはロールバック
+
+実行が成功した場合、`TransactionContext` 内の変更後のアカウント状態が、`AccountLoader` のバッチローカルキャッシュに書き戻されます。実行が失敗した場合は、`RollbackAccounts`(手数料が差し引かれた手数料支払者と、進められた nonce)のみが書き戻されます。手数料は徴収されますが、それ以外のアカウントの変更はすべて破棄されます。
+
+### パイプラインの概要
+
+```
+Receive packet (UDP/QUIC)
+  --> Deserialize into VersionedTransaction
+  --> Sigverify (parallel Ed25519 verification)
+  --> Sanitize (structural validation, metadata extraction)
+  --> Parse compute budget, calculate fees
+  --> Check blockhash age (or verify nonce account)
+  --> Check status cache (dedup)
+  --> Validate nonce authority and advanceability (if nonce transaction)
+  --> Validate fee payer (load, check balance, deduct fee)
+  --> Load all accounts (with data size limits)
+  --> Load programs (verify loaders)
+  --> Execute instructions sequentially
+  --> Verify post-conditions (lamport balance, rent state)
+  --> Commit account changes (or rollback on failure)
+```
+
+## トランザクションエラーリファレンス
+
+次の表は、すべての [`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15) バリアントと、それらがどのパイプラインステージで発生するかを示しています。
+
+| エラー                                                                                                                                   | ステージ                  | 原因                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | スケジューリング             | 同じバッチ内の別のトランザクションによってアカウントが既にロックされている                                                                        |
+| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | スケジューリング             | トランザクションの `account_keys` に同じ pubkey が 2 回出現している                                                                                |
+| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | 手数料支払者の検証   | 手数料支払者アカウントが存在しない                                                                                                          |
+| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | アカウントのロード        | 呼び出されたプログラムが存在しない                                                                                                         |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | 手数料支払者の検証   | 手数料支払者が手数料を賄えない(nonce アカウントの場合は、手数料とレント免除の最小額の合計)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | 手数料支払者の検証   | 手数料支払者がシステムアカウントでも nonce アカウントでもない                                                                                                |
+| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | ステータスキャッシュ           | トランザクションは既に処理済み                                                                                                         |
+| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | エイジチェック              | Blockhash がキューになく、有効な nonce でもない                                                                                              |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | 実行              | instruction の処理中にエラーが発生した(instruction のインデックスと具体的な `InstructionError` を含む)                            |
+| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | アカウントのロード        | ローダーの呼び出しチェーンが深すぎる                                                                                                             |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | サニタイズ               | トランザクションに手数料が必要だが、署名が存在しない                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | サニタイズ               | トランザクションに無効なアカウント参照が含まれている                                                                                         |
+| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Ed25519 署名の検証に失敗した(パケットは破棄される)                                                                                   |
+| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | アカウントのロード        | プログラムが有効なローダーによって所有されていない                                                                                                    |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | サニタイズ               | トランザクションがアカウントのオフセットを正しくサニタイズできなかった                                                                                 |
+| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | スケジューリング             | クラスターのメンテナンスのため、現在トランザクションが無効になっている                                                                            |
+| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | 実行              | トランザクションの処理後に、借用された参照が未解放のままアカウントに残っている                                                             |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | スケジューリング             | トランザクションがブロックコストの上限を超える                                                                                             |
+| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | サニタイズ               | トランザクションのバージョンがサポートされていない                                                                                                        |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | アカウントのロード        | トランザクションが、書き込みできない書き込み可能アカウントをロードしている                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | スケジューリング             | トランザクションがブロック内のアカウントコストの上限を超える                                                                          |
+| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | スケジューリング             | トランザクションがブロック内のアカウントデータの上限を超える                                                                              |
+| [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | スケジューリング             | トランザクションがロックしたアカウントが多すぎる                                                                                                      |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | アカウントのロード        | アドレスルックアップテーブルのアカウントが存在しない                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | アカウントのロード        | アドレスルックアップテーブルが誤ったプログラムによって所有されている                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | アカウントのロード        | アドレスルックアップテーブルに無効なデータが含まれている                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | アカウントのロード        | アドレステーブルのルックアップが無効なインデックスを使用している                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | 実行後チェック   | アカウントがレント免除状態からレント支払い対象状態に移行した                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | スケジューリング             | トランザクションが投票コストの上限を超える                                                                                              |
+| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | スケジューリング             | トランザクションがアカウントデータの合計上限を超える                                                                                         |
+| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | コンピュートバジェットの解析 | 同じトランザクション内でコンピュートバジェット instruction のバリアントが重複している                                                                      |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | 実行後チェック   | アカウントが、0 lamports またはレント免除状態から、レント支払い対象状態(0 を超えるがレント免除の最小額に満たない状態)に入ってしまう。たとえば、少なすぎる lamports で資金を供給された新規アカウントなど。手数料が差し引かれる際の手数料支払者についてもチェックされる |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | アカウントのロード        | ロードされたデータの合計が、トランザクションのロードされるアカウントのデータサイズ上限を超えている(デフォルトは 64 MiB。v1 ではメッセージの config で設定しない限り 0) |
+| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | コンピュートバジェットの解析 | `SetLoadedAccountsDataSizeLimit` が 0 に設定されている                                                                                                 |
+| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | サニタイズ               | 機能の有効化の前後でトランザクションが異なっており、再サニタイズが必要                                                             |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | アカウントのロード        | 参照されたアカウントでプログラムの実行が一時的に制限されている                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | 実行後チェック   | トランザクション前の lamport 残高の合計が、トランザクション後の残高と一致しない                                                             |
+| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | アカウントのロード        | プログラムキャッシュのヒット数が上限に達した                                                                                                               |
+| [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | コミット                 | コミットが内部的にキャンセルされた                                                                                                               |

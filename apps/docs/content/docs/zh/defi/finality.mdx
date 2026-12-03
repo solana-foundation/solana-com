@@ -1,0 +1,105 @@
+---
+title: 结算与最终性
+sidebarTitle: "结算与最终性"
+description:
+  说明 Solana 上 processed、confirmed 和 finalized 的含义、各自所需的时间,以及记录系统应将哪个承诺级别视为已结算。
+type: reference
+related:
+  - /developers/docs/tokenization/design
+  - /developers/docs/defi/cash-leg
+  - /developers/docs/tools/production-readiness
+  - /developers/docs/references/terminology
+  - /developers/docs/core/transactions
+"og:title": Solana Settlement Finality and Commitment Levels
+"twitter:title": Solana Settlement Finality and Commitment Levels
+---
+
+<Info>
+Solana 提供三种承诺级别。一旦 validator 用最终确认证书(finalization certificate)对区块进行认证,该区块即为最终确定,在主网上大约在区块产生后 150 毫秒。`confirmed` 和 `finalized` 报告的是同一个区块,因此记录系统可以在 `finalized` 时将转账标记为已结算,而无需比界面等待更久。[交易确认](/developers/docs/core/transactions/confirmation)介绍了如何在客户端代码中等待某个承诺级别。
+</Info>
+
+## 支付、结算与最终性
+
+- **支付执行**将价值从一方转移给另一方;参见 [支付](/developers/docs/payments)。
+- **结算**解除双方的义务,使资产和现金都到达各自应在的位置;参见 [选择现金端](/developers/docs/defi/cash-leg)。
+- **最终性**是指账本不会再回滚该转账的时间点,这与你的记录是否将其视为已结算是两个不同的问题。
+
+## 三个承诺级别
+
+| 级别       | 含义                                                         | 达到所需时间            | 是否可被撤销?                                      |
+| ----------- | ------------------------------------------------------------- | ------------------------ | -------------------------------------------------------- |
+| `processed` | 该交易位于此 RPC 节点已处理的区块中     | 约 1 个 slot             | 是;该区块仍可能被跳过                      |
+| `confirmed` | 与 `finalized` 相同                                       | 约 150 毫秒 | 否,条件与 `finalized` 相同                     |
+| `finalized` | 该区块已获得来自 validator 投票的最终确认证书 | 约 150 毫秒 | 仅当超过 20% 的质押行为违背协议时才可能 |
+
+`confirmed` 仍然保留,以便现有代码继续正常运行,并计划在后续版本中移除。新代码请使用 `finalized`。
+
+## 区块如何成为最终确定
+
+Solana 的共识协议是 [Alpenglow (SIMD-0326)](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0326-alpenglow.md)。各 validator 之间直接互发投票,而不是以交易形式发送,针对某个区块的投票会聚合为一份证书。区块通过以下两种方式之一完成最终确定,且两者同时运行:
+
+- **快速最终确定**:持有至少 80% 质押的 validator 在一轮中为该区块投票。
+- **最终确定**:持有至少 60% 质押的 validator 在两轮中各为该区块投票。
+
+先到达的证书即可使区块最终确定。最终性不依赖于后续在其之上构建的区块,在主网上大约需要 150 毫秒,不足一个 slot。两种证书都未收集到的区块会被跳过,这就是 `processed` 结果仍可能消失的原因。
+
+2026 年 10 月 21 日(epoch 1064),Alpenglow 在主网上取代了 TowerBFT;在此之前,一个区块大约需要 32 个 slot 才能最终确定。
+
+### 以时间和 slot 表示
+
+**记录 slot、承诺级别以及你观察到的时间。** 主网的目标 slot 时间为 200ms([SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md)),由于网络无法精确达到目标,实际观察到的 slot 会略长。[solana.com/200ms](https://solana.com/200ms) 显示主网的实时 slot 时间。在客户端代码中,应从集群读取 slot 时间(例如使用 `getRecentPerformanceSamples`),而不是使用 SDK 常量(如 `DEFAULT_MS_PER_SLOT`),因为该常量可能与集群当前值不同。最终性以毫秒而非 slot 数量来衡量,因此应根据观察到 `finalized` 的时间推算最终性时间,而不是根据 slot 数量。
+
+## 使用哪个级别
+
+| 用途                                               | 级别       | 依据                                                              |
+| ------------------------------------------------- | ----------- | ------------------------------------------------------------------ |
+| 记录系统,释放资产            | `finalized` | 撤销需要超过 20% 的质押行为违背协议  |
+| 面向用户的反馈                              | `finalized` | 与 `confirmed` 同时达到,因此没有理由展示更低的级别 |
+| 可接受撤销的界面反馈 | `processed` | 仅为单个节点的视图;该区块仍可能被跳过                    |
+
+未最终确定的区块在正常运行中可能被跳过:并非交易失败,而是网络没有对该区块进行认证。在 `processed` 时就给余额入账(而不是仅作展示),可能会产生没有链上对应记录的入账。对于被丢弃的交易,应记录为已丢弃而不是直接删除,以便历史记录能够解释某条记录为何不再出现。
+
+### 最终性与权威登记簿
+
+当 mint 即为权威登记簿时,已最终确定的转账会更新该记录,无需再更新其他账簿。权利是否已在法律上发生转移,属于下文的法律最终性问题。
+
+当代币记录的是在链下持有的资产时,已最终确定的转账仅结算链上一端。链下登记簿需在单独的步骤中更新,因此存在代币与登记簿不一致的时间间隔,而且第二次更新可能独立于第一次而失败。即使交易是以现金原子化结算的,这一点依然成立:两个代币端一起转移,而登记簿更新位于该交易之外。关于二者的区别,请参见[代币设计](/developers/docs/tokenization/design);关于原子交易能完成和不能完成的内容,请参见[选择现金端](/developers/docs/defi/cash-leg)。
+
+### Blockhash 承诺与有效期窗口
+
+交易仅在其引用的 blockhash 仍较新时才有效。该 blockhash 的有效期为 150 个区块(没有 slot 被跳过时约为 150 个 slot,按 200ms 的 slot 计算约 30 秒),运行时会拒绝任何更旧的交易。最终确定的区块仅落后于最新区块约一个 slot,因此在 `finalized` 级别获取 blockhash 可使交易几乎拥有完整的有效窗口。获取 blockhash 以及判断结果是否有效,都应使用 `finalized`。
+
+## 协议最终性不等于法律最终性
+
+**协议最终性**即上文所述的属性:网络不会重组某个区块的条件。它由协议定义,并且可被公开观察。
+
+**法律最终性**指转账在特定司法管辖区的法律下是否不可撤销,仅在特定例外情形(通常是破产)下才可撤销。它取决于场所、适用法律、代币的法律定性,在某些司法管辖区还取决于该系统是否被指定适用结算最终性制度。
+
+不同制度对结算最终性的处理可能不同。
+
+## 排序
+
+请按 **slot** 而非区块时间对事件排序。区块时间是 validator 上报的估计值,在整个集群中并非单调。slot 编号是账本自身的序列,没有歧义。
+
+当同一笔交易中的两条指令都会影响你的账目时,请以交易签名加指令索引作为记录的键。仅凭签名不能作为账本条目的唯一键。
+
+## 用于监管申报
+
+以下陈述涵盖 Solana 的结算属性,每一项均可独立核查:
+
+1. 存在三个承诺级别,含义如上;`confirmed` 和 `finalized` 报告的是同一个区块。
+2. 区块一旦获得最终确认证书即为最终确定:在一轮中获得至少 80% 质押的投票,或在两轮中各获得至少 60% 质押的投票。在主网上这大约需要 150 毫秒。slot 时间是协议参数(主网目标为 200ms);引用任何由 slot 推算出的数值时,请同时说明所假设的 slot 时间。
+3. 最终性建立在对质押分布的假设之上:只要恶意质押低于 20%,协议就保持安全;在另有最多 20% 的质押离线的情况下,协议仍能持续推进。
+4. 法律最终性是由司法管辖区决定的另一个问题,协议对此不作任何声明。
+5. 最终性取决于相关 slot 所适用的共识协议。在主网上,Alpenglow 创世区块位于 slot 459,652,999(epoch 1064,2026 年 10 月 21 日):之后的区块由 Alpenglow 最终确定,而包括该区块在内的此前区块则是在 TowerBFT 下最终确定的。[`getAgGenesisCert`](/developers/docs/rpc/http/getaggenesiscert) 会返回该 slot。
+
+有关网络活性历史、validator 数量和集中度指标,请从 [status.solana.com](https://status.solana.com)、[validators.app](https://www.validators.app) 和 [solana.com/data](https://solana.com/data) 获取当前值,而不要依赖文档。
+
+## 相关内容
+
+- [结算交易](/developers/docs/defi/dvp-program/settle-the-trade):DvP 结算应将哪个承诺级别视为最终
+- [选择现金端](/developers/docs/defi/cash-leg):哪种工具与资产进行结算
+- [生产就绪](/developers/docs/tools/production-readiness):主网集成的上线前检查清单
+- [交易落地](/developers/docs/tools/transaction-landing):承诺级别、重试和错误处理
+- [术语表](/developers/docs/references/terminology):权威定义
+- [交易](/developers/docs/core/transactions):blockhash 和有效期窗口的工作原理

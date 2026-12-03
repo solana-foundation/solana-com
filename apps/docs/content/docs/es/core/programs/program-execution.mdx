@@ -1,0 +1,183 @@
+---
+title: Ejecución de programas
+sidebarTitle: "Ejecución de programas"
+description:
+  Cómo Solana compila y ejecuta programas, incluyendo la VM sBPF, el modelo de unidades de cómputo, la caché de programas y los syscalls.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/program-deployment
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+{/* TOC: Compilation, Write programs, Program execution model, Program cache, Syscalls */}
+
+<Info>
+  **Resumen**
+
+  Los programas se compilan a sBPF mediante LLVM y se ejecutan en una VM aislada (sandbox) con un presupuesto de 1,4 M de CU por transacción. El runtime almacena en caché hasta 512 programas compilados, ofrece syscalls para registro, CPI, criptografía y memoria, y retrasa 1 slot los nuevos despliegues.
+</Info>
+
+## Compilación
+
+Solana usa [LLVM](https://llvm.org/) para compilar programas en binarios
+[ELF](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format)
+que contienen Solana Bytecode Format (sBPF). El binario ELF se almacena onchain en una
+cuenta ejecutable.
+
+<Note>
+  sBPF es la variante personalizada de Solana del bytecode [eBPF](https://en.wikipedia.org/wiki/EBPF),
+  adaptada al runtime de Solana. No es eBPF estándar y tiene modificaciones
+  específicas de Solana.
+</Note>
+
+## Escribir programas
+
+Los programas de Solana se escriben principalmente en
+[Rust](https://rust-book.cs.brown.edu/title-page.html) con uno de estos tres
+enfoques:
+
+<Columns cols={2}>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs">
+    Un framework que usa macros de Rust para reducir el código repetitivo. Recomendado para
+    la mayoría de los desarrolladores.
+  </Card>
+  <Card title="Pinocchio" href="/developers/docs/clients/official/rust#program-crates">
+    Una biblioteca de Rust ligera y de copia cero, optimizada para el consumo de cómputo y el
+    tamaño del binario. Incluye crates específicos de programas para CPI comunes.
+  </Card>
+  <Card title="Rust nativo" href="/developers/docs/programs/rust">
+    Rust directo, sin frameworks. Ofrece control total, pero requiere más implementación
+    manual.
+  </Card>
+</Columns>
+
+Consulta [Cross-Program Invocations](/developers/docs/core/cpi) para conocer los conceptos y ejemplos de CPI
+que se aplican a todos estos enfoques.
+
+## Modelo de ejecución de programas
+
+Cuando se procesa una transacción, el runtime ejecuta cada instrucción
+de forma secuencial mediante
+[`process_message()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15).
+Para cada instrucción, el runtime:
+
+1. **Prepara el contexto de la instrucción.** Llama a
+   [`prepare_next_top_level_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)
+   para asignar los índices de cuenta de la instrucción, establecer los indicadores de firmante y de escritura, y
+   configurar el
+   [`TransactionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L467).
+
+2. **Comprueba los precompiles.** Si el programa es un
+   [precompile](/developers/docs/core/programs/precompiles), el runtime llama a
+   [`process_precompile()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L491),
+   que aun así apila y desapila un marco de pila (mediante `push()` y `pop()`),
+   pero omite la VM sBPF y la búsqueda en la caché de programas, y ejecuta el código nativo
+   directamente.
+
+3. **Apila un marco de pila.** (Los pasos 3-6 ocurren dentro de
+   [`InvokeContext::process_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L481)
+   y
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507),
+   llamados desde `process_message()`.) Llama a
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233)
+   en
+   [`InvokeContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L184),
+   que incrementa la altura de la pila de instrucciones y aplica la regla de
+   reentrada: un programa solo puede reentrar en sí mismo si el llamador **inmediato** (el
+   programa en la cima actual de la pila de instrucciones) es el mismo programa.
+   Se permite la autorrecursión profunda (A -> A -> A), sujeta a los límites de profundidad de la pila.
+   Otros patrones de reentrada (p. ej., A llama a B y B llama a A) devuelven
+   `InstructionError::ReentrancyNotAllowed`.
+
+4. **Resuelve el programa.** El runtime llama a
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507),
+   que determina el loader. Si el propietario de la program account es el
+   [native loader](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L517),
+   el programa es un builtin y su función de punto de entrada se busca directamente
+   en el
+   [`ProgramCacheForTxBatch`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L706).
+   Si el propietario es uno de los loaders BPF (`bpf_loader_deprecated`,
+   `bpf_loader`, `bpf_loader_upgradeable` o `loader_v4`), se invoca en su lugar el
+   punto de entrada builtin del propio loader.
+
+5. **Ejecuta el programa BPF.** Para los programas BPF, el
+   [punto de entrada del loader](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L385)
+   busca el ejecutable compilado en la caché de programas. A continuación, la función
+   [`execute()`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1449):
+   - Serializa los datos de las cuentas en un búfer de parámetros plano
+   - Crea la VM sBPF con sus regiones de pila, heap y memoria
+   - Ejecuta el código compilado y consume unidades de cómputo durante la ejecución. Devuelve
+     `ComputationalBudgetExceeded` si se supera el presupuesto.
+   - Deserializa los datos de las cuentas del búfer de vuelta al estado de las cuentas
+
+6. **Desapila el marco de pila.** Llama a
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L268),
+   que verifica que la instrucción no haya infringido las reglas de contabilidad
+   del runtime (los saldos de lamports están equilibrados, las cuentas de solo lectura no se modificaron y
+   los tamaños de los datos de las cuentas están dentro de los límites).
+
+7. **Acumula las unidades de cómputo.** Las unidades de cómputo consumidas por la instrucción
+   se suman al total de la transacción mediante
+   [`saturating_add`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L53).
+
+## Caché de programas
+
+El runtime mantiene un
+[`ProgramCache`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L677)
+global que almacena programas verificados y compilados. Reconoce el grafo de forks y gestiona
+las reglas de visibilidad de los despliegues, la expulsión y la recompilación en el límite de epoch.
+
+### Tipos de entradas de caché
+
+Cada programa en caché tiene un
+[`ProgramCacheEntryType`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L132)
+que determina su comportamiento en tiempo de ejecución:
+
+| Tipo                                                                                                              | Descripción                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`Loaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L147)             | Programa verificado y compilado, listo para ejecutarse.                                                                                                                                                                                                                                              |
+| [`Builtin`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L149)            | Programa nativo compilado dentro del binario del validator (System, Vote, Compute Budget, etc.). No se almacena onchain.                                                                                                                                                                                      |
+| [`Unloaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L145)           | Programa previamente verificado cuyo ejecutable compilado se expulsó de la memoria para liberar espacio. Sigue registrando estadísticas de uso. Puede recargarse sin volver a verificarse.                                                                                                                             |
+| [`FailedVerification`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L134) | Marcador (tombstone) de los programas que no superaron el verificador sBPF con el conjunto de funciones actual. Puede pasar a `Loaded` si la activación de funciones cambia las reglas de verificación.                                                                                                                              |
+| [`Closed`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L139)             | Marcador (tombstone) de los programas que se cerraron explícitamente o que nunca se desplegaron. También se usa para cuentas (como las buffer accounts) que pertenecen a un loader pero no contienen código ejecutable.                                                                                                               |
+| [`DelayVisibility`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L141)    | Marcador (tombstone) sintético que devuelve [`ProgramCacheForTxBatch::find()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L755) cuando existe una entrada `Loaded` que aún no está en vigor (su `effective_slot` está en el futuro). Nunca se almacena directamente en la caché. |
+
+### Retraso de visibilidad
+
+Los programas recién desplegados o actualizados no entran en vigor de inmediato. La
+constante [`DELAY_VISIBILITY_SLOT_OFFSET`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L32)
+vale `1`, lo que significa que un programa desplegado en el slot N entra en vigor en el slot
+N+1. Durante el slot de despliegue, cualquier intento de invocar la nueva versión devuelve
+`DelayVisibility`, lo que hace que el runtime informe "Program is not deployed".
+
+### Política de expulsión
+
+La caché admite hasta
+[`MAX_LOADED_ENTRY_COUNT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L31)
+(512) entradas de programas compilados. Cuando se alcanza el límite, los programas
+menos usados se expulsan al estado `Unloaded`. El uso se registra mediante
+[`tx_usage_counter`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L197)
+(que se incrementa cada vez que una transacción hace referencia al programa) y
+[`latest_access_slot`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L199).
+
+### Recompilación en el límite de epoch
+
+Si la activación de una función cambia los
+[`ProgramRuntimeEnvironments`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L529)
+en el límite de epoch, todos los programas en caché se
+[recompilan](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L1494)
+para el nuevo entorno.
+
+## Datos de retorno
+
+Los programas pueden establecer datos de retorno mediante el syscall `sol_set_return_data`. Los datos se
+almacenan en una estructura
+[`TransactionReturnData`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L499)
+a nivel de transacción que contiene los bytes de datos y el `program_id` del programa cuya
+instrucción llamó al syscall. El tamaño máximo es de 1024 bytes
+(`MAX_RETURN_DATA`).

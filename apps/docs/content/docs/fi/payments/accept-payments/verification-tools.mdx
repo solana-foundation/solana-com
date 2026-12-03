@@ -1,0 +1,307 @@
+---
+title: Vahvistustyökalut
+sidebarTitle: "Vahvistustyökalut"
+description:
+  Vahvista saapuvat stablecoin-maksut ja täsmäytä ne tilauksiisi.
+---
+
+Tokenit saapuvat lompakkoosi heti, kun transaktio vahvistuu. Vastaanottajan ei
+tarvitse tehdä mitään. Solana kasvattaa atomisesti vastaanottajan token account
+-tilin saldoa ja vähentää lähettäjän saldoa. Tässä oppaassa käymme läpi
+joitakin hyödyllisiä työkaluja, joilla ymmärrät token account -tilisi saldon ja
+voit seurata saapuvia maksuja.
+
+## Token-saldon kysely
+
+Tarkista stablecoin-saldosi
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance) RPC-metodilla:
+
+```typescript
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const USDC_MINT = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+async function getBalance(walletAddress: Address) {
+  // Derive the token account address
+  const [ata] = await findAssociatedTokenPda({
+    mint: USDC_MINT,
+    owner: walletAddress,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS
+  });
+
+  // Query balance via RPC
+  const { value } = await rpc.getTokenAccountBalance(ata).send();
+
+  return {
+    raw: BigInt(value.amount), // "1000000" -> 1000000n
+    formatted: value.uiAmountString, // "1.00"
+    decimals: value.decimals // 6
+  };
+}
+```
+
+## Saapuvien siirtojen seuranta
+
+Tilaa token account -tilisi reaaliaikaiset maksuilmoitukset
+`accountNotifications` RPC-metodilla:
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const rpcSubscriptions = createSolanaRpcSubscriptions(
+  "wss://api.mainnet.solana.com"
+);
+
+async function watchPayments(
+  tokenAccountAddress: Address,
+  onPayment: (amount: bigint) => void
+) {
+  const abortController = new AbortController();
+
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
+  const subscription = await rpcSubscriptions
+    .accountNotifications(tokenAccountAddress, {
+      commitment: "confirmed",
+      encoding: "base64"
+    })
+    .subscribe({ abortSignal: abortController.signal });
+
+  for await (const notification of subscription) {
+    const [data] = notification.value.data;
+    const dataBytes = getBase64Codec().encode(data);
+    const token = getTokenCodec().decode(dataBytes);
+    if (token.amount > previousBalance) {
+      const received = token.amount - previousBalance;
+      onPayment(received);
+    }
+    previousBalance = token.amount;
+  }
+  abortController.abort();
+}
+```
+
+Huomaa, että käytämme tässä RPC-tilauksia (RPC Subscriptions) ja websocket-yhteyttä
+Solana-verkkoon.
+
+Jokainen ilmoitus sisältää token account -tilin tiedot base64-koodattuna
+merkkijonona. Koska tiedämme tarkasteltavan tilin olevan token account, voimme
+purkaa tiedot `@solana-program/token`-paketin `getTokenCodec`-metodilla.
+
+Funktio lukee nykyisen saldon ennen tilauksen aloittamista, joten jokainen
+maksu on erotus edelliseen saldoon nähden, ei tilin koko saldo. Saldon muutos
+kertoo vain, että varoja saapui, ei sitä, kuka ne lähetti tai minkä tilauksen
+maksusta on kyse, ja kaksi lähes samaan aikaan saapuvaa siirtoa voi näkyä
+yhtenä muutoksena. Voit yhdistää maksun tilaukseen lukemalla sen transaktion,
+kuten alla kohdassa [Transaktiohistorian jäsentäminen](#parsing-transaction-history).
+
+Huomaa, että tuotantosovelluksissa kannattaa harkita vankempaa
+striimausratkaisua. Vaihtoehtoja ovat esimerkiksi:
+
+- [Alchemy](https://docs.alchemy.com/reference/subscription-api)
+- [Triton](https://docs.triton.one/chains/solana/streaming)
+- [Helius](https://www.helius.dev/docs/data-streaming)
+- [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
+
+## Transaktiohistorian jäsentäminen
+
+Solanan RPC-metodeilla voit hakea tilin transaktiohistorian
+([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)) ja
+transaktion tiedot
+([`getTransaction`](/developers/docs/rpc/http/gettransaction)). Transaktiohistorian
+jäsentämiseksi haemme token account -tilimme viimeisimmät allekirjoitukset ja
+noudamme sitten kunkin transaktion token-saldot ennen ja jälkeen transaktion.
+Vertaamalla ATA-tilimme saldoa ennen jokaista transaktiota ja sen jälkeen
+voimme selvittää maksun summan ja suunnan (saapuva vai lähtevä).
+
+```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
+async function getRecentPayments(
+  tokenAccountAddress: Address,
+  limit = 100
+): Promise<Payment[]> {
+  const signatures = await rpc
+    .getSignaturesForAddress(tokenAccountAddress, { limit })
+    .send();
+  const payments: Payment[] = [];
+
+  for (const sig of signatures) {
+    const tx = await rpc
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
+      .send();
+
+    if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
+
+    // Find our ATA's index in the transaction
+    const accountKeys = tx.transaction.message.accountKeys;
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
+    if (ataIndex === -1) continue;
+
+    // Compare pre/post balances for our ATA
+    const pre = tx.meta.preTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+    const post = tx.meta.postTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+
+    const preAmount = BigInt(pre?.uiTokenAmount.amount ?? "0");
+    const postAmount = BigInt(post?.uiTokenAmount.amount ?? "0");
+    const diff = postAmount - preAmount;
+
+    if (diff !== 0n) {
+      payments.push({
+        signature: sig.signature,
+        timestamp: tx.blockTime,
+        amount: diff > 0n ? diff : -diff,
+        type: diff > 0n ? "incoming" : "outgoing"
+      });
+    }
+  }
+
+  return payments;
+}
+```
+
+Vastapuolen tunnistamiseksi voit käydä läpi transaktion token-saldot ja etsiä
+toisen tilin, jonka saldo muuttui vastakkaiseen suuntaan: jos vastaanotit
+varoja, etsi tili, jonka saldo pieneni samalla summalla.
+
+Koska SPL-token-siirrot voivat olla muutakin kuin käyttäjien välisiä maksuja,
+tämä lähestymistapa voi tuottaa myös transaktioita, jotka eivät ole maksuja.
+Hyvä vaihtoehto on käyttää memoja.
+
+### Saldojen ennen/jälkeen-jäsentämisen rajoitukset
+
+Yllä kuvattu tapa toimii hyvin yksinkertaisissa maksuvirroissa. Suuria
+maksumääriä käsittelevät yritykset tarvitsevat kuitenkin usein tarkempaa ja
+reaaliaikaisempaa dataa:
+
+- **Erittely instruktioittain:** Yksi transaktio voi sisältää useita siirtoja.
+  Saldot ennen ja jälkeen näyttävät vain nettomuutoksen, eivät yksittäisiä
+  siirtoja.
+- **Usean osapuolen transaktiot:** Monimutkaiset transaktiot (swapit,
+  eräsiirrot) koskevat useita tilejä. Saldoerot eivät paljasta varojen koko
+  kulkua.
+- **Tarkastusvaatimukset:** Taloudellinen vaatimustenmukaisuus edellyttää usein
+  tarkkojen siirtosarjojen rekonstruointia, ei pelkkiä loppusaldoja.
+
+Suuria volyymeja käsitteleviin tuotantojärjestelmiin kannattaa harkita
+erillisiä [indeksointiratkaisuja](/developers/docs/payments/accept-payments/indexing), jotka
+jäsentävät yksittäiset siirtoinstruktiot ja tarjoavat transaktiotason tiedot.
+
+## Maksujen täsmäytys memojen avulla
+
+Kun lähettäjät lisäävät memoja (laskutunnuksia, tilausnumeroita), voit poimia
+ne transaktion viestistä `getTransaction` RPC-metodilla ja `jsonParsed`-koodauksella.
+RPC jäsentää memot vain joistakin Memo-ohjelman versioista. Muissa, kuten
+`@solana-program/memo`-paketin käyttämässä ohjelmassa, instruktio sisältää vain
+`programId`-arvon ja base58-muotoisen `data`-kentän, joten täsmäytä ohjelman
+tunnuksen perusteella ja pura data itse:
+
+```typescript
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
+  const { instructions } = transaction.transaction.message;
+  let memos = "";
+  for (const instruction of instructions) {
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
+  }
+  return memos;
+}
+
+async function getTransactionMemo(
+  signature: Signature
+): Promise<string | null> {
+  const tx = await rpc
+    .getTransaction(signature, {
+      maxSupportedTransactionVersion: 1,
+      encoding: "jsonParsed"
+    })
+    .send();
+  if (!tx) return null;
+  return extractMemos(tx);
+}
+```
+
+## Suojaukset
+
+Muutama vältettävä virhetilanne. Kassaoppaan vaihe
+[Vahvista maksut taustajärjestelmästäsi](/developers/docs/payments/checkout/backend)
+toteuttaa ne kaikki yhdessä vahvistuspisteessä, ja sen
+[tuotantoonsiirtovaihe](/developers/docs/payments/checkout/go-live) käsittelee
+reunatapaukset, joihin oikeat asiakkaat törmäävät.
+
+- **Käyttöliittymän luottaminen.** Kassasivu sanoo "maksu suoritettu", mutta
+  onko transaktio todella mennyt läpi? Varmista aina palvelinpuolella kyselemällä
+  RPC:ltä. Käyttöliittymän vahvistukset voidaan väärentää.
+
+- **Toimiminen "processed"-tilan perusteella.** Solana-transaktiot käyvät läpi
+  kolme vaihetta: processed → confirmed → finalized. "Processed"-transaktio
+  voi silti pudota pois, jos sen lohko ohitetaan. Toimita tilaus vasta, kun sen
+  maksu on `finalized`. Mainnetissä se kestää noin 150 millisekuntia, ja
+  `confirmed` viittaa samaan lohkoon, joten koodi, joka tarkistaa `confirmed`-tilan
+  (kuten kassaopas tekee), on yhtä turvallinen. Katso
+  [selvitys ja finaliteetti](/developers/docs/defi/finality).
+
+- **Mintin sivuuttaminen.** Kuka tahansa voi luoda tokenin nimeltä "USDC".
+  Varmista, että token account -tilin mint vastaa oikeaa stablecoinin
+  mint-osoitetta ja token-ohjelmaa, ei pelkkää token-nimeä.
+
+- **Kaksoistoimitus.** Webhookisi laukeaa ja lähetät tilauksen. Verkossa on
+  häiriö, ja webhook laukeaa uudelleen. Nyt olet lähettänyt tilauksen kahdesti.
+  Tallenna käsitellyt transaktioallekirjoitukset ja tarkista ne ennen toimitusta.
+
+- **Täsmäytys pelkän summan perusteella.** Transaktiot ovat julkisia, joten kuka
+  tahansa, joka näkee osoitteeseesi tehdyn oikean summan maksun, voisi väittää
+  sen omaksi tilauksekseen. Yhdistä jokainen maksu tilaukseensa yksilöllisellä
+  [viitteellä](/developers/docs/tools/solana-pay/specification/version1-1#reference) (siirtoon
+  vain luku -tilinä lisätyllä uudella osoitteella), ei summan perusteella.

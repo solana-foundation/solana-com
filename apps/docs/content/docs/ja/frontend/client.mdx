@@ -1,0 +1,200 @@
+---
+title: Kit クライアント
+description:
+  Kit プラグインを使って、RPC、署名、トランザクション送信に対応した Solana クライアントを構築します。
+---
+
+`@solana/kit` は、プラグインで拡張できる小さなホスト `createClient` を提供しています。各プラグインは、RPC 接続、signer、トランザクションプランニングといった機能を追加します。組み合わせたクライアントは、スクリプト、サーバールート、UI のいずれにも利用できます。
+
+<Info>
+  React アプリを構築する場合は、[React ガイド](/developers/docs/frontend/react-hooks)をご覧ください。同じクライアントを `@solana/react` でラップし、コンポーネントがフック経由でウォレットの状態や RPC データを読み取れるようにします。まずそちらから始め、より細かい制御が必要になったらこのページに戻ってください。
+</Info>
+
+## インストール
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system
+```
+
+お好みのパッケージマネージャーを使用できます。Kit は v7 以降、`@solana/kit-plugin-*` パッケージは 0.13 以降が対象です。`@solana-program/system` は、[トランザクションを送信する](#send-a-transaction)で使用する転送 instructions を提供します。
+
+<Security title="Lock your dependency versions">
+  - lockfile をコミットし、CI やデプロイ時には `npm ci` または
+    `pnpm install --frozen-lockfile` でインストールします。
+  - lockfile の変更は、他のコード変更と同様にプルリクエストでレビューします。
+  - パッケージマネージャーのリリース経過日数の設定（pnpm の `minimumReleaseAge` など）を使って、新しいリリースの採用を数日間見送ります。
+  - Dependabot または GitHub のセキュリティアラートを有効にし、使用しているパッケージに影響するアドバイザリが出たらアップグレードします。
+  - パッケージ名はこのドキュメントからコピーしてください。Kit とそのプラグインは
+    `@solana` 配下、プログラムクライアントは `@solana-program` 配下で公開されています。
+  - 依存関係のインストールスクリプトは、必要なパッケージに対してのみ許可します。
+</Security>
+
+## クライアントを作成する
+
+`.use(...)` でプラグインを組み合わせます。最初に signer を設定し、次に RPC 接続を設定します。`solanaDevnetRpc()` は、`client.rpc`、サブスクリプション、トランザクションのプランナー/エグゼキューター、そして `client.sendTransaction` ヘルパーを追加するため、アプリ側でこれらを自分で組み立てる必要はほとんどありません。
+
+```ts
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+const slot = await client.rpc.getSlot().send();
+console.log("current slot", slot);
+```
+
+`signer` プラグインは、手数料支払者とアプリの identity の両方を設定します。RPC バンドルは事前に payer が設定されていることを必要とするため、順序が重要です。
+
+### signer のバリエーション
+
+`@solana/kit-plugin-signer` は 3 つのロールを公開しており、クライアントに必要な権限だけを付与できます。
+
+- `signer(x)` — `client.payer` と `client.identity` の両方を設定します。
+- `payer(x)` — 手数料支払者のみを設定します。
+- `identity(x)` — アプリの権限のみを設定します。
+
+それぞれに、テストやスクリプト向けの `*FromFile(path)`（Node）、`generated*()`、`generated*WithSol(amount)`、`airdrop*()` というバリアントがあります。`*WithSol` と `airdrop*` のバリアントは `client.airdrop` を呼び出すため、ローカル validator で使用してください。
+
+## トランザクションを送信する
+
+生成されたプログラムクライアントで instructions を作成し、`client.sendTransaction` に渡します。プランナーが blockhash を解決し、コンピュートを見積もり、クライアントの payer で署名して送信します。
+
+[クライアントを作成する](#create-a-client)で作成した payer は SOL を持たない新しい keypair であるため、手数料も送金額もまだ支払えません。`client.airdrop` はネットワークの RPC faucet を呼び出しますが、パブリックな devnet ではすでに提供されていません。そのため、ローカル validator で payer に資金を入れるか、自分で資金を入れた devnet の keypair を読み込んでください。
+
+<Tabs>
+<Tab title="Local validator">
+
+`surfpool start`（[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) をインストール）または `solana-test-validator` でローカル validator を起動します。このバージョンでは、`solanaDevnetRpc()` を `solanaLocalRpc()` に置き換え、転送の前に payer へ 1 SOL をエアドロップします。
+
+```ts
+import { address, createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaLocalRpc());
+
+await client.airdrop(payer.address, lamports(1_000_000_000n)); // 1 SOL
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // replace with the recipient
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+</Tab>
+<Tab title="Devnet">
+
+keypair ファイルを作成し、そのアドレスを表示します。
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --outfile payer.json
+solana-keygen pubkey payer.json
+```
+
+アドレスを [Solana Faucet](https://faucet.solana.com/) に貼り付けて、devnet の SOL を取得します。このバージョンでは、新しい signer を生成する代わりに、`signerFromFile` でファイルを読み込みます。
+
+```ts
+import { address, createClient, lamports } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signerFromFile } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const client = await createClient()
+  .use(signerFromFile("payer.json"))
+  .use(solanaDevnetRpc());
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // 受取人のアドレスに置き換えてください
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+このキーファイルは秘密鍵です。バージョン管理には含めないでください。
+
+</Tab>
+</Tabs>
+
+`sendTransaction` は結果オブジェクトを返します。トランザクションシグネチャは `result.context.signature` にあります。プランが 1 つのトランザクションに収まることをアサートし、収まらない場合はエラーをスローします。バッチが複数のトランザクションにまたがる可能性がある場合は、`sendTransactions` を使用してください。
+
+## RPC バンドルを選ぶ
+
+`@solana/kit-plugin-rpc` は、クラスターごとのプリセットを提供します。
+
+- `solanaDevnetRpc()` — devnet のデフォルト設定です。`client.airdrop` を追加しますが、パブリックな devnet RPC ではエアドロップが提供されなくなっています。devnet の SOL は [Solana Faucet](https://faucet.solana.com/) から取得してください。
+- `solanaMainnetRpc({ rpcUrl: "https://..." })` — メインネット用です。`rpcUrl` は必須で、エアドロップはコンパイル時エラーになります。
+- `solanaLocalRpc()` — ローカル validator 用の `http://127.0.0.1:8899` で、`client.airdrop` も動作します。
+- `solanaRpc({ rpcUrl })` — 任意のエンドポイントに対応します。
+
+URL がデフォルトで設定されるのは、devnet、testnet、ローカルのプリセットのみです。メインネットのプリセットは、設定なしで呼び出すとエラーをスローします。
+
+```ts
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpc({ rpcUrl: "https://your-rpc-provider.example" }));
+```
+
+<Security title="Keep RPC API keys out of the browser">
+  ブラウザのコードで `solanaRpc` に渡す RPC URL は、含まれている API キーとともに JavaScript バンドルに含まれて配信されます。ブラウザでは、プロバイダー側で自分のドメインに制限したエンドポイントを使用して使用量の上限を設定するか、クライアントごとにレート制限を行うサーバールート経由でリクエストを送信してください。デフォルトで `rpcUrl` の `ws` または `wss` スキームが使われる `rpcSubscriptionsUrl` にも、同じ制限を適用してください。詳しくは[RPC セキュリティ](/developers/docs/tools/security#rpc-security)をご覧ください。
+</Security>
+
+### 細かく組み合わせる
+
+プリセットには、RPC 接続、プランナー、エグゼキューター、送信ヘルパーがまとめて含まれているため、ほとんどのアプリでは個別のパーツを扱う必要はありません。カスタムプランナーや別のサブスクリプションチャネルなど、特定の部分をカスタマイズしたい場合にのみ、細分化されたプラグインを使用してください。この方法では、通常はプリセットに含まれている `@solana/kit-plugin-instruction-plan` も必要です。
+
+```ts
+import {
+  solanaRpcConnection,
+  rpcAirdrop,
+  rpcTransactionPlanner,
+  rpcTransactionPlanExecutor
+} from "@solana/kit-plugin-rpc";
+import { planAndSendTransactions } from "@solana/kit-plugin-instruction-plan";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpcConnection({ rpcUrl: "https://api.devnet.solana.com" }))
+  .use(rpcAirdrop())
+  .use(rpcTransactionPlanner())
+  .use(rpcTransactionPlanExecutor())
+  .use(planAndSendTransactions());
+```
+
+## プログラムクライアントを追加する
+
+生成された `@solana-program/*` パッケージはクライアントプラグインを公開しており、プログラム呼び出しをクライアントに紐づけられます。必要なプログラムをインストールし、そのプラグインを `.use()` で追加してください。
+
+```ts
+import { tokenProgram } from "@solana-program/token";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaDevnetRpc())
+  .use(tokenProgram()); // adds client.token
+```
+
+## ブラウザウォレットを使わない署名
+
+API ルート、ワーカー、スクリプトなどのヘッドレス環境で実行していますか？ 生の keypair の代わりに、バックエンドのキー管理サービスで署名してください。[Keychain](/developers/docs/tools/keychain) と[本番環境での署名](/developers/docs/core/transactions/signing-in-production)をご覧ください。
+
+## Solana 開発者向けの一般的なパターン
+
+- **共通のセットアップ**: クライアントをコアモジュールで一度だけ構築し、スクリプト、サーバールート、UI にインポートします。
+- **サーバーサイドでの読み取り**: `signer` と `solanaRpc` だけを持つクライアント（ウォレットプラグインなし）で、サーバーからアカウントの読み取りやトランザクションのシミュレーションができます。
+- **ローカルテスト**: RPC バンドルを `@solana/kit-plugin-litesvm` の `.use(litesvm())` に置き換えると、インメモリの validator に対して実行できます（Node のみ）。
+- **テスト容易性**: 組み合わせたクライアントはモックしやすく、ブラウザウォレットがなくても RPC レスポンスや signer をスタブ化できます。

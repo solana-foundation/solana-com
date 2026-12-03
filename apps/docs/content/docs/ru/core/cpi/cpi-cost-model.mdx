@@ -1,0 +1,174 @@
+---
+title: Модель стоимости CPI и синхронизация данных
+sidebarTitle: "Модель стоимости CPI и синхронизация данных"
+description:
+  Вычислительные затраты CPI, синхронизация данных аккаунтов между вызывающей и вызываемой программами, механика подписи PDA и возвращаемые данные в Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **Кратко**
+
+  Каждый CPI стоит 946 CU базово плюс затраты на сериализацию. Данные аккаунта синхронизируются до и после выполнения вызываемой программы. Подпись PDA использует program ID вызывающей программы. Возвращаемые данные ограничены 1024 байтами.
+</Info>
+
+## Модель стоимости CPI
+
+Затраты на CPI списываются из того же вычислительного бюджета транзакции (общий счётчик). Полная формула стоимости для каждого вызова `invoke` / `invoke_signed`:
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### Разбор стоимости
+
+| Компонент стоимости                         | Формула                                                                                                                                       | Источник                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Вызов (фиксированная часть)                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU (1000 до SIMD-0339) | Списывается при [входе в CPI](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)                                                                                                                                                                                       |
+| Сериализация instruction data         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250. Списывается в [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).                                                |
+| Сериализация метаданных аккаунтов (SIMD-0339) | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | Каждый `AccountMeta` занимает 34 байта (32 pubkey + 1 is_signer + 1 is_writable). Списывается в [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567).                                                                                                |
+| Трансляция информации об аккаунтах (SIMD-0339)   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80 байт (32 key + 32 owner + 8 lamports + 8 data_len). Списывается в [translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981). |
+| Данные каждого аккаунта                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | Списывается за каждый аккаунт в [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374), а также для [исполняемых аккаунтов](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060).                               |
+| Выполнение вызываемой программы                       | Столько CU, сколько потребляет вызываемая программа                                                                                                      | Вычитается из общего счётчика во время выполнения вызываемой программы.                                                                                                                                                                                                                                          |
+
+### Пример расчёта стоимости
+
+CPI со 100 байтами instruction data, 5 метаданными аккаунтов и 5 информациями об аккаунтах (в каждом по 1000 байт данных):
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## Синхронизация данных аккаунтов
+
+Состояние аккаунта синхронизируется между вызывающей и вызываемой программами в двух точках во время CPI. Это гарантирует, что обе стороны видят согласованное представление данных аккаунта.
+
+### Синхронизация перед CPI (от вызывающей к вызываемой)
+
+Перед выполнением вызываемой программы
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+копирует текущие изменения вызывающей программы в представление аккаунта вызываемой программы:
+
+| Поле        | Направление        | Когда                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | Вызывающая -> Вызываемая | Если значение отличается от текущего представления вызываемой программы                                                                |
+| Длина данных  | Вызывающая -> Вызываемая | Если вызывающая программа изменила размер аккаунта. Не должна превышать `original_data_len + MAX_PERMITTED_DATA_INCREASE` (10 КиБ). |
+| Содержимое данных | Вызывающая -> Вызываемая | Если данные аккаунта можно изменять (проверка `can_data_be_changed` пройдена)                                                 |
+| Владелец        | Вызывающая -> Вызываемая | Устанавливается последним, чтобы изменения данных и lamports были разрешены от имени прежнего владельца                                                |
+
+### Синхронизация после CPI (от вызываемой к вызывающей)
+
+После возврата вызываемой программы
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+копирует изменения вызываемой программы обратно в представление вызывающей. Это выполняется только для аккаунтов, помеченных как доступные для записи:
+
+| Поле        | Направление        | Когда                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | Вызываемая -> Вызывающая | Всегда копируются обратно                                                                                                                                                                                                                       |
+| Владелец        | Вызываемая -> Вызывающая | Всегда копируется обратно                                                                                                                                                                                                                       |
+| Длина данных  | Вызываемая -> Вызывающая | Если изменилась. Обновляются указатель на срез данных в VM и поле сериализованной длины. Если аккаунт уменьшился, освобождённая память обнуляется. Если новая длина превышает `original_data_len + MAX_PERMITTED_DATA_INCREASE`, возвращается `InvalidRealloc`. |
+| Содержимое данных | Вызываемая -> Вызывающая | Копируется из буфера данных вызываемой программы в сериализованную область данных вызывающей                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  Рантайм синхронизирует байты аккаунта обратно в вашу программу. Он не
+  обновляет структуру, десериализованную до CPI. Код, который читает баланс,
+  вызывает Token Program, а затем использует старое значение, работает с
+  устаревшими данными, а запись этой структуры обратно может перезаписать
+  изменения вызываемой программы.
+
+  После CPI десериализуйте данные заново (нативный Rust, Pinocchio) или вызовите
+  `ctx.accounts.vault.reload()?` (Anchor) перед чтением или записью
+  аккаунта. Чтобы узнать, сколько на самом деле переместил перевод токенов,
+  сравните балансы до и после CPI.
+</Security>
+
+### Ограничения realloc
+
+Размер данных аккаунта можно изменять во время CPI не более чем на
+[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17)
+= 10 240 байт (10 КиБ) относительно длины данных аккаунта в начале
+текущей инструкции верхнего уровня. Это ограничение проверяется как в
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)
+(до CPI), так и в
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)
+(после CPI). При превышении возвращается `InvalidRealloc`.
+
+## Подпись PDA
+
+При вызове `invoke_signed` рантайм выводит адреса PDA из переданных
+seeds и program ID вызывающей программы. Это происходит в
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661):
+
+1. Проверяется массив signer seeds: не более
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16) наборов signer seeds.
+2. Проверяется каждый набор seeds: не более
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16) seeds в наборе, каждый seed не длиннее
+   [`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)
+   (32) байт.
+3. [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   вызывается с этими seeds и **program ID вызывающей программы** (а не вызываемой).
+4. Если seeds не дают корректный PDA (т. е. полученная точка лежит на
+   кривой ed25519), CPI завершается ошибкой
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+5. Выведенные pubkey PDA собираются и передаются в
+   `prepare_next_instruction` как допустимые подписанты. При проверке привилегий, если
+   аккаунт вызываемой программы помечен как подписант и его pubkey совпадает с одним из этих
+   выведенных PDA, проверка подписанта проходит.
+
+<Note>
+  PDA выводится с использованием program ID **вызывающей** программы, а не
+  вызываемой. Это означает, что подписать от его имени может только программа,
+  которой принадлежит PDA (та, чей ID использовался для его вывода). Программа не
+  может подписывать PDA, выведенные из других программ.
+</Note>
+
+## Возвращаемые данные
+
+Программы могут передавать данные обратно вызывающим программам с помощью механизма возвращаемых данных. Он
+использует два системных вызова:
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439):
+  Устанавливает до
+  [`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)
+  (1024) байт возвращаемых данных для текущей инструкции. Стоимость —
+  `data_len / cpi_bytes_per_unit + syscall_base_cost` CU.
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440):
+  Считывает возвращаемые данные, установленные последней выполненной инструкцией. Возвращает
+  данные вместе с program ID, который их установил. Стоимость —
+  `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` CU (32 байта на
+  program ID).
+
+Возвращаемые данные хранятся на уровне транзакции и перезаписываются каждой инструкцией,
+которая вызывает `sol_set_return_data`. В начале каждого вызова программы
+рантайм
+[сбрасывает возвращаемые данные](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)
+в пустое значение. После возврата из CPI вызывающая программа может прочитать те возвращаемые данные, которые
+последними установила вызываемая программа (или любая программа, вызванная ею).
+
+<Note>
+  Возвращаемые данные ограничены 1024 байтами. То, что увидит вызывающая программа, определяет только **последняя** программа,
+  вызвавшая `sol_set_return_data` в цепочке вызовов. Если
+  вызываемая программа выполняет дальнейшие CPI, которые устанавливают возвращаемые данные, собственные
+  возвращаемые данные вызываемой программы перезаписываются.
+</Note>

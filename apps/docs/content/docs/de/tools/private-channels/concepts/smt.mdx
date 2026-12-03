@@ -1,0 +1,117 @@
+---
+title: Sparse Merkle Tree
+description:
+  Wie Private Channels einen Sparse Merkle Tree verwendet, um Double-Spending bei Abhebungen zu verhindern
+---
+
+<Info>
+  Nutzer und Entwickler interagieren nicht direkt mit dem SMT; Exclusion Proofs
+  werden vom Service `operator-private-channel` automatisch berechnet und
+  übermittelt. Diese Seite ist Referenzmaterial für Operatoren und alle, die
+  Operator-Tooling entwickeln.
+</Info>
+
+<Info>
+  Diese Seite dokumentiert das Design des Sparse Merkle Tree im Commit `c9e2240`
+  von solana-private-channels, der Quelle des auf Devnet bereitgestellten Programms (siehe
+  [Installation](/developers/docs/tools/private-channels/quickstart/installation)).
+  Seit Commit `46a8e24` (2026-09-09) verwendet Upstream-`main` stattdessen eine Onchain-
+  Withdrawal-Bitmap, und aus `main` generierte Clients enthalten weder die
+  SMT-Parameter noch `ResetSmtRoot`.
+</Info>
+
+## Zweck
+
+Private Channels verwendet einen Sparse Merkle Tree (SMT), um zu garantieren, dass jede
+Withdrawal-Nonce nur einmal abgewickelt werden kann. Wenn ein Operator
+`ReleaseFunds` aufruft, muss er zwei Proofs bereitstellen: einen Exclusion Proof, dass die Nonce
+im aktuellen Root noch NICHT existiert, und einen Inclusion Proof, dass die
+Nonce im vom Aufrufer übergebenen neuen Root existiert. Erst wenn beide Prüfungen bestanden sind,
+speichert das Programm den neuen Root, sodass jeder künftige Versuch, die
+Nonce erneut zu verwenden, nachweislich ungültig ist.
+
+## Baumparameter
+
+- Baumhöhe: `16`
+- Maximale Anzahl an Blättern: `65,536` (2^16)
+- Hashfunktion: SHA-256
+- Wert eines leeren Blatts: `[0u8; 32]` (32 Nullbytes)
+- Wert eines nicht leeren Blatts: `SHA256([1u8; 32])`, gespeichert als Konstante
+  `NON_EMPTY_LEAF_HASH`
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## Blattstruktur
+
+Jede Abhebung belegt genau ein Blatt. Die Position des Blatts wird bestimmt durch:
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+Ein Blatt gilt als nicht leer, wenn sein Wert `NON_EMPTY_LEAF_HASH` entspricht
+(d. h. `SHA256([1u8; 32])`). Ein leeres Blatt besteht ausschließlich aus Nullen.
+
+## Nonce und Blattposition
+
+Die `transaction_nonce` in `ReleaseFunds` ist ein `u64`. Ihre Position im Baum
+ist `nonce % 65536`. Die erwartete Epoche ist `nonce / 65536`. Das Onchain-Programm
+prüft, ob diese berechnete Epoche `Instance.current_tree_index` entspricht; bei
+einer Abweichung wird `InvalidTransactionNonceForCurrentTreeIndex` ausgelöst.
+
+## Baumrotation
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+Der SMT hat eine feste Kapazität von 65.536 Blättern. Der Operator-Service erkennt, wann
+eine Rotation nötig ist, indem er prüft, ob `nonce % 65536 == 0` (für `nonce > 0`);
+diese Grenze markiert den Beginn einer neuen Epoche. An diesem Punkt ruft
+`operator-private-channel` `ResetSmtRoot` auf, bevor das nächste
+`ReleaseFunds` übermittelt wird:
+
+- `Instance.current_tree_index` wird erhöht
+- Der Withdrawal-Root wird auf den leeren Baum zurückgesetzt
+- Nonces aus der vorherigen Baum-Epoche werden ungültig
+
+Der Operator-Service prüft außerdem vor jedem `ReleaseFunds`-Aufruf, ob sein lokaler
+SMT-Root mit `Instance.withdrawal_transactions_root` onchain übereinstimmt;
+bei einer Abweichung erfolgt eine Sicherheitsabschaltung, anstatt einen möglicherweise
+ungültigen Proof zu übermitteln.
+
+Die Baumrotation wird durch `Instance.current_tree_index: u64` nachverfolgt, das onchain gespeichert ist.
+
+## Verifizierung in ReleaseFunds
+
+Das Argument `sibling_proofs` in `ReleaseFunds` ist genau `[u8; 512]`: 16
+Sibling-Hashes × je 32 Bytes, passend zur Baumhöhe von 16.
+
+Die Onchain-Verifizierung führt nacheinander zwei separate Prüfungen aus:
+
+1. `verify_smt_exclusion_proof` beweist, dass das Nonce-Blatt im aktuellen
+   `Instance.withdrawal_transactions_root` derzeit leer ist
+2. `verify_smt_inclusion_proof` beweist, dass das Nonce-Blatt im vom
+   Aufrufer übergebenen Argument `new_withdrawal_root` vorhanden ist
+3. Nur wenn beide Prüfungen bestehen, speichert das Programm `new_withdrawal_root` als
+   neuen `Instance.withdrawal_transactions_root` und gibt die Token frei
+
+Schlägt eine der beiden Prüfungen fehl, wird `InvalidSmtProof` ausgelöst. Die Root-Aktualisierung in Schritt 3 erfolgt
+atomar mit jedem `ReleaseFunds`-Aufruf.

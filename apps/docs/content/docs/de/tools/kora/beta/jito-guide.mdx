@@ -1,0 +1,531 @@
+---
+title: So implementierst du gasless Transaktions-Bundles mit Jito und Kora
+description: Dieser Guide zeigt dir, wie du gasless Jito Bundles mit Kora implementierst.
+date: 2025-01-09
+---
+
+_Zuletzt aktualisiert: 09.01.2025_
+
+## Was du bauen wirst
+
+Im [Guide zum vollständigen Transaktionsablauf](/developers/docs/tools/kora/guides/full-demo) hast du
+gelernt, wie du mit Kora gasless Transaktionen erstellst. Es gibt jedoch viele Szenarien,
+in denen eine einzelne Transaktion nicht ausreicht oder in einer einzelnen Transaktion
+nicht genug Platz ist, um eine Kora-Zahlungsanweisung aufzunehmen. In diesem Guide
+bauen wir eine Demo, die zeigt, wie du mit Kora ein Bundle aus Transaktionen signierst und
+zur atomaren Ausführung auf Solana Mainnet an Jitos Block Engine sendest. Der
+Kora-Server zahlt den Jito-Tip und alle Transaktions-Fees.
+
+Das Endergebnis ist ein funktionierendes Jito-Bundle-System:
+
+```shell
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KORA JITO BUNDLE DEMO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[1/4] Initializing clients
+  → Kora RPC: http://localhost:8080/
+  → Solana RPC: https://api.mainnet.solana.com
+
+[2/4] Setting up keypairs
+  → Sender: BYJVBqQ2xV9GECc84FeoPQy2DpgoonZQFQu97MMWTbBc
+  → Kora signer address: 3Z1Ef7YaxK8oUMoi6exf7wYZjZKWJJsrzJXSt1c3qrDE
+
+[3/4] Creating bundle transactions
+  → Blockhash: 7HZUaMqV...
+  → Tip account: 96gYZGLn...
+  → Transaction 1: Kora Memo "Bundle tx #1"
+  → Transaction 2: Kora Memo "Bundle tx #2"
+  → Transaction 3: Kora Memo "Bundle tx #3"
+  → Transaction 4: Kora Memo "Bundle tx #4" + Jito tip
+  ✓ 4 transactions created for bundle
+
+[4/4] Signing and sending bundle
+
+Bundle UUID:
+8f4a3b2c-1d5e-6f7a-8b9c-0d1e2f3a4b5c
+```
+
+Die Bundle-UUID bedeutet, dass Jito das Bundle akzeptiert hat, nicht dass es onchain gelandet ist.
+Das Ergebnis findest du im [Bundle-Explorer von Jito](https://explorer.jito.wtf/).
+
+So bauen wir es.
+
+## Voraussetzungen
+
+Stelle vor Beginn dieses Tutorials sicher, dass du Folgendes hast:
+
+- Den
+  [Kora-Guide zum vollständigen Transaktionsablauf](/developers/docs/tools/kora/guides/full-demo) abgeschlossen – wir
+  bauen auf diesen Konzepten auf
+- [**Node.js**](https://nodejs.org/en/download) (LTS oder neuer)
+- **Vertrautheit** mit
+  [Solana-Transaktionen](/developers/docs/core/transactions)
+- **Vertrautheit** mit
+  [Jito Bundles](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles)
+
+### Kora v2.2.0 Beta
+
+**Wichtig**: Dieser Guide erfordert die Kora-v2.2.0-Beta und verwendet
+[`v2.2.0-beta.8`](https://github.com/solana-foundation/kora/releases/tag/v2.2.0-beta.8).
+Dies ist eine Vorabversion und kann Fehler enthalten. Installiere die CLI mit `--locked`, damit
+sie die passende `kora-lib` verwendet:
+
+```bash
+cargo install kora-cli@2.2.0-beta.8 --locked
+```
+
+## Grundlagen zu Jito Bundles
+
+Auf Solana ist jede Anweisung in einer Transaktion atomar – schlägt eine Anweisung
+fehl, schlägt die gesamte Transaktion fehl. Bundles sind ein Werkzeug, mit dem du
+bis zu 5 Transaktionen atomar und nacheinander ausführen kannst. Bundles werden
+durch einen Tip incentiviert: Je höher der Tip, desto höher die Priorität.
+
+Dieser Guide setzt voraus, dass du grundlegende Kenntnisse und Erfahrung mit
+[Jito Bundles](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles/) hast.
+
+## Projektstruktur
+
+Den Beispielcode für diese Demo findest du in den
+[Kora-Beispielen](https://github.com/solana-foundation/kora/tree/v2.2.0-beta.8/examples/jito-bundles):
+
+```
+jito-bundles/
+├── client/
+│   ├── src/
+│   │   └── index.ts       # Bundle demo implementation
+│   └── package.json
+├── server/
+│   ├── kora.toml          # Kora configuration with bundles enabled
+│   └── signers.toml       # Signer configuration
+└── scripts/
+    └── start-kora.sh      # Server startup script
+```
+
+Klone das Kora-Repository, checke den Tag `v2.2.0-beta.8` aus und wechsle in
+das Verzeichnis jito-bundles:
+
+```bash
+git clone https://github.com/solana-foundation/kora.git
+cd kora
+git checkout v2.2.0-beta.8
+cd examples/jito-bundles
+```
+
+Der Tag ist wichtig: Die `server/kora.toml` des Beispiels auf `main` und in früheren
+Beta-Tags lässt sich mit der CLI `2.2.0-beta.8` nicht laden (`unknown field api_keys` auf
+`main`, `unknown field max_transactions` auf `v2.2.0-beta.7`).
+
+## Kora-Serverkonfiguration
+
+### kora.toml
+
+Die wichtigste Konfiguration für die Bundle-Unterstützung:
+
+```toml
+[kora]
+rate_limit = 100
+
+[kora.auth]
+api_key = "kora_facilitator_api_key_example"
+
+[kora.enabled_methods]
+sign_bundle = true
+sign_and_send_bundle = true
+estimate_bundle_fee = true
+get_blockhash = true
+get_config = true
+get_payer_signer = true
+
+[validation]
+max_allowed_lamports = 1000000
+max_signatures = 10
+price_source = "Mock"
+allowed_tokens = []
+allowed_spl_paid_tokens = []
+disallowed_accounts = []
+allowed_programs = [
+    "11111111111111111111111111111111",            # System Program
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", # Memo Program
+]
+
+[validation.fee_payer_policy.system]
+allow_transfer = true  # Required for Jito tip transfers
+
+[validation.price]
+type = "free"  # No payment required for this demo
+
+[kora.bundle]
+enabled = true
+
+[kora.bundle.jito]
+block_engine_url = "https://mainnet.block-engine.jito.wtf"
+simulate_bundle_url = "https://mainnet.rpc.jito.wtf"  # Jito-Solana RPC, required for bundles
+```
+
+**Wichtige** Einstellungen für die Bundle-Unterstützung:
+
+- **sign_bundle / sign_and_send_bundle** – Aktiviert die Bundle-RPC-Methoden
+- **allow_transfer = true** – Der Kora-Signer zahlt den Jito-Tip, daher benötigt er
+  die Transfer-Berechtigung
+- **bundle.enabled = true** – Hauptschalter für die Bundle-Funktionalität
+- Für diese Demo verwenden wir die öffentliche Mainnet-Block-Engine-URL. In der Produktion
+  würdest du die private Block-Engine-URL verwenden.
+
+### signers.toml
+
+```toml
+[signer_pool]
+strategy = "round_robin"
+
+[[signers]]
+name = "main_signer"
+type = "memory"
+private_key_env = "KORA_PRIVATE_KEY"
+```
+
+Benenne `.env.example` in `.env` um und setze die Umgebungsvariable `KORA_PRIVATE_KEY`
+auf deinen privaten Mainnet-Schlüssel. Die Signer-Wallet benötigt SOL auf
+Mainnet, um Folgendes zu bezahlen:
+
+1. Transaktions-Fees für alle Bundle-Transaktionen
+2. Den Jito-Tip (mindestens 1.000 lamports)
+
+**Wichtig**: Dieser Guide demonstriert die Verwendung von Jito-Tips auf Solana Mainnet. Tips
+werden nicht erstattet.
+
+### Den Server starten
+
+Aus dem Verzeichnis `server/`:
+
+```bash
+kora --config kora.toml --rpc-url https://api.mainnet.solana.com rpc start --signers-config signers.toml
+```
+
+Oder nutze das mitgelieferte Skript. Aus dem Verzeichnis `server/`:
+
+```bash
+../scripts/start-kora.sh
+```
+
+## Client-Implementierung
+
+Wir gehen die Client-Implementierung Schritt für Schritt durch, beginnend mit
+den Imports.
+
+### Imports und Konfiguration
+
+```ts
+import { KoraClient } from "@solana/kora";
+import {
+  createNoopSigner,
+  address,
+  getBase64EncodedWireTransaction,
+  partiallySignTransactionMessageWithSigners,
+  Blockhash,
+  KeyPairSigner,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  generateKeyPairSigner,
+} from "@solana/kit";
+import { getAddMemoInstruction } from "@solana-program/memo";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const MINIMUM_JITO_TIP = 1_000n; // lamports
+
+const CONFIG = {
+  solanaRpcUrl: "https://api.mainnet.solana.com",
+  koraRpcUrl: "http://localhost:8080/",
+  jitoTipLamports: MINIMUM_JITO_TIP,
+  bundleSize: 4, // We'll create 4 transactions for this demo
+  pollIntervalMs: 6000,
+  pollTimeoutMs: 60000,
+};
+```
+
+Wir richten Folgendes ein:
+
+- **Solana-Kit**-Imports zum Erstellen von Transaktionen
+- **Memo-Programm** für unsere Demo-Transaktionen (in der Praxis würdest du es durch echte
+  Operationen ersetzen)
+- **System program** für die Jito-Tip-Überweisung
+- **Konfiguration** für RPC-Endpunkte und Bundle-Parameter
+
+### Jito-Tip-Konten
+
+Jito hat
+[8 Tip-Konten](https://docs.jito.wtf/lowlatencytxnsend/#response-example-tips),
+an die du SOL senden kannst. Für diese Demo wählen wir eines zufällig aus.
+
+```ts
+// Jito tip accounts - one is randomly selected by the block engine
+const JITO_TIP_ACCOUNTS = [
+  "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+  "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+  "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+  "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+  "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+  "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+  "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+  "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+];
+
+function getRandomTipAccount(): string {
+  return JITO_TIP_ACCOUNTS[
+    Math.floor(Math.random() * JITO_TIP_ACCOUNTS.length)
+  ];
+}
+```
+
+Die Tip-Konten sind von Jito betriebene Adressen. Das Senden von SOL an eines davon signalisiert
+den Validatoren deinen Tip-Betrag.
+
+### Schritt 1: Clients initialisieren
+
+Wir initialisieren den Kora-Client mit unserem API-Schlüssel, der mit der Konfiguration
+in `kora.toml` übereinstimmt. In der Produktion würdest du diesen aus einer Umgebungsvariable laden.
+
+```ts
+async function initializeClients() {
+  console.log("\n[1/4] Initializing clients");
+  console.log("  → Kora RPC:", CONFIG.koraRpcUrl);
+  console.log("  → Solana RPC:", CONFIG.solanaRpcUrl);
+
+  const client = new KoraClient({
+    rpcUrl: CONFIG.koraRpcUrl,
+    apiKey: "kora_facilitator_api_key_example",
+  });
+
+  return { client };
+}
+```
+
+### Schritt 2: Schlüssel einrichten
+
+```ts
+async function setupKeys(client: KoraClient) {
+  console.log("\n[2/4] Setting up keypairs");
+
+  const senderKeypair = await generateKeyPairSigner();
+  console.log("  → Sender:", senderKeypair.address);
+
+  const { signer_address } = await client.getPayerSigner();
+  console.log("  → Kora signer address:", signer_address);
+
+  return { senderKeypair, signer_address };
+}
+```
+
+Wir verwenden `generateKeyPairSigner()`, um für die Demo ein neues Keypair zu erstellen. Da
+das Keypair nur die Memo-Anweisungen signiert und laut unserer Konfiguration keine
+Kora-Fees zahlen muss, werden weder SOL noch andere Token benötigt. Der Kora-Signer
+(abgerufen über `getPayerSigner`) zahlt alle Fees und den Jito-Tip.
+
+### Schritt 3: Bundle-Transaktionen erstellen
+
+Jetzt erstellen wir ein Bundle aus Transaktionen. Wir erstellen mehrere Transaktionen, jeweils
+mit eigenen Anweisungen. Wir verwenden hier eindeutige Memo-Anweisungen, damit wir unsere Transaktionen
+leicht überprüfen können, sobald sie auf Solana Mainnet gelandet sind.
+
+```ts
+async function createBundleTransactions(
+  client: KoraClient,
+  senderKeypair: KeyPairSigner,
+  signer_address: string,
+) {
+  console.log("\n[3/4] Creating bundle transactions");
+
+  const noopSigner = createNoopSigner(address(signer_address));
+  const latestBlockhash = await client.getBlockhash();
+  const tipAccount = getRandomTipAccount();
+
+  console.log("  → Blockhash:", latestBlockhash.blockhash.slice(0, 8) + "...");
+  console.log("  → Tip account:", tipAccount.slice(0, 8) + "...");
+
+  const transactions: string[] = [];
+
+  for (let i = 0; i < CONFIG.bundleSize; i++) {
+    const isLastTransaction = i === CONFIG.bundleSize - 1;
+    console.log(
+      `  → Transaction ${i + 1}: Kora Memo "Bundle tx #${i + 1}"${
+        isLastTransaction ? " + Jito tip" : ""
+      }`,
+    );
+
+    // Build transaction with memo
+    let transactionMessage = pipe(
+      createTransactionMessage({
+        version: 0,
+      }),
+      (tx) => setTransactionMessageFeePayerSigner(noopSigner, tx),
+      (tx) =>
+        setTransactionMessageLifetimeUsingBlockhash(
+          {
+            blockhash: latestBlockhash.blockhash as Blockhash,
+            lastValidBlockHeight: 0n,
+          },
+          tx,
+        ),
+      (tx) =>
+        appendTransactionMessageInstruction(
+          getAddMemoInstruction({
+            memo: `Kora Bundle tx #${i + 1} of ${CONFIG.bundleSize}`,
+            signers: [senderKeypair],
+          }),
+          tx,
+        ),
+      // Add Jito tip to the LAST transaction only
+      (tx) =>
+        isLastTransaction
+          ? appendTransactionMessageInstruction(
+              getTransferSolInstruction({
+                source: noopSigner,
+                destination: address(tipAccount),
+                amount: CONFIG.jitoTipLamports,
+              }),
+              tx,
+            )
+          : tx,
+    );
+
+    // Sign with sender keypair (required for memo instruction)
+    const signedTransaction =
+      await partiallySignTransactionMessageWithSigners(transactionMessage);
+    const base64Transaction =
+      getBase64EncodedWireTransaction(signedTransaction);
+    transactions.push(base64Transaction);
+  }
+
+  console.log(`  ✓ ${transactions.length} transactions created for bundle`);
+  return transactions;
+}
+```
+
+**Wichtig: Tip wird vom Kora-Signer bezahlt**: Da der Kora-Node unseren
+Jito-Tip zahlen soll, verwenden wir einen „No-op“-Signer (`noopSigner`), bei dem Koras Adresse die
+Quelle der Tip-Überweisung ist. Kora signiert diese bei der Verarbeitung des Bundles.
+
+### Schritt 4: Bundle signieren und senden
+
+Jetzt können wir alles zusammenführen und das Bundle zum Signieren und zur
+Übermittlung an Jitos Block Engine an Kora senden.
+
+```ts
+async function main() {
+  console.log("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("KORA JITO BUNDLE DEMO");
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+  try {
+    // Step 1: Initialize clients
+    const { client } = await initializeClients();
+
+    // Step 2: Setup keys
+    const { senderKeypair, signer_address } = await setupKeys(client);
+
+    // Step 3: Create bundle transactions
+    const transactions = await createBundleTransactions(
+      client,
+      senderKeypair,
+      signer_address,
+    );
+
+    // Step 4: Sign and send bundle
+    console.log("\n[4/4] Signing and sending bundle");
+    const { bundle_uuid } = await client.signAndSendBundle({
+      transactions,
+      signer_key: signer_address,
+    });
+
+    console.log("\nBundle UUID:");
+    console.log(bundle_uuid);
+  } catch (error) {
+    console.error("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("ERROR: Demo failed");
+    console.error("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("\nDetails:", error);
+    process.exit(1);
+  }
+}
+
+main().catch((e) => console.error("Error:", e));
+```
+
+## Die Demo ausführen
+
+### 1. Den Kora-Server starten
+
+```bash
+# From the kora repository root
+cd examples/jito-bundles/server
+kora --config kora.toml --rpc-url https://api.mainnet.solana.com rpc start --signers-config signers.toml
+```
+
+### 2. Den Client ausführen
+
+Wechsle in einem neuen Terminal in das Verzeichnis `client/` und führe die Demo aus:
+
+```bash
+# From the kora repository root
+cd examples/jito-bundles/client
+
+# Install dependencies (the client has a pnpm lockfile)
+pnpm install
+
+# Run the demo
+pnpm start
+```
+
+### Erwartete Ausgabe
+
+Du solltest die schrittweise Ausführung mit einem erfolgreichen Bundle am Ende sehen.
+Das Bundle wird:
+
+- 4 Memo-Transaktionen erstellen
+- Einen Jito-Tip (1.000 lamports) zur letzten Transaktion hinzufügen
+- Alle Transaktionen von Kora als Fee Payer signieren lassen
+- Atomar an Jitos Block Engine übermitteln
+
+_Hinweis:_
+
+- Der Standard-Router von Jito kann Rate Limits erreichen. Wenn du einen 429-Fehler erhältst, kannst du es
+  später erneut versuchen oder höhere Limits anfragen. Weitere Informationen findest du in Jitos
+  [Dokumentation zum Rate Limiting](https://docs.jito.wtf/lowlatencytxnsend/#exceeding-limits).
+- Der Client des Repositorys gibt nach der Bundle-UUID außerdem `SUCCESS: Bundle confirmed on Solana`
+  aus. Diese Zeile wird ausgegeben, ohne den Status des Bundles zu prüfen;
+  die UUID bedeutet nur, dass Jito das Bundle akzeptiert hat.
+- Da unsere Demo einen sehr kleinen Tip verwendet, landet das Bundle möglicherweise nicht auf Solana
+  Mainnet. Wenn du das Bundle nicht im
+  [Bundle-Explorer von Jito](https://explorer.jito.wtf/) siehst, kannst du es später
+  mit einem höheren Tip erneut versuchen.
+
+## Was passiert ist
+
+Im Vergleich zu einzelnen Transaktionen ist hier Folgendes anders:
+
+1. **Mehrere Transaktionen** – Statt einer Transaktion haben wir 4 erstellt, die
+   gemeinsam ausgeführt werden müssen
+2. **Jito-Tip** – Wir haben eine Tip-Überweisung hinzugefügt (bezahlt vom Kora-Signer), um
+   Validatoren zu incentivieren
+3. **Bundle-Validierung** – Kora hat geprüft, ob alle Transaktionen die in
+   `kora.toml` festgelegten Anforderungen erfüllen
+4. **Atomare Übermittlung** – Alle Transaktionen werden als eine Einheit von
+   unserem Kora-Server an Jito übermittelt, wobei alle Fees und Tips vom Kora-Signer bezahlt werden
+
+Das Ergebnis: Entweder werden alle 4 Transaktionen nacheinander ausgeführt, oder keine. Keine
+Zwischenzustände.
+
+## Weitere Ressourcen
+
+- **Brauchst du Hilfe?** Stelle Fragen im
+  [Solana Stack Exchange](https://solana.stackexchange.com/) mit dem Tag `Kora`
+- [**Jito-Dokumentation**](https://docs.jito.wtf/) – Offizielle Jito-MEV-
+  Dokumentation
+- [**Bundle-RPC-Methoden**](/developers/docs/tools/kora/beta/bundle-methods) – signBundle,
+  signAndSendBundle, estimateBundleFee
+- [**GitHub-Repository**](https://github.com/solana-foundation/kora) – Quellcode
+  und Beispiele

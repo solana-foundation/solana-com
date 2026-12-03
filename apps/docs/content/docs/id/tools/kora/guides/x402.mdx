@@ -1,0 +1,238 @@
+---
+title: Integrasi x402 dengan Kora
+description:
+  Gunakan Kora sebagai penandatangan Solana dan pembayar biaya (fee payer) yang dikendalikan kebijakan di balik facilitator x402 V2.
+---
+
+Kora dapat menyediakan lapisan penandatanganan Solana, kebijakan transaksi, dan
+sponsor biaya di balik [facilitator x402 V2](/developers/docs/tools/x402-facilitator). Facilitator
+mengimplementasikan HTTP API x402; Kora memvalidasi, menandatangani, dan mengirim
+transaksi pembayaran yang diterimanya.
+
+Panduan ini menjalankan facilitator Kora referensi di Solana Devnet. Ini adalah
+lingkungan pengembangan untuk menguji integrasi, bukan deployment produksi.
+
+## Arsitektur
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 dengan Kora</p>
+
+Keempat peran aplikasi tetap terpisah:
+
+- **Client** memilih persyaratan pembayaran dan menandatangani otorisasi
+  pembayaran.
+- **Resource server** menentukan harga rute dan baru memenuhinya setelah verifikasi
+  dan penyelesaian (settlement) berhasil.
+- **Facilitator** menyediakan endpoint `/supported`, `/verify`, dan `/settle` milik
+  x402.
+- **Kora** hanya menandatangani transaksi yang diizinkan oleh kebijakannya dan dapat
+  mensponsori biaya jaringan Solana untuk transaksi tersebut.
+
+Kora tidak menggantikan protokol x402. Kora adalah batas penandatanganan dan
+kebijakan yang digunakan oleh implementasi facilitator ini.
+
+## Menjalankan facilitator referensi
+
+Anda memerlukan Git, Node.js dengan pnpm (skrip demo memanggil pnpm), dan CLI `kora`
+([instalasi](/developers/docs/tools/kora/getting-started/installation)). Clone rilis
+Kora stabil terbaru lalu masuk ke demo x402:
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+`pnpm run setup` menghasilkan keypair penandatangan Kora (`KORA_SIGNER_ADDRESS` dan
+`KORA_SIGNER_PRIVATE_KEY`) dan keypair pembayar (`PAYER_ADDRESS` dan
+`PAYER_PRIVATE_KEY`) lalu menambahkannya ke `.env`. File `kora/signers.toml` pada demo
+membaca secret penandatangan dari `KORA_PRIVATE_KEY`, jadi tambahkan variabel tersebut ke `.env`
+dengan nilai yang sama seperti `KORA_SIGNER_PRIVATE_KEY`:
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+Danai alamat penandatangan Kora dengan SOL Devnet dari
+[Solana Faucet](https://faucet.solana.com) agar dapat mensponsori biaya transaksi.
+
+<Danger>
+  **Gunakan penandatangan Devnet sekali pakai**
+
+Demo memuat penandatangan Kora dari variabel lingkungan. Jangan menaruh kunci
+penandatanganan produksi di demo ini atau melakukan commit file `.env`.
+
+</Danger>
+
+Jalankan Kora dan facilitator di terminal terpisah:
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **Catatan:** Demo x402 tidak memiliki `docker-compose.yml` pada `v2.0.5`. Alur
+> satu perintah `docker compose up --build` hanya tersedia di `main` dan tag
+> pra-rilis `v2.2.0-beta.8`.
+
+Saat kedua server berjalan, periksa kapabilitas yang diiklankan facilitator dari terminal lain:
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+Respons seharusnya menampilkan x402 versi `2`, skema `exact`, dan
+identifier jaringan CAIP-2 Devnet:
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+Kora mendengarkan di port `8080` dan facilitator di port `3000`, pada semua antarmuka
+jaringan; perintah di halaman ini mengaksesnya melalui `127.0.0.1`. Penandatangan
+Kora membayar biaya dengan SOL Devnet sungguhan, jadi blokir kedua port dengan firewall dari
+mesin lain selama demo berjalan. Hentikan setiap proses dengan `Ctrl+C`.
+
+## Menghubungkan resource server
+
+Konfigurasikan resource server x402 agar menggunakan facilitator lokal dan alamat
+publik penandatangan Kora sebagai penerimanya:
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+Lalu ikuti [x402 di Solana](/developers/docs/payments/agentic-payments/x402) untuk menambahkan
+middleware x402 V2 ke rute Express. Permintaan tanpa pembayaran menerima
+`PAYMENT-REQUIRED`, percobaan ulang membawa `PAYMENT-SIGNATURE`, dan respons
+yang berhasil membawa `PAYMENT-RESPONSE`.
+
+Jangan menyalin contoh yang menggunakan `X-PAYMENT`, `X-PAYMENT-RESPONSE`, atau
+nama jaringan `solana-devnet`. Field tersebut merupakan bagian dari x402 V1.
+
+Repositori Kora juga menyertakan API terproteksi dan client yang mendukung pembayaran di
+direktori `examples/x402/demo` yang sama. Gunakan aplikasi tersebut saat Anda perlu
+mencoba alur lokal secara lengkap.
+
+## Mengonfigurasi kebijakan Kora
+
+File referensi `kora/kora.toml` sengaja dibuat sempit. Kebijakan validasinya
+mengatur:
+
+- program Solana mana yang diizinkan oleh penandatangan;
+- mint token SPL mana yang dapat digunakan;
+- jumlah maksimum lamport yang disponsori dan jumlah tanda tangan;
+- operasi fee-payer mana yang dilarang; dan
+- ekstensi Token-2022 mana yang ditolak.
+
+> **Peringatan:** Pada `v2.0.5`, `kora/kora.toml` milik demo mencantumkan ekstensi
+> Token-2022 yang diblokir di bawah `[validation.token2022]`. Kora 2.0.5 hanya membaca
+> `[validation.token_2022]` dan mengabaikan nama lainnya tanpa pemberitahuan, sehingga demo
+> tidak memblokir ekstensi apa pun. Ganti nama bagian tersebut menjadi `[validation.token_2022]` sebelum
+> Anda mengandalkannya, dan periksa `validation_config.token_2022` pada respons
+> `getConfig`. Lihat
+> [Pemblokiran Ekstensi Token-2022](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking).
+
+Demo hanya mengaktifkan metode RPC Kora yang dibutuhkan facilitator-nya:
+`signTransaction`, `signAndSendTransaction`, `getBlockhash`, `getPayerSigner`,
+dan `getConfig`.
+
+Perlakukan kebijakan sebagai batas keamanan untuk kunci fee-payer. Untuk layanan
+produksi:
+
+1. Masukkan ke allowlist hanya program, mint token, dan bentuk transaksi yang
+   dihasilkan skema x402 Anda.
+2. Tolak transfer, perubahan otoritas, penutupan akun, dan instruksi lain
+   yang dapat memindahkan nilai dari penandatangan Kora.
+3. Tetapkan batas transaksi dan penggunaan yang membatasi kerugian akibat kredensial
+   facilitator yang disusupi.
+4. Gunakan backend penandatangan terkelola, bukan kunci privat yang disimpan di variabel lingkungan.
+
+## Mengamankan koneksi facilitator ke Kora
+
+Demo mengaktifkan autentikasi API key Kora. Facilitator mengirimkan nilai
+`KORA_API_KEY`, yang harus sama dengan `[kora.auth].api_key` di `kora.toml`.
+
+Untuk produksi, lakukan juga hal berikut:
+
+- tempatkan Kora di jaringan privat dan akhiri TLS pada batas tepercaya;
+- simpan kredensial API di secret manager dan rotasi secara berkala;
+- pertimbangkan autentikasi permintaan HMAC Kora untuk perlindungan dari manipulasi dan replay;
+- pisahkan kunci fee-payer dan kunci penerima pembayaran jika model akuntansi Anda
+  memerlukannya; dan
+- siapkan peringatan untuk penolakan kebijakan, kegagalan settlement, konsumsi biaya, dan
+  saldo penandatangan.
+
+## Memperkuat penyelesaian pembayaran
+
+Kora memvalidasi transaksi Solana, tetapi facilitator dan resource server
+tetap bertanggung jawab atas ketepatan protokol x402. Sebelum menyajikan resource, terapkan:
+
+- versi x402, skema, jaringan, aset, jumlah, dan penerima yang dipilih;
+- masa berlaku otorisasi dan tata letak instruksi Solana yang tepat;
+- perlindungan replay atomik dan settlement yang idempoten;
+- konfirmasi pada tingkat commitment yang dibutuhkan produk; dan
+- pemetaan yang tahan lama antara pembelian, hasil settlement, dan pemenuhan.
+
+Jangan mengirimkan konten berbayar hanya karena Kora menerima transaksi untuk
+disunting tanda tangannya. Penuhi hanya setelah facilitator mengembalikan hasil
+settlement yang berhasil.
+
+## Sumber daya terkait
+
+- [Repositori Kora dan demo x402](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Konfigurasi operator Kora](/developers/docs/tools/kora/operators/configuration)
+- [Backend penandatangan Kora](/developers/docs/tools/kora/operators/signers)
+- [Audit keamanan Kora](/developers/docs/tools/kora/security-audits)
+- [Spesifikasi x402 V2](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [Ringkasan pembayaran agentik](/developers/docs/payments/agentic-payments)

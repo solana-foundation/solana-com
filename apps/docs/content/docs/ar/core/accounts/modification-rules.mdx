@@ -1,0 +1,123 @@
+---
+title: قواعد التعديل
+sidebarTitle: "قواعد التعديل"
+description:
+  قواعد تفرضها بيئة التشغيل لتعديل lamports وبيانات الحساب والمالك وعلامة القابلية للتنفيذ ودلالات الاستعارة (borrow) في سولانا.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+<Info>
+  **ملخص**
+
+  عمليات التحقق في وقت التشغيل بعد كل تعليمة: المالك وحده يستطيع خصم lamports
+  أو تعديل البيانات، ويمكن أن تزداد البيانات بحد أقصى 10 KiB لكل تعليمة، وتغيير المالك
+  يتطلب بيانات مهيأة بالأصفار، وعلامة القابلية للتنفيذ لا يمكن التراجع عنها.
+</Info>
+
+تفرض بيئة تشغيل سولانا هذه القواعد بعد تنفيذ كل تعليمة عبر
+دوال [`BorrowedInstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L722-L727).
+يتم التحقق من كل قاعدة عند نقطة التعديل، وتُلغى المعاملة
+إذا فشل أي فحص.
+
+## قواعد lamports
+
+| القاعدة                                                  | آلية الإنفاذ                                                                                                                                                                                                                          | الخطأ                         |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| المالك وحده يستطيع خصم lamports                     | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L785): يتحقق من `is_owned_by_current_program()` عندما `lamports < current`                                                         | `ExternalAccountLamportSpend` |
+| لا يمكن تغيير lamports في الحسابات للقراءة فقط       | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L788-L789): يتحقق من `is_writable()`                                                                                                   | `ReadonlyLamportChange`       |
+| يمكن لأي برنامج إضافة lamports إلى حساب قابل للكتابة | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L789): لا يُطبَّق فحص الملكية إلا عندما يكون الرصيد الجديد أقل من الرصيد الحالي؛ ويظل فحص القابلية للكتابة مطبقًا | `ReadonlyLamportChange`       |
+| يجب أن تكون lamports متوازنة عبر التعليمة           | [`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398): يتحقق من أن `get_lamports_delta() == 0`                                                                          | `UnbalancedInstruction`       |
+
+## قواعد البيانات
+
+| القاعدة                                         | آلية الإنفاذ                                                                                                                                                                                                                          | الخطأ                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| المالك وحده يستطيع تعديل البيانات               | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1013-L1023): يتحقق من `is_owned_by_current_program()`                                                                          | `ExternalAccountDataModified`        |
+| لا يمكن تعديل بيانات الحسابات للقراءة فقط | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1015-L1016): يتحقق من `is_writable()`                                                                                          | `ReadonlyDataModified`               |
+| المالك وحده يستطيع تغيير حجم البيانات               | [`can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1027-L1037): يتحقق من `is_owned_by_current_program()` عندما `new_len != old_len`                                                | `AccountDataSizeChanged`             |
+| الحد الأقصى لحجم البيانات: 10 MiB                        | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L315-L332): يتحقق من `new_len <= MAX_ACCOUNT_DATA_LEN`                                    | `InvalidRealloc`                     |
+| الحد الأقصى للزيادة لكل تعليمة: 10 KiB           | إلغاء التسلسل في [`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L626-L629): يتحقق من `post_len - pre_len <= MAX_PERMITTED_DATA_INCREASE`                    | `InvalidRealloc`                     |
+| الحد الأقصى للزيادة لكل معاملة: 20 MiB           | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L324-L330): يتحقق من أن `resize_delta <= MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` التراكمي | `MaxAccountsDataAllocationsExceeded` |
+
+## قواعد المالك
+
+| القاعدة                                          | آلية الإنفاذ                                                                                                                                     | الخطأ               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| المالك الحالي وحده يستطيع إعادة تعيين المالك | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L753-L755): يتحقق من `is_owned_by_current_program()` | `ModifiedProgramId` |
+| يجب أن يكون الحساب قابلًا للكتابة                      | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L757-L759): يتحقق من `is_writable()`                 | `ModifiedProgramId` |
+| يجب أن تكون البيانات مهيأة بالأصفار                 | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L761-L763): يتحقق من `is_zeroed(data)`               | `ModifiedProgramId` |
+
+<Security title="These rules limit writes, not reads">
+  يمكن لأي برنامج قراءة أي حساب يُمرَّر إليه. فالبرنامج الذي يفك تسلسل
+  حسابٍ دون التحقق من مالكه يقرأ بيانات يمكن للمهاجم إنشاؤها
+  باستخدام برنامجه الخاص، وعلى أي عنوان يختاره. تحقق من المالك قبل
+  أن تثق بالبيانات:
+
+  ```rust title="Native Rust"
+  if config_account.owner != program_id {
+      return Err(ProgramError::IncorrectProgramId);
+  }
+  ```
+
+  في Anchor، يتحقق `Account<'info, T>` من المالك ومن معرّف الحساب
+  (discriminator) معًا. أما `UncheckedAccount` و`AccountInfo` فلا يتحققان من أيٍّ منهما.
+</Security>
+
+## قواعد علامة القابلية للتنفيذ
+
+| القاعدة                            | آلية الإنفاذ                                                                                                                                               | الخطأ                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| يجب أن يكون الحساب معفى من rent     | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L961-L967): يتحقق من `rent.is_exempt(lamports, data_len)` | `ExecutableAccountNotRentExempt` |
+| المالك وحده يستطيع تعيين العلامة | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L969-L971): يتحقق من `is_owned_by_current_program()`      | `ExecutableModified`             |
+| يجب أن يكون الحساب قابلًا للكتابة        | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L973-L975): يتحقق من `is_writable()`                      | `ExecutableModified`             |
+
+## انتقالات حالة rent
+
+توجد الحسابات في إحدى ثلاث قيم
+[`RentState`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L19-L30):
+`Uninitialized` (0 lamports)، و`RentPaying` (أكثر من 0 ولكن أقل من
+الحد الأدنى للإعفاء من rent)، و`RentExempt` (عند الحد الأدنى أو أعلى منه).
+تؤدي الانتقالات غير المسموح بها إلى `TransactionError::InsufficientFundsForRent`.
+
+تفرض بيئة التشغيل هذه القواعد عبر
+[`transition_allowed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L107-L126):
+
+- يمكن لأي حساب الانتقال إلى `Uninitialized` (الإغلاق) أو `RentExempt`.
+- لا يمكن لأي حساب الدخول في `RentPaying` من `Uninitialized` أو
+  `RentExempt`. يجب أن تكون جميع الحسابات الجديدة معفاة من rent.
+
+<Security title="Close accounts completely">
+  لا تزيل بيئة التشغيل حسابًا رصيده صفر من lamports إلا بعد انتهاء المعاملة.
+  وإلى ذلك الحين، يمكن لتعليمة لاحقة في المعاملة نفسها إرسال
+  lamports إليه وإعادة استخدام الحساب ببياناته القديمة. عند إغلاق
+  حساب:
+
+  1. انقل جميع lamports إلى الوجهة.
+  2. قلّص البيانات إلى طول صفري، أو صفّرها.
+  3. أعد تعيين الحساب إلى System Program.
+
+  يقوم القيد `close = destination` في Anchor بالخطوات الثلاث جميعها. وينبغي للبرامج التي
+  تغلق الحسابات يدويًا أن ترفض أيضًا الحسابات المعلَّمة مسبقًا
+  على أنها مغلقة.
+</Security>
+
+## قواعد استعارة الحساب (Borrow)
+
+أثناء تنفيذ التعليمة، تفرض بيئة التشغيل دلالات الاستعارة ذات الكاتب الواحد
+على الحسابات. يمكن للبرنامج الحصول إما على مرجع واحد قابل للتعديل أو
+على عدة مراجع غير قابلة للتعديل لحساب ما، ولكن ليس كليهما في الوقت نفسه. إذا
+حاول برنامج استعارة حساب مستعار بالفعل للتعديل (أو استعارة حساب للتعديل
+بينما هو مستعار بالفعل للقراءة فقط)، تفشل التعليمة
+بالخطأ `AccountBorrowFailed` عبر
+[`try_borrow()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L498-L508)
+و[`try_borrow_mut()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L512-L520).
+وإذا اكتملت تعليمة بينما لا تزال هناك استعارة معلّقة، تُرجع بيئة التشغيل
+الخطأ `AccountBorrowOutstanding` في
+[`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L374-L385).

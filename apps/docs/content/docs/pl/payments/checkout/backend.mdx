@@ -1,0 +1,255 @@
+---
+title: "Potwierdzanie płatności z backendu"
+sidebarTitle: "Potwierdzanie z backendu"
+description: "Wysyłaj zamówienie dopiero wtedy, gdy Twój serwer sprawdzi płatność w sieci i zweryfikuje kwotę, odbiorcę oraz referencję zamówienia."
+---
+
+import Stepper from "/snippets/paths/en/checkout/stepper-3.mdx";
+import RpcConcept from "/snippets/concepts/en/rpc.mdx";
+import CommitmentConcept from "/snippets/concepts/en/commitment.mdx";
+import ConfigExample from "/snippets/examples/paths/payments/checkout/config.mdx";
+import PayExample from "/snippets/examples/paths/payments/checkout/pay.mdx";
+import VerifyExample from "/snippets/examples/paths/payments/checkout/verify.mdx";
+import OrdersExample from "/snippets/examples/paths/payments/checkout/orders.mdx";
+import RouteExample from "/snippets/examples/paths/payments/checkout/route.mdx";
+import RunExample from "/snippets/examples/paths/payments/checkout/run.mdx";
+
+<Stepper />
+
+Kasa w przeglądarce zwraca sygnaturę. Twój serwer pobiera tę
+transakcję i sprawdza, czy zapłacono Ci właściwą kwotę USDC za to zamówienie,
+zanim oznaczy zamówienie jako opłacone. Ten krok buduje taki serwer i uruchamia go
+w lokalnej sieci testowej lub w devnecie.
+
+## 1. Utwórz projekt
+
+Potrzebujesz Node.js w wersji 20.18 lub nowszej. Utwórz folder projektu `solana-payments`
+z folderem `checkout` w środku. Każdy plik z tego samouczka trafia do
+`checkout/`, a każde polecenie uruchamiasz z `solana-payments`. (Samouczek o dodawaniu paywalla do
+endpointu dodaje obok folder `paywall-api/`.)
+
+```bash Terminal
+mkdir -p solana-payments/checkout && cd solana-payments
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token
+npm install --save-dev tsx
+```
+
+`"type": "module"` pozwala skryptom używać `await` na najwyższym poziomie. `tsx` uruchamia
+pliki TypeScript bezpośrednio. Przykłady przetestowano z `@solana/kit` 8.4 i
+`@solana-program/token` 0.17.
+
+Twój serwer odczytuje stan sieci przez RPC:
+
+<RpcConcept />
+
+Kod odczytuje ustawienia sieci ze zmiennych środowiskowych i domyślnie
+używa devnetu. Zapisz to jako `checkout/config.ts`:
+
+<ConfigExample />
+
+Zapisz kod płatności z poprzedniego kroku jako `checkout/pay.ts`:
+
+<PayExample />
+
+## 2. Zweryfikuj płatność
+
+Na podstawie sygnatury i zamówienia pobierz transakcję i sprawdź trzy
+rzeczy: czy się powiodła, czy zawiera referencję zamówienia oraz czy saldo USDC sklepu
+wzrosło dokładnie o kwotę zamówienia. Saldo jest odczytywane tylko dla mintu
+USDC, więc płatność w jakimkolwiek innym tokenie się nie liczy. Zapisz to jako
+`checkout/verify-payment.ts`:
+
+<VerifyExample />
+
+Sprawdzenie żąda transakcji na poziomie zatwierdzenia `confirmed`:
+
+<CommitmentConcept />
+
+## 3. Dodaj endpoint potwierdzenia
+
+Endpoint wyszukuje zamówienie, więc potrzebuje miejsca do jego przechowywania. Ten
+magazyn w pamięci zastępuje Twoją bazę danych. Zapisz go jako `checkout/orders.ts`:
+
+<OrdersExample />
+
+W środowisku produkcyjnym zrób z `markPaidOnce` jedną transakcję bazodanową z unikalnym
+ograniczeniem na sygnaturę i na sygnaturę płatności każdego zamówienia, aby dwa
+równoczesne żądania nie mogły się oba powieść.
+
+Endpoint odbiera `{ "signature": "…" }` dla zamówienia, uruchamia
+`verifyPayment` i oznacza zamówienie jako opłacone. Odrzuca sygnaturę, która została
+już użyta, aby jedna płatność nie mogła opłacić dwóch zamówień. Wersję dla Node.js zapisz
+jako `checkout/server.ts`. Nie używa ona żadnego frameworka, więc handler można łatwo przenieść
+do Express, Fastify lub Hono. Zakładka Next.js to ten sam handler jako route App Routera:
+zapisz go w `app/api/orders/[orderId]/confirm/route.ts` i skieruj jego
+importy na swoje pliki `config`, `orders` i `verify-payment`.
+
+<RouteExample />
+
+<Note>
+  `reference` jest opcjonalne w `verifyPayment`, ale warto je zachować. Transakcje są
+  publiczne, więc bez niego każdy, kto zobaczy płatność na rzecz Twojego sklepu, mógłby przesłać
+  jej sygnaturę dla własnego zamówienia na taką samą kwotę. Jeśli Twoja kasa nie może
+  dołączyć referencji, sprawdź także, kto zapłacił, na przykład czy sygnatariuszem jest
+  portfel klienta.
+</Note>
+
+Dane wyjściowe pokazują trzy przypadki, które musi obsłużyć Twój endpoint:
+
+- **200** dla potwierdzonej płatności na właściwą kwotę.
+- **402 `already used`**, gdy ta sama sygnatura zostanie wysłana ponownie.
+- **402 `amount mismatch`**, gdy zamówienie na 2 USDC opłacono kwotą 1 USDC.
+
+## 4. Wywołaj go z kasy
+
+Zbuduj płatność klienta za pomocą `payStore`, która dołącza referencję zamówienia
+wymaganą przez ten endpoint.
+
+1. Gdy klient przechodzi do kasy, utwórz zamówienie na swoim serwerze ze świeżą
+   referencją (`(await generateKeyPairSigner()).address`) i wyślij do przeglądarki
+   `storeOwner`, `amount` i `reference` zamówienia.
+2. W przeglądarce wywołaj `payStore(customer, order)`, gdzie `customer` to
+   `TransactionSigner` portfela (na przykład z
+   `useWalletAccountTransactionSigner` w
+   [`@solana/react`](/developers/docs/clients/official/javascript)). Zwraca ona sygnaturę transakcji po potwierdzeniu
+   płatności.
+3. Wyślij `POST` z tą sygnaturą na `/api/orders/<order-id>/confirm` z treścią JSON
+   `{ "signature": "…" }`.
+
+Pokaż stronę potwierdzenia tylko wtedy, gdy odpowiedź to `200` z
+`"paid": true`. Każdą inną odpowiedź traktuj jako brak płatności i pozwól klientowi
+spróbować ponownie.
+
+<Warning>
+  Komponent kodu QR z kroku 2 tworzy własną referencję w przeglądarce, więc
+  `verifyPayment` odpowiada `reference not found` dla jego płatności, a
+  endpoint zwraca `402`. Aby potwierdzać płatności kodem QR, przekaż `encodeURL` i
+  `watchReference` referencję `reference` zamówienia z Twojego serwera, a następnie wyślij
+  sygnaturę zwróconą przez `watchReference`.
+</Warning>
+
+## 5. Uruchom to na swoim komputerze
+
+Masz teraz pięć plików w `checkout/`: `config.ts`, `pay.ts`,
+`verify-payment.ts`, `orders.ts` i `server.ts`. Ten skrypt odgrywa obie
+strony: uruchamia serwer na porcie 3000, tworzy portfel sklepu i jego konto USDC,
+tworzy zamówienie `order-1001` na 1 USDC, opłaca je jako klient za pomocą
+`payStore` i dwukrotnie wysyła sygnaturę do endpointu potwierdzenia. Zapisz go jako
+`checkout/run.ts`:
+
+<RunExample />
+
+Skrypt płaci jako klient przy użyciu pliku klucza: tego wskazanego w
+`CUSTOMER_KEYPAIR` albo domyślnego pliku Solana CLI `~/.config/solana/id.json`. Jeśli
+jeszcze go nie masz, zapisz poniższy kod jako `keygen.ts` w `solana-payments`. Zapisuje on
+nowy plik klucza w tym samym formacie i wypisuje jego adres:
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath = join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+Plik klucza zawiera klucz prywatny. Nie dodawaj go do systemu kontroli wersji.
+
+Klient potrzebuje SOL na opłaty oraz co najmniej 1 USDC w tym samym mincie USDC, którego
+używa kod. Wybierz sieć:
+
+<Tabs>
+<Tab title="Local (Surfpool)">
+
+1. Zainstaluj [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+   i uruchom sieć lokalną, która kopiuje konta z devnetu, aby mint USDC z devnetu
+   używany przez kod istniał lokalnie. Po uruchomieniu przesyła airdropem SOL na
+   `~/.config/solana/id.json` (najpierw utwórz plik klucza):
+
+   ```bash Terminal
+   surfpool start --network devnet
+   ```
+
+2. W innym terminalu, w `solana-payments`, przekaż klientowi 10 testowych USDC
+   za pomocą cheatcode'a Surfpool
+   [`surfnet_setTokenAccount`](/developers/docs/tools/surfpool/rpc/cheatcodes).
+   Zastąp `<customer address>` adresem swojego pliku klucza:
+
+   ```bash Terminal
+   curl http://127.0.0.1:8899 -s -X POST -H "Content-Type: application/json" -d '
+     {"jsonrpc": "2.0", "id": 1, "method": "surfnet_setTokenAccount",
+      "params": ["<customer address>", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+                 {"amount": 10000000, "state": "initialized"},
+                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"]}'
+   ```
+
+3. Skieruj kod na Surfpool:
+
+   ```bash Terminal
+   export RPC_URL=http://127.0.0.1:8899
+   export RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+   ```
+
+</Tab>
+<Tab title="Devnet">
+
+Pozostaw `RPC_URL` i `RPC_SUBSCRIPTIONS_URL` nieustawione. Wklej adres klienta
+do [Solana Faucet](https://faucet.solana.com/), aby otrzymać SOL w devnecie,
+oraz do [faucetu Circle](https://faucet.circle.com/) z wybraną opcją **Solana Devnet**,
+aby otrzymać USDC w devnecie.
+
+</Tab>
+</Tabs>
+
+Następnie uruchom skrypt:
+
+```bash Terminal
+npx tsx checkout/run.ts
+```
+
+Oczekuj danych wyjściowych pokazanych pod skryptem, z Twoimi adresami i
+sygnaturami: `200` z `"paid": true` dla płatności, a potem `402` z
+`already used` dla ponownie wysłanej tej samej sygnatury. Każde uruchomienie tworzy nowy portfel
+sklepu, więc możesz je powtarzać, dopóki klient ma USDC.
+
+<Note>
+  Port 3000 jest zajęty? Ustaw inny na czas uruchomienia, na przykład
+  `PORT=3001 npx tsx checkout/run.ts`.
+</Note>
+
+### Uruchom zamiast tego testy
+
+Kod z tej strony i jego testy znajdują się w repozytorium dokumentacji w
+`packages/docs-examples/paths/payments/checkout`. Test uruchamia własną
+sieć Surfpool i zasila testowego klienta, więc nie potrzebujesz Surfpool CLI, kluczy,
+SOL ani USDC. Sprawdza także, czy `verifyPayment` odrzuca nieprawidłową kwotę, mint,
+odbiorcę lub referencję:
+
+```bash Terminal
+git clone https://github.com/solana-foundation/solana-com.git
+cd solana-com
+corepack enable
+pnpm install
+pnpm --filter @workspace/docs-examples exec vitest run paths/payments/checkout
+```
+
+<Note>
+  Pełny przykład znajduje się w
+  [`packages/docs-examples/paths/payments/checkout`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/payments/checkout).
+</Note>

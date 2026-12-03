@@ -1,0 +1,231 @@
+---
+title: Solana'da Machine Payments Protocol
+description:
+  Solana'da tek seferlik ücretler veya ölçümlü ödeme oturumları için Machine Payments Protocol challenge'larını, kimlik bilgilerini ve makbuzlarını kullanın.
+"og:title": MPP Agentic Payments on Solana
+"twitter:title": MPP Agentic Payments on Solana
+---
+
+[Machine Payments Protocol (MPP)](https://mpp.dev/), HTTP
+kimlik doğrulama semantiğini ödemelere uygular. Sunucu, ödenmemiş bir isteğe
+challenge ile yanıt verir, istemci bir ödeme kimlik bilgisi gönderir ve sunucu
+ödemeyi kabul ettikten sonra bir makbuz döndürür.
+
+MPP üç konuyu birbirinden ayırır:
+
+- Bir **intent (niyet)**, tek seferlik bir `charge` veya ölçümlü bir `session`
+  gibi ticari etkileşimi tanımlar.
+- Bir **ödeme yöntemi**, değerin nasıl aktarıldığını tanımlar. Solana yöntemi,
+  charge işlemleri için yerel SOL'u ve SPL token'larını destekler.
+- Bir HTTP **taşıma katmanı** challenge'ları, kimlik bilgilerini, makbuzları ve
+  hataları taşır.
+
+MPP, bir dizi Internet-Draft olarak yayımlanır. [Güncel
+spesifikasyonları](https://paymentauth.org/) doğruluk kaynağı olarak kabul edin ve taslaklar üzerinde
+çalışmalar sürerken ayrıntıların değişebileceğini unutmayın.
+
+## HTTP alışverişi
+
+MPP, protokole özgü ödeme başlıkları yerine standart HTTP kimlik doğrulama
+alanlarını kullanır:
+
+| Mesaj                 | HTTP gösterimi                                         |
+| ----------------------- | ----------------------------------------------------------- |
+| Ödeme challenge'ı       | `WWW-Authenticate: Payment ...` ile `402 Payment Required` |
+| Ödeme kimlik bilgisi      | `Authorization: Payment ...` ile yeniden denenen istek           |
+| Başarılı makbuz      | `Payment-Receipt: ...` ile kaynak yanıtı               |
+| Geçersiz ödeme ayrıntıları | `application/problem+json` kullanan Problem Details gövdesi       |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: GET /report
+    Server-->>Client: 402 with WWW-Authenticate: Payment
+    Note over Client: Validate terms and authorize payment
+    Client->>Server: GET /report with Authorization: Payment
+    Server->>Server: Verify challenge binding and transaction
+    Server->>Solana: Broadcast signed transfer
+    Solana-->>Server: Confirmed transaction
+    Server-->>Client: 200 with the report and Payment-Receipt
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="e6a69dfe09ef">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef.svg" alt="MPP Charge Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm.svg" alt="MPP Charge Flow" />
+</div>
+
+<p className="sol-caption">MPP Charge Akışı</p>
+
+Bir challenge; sunucu tarafından üretilen bir kimlik, realm, yöntem, intent,
+kodlanmış ödeme isteği ve son kullanma süresi içerir. Kimlik bilgisi challenge'ı
+yansıtır ve yönteme özgü ödeme kanıtını ekler. Sunucu her iki parçayı da
+doğrulamalıdır; farklı bir challenge'a ait geçerli bir transfer kaynağın kilidini
+açmamalıdır.
+
+## Tek seferlik Solana ücretleri
+
+Solana `charge` intent'i iki kimlik bilgisi türünü destekler:
+
+- **Pull modu**, imzalı bir işlem kullanır. İstemci transferi imzalar ve işlemi
+  sunucuya gönderir. Sunucu işlemi doğrular, isteğe bağlı olarak bir fee-payer
+  imzası ekler, işlemi yayınlar, onaylar ve işlem imzasını makbuzunda döndürür.
+- **Push modu**, bir işlem imzası kullanır. İstemci önce işlemi yayınlar, ardından
+  onaylanmış imzayı sunucuya gönderir. Sunucu, kaynağı döndürmeden önce işlemi
+  getirir ve doğrular.
+
+Pull modu, sunucu tarafından karşılanan işlem ücretlerini ve sunucu tarafı yeniden deneme mantığını mümkün kılar.
+Push modu, bir cüzdanın istemcinin kendi işlemini göndermesini gerektirdiği durumlarda kullanışlıdır, ancak sunucu tarafından ücret karşılamayı kullanamaz.
+
+Normatif alanlar ve doğrulama kuralları için
+[Solana charge spesifikasyonuna](https://paymentauth.org/draft-solana-charge-00.html) bakın.
+
+## Bir Express API'sine MPP charge ekleme
+
+Solana Pay Kit, MPP ve x402 için güncel bir TypeScript entegrasyonu sunar.
+Bir proje oluşturun ve Express ile birlikte kurun. `"type": "module"`
+ayarı, sunucunun üst düzey `await` kullanmasını sağlar:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/pay-kit @solana/kit@^6.9.0 express
+npm install --save-dev @types/express tsx
+```
+
+Bu en basit örnek, barındırılan Surfpool sandbox'ını ve paketin herkese açık
+demo alıcısını kullanır. Yalnızca yerel geliştirme içindir:
+
+```ts server.ts
+import express from "express";
+import { createPayKit, usd } from "@solana/pay-kit";
+
+const pay = await createPayKit({
+  accept: ["mpp"],
+  rpcUrl: "https://402.surfnet.dev:8899"
+});
+
+const app = express();
+
+app.get("/report", pay.express(usd("0.01")), (_req, res) => {
+  res.json({ report: "Paid report" });
+});
+
+app.listen(4567, () => {
+  console.log("Paid API listening on http://127.0.0.1:4567");
+});
+```
+
+Aşağıdaki ödeme destekli istek, `pay` komut satırı istemcisini kullanır. macOS'ta
+`brew install pay` ile kurun veya Linux ve Windows için ikili dosyayı
+[en son `pay` sürümünden](https://github.com/solana-foundation/pay/releases/latest)
+indirin. Kurulumu atlamak için `pay` yerine
+`npx @solana/pay` kullanın. [Pay.sh](/developers/docs/payments/pay-sh) kurulum
+seçeneklerini kapsar.
+
+Sunucuyu çalıştırın ve ödenmemiş bir isteği ödeme destekli bir istekle karşılaştırın:
+
+```bash
+npx tsx server.ts
+curl -i http://127.0.0.1:4567/report
+pay --sandbox curl http://127.0.0.1:4567/report
+```
+
+Route handler yalnızca middleware ödemeyi kabul ettikten sonra çalışır.
+
+<Warning>
+  **Bilinen sorun: sandbox ödemesi başarısız oluyor**
+
+  Kasım 2026 itibarıyla, ödenmemiş istek beklendiği gibi `402` challenge'ını
+  döndürüyor, ancak ödenmiş istek `Server returned 402 again after
+  payment` hatasıyla sona eriyor. `@solana/pay-kit` ödemeyi barındırılan
+  sandbox'ta sonuçlandırırken sunucu günlüğünde `Transaction simulation failed: Blockhash not
+  found` görünüyor. Nedeni bu sayfadaki kod değildir. Düzeltme için
+  [Solana Pay Kit](https://github.com/solana-foundation/pay-kit/issues)'i takip edin.
+  Bu arada bir MPP ödemesini yerelde tamamlamak için MPP challenge'ları
+  düzenleyen [Pay.sh gateway](/developers/docs/payments/pay-sh#gate-an-api)'i çalıştırın.
+</Warning>
+
+<Warning>
+  **Üretimde tüm sandbox varsayılanlarını değiştirin**
+
+  Açık bir ağ, tüccar alıcısı, özel RPC, kararlı challenge-binding gizli anahtarı,
+  üretim imzalayıcısı ve kalıcı bir replay deposu yapılandırın. Gerçek ödemeleri
+  asla bir paket demo imzalayıcısına yönlendirmeyin.
+</Warning>
+
+## Ölçümlü oturumlar
+
+Bir istemci birbiriyle ilişkili çok sayıda küçük ödeme yapacaksa Solana MPP `session` kullanın.
+Bir oturum, azami depozitoyla zincir üstünde bir ödeme kanalı açar, ardından
+kullanım arttıkça kümülatif imzalı voucher'lar kullanır. Sunucu voucher'ları
+zincir dışında doğrulayabilir ve kabul edilen en yüksek tutarı daha sonra
+sonuçlandırabilir.
+
+Bu, token ölçümlü çıkarım, bayt ölçümlü indirmeler, canlı veriler ve tekrarlanan
+araç çağrıları için kullanışlıdır. Her olay için ayrı bir zincir üstü ödeme
+göndermekle aynı şey değildir.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: Request with session support
+    Server-->>Client: 402 with a capped session challenge
+    Client->>Solana: Open channel and deposit maximum
+    Solana-->>Server: Channel confirmed
+    loop Metered usage
+        Client->>Server: Request with a larger signed voucher
+        Server-->>Client: Resource and receipt
+    end
+    Server->>Solana: Settle highest accepted voucher
+    Solana-->>Client: Return unused deposit when closed
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d3a3a38bc38c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c.svg" alt="MPP Session Lifecycle" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm.svg" alt="MPP Session Lifecycle" />
+</div>
+
+<p className="sol-caption">MPP Oturum Yaşam Döngüsü</p>
+
+Bir oturumu **oturum ödemesi**, **ödeme kanalı** veya **üst sınırlı tekrarlanan
+yetkilendirme** olarak adlandırın. Yalnızca hizmet ve ödeme sözleşmesi gerçekten
+bir kullanım akışını ölçüyorsa buna akış ödemesi (streamed payment) deyin.
+
+## Üretim doğrulaması
+
+Sunucu, her Solana charge için en az şunları doğrulamalıdır:
+
+- Challenge özgündür, süresi dolmamıştır, bu isteğe bağlıdır ve bu realm için
+  tasarlanmıştır.
+- İşlem beklenen ağı, varlığı veya mint'i, alıcıyı, tutarı ve token program'ı
+  kullanır.
+- Tüm fee-payer veya associated-token-account talimatlarına açıkça izin
+  verilmiştir ve sunucu imzalayıcısını boşaltamazlar.
+- İşlem, gereken commitment düzeyinde başarılı olmuştur.
+- İşlem imzası daha önce tüketilmemiştir.
+- Replay kontrolü ve tüketme işlemi, tüm sunucu örneklerinde atomiktir.
+
+Oturumlar için ayrıca kanal durumunu, kabul edilen kümülatif tutarı ve
+sonuçlandırma watermark'ını paylaşılan bir depoda saklayın. Sunucu kullanılamaz
+hale gelirse istemcilerin kullanılmayan fonları nasıl geri alacağını belgelendirin.
+
+## İlgili kaynaklar
+
+- [MPP spesifikasyonları](https://paymentauth.org/)
+- [MPP protokol dokümantasyonu](https://mpp.dev/protocol)
+- [Solana Pay Kit](https://github.com/solana-foundation/pay-kit)
+- [Agentic ödemelere genel bakış](/developers/docs/payments/agentic-payments)
+- [Üretime hazırlık](/developers/docs/tools/security#verify-addresses)

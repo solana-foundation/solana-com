@@ -1,0 +1,160 @@
+---
+title: Fermer la Subscription Authority
+sidebarTitle: "Fermer la Subscription Authority"
+description: Guide pour fermer le compte Subscription Authority d'un utilisateur.
+---
+
+Une Subscription Authority est la PDA que le programme utilise comme délégué SPL Token
+pour le token account d'un utilisateur. Fermez-la lorsque l'utilisateur n'a plus de
+délégations fixes, de délégations récurrentes ni de délégations d'abonnement actives pour ce
+mint.
+
+La fermeture restitue le rent du compte à celui qui l'a financé (l'utilisateur ou tout
+autre payeur). Fermez d'abord toutes les délégations actives.
+
+La fermeture n'efface **pas** l'approbation du délégué SPL Token. Une fois la PDA supprimée,
+l'approbation est inopérante, mais elle reste sur le token account jusqu'à sa révocation — voir
+[Révoquer l'approbation du délégué](#revoke-the-delegate-approval).
+
+Pour exécuter ces extraits sur un réseau local, commencez par
+[configurer un environnement local](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
+
+## Fermer l'autorité
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import {
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    await client.subscriptions.instructions
+      .closeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        // Include this only when a sponsor funded the Subscription Authority.
+        receiver: sponsorSigner.address,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use solana_instruction::AccountMeta;
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let rent_receiver: Address = address!("ACCOUNT_THAT_FUNDED_RENT_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let close_ix = CloseSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .subscription_authority(subscription_authority)
+        // Include this only when a sponsor funded the Subscription Authority.
+        .add_remaining_account(AccountMeta::new(rent_receiver, false))
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Révoquer l'approbation du délégué
+
+`RevokeSubscriptionAuthority` efface l'approbation du délégué du token account de
+l'utilisateur en appelant `Revoke` du token program, signé par l'utilisateur. Si
+la Subscription Authority est encore ouverte, elle la ferme également et restitue son rent
+(passez `receiver` lorsqu'un sponsor l'a financée). Cela détermine l'ordre :
+
+- Pour tout désactiver, envoyez d'abord `CloseSubscriptionAuthority`, puis
+  `RevokeSubscriptionAuthority`, dans des transactions distinctes ou dans une seule
+  transaction, dans cet ordre.
+- Envoyer `RevokeSubscriptionAuthority` seul ferme également la Subscription
+  Authority. Ne le faites que si l'utilisateur n'a aucune délégation ni aucun abonnement actif
+  sur le mint, car ils cessent de fonctionner une fois celle-ci supprimée.
+- N'envoyez jamais `CloseSubscriptionAuthority` après `RevokeSubscriptionAuthority`.
+  Le compte est déjà fermé, donc la fermeture échoue avec une erreur de propriétaire
+  de compte invalide.
+
+Passez le token program qui possède le mint : `TOKEN_PROGRAM_ADDRESS` pour les mints
+SPL Token, ou `TOKEN_2022_PROGRAM_ADDRESS` (depuis `@solana-program/token-2022`) pour les
+mints Token-2022.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+    await client.subscriptions.instructions
+      .revokeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let revoke_ix = RevokeSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .user_ata(user_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .subscription_authority(subscription_authority)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Remarques
+
+- L'utilisateur signe la transaction de fermeture.
+- Si un sponsor a financé la Subscription Authority, passez le compte de ce sponsor en tant que
+  `receiver` afin que le rent soit restitué au payeur enregistré.
+- Fermez les PDA de délégation fixe, récurrente et d'abonnement avant de fermer la
+  Subscription Authority.
+- Si l'utilisateur crée ultérieurement une nouvelle délégation, initialisez une nouvelle Subscription
+  Authority pour le même mint.
+- La fermeture n'efface pas l'approbation du délégué de token. Envoyez
+  `RevokeSubscriptionAuthority` après la fermeture pour la supprimer du
+  token account de l'utilisateur.

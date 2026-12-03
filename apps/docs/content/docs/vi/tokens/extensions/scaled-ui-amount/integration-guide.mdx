@@ -1,0 +1,763 @@
+---
+title: Hướng dẫn tích hợp Scaled UI Amount
+sidebarTitle: "Hướng dẫn tích hợp Scaled UI Amount"
+description:
+  Tìm hiểu cách tích hợp token sử dụng extension Scaled UI Amount vào ứng dụng của bạn.
+---
+
+## Bối cảnh
+
+Extension Scaled UI Amount cho phép bên phát hành token chỉ định một hệ số nhân để dùng khi tính UI amount của số dư token của người dùng. Điều này giúp bên phát hành tạo ra các token rebasing và hỗ trợ các trường hợp như chia tách cổ phiếu (stock split). Giống như extension interest bearing token, extension này chỉ cung cấp UI amount mang tính hiển thị thuần túy, nghĩa là các đội ngũ cần làm thêm một số việc để mang lại trải nghiệm tốt. Các phép tính nền tảng và việc chuyển token đều diễn ra bằng số lượng thô trong chương trình.
+
+### Tài nguyên:
+
+- [Tài liệu dành cho nhà phát triển](https://www.solana-program.com/docs/token-2022/extensions#scaled-ui-amount)
+- [Mã Rust của extension](https://github.com/solana-program/token-2022/tree/program%40v11.1.0/program/src/extension/scaled_ui_amount)
+- [Mã Rust chuyển đổi Amount sang UI Amount](https://github.com/solana-program/token-2022/blob/program%40v11.1.0/program/src/processor.rs#L1547-L1571)
+
+## TL;DR
+
+- Người dùng cuối nên tương tác với UIAmount (số lượng thô \* hệ số nhân) cho giá token, số dư token và số lượng token bất cứ khi nào có thể
+- Các dApp và nhà cung cấp dịch vụ nên dùng số lượng thô và giá chưa scale cho mọi phép tính, và chỉ chuyển đổi cho người dùng ở lớp ngoài cùng
+- Cần cung cấp dữ liệu giá lịch sử cho cả số lượng đã scale và chưa scale để việc tích hợp dễ dàng hơn
+- Các giá trị hệ số nhân trong lịch sử cần có thể truy cập được để có dữ liệu lịch sử chính xác
+
+## Định nghĩa thuật ngữ
+
+- Multiplier (hệ số nhân): hệ số nhân tĩnh, có thể cập nhật, được dùng cho các phép tính UI Amount
+- UIAmount: hệ số nhân \* số lượng thô (còn gọi là: số lượng đã scale)
+- Raw Amount (số lượng thô): số lượng gốc (còn gọi là: số lượng chưa scale)
+
+## Số dư hiện tại
+
+### Số lượng hiện tại để hiển thị
+
+- Bất cứ khi nào hiển thị số lượng của các token sử dụng extension scaled UI amount cho người dùng cuối, bạn nên dùng một trong hai cách sau:
+  - UIAmount/UIAmountString (**_ưu tiên_**)
+  - Tự tính thủ công: số lượng thô \* hệ số nhân
+  - Chúng tôi khuyến nghị cắt bớt (truncate) giá trị này dựa trên số chữ số thập phân của token.
+    - Ví dụ: nếu yUSD có 6 chữ số thập phân và người dùng có UIAmount là 1.123456789 thì bạn nên hiển thị “1.123456”
+
+### Lấy dữ liệu này ở đâu:
+
+- Với số dư trực tiếp của người dùng, bạn có thể lấy thông tin cập nhật về các số lượng nêu trên bằng cách gọi getTokenAccountBalance hoặc getAccountInfo
+- Nếu cần biết UI Amount của một số lượng tùy ý, bạn có thể tính bằng cách gọi hàm [`amountToUiAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L287-L333) hoặc mô phỏng một giao dịch bằng amountToUiAmount. Cùng hàm này được export bởi `@solana-program/token-2022` (nhận một Kit RPC) và bởi `@solana/spl-token` (nhận một `Connection` web3.js cũ).
+  - Lưu ý: amountToUiAmount yêu cầu mô phỏng giao dịch, nghĩa là cũng cần một người trả phí hợp lệ có số dư. Vì vậy, không nên dùng cách này làm cách mặc định để lấy số dư.
+
+#### Các lệnh gọi RPC
+
+Các ví dụ trên trang này truy vấn một token account trên devnet (`2uuv…`) và mint của nó (`BZCd…`). Kết quả mẫu được ghi lại tại thời điểm viết trang này, nên số lượng, hệ số nhân và slot bạn nhận được sẽ khác.
+
+- `getTokenAccountBalance`
+  - Trả về số dư token account và thông tin mint
+
+<CodeGroup>
+
+```txt curl-getTokenAccountBalance.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getTokenAccountBalance", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381130751
+    },
+    "value": {
+      "amount": "10000000",
+      "decimals": 6,
+      "uiAmount": 20.0,
+      "uiAmountString": "20"
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+let tokenAddress = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+
+let tokenBalance = await rpc.getTokenAccountBalance(tokenAddress).send();
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711 },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+</CodeGroup>
+
+- `getAccountInfo`
+  - Trả về thông tin tài khoản và thông tin mint
+
+<CodeGroup>
+
+```console curl-getAccountInfo.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk", {"encoding": "jsonParsed"}]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381131001
+    },
+    "value": {
+      "data": {
+        "parsed": {
+          "info": {
+            "extensions": [
+              {
+                "extension": "immutableOwner"
+              },
+              {
+                "extension": "pausableAccount"
+              }
+            ],
+            "isNative": false,
+            "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+            "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+            "state": "initialized",
+            "tokenAmount": {
+              "amount": "10000000",
+              "decimals": 6,
+              "uiAmount": 20.0,
+              "uiAmountString": "20"
+            }
+          },
+          "type": "account"
+        },
+        "program": "spl-token-2022",
+        "space": 174
+      },
+      "executable": false,
+      "lamports": 2101920,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "rentEpoch": 18446744073709551615,
+      "space": 174
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log("Account Info:", JSON.stringify(accountInfo, null, 2));
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": 511356960
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": 174
+    },
+    "executable": false,
+    "lamports": 2101920,
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": 18446744073709552000,
+    "space": 174
+  }
+} */
+```
+
+</CodeGroup>
+
+### Cập nhật số lượng hiện tại
+
+Vì bên phát hành có thể cập nhật hệ số nhân bất cứ lúc nào, bạn có thể cân nhắc thỉnh thoảng thực hiện polling để giữ số dư tài khoản luôn được cập nhật. Bên phát hành khó có khả năng cập nhật hệ số nhân này nhiều hơn một lần mỗi ngày. Nếu hệ số nhân được đặt cho một ngày trong tương lai, bạn có thể tự động polling vào thời điểm cập nhật đó
+
+## Số lượng token trong giao dịch (chuyển / swap, v.v.)
+
+- Người dùng nên nhập số lượng được hiểu là “UIAmount” đã scale. Ứng dụng xử lý cần chuyển đổi sang số lượng token thô cho giao dịch.
+  - Nếu có vấn đề làm tròn, hãy làm tròn xuống và ưu tiên để lại một lượng dust rất nhỏ thay vì mạo hiểm khiến giao dịch thất bại
+  - Để thực hiện chuyển đổi này, bạn có thể dùng hàm [`uiAmountToAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L415-L460) (được export bởi `@solana-program/token-2022` cho Kit và bởi `@solana/spl-token`) hoặc mô phỏng một giao dịch bằng amountToUiAmount. Trên web3.js v3, bạn cũng có thể đọc hệ số nhân từ mint đã giải mã, chọn hệ số đang có hiệu lực dựa trên timestamp của sysvar Clock của cluster, rồi chuyển đổi cục bộ bằng `uiAmountToAmountForScaledUiAmountMintWithoutSimulation`, như bên dưới.
+
+<Note>
+  Mã trên trang này import các helper sysvar Clock từ `@solana/sysvars`, mà `@solana/kit` không re-export. Hãy cài đặt trực tiếp: `npm i @solana/sysvars`.
+</Note>
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana-program/token-2022";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  rpc,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import {
+  getMintDecoder,
+  uiAmountToAmountForScaledUiAmountMintWithoutSimulation
+} from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+if (!scaledUiAmountConfig) {
+  throw new Error("ScaledUiAmountConfig not found");
+}
+
+const multiplier =
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig.multiplier;
+
+const rawAmount = uiAmountToAmountForScaledUiAmountMintWithoutSimulation(
+  uiAmount,
+  mintAccount.decimals,
+  multiplier
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana/spl-token";
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  connection as unknown as Connection,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+</CodeGroup>
+
+- Ứng dụng nên dùng tổng số lượng thô khi người dùng yêu cầu thực hiện một hành động với “tối đa” hoặc “tất cả” số dư của họ. Điều này đảm bảo không còn dust sót lại.
+  - Tùy chọn: Bạn có thể cân nhắc tự động đóng tài khoản khi dùng “tối đa” để hoàn lại khoản tiền đặt cọc lưu trữ cho người dùng
+
+<Security title="Keep program logic on raw amounts">
+
+Các chương trình onchain nên tính số dư, phần chia (share) và giá từ `amount` thô. Hệ số nhân thay đổi khi bên phát hành cập nhật nó, vì vậy giá trị được tính từ UI amount có thể bị sai vào lúc giao dịch được ghi nhận. Chỉ chuyển sang UI amount để hiển thị, và làm tròn xuống khi chuyển đổi dữ liệu người dùng nhập sang số lượng thô.
+
+</Security>
+
+## Giá token
+
+- Giá token luôn nên được hiển thị dưới dạng giá đã scale bất cứ khi nào có thể.
+- Nếu bạn là nhà cung cấp dịch vụ price feed, chẳng hạn như oracle, bạn nên cung cấp cả giá đã scale và chưa scale.
+  - Bất cứ khi nào có thể, hãy cung cấp SDK/API che giấu sự phức tạp của extension scaled UI amount.
+
+## Hệ số nhân hiện tại
+
+- Hệ số nhân hiện tại có thể được đọc từ token mint bất cứ lúc nào bằng cách gọi `getAccountInfo`. Ngoài ra, nếu có hệ số nhân tương lai được đặt, thông tin này cũng có sẵn từ token mint. Chúng tôi khuyến nghị không hiển thị hệ số nhân này vì nó có thể gây nhầm lẫn cho UX.
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchSysvarClock } from "@solana/sysvars";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+const { unixTimestamp } = await fetchSysvarClock(rpc);
+
+const mintData = accountInfo.value?.data as Readonly<{
+  parsed: {
+    info?: {
+      extensions: {
+        extension: string;
+        state: object;
+      }[];
+    };
+    type: string;
+  };
+  program: string;
+  space: bigint;
+}>;
+
+const scaledUiAmountConfig = mintData.parsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000n
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import { getMintDecoder } from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+
+const currentMultiplier =
+  scaledUiAmountConfig &&
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig?.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  __kind: 'ScaledUiAmountConfig',
+  authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+  multiplier: 2,
+  newMultiplierEffectiveTimestamp: 1743000000n,
+  newMultiplier: 2
+}
+Current Multiplier: 2
+*/
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  type AccountInfo,
+  Connection,
+  type ParsedAccountData,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const accountInfo = await connection.getParsedAccountInfo(mint);
+const clockAccountInfo =
+  await connection.getParsedAccountInfo(SYSVAR_CLOCK_PUBKEY);
+const { unixTimestamp } = (clockAccountInfo.value?.data as ParsedAccountData)
+  .parsed.info as { unixTimestamp: number };
+const mintData = accountInfo?.value as AccountInfo<ParsedAccountData>;
+const mintDataParsed = mintData?.data.parsed as Readonly<{
+  info?: {
+    extensions: {
+      extension: string;
+      state: object;
+    }[];
+  };
+  type: string;
+}>;
+
+const scaledUiAmountConfig = mintDataParsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+</CodeGroup>
+
+## Dữ liệu lịch sử
+
+### Dữ liệu lịch sử cho price feed
+
+- Các dịch vụ cung cấp dữ liệu lịch sử nên lưu trữ và **hiển thị cả giá đã scale và chưa scale cho extension scaled UI amount**.
+- Chúng tôi dự đoán số lượng đã scale sẽ được dùng thường xuyên nhất vì điều này phù hợp với cách thế giới tài chính truyền thống xử lý các biểu đồ liên quan đến token có chia tách cổ phiếu.
+- Các bản cập nhật hệ số nhân có thể chứa timestamp trong quá khứ. Chúng tôi khuyến nghị dùng timestamp của block cho dữ liệu lịch sử.
+- Lưu ý rằng hệ số nhân đang có hiệu lực có thể là "multiplier" hoặc "newMultiplier", tùy thuộc vào timestamp hiện tại và thời điểm hệ số nhân mới được đặt có hiệu lực.
+
+### Dữ liệu lịch sử cho số lượng
+
+- Nếu bạn muốn hiển thị số dư đã được chuyển trong quá khứ, bạn cần truy cập hệ số nhân tại slot đó. Bạn cũng có thể lưu UiAmount cho các giao dịch chuyển khi xử lý giao dịch để tránh phải tính toán lại trong tương lai.
+
+## Khả năng tương thích ngược
+
+- Theo mặc định, các ví và ứng dụng không hiểu extension scaled UI amount sẽ hiển thị đúng tổng giá của một hoạt động bằng cách nhân giá chưa scale \* số lượng thô.
+- Tuy nhiên, chúng sẽ hiển thị giá chưa scale, gây ra một số nhầm lẫn cho người dùng.
+- Chúng tôi hy vọng điều này khuyến khích các đội ngũ cập nhật dApp của mình để tương thích với các token sử dụng extension scaled UI amount, và sẵn sàng hỗ trợ trong quá trình này.
+
+## Ưu tiên tích hợp đề xuất theo từng nền tảng
+
+### **Yêu cầu chung**
+
+| Yêu cầu                         | Mô tả                                                                                                                                                                              | Mức ưu tiên |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Hỗ trợ hành động của người dùng bằng UiAmount | Mọi hành động của người dùng nên được nhập bằng UiAmount khi UiAmount được bật trong toàn bộ ứng dụng. Nếu UiAmount không hiển thị trong ứng dụng, họ nên dùng số lượng thô cho đến khi ứng dụng được cập nhật. | **P0**   |
+
+---
+
+### **Ví**
+
+| Yêu cầu                                    | Mô tả                                                                                                        | Mức ưu tiên |
+| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :------- |
+| Hiển thị số dư đã scale                         | Hiển thị số lượng đã scale (uiAmount) làm số dư chính.                                                          | **P0**   |
+| Hỗ trợ chuyển token                    | Người dùng cuối nên nhập số lượng chuyển bằng số dư đã scale của họ (số lượng thô \* hệ số nhân).                     | **P0**   |
+| Hiển thị giá giao ngay                             | Hiển thị giá giao ngay đã scale cho người dùng                                                                            | **P0**   |
+| Metadata lịch sử giao dịch                   | Hiển thị số lượng đã scale (UIAmount) cho mỗi giao dịch chuyển bất cứ khi nào có thể.                                             | **P1**   |
+| Hiển thị cập nhật hệ số nhân trong lịch sử giao dịch | Khi có cập nhật hệ số nhân, hãy hiển thị nó như một sự kiện trong lịch sử giao dịch của người dùng, kèm theo số lượng tăng thêm | **P2**   |
+| Hiển thị biểu đồ lịch sử giá                    | Phản ánh giá đã scale trong biểu đồ giá                                                                       | **P1**   |
+| Onboarding/Tooltip                            | Cung cấp tooltip hoặc onboarding để hướng dẫn người dùng về các token sử dụng extension scaled ui amount                 | **P2**   |
+
+---
+
+### **Explorer**
+
+| Yêu cầu                                               | Mô tả                                                                          | Mức ưu tiên |
+| :-------------------------------------------------------- | :----------------------------------------------------------------------------------- | :------- |
+| Cải thiện trang chi tiết token                           | Hiển thị metadata như tổng vốn hóa thị trường đã scale và hệ số nhân hiện tại              | **P0**   |
+| Hiển thị số dư đã scale cho các số dư                       | Hiển thị số dư đã scale (UiAmount) cho các số dư hiện tại.                             | **P0**   |
+| Hiển thị số dư đã scale cho các giao dịch                   | Hiển thị số dư đã scale (UiAmount) cho số lượng chuyển trong các giao dịch lịch sử. | **P0**   |
+| Hiển thị giá đã scale cho các giao dịch                     | Hiển thị giá đã scale cho các giao dịch trước đó                                      | **P1**   |
+| Phân tích và hiển thị đúng các giao dịch cập nhật hệ số nhân | Hiển thị đúng chi tiết về việc cập nhật hệ số nhân                                    | **P2**   |
+
+---
+
+### **Đơn vị tổng hợp dữ liệu thị trường (Ví dụ: CoinGecko, Birdeye)**
+
+| Yêu cầu                         | Mô tả                                                                                                                                                                                                                                                                    | Mức ưu tiên |
+| :---------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Cập nhật API cho dữ liệu đã scale         | Mở rộng chức năng API để bao gồm các thay đổi hệ số nhân theo thời gian cũng như price feed đã scale.                                                                                                                                                                             | **P0**   |
+| Tổng cung có điều chỉnh scale | Khi hiển thị tổng cung và tổng vốn hóa thị trường, hãy tính đến các số dư đã scale                                                                                                                                                                                       | **P0**   |
+| Theo dõi giá lịch sử           | Cung cấp biểu đồ lịch sử giá sử dụng giá đã scale theo thời gian.                                                                                                                                                                                                         | **P1**   |
+| Theo dõi hệ số nhân lịch sử      | Cung cấp các mốc lịch sử về cập nhật hệ số nhân cho các token Scaled UI Amount. Lưu ý rằng các bản cập nhật hệ số nhân có thể chứa timestamp trong quá khứ. Chúng tôi khuyến nghị dùng timestamp của block thay vì timestamp được ghi trong bản cập nhật hệ số nhân cho dữ liệu lịch sử. | **P2**   |
+| Nội dung giáo dục hoặc giải thích | Bao gồm các mô tả ngắn hoặc tooltip giải thích cách các token đã scale hoạt động.                                                                                                                                                                                                      | **P2**   |
+
+---
+
+### **Nhà cung cấp price feed**
+
+| Yêu cầu                     | Mô tả                                                                                                                                                                                                                                     | Mức ưu tiên |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Price feed đã scale và chưa scale | Cung cấp price feed cho cả giá đã scale và chưa scale.                                                                                                                                                                                      | **P0**   |
+| Dữ liệu hệ số nhân lịch sử      | Cung cấp các API với các thay đổi hệ số nhân trong lịch sử. Lưu ý rằng các bản cập nhật hệ số nhân có thể chứa timestamp trong quá khứ. Chúng tôi khuyến nghị dùng timestamp của block thay vì timestamp được ghi trong bản cập nhật hệ số nhân cho dữ liệu lịch sử. | **P0**   |
+| Dữ liệu giá lịch sử           | Cung cấp các API với giá lịch sử dựa trên cả số lượng đã scale và chưa scale.                                                                                                                                                                  | **P0**   |
+
+---
+
+### **DEX**
+
+| Yêu cầu                    | Mô tả                                                                                            | Mức ưu tiên |
+| :----------------------------- | :----------------------------------------------------------------------------------------------------- | :------- |
+| Hiển thị số dư token đã rebase | Hiển thị số dư đã scale cho giao dịch hoặc cung cấp thanh khoản trên UI. (backend vẫn có thể dùng số lượng thô) | **P0**   |
+| Hỗ trợ các hành động với token      | Người dùng cuối nên nhập số lượng hành động bằng số dư UiAmount của họ (hệ số nhân \* số lượng thô).         | **P0**   |
+| Điều chỉnh price feed          | Ở bất cứ đâu price feed được dùng để hiển thị giá hiện tại, hãy cung cấp giá đã scale cho người dùng cuối.         | **P1**   |
+| Hiển thị biểu đồ lịch sử giá    | Phản ánh giá đã scale trong biểu đồ giá                                                           | **P1**   |
+
+---
+
+### **CEX**
+
+| Yêu cầu                               | Mô tả                                                                                                                               | Mức ưu tiên |
+| :---------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Theo dõi cập nhật hệ số nhân                  | Theo dõi các cập nhật hệ số nhân cho các token sử dụng extension scaled ui amount.                                                              | **P0**   |
+| Hiển thị số dư token đã rebase            | Hiển thị số dư đã scale cho giao dịch hoặc cung cấp thanh khoản trên UI. (backend vẫn có thể dùng số lượng thô)                                    | **P0**   |
+| Hỗ trợ các hành động với token                 | Người dùng cuối nên nhập số lượng hành động bằng số dư UiAmount của họ (hệ số nhân \* số lượng thô).                                            | **P0**   |
+| Các hành động trong lịch sử không được scale lại | Các hành động trong lịch sử như giao dịch mua bán nên được hiển thị bằng số lượng và giá đã scale chính xác tại thời điểm thực hiện hành động.                       | **P1**   |
+| Theo dõi nội bộ số dư thô             | Theo dõi số dư thô cho các giao dịch onchain thay vì số dư đã scale. Cách này sẽ chính xác hơn và dễ quản lý hơn về lâu dài. | **P1**   |
+| Điều chỉnh price feed                     | Ở bất cứ đâu price feed được dùng để hiển thị giá hiện tại, hãy cung cấp giá đã scale cho người dùng cuối.                                            | **P1**   |
+| Hiển thị biểu đồ lịch sử giá               | Phản ánh giá đã scale trong biểu đồ giá. Bao gồm việc scale lại giá lịch sử theo hệ số nhân hiện tại.                        | **P1**   |
+| Scale giá vốn                          | Giá vốn trên mỗi cổ phần nên được scale theo hệ số nhân hiện tại.                                                                                | **P1**   |

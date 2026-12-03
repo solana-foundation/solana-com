@@ -1,0 +1,243 @@
+---
+title: Pay.sh
+description:
+  Chấp nhận thanh toán theo mức sử dụng và thanh toán đăng ký cho API bằng cổng dòng lệnh Pay.sh.
+type: guide
+related:
+  - /developers/docs/payments/accept-payments
+  - /developers/docs/payments/subscriptions/overview
+anchorAliases:
+  1-install-pay: install-pay
+  2-start-an-x402-sandbox-api: let-an-agent-pay-x402
+  3-launch-the-agent-with-pay: let-an-agent-pay-x402
+  4-make-one-x402-request: let-an-agent-pay-x402
+---
+
+[Pay.sh](https://pay.sh/) là lớp thanh toán dòng lệnh dành cho các API HTTP. Cổng Pay trả về yêu cầu xác thực HTTP `402 Payment Required`, xác minh bằng chứng thanh toán của máy khách, rồi phục vụ hoặc proxy endpoint được yêu cầu. Cổng hỗ trợ các endpoint trả tiền theo mức sử dụng và các gói đăng ký định kỳ.
+
+<Info>
+  Hãy bắt đầu với `--sandbox`. Chế độ này dùng một tài khoản cục bộ tạm thời đã được nạp tiền, nên các ví dụ không tiêu tốn tiền thật và không cần thiết lập ví mainnet.
+</Info>
+
+## Cài đặt Pay
+
+Trên macOS, hãy cài đặt tệp nhị phân dựng sẵn bằng Homebrew:
+
+```shell
+brew install pay
+pay --version
+```
+
+Trên Linux và Windows, hãy tải kho lưu trữ dành cho nền tảng của bạn từ [bản phát hành `pay` mới nhất](https://github.com/solana-foundation/pay/releases/latest), giải nén, rồi đặt tệp nhị phân `pay` vào `PATH`:
+
+```shell
+pay --version
+```
+
+Các lệnh trên trang này cần `pay` 0.29.0 trở lên. Gói npm (`npm install --global @solana/pay`) cũng cài một tệp nhị phân `pay`, nhưng tính đến tháng 10/2026 gói này tải `pay` 0.26.0, phiên bản không có `pay gate demo` hay `pay gate scaffold`. Gói vẫn dùng được làm máy khách thông qua `npx`, ví dụ với gateway bạn chạy trong [Bảo vệ API bằng cổng thanh toán](#gate-an-api):
+
+```shell
+npx @solana/pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+Xem [hướng dẫn cài đặt Pay](https://pay.sh/docs/get-started/install) để biết chi tiết theo nền tảng, cách cập nhật và cách cài đặt từ mã nguồn.
+
+## Dùng thử gateway demo
+
+Khởi chạy gateway demo tích hợp sẵn ở chế độ sandbox:
+
+```shell
+pay --sandbox gate demo --bind 127.0.0.1:1402
+```
+
+Lệnh này in ra các endpoint cục bộ mà bạn có thể gọi từ một terminal khác. Hãy dùng `pay curl` làm máy khách để nó xử lý yêu cầu xác thực `402` và thử lại cùng bằng chứng thanh toán.
+
+## Bảo vệ API bằng cổng thanh toán
+
+Một đặc tả paywall xác định định tuyến, các endpoint được phép, giá, loại tiền tệ và cài đặt của operator. Hãy tạo khung cho đặc tả bằng lệnh:
+
+```shell
+pay gate scaffold paywall.yml
+```
+
+Ví dụ sandbox tối giản này trả về một phản hồi cố định và tính phí một cent cho mỗi yêu cầu:
+
+```yaml paywall.yml
+name: usage-api
+subdomain: usage-api
+title: "Usage API"
+description: "Metered usage reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC", "USDT"]
+  network: localnet
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "api/v1/reports/usage"
+    resource: "reports"
+    description: "Usage report"
+    metering:
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.01
+```
+
+Chạy gateway:
+
+```shell
+pay --sandbox gate api paywall.yml --bind 127.0.0.1:1402
+```
+
+Sau đó so sánh yêu cầu chưa thanh toán và yêu cầu đã thanh toán từ một terminal khác:
+
+```shell
+curl -i http://127.0.0.1:1402/api/v1/reports/usage
+pay --sandbox curl http://127.0.0.1:1402/api/v1/reports/usage
+```
+
+Yêu cầu thông thường sẽ nhận được phản hồi `402`. Máy khách Pay xử lý yêu cầu xác thực và trả về phản hồi của gateway sau khi thanh toán sandbox thành công. Với API thật, hãy đổi `routing.type` thành `proxy`, cấu hình URL upstream và lưu thông tin xác thực upstream trong biến môi trường.
+
+Xem [Viết đặc tả paywall](https://pay.sh/docs/accept-payments/provider-spec) để biết schema đầy đủ và các tùy chọn định tuyến cho môi trường production.
+
+## Cho agent thanh toán (x402)
+
+Pay cũng có thể đóng vai trò máy khách cho một AI agent. Ở đây, một API sandbox chỉ dùng x402 tính phí một phần mười cent cho mỗi yêu cầu, và Claude Code thanh toán thông qua các công cụ cục bộ của Pay. API, ví của người thanh toán và việc thanh toán đều dùng sandbox Solana, nên bạn không cần tài khoản hay tiền thật. Bạn cần cài đặt Pay và Claude Code.
+
+Tạo `x402-demo.yaml`. `schemes: [x402-exact]` trong `metering` biến đây thành endpoint chỉ dùng x402:
+
+```yaml x402-demo.yaml
+name: x402-demo
+subdomain: x402-demo
+title: "x402 Demo"
+description: "Minimal x402 V2 sandbox endpoint."
+category: devtools
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: "localnet"
+  fee_payer: true
+endpoints:
+  - method: GET
+    path: "report"
+    description: "Return a sandbox report."
+    metering:
+      schemes: [x402-exact]
+      dimensions:
+        - direction: usage
+          unit: requests
+          scale: 1
+          tiers:
+            - price_usd: 0.001
+```
+
+Khởi động API và để nó tiếp tục chạy. Chế độ sandbox tự động tạo và nạp tiền cho các tài khoản operator và payer tạm thời:
+
+```shell
+pay --sandbox gate api x402-demo.yaml --bind 127.0.0.1:1402
+```
+
+Ở một terminal khác, hãy khởi động Claude Code ở chế độ sandbox:
+
+```shell
+pay --sandbox claude
+```
+
+Pay gắn các công cụ MCP cục bộ vào phiên của agent. Agent không nhận khóa riêng tư. Hãy dán lời nhắc này vào agent:
+
+```text
+Use Pay to make exactly one sandbox x402 API request to
+http://127.0.0.1:1402/report.
+
+Before paying, show me the amount and ask for approval. Then return the API
+result and payment receipt. Do not make any other paid requests.
+```
+
+Yêu cầu này đi qua một vòng thanh toán x402 V2 hoàn chỉnh:
+
+1. API trả về `402 Payment Required` cùng thử thách `PAYMENT-REQUIRED`.
+2. Pay xác thực các yêu cầu x402 và hiển thị điều khoản thanh toán.
+3. Sau khi được phê duyệt, ví sandbox ký và Pay thử lại yêu cầu với `PAYMENT-SIGNATURE`.
+4. API trả về kết quả kèm biên nhận `PAYMENT-RESPONSE`.
+
+Không có khoản tiền thật nào được chuyển. Từ chối phê duyệt sẽ dừng yêu cầu. Để tự xây dựng máy khách và resource server x402 V2, hãy tiếp tục với [x402 trên Solana](/developers/docs/payments/agentic-payments/x402). Để xem cùng quy trình này mà không cần cài đặt gì, hãy xem từng bước tại [Gọi API có tính phí](/developers/docs/payments/paywall-api/try-it). Để thanh toán x402 cho các máy chủ khác, hãy [trở thành x402 facilitator](/developers/docs/tools/x402-facilitator).
+
+## Thêm gói đăng ký
+
+Hãy dùng khối `subscription` thay cho `metering` khi quyền truy cập cần gia hạn theo chu kỳ cố định. Endpoint này tạo một gói 30 ngày, giá 9.99 USDC.
+
+Các endpoint đăng ký cũng cần `challenge_binding_secret` trong `operator`. Hãy tạo bằng `openssl rand -hex 32`, dán vào và giữ nguyên giá trị này qua các lần khởi động lại: thay đổi giá trị sẽ vô hiệu hóa mọi phiên đăng ký đang mở. Đừng commit nó vào kho mã nguồn.
+
+```yaml monthly.yml
+name: subscriptions-api
+subdomain: subscriptions-api
+title: "Subscriptions API"
+description: "Subscription-gated reports"
+category: data
+version: v1
+routing:
+  type: respond
+operator:
+  currencies:
+    usd: ["USDC"]
+  network: localnet
+  fee_payer: true
+  challenge_binding_secret: "<OUTPUT_OF_openssl_rand_hex_32>"
+endpoints:
+  - method: GET
+    path: "api/v1/pro/feed"
+    resource: "pro-feed"
+    description: "Subscriber feed"
+    subscription:
+      period: "30d"
+      price_usd: 9.99
+      currency: USDC
+```
+
+Khởi động gateway. Ở lần chạy đầu tiên, Pay sẽ nhắc bạn xuất bản gói đăng ký; chế độ sandbox lo phần nạp tiền cho tài khoản.
+
+```shell
+pay --sandbox gate api monthly.yml --bind 127.0.0.1:1402
+```
+
+Gọi endpoint hai lần từ một terminal khác:
+
+```shell
+# First call activates the subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+
+# Calls during the paid period reuse the active subscription.
+pay --sandbox curl http://127.0.0.1:1402/api/v1/pro/feed
+```
+
+Kiểm tra các gói đăng ký gắn với tài khoản Pay đang hoạt động:
+
+```shell
+pay subscriptions list
+pay subscriptions list --network mainnet
+pay subscriptions list --json
+```
+
+Xem [các ví dụ về đăng ký](https://pay.sh/docs/building-with-pay/subscriptions/examples) để biết chu kỳ theo tuần và theo năm, nhiều bậc gói, giới hạn thời hạn, định tuyến doanh thu và các lệnh hủy.
+
+## Chuẩn bị cho môi trường production
+
+Sandbox và production dùng các tài khoản và mạng khác nhau. Trước khi chấp nhận thanh toán thật:
+
+1. Đọc [hướng dẫn triển khai dành cho nhà cung cấp](https://pay.sh/docs/accept-payments).
+2. Cấu hình rõ ràng operator, người nhận, người ký và bên trả phí giao dịch trên mainnet.
+3. Dùng `routing.type: proxy` cho dịch vụ upstream thật và chỉ cho phép các endpoint bạn định mở.
+4. Không để thông tin ký và thông tin xác thực API upstream trong tệp YAML hay kho mã nguồn.
+5. Kiểm thử việc xử lý thử thách, thanh toán, thử lại và các phản hồi lỗi trước khi xuất bản endpoint.
+
+Hãy chạy `pay --help` và đầu ra `--help` của lệnh con liên quan để biết chính xác các cờ được phiên bản bạn đã cài hỗ trợ.

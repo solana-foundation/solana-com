@@ -1,0 +1,233 @@
+---
+title: Machine Payments Protocol Solanassa
+description:
+  Käytä Machine Payments Protocolin haasteita, valtuustietoja ja kuitteja kertaluonteisiin veloituksiin tai mitattuihin maksuistuntoihin Solanassa.
+"og:title": MPP Agentic Payments on Solana
+"twitter:title": MPP Agentic Payments on Solana
+---
+
+[Machine Payments Protocol (MPP)](https://mpp.dev/) soveltaa HTTP-todennuksen
+semantiikkaa maksuihin. Palvelin esittää maksamattomalle pyynnölle haasteen,
+asiakas palauttaa maksun valtuustiedon ja palvelin palauttaa kuitin hyväksyttyään
+maksun.
+
+MPP erottaa toisistaan kolme asiaa:
+
+- **Intentio** kuvaa kaupallisen vuorovaikutuksen, esimerkiksi kertaluonteisen
+  `charge`-veloituksen tai mitatun `session`-istunnon.
+- **Maksutapa** kuvaa, miten arvo siirtyy. Solana-maksutapa tukee veloituksissa
+  natiivia SOL-valuuttaa ja SPL-tokeneita.
+- HTTP-**kuljetuskerros** välittää haasteet, valtuustiedot, kuitit ja virheet.
+
+MPP julkaistaan Internet-Draft-dokumenttien joukkona. Pidä
+[voimassa olevia määrityksiä](https://paymentauth.org/) ensisijaisena lähteenä ja varaudu siihen,
+että yksityiskohdat muuttuvat luonnosten ollessa vielä työn alla.
+
+## HTTP-viestintä
+
+MPP käyttää tavallisia HTTP-todennuskenttiä protokollakohtaisten
+maksuotsikoiden sijaan:
+
+| Viesti                 | HTTP-esitys                                         |
+| ----------------------- | ----------------------------------------------------------- |
+| Maksuhaaste       | `402 Payment Required` ja `WWW-Authenticate: Payment ...` |
+| Maksun valtuustieto      | Uudelleenlähetetty pyyntö, jossa `Authorization: Payment ...`           |
+| Onnistunut kuitti      | Resurssin vastaus, jossa `Payment-Receipt: ...`               |
+| Virheelliset maksutiedot | Problem Details -sisältö, jossa käytetään `application/problem+json`-tyyppiä       |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: GET /report
+    Server-->>Client: 402 with WWW-Authenticate: Payment
+    Note over Client: Validate terms and authorize payment
+    Client->>Server: GET /report with Authorization: Payment
+    Server->>Server: Verify challenge binding and transaction
+    Server->>Solana: Broadcast signed transfer
+    Solana-->>Server: Confirmed transaction
+    Server-->>Client: 200 with the report and Payment-Receipt
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="e6a69dfe09ef">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef.svg" alt="MPP Charge Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm.svg" alt="MPP Charge Flow" />
+</div>
+
+<p className="sol-caption">MPP-veloituksen kulku</p>
+
+Haaste sisältää palvelimen luoman tunnuksen, realmin, maksutavan, intention,
+koodatun maksupyynnön ja vanhenemisajan. Valtuustieto toistaa haasteen ja lisää
+siihen maksutapakohtaisen maksutodisteen. Palvelimen on tarkistettava molemmat
+osat: pätevä siirto, joka kuuluu toiselle haasteelle, ei saa avata resurssia.
+
+## Kertaluonteiset Solana-veloitukset
+
+Solanan `charge`-intentio tukee kahta valtuustietotyyppiä:
+
+- **Pull-tila** käyttää allekirjoitettua transaktiota. Asiakas allekirjoittaa
+  siirron ja lähettää transaktion palvelimelle. Palvelin tarkistaa sen, lisää
+  tarvittaessa fee payerin allekirjoituksen, lähettää transaktion verkkoon,
+  vahvistaa sen ja palauttaa transaktion allekirjoituksen kuitissaan.
+- **Push-tila** käyttää transaktion allekirjoitusta. Asiakas lähettää transaktion
+  ensin verkkoon ja toimittaa sitten vahvistetun allekirjoituksen palvelimelle.
+  Palvelin hakee ja tarkistaa transaktion ennen resurssin palauttamista.
+
+Pull-tila mahdollistaa palvelimen sponsoroimat transaktiomaksut ja
+palvelinpuolen uudelleenyrityslogiikan. Push-tila on hyödyllinen, kun lompakko
+vaatii asiakasta lähettämään oman transaktionsa, mutta se ei voi käyttää
+palvelimen maksusponsorointia.
+
+Normatiiviset kentät ja tarkistussäännöt löytyvät
+[Solana-veloituksen määrityksestä](https://paymentauth.org/draft-solana-charge-00.html).
+
+## MPP-veloituksen lisääminen Express-rajapintaan
+
+Solana Pay Kit tarjoaa ajantasaisen TypeScript-integraation MPP:lle ja x402:lle.
+Luo projekti ja asenna kit Expressin kanssa. Asetus `"type": "module"` sallii
+palvelimen käyttää ylimmän tason `await`-lauseketta:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/pay-kit @solana/kit@^6.9.0 express
+npm install --save-dev @types/express tsx
+```
+
+Tämä pienin mahdollinen esimerkki käyttää isännöityä Surfpool-hiekkalaatikkoa ja
+paketin julkista demovastaanottajaa. Se on tarkoitettu vain paikalliseen
+kehitykseen:
+
+```ts server.ts
+import express from "express";
+import { createPayKit, usd } from "@solana/pay-kit";
+
+const pay = await createPayKit({
+  accept: ["mpp"],
+  rpcUrl: "https://402.surfnet.dev:8899"
+});
+
+const app = express();
+
+app.get("/report", pay.express(usd("0.01")), (_req, res) => {
+  res.json({ report: "Paid report" });
+});
+
+app.listen(4567, () => {
+  console.log("Paid API listening on http://127.0.0.1:4567");
+});
+```
+
+Alla oleva maksutietoinen pyyntö käyttää `pay`-komentorivityökalua. Asenna se
+macOS:ssä komennolla `brew install pay` tai lataa binääri Linuxille ja
+Windowsille [uusimmasta `pay`-julkaisusta](https://github.com/solana-foundation/pay/releases/latest). Voit ohittaa asennuksen
+korvaamalla `pay`-komennon komennolla `npx @solana/pay`. [Pay.sh](/developers/docs/payments/pay-sh)
+käsittelee asennusvaihtoehdot.
+
+Käynnistä palvelin ja vertaa maksamatonta pyyntöä maksutietoiseen pyyntöön:
+
+```bash
+npx tsx server.ts
+curl -i http://127.0.0.1:4567/report
+pay --sandbox curl http://127.0.0.1:4567/report
+```
+
+Reitinkäsittelijä suoritetaan vasta, kun väliohjelmisto on hyväksynyt maksun.
+
+<Warning>
+  **Tunnettu ongelma: hiekkalaatikon maksu epäonnistuu**
+
+  Marraskuussa 2026 maksamaton pyyntö palauttaa `402`-haasteen odotetusti,
+  mutta maksettu pyyntö päättyy virheeseen `Server returned 402 again after
+  payment`. Palvelimen lokissa näkyy `Transaction simulation failed: Blockhash not
+  found`, kun `@solana/pay-kit` suorittaa maksun isännöidyssä hiekkalaatikossa.
+  Syy ei ole tämän sivun koodissa. Seuraa korjausta osoitteessa
+  [Solana Pay Kit](https://github.com/solana-foundation/pay-kit/issues). Jos haluat suorittaa MPP-maksun paikallisesti sitä
+  ennen, käytä [Pay.sh-yhdyskäytävää](/developers/docs/payments/pay-sh#gate-an-api), joka myöntää MPP-haasteita.
+</Warning>
+
+<Warning>
+  **Korvaa kaikki hiekkalaatikon oletusarvot tuotannossa**
+
+  Määritä erikseen verkko, kauppiaan vastaanottaja, oma RPC, vakaa
+  haasteen sitomiseen käytettävä salaisuus, tuotantoallekirjoittaja ja pysyvä
+  uudelleentoiston estävä tallennus. Älä koskaan ohjaa oikeita maksuja paketin
+  demoallekirjoittajalle.
+</Warning>
+
+## Mitatut istunnot
+
+Käytä Solana MPP:n `session`-istuntoa, kun asiakas tekee paljon pieniä, toisiinsa
+liittyviä maksuja. Istunto avaa ketjussa olevan maksukanavan, jolle on asetettu
+suurin sallittu talletus, ja käyttää kumulatiivisia allekirjoitettuja vouchereita
+käytön kasvaessa. Palvelin voi tarkistaa voucherit ketjun ulkopuolella ja
+suorittaa suurimman hyväksytyn summan selvityksen myöhemmin.
+
+Tämä sopii tokeneilla mitattuun päättelyyn, tavuilla mitattuihin latauksiin,
+reaaliaikaiseen dataan ja toistuviin työkalukutsuihin. Se ei ole sama asia kuin
+erillisen ketjussa tehtävän maksun lähettäminen jokaisesta tapahtumasta.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: Request with session support
+    Server-->>Client: 402 with a capped session challenge
+    Client->>Solana: Open channel and deposit maximum
+    Solana-->>Server: Channel confirmed
+    loop Metered usage
+        Client->>Server: Request with a larger signed voucher
+        Server-->>Client: Resource and receipt
+    end
+    Server->>Solana: Settle highest accepted voucher
+    Solana-->>Client: Return unused deposit when closed
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d3a3a38bc38c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c.svg" alt="MPP Session Lifecycle" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm.svg" alt="MPP Session Lifecycle" />
+</div>
+
+<p className="sol-caption">MPP-istunnon elinkaari</p>
+
+Kutsu istuntoa **istuntomaksuksi**, **maksukanavaksi** tai **ylärajalliseksi
+toistuvaksi valtuutukseksi**. Kutsu sitä suoratoistetuksi maksuksi vain, jos
+palvelu ja maksusopimus todella mittaavat jatkuvaa käyttöä.
+
+## Tuotantoversion tarkistus
+
+Jokaisen Solana-veloituksen osalta palvelimen on tarkistettava vähintään seuraavat asiat:
+
+- Haaste on aito, voimassa, sidottu tähän pyyntöön ja tarkoitettu tälle
+  realmille.
+- Transaktio käyttää odotettua verkkoa, omaisuuserää tai mintiä, vastaanottajaa,
+  summaa ja token programia.
+- Kaikki fee payerin tai associated token accountin ohjeet on erikseen sallittu,
+  eivätkä ne voi tyhjentää palvelimen allekirjoittajaa.
+- Transaktio onnistui vaaditulla commitment-tasolla.
+- Transaktion allekirjoitusta ei ole jo käytetty.
+- Uudelleentoiston tarkistus ja käyttö kuluttamalla ovat atomisia kaikissa
+  palvelininstansseissa.
+
+Tallenna istuntojen osalta myös kanavan tila, hyväksytty kumulatiivinen summa ja
+selvityksen rajapiste jaettuun tallennustilaan. Dokumentoi, miten asiakkaat
+palauttavat käyttämättömät varat, jos palvelin ei ole saatavilla.
+
+## Aiheeseen liittyvät resurssit
+
+- [MPP-määritykset](https://paymentauth.org/)
+- [MPP-protokollan dokumentaatio](https://mpp.dev/protocol)
+- [Solana Pay Kit](https://github.com/solana-foundation/pay-kit)
+- [Agenttimaksujen yleiskatsaus](/developers/docs/payments/agentic-payments)
+- [Tuotantovalmius](/developers/docs/tools/security#verify-addresses)

@@ -1,0 +1,331 @@
+---
+title: Tilien hallinta
+description:
+  Anchor-tilien haku ja deserialisointi automaattisella discriminator-käsittelyllä
+---
+
+## Anchor-tilien discriminatorien ymmärtäminen
+
+Anchor-ohjelmat lisäävät kaikkien tilien datan alkuun 8 tavun discriminatorin. Tämä
+discriminator on tilin tyypin nimen tiiviste, ja sen avulla varmistetaan, että
+tilin data vastaa odotettua tyyppiä.
+
+```
+┌─────────────────────────────────────────────────┐
+│ Account Data Layout                             │
+├────────────────┬────────────────────────────────┤
+│ Discriminator  │ Account Fields                 │
+│ (8 bytes)      │ (variable size)                │
+└────────────────┴────────────────────────────────┘
+```
+
+`anchor-litesvm`-tilityökalut käsittelevät tämän discriminatorin automaattisesti.
+
+<Warning>
+  Nämä esimerkit vaativat ohjelmasi SBPF v0 -version. `anchor-litesvm` 0.4
+  käyttää LiteSVM 0.11:tä, joka ei pysty lataamaan SBPF v3 -ohjelmia, joten
+  `build_with_program` päätyy paniikkiin virheellä
+  `Failed to add program: Instruction(InvalidAccountData)`. Anchor 1.2:ssa ja
+  uudemmissa käännä komennolla `anchor build --arch v0` ja suorita
+  `anchor test --skip-build`. Anchor 1.1.x:n sekä testin ja IDL:n sijoittamisen
+  osalta katso [Pikaopas](/developers/docs/tools/litesvm/additional-crates/testing-with-anchor-litesvm#installation).
+</Warning>
+
+Tilityypit tulevat makrosta `declare_program!(your_program)`, joka generoi ne
+ohjelmasi IDL-tiedostosta: tilirakenteet sijaitsevat polussa `your_program::accounts`
+ja muut tyypit, kuten enumit, polussa `your_program::types`. Älä määrittele
+`#[account]`-rakenteita itse testitiedostossa: makro odottaa, että crate-juuressa
+on ohjelman tunniste `ID`, jota testi-cratessa ei ole.
+
+## Anchor-tilien haku
+
+### Tilin perushaku
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Pubkey, Signer};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_fetch_account() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let user = ctx.create_funded_account(10_000_000_000).unwrap();
+
+    // ... initialize the account ...
+
+    let (user_pda, _) = Pubkey::find_program_address(
+        &[b"user", user.pubkey().as_ref()],
+        &your_program::ID,
+    );
+
+    // Fetch and deserialize the account
+    let account: UserAccount = ctx.get_account(&user_pda).unwrap();
+
+    assert_eq!(account.name, "Alice");
+    assert_eq!(account.authority, user.pubkey());
+}
+```
+
+<Info>
+  `get_account<T>()` validoi 8 tavun discriminatorin automaattisesti varmistaakseen, että tilin data vastaa odotettua tyyppiä.
+</Info>
+
+### Tarkistamaton deserialisointi
+
+PDA-tileille tai mukautetuille tilirakenteille, joilla discriminatorin validointi
+voi epäonnistua, käytä `get_account_unchecked`-funktiota:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::AnchorLiteSVM;
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_fetch_unchecked() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    // Fetch without discriminator validation
+    let account: UserAccount = ctx.get_account_unchecked(&some_pda).unwrap();
+}
+```
+
+<Warning>
+  Käytä `get_account_unchecked`-funktiota varoen. Ilman discriminatorin validointia
+  saatat deserialisoida virheellistä dataa. Käytä tätä vain, kun olet varma
+  tilin tyypistä.
+</Warning>
+
+## Tilimoduulin käyttö suoraan
+
+Voit myös käyttää tilin deserialisointifunktioita suoraan:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{get_anchor_account, get_anchor_account_unchecked, LiteSVM};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_direct_account_fetch() {
+    let mut svm = LiteSVM::new();
+    // ... setup ...
+
+    // Fetch with discriminator check
+    let account: UserAccount = get_anchor_account(&svm, &account_pubkey).unwrap();
+
+    // Fetch without discriminator check
+    let account: UserAccount = get_anchor_account_unchecked(&svm, &account_pubkey).unwrap();
+}
+```
+
+## Tilivirheet
+
+`AccountError`-enum antaa yksityiskohtaista virhetietoa:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AccountError, AnchorLiteSVM};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_handle_errors() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let result = ctx.get_account::<UserAccount>(&nonexistent_pubkey);
+
+    match result {
+        Ok(account) => println!("Found account: {}", account.name),
+        Err(AccountError::AccountNotFound(pubkey)) => {
+            println!("Account not found: {}", pubkey);
+        }
+        Err(AccountError::DiscriminatorMismatch) => {
+            println!("Wrong account type!");
+        }
+        Err(AccountError::DeserializationError(msg)) => {
+            println!("Failed to deserialize: {}", msg);
+        }
+    }
+}
+```
+
+| Virhe                          | Kuvaus                                       |
+| ------------------------------ | ------------------------------------------------- |
+| `AccountNotFound(Pubkey)`      | Annetussa osoitteessa ei ole tiliä            |
+| `DiscriminatorMismatch`        | Tilin discriminator ei vastaa odotettua tyyppiä |
+| `DeserializationError(String)` | Tilin datan deserialisointi epäonnistui                |
+
+## Työskentely useiden tilityyppien kanssa
+
+### Eri tilityyppien haku
+
+Tässä `your_program` määrittelee `Config`-, `UserProfile`- ja `Order`-tilit sekä
+`OrderStatus`-enumin (`Pending`, `Completed`, `Cancelled`), jota `Order` tallentaa:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::AnchorLiteSVM;
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::{Config, Order, UserProfile};
+use your_program::types::OrderStatus;
+
+#[test]
+fn test_multiple_account_types() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    // Each account type is deserialized correctly
+    let config: Config = ctx.get_account(&config_pda).unwrap();
+    let profile: UserProfile = ctx.get_account(&profile_pda).unwrap();
+    let order: Order = ctx.get_account(&order_pda).unwrap();
+
+    assert_eq!(config.fee_bps, 100);
+    assert_eq!(profile.username, "alice");
+    assert!(matches!(order.status, OrderStatus::Pending));
+}
+```
+
+### Tilin olemassaolon tarkistus ennen hakua
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Pubkey};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::accounts::UserAccount;
+
+#[test]
+fn test_check_before_fetch() {
+    let ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let user_pda = Pubkey::new_unique();
+
+    // Check existence first
+    if ctx.account_exists(&user_pda) {
+        let account: UserAccount = ctx.get_account(&user_pda).unwrap();
+        println!("Found: {}", account.name);
+    } else {
+        println!("Account not initialized yet");
+    }
+}
+```
+
+## Täydellinen esimerkki
+
+Tässä kattava esimerkki tilienhallinnasta laskuriohjelman avulla. Ohjelman
+`initialize` luo `Counter`-PDA:n (`count`, `authority`, `bump`) ja sen
+`increment` lisää `count`-arvoon yhden:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Pubkey, Signer, TestHelpers};
+
+anchor_lang::declare_program!(counter);
+
+#[test]
+fn test_counter_workflow() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        counter::ID,
+        include_bytes!("../../../target/deploy/counter.so"),
+    );
+
+    let authority = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    // Derive the counter PDA
+    let (counter_pda, bump) = Pubkey::find_program_address(
+        &[b"counter", authority.pubkey().as_ref()],
+        &counter::ID,
+    );
+
+    // Verify counter doesn't exist yet
+    assert!(!ctx.account_exists(&counter_pda));
+
+    // Initialize using generated client types
+    let init_ix = ctx.program()
+        .accounts(counter::client::accounts::Initialize {
+            authority: authority.pubkey(),
+            counter: counter_pda,
+            system_program: anchor_lang::system_program::ID,
+        })
+        .args(counter::client::args::Initialize {})
+        .instruction()
+        .unwrap();
+
+    ctx.execute_instruction(init_ix, &[&authority])
+        .unwrap()
+        .assert_success();
+
+    // Verify counter exists and has correct initial state
+    assert!(ctx.account_exists(&counter_pda));
+    let counter: counter::accounts::Counter = ctx.get_account(&counter_pda).unwrap();
+    assert_eq!(counter.count, 0);
+    assert_eq!(counter.authority, authority.pubkey());
+    assert_eq!(counter.bump, bump);
+
+    // Increment using generated client types
+    let increment_ix = ctx.program()
+        .accounts(counter::client::accounts::Increment {
+            authority: authority.pubkey(),
+            counter: counter_pda,
+        })
+        .args(counter::client::args::Increment {})
+        .instruction()
+        .unwrap();
+
+    ctx.execute_instruction(increment_ix.clone(), &[&authority])
+        .unwrap()
+        .assert_success();
+
+    // Verify incremented
+    let counter: counter::accounts::Counter = ctx.get_account(&counter_pda).unwrap();
+    assert_eq!(counter.count, 1);
+
+    // An identical transaction with the same blockhash is rejected as
+    // AlreadyProcessed, so move to a new blockhash before repeating it
+    ctx.svm.expire_blockhash();
+
+    // Increment again
+    ctx.execute_instruction(increment_ix, &[&authority])
+        .unwrap()
+        .assert_success();
+
+    let counter: counter::accounts::Counter = ctx.get_account(&counter_pda).unwrap();
+    assert_eq!(counter.count, 2);
+
+    println!("Counter test passed! Final count: {}", counter.count);
+}
+```
+
+<Info>
+  `execute_instruction(...).unwrap()` purkaa vain itse kutsun tuloksen. Ajonaikaisen
+  ympäristön hylkäämä transaktio palauttaa silti `Ok`, joten lisää ketjuun
+  `.assert_success()`, jotta testi epäonnistuu, kun transaktio epäonnistuu.
+</Info>

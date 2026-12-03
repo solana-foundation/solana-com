@@ -1,0 +1,592 @@
+---
+title: Підписувачі
+description: Налаштування та керування підписувачами Kora
+---
+
+_Останнє оновлення: 2025-08-22_
+
+## Що таке підписувач?
+
+**Підписувач** — це криптографічний keypair, який ваш вузол Kora використовує
+для підписання транзакцій Solana як платник комісій. Коли користувачі
+надсилають транзакції на ваш вузол Kora, він перевіряє їх і співпідписує
+приватним ключем вашого підписувача, щоб покрити комісії за транзакції в SOL.
+
+**Примітка**: за замовчуванням комісії за оплату токенами надсилаються на
+адресу підписувача. Однак ви можете налаштувати окрему `payment_address` у
+`kora.toml`, щоб отримувати платежі на іншу адресу, зберігаючи підписувача
+окремо. Докладніше дивіться в [посібнику з конфігурації](/developers/docs/tools/kora/operators/configuration).
+
+Ваш keypair підписувача має прямий доступ до ваших коштів у SOL, призначених для
+оплати комісій за транзакції. Якщо його буде скомпрометовано, зловмисник
+зможе:
+
+- Вивести весь ваш баланс SOL
+- Підписувати несанкціоновані транзакції
+- Порушити роботу вашого сервісу paymaster
+
+## Конфігурація підписувача
+
+Для Kora RPC CLI потрібен файл `signers.toml`, який вказується через прапорець
+`--signers-config`. Файл `signers.toml` дає змогу налаштувати підписувача(ів)
+і конфігурацію підписувачів для вашого вузла. `signers.toml` складається з двох
+секцій:
+
+1. `[signer_pool]` — конфігурація пулу підписувачів
+2. `[[signers]]` — конфігурація кожного підписувача (потрібен принаймні один
+   підписувач, якщо не використовується прапорець `--no-load-signer`, який
+   обмежує функціональність)
+
+### `[signer_pool]`
+
+Конфігурація пулу підписувачів визначає атрибути, що стосуються пулу
+підписувачів загалом:
+
+- `strategy` — стратегія вибору підписувачів. Доступні стратегії:
+  - `round_robin` (за замовчуванням) — перебір підписувачів по черзі.
+  - `random` — випадковий вибір підписувачів.
+  - `weighted` — вибір підписувачів за вагою.
+
+### `[[signers]]`
+
+Кожен підписувач налаштовується за допомогою:
+
+- `name`: зрозумілий ідентифікатор підписувача, який має бути унікальним у межах
+  пулу підписувачів
+- необов’язкового `weight`: числа, що визначає вагу підписувача, якщо `strategy`
+  має значення `weighted`
+- `type` та конфігурації, специфічної для цього типу (див. [Типи підписувачів](#signer-types))
+
+Потрібен принаймні один підписувач, якщо не використовується прапорець
+`--no-load-signer`, який обмежує функціональність. Для робочих (production)
+розгортань рекомендується налаштувати кілька підписувачів для підвищення
+надійності та продуктивності.
+
+### Приклад
+
+Ось приклад файлу `signers.toml`, що визначає пул підписувачів із циклічним
+вибором (round-robin) і трьома підписувачами (_примітка: різні типи та
+конфігурації підписувачів ми розглянемо в наступному розділі_):
+
+```toml
+[signer_pool]
+# Selection strategy: round_robin, random, weighted
+strategy = "round_robin"
+
+# Primary memory signer
+[[signers]]
+name = "signer_1"
+type = "memory"
+private_key_env = "SIGNER_1_PRIVATE_KEY"
+# weight = 1 # Not required if strategy is not weighted
+
+# Backup memory signer
+[[signers]]
+name = "signer_2"
+type = "memory"
+private_key_env = "SIGNER_2_PRIVATE_KEY"
+# weight = 1 # Not required if strategy is not weighted
+
+# Turnkey signer for high-value operations
+[[signers]]
+name = "signer_3_turnkey"
+type = "turnkey"
+api_public_key_env = "TURNKEY_API_PUBLIC_KEY"
+api_private_key_env = "TURNKEY_API_PRIVATE_KEY"
+organization_id_env = "TURNKEY_ORG_ID"
+private_key_id_env = "TURNKEY_PRIVATE_KEY_ID"
+public_key_env = "TURNKEY_PUBLIC_KEY"
+# weight = 2  # Higher weight = selected more often
+```
+
+### Змінні середовища
+
+Задайте змінні середовища для всіх налаштованих підписувачів:
+
+```bash
+# Memory signers
+SIGNER_1_PRIVATE_KEY="your_base58_private_key_1"
+SIGNER_2_PRIVATE_KEY="your_base58_private_key_2"
+
+# Turnkey signer
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+TURNKEY_ORG_ID="your_turnkey_organization_id"
+TURNKEY_PRIVATE_KEY_ID="your_turnkey_private_key_id"
+TURNKEY_PUBLIC_KEY="your_turnkey_public_key"
+```
+
+### Запуск Kora з конфігурацією підписувачів
+
+```bash
+kora --config path/to/kora.toml rpc start --signers-config path/to/signers.toml
+```
+
+## Типи підписувачів
+
+Kora підтримує чотири основні типи підписувачів, кожен з яких має різні
+характеристики безпеки та експлуатації (а також варіант без підписувача для
+обмеженого тестування):
+
+- [Приватний ключ](#private-key-signer) — простий, із самостійним керуванням
+- [Turnkey](#turnkey-signer) — сервіс керування ключами
+- [Privy](#privy-signer) — сервіс керування ключами
+- [Vault](#vault-signer) — інтеграція з HashiCorp Vault
+- [Без підписувача](#no-signer) — без підписувача (для обмеженого тестування)
+
+## Підписувач із приватним ключем
+
+Найпростіший підхід — зберігати приватний ключ безпосередньо у змінних
+середовища або передавати його через прапорці CLI. Kora приймає приватні ключі
+у трьох форматах:
+
+### 1. Формат Base58 (за замовчуванням)
+
+Стандартний приватний ключ Solana у кодуванні base58:
+
+```bash
+KORA_PRIVATE_KEY="5KKsLVU6TcbVDK4BS6K1DGDxnh4Q9xjYJ8XaDCG5t8ht..."
+```
+
+### 2. Формат U8Array
+
+Масив із 64 байтів у форматі JSON:
+
+```bash
+KORA_PRIVATE_KEY="[174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56, 222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15, 185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121, 35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135]"
+```
+
+### 3. Шлях до JSON-файлу
+
+Шлях до JSON-файлу, що містить keypair:
+
+```bash
+KORA_PRIVATE_KEY="/path/to/keypair.json"
+```
+
+Де `keypair.json` містить:
+
+```json
+[
+  174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56,
+  222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15,
+  185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121,
+  35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135
+]
+```
+
+### Генерація нового keypair
+
+Ви можете створити новий keypair для вашого вузла Kora за допомогою Solana CLI:
+
+```bash
+# Generate new keypair file
+solana-keygen new --outfile ~/.config/solana/kora-keypair.json
+
+# Get the public key
+solana-keygen pubkey ~/.config/solana/kora-keypair.json
+
+# Fund with SOL for transaction fees
+solana transfer --from <your-funding-wallet> --allow-unfunded-recipient <kora-public-key> 0.1
+```
+
+Новий keypair ще не має акаунта в блокчейні, тому для надсилання на нього SOL
+команді `solana transfer` потрібен прапорець `--allow-unfunded-recipient`.
+
+### Конфігурація Signer.toml
+
+Обов’язкові змінні:
+
+- `name` — ім’я підписувача
+- `type` — тип підписувача (має бути `memory`)
+- `private_key_env` — змінна середовища, що містить приватний ключ
+
+```toml
+[[signers]]
+name = "my_memory_signer"
+type = "memory"
+private_key_env = "KORA_PRIVATE_KEY" # (or your environment variable name)
+```
+
+## Підписувач Turnkey
+
+[Turnkey](https://www.turnkey.com/) пропонує керування ключами корпоративного рівня
+з апаратними модулями безпеки (HSM) і засобами контролю політик.
+
+### Передумови
+
+Щоб використовувати підписувач Turnkey, вам потрібен **обліковий запис Turnkey**. Зареєструйтеся на
+[turnkey.com](https://www.turnkey.com/)
+
+### Налаштування
+
+Для використання підписувача Turnkey вам знадобляться п’ять ключів:
+
+- ID організації Turnkey
+- Публічний API-ключ Turnkey
+- Приватний API-ключ Turnkey
+- ID приватного ключа Turnkey
+- Публічний ключ Turnkey
+
+Отримаймо їх із Turnkey:
+
+#### 1. Організація Turnkey
+
+Натисніть меню користувача у верхньому правому куті панелі керування Turnkey і
+скопіюйте ID організації:
+
+<Frame caption="ID організації Turnkey">
+  ![ID організації
+  Turnkey](/docs-assets/assets/docs/tools/kora/signers/turnkey-org.jpg)
+</Frame>
+
+Збережіть ID організації у змінній середовища:
+
+```bash
+TURNKEY_ORG_ID="your_organization_id"
+```
+
+#### 2. API-ключі Turnkey
+
+- Натисніть меню користувача у верхньому правому куті панелі керування Turnkey і
+  виберіть "Account Settings".
+- У розділі "API Keys" натисніть "+ Create API Key".
+- Виберіть "Generate API keys in-browser"
+- Введіть назву API-ключа та натисніть "Continue"
+- Збережіть публічний і приватний ключі та натисніть "Approve"
+
+<Frame caption="API-ключі Turnkey">
+  ![API-ключі
+  Turnkey](/docs-assets/assets/docs/tools/kora/signers/turnkey-api.jpg)
+</Frame>
+
+Збережіть публічний і приватний API-ключі у змінних середовища:
+
+```bash
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+```
+
+#### 3. Ключі гаманця Turnkey
+
+У головному меню перейдіть до
+["Wallets"](https://app.turnkey.com/dashboard/wallets) і натисніть "Create Private
+Key".
+
+Ми створимо новий приватний ключ ED25519 із типом адреси активу "Solana":
+
+<Frame caption="Гаманці Turnkey">
+  ![Гаманці Turnkey](/docs-assets/assets/docs/tools/kora/signers/turnkey-pk.jpg)
+</Frame>
+
+Натисніть "Continue", а потім "Approve".
+
+На сторінці гаманців ви побачите свій новий приватний ключ. Натисніть на нього,
+щоб переглянути подробиці. Вам потрібно скопіювати "Private key ID" та "Address"
+гаманця. Збережіть їх у змінних середовища:
+
+```bash
+TURNKEY_PRIVATE_KEY_ID="your_private_key_id" #7936...
+TURNKEY_PUBLIC_KEY="your_solana_address" # 4gBe...
+```
+
+<Frame caption="Подробиці гаманця Turnkey">
+  ![Подробиці гаманця
+  Turnkey](/docs-assets/assets/docs/tools/kora/signers/turnkey-pk2.jpg)
+</Frame>
+
+Вам потрібно поповнити гаманець SOL для оплати комісій за транзакції.
+
+### Налаштування змінних середовища
+
+Тепер у вас мають бути такі змінні середовища:
+
+```bash
+# .env file
+TURNKEY_ORG_ID="your_organization_id"
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+TURNKEY_PRIVATE_KEY_ID="your_private_key_id"
+TURNKEY_PUBLIC_KEY="your_solana_public_key"
+```
+
+Повний файл `.env.example` дивіться в
+[репозиторії Kora](https://github.com/solana-foundation/kora).
+
+Для підтримки щодо Turnkey дивіться
+[документацію Turnkey](https://docs.turnkey.com/embedded-wallets/overview).
+
+### Конфігурація Signer.toml
+
+Обов’язкові змінні:
+
+- `name` — ім’я підписувача
+- `type` — тип підписувача (має бути `turnkey`)
+- `api_public_key_env` — змінна середовища, що містить публічний API-ключ
+  Turnkey
+- `api_private_key_env` — змінна середовища, що містить приватний API-ключ
+  Turnkey
+- `organization_id_env` — змінна середовища, що містить ID організації
+  Turnkey
+- `private_key_id_env` — змінна середовища, що містить ID приватного ключа
+  Turnkey
+- `public_key_env` — змінна середовища, що містить публічний ключ Turnkey
+
+```toml
+[[signers]]
+name = "my_turnkey_signer"
+type = "turnkey"
+api_public_key_env = "TURNKEY_API_PUBLIC_KEY"
+api_private_key_env = "TURNKEY_API_PRIVATE_KEY"
+organization_id_env = "TURNKEY_ORG_ID"
+private_key_id_env = "TURNKEY_PRIVATE_KEY_ID"
+public_key_env = "TURNKEY_PUBLIC_KEY"
+```
+
+## Підписувач Privy
+
+[Privy](https://www.privy.io/) пропонує інфраструктуру вбудованих гаманців із безпечним
+керуванням ключами для застосунків Web3.
+
+### Передумови
+
+Щоб використовувати підписувач Privy, вам потрібен **обліковий запис Privy**. Зареєструйтеся на
+[privy.io](https://www.privy.io/)
+
+### Налаштування
+
+Для використання підписувача Privy вам знадобляться три ключі:
+
+- Privy App ID
+- Privy App Secret
+- Privy Wallet ID
+
+Отримаймо їх із Privy:
+
+#### 1. Privy App ID
+
+На панелі керування виберіть застосунок, який ви хочете використовувати для Kora
+(або натисніть "+ New app", якщо його ще немає).
+
+Виберіть "Retrieve API Keys" і натисніть "+ New Secret":
+
+<Frame caption="Гаманці Privy">
+  ![Гаманці Privy](/docs-assets/assets/docs/tools/kora/signers/privy-app.jpg)
+</Frame>
+
+Скопіюйте "App ID" та "App Secret" і збережіть їх у змінних середовища:
+
+```bash
+PRIVY_APP_ID="your_privy_app_id"
+PRIVY_APP_SECRET="your_privy_app_secret"
+```
+
+#### 2. Гаманець Privy
+
+Далі нам потрібно створити новий гаманець для Kora. На бічній панелі керування
+виберіть "Wallets" у розділі "Wallet Infrastructure" і натисніть "New Wallet".
+
+Виберіть "Solana" як блокчейн і натисніть "Save".
+
+Натисніть на гаманець, щоб переглянути подробиці:
+
+<Frame caption="Гаманці Privy">
+  ![Гаманці Privy](/docs-assets/assets/docs/tools/kora/signers/privy-wallet.jpg)
+</Frame>
+
+Скопіюйте "Wallet ID" і збережіть його у змінних середовища:
+
+```bash
+PRIVY_WALLET_ID="your_privy_wallet_id"
+```
+
+Вам потрібно поповнити гаманець SOL для оплати комісій за транзакції.
+
+### Налаштування змінних середовища
+
+Тепер у вас мають бути такі змінні середовища:
+
+```bash
+# .env file
+PRIVY_APP_ID="your_privy_app_id"
+PRIVY_APP_SECRET="your_privy_app_secret"
+PRIVY_WALLET_ID="your_wallet_id"
+```
+
+Повний файл `.env.example` дивіться в
+[репозиторії Kora](https://github.com/solana-foundation/kora).
+
+Для підтримки щодо Privy дивіться
+[документацію Privy](https://docs.privy.io/wallets/overview).
+
+### Конфігурація Signer.toml
+
+Обов’язкові змінні:
+
+- `name` — ім’я підписувача
+- `type` — тип підписувача (має бути `privy`)
+- `app_id_env` — змінна середовища, що містить Privy app ID
+- `app_secret_env` — змінна середовища, що містить Privy app secret
+- `wallet_id_env` — змінна середовища, що містить Privy wallet ID
+
+```toml
+[[signers]]
+name = "my_privy_signer"
+type = "privy"
+app_id_env = "PRIVY_APP_ID"
+app_secret_env = "PRIVY_APP_SECRET"
+wallet_id_env = "PRIVY_WALLET_ID"
+```
+
+## Підписувач Vault
+
+[HashiCorp Vault](https://developer.hashicorp.com/vault) може зберігати ключ підписання у своєму
+[рушії секретів Transit](https://developer.hashicorp.com/vault/docs/secrets/transit).
+Kora надсилає кожну транзакцію на ендпоінт Vault `transit/sign/<key name>` і
+ніколи не бачить приватного ключа.
+
+### Передумови
+
+- Сервер Vault із увімкненим рушієм секретів Transit за шляхом `transit/`
+- Токен Vault, який може підписувати ключами Transit
+
+### Налаштування
+
+Створіть ключ Transit типу `ed25519` для Kora та прочитайте його публічний ключ:
+
+```bash
+vault secrets enable transit
+vault write -f transit/keys/kora-signer type=ed25519
+
+# The public key is under data.keys."1".public_key, base64-encoded
+vault read -format=json transit/keys/kora-signer
+```
+
+Kora потрібна адреса цього ключа в Solana — це той самий публічний ключ у base58.
+Перетворіть його в проєкті, де встановлено `@solana/kit`:
+
+```bash
+node -e 'import("@solana/kit").then(({ getBase58Decoder }) => console.log(getBase58Decoder().decode(Buffer.from(process.argv[1], "base64"))))' <base64-public-key>
+```
+
+Вам потрібно поповнити цю адресу SOL для оплати комісій за транзакції.
+
+### Налаштування змінних середовища
+
+```bash
+# .env file
+VAULT_ADDR="https://vault.example.com:8200"
+VAULT_TOKEN="your_vault_token"
+VAULT_KEY_NAME="kora-signer"         # Transit key name
+VAULT_PUBKEY="your_solana_address"   # base58 public key of the Transit key
+```
+
+### Конфігурація Signer.toml
+
+Обов’язкові змінні:
+
+- `name` — ім’я підписувача
+- `type` — тип підписувача (має бути `vault`)
+- `vault_addr_env` — змінна середовища, що містить адресу Vault
+- `vault_token_env` — змінна середовища, що містить токен Vault
+- `key_name_env` — змінна середовища, що містить назву ключа Transit
+- `pubkey_env` — змінна середовища, що містить публічний ключ підписувача
+  у base58
+
+```toml
+[[signers]]
+name = "my_vault_signer"
+type = "vault"
+vault_addr_env = "VAULT_ADDR"
+vault_token_env = "VAULT_TOKEN"
+key_name_env = "VAULT_KEY_NAME"
+pubkey_env = "VAULT_PUBKEY"
+```
+
+У `signers.example.toml` репозиторію у версії `v2.0.5` для Vault використовуються
+`addr_env` і `token_env`; Kora 2.0.5 відхиляє ці назви. Використовуйте
+`vault_addr_env` і `vault_token_env`, як показано вище.
+
+## Без підписувача
+
+Якщо підписувача не налаштовано, Kora видасть помилку. Якщо ви хочете запустити
+Kora без підписувача, запустіть її з прапорцем `--no-load-signer`:
+
+```bash
+kora --config path/to/kora.toml rpc start --no-load-signer
+```
+
+Зауважте, що це обмежить ваш вузол обробкою лише тих запитів, які не потребують
+підписувача. Методи, яким потрібен підписувач (наприклад, `getConfig`), повертають
+`Signer pool not initialized`.
+
+## Усунення несправностей
+
+### Короткий довідник
+
+| Повідомлення про помилку                                                     | Тип підписувача  | Швидке виправлення                                                 |
+| ----------------------------------------------------------------- | ------------ | --------------------------------------------------------- |
+| "At least one signer must be configured"                          | Будь-який          | У файлі підписувачів вказано `signers = []`; додайте принаймні одного підписувача |
+| "Failed to read config file"                                      | Будь-який          | Перевірте шлях до файлу та його вміст                              |
+| "Failed to parse signers config TOML"                             | Будь-який          | Перевірте формат файлу та вміст підписувачів                     |
+| "Duplicate signer name"                                           | Будь-який          | Переконайтеся, що кожен підписувач у конфігурації має унікальну назву |
+| "Invalid base58 string"                                           | Приватний ключ  | Перевірте формат ключа, зайвих пробілів не має бути                         |
+| "Invalid private key length"                                      | Приватний ключ  | Використовуйте повний 64-байтовий ключ Solana                           |
+| "Environment variable 'KORA_PRIVATE_KEY' required for signer 'main' is not set" (назви можуть відрізнятися) | Приватний ключ, Turnkey, Privy, Vault | Задайте змінну середовища, названу в полі `*_env` підписувача |
+| "Failed to create Vault client"                                   | Vault        | Перевірте облікові дані Vault                                  |
+| "Failed to sign with \[service\]"                                 | Будь-який          | Перевірте стан сервісу, облікові дані та ліміти запитів          |
+| "Signer pool not initialized"                                     | Кілька підписувачів | Перевірте шлях до `signers.toml` та його формат                      |
+| "Cannot create empty signer pool"                                 | Кілька підписувачів | Додайте до конфігурації принаймні одного підписувача                         |
+| "Signer with pubkey ... not found"                                | Кілька підписувачів | Перевірте, що підказка підписувача збігається з налаштованими підписувачами              |
+| "Signers configuration is required unless using --no-load-signer" | Будь-який          | Додайте файл конфігурації підписувачів                          |
+
+### Загальні поради з налагодження
+
+#### Увімкнення докладного логування
+
+Додайте докладне логування, щоб діагностувати проблеми:
+
+```bash
+RUST_LOG=debug kora --config kora.toml rpc start --signers-config signers.toml
+```
+
+## Безпека та найкращі практики
+
+### Загальна безпека
+
+- Використовуйте для Kora окремі keypair (не використовуйте повторно особисті гаманці)
+- Поповнюйте лише тією сумою SOL, яку ви готові витратити на комісії
+- Підтримуйте мінімальний операційний баланс з автоматизованим моніторингом і поповненням
+- Впровадьте моніторинг і сповіщення про незвичну активність
+- Усі приватні та API-ключі слід зберігати у змінних середовища або системах
+  керування секретами (Railway secrets, AWS Secrets Manager тощо)
+
+## Вказування підписувача (на стороні клієнта)
+
+Клієнти можуть вказати бажаного підписувача для узгодженості між пов’язаними
+операціями:
+
+```typescript
+// Fetch the signer and payment address by calling getPayerSigner
+const { signer_address, payment_address } = await client.getPayerSigner();
+console.log(signer_address, payment_address);
+
+// Estimate with specific signer
+const estimate = await client.estimateTransactionFee({
+  transaction: tx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+  signer_key: signer_address, // Public key of preferred signer (one of the signers in the signer pool)
+});
+
+// Sign with same signer
+const signed = await client.signTransaction({
+  transaction: tx,
+  signer_key: signer_address, // Same signer for consistency
+});
+```
+
+Без ключів підписувача вибір підписувача визначається налаштованою стратегією.
+Важливо пам’ятати, що ключі мають бути однаковими в усіх викликах, пов’язаних з
+однією транзакцією (наприклад, якщо ви генеруєте транзакцію з указаним ключем
+підписувача, ви повинні використовувати той самий ключ підписувача в усіх
+пов’язаних викликах).

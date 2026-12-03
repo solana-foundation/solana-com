@@ -1,0 +1,499 @@
+---
+title: TypeScript
+description: TypeScriptアプリケーションでの@solana/keychainのインストールと使用方法
+---
+
+1.xからアップグレードする場合は、[2.0移行ガイド](https://github.com/solana-foundation/solana-keychain/blob/main/docs/MIGRATING_V2.md)をご覧ください。
+
+## インストール
+
+アンブレラパッケージ、または必要に応じて個別の署名者パッケージをインストールします:
+
+```shell
+# Umbrella package (includes all signers)
+npm install @solana/keychain
+
+# Or install individual packages
+npm install @solana/keychain-core        # Core interfaces (required for custom signers)
+npm install @solana/keychain-memory      # Local keypair signer
+npm install @solana/keychain-vault       # HashiCorp Vault
+npm install @solana/keychain-aws-kms     # AWS KMS
+npm install @solana/keychain-gcp-kms     # GCP KMS
+npm install @solana/keychain-privy       # Privy
+npm install @solana/keychain-turnkey     # Turnkey
+npm install @solana/keychain-fireblocks  # Fireblocks
+npm install @solana/keychain-cdp         # Coinbase Developer Platform
+npm install @solana/keychain-crossmint   # Crossmint
+npm install @solana/keychain-dfns        # Dfns
+npm install @solana/keychain-openfort    # Openfort
+npm install @solana/keychain-para        # Para
+npm install @solana/keychain-utila       # Utila
+npm install @solana/keychain-fordefi     # Fordefi
+
+# Kit client plugins (keychainSigner / keychainPayer / keychainIdentity)
+npm install @solana/keychain-kit-plugin
+```
+
+`@solana/kit` 8.1以降が必要です。v1トランザクション(`createTransactionMessage({ version: 1 })`)に対応しています。ただし、`useProgramCall: true`を指定したFireblocksは、レガシーとv0のみに対応します。
+
+## 基本的な使い方
+
+### 統合ファクトリ(複数の署名者に対応したいアプリに推奨)
+
+判別可能なconfigを指定した`createKeychainSigner`を使用して、任意のバックエンドを作成します:
+
+```typescript
+import { createKeychainSigner } from "@solana/keychain";
+import { signTransactionWithSigners } from "@solana/signers"; // requires @solana/signers >= 8.1
+
+const signer = await createKeychainSigner({
+  backend: "privy",
+  appId: "your-app-id",
+  appSecret: "your-app-secret",
+  walletId: "your-wallet-id"
+});
+
+// Sign an already-compiled transaction
+const signedTx = await signTransactionWithSigners(
+  [signer],
+  compiledTransaction
+);
+```
+
+または、依存関係のサイズを抑えたい場合は、個別の署名者パッケージをインストールします:
+
+```typescript
+import { createPrivySigner } from "@solana/keychain-privy";
+
+const signer = await createPrivySigner({
+  appId: "your-app-id",
+  appSecret: "your-app-secret",
+  walletId: "your-wallet-id"
+});
+```
+
+### トランザクションメッセージでの使用
+
+CrossmintとFordefiのネイティブモードを除くすべてのバックエンドは`SolanaTransactionSigner`を返します。これはKitの`TransactionPartialSigner`であり、以下の`@solana/signers`のpartial-signerヘルパーで使用できます。マネージドブロードキャスト型のバックエンドについては、[署名者の機能](#signer-capabilities)で説明しています。
+
+```typescript
+import type { SolanaTransactionSigner } from "@solana/keychain-core";
+import { signTransactionMessageWithSigners } from "@solana/signers";
+import {
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  pipe
+} from "@solana/kit";
+
+async function signWithKeychain(signer: SolanaTransactionSigner) {
+  // Check availability (useful for remote signers)
+  if (!(await signer.isAvailable())) {
+    throw new Error("Signer offline");
+  }
+
+  // Use with @solana/kit transaction builder
+  const transaction = pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(signer, tx)
+    // ... set a lifetime and add instructions
+  );
+
+  // Sign with the standard signers API
+  const signedTx = await signTransactionMessageWithSigners(transaction);
+  return signedTx;
+}
+```
+
+### 任意の署名者で署名して送信する
+
+`@solana/keychain-core`の`signAndSendTransaction`は、署名者の種類を問わずトランザクションをオンチェーンに送信します。送信型の署名者はプロバイダー経由でブロードキャストし、それ以外の種類では、渡された`sendTransaction`を使用します(coreはRPCに依存しません):
+
+```typescript
+import { signAndSendTransaction } from "@solana/keychain-core";
+
+const signature = await signAndSendTransaction(signer, transaction, {
+  sendTransaction: (tx) =>
+    sendAndConfirmTransaction(tx, { commitment: "confirmed" })
+});
+```
+
+### Kitクライアントでの使用(keychainSignerプラグイン)
+
+`@solana/keychain-kit-plugin`は、keychain署名者を[Kitクライアント](https://github.com/anza-xyz/kit)に直接インストールし、`payer`と`identity`として設定します。これにより、上記のような手動の`pipe`設定が不要になります:
+
+```typescript
+import { createClient } from "@solana/kit";
+import { keychainSigner } from "@solana/keychain-kit-plugin";
+
+const client = await createClient().use(
+  keychainSigner({
+    backend: "privy",
+    appId: process.env.PRIVY_APP_ID!,
+    appSecret: process.env.PRIVY_APP_SECRET!,
+    walletId: process.env.PRIVY_WALLET_ID!
+  })
+);
+
+client.payer; // SolanaTransactionSigner, also a Kit TransactionPartialSigner
+client.identity; // same signer instance
+```
+
+このプラグインは、`createKeychainSigner`と同じバックエンドタグ付きconfigを受け付けます。ただし、Crossmintと、Fordefiのネイティブモード(`chain`を設定した場合)は除きます。これらのバックエンドはトランザクションをサーバー側で書き換えるため、クライアントの`payer`や`identity`としては機能できず、プラグインはコンパイル時と実行時の両方でこれらを拒否します。ディスパッチ先のバックエンドのみがバンドルされます(バックエンドパッケージは動的な`import()`で読み込まれます)。
+
+`keychainPayer`または`keychainIdentity`を使用すると、片方のロールだけを設定でき、1つのクライアントで複数のバックエンドを組み合わせることもできます:
+
+```typescript
+import { createClient } from "@solana/kit";
+import { keychainIdentity, keychainPayer } from "@solana/keychain-kit-plugin";
+
+const client = await createClient()
+  .use(
+    keychainPayer({
+      backend: "memory",
+      privateKeyPath: `${process.env.HOME}/.config/solana/id.json`
+    })
+  )
+  .use(keychainIdentity({ backend: "turnkey", ...turnkeyConfig }));
+```
+
+すでに`SolanaTransactionSigner`をお持ちですか？これはKitの有効な`TransactionPartialSigner`なので、代わりに[`@solana/kit-plugin-signer`](https://github.com/anza-xyz/kit-plugins/tree/main/packages/kit-plugin-signer)でインストールできます(`npm install @solana/kit-plugin-signer`):
+
+```typescript
+import { createClient } from "@solana/kit";
+import { signer } from "@solana/kit-plugin-signer";
+import { createKeychainSigner } from "@solana/keychain";
+
+const mySigner = await createKeychainSigner({
+  backend: "vault",
+  ...vaultConfig
+});
+const client = createClient().use(signer(mySigner));
+```
+
+### キャンセルと未確認のブロードキャスト
+
+`signTransactions`、`modifyAndSignTransactions`、`signAndSendTransactions`、`signMessages`は、いずれも第2引数に`{ abortSignal }`を受け付けます。中止すると待機は停止しますが、プロバイダーがすでに受け付けた処理は取り消されません。
+
+CrossmintとFordefiのネイティブ自動モードでは、失敗したからといって何も反映されていないとは限りません。プロバイダーがトランザクションを受け付けた可能性がある場合、エラーコードは`SignerErrorCode.BROADCAST_UNCONFIRMED`(`"SIGNER_BROADCAST_UNCONFIRMED"`)になります。作成が受け付けられた場合は`context.providerTransactionId`が設定され、`context.idempotencyKey`にはメッセージから導出されたキーが格納されます。バイト単位で同一のトランザクションを再送信しても安全ですが、再構築したもの(たとえば新しいブロックハッシュを使用したもの)は新たな送金として扱われます。`@solana/keychain-core`の`providerMayHaveAccepted(error)`と`providerStatus(error)`は、エラーの分類に役立ちます。再試行する前に、プロバイダー側の状態と照合してください。
+
+## バックエンドの設定
+
+### メモリ
+
+`keyPair`、`privateKey`、`privateKeyString`、`privateKeyPath`のうち、ちょうど1つを指定してください:
+
+```typescript
+import { createMemorySigner } from "@solana/keychain-memory";
+
+const signer = await createMemorySigner({
+  privateKeyPath: "/path/to/id.json"
+});
+```
+
+### HashiCorp Vault
+
+```typescript
+import { createVaultSigner } from "@solana/keychain-vault";
+
+const signer = createVaultSigner({
+  vaultAddr: "https://vault.example.com:8200",
+  vaultToken: "hvs.xxxxx",
+  keyName: "my-solana-key",
+  publicKey: "base58_public_key"
+});
+```
+
+`vaultAddr`にはHTTPSを使用する必要があります。プレーンHTTPのアドレスは、ループバックであっても`SIGNER_CONFIG_ERROR`がスローされるため、ローカルの`vault server -dev`は動作しません。ローカル開発では、代わりに`vault server -dev-tls`を実行してください。これは`127.0.0.1:8200`で自己署名証明書を使ったHTTPSを提供し、CAファイルのパスを`VAULT_CACERT`として出力します。`vaultAddr`を`https://127.0.0.1:8200`に設定し、そのCAを信頼した状態でNodeを起動します:
+
+```shell
+NODE_EXTRA_CA_CERTS=/path/to/vault-ca.pem npx tsx app.ts
+```
+
+### AWS KMS
+
+```typescript
+import { createAwsKmsSigner } from "@solana/keychain-aws-kms";
+
+const signer = createAwsKmsSigner({
+  keyId: "alias/my-solana-key",
+  publicKey: "base58_public_key",
+  region: "us-east-1" // optional
+});
+```
+
+### GCP KMS
+
+```typescript
+import { createGcpKmsSigner } from "@solana/keychain-gcp-kms";
+
+const signer = createGcpKmsSigner({
+  keyName:
+    "projects/my-project/locations/us-east1/keyRings/my-ring/cryptoKeys/my-key/cryptoKeyVersions/1",
+  publicKey: "base58_public_key"
+});
+```
+
+### Privy
+
+```typescript
+import { createPrivySigner } from "@solana/keychain-privy";
+
+const signer = await createPrivySigner({
+  appId: "app_id",
+  appSecret: "app_secret",
+  walletId: "wallet_id"
+});
+```
+
+### Turnkey
+
+```typescript
+import { createTurnkeySigner } from "@solana/keychain-turnkey";
+
+const signer = createTurnkeySigner({
+  apiPublicKey: "api_public_key",
+  apiPrivateKey: "api_private_key",
+  organizationId: "org_id",
+  privateKeyId: "private_key_id",
+  publicKey: "base58_public_key"
+});
+```
+
+### Fireblocks
+
+```typescript
+import { createFireblocksSigner } from "@solana/keychain-fireblocks";
+
+const signer = await createFireblocksSigner({
+  apiKey: "api_key",
+  privateKeyPem: "-----BEGIN RSA PRIVATE KEY-----\n...",
+  vaultAccountId: "0",
+  assetId: "SOL" // or "SOL_TEST" for devnet
+});
+```
+
+### CDP(Coinbase Developer Platform)
+
+```typescript
+import { createCdpSigner } from "@solana/keychain-cdp";
+
+const signer = await createCdpSigner({
+  cdpApiKeyId: "api_key_id",
+  cdpApiKeySecret: "api_key_secret",
+  cdpWalletSecret: "wallet_secret",
+  address: "base58_address",
+  network: "solana" // or "solana-devnet"; required for address lookup tables
+});
+```
+
+### Crossmint
+
+```typescript
+import { createCrossmintSigner } from "@solana/keychain-crossmint";
+
+const signer = await createCrossmintSigner({
+  apiKey: "api_key",
+  walletLocator: "wallet_locator"
+});
+```
+
+Crossmintは送信専用です。そのAPIは承認されたトランザクションを常にサーバー側で実行し、ガス代をスポンサーするため、この署名者が公開するのは`signAndSendTransactions()`のみです。`signTransactions()`や`signMessages()`はなく、`@solana/keychain-kit-plugin`でインストールすることもできません。返される署名は、Crossmintが反映したトランザクションを識別します。
+
+```typescript
+const [signature] = await signer.signAndSendTransactions([transaction]);
+// or: await signAndSendTransactionMessageWithSigners(transactionMessage);
+```
+
+### Dfns
+
+```typescript
+import { createDfnsSigner } from "@solana/keychain-dfns";
+
+const signer = await createDfnsSigner({
+  authToken: "auth_token",
+  credId: "cred_id",
+  privateKeyPem: "-----BEGIN EC PRIVATE KEY-----\n...",
+  walletId: "wallet_id"
+});
+```
+
+### Openfort
+
+```typescript
+import { createOpenfortSigner } from "@solana/keychain-openfort";
+
+const signer = await createOpenfortSigner({
+  secretKey: "sk_...",
+  walletSecret: "wallet_secret",
+  accountId: "account_id"
+});
+```
+
+### Para
+
+```typescript
+import { createParaSigner } from "@solana/keychain-para";
+
+const signer = await createParaSigner({
+  apiKey: "api_key",
+  walletId: "wallet_id"
+});
+```
+
+### Utila
+
+Utilaはトランザクションの署名のみに対応しており、`signMessages()`はありません。
+
+```typescript
+import { createUtilaSigner } from "@solana/keychain-utila";
+
+const signer = await createUtilaSigner({
+  serviceAccountEmail: "sa@example.com",
+  serviceAccountPrivateKeyPem: "-----BEGIN PRIVATE KEY-----\n...",
+  vaultId: "vault_id",
+  walletId: "wallet_id",
+  network: "networks/solana-devnet"
+});
+```
+
+### Fordefi
+
+Fordefiには3つの署名モードがあり、`chain`と`pushMode`によって構築時に固定されます。各モードが公開するトランザクションメソッドはちょうど1つで、3つすべてがメッセージに署名できます:
+
+| モード          | 設定                                      | 型                        | メソッド                        |
+| ------------- | ------------------------------------------- | --------------------------- | ----------------------------- |
+| ブラックボックス     | `chain`未設定                               | `FordefiBlackBoxSigner`     | `signTransactions()`          |
+| ネイティブ自動   | `chain`を設定、`pushMode`は省略または`"auto"` | `FordefiNativeSigner`       | `signAndSendTransactions()`   |
+| ネイティブ手動 | `chain`を設定、`pushMode: "manual"`           | `FordefiNativeManualSigner` | `modifyAndSignTransactions()` |
+
+APIリクエストは、ECDSA P-256のリクエスト署名で認証されます。署名キーを`privateKeyPem`として指定するか、`requestSigner`を渡してKMS/HSMに保管したままにします。
+
+**ネイティブ自動モード**(オンチェーンでの使用に推奨): `chain`を設定すると、Fordefiがトランザクションの署名とブロードキャストを自身で行います。Fordefiは署名前にブロックハッシュや手数料を置き換える場合があるため、この署名者はKitの`TransactionSendingSigner`となります。上記のpartial-signerフローではなく、`signAndSendTransactionMessageWithSigners`で使用してください。ネイティブ自動モードが受け付けるのは、必要な署名者がvaultのみである未署名のトランザクションに限られ、`@solana/keychain-kit-plugin`と併用することはできません。
+
+```typescript
+import { createFordefiSigner } from "@solana/keychain-fordefi";
+import { signAndSendTransactionMessageWithSigners } from "@solana/signers";
+import { readFileSync } from "node:fs";
+
+const signer = await createFordefiSigner({
+  accessToken: process.env.FORDEFI_ACCESS_TOKEN!,
+  vaultId: process.env.FORDEFI_VAULT_ID!,
+  publicKey: process.env.FORDEFI_PUBLIC_KEY!, // Solana vault address (base58)
+  privateKeyPem: readFileSync("./secret/private.pem", "utf8"),
+  chain: "solana_devnet", // or "solana_mainnet"
+  fee: { type: "custom", priority_fee: "1000" } // optional
+});
+
+const signature =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+```
+
+**ネイティブ手動モード**: `chain`と`pushMode: "manual"`を設定します。Fordefiはメッセージ(最新のブロックハッシュ、Compute Budgetのfee instructions)を書き換えて署名しますが、ブロードキャストは行いません。`modifyAndSignTransactions()`は、Fordefiが署名したトランザクションを返し、これは送信したものと置き換わります。常に返されたトランザクションを使って処理を続けてください。Fordefiはfee payerである必要があり、他の必要な署名者より先に署名しなければなりません。書き換え内容の差分は提供されないため、ブロードキャストする前に結果を確認してください。
+
+```typescript
+import { createFordefiSigner } from "@solana/keychain-fordefi";
+import { readFileSync } from "node:fs";
+
+const signer = await createFordefiSigner({
+  accessToken: process.env.FORDEFI_ACCESS_TOKEN!,
+  vaultId: process.env.FORDEFI_VAULT_ID!,
+  publicKey: process.env.FORDEFI_PUBLIC_KEY!,
+  privateKeyPem: readFileSync("./secret/private.pem", "utf8"),
+  chain: "solana_devnet",
+  pushMode: "manual"
+});
+
+const [signedTransaction] = await signer.modifyAndSignTransactions([
+  transaction
+]);
+```
+
+**ブラックボックスモード**: `chain`を省略します。Fordefiは生のバイト列に署名するだけで、ブロードキャストは行わないため、トランザクションの組み立てと送信はご自身で行います。Fordefiのブラックボックスvaultと組み合わせて使用してください。
+
+```typescript
+import { createFordefiSigner } from "@solana/keychain-fordefi";
+import { readFileSync } from "node:fs";
+
+const signer = await createFordefiSigner({
+  accessToken: process.env.FORDEFI_ACCESS_TOKEN!,
+  vaultId: process.env.FORDEFI_BB_VAULT_ID!,
+  publicKey: process.env.FORDEFI_BB_PUBLIC_KEY!,
+  privateKeyPem: readFileSync("./secret/private.pem", "utf8")
+});
+```
+
+## 署名者の機能
+
+`@solana/keychain-core`は、Kitの署名者の形ごとに1つのインターフェースを定義しています。それぞれが、対応する`@solana/signers`のインターフェースに`isAvailable(): Promise<boolean>`を追加したものです:
+
+- `SolanaTransactionSigner`(Kitの`TransactionPartialSigner`): 自分が保持するトランザクションに対する署名を返します。
+- `SolanaModifyingSigner`(Kitの`TransactionModifyingSigner`): トランザクションを書き換えて署名し、ブロードキャストせずに新しいトランザクションを返します。
+- `SolanaSendingSigner`(Kitの`TransactionSendingSigner`): プロバイダー経由で署名とブロードキャストを行います。
+- `SolanaMessageSigner`(Kitの`MessagePartialSigner`): オフチェーンメッセージに署名します。これはトランザクション向けの形とは別のものです。
+
+`SolanaSigner`は、3つのトランザクション向けの形のユニオン型です。各ファクトリの戻り値の型は、そのバックエンドの正確な形を示します。configが実行時にしかわからない場合は、`isSolanaTransactionSigner`、`isSolanaModifyingSigner`、`isSolanaSendingSigner`、`isSolanaMessageSigner`で絞り込みます。`signerCapabilities(signer)`は、4つすべてをまとめて返します。
+
+| バックエンド                                                                                                     | 形                                           |
+| ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| memory, vault, aws-kms, gcp-kms, privy, turnkey, fireblocks, cdp, dfns, para, openfort, fordefi (ブラックボックス) | `SolanaTransactionSigner & SolanaMessageSigner` |
+| utila                                                                                                       | `SolanaTransactionSigner`(メッセージ署名なし)  |
+| fordefi (ネイティブ手動)                                                                                     | `SolanaModifyingSigner & SolanaMessageSigner`   |
+| fordefi (ネイティブ自動)                                                                                       | `SolanaSendingSigner & SolanaMessageSigner`     |
+| crossmint                                                                                                   | `SolanaSendingSigner`(メッセージ署名なし)      |
+
+```typescript
+import {
+  isSolanaSendingSigner,
+  isSolanaTransactionSigner
+} from "@solana/keychain-core";
+
+if (isSolanaSendingSigner(signer)) {
+  await signer.signAndSendTransactions([transaction]);
+} else if (isSolanaTransactionSigner(signer)) {
+  await signer.signTransactions([transaction]);
+}
+```
+
+## カスタム署名者の構築
+
+バックエンドが対応しているケイパビリティのインターフェースを実装します:
+
+```typescript
+import type {
+  SolanaMessageSigner,
+  SolanaTransactionSigner
+} from "@solana/keychain-core";
+import type { Address } from "@solana/addresses";
+import type {
+  MessagePartialSignerConfig,
+  SignableMessage,
+  TransactionPartialSignerConfig
+} from "@solana/signers";
+import type { Transaction } from "@solana/transactions";
+
+class MyCustomSigner implements SolanaTransactionSigner, SolanaMessageSigner {
+  constructor(readonly address: Address) {}
+
+  async isAvailable(): Promise<boolean> {
+    return await myBackend.healthCheck();
+  }
+
+  async signMessages(
+    messages: readonly SignableMessage[],
+    config?: MessagePartialSignerConfig
+  ) {
+    return await myBackend.signMessages(messages, config?.abortSignal);
+  }
+
+  async signTransactions(
+    transactions: readonly Transaction[],
+    config?: TransactionPartialSignerConfig
+  ) {
+    return await myBackend.signTransactions(transactions, config?.abortSignal);
+  }
+}
+```
+
+バックエンドが対応している機能のみを実装してください。Kitは、どのメソッドが存在するかで署名者を分類するため、例外をスローするだけのメソッドは決して追加しないでください。
+
+追加のキー管理サービスを統合するには、[署名者の追加ガイド](/developers/docs/tools/keychain/adding-signers)をご覧ください。

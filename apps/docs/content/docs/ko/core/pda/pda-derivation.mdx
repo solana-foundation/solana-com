@@ -1,0 +1,544 @@
+---
+title: PDA 파생
+sidebarTitle: "PDA 파생"
+description:
+  Solana PDA가 seeds, bump 값, 프로그램 ID와 함께 SHA-256을 사용해 파생되는 방식을 설명합니다. 파생 알고리즘, canonical bump 탐색, 컴퓨트 비용, TypeScript 및 Rust SDK 예제를 다룹니다.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/pda
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/pda/pda-accounts
+  - /developers/docs/core/cpi/cpi-with-pda
+  - /developers/docs/core/constants-reference
+---
+
+<Info>
+  **요약**
+
+  PDA는 seeds + 프로그램 ID + bump를 SHA-256으로 해시하여, 결과가 Ed25519 곡선 밖에
+  놓일 때까지 반복해 파생됩니다. canonical bump는 곡선 밖의 주소를 처음으로
+  생성하는 값입니다. bump를 포함해 최대 16개의 seeds(직접 지정 가능한 seeds는 15개)를 사용할 수 있으며,
+  seed당 최대 32바이트입니다.
+</Info>
+
+## 배경
+
+Solana
+[`Keypair`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/keypair/src/lib.rs#L26)
+값은 [Ed25519 곡선](https://ed25519.cr.yp.to/) 위의 점입니다. keypair는
+공개 키(계정 주소로 사용)와 비밀 키(서명 생성에 사용)로
+구성됩니다. 비밀 키를 가진 사람은 누구나 해당 주소의 트랜잭션에 서명할 수 있습니다.
+
+<Frame caption="지갑 주소는 Ed25519 곡선 위의 점이므로 각각 개인 키가 존재합니다.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/pda/address-on-curve-light.svg" alt="Wallet addresses are points on the Ed25519 curve, so each has a private key." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/pda/address-on-curve.svg" alt="Wallet addresses are points on the Ed25519 curve, so each has a private key." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/pda/address-on-curve-sm-light.svg" alt="Wallet addresses are points on the Ed25519 curve, so each has a private key." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/pda/address-on-curve-sm.svg" alt="Wallet addresses are points on the Ed25519 curve, so each has a private key." />
+</Frame>
+
+PDA는 의도적으로 Ed25519 곡선 *밖*에 놓이도록 파생됩니다. 유효한 곡선 위의 점이
+아니므로 비밀 키가 존재하지 않으며, 외부의 어떤 주체도 서명을 생성할 수 없습니다.
+오직 해당 PDA를 파생한 프로그램만이 `invoke_signed`를 통해 PDA에 대한 작업을
+승인할 수 있습니다.
+
+<Frame caption="PDA는 곡선 밖에 놓이도록 파생되므로 어떤 개인 키도 PDA를 대신해 서명할 수 없습니다.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/pda/address-off-curve-light.svg" alt="A PDA is derived to fall off the curve, so no private key can sign for it." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/pda/address-off-curve.svg" alt="A PDA is derived to fall off the curve, so no private key can sign for it." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/pda/address-off-curve-sm-light.svg" alt="A PDA is derived to fall off the curve, so no private key can sign for it." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/pda/address-off-curve-sm.svg" alt="A PDA is derived to fall off the curve, so no private key can sign for it." />
+</Frame>
+
+### PDA 계정 vs keypair 계정
+
+| 속성              | Keypair 계정                               | PDA 계정                           |
+| --------------------- | --------------------------------------------- | ------------------------------------- |
+| 주소 유형          | Ed25519 곡선 위                              | Ed25519 곡선 밖                     |
+| 개인 키 보유       | 예                                           | 아니요                                    |
+| 트랜잭션 서명 가능 | 예 (개인 키 사용)                        | 아니요                                    |
+| CPI 중 서명 가능   | 아니요 (트랜잭션에 서명이 포함된 경우 제외) | 예 (`invoke_signed` 사용)             |
+| 파생 방식            | Ed25519 keypair 생성                      | seeds + 프로그램 ID로부터 결정적으로 파생 |
+| 일반적인 용도           | 사용자 지갑, 프로그램 ID                      | 프로그램이 소유하는 데이터 계정           |
+
+## 선택적 Seeds
+
+선택적 seeds는 PDA 파생의 입력값으로 사용되는, 사용자가 정의하는 바이트 문자열입니다.
+이를 통해 프로그램 범위 내에서 고유하고 결정적인 주소를 만들 수 있습니다. 예를 들어
+`["user", user_pubkey]`를 seeds로 사용하면 사용자마다 서로 다른 PDA가
+파생됩니다.
+
+seeds는 다음 제약 조건을 따라야 합니다:
+
+- 파생당 최대 16개의 seeds(`MAX_SEEDS`)이며 bump seed를 포함하므로,
+  `find_program_address`는 직접 지정하는 seeds를 최대 15개까지 받습니다
+- seed당 최대 32바이트(`MAX_SEED_LEN`)
+
+## Bump Seed
+
+bump seed는 파생 과정에서 선택적 seeds 뒤에 덧붙여지는 1바이트(u8) 값입니다.
+[`find_program_address`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L800)
+는 255부터 1까지 내려가며 각 값으로 `create_program_address`를 호출하고,
+결과가 Ed25519 곡선 밖에 놓일 때까지 반복합니다. 처음으로 성공한 값이
+**canonical bump**입니다.
+
+프로그램은 seeds에서 주소로의 고유하고 결정적인 매핑을 보장하기 위해 항상 canonical bump를
+사용해야 합니다.
+
+<Security title="Use the canonical bump only">
+  대부분의 seed 조합에는 유효한 bump가 여러 개 존재하며, 각각 서로 다른
+  주소를 파생합니다. 프로그램이 호출자로부터 bump를 받아들이면, 공격자가
+  non-canonical bump를 전달하여 동일한 seeds에 대해 두 번째 계정을
+  프로그램이 받아들이게 만들 수 있습니다.
+
+  계정을 생성할 때 `find_program_address`로 canonical bump를 찾아 계정에 저장하고,
+  이후에는 저장된 값과 대조하여 검증하세요. Anchor에서는 `seeds = [...], bump`가
+  `init` 시 canonical bump를 찾고, `bump = account.bump`가 이후 instruction에서
+  저장된 값을 확인합니다. bump를 instruction data에서 가져오지 마세요.
+</Security>
+
+<Frame caption="findProgramAddress는 주소가 곡선 밖에 놓일 때까지 255에서부터 bump를 하나씩 줄여 나갑니다.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/pda/pda-derivation-light.svg" alt="findProgramAddress counts the bump down from 255 until the address is off the curve." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/pda/pda-derivation.svg" alt="findProgramAddress counts the bump down from 255 until the address is off the curve." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/pda/pda-derivation-sm-light.svg" alt="findProgramAddress counts the bump down from 255 until the address is off the curve." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/pda/pda-derivation-sm.svg" alt="findProgramAddress counts the bump down from 255 until the address is off the curve." />
+</Frame>
+
+## 파생 알고리즘
+
+PDA 파생은 SDK의
+[`create_program_address`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L911)
+함수로 구현되어 있습니다. 알고리즘은 다음과 같이 동작합니다:
+
+1. seeds의 개수가 `MAX_SEEDS`(16)를 초과하지 않고, 개별 seed가 `MAX_SEED_LEN`(32바이트)을
+   초과하지 않는지 검증합니다. 둘 중 하나라도 실패하면
+   `PubkeyError::MaxSeedLengthExceeded`를 반환합니다.
+2. 모든 seeds, 프로그램 ID, 문자열 `"ProgramDerivedAddress"`를 함께
+   SHA-256으로 해시하여 32바이트 결과를 생성합니다.
+3. 결과가 Ed25519 곡선 위의 유효한 점인지 확인합니다.
+4. 결과가 곡선 위에 있으면 `PubkeyError::InvalidSeeds`를 반환합니다(해당
+   주소에 대응하는 개인 키가 존재하게 되어 PDA의 보안 속성에 위배됩니다).
+5. 결과가 곡선 위에 있지 않으면 해당 값을 PDA로 반환합니다.
+
+## 컴퓨트 유닛 비용
+
+`create_program_address`의
+[온체인 syscall](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L798-L834)
+은 호출당
+[1,500 CU](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L200)
+를 소모합니다.
+
+[`try_find_program_address` syscall](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L836-L886)
+은 (루프 이전) 진입 시 1,500 CU를 소모하고, 루프 내에서 bump 시도가 실패할 때마다
+추가로 1,500 CU를 소모합니다.
+
+## 일반적인 Seed 패턴
+
+seeds는 애플리케이션마다 다릅니다. 일반적인 패턴은 다음과 같습니다:
+
+| 패턴              | Seeds                                             | 사용 사례                           |
+| -------------------- | ------------------------------------------------- | ---------------------------------- |
+| 글로벌 싱글톤     | `["global"]`                                      | 프로그램 전체에서 단일 설정 계정 |
+| 사용자별 계정     | `["user", user_pubkey]`                           | 프로그램당 사용자 1명당 계정 1개   |
+| 사용자·엔터티별  | `["vault", user_pubkey, mint_pubkey]`             | 토큰 볼트, 사용자·토큰별   |
+| 카운터 / 순차 | `["order", user_pubkey, &order_id.to_le_bytes()]` | 사용자별 순차 레코드        |
+
+<Security title="Prevent seed collisions">
+  seeds는 해시하기 전에 이어 붙여지므로 `["ab", "cd"]`와 `["abcd"]`는
+  동일한 PDA를 생성합니다. 충돌을 피하려면 고정 길이 seeds 또는 구분자를 사용하세요.
+  예를 들어 `["ab", "-", "cd"]`는 모호하지 않습니다. 공개 키나 `to_le_bytes()` 정수처럼
+  고정 길이 값은 영향을 받지 않습니다.
+</Security>
+
+<Security title="Scope signing PDAs narrowly">
+  자금에 대해 서명하는 PDA는 자신이 제어하는 사용자, 풀 또는 민트를 seeds에
+  포함해야 합니다. 하나의 글로벌 PDA(`["authority"]`)가 모든 사용자의 token account에 대한
+  권한을 가지면, 호출자가 목적지나 서명 대상 계정을 선택할 수 있게 하는 검증 누락 하나만으로
+  모든 계정의 자금이 탈취될 수 있습니다. `["vault", user_pubkey, mint_pubkey]`와 같은
+  엔터티별 seeds는 하나의 서명이 영향을 미칠 수 있는 범위를 제한합니다.
+</Security>
+
+## 예제: PDA 파생하기
+
+PDA를 파생하는 것은 주소를 계산할 뿐입니다. 해당 주소에 온체인 계정을 생성하지는
+않습니다. 계정은 별도의 instruction(일반적으로 CPI를 통한 `create_account`)으로
+명시적으로 생성해야 합니다.
+
+Solana SDK는 PDA 파생 함수를 제공합니다. 각 함수는 다음을 입력으로 받습니다:
+
+- **프로그램 ID**: PDA를 파생하는 데 사용되는 프로그램의 주소입니다. 이
+  프로그램은 PDA를 대신해 서명할 수 있습니다.
+- **선택적 seeds**: 문자열, 숫자, 다른 계정 주소 등 미리 정의된 입력값입니다.
+
+| SDK                                    | 함수                                                                                                                          |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `@solana/kit` (TypeScript)             | [`getProgramDerivedAddress`](https://github.com/anza-xyz/kit/blob/v2.1.0/packages/addresses/src/program-derived-address.ts#L157)  |
+| `@solana/web3.js` v3 (TypeScript)      | [`PublicKey.findProgramAddress`](https://github.com/solana-foundation/solana-web3.js/blob/main/packages/web3.js/src/publickey.ts) |
+| `@solana/web3.js` (레거시, TypeScript) | [`findProgramAddressSync`](https://github.com/solana-foundation/solana-web3.js/blob/v1.98.0/src/publickey.ts#L212)                |
+| `solana_sdk` (Rust)                    | [`find_program_address`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L800)                       |
+
+아래 예제는 Solana SDK를 사용해 PDA를 파생합니다. **&#9655; 실행**을 클릭하여
+코드를 실행하세요.
+
+### 문자열 seed로 PDA 파생하기
+
+아래 예제는 프로그램 ID와 선택적 문자열 seed를 사용해 PDA를 파생합니다.
+
+<Note>
+  이 페이지의 Rust 탭은 2.x Solana crate를 사용합니다. 다음 명령으로
+  의존성을 설치하세요(Rust 1.89 및 1.98에서 테스트됨):
+
+  ```bash
+  cargo add anyhow solana-sdk@2
+  cargo add tokio --features full
+  ```
+</Note>
+
+<CodeGroup>
+
+```ts Kit focus={4}
+import { Address, getProgramDerivedAddress } from "@solana/kit";
+
+const programAddress = "11111111111111111111111111111111" as Address;
+const seeds = ["helloWorld"];
+const [pda, bump] = await getProgramDerivedAddress({
+  programAddress,
+  seeds
+});
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+```ts title="Web3.js v3" focus={4}
+import { PublicKey } from "@solana/web3.js";
+
+const programAddress = new PublicKey("11111111111111111111111111111111");
+const seeds = [Buffer.from("helloWorld")];
+const [pda, bump] = await PublicKey.findProgramAddress(seeds, programAddress);
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+```rs Rust focus={7}
+use solana_sdk::pubkey::Pubkey;
+use std::str::FromStr;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let program_address = Pubkey::from_str("11111111111111111111111111111111")?;
+    let seeds: &[&[u8]] = &[b"helloWorld"];
+    let (pda, bump) = Pubkey::find_program_address(seeds, &program_address);
+
+    println!("PDA: {}", pda);
+    println!("Bump: {}", bump);
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)" focus={4}
+import { PublicKey } from "@solana/web3.js";
+
+const programAddress = new PublicKey("11111111111111111111111111111111");
+const seeds = [Buffer.from("helloWorld")];
+const [pda, bump] = PublicKey.findProgramAddressSync(seeds, programAddress);
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+</CodeGroup>
+
+### 주소 seed로 PDA 파생하기
+
+아래 예제는 프로그램 ID와 선택적 주소 seed를 사용해 PDA를 파생합니다.
+
+<CodeGroup>
+
+```ts Kit focus={8-11}
+import {
+  Address,
+  getAddressEncoder,
+  getProgramDerivedAddress
+} from "@solana/kit";
+
+const programAddress = "11111111111111111111111111111111" as Address;
+const addressEncoder = getAddressEncoder();
+const optionalSeedAddress = addressEncoder.encode(
+  "B9Lf9z5BfNPT4d5KMeaBFx8x1G4CULZYR1jA2kmxRDka" as Address
+);
+const seeds = [optionalSeedAddress];
+const [pda, bump] = await getProgramDerivedAddress({
+  programAddress,
+  seeds
+});
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+```ts title="Web3.js v3" focus={5-7}
+import { PublicKey } from "@solana/web3.js";
+
+const programAddress = new PublicKey("11111111111111111111111111111111");
+
+const optionalSeedAddress = new PublicKey(
+  "B9Lf9z5BfNPT4d5KMeaBFx8x1G4CULZYR1jA2kmxRDka"
+);
+const seeds = [optionalSeedAddress.toBytes()];
+const [pda, bump] = await PublicKey.findProgramAddress(seeds, programAddress);
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+```rs Rust focus={7}
+use solana_sdk::pubkey::Pubkey;
+use std::str::FromStr;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let program_address = Pubkey::from_str("11111111111111111111111111111111")?;
+    let optional_seed_address = Pubkey::from_str("B9Lf9z5BfNPT4d5KMeaBFx8x1G4CULZYR1jA2kmxRDka")?;
+    let seeds: &[&[u8]] = &[optional_seed_address.as_ref()];
+    let (pda, bump) = Pubkey::find_program_address(seeds, &program_address);
+
+    println!("PDA: {}", pda);
+    println!("Bump: {}", bump);
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)" focus={5-7}
+import { PublicKey } from "@solana/web3.js";
+
+const programAddress = new PublicKey("11111111111111111111111111111111");
+
+const optionalSeedAddress = new PublicKey(
+  "B9Lf9z5BfNPT4d5KMeaBFx8x1G4CULZYR1jA2kmxRDka"
+);
+const seeds = [optionalSeedAddress.toBuffer()];
+const [pda, bump] = PublicKey.findProgramAddressSync(seeds, programAddress);
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+</CodeGroup>
+
+### 여러 seeds로 PDA 파생하기
+
+아래 예제는 프로그램 ID와 여러 개의 선택적 seeds를 사용해 PDA를 파생합니다.
+
+<CodeGroup>
+
+```ts Kit focus={8-12}
+import {
+  Address,
+  getAddressEncoder,
+  getProgramDerivedAddress
+} from "@solana/kit";
+
+const programAddress = "11111111111111111111111111111111" as Address;
+const optionalSeedString = "helloWorld";
+const addressEncoder = getAddressEncoder();
+const optionalSeedAddress = addressEncoder.encode(
+  "B9Lf9z5BfNPT4d5KMeaBFx8x1G4CULZYR1jA2kmxRDka" as Address
+);
+const seeds = [optionalSeedString, optionalSeedAddress];
+const [pda, bump] = await getProgramDerivedAddress({
+  programAddress,
+  seeds
+});
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+```ts title="Web3.js v3" focus={4-7}
+import { PublicKey } from "@solana/web3.js";
+
+const programAddress = new PublicKey("11111111111111111111111111111111");
+const optionalSeedString = "helloWorld";
+const optionalSeedAddress = new PublicKey(
+  "B9Lf9z5BfNPT4d5KMeaBFx8x1G4CULZYR1jA2kmxRDka"
+);
+const seeds = [Buffer.from(optionalSeedString), optionalSeedAddress.toBytes()];
+const [pda, bump] = await PublicKey.findProgramAddress(seeds, programAddress);
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+```rs Rust focus={7-8}
+use solana_sdk::pubkey::Pubkey;
+use std::str::FromStr;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let program_address = Pubkey::from_str("11111111111111111111111111111111")?;
+    let optional_seed_bytes = b"helloWorld";
+    let optional_seed_address = Pubkey::from_str("B9Lf9z5BfNPT4d5KMeaBFx8x1G4CULZYR1jA2kmxRDka")?;
+    let seeds: &[&[u8]] = &[optional_seed_bytes, optional_seed_address.as_ref()];
+    let (pda, bump) = Pubkey::find_program_address(seeds, &program_address);
+
+    println!("PDA: {}", pda);
+    println!("Bump: {}", bump);
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)" focus={4-7}
+import { PublicKey } from "@solana/web3.js";
+
+const programAddress = new PublicKey("11111111111111111111111111111111");
+const optionalSeedString = "helloWorld";
+const optionalSeedAddress = new PublicKey(
+  "B9Lf9z5BfNPT4d5KMeaBFx8x1G4CULZYR1jA2kmxRDka"
+);
+const seeds = [Buffer.from(optionalSeedString), optionalSeedAddress.toBuffer()];
+const [pda, bump] = PublicKey.findProgramAddressSync(seeds, programAddress);
+
+console.log(`PDA: ${pda}`);
+console.log(`Bump: ${bump}`);
+```
+
+</CodeGroup>
+
+### 가능한 모든 bump 순회하기
+
+다음 예제는 가능한 모든 bump seed(255부터 0까지)를 사용한 PDA 파생을 보여주며,
+`find_program_address`가
+[canonical bump](#bump-seed)를 반환하는 방식을 설명합니다:
+
+<Warning>
+  이는 `sol_try_find_program_address`에 문서화된 현재의 canonical 탐색 동작(255부터
+  1까지 순회)과는 다릅니다.
+</Warning>
+
+<Info>
+  [`createProgramDerivedAddress`](https://github.com/anza-xyz/kit/blob/v2.1.0/packages/addresses/src/program-derived-address.ts#L101)
+  함수가 export되지 않기 때문에 Kit 예제는 포함되어 있지 않습니다.
+</Info>
+
+<CodeGroup>
+
+```ts title="Web3.js v3"
+import { PublicKey } from "@solana/web3.js";
+
+const programId = new PublicKey("11111111111111111111111111111111");
+const optionalSeed = "helloWorld";
+
+// Loop through all bump seeds (255 down to 0)
+for (let bump = 255; bump >= 0; bump--) {
+  try {
+    const PDA = await PublicKey.createProgramAddress(
+      [Buffer.from(optionalSeed), Buffer.from([bump])],
+      programId
+    );
+    console.log("bump " + bump + ": " + PDA);
+  } catch (error) {
+    console.log("bump " + bump + ": " + error);
+  }
+}
+```
+
+```rs Rust
+use solana_sdk::pubkey::Pubkey;
+use std::str::FromStr;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let program_id = Pubkey::from_str("11111111111111111111111111111111")?;
+    let optional_seed = b"helloWorld";
+
+    // Loop through all bump seeds (255 down to 0)
+    for bump in (0..=255).rev() {
+        match Pubkey::create_program_address(&[optional_seed.as_ref(), &[bump]], &program_id) {
+            Ok(pda) => println!("bump {}: {}", bump, pda),
+            Err(err) => println!("bump {}: {}", bump, err),
+        }
+    }
+
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { PublicKey } from "@solana/web3.js";
+
+const programId = new PublicKey("11111111111111111111111111111111");
+const optionalSeed = "helloWorld";
+
+// Loop through all bump seeds (255 down to 0)
+for (let bump = 255; bump >= 0; bump--) {
+  try {
+    const PDA = PublicKey.createProgramAddressSync(
+      [Buffer.from(optionalSeed), Buffer.from([bump])],
+      programId
+    );
+    console.log("bump " + bump + ": " + PDA);
+  } catch (error) {
+    console.log("bump " + bump + ": " + error);
+  }
+}
+```
+
+</CodeGroup>
+
+<CodeGroup>
+
+```sh title="Expected TS Output (Web3.js v3)"
+bump 255: SolanaError: Invalid seeds; point must fall off the Ed25519 curve.
+bump 254: 46GZzzetjCURsdFPb7rcnspbEMnCBXe9kpjrsZAkKb6X
+bump 253: GBNWBGxKmdcd7JrMnBdZke9Fumj9sir4rpbruwEGmR4y
+bump 252: THfBMgduMonjaNsCisKa7Qz2cBoG1VCUYHyso7UXYHH
+bump 251: EuRrNqJAofo7y3Jy6MGvF7eZAYegqYTwH2dnLCwDDGdP
+bump 250: SolanaError: Invalid seeds; point must fall off the Ed25519 curve.
+...
+// remaining bump outputs
+```
+
+```sh title="Expected TS Output (legacy web3.js 1.x)"
+bump 255: Error: Invalid seeds, address must fall off the curve
+bump 254: 46GZzzetjCURsdFPb7rcnspbEMnCBXe9kpjrsZAkKb6X
+bump 253: GBNWBGxKmdcd7JrMnBdZke9Fumj9sir4rpbruwEGmR4y
+bump 252: THfBMgduMonjaNsCisKa7Qz2cBoG1VCUYHyso7UXYHH
+bump 251: EuRrNqJAofo7y3Jy6MGvF7eZAYegqYTwH2dnLCwDDGdP
+bump 250: Error: Invalid seeds, address must fall off the curve
+...
+// remaining bump outputs
+```
+
+```sh title="Expected Rust Output"
+bump 255: Provided seeds do not result in a valid address
+bump 254: 46GZzzetjCURsdFPb7rcnspbEMnCBXe9kpjrsZAkKb6X
+bump 253: GBNWBGxKmdcd7JrMnBdZke9Fumj9sir4rpbruwEGmR4y
+bump 252: THfBMgduMonjaNsCisKa7Qz2cBoG1VCUYHyso7UXYHH
+bump 251: EuRrNqJAofo7y3Jy6MGvF7eZAYegqYTwH2dnLCwDDGdP
+bump 250: Provided seeds do not result in a valid address
+...
+// remaining bump outputs
+```
+
+</CodeGroup>
+
+이 예제에서 bump 255는 곡선 위의 주소를 생성하므로 실패합니다. 처음으로 유효한
+bump는 254이며, 이것이 canonical bump입니다.

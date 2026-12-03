@@ -1,0 +1,211 @@
+---
+title: Sacar Fundos
+description:
+  Saque tokens de uma instância do Private Channels de volta para a sua carteira Solana
+---
+
+<Info>
+  Esta página documenta o design da Sparse Merkle Tree no commit `c9e2240` do
+  solana-private-channels, a origem do programa implantado na devnet (consulte
+  [Instalação](/developers/docs/tools/private-channels/quickstart/installation)).
+  Desde o commit `46a8e24` (2026-09-09), o `main` upstream usa um bitmap de
+  saques onchain, e os clientes gerados a partir do `main` não incluem
+  os parâmetros da SMT nem `ResetSmtRoot`.
+</Info>
+
+## Visão geral
+
+Sacar do Private Channels é um processo de duas etapas. Primeiro, o usuário queima
+o saldo de tokens no lado do canal chamando `WithdrawFunds` no Withdraw
+Program. Depois, um operador chama `ReleaseFunds` no Escrow Program (devnet,
+neste passo a passo) com uma prova de exclusão válida da Sparse Merkle Tree para liberar
+os fundos. A prova da SMT garante que cada nonce de saque só possa ser usado uma vez,
+evitando gasto duplo.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## Etapa 1: Iniciar o saque no canal
+
+Chame `WithdrawFunds` no Withdraw Program para queimar o seu saldo no lado do canal.
+Use a variante `Async`, que deriva automaticamente a PDA `tokenAccount` e é a
+forma recomendada para uso em produção:
+
+<Note>
+  `userSigner` deve ser um `TransactionSendingSigner`, como um signer de carteira de
+  `@solana/kit-plugin-wallet`. Com um `KeyPairSigner` comum,
+  `assertIsTransactionMessageWithSingleSendingSigner` lança `No
+  TransactionSendingSigner was identified` e nada é enviado. Para scripts
+  com keypair, substitua as duas últimas chamadas por `signTransactionMessageWithSigners`
+  mais `sendAndConfirmTransactionFactory`, ou use `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- ID do Withdraw Program: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Envie esta transação ao gateway (`http://localhost:8899`), não a uma
+  RPC pública da Solana
+- Se `destination` for informado, os fundos liberados vão para essa carteira em vez da
+  do signer
+
+## O que esperar
+
+Nenhuma outra ação é necessária após chamar `WithdrawFunds`. Os serviços do
+operador cuidam da liquidação automaticamente:
+
+1. `indexer-private-channel` consulta o canal a cada 1 segundo em busca de eventos de queima
+   e grava um registro de saque pendente quando o seu é detectado
+2. `operator-private-channel` consulta o banco de dados a cada 1 segundo em busca de registros
+   pendentes e envia `ReleaseFunds` ao Escrow Program na devnet da Solana
+   com a prova de exclusão da SMT necessária; ele verifica a confirmação na devnet até
+   5 vezes em intervalos de 400 ms antes de tentar novamente
+
+Os fundos normalmente aparecem na sua carteira devnet em poucos segundos em condições
+normais.
+
+## Como o operador liquida (referência)
+
+Após a queima no lado do canal, um operador provisionado deve chamar `ReleaseFunds` no
+Escrow Program com uma prova de exclusão válida da SMT; o operador não pode liberar
+os fundos sem provar que o nonce de saque nunca foi usado. Esta etapa
+é tratada automaticamente por `operator-private-channel`; você não precisa
+chamá-la por conta própria.
+
+O operador fornece:
+
+- `amount`: deve corresponder ao valor queimado
+- `user`: carteira de destino na devnet
+- `new_withdrawal_root`: raiz da SMT atualizada após este saque
+- `transaction_nonce`: nonce único para esta folha
+- `sibling_proofs`: 512 bytes (16 hashes irmãos de 32 bytes para a prova da árvore)
+
+## Verificar
+
+Depois que a chamada do operador for confirmada, verifique o saldo de tokens na devnet:
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+Ou via RPC:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## Você concluiu o Quickstart
+
+Você executou o ciclo completo do Private Channels na devnet: depositou tokens SPL no
+escrow, enviou uma transferência offchain pelo gateway e sacou os fundos
+de volta para a sua carteira devnet.
+
+<Columns cols={2}>
+  <Card
+    title="Ciclo de vida do canal"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    Entenda em profundidade os participantes e todo o fluxo do depósito ao saque.
+  </Card>
+  <Card
+    title="Autenticação e funções"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Adicione autenticação JWT à sua integração.
+  </Card>
+  <Card
+    title="Referência de Release Funds"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    Referência completa da instrução ReleaseFunds para ferramentas de operador.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Entenda como as provas de saque evitam o gasto duplo.
+  </Card>
+</Columns>

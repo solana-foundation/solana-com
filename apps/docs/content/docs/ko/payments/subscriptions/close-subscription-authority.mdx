@@ -1,0 +1,156 @@
+---
+title: Subscription Authority 닫기
+sidebarTitle: "Subscription Authority 닫기"
+description: 사용자의 Subscription Authority 계정을 닫는 방법을 안내합니다.
+---
+
+Subscription Authority는 프로그램이 사용자의 token account에 대한 SPL Token
+delegate로 사용하는 PDA입니다. 해당 mint에 대해 활성 상태의 fixed delegation,
+recurring delegation, subscription delegation이 더 이상 없을 때 닫으세요.
+
+닫으면 계정의 rent가 자금을 댄 주체(사용자 또는 비용을 부담한 payer)에게
+반환됩니다. 활성 delegation을 먼저 모두 닫으세요.
+
+닫는다고 해서 SPL Token delegate 승인이 해제되는 것은 **아닙니다**. PDA가 사라지면
+승인은 효력이 없지만, 취소하기 전까지 token account에 남아 있습니다. 자세한 내용은
+[Delegate 승인 취소](#revoke-the-delegate-approval)를 참고하세요.
+
+로컬 네트워크에서 이 스니펫을 실행하려면 먼저
+[로컬 환경을 설정](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment)하세요.
+
+## Authority 닫기
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import {
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    await client.subscriptions.instructions
+      .closeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        // Include this only when a sponsor funded the Subscription Authority.
+        receiver: sponsorSigner.address,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use solana_instruction::AccountMeta;
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let rent_receiver: Address = address!("ACCOUNT_THAT_FUNDED_RENT_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let close_ix = CloseSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .subscription_authority(subscription_authority)
+        // Include this only when a sponsor funded the Subscription Authority.
+        .add_remaining_account(AccountMeta::new(rent_receiver, false))
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Delegate 승인 취소
+
+`RevokeSubscriptionAuthority`는 사용자가 서명한 token program의 `Revoke`를 호출하여
+사용자의 token account에서 delegate 승인을 해제합니다. Subscription Authority가 아직
+열려 있으면 함께 닫고 rent를 반환합니다(스폰서가 비용을 부담한 경우 `receiver`를
+전달하세요). 이에 따라 순서가 정해집니다.
+
+- 모든 것을 종료하려면 `CloseSubscriptionAuthority`를 먼저, `RevokeSubscriptionAuthority`를
+  그다음에 전송하세요. 별도의 트랜잭션으로 보내거나 해당 순서대로 하나의 트랜잭션에 담아 보낼 수 있습니다.
+- `RevokeSubscriptionAuthority`만 단독으로 전송해도 Subscription Authority가 함께
+  닫힙니다. 해당 mint에 활성 delegation이나 subscription이 없는 경우에만 이렇게 하세요.
+  Subscription Authority가 사라지면 이들이 더 이상 작동하지 않기 때문입니다.
+- `RevokeSubscriptionAuthority` 이후에는 `CloseSubscriptionAuthority`를 절대 전송하지
+  마세요. 계정이 이미 닫혀 있으므로 invalid account owner 오류와 함께 닫기가 실패합니다.
+
+mint를 소유한 token program을 전달하세요. SPL Token mint에는 `TOKEN_PROGRAM_ADDRESS`를,
+Token-2022 mint에는 (`@solana-program/token-2022`의) `TOKEN_2022_PROGRAM_ADDRESS`를
+사용합니다.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+    await client.subscriptions.instructions
+      .revokeSubscriptionAuthority({
+        user: userSigner,
+        tokenMint,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use solana_address::{address, Address};
+    use subscriptions::{generated::instructions::*, SUBSCRIPTIONS_ID};
+
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let revoke_ix = RevokeSubscriptionAuthorityBuilder::new()
+        .user(user)
+        .user_ata(user_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .subscription_authority(subscription_authority)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## 참고 사항
+
+- 사용자가 닫기 트랜잭션에 서명합니다.
+- 스폰서가 Subscription Authority의 비용을 부담한 경우, 기록된 payer에게 rent가 반환되도록
+  해당 스폰서 계정을 `receiver`로 전달하세요.
+- Subscription Authority를 닫기 전에 fixed, recurring, subscription delegation PDA를
+  먼저 닫으세요.
+- 사용자가 나중에 새 delegation을 만들면 같은 mint에 대해 새 Subscription
+  Authority를 초기화하세요.
+- 닫는다고 해서 token delegate 승인이 해제되지는 않습니다. 사용자의
+  token account에서 이를 제거하려면 닫은 후 `RevokeSubscriptionAuthority`를 전송하세요.

@@ -1,0 +1,106 @@
+---
+title: 変更ルール
+sidebarTitle: "変更ルール"
+description:
+  Solanaアカウントのlamports、データ、オーナー、実行可能フラグ、借用セマンティクスを変更する際に、ランタイムが強制するルールです。
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+<Info>
+  **概要**
+
+  各instructionの実行後にランタイムがチェックします。lamportsの引き落としやデータの変更ができるのはオーナーのみで、データはinstructionごとに最大10 KiBまで拡張できます。オーナーを変更するにはデータがゼロ初期化されている必要があり、実行可能フラグは元に戻せません。
+</Info>
+
+Solanaランタイムは、各instructionの実行後に
+[`BorrowedInstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L722-L727)
+のメソッドを通じてこれらのルールを強制します。各ルールは変更が行われた時点でチェックされ、いずれかのチェックに失敗するとトランザクションはロールバックされます。
+
+## Lamportsのルール
+
+| ルール                                                  | 強制方法                                                                                                                                                                                                                          | エラー                         |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| lamportsを引き落とせるのはオーナーのみ                     | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L785): `lamports < current` の場合に `is_owned_by_current_program()` をチェック                                                         | `ExternalAccountLamportSpend` |
+| 読み取り専用アカウントのlamportsは変更不可       | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L788-L789): `is_writable()` をチェック                                                                                                   | `ReadonlyLamportChange`       |
+| どのプログラムでも書き込み可能なアカウントにlamportsを加算可能 | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L789): オーナーシップのチェックは新しい残高が現在の残高より少ない場合にのみ適用され、書き込み可能チェックは引き続き適用される | `ReadonlyLamportChange`       |
+| instruction全体でlamportsの収支が一致している必要がある           | [`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398): `get_lamports_delta() == 0` を検証                                                                          | `UnbalancedInstruction`       |
+
+## データのルール
+
+| ルール                                         | 強制方法                                                                                                                                                                                                                          | エラー                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| データを変更できるのはオーナーのみ               | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1013-L1023): `is_owned_by_current_program()` をチェック                                                                          | `ExternalAccountDataModified`        |
+| 読み取り専用アカウントのデータは変更不可 | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1015-L1016): `is_writable()` をチェック                                                                                          | `ReadonlyDataModified`               |
+| データのサイズを変更できるのはオーナーのみ               | [`can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1027-L1037): `new_len != old_len` の場合に `is_owned_by_current_program()` をチェック                                                | `AccountDataSizeChanged`             |
+| データサイズの上限: 10 MiB                        | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L315-L332): `new_len <= MAX_ACCOUNT_DATA_LEN` をチェック                                    | `InvalidRealloc`                     |
+| instructionあたりの最大増加量: 10 KiB           | [`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L626-L629) でのデシリアライズ時: `post_len - pre_len <= MAX_PERMITTED_DATA_INCREASE` をチェック                    | `InvalidRealloc`                     |
+| トランザクションあたりの最大増加量: 20 MiB           | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L324-L330): 累積の `resize_delta <= MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` をチェック | `MaxAccountsDataAllocationsExceeded` |
+
+## オーナーのルール
+
+| ルール                                          | 強制方法                                                                                                                                     | エラー               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| オーナーを再割り当てできるのは現在のオーナーのみ | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L753-L755): `is_owned_by_current_program()` をチェック | `ModifiedProgramId` |
+| アカウントは書き込み可能である必要がある                      | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L757-L759): `is_writable()` をチェック                 | `ModifiedProgramId` |
+| データはゼロ初期化されている必要がある                 | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L761-L763): `is_zeroed(data)` をチェック               | `ModifiedProgramId` |
+
+<Security title="These rules limit writes, not reads">
+  どのプログラムも、渡されたアカウントであれば何でも読み取ることができます。オーナーを確認せずにアカウントをデシリアライズするプログラムは、攻撃者が自身のプログラムで作成した、任意のアドレスにあるデータを読み取ってしまう可能性があります。データを信頼する前に、オーナーを確認してください:
+
+  ```rust title="Native Rust"
+  if config_account.owner != program_id {
+      return Err(ProgramError::IncorrectProgramId);
+  }
+  ```
+
+  Anchorでは、`Account<'info, T>` がオーナーとアカウントディスクリミネータの両方をチェックします。`UncheckedAccount` と `AccountInfo` はどちらもチェックしません。
+</Security>
+
+## 実行可能フラグのルール
+
+| ルール                            | 強制方法                                                                                                                                               | エラー                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| アカウントはrent免除である必要がある     | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L961-L967): `rent.is_exempt(lamports, data_len)` をチェック | `ExecutableAccountNotRentExempt` |
+| フラグを設定できるのはオーナーのみ | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L969-L971): `is_owned_by_current_program()` をチェック      | `ExecutableModified`             |
+| アカウントは書き込み可能である必要がある        | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L973-L975): `is_writable()` をチェック                      | `ExecutableModified`             |
+
+## rentの状態遷移
+
+アカウントは、次の3つの
+[`RentState`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L19-L30)
+の値のいずれかになります。`Uninitialized`(0 lamports)、`RentPaying`(0より大きく、rent免除の最小額未満)、`RentExempt`(最小額以上)です。
+許可されない遷移は `TransactionError::InsufficientFundsForRent` となります。
+
+ランタイムは、次の関数を通じてこれらのルールを強制します:
+[`transition_allowed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L107-L126)
+
+- どのアカウントも `Uninitialized`(クローズ)または `RentExempt` に遷移できます。
+- `Uninitialized` や `RentExempt` から `RentPaying` に遷移できるアカウントはありません。すべての新規アカウントはrent免除である必要があります。
+
+<Security title="Close accounts completely">
+  ランタイムは、lamportsがゼロのアカウントをトランザクションの終了後にのみ削除します。それまでの間、同じトランザクション内の後続のinstructionがlamportsを送り返し、以前のデータのままアカウントを再利用できてしまいます。アカウントをクローズする際は、次の手順を行ってください:
+
+  1. すべてのlamportsを送金先に移す。
+  2. データの長さをゼロに縮小するか、データをゼロクリアする。
+  3. アカウントの割り当てをSystem Programに戻す。
+
+  Anchorの `close = destination` 制約は、この3つをすべて行います。アカウントを手動でクローズするプログラムでは、すでにクローズ済みとマークされているアカウントも拒否するようにしてください。
+</Security>
+
+## アカウントの借用ルール
+
+instructionの実行中、ランタイムはアカウントに対してシングルライターの借用セマンティクスを強制します。プログラムは、アカウントへの可変参照を1つ、または不変参照を複数取得できますが、両方を同時に取得することはできません。すでに可変借用されているアカウントを借用しようとした場合(またはすでに不変借用されているアカウントを可変借用しようとした場合)、
+[`try_borrow()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L498-L508)
+および
+[`try_borrow_mut()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L512-L520)
+によって、instructionは `AccountBorrowFailed` で失敗します。
+借用が残ったままinstructionが完了した場合、ランタイムは
+[`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L374-L385)
+で `AccountBorrowOutstanding` を返します。

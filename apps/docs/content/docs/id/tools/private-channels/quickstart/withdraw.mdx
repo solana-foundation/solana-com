@@ -1,0 +1,211 @@
+---
+title: Tarik Dana
+description:
+  Tarik token dari instans Private Channels kembali ke dompet Solana Anda
+---
+
+<Info>
+  Halaman ini mendokumentasikan desain Sparse Merkle Tree pada commit
+  `c9e2240` solana-private-channels, yaitu sumber program yang di-deploy ke devnet (lihat
+  [Instalasi](/developers/docs/tools/private-channels/quickstart/installation)).
+  Sejak commit `46a8e24` (2026-09-09), `main` upstream menggunakan bitmap
+  penarikan onchain, dan klien yang dihasilkan dari `main` tidak menyertakan
+  parameter SMT maupun `ResetSmtRoot`.
+</Info>
+
+## Ikhtisar
+
+Penarikan dari Private Channels adalah proses dua langkah. Pertama, pengguna membakar
+saldo token sisi channel mereka dengan memanggil `WithdrawFunds` pada Withdraw
+Program. Kedua, operator memanggil `ReleaseFunds` pada Escrow Program (devnet,
+dalam panduan ini) dengan bukti pengecualian Sparse Merkle Tree yang valid untuk melepaskan
+dana. Bukti SMT memastikan setiap nonce penarikan hanya dapat digunakan sekali,
+sehingga mencegah double-spend.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## Langkah 1: Mulai Penarikan di Channel
+
+Panggil `WithdrawFunds` pada Withdraw Program untuk membakar saldo sisi channel Anda.
+Gunakan varian `Async`, yang secara otomatis menurunkan PDA `tokenAccount` dan merupakan
+bentuk yang direkomendasikan untuk penggunaan produksi:
+
+<Note>
+  `userSigner` harus berupa `TransactionSendingSigner`, seperti signer dompet dari
+  `@solana/kit-plugin-wallet`. Dengan `KeyPairSigner` biasa,
+  `assertIsTransactionMessageWithSingleSendingSigner` akan melempar `No
+  TransactionSendingSigner was identified` dan tidak ada yang terkirim. Untuk skrip
+  keypair, ganti dua pemanggilan terakhir dengan `signTransactionMessageWithSigners`
+  ditambah `sendAndConfirmTransactionFactory`, atau gunakan `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- Withdraw Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Kirim transaksi ini ke gateway (`http://localhost:8899`), bukan ke RPC Solana
+  publik
+- Jika `destination` diberikan, dana yang dilepaskan akan masuk ke dompet tersebut, bukan ke dompet
+  signer
+
+## Apa yang Diharapkan
+
+Tidak diperlukan tindakan lebih lanjut setelah memanggil `WithdrawFunds`. Layanan
+operator menangani penyelesaian secara otomatis:
+
+1. `indexer-private-channel` melakukan polling pada channel setiap 1 detik untuk mendeteksi event burn
+   dan menulis catatan penarikan tertunda saat penarikan Anda terdeteksi
+2. `operator-private-channel` melakukan polling pada database setiap 1 detik untuk mencari catatan
+   tertunda dan mengirimkan `ReleaseFunds` ke Escrow Program di Solana devnet
+   dengan bukti pengecualian SMT yang diperlukan; ia melakukan polling konfirmasi devnet hingga
+   5 kali dengan interval 400 ms sebelum mencoba ulang
+
+Dana biasanya muncul di dompet devnet Anda dalam beberapa detik pada kondisi
+normal.
+
+## Cara Operator Menyelesaikan Penarikan (Referensi)
+
+Setelah burn di sisi channel, operator yang telah diprovisikan harus memanggil `ReleaseFunds` pada
+Escrow Program dengan bukti pengecualian SMT yang valid; operator tidak dapat melepaskan
+dana tanpa membuktikan bahwa nonce penarikan belum pernah digunakan sebelumnya. Langkah ini
+diurus secara otomatis oleh `operator-private-channel`; Anda tidak perlu memanggilnya
+sendiri.
+
+Operator menyediakan:
+
+- `amount`: harus sesuai dengan jumlah yang dibakar
+- `user`: dompet penerima di devnet
+- `new_withdrawal_root`: root SMT yang diperbarui setelah penarikan ini
+- `transaction_nonce`: nonce unik untuk leaf ini
+- `sibling_proofs`: 512 byte (16 x hash sibling 32 byte untuk bukti tree)
+
+## Verifikasi
+
+Setelah panggilan operator terkonfirmasi, periksa saldo token devnet Anda:
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+Atau melalui RPC:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## Anda Telah Menyelesaikan Quickstart
+
+Anda telah menjalankan siklus penuh Private Channels di devnet: menyetor token SPL ke
+escrow, mengirim transfer offchain melalui gateway, dan menarik dana
+kembali ke dompet devnet Anda.
+
+<Columns cols={2}>
+  <Card
+    title="Siklus Hidup Channel"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    Pahami peserta dan alur lengkap dari deposit hingga penarikan secara mendalam.
+  </Card>
+  <Card
+    title="Autentikasi & Peran"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Tambahkan autentikasi JWT ke integrasi Anda.
+  </Card>
+  <Card
+    title="Referensi Release Funds"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    Referensi lengkap instruksi ReleaseFunds untuk tooling operator.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Pahami bagaimana bukti penarikan mencegah double-spend.
+  </Card>
+</Columns>

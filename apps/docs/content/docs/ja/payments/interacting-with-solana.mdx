@@ -1,0 +1,189 @@
+---
+title: Solana との連携
+description: ネットワークに接続してブロックチェーンデータを調べる
+---
+
+このページでは、`@solana/kit` と Solana CLI を使った Solana への接続と、決済で使用する RPC メソッドについて説明します。また、エクスプローラーを使って決済を確認し、問題をデバッグする方法も紹介します。
+
+## Solana への接続
+
+コードは RPC エンドポイントを通じてネットワークと通信します。
+
+<Danger>
+  **本番環境でパブリック RPC を使用しないでください**
+
+  パブリックエンドポイント（`api.mainnet.solana.com`、`api.devnet.solana.com`）にはレート制限があり、SLA もありません。本番環境では [RPC プロバイダー](/developers/docs/rpc/providers)を使用してください。
+</Danger>
+
+RPC クライアントを作成します:
+
+<CodeGroup>
+
+```ts Kit
+import { createSolanaRpc, createSolanaRpcSubscriptions } from "@solana/kit";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const rpcSubscriptions = createSolanaRpcSubscriptions(
+  "wss://api.mainnet.solana.com"
+);
+```
+
+```bash CLI
+solana config set --url https://api.mainnet.solana.com
+solana config get # to verify the connection
+```
+
+</CodeGroup>
+
+<Note>
+  開発には、devnet（`https://api.devnet.solana.com`）、または [Surfpool](/developers/docs/intro/installation/surfpool-cli-basics) などのローカル validator を使用してください。
+</Note>
+
+## 一般的な RPC メソッド
+
+以下は、決済フローで最もよく使われる [RPC メソッド](/developers/docs/rpc)です。
+
+### アカウント情報の取得
+
+[`getAccountInfo`](/developers/docs/rpc/http/getaccountinfo) は、任意のアカウントの SOL 残高、所有者、データ、その他のメタデータを返します。`data` フィールドは `[base64String, "base64"]` のタプルです。`getBase64Codec` で文字列をバイトに変換し、そのアカウント用のコーデック（token account の場合は `getTokenCodec` など）でデコードします。
+
+<CodeGroup>
+
+```ts Kit
+const accountInfo = await rpc
+  .getAccountInfo(address("7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St"), {
+    encoding: "base64"
+  })
+  .send();
+
+// `value` is null when the account does not exist
+if (!accountInfo.value) throw new Error("Account not found");
+
+// `data` is a `[base64String, "base64"]` tuple
+const dataBytes = getBase64Codec().encode(accountInfo.value.data[0]);
+const parsedTokenData = getTokenCodec().decode(dataBytes);
+
+console.log(parsedTokenData);
+```
+
+```bash CLI
+solana account 7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St
+```
+
+</CodeGroup>
+
+### トークン残高の取得
+
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance) は、token account の残高を返します:
+
+<CodeGroup>
+
+```ts Kit
+const balance = await rpc.getTokenAccountBalance(tokenAccountAddress).send();
+
+console.log(balance.value.uiAmount); // Human-readable (e.g., 100.50)
+console.log(balance.value.amount); // Base units (e.g., "100500000")
+```
+
+```bash CLI
+spl-token balance --address 7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St
+```
+
+</CodeGroup>
+
+### トランザクションの構築
+
+すべてのトランザクションには、最新の blockhash が必要です。[`getLatestBlockhash`](/developers/docs/rpc/http/getlatestblockhash) で取得します:
+
+<CodeGroup>
+
+```ts Kit
+const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+```
+
+```bash CLI
+curl https://api.mainnet.solana.com -X POST -H "Content-Type: application/json" -d '
+  {"jsonrpc":"2.0","id":1,"method":"getLatestBlockhash","params":[{"commitment":"finalized"}]}
+'
+```
+
+</CodeGroup>
+
+> blockhash は 150 ブロックで期限切れになります（200ms の slot で約 30 秒）。署名して送信する直前に
+> 新しいものを取得してください。
+
+### トランザクションステータスの確認
+
+[`getSignatureStatuses`](/developers/docs/rpc/http/getsignaturestatuses) で、トランザクションが確定したかどうかを確認します:
+
+<CodeGroup>
+
+```ts Kit
+const status = await rpc.getSignatureStatuses([signature]).send();
+
+const result = status.value[0];
+// result.confirmationStatus: "processed" | "confirmed" | "finalized"
+```
+
+```bash CLI
+solana confirm <SIGNATURE>
+# For more details:
+solana confirm <SIGNATURE> -v
+```
+
+</CodeGroup>
+
+### トランザクション詳細の取得
+
+[`getTransaction`](/developers/docs/rpc/http/gettransaction) で、確定済みトランザクションの詳細を取得します:
+
+<CodeGroup>
+
+```ts Kit
+const transaction = await rpc
+  .getTransaction(signature, {
+    encoding: "json",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+```
+
+```bash CLI
+solana transaction-history <ADDRESS> --limit 1 -v
+# Or decode a specific transaction:
+solana confirm <SIGNATURE> -v
+```
+
+</CodeGroup>
+
+### トランザクション履歴
+
+[`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress) で、アドレスの最近のトランザクションを一覧表示します:
+
+<CodeGroup>
+
+```ts Kit
+const signatures = await rpc
+  .getSignaturesForAddress(walletAddress, { limit: 10 })
+  .send();
+```
+
+```bash CLI
+solana transaction-history <ADDRESS> --limit 10
+```
+
+</CodeGroup>
+
+> Webhook やリアルタイムの入金検知については、
+> [決済の受け付け](/developers/docs/payments/accept-payments)を参照してください。
+
+## 公開データの探索
+
+すべてのトランザクション、token account、mint は公開されています。[Solana Explorer](https://explorer.solana.com)、[SolanaFM](https://solana.fm)、[Solscan](https://solscan.io)、[Orb](https://www.orbmarkets.io/) などのブロックエクスプローラーを使えば、コードを書かずに、決済の確認、残高の確認、失敗したトランザクションのデバッグ、mint の供給量・小数桁数・権限の調査ができます。例:
+
+- [USDC の mint](https://explorer.solana.com/address/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v):
+  供給量、保有者、トランザクション
+- [USDC の送金](https://explorer.solana.com/tx/3d2mQChCbqM5iogAN5PZw7KGZuVtQq3LbwU8hk55u4iUvYH1XJ7SQVQpWwoZj43MtthBqGBoqGBe9fn4Bo1VznjG):
+  1 件の決済の詳細
+- [USDG の token account](https://explorer.solana.com/address/7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St):
+  1 つのウォレットの USDG 残高とトランザクション履歴

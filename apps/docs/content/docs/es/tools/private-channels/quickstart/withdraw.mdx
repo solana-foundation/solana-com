@@ -1,0 +1,211 @@
+---
+title: Retirar fondos
+description:
+  Retira tokens de una instancia de Private Channels a tu billetera de Solana
+---
+
+<Info>
+  Esta página documenta el diseño del Sparse Merkle Tree en el commit `c9e2240` de solana-private-channels,
+  el código fuente del programa desplegado en devnet (consulta
+  [Instalación](/developers/docs/tools/private-channels/quickstart/installation)).
+  Desde el commit `46a8e24` (2026-09-09), la rama `main` de upstream usa en su lugar un bitmap de retiros
+  onchain, y los clientes generados desde `main` no incluyen
+  los parámetros del SMT ni `ResetSmtRoot`.
+</Info>
+
+## Descripción general
+
+Retirar fondos de Private Channels es un proceso de dos pasos. Primero, el usuario quema
+su saldo de tokens en el canal llamando a `WithdrawFunds` en el programa Withdraw
+(Withdraw Program). Segundo, un operador llama a `ReleaseFunds` en el programa Escrow (Escrow Program, en devnet
+en este tutorial) con una prueba de exclusión válida del Sparse Merkle Tree para liberar
+los fondos. La prueba del SMT garantiza que cada nonce de retiro solo pueda usarse una vez,
+lo que evita el doble gasto.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## Paso 1: Iniciar el retiro en el canal
+
+Llama a `WithdrawFunds` en el Withdraw Program para quemar tu saldo en el canal.
+Usa la variante `Async`, que deriva automáticamente la PDA `tokenAccount` y es la
+forma recomendada para uso en producción:
+
+<Note>
+  `userSigner` debe ser un `TransactionSendingSigner`, como un firmante de billetera de
+  `@solana/kit-plugin-wallet`. Con un `KeyPairSigner` ordinario,
+  `assertIsTransactionMessageWithSingleSendingSigner` lanza `No
+  TransactionSendingSigner was identified` y no se envía nada. Para scripts con
+  keypair, reemplaza las dos últimas llamadas por `signTransactionMessageWithSigners`
+  más `sendAndConfirmTransactionFactory`, o usa `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- ID del Withdraw Program: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Envía esta transacción al gateway (`http://localhost:8899`), no a un
+  RPC público de Solana
+- Si se proporciona `destination`, los fondos liberados van a esa billetera en lugar de a la
+  del firmante
+
+## Qué esperar
+
+No se requiere ninguna acción adicional después de llamar a `WithdrawFunds`. Los servicios
+del operador gestionan la liquidación automáticamente:
+
+1. `indexer-private-channel` consulta el canal cada 1 segundo en busca de eventos de quema
+   y escribe un registro de retiro pendiente cuando detecta el tuyo
+2. `operator-private-channel` consulta la base de datos cada 1 segundo en busca de registros
+   pendientes y envía `ReleaseFunds` al Escrow Program en Solana devnet
+   con la prueba de exclusión del SMT requerida; consulta la confirmación en devnet hasta
+   5 veces a intervalos de 400 ms antes de reintentar
+
+Los fondos suelen aparecer en tu billetera de devnet en unos pocos segundos en condiciones
+normales.
+
+## Cómo liquida el operador (referencia)
+
+Después de la quema en el canal, un operador aprovisionado debe llamar a `ReleaseFunds` en
+el Escrow Program con una prueba de exclusión del SMT válida; el operador no puede liberar
+fondos sin demostrar que el nonce de retiro no se ha usado antes. Este paso
+lo gestiona automáticamente `operator-private-channel`; no necesitas llamarlo
+tú mismo.
+
+El operador proporciona:
+
+- `amount`: debe coincidir con el importe quemado
+- `user`: billetera de destino en devnet
+- `new_withdrawal_root`: raíz del SMT actualizada tras este retiro
+- `transaction_nonce`: nonce único para esta hoja
+- `sibling_proofs`: 512 bytes (16 hashes hermanos de 32 bytes para la prueba del árbol)
+
+## Verificar
+
+Después de que se confirme la llamada del operador, comprueba tu saldo de tokens en devnet:
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+O mediante RPC:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## Has completado el Quickstart
+
+Has ejecutado el ciclo completo de Private Channels en devnet: depositaste tokens SPL en
+el escrow, enviaste una transferencia offchain a través del gateway y retiraste fondos
+a tu billetera de devnet.
+
+<Columns cols={2}>
+  <Card
+    title="Ciclo de vida del canal"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    Comprende en profundidad los participantes y el flujo completo desde el depósito hasta el retiro.
+  </Card>
+  <Card
+    title="Autenticación y roles"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Añade autenticación JWT a tu integración.
+  </Card>
+  <Card
+    title="Referencia de Release Funds"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    Referencia completa de la instrucción ReleaseFunds para herramientas de operador.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Comprende cómo las pruebas de retiro evitan el doble gasto.
+  </Card>
+</Columns>

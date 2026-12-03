@@ -1,0 +1,212 @@
+---
+title: Ajonaikaiset tapahtumat
+description:
+  Seuraa transaktioita, slot-tickejä, tilien suoratoistoa ja ajonaikaisia virheitä testin sisältä. Rust tarjoaa kanavan, JS tarjoaa drain-metodin.
+---
+
+Surfnetin ajonaikainen ympäristö lähettää rakenteisten tapahtumien virran, joka kattaa transaktioiden
+käsittelyn, slot-tickit, tilien suoratoiston, aikamatkustuksen ja virheet. SDK
+tarjoaa tämän virran, jotta testeissä voi tehdä väitteitä ajonaikaisesta toiminnasta ilman
+lokien jäsentämistä.
+
+## Rust: kanavan vastaanotin
+
+`Surfnet::events()` palauttaa viittauksen
+`crossbeam_channel::Receiver<SimnetEvent>`-vastaanottimeen, johon ajonaikainen ympäristö julkaisee tapahtumia. Tyhjennä
+se `try_iter()`-kutsulla (ei-estävä) tai lue yksittäisiä tapahtumia `recv()`- /
+`recv_timeout()`-kutsuilla.
+
+```rust
+use surfpool_sdk::{SimnetEvent, Surfnet};
+
+let surfnet = Surfnet::start().await?;
+
+// Drain whatever has accumulated so far.
+for event in surfnet.events().try_iter() {
+    match event {
+        SimnetEvent::TransactionProcessed(_ts, metadata, error) => {
+            println!("tx {} -> {:?}", metadata.signature, metadata.logs);
+            if let Some(err) = error {
+                eprintln!("  failed: {err:?}");
+            }
+        }
+        SimnetEvent::ErrorLog(_ts, message) => {
+            eprintln!("runtime error: {message}");
+        }
+        other => {
+            println!("event: {other:?}");
+        }
+    }
+}
+```
+
+<Warning>
+  **Vastaanotin on jaettu**
+
+  Jos käynnistät taustatehtävän tapahtumien kuluttamiseen, älä kutsu samalla `try_iter`-metodia
+  pääsäikeestä. Tapahtumat jakautuvat arvaamattomasti kahden
+  kuluttajan kesken.
+</Warning>
+
+## JS: drain-metodi
+
+JS-sidokset puskuroivat tapahtumat sisäisesti ja tarjoavat ne `drainEvents`-metodin kautta.
+Jokainen kutsu palauttaa kaiken, mitä on kertynyt edellisen kutsun jälkeen, ja tyhjentää
+sitten puskurin.
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  // ... do test setup that triggers events ...
+
+  const events = surfnet.drainEvents();
+  for (const event of events) {
+    switch (event.kind) {
+      case "transactionProcessed":
+        console.log("tx", event.transactionSignature, event.logs);
+        break;
+      case "errorLog":
+        console.error("runtime error:", event.message);
+        break;
+      default:
+        console.log(event.kind, event.message ?? "");
+    }
+  }
+} finally {
+  surfnet.stop();
+}
+```
+
+<Warning>
+  **Rajaton puskuri**
+
+  Jos et koskaan kutsu `drainEvents`-metodia, puskuri kasvaa instanssin koko elinajan. Se sopii
+  lyhyisiin testeihin, mutta kutsu metodia säännöllisesti pitkäkestoisissa
+  fikstuureissa, ettei muistinkulutus paisu.
+</Warning>
+
+## SimnetEventValue-rakenne (JS)
+
+JS-tapahtumatyyppi on litteä objekti, jossa on `kind`-erottelija ja valinnaisia
+kenttiä. Kaikkia kenttiä ei ole asetettu jokaisessa variantissa — pura rakenne `kind`-arvon perusteella.
+
+```ts
+interface SimnetEventValue {
+  kind: string; // discriminator, e.g. "transactionProcessed"
+  message?: string; // human-readable message
+  timestamp?: string; // ISO timestamp
+
+  // startup
+  initialTransactionCount?: number;
+  clock?: ClockValue;
+
+  // slot / clock
+  epochInfo?: EpochInfoValue;
+  clockCommand?: string;
+  slotIntervalMs?: number;
+
+  // accounts
+  accountPubkey?: string;
+
+  // transactions
+  transactionSignature?: string;
+  logs?: string[];
+  computeUnitsConsumed?: number;
+  fee?: number;
+
+  // errors
+  errorMessage?: string;
+
+  // misc
+  tag?: string;
+  profileKey?: string;
+  profileSlot?: number;
+  runbookId?: string;
+  runbookErrors?: string[];
+}
+```
+
+## Tapahtumatyypit
+
+JS-puolella kind-merkkijonot ovat camelCase-muodossa, ja vastaava Rust-variantti käyttää
+PascalCasea. Täsmää täsmälleen näihin merkkijonoihin — ne erottelevat isot ja pienet kirjaimet ja pysyvät
+vakaina versioiden välillä.
+
+| JS `kind`                                       | Rust-variantti                                                 | Lähetetään, kun                                                                                                                                   |
+| ----------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ready`                                         | `SimnetEvent::Ready`                                         | Ajonaikainen ympäristö on käynnistynyt; sisältää kentän `initialTransactionCount`.                                                                               |
+| `connected`                                     | `SimnetEvent::Connected`                                     | Yhteys ylävirran etä-RPC:hen on muodostettu; sisältää kentän `message` (URL).                                                                             |
+| `aborted`                                       | `SimnetEvent::Aborted`                                       | Käynnistys keskeytettiin; sisältää kentän `message` (syy).                                                                                           |
+| `shutdown`                                      | `SimnetEvent::Shutdown`                                      | Hallittu sammutus alkaa.                                                                                                                    |
+| `systemClockUpdated`                            | `SimnetEvent::SystemClockUpdated`                            | Järjestelmäkello eteni; sisältää kentän `clock`.                                                                                                    |
+| `clockUpdate`                                   | `SimnetEvent::ClockUpdate`                                   | Kellokomento suoritettiin (keskeytys/jatkaminen/välin päivitys); sisältää kentän `clockCommand` ja valinnaisesti kentän `slotIntervalMs`.                                    |
+| `epochInfoUpdate`                               | `SimnetEvent::EpochInfoUpdate`                               | Uusi epoch-tietojen tilannevedos on saatavilla; sisältää kentän `epochInfo`.                                                                                   |
+| `blockHashExpired`                              | `SimnetEvent::BlockHashExpired`                              | Käytössä ollut blockhash on vanhentunut.                                                                                                       |
+| `transactionReceived`                           | `SimnetEvent::TransactionReceived`                           | Transaktio lisättiin jonoon; sisältää kentät `timestamp` ja `transactionSignature`.                                                                         |
+| `transactionProcessed`                          | `SimnetEvent::TransactionProcessed`                          | Transaktio suoritettiin; sisältää kentät `timestamp`, `transactionSignature`, `logs`, `computeUnitsConsumed`, `fee` sekä virhetilanteessa kentän `errorMessage`. |
+| `accountUpdate`                                 | `SimnetEvent::AccountUpdate`                                 | Tili muuttui — kattaa suoratoistetut tilit ja cheatcode-ohjatut muutokset; sisältää kentät `timestamp` ja `accountPubkey`.                         |
+| `infoLog` / `warnLog` / `errorLog` / `debugLog` | `SimnetEvent::InfoLog` / `WarnLog` / `ErrorLog` / `DebugLog` | Ajonaikainen ympäristö kirjoitti lokirivin; sisältää kentät `timestamp` ja `message`.                                                                             |
+| `pluginLoaded`                                  | `SimnetEvent::PluginLoaded`                                  | Geyser-liitännäinen latautui; sisältää kentän `message` (liitännäisen nimi).                                                                                   |
+| `taggedProfile`                                 | `SimnetEvent::TaggedProfile`                                 | Profiloinnin tulos merkittiin tunnisteella; sisältää kentät `tag`, `profileKey`, `profileSlot`, `logs` ja `computeUnitsConsumed`.                                      |
+| `runbookStarted` / `runbookCompleted`           | `SimnetEvent::RunbookStarted` / `RunbookCompleted`           | Runbook käynnistyi tai päättyi; sisältää kentän `runbookId` ja (päättyessä) valinnaisen kentän `runbookErrors`.                                               |
+
+## Väitemallit
+
+### Varmista, että transaktio meni läpi
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  const sig = await sendTransaction(surfnet.rpcUrl /* ... */);
+  // ... wait for confirmation via RPC ...
+
+  const landed = surfnet
+    .drainEvents()
+    .some(
+      (e) => e.kind === "transactionProcessed" && e.transactionSignature === sig
+    );
+
+  console.assert(landed, "expected transaction to land");
+} finally {
+  surfnet.stop();
+}
+```
+
+### Varmista, ettei ajonaikaisia virheitä esiintynyt
+
+```rust
+use surfpool_sdk::{SimnetEvent, Surfnet};
+
+let mut surfnet = Surfnet::start().await?;
+
+// ... run the test ...
+
+let errors: Vec<_> = surfnet
+    .events()
+    .try_iter()
+    .filter(|e| matches!(e, SimnetEvent::ErrorLog(_, _)))
+    .collect();
+
+assert!(errors.is_empty(), "runtime errors: {errors:?}");
+
+surfnet.stop()?;
+```
+
+## Miksi tapahtumat päihittävät lokien jäsentämisen
+
+<Info>
+**Suosi tapahtumavirtaa stdoutin sijaan**
+
+Ajonaikainen ympäristö tulostaa rakenteiset tapahtumat `tracing`-kirjaston kautta, ja voi olla houkuttelevaa kaapata ja jäsentää ne stdoutista. Älä tee niin. Rakenteinen tapahtumavirta:
+
+- **Kestää lokitason muutokset** — tapahtumat lähetetään riippumatta `RUST_LOG`-asetuksesta.
+- **Sisältää tyypitetyt datasisällöt** — ei merkkijonojen jäsentämistä, ei muotoilun
+  muuttumista versioiden välillä.
+- **Sisältää vakaat tyypit** — lokirivit muotoillaan ihmisille ja ne muuttuvat vapaasti;
+  tapahtumatyypit ovat osa SDK:n sopimusta.
+
+</Info>

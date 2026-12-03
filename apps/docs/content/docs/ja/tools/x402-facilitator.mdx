@@ -1,0 +1,182 @@
+---
+title: x402ファシリテーターになる
+sidebarTitle: "x402ファシリテーター"
+description:
+  Solanaの支払い検証と決済のために、x402ファシリテーターを選定、統合、運用する方法を説明します。
+"og:title": Verify and Settle x402 Payments on Solana
+"twitter:title": Verify and Settle x402 Payments on Solana
+---
+
+x402ファシリテーターは、1つ以上のリソースサーバーに代わって支払いの検証と決済を行います。これにより、すべてのアプリケーションプロセスにRPC、トランザクション送信、手数料支払者のロジックを組み込まなくても、APIでオンチェーン決済を受け付けられます。
+
+ファシリテーターはアーキテクチャ上の役割であり、サードパーティが必須というわけではありません。マネージドサービスを利用することも、独立したファシリテーターを運用することも、リソースサーバー内でセルフファシリテーションを行うこともできます。
+
+## ファシリテーターのインターフェース
+
+x402 V2では、次の3つのHTTPオペレーションが定義されています。
+
+| エンドポイント     | 目的                                                                       |
+| ------------ | ----------------------------------------------------------------------------- |
+| `/supported` | サポートされているプロトコルバージョン、スキーム、ネットワーク、拡張機能、署名者を一覧表示します |
+| `/verify`    | 決済は行わずに、ペイメントペイロードが要件を満たしているかを確認します         |
+| `/settle`    | 支払いを送信または完了し、決済結果を返します            |
+
+リソースサーバーは、起動時またはデプロイ時に`/supported`を確認してください。選択したファシリテーターが、該当するx402のバージョン、スキーム、Solanaネットワークのサポートを確認するまでは、その支払いオプションを提示しないでください。
+
+```bash
+curl https://facilitator.example/supported
+```
+
+devnetでテストするには、`https://x402.org/facilitator`のパブリックファシリテーターを利用できます。この`/supported`レスポンスには、Solana devnet(`solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`)の`exact`スキームと、署名に使用される手数料支払者が一覧表示されます。
+
+```bash
+curl https://x402.org/facilitator/supported
+```
+
+## 履行前の検証
+
+安全なリクエストの処理順序は次のとおりです。
+
+1. プロトコルライブラリで`PAYMENT-SIGNATURE`ペイロードを解析します。
+2. 最初に提示した`PaymentRequirements`と正確に一致していることを確認します。
+3. ペイロードをローカルまたは`/verify`経由で検証します。
+4. 選択した支払いフローで履行後の決済が許可されている場合にのみ、リソースの操作を実行します。
+5. `/settle`を呼び出し、その結果とともに`PAYMENT-RESPONSE`を返します。
+
+スキームによって、履行の順序は異なる場合があります。たとえば、認可フローではリソースの操作前に検証を行い、操作後に決済しますが、別のスキームでは履行前の決済が必要になることがあります。すべての支払いで同じ順序になると想定せず、選択したスキームが定めるフローに従ってください。
+
+<Warning>
+  **ファシリテーターのレスポンスは支払いの判断材料として扱う**
+
+  ファシリテーターとの通信を認証し、すべてのレスポンスを検証し、厳格なタイムアウトを設定し、フェイルクローズで動作させてください。ネットワークエラーや不正な形式のレスポンスは、支払いの証明にはなりません。
+</Warning>
+
+## デプロイモデルを選択する
+
+| モデル                   | 適した場合                                                        | 主な責任                                                    |
+| ----------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| マネージドファシリテーター     | 運用範囲を最小限に抑えたい場合                       | サポート対象のネットワーク、信頼モデル、可用性、データポリシーを確認する  |
+| 専用のセルフホスト   | 複数のAPIで署名・決済インフラを共有する場合        | 鍵、RPC、ストレージ、スケーリング、アップグレードを保護・管理する                      |
+| インプロセスファシリテーション | 1つのサービスで完全な制御が必要で、チェーンのコンポーネントを運用できる場合 | 決済処理のコードを分離し、リクエスト負荷で枯渇しないようにする |
+
+### Payを使ったインプロセスファシリテーション
+
+[Pay.sh](/developers/docs/payments/pay-sh)は、1つのコマンドでインプロセスファシリテーションを実行します。ゲートウェイが`402`チャレンジを返し、支払いの検証と決済を自身で行ったうえで、リクエストを処理するか、APIにプロキシします。そのため、別のファシリテーターを運用する必要はありません。以下の手順には`pay` 0.29.0以降が必要です。まずローカルでフローを試すには、`pay --sandbox gate demo`を実行してください。
+
+1. ペイウォールファイルを生成します。
+
+   ```shell
+   pay gate scaffold paywall.yml
+   ```
+
+2. `paywall.yml`の`forward_url:`行を、APIを指す`routing`ブロックに置き換えます。`pay` 0.29.0では、スキャフォールドが依然として`forward_url`を書き出すため、`pay gate api`はこのファイルを`` missing field `routing` ``というエラーで拒否します。
+
+   ```yaml paywall.yml
+   routing:
+     type: proxy
+     url: https://api.example.com
+   ```
+
+3. 従量課金のエンドポイントごとに、x402スキームを追加します。`schemes`がない場合、ゲートウェイはx402ではなくMPPチャージ(`mpp/charge`)のみを提示します。`x402-exact`を指定すると、`402`レスポンスに、`exact`スキーム向けのx402 V2 `PAYMENT-REQUIRED`ヘッダーも含まれます。
+
+   ```yaml paywall.yml
+   endpoints:
+     - method: POST
+       path: "v1/generate"
+       description: "Generate content"
+       metering:
+         schemes: [mpp-charge, x402-exact]
+         dimensions:
+           - direction: usage
+             unit: requests
+             scale: 1
+             tiers:
+               - price_usd: 0.001
+   ```
+
+   x402のみを提示するには、`schemes: [x402-exact]`を使用します。
+
+4. 支払いを受け取るウォレットを指定して、ゲートウェイを起動します。
+
+   ```shell
+   pay gate api paywall.yml --recipient <your-wallet-address> --bind 127.0.0.1:1402
+   ```
+
+URLが`/supported`に応答するという理由だけで、ファシリテーターを選ばないでください。手数料支払者の鍵の保護方法、リプレイの防止、トランザクションの確認、部分的な障害への対処、インシデントの報告方法を確認してください。
+
+## Solanaの署名インフラとしてのKora
+
+[Kora](/developers/docs/tools/kora)は、トランザクション検証と手数料スポンサーシップのポリシーを備えたSolana署名ノードです。x402ファシリテーターは、Koraを署名および送信のバックエンドとして利用できます。
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: Request with PAYMENT-SIGNATURE
+    API->>Facilitator: /verify
+    Facilitator->>Kora: Validate transaction policy
+    Kora-->>Facilitator: Verification result
+    API->>Facilitator: /settle
+    Facilitator->>Kora: Co-sign and submit
+    Kora->>Solana: Send transaction
+    Solana-->>Kora: Confirmation
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: Resource with PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="716a760a2fcc">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/716a760a2fcc.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">KoraによるX402</p>
+
+KoraはX402に取って代わるものではありません。リソースサーバーとファシリテーターは、引き続きx402 V2のオブジェクトとエンドポイントを実装します。Koraは、Solanaのトランザクションポリシーを適用し、RPCインターフェースの背後にある手数料支払者の署名者を保護します。
+
+メンテナンスされているデモと設定については、[Kora x402ガイド](/developers/docs/tools/kora/guides/x402)をご覧ください。
+
+## 本番環境チェックリスト
+
+### 鍵とトランザクションポリシー
+
+- ファシリテーターと手数料支払者の鍵は、ハードウェアベースまたはリモートの署名バックエンドに保管してください。
+- System、Compute Budget、Token、Token-2022、Associated Token Programは、サポートするスキームで必要な場合にのみ許可リストに追加してください。
+- 署名の前に、想定外の書き込み可能アカウント、転送権限、受取人、ミント、instructions、コンピュート価格を拒否してください。
+- 支払いを受け取るアカウントは、運用用の手数料支払者アカウントと分離してください。
+
+### リプレイとべき等性
+
+- 使用済みの支払い識別子とトランザクション署名を、共有された永続的なストアに保存してください。
+- 検証と消費をアトミックに行い、2つのサーバーインスタンスが同じ認可を同時に受け付けることがないようにしてください。
+- 副作用のあるリソース操作には、べき等キーを必須にしてください。
+- 正当な再試行に対しては、再度課金せず、元の結果を返してください。
+
+### 可用性と障害処理
+
+- `/verify`、`/settle`、RPC送信、確認に、上限のあるタイムアウトを設定してください。
+- 拒否、期限切れ、保留中、確認済み、失敗の各決済を区別してください。
+- ブロックハッシュの期限が切れた後は、支払者に新しいトランザクションの承認を求めずに、トランザクションを再構築したり再署名したりしないでください。
+- 複数のRPCエンドポイントを使用し、ブロックハッシュの鮮度、確認のレイテンシー、手数料支払者の残高を監視してください。
+
+### オブザーバビリティ
+
+リソース、チャレンジID、選択したスキームとネットワーク、金額、アセット、受取人、支払者アドレス、トランザクション署名、確認レベル、レイテンシー、最終ステータスを記録してください。エンコードされた支払い認証情報、ベアラートークン、秘密鍵、署名者の生のレスポンスは、決してログに記録しないでください。
+
+決済の失敗、リプレイの試行、ポリシーによる拒否、想定外のアセットや受取人、手数料支払者の残高枯渇、検証済みの支払いと履行済みのリソースとの差異について、アラートを設定してください。
+
+## 関連リソース
+
+- [x402ファシリテーター仕様](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md#7-facilitator-interface)
+- [SolanaにおけるX402](/developers/docs/payments/agentic-payments/x402)
+- [Pay.sh](/developers/docs/payments/pay-sh)
+- [Kora運用者ガイド](/developers/docs/tools/kora/operators)
+- [本番環境への対応状況](/developers/docs/tools/transaction-landing#rpc-infrastructure)

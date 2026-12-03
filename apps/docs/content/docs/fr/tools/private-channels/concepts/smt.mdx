@@ -1,0 +1,117 @@
+---
+title: Arbre de Merkle clairsemé
+description:
+  Comment Private Channels utilise un arbre de Merkle clairsemé pour empêcher la double dépense lors des retraits
+---
+
+<Info>
+  Les utilisateurs et les développeurs n'interagissent pas directement avec le SMT ; les preuves d'exclusion
+  sont calculées et soumises automatiquement par le service `operator-private-channel`.
+  Cette page est un document de référence destiné aux opérateurs et à toute personne développant
+  des outils pour opérateurs.
+</Info>
+
+<Info>
+  Cette page documente la conception de l'arbre de Merkle clairsemé au commit `c9e2240`
+  de solana-private-channels, la source du programme déployé sur devnet (voir
+  [Installation](/developers/docs/tools/private-channels/quickstart/installation)).
+  Depuis le commit `46a8e24` (2026-09-09), la branche `main` en amont utilise à la place un bitmap de
+  retraits on-chain, et les clients générés à partir de `main` n'incluent ni les paramètres du SMT
+  ni `ResetSmtRoot`.
+</Info>
+
+## Objectif
+
+Private Channels utilise un arbre de Merkle clairsemé (Sparse Merkle Tree, SMT) pour garantir que chaque
+nonce de retrait ne puisse être réglé qu'une seule fois. Lorsqu'un opérateur appelle
+`ReleaseFunds`, il doit fournir deux preuves : une preuve d'exclusion attestant que le nonce
+n'existe PAS encore par rapport à la racine actuelle, et une preuve d'inclusion attestant que le
+nonce existe BIEN dans la nouvelle racine fournie par l'appelant. Ce n'est qu'une fois les deux vérifications réussies
+que le programme stocke la nouvelle racine, ce qui rend toute future tentative de réutilisation du
+nonce invalide de manière prouvable.
+
+## Paramètres de l'arbre
+
+- Hauteur de l'arbre : `16`
+- Nombre maximal de feuilles : `65,536` (2^16)
+- Fonction de hachage : SHA-256
+- Valeur d'une feuille vide : `[0u8; 32]` (32 octets à zéro)
+- Valeur d'une feuille non vide : `SHA256([1u8; 32])`, stockée sous la forme de la constante
+  `NON_EMPTY_LEAF_HASH`
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## Structure des feuilles
+
+Chaque retrait occupe exactement une feuille. La position de la feuille est déterminée par :
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+Une feuille est considérée comme non vide lorsque sa valeur est égale à `NON_EMPTY_LEAF_HASH`
+(c'est-à-dire `SHA256([1u8; 32])`). Une feuille vide ne contient que des zéros.
+
+## Nonce et position de la feuille
+
+Le `transaction_nonce` dans `ReleaseFunds` est un `u64`. Sa position dans l'arbre
+est `nonce % 65536`. Son époque attendue est `nonce / 65536`. Le programme on-chain
+vérifie que l'époque ainsi calculée est égale à `Instance.current_tree_index` ; en cas
+de non-concordance, l'erreur `InvalidTransactionNonceForCurrentTreeIndex` est renvoyée.
+
+## Rotation de l'arbre
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+Le SMT a une capacité fixe de 65 536 feuilles. Le service opérateur détecte qu'une
+rotation est nécessaire en vérifiant si `nonce % 65536 == 0` (pour `nonce > 0`) ;
+cette limite marque le début d'une nouvelle époque. À ce moment-là,
+`operator-private-channel` appelle `ResetSmtRoot` avant de soumettre le
+`ReleaseFunds` suivant :
+
+- `Instance.current_tree_index` est incrémenté
+- La racine des retraits est réinitialisée à l'arbre vide
+- Les nonces de l'époque d'arbre précédente sont invalidés
+
+Le service opérateur vérifie également que sa racine SMT locale correspond à
+`Instance.withdrawal_transactions_root` on-chain avant chaque appel à
+`ReleaseFunds` ; une non-concordance déclenche un arrêt de sécurité plutôt que la soumission d'une
+preuve potentiellement invalide.
+
+La rotation de l'arbre est suivie via `Instance.current_tree_index: u64`, stocké on-chain.
+
+## Vérification dans ReleaseFunds
+
+L'argument `sibling_proofs` de `ReleaseFunds` est exactement de type `[u8; 512]` : 16
+hachages frères × 32 octets chacun, ce qui correspond à la hauteur de l'arbre de 16.
+
+Le processus de vérification on-chain exécute deux contrôles distincts en séquence :
+
+1. `verify_smt_exclusion_proof` prouve que la feuille du nonce est actuellement vide par rapport à
+   la `Instance.withdrawal_transactions_root` actuelle
+2. `verify_smt_inclusion_proof` prouve que la feuille du nonce est présente dans
+   l'argument `new_withdrawal_root` fourni par l'appelant
+3. Ce n'est que si les deux vérifications réussissent que le programme stocke `new_withdrawal_root` comme
+   nouvelle `Instance.withdrawal_transactions_root` et libère les tokens
+
+L'échec de l'une ou l'autre des vérifications renvoie l'erreur `InvalidSmtProof`. La mise à jour de la racine à l'étape 3 est
+atomique avec chaque appel à `ReleaseFunds`.
