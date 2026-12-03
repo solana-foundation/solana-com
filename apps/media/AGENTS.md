@@ -28,6 +28,9 @@ media-specific APIs.
 - Tests exist in `__tests__/` and `e2e/`
 - `/keystatic` is available on the Media host only; the main site deliberately
   does not proxy the CMS or its editor cookies.
+- Icons: `@boxicons/react` icons default to the `basic` outline pack. Prefer the
+  filled style: pass `pack="filled"`, as in
+  `<Robot pack="filled" aria-hidden />`.
 
 ## Content Ownership
 

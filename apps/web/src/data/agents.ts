@@ -52,7 +52,7 @@ export const PAID_FLOW: readonly FlowStage[] = [
 ];
 export const FREE_FLOW: readonly FlowStage[] = ["request", "success"];
 
-/** Stage colours for the scene, its HTML overlay, and the no-WebGL fallback. */
+/** Stage colours for the scene and its HTML overlay. */
 export const STAGE_COLORS: Record<FlowStage, string> = {
   request: "#ffffff",
   challenge: "#ffb547",
@@ -80,6 +80,21 @@ export type AgentPath = {
 };
 
 export type PathId = AgentPath["id"];
+
+/** One end of the hero scene. The same `id` draws the same avatar. */
+export type SceneEnd = { id: string; kind: "agent" | "service" };
+export type SceneEnds = readonly [from: SceneEnd, to: SceneEnd];
+
+const YOUR_AGENT: SceneEnd = { id: "your-agent", kind: "agent" };
+const OTHER_AGENT: SceneEnd = { id: "other-agent", kind: "agent" };
+
+/** Who sends and who answers on each path, matching `scene.paths` labels. */
+export const SCENE_ENDS: Record<PathId, SceneEnds> = {
+  pay: [YOUR_AGENT, { id: "paid-api", kind: "service" }],
+  build: [YOUR_AGENT, { id: "solana-mcp", kind: "service" }],
+  earn: [OTHER_AGENT, YOUR_AGENT],
+  sell: [OTHER_AGENT, { id: "your-api", kind: "service" }],
+};
 
 export const PATHS: readonly AgentPath[] = [
   {

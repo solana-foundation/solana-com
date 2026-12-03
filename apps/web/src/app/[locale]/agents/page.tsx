@@ -3,6 +3,7 @@ import { getAlternates } from "@workspace/i18n/routing";
 import { getTranslations } from "@workspace/i18n/server";
 import {
   AGENTS_PATH,
+  AGENTS_MARKDOWN_PATH,
   AGENTS_SOCIAL_IMAGE,
   FAQ_ITEMS,
   LATEST_NEWS_QUERY,
@@ -13,7 +14,10 @@ import { buildAgentsFaqJsonLd, serializeJsonLd } from "./structured-data";
 
 type Props = { params: Promise<{ locale: string }> };
 
-export const revalidate = 300;
+// Next.js replaces HTML Vary headers with its RSC fields. Keep HTML out of
+// shared caches so it cannot mask Markdown requests to the same URL.
+// The Markdown route and news fetch retain their independent caches.
+export const revalidate = 0;
 
 export default async function Page({ params }: Props) {
   const [{ locale }, news] = await Promise.all([
@@ -53,7 +57,10 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   return {
     title,
     description,
-    alternates,
+    alternates: {
+      ...alternates,
+      types: { "text/markdown": `https://solana.com${AGENTS_MARKDOWN_PATH}` },
+    },
     openGraph: {
       title,
       description,

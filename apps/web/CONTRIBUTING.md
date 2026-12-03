@@ -66,6 +66,10 @@ additional details on how files are structured, see the
 
 ## RPC providers
 
+For feature claims, evidence requirements, and correction requests, see the
+[RPC directory claim criteria](../../docs/rpc-directory-criteria.md). These
+criteria define all nine filters and how conflicting sources are handled.
+
 To be considered for listing on the https://solana.com/rpc page, providers must
 demonstrate:
 

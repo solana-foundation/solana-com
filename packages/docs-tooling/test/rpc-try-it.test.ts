@@ -168,6 +168,9 @@ describe("RPC Try it corpus", () => {
     );
     expect(en).toContain("apps/docs/content/docs/en/rpc/http/getbalance.mdx");
     expect(en).toContain(
+      "apps/docs/content/docs/en/rpc/http/getvatactivesetrankmap.mdx",
+    );
+    expect(en).toContain(
       "apps/docs/content/docs/en/rpc/http/sendtransaction.mdx",
     );
     expect(en).toContain(

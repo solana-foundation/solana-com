@@ -24,6 +24,9 @@ Use this app for the templates showcase surfaced under `/developers/templates`.
 - Fetches template metadata from GitHub
 - Shared nav/header behavior depends on `NEXT_PUBLIC_APP_NAME="templates"`
 - Uses `nuqs` for URL-driven filter/search state
+- Icons: `@boxicons/react` icons default to the `basic` outline pack. Prefer the
+  filled style: pass `pack="filled"`, as in
+  `<Robot pack="filled" aria-hidden />`.
 
 ## Commands
 
