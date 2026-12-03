@@ -55,8 +55,8 @@ Pick the app first. That usually cuts exploration time in half.
 - `packages/ui`: reusable UI primitives
 - `packages/ui-chrome`: shared nav/footer/theme/cross-app link behavior
 - `packages/docs-examples`: tested source snippets embedded in cookbook pages
-- `packages/ecosystem-data`: canonical company, wallet, and logo registry used
-  by apps
+- `packages/ecosystem-data`: canonical company, wallet, RPC provider, and logo
+  registry used by apps
 - `packages/fab-menu`: reusable Solana property menu
 - `packages/sentry`: shared Sentry helpers
 - `packages/security-headers`: baseline HTTP security headers used by every

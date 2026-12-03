@@ -2,6 +2,9 @@ import type { CompanyRecord } from "../../types";
 import quicknodeBreakpoint2026White from "../../../assets/companies/quicknode/breakpoint-2026-white.svg";
 import quicknodeLogo from "../../../assets/companies/quicknode/logo.svg";
 import quicknodeLogoLight from "../../../assets/companies/quicknode/logo-light.png";
+import quicknodeLogoLightSvg from "../../../assets/companies/quicknode/logo-light.svg";
+import quicknodeLogoDark from "../../../assets/companies/quicknode/logo-dark.svg";
+import quicknodeMark from "../../../assets/companies/quicknode/mark.svg";
 
 export const quicknode = {
   id: "quicknode",
@@ -50,6 +53,29 @@ export const quicknode = {
       source: quicknodeLogoLight,
       theme: "light",
       kind: "logo",
+    },
+    {
+      id: "logo-light-svg",
+      fileName: "logo-light.svg",
+      format: "svg",
+      source: quicknodeLogoLightSvg,
+      theme: "dark",
+      kind: "logo",
+    },
+    {
+      id: "logo-dark",
+      fileName: "logo-dark.svg",
+      format: "svg",
+      source: quicknodeLogoDark,
+      theme: "light",
+      kind: "logo",
+    },
+    {
+      id: "mark",
+      fileName: "mark.svg",
+      format: "svg",
+      source: quicknodeMark,
+      kind: "mark",
     },
   ],
 } satisfies CompanyRecord;

@@ -1,4 +1,4 @@
-import { RPC_FEATURES, type RpcFeatureId } from "./provider-features";
+import { RPC_FEATURES, type RpcFeatureId } from "@workspace/ecosystem-data/rpc";
 import type { RpcProvider } from "./providers";
 
 export function parseRpcQuery(params: URLSearchParams): string {
