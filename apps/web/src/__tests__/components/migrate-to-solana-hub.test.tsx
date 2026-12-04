@@ -237,6 +237,15 @@ describe("Migrate to Solana hub", () => {
     expect(row.textContent).toContain("for teams migrating from Base");
   });
 
+  it("links QuickNode's Solana RPC page without tracking parameters", () => {
+    renderPage();
+    expect(
+      screen
+        .getByRole("link", { name: "Solana RPC on QuickNode" })
+        .getAttribute("href"),
+    ).toBe("https://www.quicknode.com/chains/solana");
+  });
+
   it("links Squads to its free multisig plan", () => {
     renderPage();
     expect(

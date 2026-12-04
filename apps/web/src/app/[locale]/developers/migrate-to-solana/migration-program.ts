@@ -104,6 +104,12 @@ export const PARTNERS: MigrationPartner[] = [
     url: "https://www.quicknode.com",
     supports: ["rpc"],
     companyId: "quicknode",
+    resources: [
+      {
+        key: "quicknodeSolanaRpc",
+        url: "https://www.quicknode.com/chains/solana",
+      },
+    ],
   },
   {
     id: "harmonic",
