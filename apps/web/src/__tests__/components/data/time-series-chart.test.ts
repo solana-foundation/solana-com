@@ -131,6 +131,23 @@ describe("formatValue", () => {
     expect(formatValue(99.5, "Percent")).toBe("100%");
     expect(formatValue(100.6, "Percent")).toBe("100%");
   });
+
+  it("keeps sub-cent USD values readable instead of rounding them to $0", () => {
+    expect(formatValue(0.000417, "USD")).toBe("$0.000417");
+    expect(formatValue(0.00123456, "USD")).toBe("$0.00123");
+    expect(formatValue(0, "USD")).toBe("$0");
+    expect(formatValue(1.234, "USD")).toBe("$1.23");
+  });
+
+  it("shows small axis ticks with significant digits", () => {
+    const formatter = getAxisValueFormatter("USD");
+
+    expect([0, 0.0002, 0.0004].map(formatter)).toEqual([
+      "0",
+      "0.0002",
+      "0.0004",
+    ]);
+  });
 });
 
 describe("percent y-axis domain", () => {

@@ -761,6 +761,25 @@ export const chartDefinitions = [
     periodViews: flowPeriodViews,
   },
   {
+    id: "median-transaction-fee",
+    tab: "overview",
+    title: "Median Transaction Fee",
+    valueLabel: "USD",
+    metrics: ["Median Transaction Fee"],
+    aggregation: "avg",
+    seriesField: "provider",
+    lowerIsBetter: true,
+    // Weekly and monthly views average the daily medians.
+    periodViews: averagePeriodViews,
+    methodology: [
+      {
+        provider: "Token Terminal",
+        description:
+          "Successful non-vote transactions only. Other providers include failed transactions.",
+      },
+    ],
+  },
+  {
     id: "fee-payers",
     tab: "overview",
     title: "Fee Payers",
