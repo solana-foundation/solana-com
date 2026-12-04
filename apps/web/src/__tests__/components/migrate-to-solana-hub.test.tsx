@@ -267,10 +267,10 @@ describe("Migrate to Solana hub", () => {
       "https://github.com/solana-foundation/solana-com/edit/main/apps/web/src/app/%5Blocale%5D/developers/migrate-to-solana/migration-program.ts",
     );
     expect(link.getAttribute("target")).toBe("_blank");
-    // Sits under the section intro, above the partner table.
+    // Sits under the partner table.
     const table = screen.getByRole("table");
     expect(
-      link.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING,
+      link.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_PRECEDING,
     ).toBeTruthy();
   });
 
