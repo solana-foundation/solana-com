@@ -237,7 +237,7 @@ describe("Migrate to Solana hub", () => {
       .getByRole("link", { name: "Visit Ethereal Labs" })
       .closest("tr")!;
     expect(row.textContent).toContain("Migration engineering");
-    expect(row.textContent).toContain("for teams migrating from Base");
+    expect(row.textContent).toContain("migrate from Base to Solana");
   });
 
   it("links QuickNode's Solana RPC page without tracking parameters", () => {
