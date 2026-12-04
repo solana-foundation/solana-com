@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   getProviderLinks,
-  providerLinkNames,
   providerLinks,
 } from "@/app/[locale]/data/provider-links";
 
@@ -13,6 +12,7 @@ describe("getProviderLinks", () => {
       "Blockworks",
       "Solscan",
       "Stakewiz",
+      "Token Terminal",
       "Validators App",
     ]);
     expect(getProviderLinks("stablecoins").map((link) => link.name)).toEqual([
@@ -22,6 +22,7 @@ describe("getProviderLinks", () => {
       "DeFiLlama",
       "Dune",
       "RWA",
+      "Token Terminal",
       "Top Ledger",
     ]);
   });
@@ -56,7 +57,7 @@ describe("getProviderLinks", () => {
       "https://tokenterminal.com/explorer/projects/solana/metrics/all?tab=network",
     );
     expect(providerLinks.stablecoins["Token Terminal"]).toBe(
-      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana",
+      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana&stablecoinsBridged=true",
     );
     expect(providerLinks.defi["Token Terminal"]).toBe(
       "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
