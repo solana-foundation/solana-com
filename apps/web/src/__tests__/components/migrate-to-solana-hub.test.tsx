@@ -186,6 +186,20 @@ describe("Migrate to Solana hub", () => {
     ).toBe("https://form.typeform.com/to/kXEFtTiu");
   });
 
+  it("lists Sunrise for token launch and liquidity", () => {
+    renderPage();
+    const row = screen
+      .getByRole("link", { name: "Visit Sunrise" })
+      .closest("tr")!;
+    expect(
+      within(row)
+        .getByRole("link", { name: "Visit Sunrise" })
+        .getAttribute("href"),
+    ).toBe("https://sunrise.xyz/");
+    expect(row.textContent).toContain("Token launch");
+    expect(row.textContent).toContain("Liquidity");
+  });
+
   it("links Squads to its free multisig plan", () => {
     renderPage();
     expect(

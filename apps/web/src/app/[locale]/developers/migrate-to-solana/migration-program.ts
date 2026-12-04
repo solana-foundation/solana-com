@@ -152,6 +152,15 @@ export const PARTNERS: MigrationPartner[] = [
     companyId: "streamflow",
   },
   {
+    // Made by Wormhole Labs: brings assets from other chains to Solana with
+    // liquidity from launch.
+    id: "sunrise",
+    name: "Sunrise",
+    url: "https://sunrise.xyz/",
+    supports: ["tokens", "liquidity"],
+    companyId: "sunrise",
+  },
+  {
     id: "jupiter",
     name: "Jupiter",
     url: "https://jup.ag",
