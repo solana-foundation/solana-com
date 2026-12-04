@@ -166,7 +166,7 @@ describe("gRPC provider experience", () => {
     expect(within(table).getAllByRole("row")[1]).toHaveTextContent("Helius");
     expect(
       screen.getByText(
-        "By default, we sort providers by miss rate, then by average lag. Select a column header to sort by that column alone.",
+        "By default, we sort providers by miss rate, then by average lag. Miss rates below 0.001% count as equal. Select a column header to sort by that column alone.",
       ),
     ).toBeInTheDocument();
     expect(

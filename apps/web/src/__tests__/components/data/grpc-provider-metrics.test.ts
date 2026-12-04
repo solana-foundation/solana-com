@@ -121,6 +121,33 @@ describe("gRPC provider overview metrics", () => {
     ).toEqual(["A", "C", "B", "D"]);
   });
 
+  it("ranks miss rates that display the same by average lag", () => {
+    const items = getGrpcProviderItems(
+      [
+        grpcRow("A", "gRPC Miss Rate", 0.0008),
+        grpcRow("A", "gRPC Avg Lag Entire Period", 6.8),
+        grpcRow("B", "gRPC Miss Rate", 0.0001),
+        grpcRow("B", "gRPC Avg Lag Entire Period", 3.8),
+        grpcRow("C", "gRPC Miss Rate", 0),
+        grpcRow("C", "gRPC Avg Lag Entire Period", 5.9),
+        grpcRow("D", "gRPC Miss Rate", 0.002),
+        grpcRow("D", "gRPC Avg Lag Entire Period", 1),
+      ],
+      60,
+    );
+    expect(
+      sortGrpcProviderItems(items, "ranking", "ascending").map(
+        (item) => item.provider,
+      ),
+    ).toEqual(["B", "C", "A", "D"]);
+    // Sorting by the column itself still uses the exact rates.
+    expect(
+      sortGrpcProviderItems(items, "Miss Rate", "ascending").map(
+        (item) => item.provider,
+      ),
+    ).toEqual(["C", "B", "A", "D"]);
+  });
+
   it("keeps whole-period miss rates separate from trends and preserves unknown values", () => {
     const rows = [
       grpcRow("Helius", "gRPC Miss Rate", 0),

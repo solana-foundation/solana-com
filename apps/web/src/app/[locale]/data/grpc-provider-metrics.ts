@@ -136,6 +136,29 @@ function compareNullableValues(first: number | null, second: number | null) {
   return first - second;
 }
 
+// Miss rates in the ranking are compared at the table's display precision, so
+// rates that look the same (every rate below 0.001% shows as "<0.001%") tie and
+// average lag decides between them.
+const rankedMissRateScale = 1000;
+
+function getRankedMissRate(value: number | null) {
+  if (value === null) return null;
+  return value < 1 / rankedMissRateScale
+    ? 0
+    : Math.round(value * rankedMissRateScale);
+}
+
+function compareRanking(a: GrpcProviderItem, b: GrpcProviderItem) {
+  return (
+    compareNullableValues(
+      getRankedMissRate(a.values["Miss Rate"]),
+      getRankedMissRate(b.values["Miss Rate"]),
+    ) ||
+    compareNullableValues(a.values.Avg, b.values.Avg) ||
+    a.provider.localeCompare(b.provider)
+  );
+}
+
 // The default ranking orders by miss rate, then average lag, so a provider that
 // drops updates never ranks above one that delivers them all. A column sort uses
 // only that column, falling back to the ranking when values tie.
@@ -148,12 +171,7 @@ export function sortGrpcProviderItems(
   return [...items].sort((a, b) => {
     if (key === "provider")
       return a.provider.localeCompare(b.provider) * multiplier;
-    if (key === "ranking")
-      return (
-        compareNullableValues(a.values["Miss Rate"], b.values["Miss Rate"]) ||
-        compareNullableValues(a.values.Avg, b.values.Avg) ||
-        a.provider.localeCompare(b.provider)
-      );
+    if (key === "ranking") return compareRanking(a, b);
     const first = a.values[key],
       second = b.values[key];
     // Providers without a value always sink, whichever way the column sorts.
@@ -161,10 +179,6 @@ export function sortGrpcProviderItems(
       const missing = compareNullableValues(first, second);
       if (missing) return missing;
     } else if (first !== second) return (first - second) * multiplier;
-    return (
-      compareNullableValues(a.values["Miss Rate"], b.values["Miss Rate"]) ||
-      compareNullableValues(a.values.Avg, b.values.Avg) ||
-      a.provider.localeCompare(b.provider)
-    );
+    return compareRanking(a, b);
   });
 }
