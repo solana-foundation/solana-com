@@ -194,6 +194,13 @@ describe("available providers", () => {
       {
         date: "2026-06-01",
         metricName: "RPC Avg Latency",
+        providerName: "carbium",
+        unit: "Milliseconds",
+        value: 1,
+      },
+      {
+        date: "2026-06-01",
+        metricName: "RPC Avg Latency",
         providerName: "chainstack",
         unit: "Milliseconds",
         value: 1,
@@ -216,6 +223,7 @@ describe("available providers", () => {
 
     expect(getAvailableProviders(rows)).toEqual([
       "Brand New Provider",
+      "Carbium",
       "Chainstack",
       "DeFiLlama",
       "Dune",

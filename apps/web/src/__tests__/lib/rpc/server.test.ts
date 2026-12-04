@@ -84,6 +84,14 @@ describe("RPC latency query options", () => {
     ).toBe("chainstack");
   });
 
+  it("accepts Carbium provider filters", () => {
+    for (const provider of ["carbium", "Carbium"]) {
+      expect(
+        parseRpcLatencyQueryOptions(new URLSearchParams({ provider })).provider,
+      ).toBe("carbium");
+    }
+  });
+
   it("caps every time frame at 200 Prometheus range samples", () => {
     for (const option of rpcTimeframeOptions) {
       expect(
@@ -365,6 +373,52 @@ describe("RPC latency query ranges", () => {
     ]);
   });
 
+  it("keeps Carbium samples across every RPC chart", async () => {
+    const timestamp = 1_800_000_000;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({
+              status: "success",
+              data: {
+                result: [
+                  {
+                    metric: { provider: "carbium" },
+                    values: [[timestamp, "12"]],
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          ),
+      ),
+    );
+
+    const result = await getRpcLatencyMetricRows({
+      baseUrl: "https://prometheus.example.com",
+      token: "test-token",
+    });
+
+    expect(result.rows).toHaveLength(5);
+    for (const metricName of [
+      "RPC Error Rate",
+      "RPC Avg Latency",
+      "RPC P50 Latency",
+      "RPC P95 Latency",
+      "RPC P99 Latency",
+    ]) {
+      expect(result.rows).toContainEqual({
+        date: new Date(timestamp * 1000).toISOString(),
+        metricName,
+        providerName: "carbium",
+        unit: metricName === "RPC Error Rate" ? "Percent" : "Milliseconds",
+        value: 12,
+      });
+    }
+  });
+
   it("keeps Flux range samples when Prometheus uses a branded provider label", async () => {
     const timestamp = 1_800_000_000;
     const fetchMock = vi.fn().mockImplementation(async (input: string) => {
@@ -540,7 +594,7 @@ describe("RPC latency cache identity", () => {
 
   it("scopes cached data to the RPC provider allowlist", () => {
     expect(getRpcLatencyCacheKey(config, {})).toContain(
-      "|alchemy,chainstack,fluxrpc,helius,quicknode,solanavibestation,triton|",
+      "|alchemy,carbium,chainstack,fluxrpc,helius,quicknode,solanavibestation,triton|",
     );
   });
 });
