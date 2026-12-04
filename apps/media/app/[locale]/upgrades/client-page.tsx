@@ -106,7 +106,7 @@ function ReleaseHeader({
   trailing,
 }: {
   group: ReleaseGroup;
-  headingLevel: "h2" | "h3";
+  headingLevel: "h2" | "h3" | "h4";
   trailing?: React.ReactNode;
 }) {
   const t = useTranslations("upgrades.releaseStatus");
@@ -119,11 +119,6 @@ function ReleaseHeader({
       <Heading className="m-0 text-lg font-semibold tracking-[-0.3px] md:text-xl">
         {group.status === null ? t("unscheduled") : group.name}
       </Heading>
-      {group.kind === "client" && (
-        <span className="text-xs text-white/50">
-          {tListing("legacyClientRelease")}
-        </span>
-      )}
       {group.status && (
         <span
           className={cn(
@@ -231,9 +226,11 @@ const HEADER_CLASSES = "bg-white/[0.03] px-5 py-4";
 function ReleaseCard({
   group,
   forceOpen,
+  collapsedHeadingLevel = "h3",
 }: {
   group: FilteredReleaseGroup;
   forceOpen: boolean;
+  collapsedHeadingLevel?: "h3" | "h4";
 }) {
   const t = useTranslations("upgrades.listing");
 
@@ -264,7 +261,7 @@ function ReleaseCard({
       >
         <ReleaseHeader
           group={group}
-          headingLevel="h3"
+          headingLevel={collapsedHeadingLevel}
           trailing={
             <span className="flex items-center gap-2 text-xs text-white/50">
               {t("collapsedLive", { count })}
@@ -277,6 +274,61 @@ function ReleaseCard({
         />
       </summary>
       <UpgradeRows group={group} />
+    </details>
+  );
+}
+
+/**
+ * Agave client releases from before protocol versioning, bundled into one
+ * frame so the pre-1.0 history stays out of the way of current versions.
+ */
+function SolanaBetaCard({
+  groups,
+  forceOpen,
+}: {
+  groups: FilteredReleaseGroup[];
+  forceOpen: boolean;
+}) {
+  const t = useTranslations("upgrades.listing");
+
+  return (
+    <details
+      key={`solana-beta-${forceOpen}`}
+      open={forceOpen}
+      className={cn(FRAME_CLASSES, "group/beta")}
+    >
+      <summary
+        className={cn(
+          HEADER_CLASSES,
+          "cursor-pointer list-none hover:bg-white/[0.05] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#14F195] group-open/beta:border-b group-open/beta:border-white/10 [&::-webkit-details-marker]:hidden",
+        )}
+      >
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <h3 className="m-0 text-lg font-semibold tracking-[-0.3px] md:text-xl">
+            {t("solanaBeta")}
+          </h3>
+          <span className="text-xs text-white/50">
+            {t("solanaBetaDescription")}
+          </span>
+          <span className="flex items-center gap-2 text-xs text-white/50 md:ms-auto">
+            {t("betaReleases", { count: groups.length })}
+            <ChevronDown
+              aria-hidden="true"
+              className="size-4 transition-transform group-open/beta:rotate-180"
+            />
+          </span>
+        </div>
+      </summary>
+      <div className="flex flex-col gap-3 p-3">
+        {groups.map((group) => (
+          <ReleaseCard
+            key={group.key}
+            group={group}
+            forceOpen={forceOpen}
+            collapsedHeadingLevel="h4"
+          />
+        ))}
+      </div>
     </details>
   );
 }
@@ -301,8 +353,12 @@ export default function UpgradesClientPage({
   const visibleGroups = filterReleaseGroups(groups, selectedStage);
   // Releases with nothing left to track sit at the very end, after
   // Unscheduled, so current and upcoming work stays at the top.
-  const activeGroups = visibleGroups.filter((group) => !group.isCompleted);
-  const completedGroups = visibleGroups.filter((group) => group.isCompleted);
+  const versionGroups = visibleGroups.filter(
+    (group) => group.kind !== "client",
+  );
+  const betaGroups = visibleGroups.filter((group) => group.kind === "client");
+  const activeGroups = versionGroups.filter((group) => !group.isCompleted);
+  const completedGroups = versionGroups.filter((group) => group.isCompleted);
   // A stage filter is a request to see matching upgrades, so don't hide them
   // inside collapsed versions.
   const openCompleted = selectedStage !== "all";
@@ -323,7 +379,7 @@ export default function UpgradesClientPage({
         ))}
       </div>
 
-      {completedGroups.length > 0 && (
+      {(completedGroups.length > 0 || betaGroups.length > 0) && (
         <section className="mt-12">
           <h2 className="m-0 mb-3 text-xs font-semibold uppercase tracking-[0.08em] text-white/50">
             {t("completed")}
@@ -336,6 +392,9 @@ export default function UpgradesClientPage({
                 forceOpen={openCompleted}
               />
             ))}
+            {betaGroups.length > 0 && (
+              <SolanaBetaCard groups={betaGroups} forceOpen={openCompleted} />
+            )}
           </div>
         </section>
       )}

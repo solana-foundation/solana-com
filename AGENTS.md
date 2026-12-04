@@ -28,6 +28,7 @@ Pick the app first. That usually cuts exploration time in half.
 | Templates showcase    | `apps/templates` / `solana-templates`       | `3001`     | `/developers/templates` via rewrites                                                  |
 | Accelerate event site | `apps/accelerate` / `solana-com-accelerate` | `3004`     | `/accelerate` via rewrites                                                            |
 | Breakpoint event site | `apps/breakpoint` / `solana-com-breakpoint` | `3005`     | `/breakpoint` via rewrites                                                            |
+| BLDR event site       | `apps/builder` / `solana-com-builder`       | `3007`     | `/builder` via rewrites                                                               |
 
 ## Repo Layout
 
@@ -54,8 +55,8 @@ Pick the app first. That usually cuts exploration time in half.
 - `packages/ui`: reusable UI primitives
 - `packages/ui-chrome`: shared nav/footer/theme/cross-app link behavior
 - `packages/docs-examples`: tested source snippets embedded in cookbook pages
-- `packages/ecosystem-data`: canonical company, wallet, and logo registry used
-  by apps
+- `packages/ecosystem-data`: canonical company, wallet, RPC provider, and logo
+  registry used by apps
 - `packages/fab-menu`: reusable Solana property menu
 - `packages/sentry`: shared Sentry helpers
 - `packages/security-headers`: baseline HTTP security headers used by every
@@ -99,6 +100,7 @@ Useful filters:
 - `solana-templates`
 - `solana-com-accelerate`
 - `solana-com-breakpoint`
+- `solana-com-builder`
 
 ## Turborepo Rules That Matter
 

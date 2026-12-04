@@ -56,6 +56,7 @@ describe("docs tabs on /developers", () => {
       "/developers/docs/assets",
       "/developers/docs/defi",
       "/developers/docs/core",
+      "/developers/docs/migrate-to-solana",
       "/developers/docs/tools",
       "/developers/docs/rpc",
       "/developers/docs/video-guides",
@@ -65,6 +66,7 @@ describe("docs tabs on /developers", () => {
     ]);
     // The divider follows the 4th tab, as in content/styles/theme.css.
     expect(tabs[3]!.label).toBe("Markets");
+    expect(tabs[5]!.label).toBe("Migrate to Solana");
   });
 
   it("uses English labels and locale-prefixed hrefs in every locale", () => {
