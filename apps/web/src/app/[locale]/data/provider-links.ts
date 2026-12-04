@@ -52,7 +52,7 @@ export const providerLinks: Record<
     Dune: `${duneDocs}/curated/stablecoins/activity-enriched/stablecoins-solana-activity-enriched`,
     RWA: "https://app.rwa.xyz/networks/solana",
     "Token Terminal":
-      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana",
+      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana&stablecoinsBridged=true",
     "Top Ledger": `${topLedgerResearch}/rwas/stablecoins`,
   },
   defi: {
