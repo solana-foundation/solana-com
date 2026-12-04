@@ -22,7 +22,6 @@ describe("Chain migration redirects", () => {
   it("sends the migrate-to-solana pages to their docs pages", () => {
     expect(redirects).toEqual(
       expect.arrayContaining([
-        ...moved("/developers/migrate-to-solana", DOCS),
         ...moved("/developers/migrate-to-solana/ethereum", `${DOCS}/ethereum`),
         ...moved(
           "/developers/migrate-to-solana/complete-guide",
@@ -54,6 +53,14 @@ describe("Chain migration redirects", () => {
         ),
       ]),
     );
+  });
+
+  it("keeps the migration program page itself on the web app", () => {
+    const hub = [
+      "/developers/migrate-to-solana",
+      `/:locale(${LOCALE_REGEX})/developers/migrate-to-solana`,
+    ];
+    expect(redirects.filter((r) => hub.includes(r.source))).toEqual([]);
   });
 
   it("sends the merged EVM primers to their Complete Guide sections", () => {

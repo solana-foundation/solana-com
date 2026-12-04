@@ -387,11 +387,9 @@ const breakpointSubrouteRedirects: RedirectInput[] = [
  * them indefinitely. Specific pages come before the catch-alls.
  */
 const chainMigrationRedirects: RedirectInput[] = [
-  {
-    source: "/developers/migrate-to-solana",
-    destination: "/developers/docs/migrate-to-solana",
-    permanent: true,
-  },
+  // /developers/migrate-to-solana itself stays on the web app: it's the
+  // migration program page (partners, launch support, grants), which links
+  // to these guides.
   {
     source: "/developers/migrate-to-solana/ethereum",
     destination: "/developers/docs/migrate-to-solana/ethereum",
