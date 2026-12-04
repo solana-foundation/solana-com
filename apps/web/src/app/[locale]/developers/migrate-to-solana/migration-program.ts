@@ -52,6 +52,7 @@ export const WALLET_DIRECTORY_URL = "/wallets";
 
 /** What a partner helps with; labels live in partners.supports.<key>. */
 export type PartnerSupport =
+  | "engineering"
   | "rpc"
   | "privacy"
   | "security"
@@ -60,7 +61,11 @@ export type PartnerSupport =
   | "liquidity";
 
 export type MigrationPartner = {
-  /** Also the i18n key for an optional offer: partners.offers.<id> */
+  /**
+   * Also the i18n key for an optional offer (partners.offers.<id>), shown only
+   * for partners who agreed to work with teams from the form, and an optional
+   * description (partners.notes.<id>).
+   */
   id: string;
   name: string;
   url: string;
@@ -118,6 +123,12 @@ export const PARTNERS: MigrationPartner[] = [
     url: "https://squads.xyz/multisig",
     supports: ["multisig"],
     companyId: "squads",
+  },
+  {
+    id: "moonsong",
+    name: "Moonsong Labs",
+    url: "https://moonsonglabs.com/",
+    supports: ["engineering"],
   },
   {
     id: "ottersec",

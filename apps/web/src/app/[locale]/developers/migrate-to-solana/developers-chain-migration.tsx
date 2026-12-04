@@ -186,6 +186,7 @@ function PartnerRow({ partner }: { partner: MigrationPartner }) {
   const t = useTranslations("developers-migrate-hub.partners");
   const logoSrc = getPartnerLogoSrc(partner);
   const offerKey = `offers.${partner.id}`;
+  const noteKey = `notes.${partner.id}`;
 
   return (
     <tr
@@ -239,6 +240,9 @@ function PartnerRow({ partner }: { partner: MigrationPartner }) {
       <td className={`${CELL} align-top`}>
         {t.has(offerKey) ? (
           <p className="nd-body-m text-white mb-2">{t(offerKey)}</p>
+        ) : null}
+        {t.has(noteKey) ? (
+          <p className="nd-body-m text-[#ABABBA] mb-2">{t(noteKey)}</p>
         ) : null}
         {partner.resources?.length ? (
           <ul className="m-0 flex list-none flex-wrap gap-x-5 gap-y-1.5 p-0">

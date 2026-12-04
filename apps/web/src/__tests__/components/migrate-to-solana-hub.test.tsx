@@ -217,6 +217,17 @@ describe("Migrate to Solana hub", () => {
     }
   });
 
+  it("lists Moonsong Labs for migration engineering", () => {
+    renderPage();
+    const row = screen
+      .getByRole("link", { name: "Visit Moonsong Labs" })
+      .closest("tr")!;
+    expect(row.textContent).toContain("Migration engineering");
+    expect(row.textContent).toContain(
+      "Engineering team with experience in Starknet and EVM migrations.",
+    );
+  });
+
   it("links Squads to its free multisig plan", () => {
     renderPage();
     expect(
