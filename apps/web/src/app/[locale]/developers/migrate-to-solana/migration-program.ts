@@ -131,6 +131,12 @@ export const PARTNERS: MigrationPartner[] = [
     supports: ["engineering"],
   },
   {
+    id: "ethereal",
+    name: "Ethereal Labs",
+    url: "https://www.ethereallabs.io/",
+    supports: ["engineering"],
+  },
+  {
     id: "ottersec",
     name: "OtterSec",
     url: "https://osec.io",

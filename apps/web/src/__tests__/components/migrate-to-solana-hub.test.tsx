@@ -228,6 +228,15 @@ describe("Migrate to Solana hub", () => {
     );
   });
 
+  it("lists Ethereal Labs for migrations from Base", () => {
+    renderPage();
+    const row = screen
+      .getByRole("link", { name: "Visit Ethereal Labs" })
+      .closest("tr")!;
+    expect(row.textContent).toContain("Migration engineering");
+    expect(row.textContent).toContain("for teams migrating from Base");
+  });
+
   it("links Squads to its free multisig plan", () => {
     renderPage();
     expect(
