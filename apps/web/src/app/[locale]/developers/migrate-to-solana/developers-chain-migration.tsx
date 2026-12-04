@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { Link as LocaleLink } from "@workspace/i18n/routing";
 import { useTranslations } from "next-intl";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { Check } from "@boxicons/react/Check";
@@ -81,6 +82,34 @@ function externalProps(href: string) {
     : {};
 }
 
+/**
+ * Internal paths go through the locale-aware Link so visitors keep their
+ * language (e.g. /ja/developers/docs/...); the docs app treats unprefixed URLs
+ * as English. External URLs and same-page anchors stay plain links.
+ */
+function SmartLink({
+  href,
+  className,
+  children,
+}: {
+  href: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  if (href.startsWith("/") && !href.startsWith("//")) {
+    return (
+      <LocaleLink href={href} className={className}>
+        {children}
+      </LocaleLink>
+    );
+  }
+  return (
+    <a href={href} {...externalProps(href)} className={className}>
+      {children}
+    </a>
+  );
+}
+
 function SectionHeading({
   eyebrow,
   headline,
@@ -101,9 +130,8 @@ function SectionHeading({
 
 function TextLink({ href, label }: { href: string; label: string }) {
   return (
-    <a
+    <SmartLink
       href={href}
-      {...externalProps(href)}
       className="group inline-flex items-center gap-2 self-start text-sm font-semibold text-white no-underline"
     >
       {label}
@@ -111,7 +139,7 @@ function TextLink({ href, label }: { href: string; label: string }) {
         className="size-4 transition-transform group-hover:translate-x-0.5"
         aria-hidden
       />
-    </a>
+    </SmartLink>
   );
 }
 
@@ -125,9 +153,8 @@ function PillButton({
   hierarchy: HeroButton["hierarchy"];
 }) {
   return (
-    <a
+    <SmartLink
       href={href}
-      {...externalProps(href)}
       className={[
         "inline-flex items-center px-6 py-3 rounded-full text-sm font-brand font-semibold no-underline transition-opacity hover:opacity-90",
         hierarchy === "primary"
@@ -136,7 +163,7 @@ function PillButton({
       ].join(" ")}
     >
       {label}
-    </a>
+    </SmartLink>
   );
 }
 
@@ -164,12 +191,12 @@ function ChainCard({
       <ul className="m-0 flex list-none flex-wrap gap-2 p-0">
         {guides.map((guide) => (
           <li key={guide.url}>
-            <a
+            <SmartLink
               href={guide.url}
               className="inline-block rounded-full border border-white/10 px-3 py-1 text-xs font-medium text-white/60 no-underline transition-colors hover:border-white/30 hover:text-white"
             >
               {guide.label}
-            </a>
+            </SmartLink>
           </li>
         ))}
       </ul>
@@ -274,9 +301,8 @@ function ResourceList({ items }: { items: MigrationResource[] }) {
     <ul className="m-0 flex list-none flex-col gap-4 p-0">
       {items.map((item) => (
         <li key={item.url} className="m-0">
-          <a
+          <SmartLink
             href={item.url}
-            {...externalProps(item.url)}
             className="group flex items-start justify-between gap-3 text-inherit no-underline"
           >
             <span>
@@ -291,7 +317,7 @@ function ResourceList({ items }: { items: MigrationResource[] }) {
               className="mt-1 size-4 shrink-0 text-white/40 transition-colors group-hover:text-white"
               aria-hidden
             />
-          </a>
+          </SmartLink>
         </li>
       ))}
     </ul>

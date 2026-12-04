@@ -26,9 +26,9 @@ beforeAll(async () => {
   messages = await loadMergedMessages({ app: "web", locale: "en" });
 });
 
-function renderPage() {
+function renderPage(locale = "en") {
   return render(
-    <NextIntlClientProvider locale="en" messages={messages}>
+    <NextIntlClientProvider locale={locale} messages={messages}>
       <DevelopersChainMigrationPage />
     </NextIntlClientProvider>,
   );
@@ -112,6 +112,28 @@ describe("Migrate to Solana hub", () => {
     for (const href of hrefs) {
       expect(href).toMatch(/^\/developers\/docs\/migrate-to-solana/);
     }
+  });
+
+  it("keeps the visitor's language on internal links", () => {
+    renderPage("ja");
+    const section = document.getElementById("choose-your-chain")!;
+    const hrefs = within(section)
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href"));
+    for (const href of hrefs) {
+      expect(href).toMatch(/^\/ja\/developers\/docs\/migrate-to-solana/);
+    }
+    // External and same-page links are left alone.
+    expect(
+      screen
+        .getByRole("link", { name: "Start migrating" })
+        .getAttribute("href"),
+    ).toBe("#choose-your-chain");
+    expect(
+      screen
+        .getAllByRole("link", { name: /Solana Developer MCP/ })
+        .map((link) => link.getAttribute("href")),
+    ).toContain("https://mcp.solana.com/");
   });
 
   it("links the AI tools from the do-it-yourself path", () => {
