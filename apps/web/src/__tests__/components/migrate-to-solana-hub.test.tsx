@@ -63,12 +63,14 @@ describe("Migrate to Solana hub", () => {
     expect(screen.getByText(/We check TVL, monthly active users/)).toBeTruthy();
   });
 
-  it("lists every partner once, without badges", () => {
+  it("lists visible partners once and leaves hidden ones out", () => {
     renderPage();
     for (const partner of PARTNERS) {
-      expect(
-        screen.getByRole("link", { name: `Visit ${partner.name}` }),
-      ).toBeTruthy();
+      const link = screen.queryByRole("link", {
+        name: `Visit ${partner.name}`,
+      });
+      if (partner.hidden) expect(link).toBeNull();
+      else expect(link).toBeTruthy();
     }
     expect(new Set(PARTNERS.map((p) => p.id)).size).toBe(PARTNERS.length);
     expect(screen.queryByText("Pending")).toBeNull();
@@ -149,7 +151,9 @@ describe("Migrate to Solana hub", () => {
       .closest("tr")!;
     expect(helius.textContent).toContain("RPC and data");
     expect(helius.textContent).toContain("Privacy");
-    expect(within(table).getAllByRole("row")).toHaveLength(PARTNERS.length + 1);
+    expect(within(table).getAllByRole("row")).toHaveLength(
+      PARTNERS.filter((p) => !p.hidden).length + 1,
+    );
   });
 
   it("links Helius's guides and privacy docs", () => {
@@ -186,18 +190,17 @@ describe("Migrate to Solana hub", () => {
     ).toBe("https://form.typeform.com/to/kXEFtTiu");
   });
 
-  it("lists Sunrise for token launch and liquidity", () => {
+  it("shows Cantina as an audit partner", () => {
     renderPage();
     const row = screen
-      .getByRole("link", { name: "Visit Sunrise" })
+      .getByRole("link", { name: "Visit Cantina" })
       .closest("tr")!;
     expect(
       within(row)
-        .getByRole("link", { name: "Visit Sunrise" })
+        .getByRole("link", { name: "Visit Cantina" })
         .getAttribute("href"),
-    ).toBe("https://sunrise.xyz/");
-    expect(row.textContent).toContain("Token launch");
-    expect(row.textContent).toContain("Liquidity");
+    ).toBe("https://www.cantina.security/");
+    expect(row.textContent).toContain("Security audits");
   });
 
   it("points to the RPC and wallet directories instead of listing them", () => {

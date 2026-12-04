@@ -23,7 +23,7 @@ import {
   REFERRAL_PARAM,
   buildIntakeUrl,
   getPartnerLogoSrc,
-  PARTNERS,
+  getVisiblePartners,
   sanitizeReferral,
   type MigrationPartner,
 } from "./migration-program";
@@ -319,7 +319,7 @@ export function DevelopersChainMigrationPage() {
   const referral = useReferral();
   const intakeHref = buildIntakeUrl(INTAKE_FORM_URL, referral);
 
-  const partners = PARTNERS;
+  const partners = getVisiblePartners();
 
   const paths: {
     key: "diy" | "partner" | "launch";

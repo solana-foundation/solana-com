@@ -72,6 +72,8 @@ export type MigrationPartner = {
   supports: PartnerSupport[];
   /** Omit when the company has no ecosystem-data record yet; the name renders as text. */
   companyId?: CompanyId;
+  /** Kept in the config but not shown on the page, e.g. until confirmed. */
+  hidden?: boolean;
   /** Extra links shown in the partner's row; labels live in partners.resources.<key>. */
   resources?: { key: string; url: string }[];
 };
@@ -144,6 +146,7 @@ export const PARTNERS: MigrationPartner[] = [
   },
   {
     id: "ottersec",
+    hidden: true,
     name: "OtterSec",
     url: "https://osec.io",
     supports: ["security"],
@@ -151,13 +154,14 @@ export const PARTNERS: MigrationPartner[] = [
   {
     id: "cantina",
     name: "Cantina",
-    url: "https://cantina.xyz",
+    url: "https://www.cantina.security/",
     supports: ["security"],
   },
   {
     // Native Solana tokens: issue a new token and move holders over with a
     // claim or airdrop, rather than bridging the old one.
     id: "metaplex",
+    hidden: true,
     name: "Metaplex",
     url: "https://www.metaplex.com",
     supports: ["tokens"],
@@ -165,6 +169,7 @@ export const PARTNERS: MigrationPartner[] = [
   },
   {
     id: "streamflow",
+    hidden: true,
     name: "Streamflow",
     url: "https://streamflow.finance",
     supports: ["tokens"],
@@ -174,6 +179,7 @@ export const PARTNERS: MigrationPartner[] = [
     // Made by Wormhole Labs: brings assets from other chains to Solana with
     // liquidity from launch.
     id: "sunrise",
+    hidden: true,
     name: "Sunrise",
     url: "https://sunrise.xyz/",
     supports: ["tokens", "liquidity"],
@@ -181,6 +187,7 @@ export const PARTNERS: MigrationPartner[] = [
   },
   {
     id: "jupiter",
+    hidden: true,
     name: "Jupiter",
     url: "https://jup.ag",
     supports: ["liquidity"],
@@ -188,6 +195,7 @@ export const PARTNERS: MigrationPartner[] = [
   },
   {
     id: "raydium",
+    hidden: true,
     name: "Raydium",
     url: "https://raydium.io",
     supports: ["liquidity"],
@@ -195,6 +203,7 @@ export const PARTNERS: MigrationPartner[] = [
   },
   {
     id: "meteora",
+    hidden: true,
     name: "Meteora",
     url: "https://www.meteora.ag",
     supports: ["liquidity"],
@@ -206,4 +215,9 @@ export function getPartnerLogoSrc(partner: MigrationPartner) {
   // Prefer the white monotone mark made for dark surfaces; fall back to the
   // default logo, which the card renders white with a CSS filter.
   return getCompanyLogoSrc(partner.companyId, { id: "breakpoint-2026-white" });
+}
+
+/** Partners shown on the page, in config order. */
+export function getVisiblePartners() {
+  return PARTNERS.filter((partner) => !partner.hidden);
 }
