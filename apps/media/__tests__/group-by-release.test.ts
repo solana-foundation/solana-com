@@ -18,6 +18,7 @@ function upgrade(overrides: Partial<UpgradeListItem>): UpgradeListItem {
     metrics: [],
     release: null,
     order: null,
+    phases: [],
     ...overrides,
   };
 }
@@ -36,7 +37,7 @@ function release(overrides: Partial<ReleaseInput>): ReleaseInput {
 }
 
 describe("groupUpgradesByRelease", () => {
-  it("orders planned releases latest-first, then shipped most-recent-first, then unscheduled last", () => {
+  it("orders releases soonest first, whatever their status, then unscheduled last", () => {
     const releases: ReleaseInput[] = [
       release({
         slug: "shipped-old",
@@ -74,12 +75,62 @@ describe("groupUpgradesByRelease", () => {
     const groups = groupUpgradesByRelease(upgrades, releases);
 
     expect(groups.map((group) => group.key)).toEqual([
-      "planned-far",
-      "planned-near",
-      "shipped-new",
       "shipped-old",
+      "shipped-new",
+      "planned-near",
+      "planned-far",
       "unscheduled",
     ]);
+  });
+
+  it("lists an upgrade once per phase, each with the phase's release, stage, and subtitle", () => {
+    const releases: ReleaseInput[] = [
+      release({ slug: "old", status: "shipped", expectedDate: "2026-06-01" }),
+      release({ slug: "next", status: "planned", expectedDate: "2026-12-01" }),
+    ];
+    const phased = upgrade({
+      slug: "phased",
+      subtitle: "The whole rollout",
+      release: "old",
+      stage: "partially_active",
+      phases: [
+        { release: "old", stage: "live", subtitle: "Steps 1-2" },
+        { release: "next", stage: "in_development", subtitle: "" },
+      ],
+    });
+
+    const groups = groupUpgradesByRelease([phased], releases);
+
+    expect(groups.find((g) => g.key === "old")?.upgrades).toMatchObject([
+      { slug: "phased", stage: "live", subtitle: "Steps 1-2" },
+    ]);
+    expect(groups.find((g) => g.key === "next")?.upgrades).toMatchObject([
+      {
+        slug: "phased",
+        stage: "in_development",
+        subtitle: "The whole rollout",
+      },
+    ]);
+  });
+
+  it("lets a release whose phase is live collapse even while a later phase is in flight", () => {
+    const releases: ReleaseInput[] = [
+      release({ slug: "old", status: "shipped", expectedDate: "2026-06-01" }),
+      release({ slug: "next", status: "planned", expectedDate: "2026-12-01" }),
+    ];
+    const phased = upgrade({
+      slug: "phased",
+      release: "old",
+      stage: "partially_active",
+      phases: [
+        { release: "old", stage: "live", subtitle: "" },
+        { release: "next", stage: "in_development", subtitle: "" },
+      ],
+    });
+
+    const groups = groupUpgradesByRelease([phased], releases);
+
+    expect(isReleaseFullyLive(groups.find((g) => g.key === "old")!)).toBe(true);
   });
 
   it("sorts within a group by order ascending, falling back to publishedAt descending", () => {

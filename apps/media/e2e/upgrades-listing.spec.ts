@@ -88,7 +88,18 @@ for (const width of [1440, 390]) {
       page.getByRole("link", { name: "Firedancer v26.10.8 release notes" }),
     ).toBeVisible();
     await expect(
-      page.getByRole("link", { name: "More Accounts per Transaction" }),
+      page.getByRole("link", { name: "96 Accounts per V1 Transaction" }),
+    ).toBeVisible();
+    // Rent reduction's remaining steps are listed under the version they
+    // ship in, while its shipped steps stay with Agave 4.2.
+    const solana2 = page
+      .locator("section")
+      .filter({
+        has: page.getByRole("heading", { name: "Solana 2.0", exact: true }),
+      })
+      .last();
+    await expect(
+      solana2.getByRole("link", { name: "Reduced Rent" }),
     ).toBeVisible();
     await expect(
       page.getByRole("link", { name: "Deeper CPI Nesting", exact: true }),
@@ -96,7 +107,12 @@ for (const width of [1440, 390]) {
     await expectNoOverflow(page);
     await screenshot(page, `upgrades-all-${width}`);
 
-    await stages.getByRole("button", { name: "Partially Activated" }).click();
+    await stages
+      .getByRole("button", { name: "Pending Feature Activation" })
+      .click();
+    await expect(
+      page.getByRole("link", { name: "sBPFv3 Programs" }),
+    ).toBeVisible();
     await expect(
       page.getByRole("link", { name: "Reduced Rent" }),
     ).toBeVisible();
@@ -104,12 +120,12 @@ for (const width of [1440, 390]) {
       page.getByRole("link", { name: "Reduced Slot Times" }),
     ).toHaveCount(0);
     await expect(
-      page.getByRole("heading", { name: "Solana 2.0", exact: true }),
+      page.getByRole("heading", { name: "Solana 3.0", exact: true }),
     ).toHaveCount(0);
 
     await all.click();
     await expect(
-      page.getByRole("heading", { name: "Solana 2.0", exact: true }),
+      page.getByRole("heading", { name: "Solana 3.0", exact: true }),
     ).toBeVisible();
 
     // Pre-1.0 Agave releases are bundled under Solana Beta, and fully live
@@ -123,6 +139,11 @@ for (const width of [1440, 390]) {
       has: page.getByRole("heading", { name: "Agave 4.1", exact: true }),
     });
     await expect(legacy).not.toHaveAttribute("open", "");
+    await expect(
+      beta.locator("details").filter({
+        has: page.getByRole("heading", { name: "Agave 4.2", exact: true }),
+      }),
+    ).not.toHaveAttribute("open", "");
     await legacy.locator("summary").click();
     await expect(legacy.locator('a[href="/upgrades/p-token"]')).toBeVisible();
 
