@@ -829,6 +829,15 @@ export const chartDefinitions = [
     ],
   },
   {
+    id: "avg-cost-units",
+    tab: "overview",
+    title: "Compute Units",
+    valueLabel: "Compute Units",
+    metrics: ["Compute Units"],
+    aggregation: "avg",
+    seriesField: "provider",
+  },
+  {
     id: "successful-transactions",
     tab: "overview",
     title: "Non Vote Transaction Count (Success)",
@@ -857,15 +866,6 @@ export const chartDefinitions = [
     aggregation: "avg",
     seriesField: "provider",
     periodViews: flowPeriodViews,
-  },
-  {
-    id: "avg-cost-units",
-    tab: "overview",
-    title: "Compute Units",
-    valueLabel: "Compute Units",
-    metrics: ["Compute Units"],
-    aggregation: "avg",
-    seriesField: "provider",
   },
   {
     id: "vote-transactions",
