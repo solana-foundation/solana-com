@@ -9,7 +9,6 @@ import {
   useEffect,
   useMemo,
   useRef,
-  useState,
 } from "react";
 import useSWR from "swr";
 import { useLocale, useTranslations } from "@workspace/i18n/client";
@@ -99,7 +98,6 @@ const emptyCoverageRows: StablecoinCoverageRow[] = [];
 export function SolanaDataDashboard() {
   const locale = useLocale();
   const t = useTranslations("dataDashboard");
-  const showProviderControls = useMinWidth("(min-width: 768px)");
   const {
     activeTab,
     linkedChartId,
@@ -354,7 +352,7 @@ export function SolanaDataDashboard() {
             rpcRegionsByInfra={rpcRegionsByInfra}
             rpcTimeframe={rpcTimeframe}
             selectedProviders={selectedProviders}
-            showProviderControls={showProviderControls && !isSendersTab}
+            showProviderControls={!isSendersTab}
             showRangeControl={!isLiveInfrastructureTab}
             showRpcFilterControls={isRpcTab}
             showTimeframeControl={isLiveInfrastructureTab}
@@ -584,20 +582,4 @@ function useScrollToLinkedChart(
         target.getBoundingClientRect().top + window.scrollY - stickyOffset - 16,
     });
   });
-}
-
-function useMinWidth(query: string) {
-  const [matches, setMatches] = useState(false);
-
-  useEffect(() => {
-    const mediaQuery = window.matchMedia(query);
-    const updateMatches = () => setMatches(mediaQuery.matches);
-
-    updateMatches();
-    mediaQuery.addEventListener("change", updateMatches);
-
-    return () => mediaQuery.removeEventListener("change", updateMatches);
-  }, [query]);
-
-  return matches;
 }
