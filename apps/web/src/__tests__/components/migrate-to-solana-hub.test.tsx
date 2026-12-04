@@ -249,6 +249,17 @@ describe("Migrate to Solana hub", () => {
     ).toBe("https://www.quicknode.com/chains/solana");
   });
 
+  it("sends grant requests to the intake form", () => {
+    renderPage();
+    const grant = document.getElementById("grant")!;
+    expect(
+      within(grant)
+        .getByRole("link", { name: "Ask about migration funding" })
+        .getAttribute("href"),
+    ).toBe(`${INTAKE_FORM_URL}?ref=website`);
+    expect(screen.queryByText("View Solana Foundation grants")).toBeNull();
+  });
+
   it("links Squads to its free multisig plan", () => {
     renderPage();
     expect(

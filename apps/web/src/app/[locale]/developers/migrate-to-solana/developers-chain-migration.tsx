@@ -14,7 +14,6 @@ import {
 } from "./cosmos/cosmos-page-shared";
 import { MIGRATION_NAV } from "./components/migration-docs-layout";
 import {
-  GRANTS_URL,
   INTAKE_FORM_URL,
   OFFICE_HOURS_URL,
   PARTNER_APPLICATION_URL,
@@ -590,7 +589,7 @@ export function DevelopersChainMigrationPage() {
             <p className="nd-body-s text-white/50 mb-0">{t("grant.note")}</p>
             <div>
               <PillButton
-                href={GRANTS_URL}
+                href={intakeHref}
                 label={t("grant.cta")}
                 hierarchy="outline"
               />

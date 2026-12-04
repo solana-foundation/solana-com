@@ -44,8 +44,6 @@ export const PARTNER_APPLICATION_URL = "";
 /** Recurring migration office hours (event page or calendar). */
 export const OFFICE_HOURS_URL = "";
 
-export const GRANTS_URL = "https://solana.org/grants-funding";
-
 /** Directories for teams that want to compare more providers than the partners. */
 export const RPC_DIRECTORY_URL = "/rpc";
 export const WALLET_DIRECTORY_URL = "/wallets";
