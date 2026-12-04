@@ -64,6 +64,7 @@ export function useDashboardQueryParams() {
 
 export function useDashboardQueryUpdater(
   availableProviders: readonly ProviderName[],
+  defaultProviders: readonly ProviderName[],
   queryString: string,
   setQueryString: (_queryString: string) => void,
 ) {
@@ -74,10 +75,17 @@ export function useDashboardQueryUpdater(
     (updates: QueryUpdates) => {
       const params = new URLSearchParams(queryString);
 
-      applyQueryUpdates(params, updates, availableProviders);
+      applyQueryUpdates(params, updates, availableProviders, defaultProviders);
       setQueryString(params.toString());
       router.replace(getDashboardUrl(pathname, params), { scroll: false });
     },
-    [availableProviders, pathname, queryString, router, setQueryString],
+    [
+      availableProviders,
+      defaultProviders,
+      pathname,
+      queryString,
+      router,
+      setQueryString,
+    ],
   );
 }
