@@ -15,6 +15,47 @@ export type MigrationResource = {
   url: string;
 };
 
+const DOCS = "/developers/docs/migrate-to-solana";
+
+/**
+ * The migration guides live in the developer docs under the Migrate to Solana
+ * tab. Card copy lives in developers-migrate-hub.chainSelector.<key>; guide
+ * titles match the docs pages.
+ */
+export const CHAIN_GUIDES: {
+  key: "ethereum" | "cosmos";
+  url: string;
+  guides: { title: string; url: string }[];
+}[] = [
+  {
+    key: "ethereum",
+    url: `${DOCS}/ethereum`,
+    guides: [
+      { title: "Coming from EVM", url: `${DOCS}/ethereum` },
+      { title: "Complete guide", url: `${DOCS}/ethereum/complete-guide` },
+      { title: "ERC standards", url: `${DOCS}/ethereum/standards` },
+    ],
+  },
+  {
+    key: "cosmos",
+    url: `${DOCS}/cosmos/cosmwasm`,
+    guides: [
+      { title: "Port CosmWasm contracts", url: `${DOCS}/cosmos/cosmwasm` },
+      { title: "Migrate a Cosmos app chain", url: `${DOCS}/cosmos/app-chain` },
+      {
+        title: "Halt the chain and claim on Solana",
+        url: `${DOCS}/cosmos/app-chain/halt-and-claim`,
+      },
+      {
+        title: "Bridge a running app chain over IBC",
+        url: `${DOCS}/cosmos/app-chain/ibc-bridge`,
+      },
+    ],
+  },
+];
+
+export const MIGRATION_DOCS_URL = DOCS;
+
 export const RESOURCE_GROUPS: {
   key: "guides" | "ai" | "tokens";
   items: MigrationResource[];
@@ -65,7 +106,7 @@ export const RESOURCE_GROUPS: {
       {
         title: "Coding with agents",
         publisher: "Solana",
-        url: "/docs/intro/coding-with-agents",
+        url: "/developers/docs/intro/coding-with-agents",
       },
     ],
   },

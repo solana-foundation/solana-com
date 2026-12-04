@@ -1,18 +1,19 @@
 # `@workspace/ecosystem-data`
 
-Shared ecosystem company data, wallet directory data, and logo assets for the
-monorepo.
+Shared ecosystem company data, wallet and RPC directory data, and logo assets
+for the monorepo.
 
 ## Purpose
 
-This package stores company and wallet information as atomic records and lets
-apps compose those records into event sponsors, wallet directories, or other
-ecosystem listings.
+This package stores company, wallet, and RPC provider information as atomic
+records and lets apps compose those records into event sponsors, wallet
+directories, or other ecosystem listings.
 
 The package owns:
 
 - canonical company records
 - canonical wallet records and wallet filter tags
+- canonical RPC provider records, per-feature evidence, and filter IDs/groups
 - canonical imported company assets
 - canonical imported wallet icon assets
 - selectors for reading company data and logos
@@ -22,11 +23,12 @@ The package does not own app-specific augmentation.
 
 ## Package model
 
-There are two layers:
+The model separates canonical records from consuming-app composition:
 
 1. atomic company data
 2. atomic wallet data
-3. composable app-level references
+3. atomic RPC provider data
+4. composable app-level references
 
 Atomic company data lives in a single company record and includes:
 
@@ -66,6 +68,46 @@ starts from these canonical records and uses current web research to discover
 and cross-check candidates before reviewed fields are published back into the
 package. The live wallet page uses package-owned data only; it does not fetch or
 merge an external wallet dataset at runtime.
+
+Atomic RPC data lives in:
+
+```text
+packages/ecosystem-data/src/rpc/
+├── provider-data.ts # canonical providers, company links, and nested feature evidence
+├── taxonomy.ts      # stable filter IDs and groups
+└── index.ts         # data-only exports
+```
+
+Import `@workspace/ecosystem-data/rpc` for providers, evidence types, and filter
+IDs/groups, or `@workspace/ecosystem-data/rpc-taxonomy` for taxonomy only. Each
+provider owns its `id`, `name`, human-facing `url`, optional `companyId`, and
+feature evidence (`sourceUrl`, `checkedOn`). An absent feature means unknown.
+Provider identities and affirmative evidence must be edited here, without
+app-owned override maps. Company links reference existing company records;
+product-specific URLs remain on provider records.
+
+The web app composes these records with its own `/data` benchmark mappings and
+latency helpers. Rendering, alphabetical/default and randomized presentation,
+URL state, filtering, comparisons, localized labels/definitions, and translated
+source notes stay in the app/i18n layer. The package does not import the web app
+or contain benchmark URLs, metrics, or React components. Research audits are
+historical evidence, not a second live publishing registry.
+
+Use the package-owned research and validation commands:
+
+```bash
+pnpm --filter @workspace/ecosystem-data rpc:research-queue
+pnpm --filter @workspace/ecosystem-data rpc:research-queue -- --id helius
+pnpm --filter @workspace/ecosystem-data rpc:research-queue -- --stale-before 2026-01-01
+pnpm --filter @workspace/ecosystem-data rpc:validate
+pnpm --filter @workspace/ecosystem-data test
+```
+
+The stale filter checks each affirmative claim's date and also includes records
+with no evidence. Missing filters remain explicitly unknown; a fresh date on one
+claim does not refresh the whole provider. Research follows
+[`rpc-filter-research`](../../skills/rpc-filter-research/SKILL.md). Run web
+integration checks after changing canonical RPC data as documented there.
 
 Composable event or campaign data should live in the consuming app and reference
 those company records by `companyId`. For `apps/accelerate`, the JSON files

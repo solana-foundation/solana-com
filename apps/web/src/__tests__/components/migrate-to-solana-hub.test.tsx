@@ -19,12 +19,6 @@ import {
 
 // Background animations aren't part of what these tests cover.
 vi.mock("next/dynamic", () => ({ default: () => () => null }));
-// The hub imports MIGRATION_NAV from the guide layout; stub the layout's
-// rendering dependencies, which the hub page doesn't use.
-vi.mock("@workspace/ui/landing", () => ({ HtmlParser: () => null }));
-vi.mock("@/app/components/docs-code-snippet", () => ({
-  DocsCodeSnippet: () => null,
-}));
 
 let messages: AbstractIntlMessages;
 
@@ -99,6 +93,25 @@ describe("Migrate to Solana hub", () => {
         .getAttribute("href"),
     ).toBe("#choose-your-chain");
     expect(document.getElementById("choose-your-chain")).not.toBeNull();
+  });
+
+  it("links the chain selector to the migration guides in the docs", () => {
+    renderPage();
+    const section = document.getElementById("choose-your-chain")!;
+    const hrefs = within(section)
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href"));
+    expect(hrefs).toContain("/developers/docs/migrate-to-solana");
+    expect(hrefs).toContain("/developers/docs/migrate-to-solana/ethereum");
+    expect(hrefs).toContain(
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide",
+    );
+    expect(hrefs).toContain(
+      "/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim",
+    );
+    for (const href of hrefs) {
+      expect(href).toMatch(/^\/developers\/docs\/migrate-to-solana/);
+    }
   });
 
   it("links the AI tools from the do-it-yourself path", () => {

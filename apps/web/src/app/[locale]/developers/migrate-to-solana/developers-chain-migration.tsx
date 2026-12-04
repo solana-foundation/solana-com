@@ -11,8 +11,7 @@ import {
   AnimatedHeroSection,
   SectionDivider,
   type HeroButton,
-} from "./cosmos/cosmos-page-shared";
-import { MIGRATION_NAV } from "./components/migration-docs-layout";
+} from "./migrate-hero";
 import {
   INTAKE_FORM_URL,
   OFFICE_HOURS_URL,
@@ -28,6 +27,8 @@ import {
 } from "./migration-program";
 import {
   CASE_STUDY_EXAMPLES,
+  CHAIN_GUIDES,
+  MIGRATION_DOCS_URL,
   MIGRATION_EXAMPLES,
   RESOURCE_GROUPS,
   type MigrationResource,
@@ -298,21 +299,17 @@ function ResourceList({ items }: { items: MigrationResource[] }) {
 }
 
 export function DevelopersChainMigrationPage() {
-  const tGuides = useTranslations("developers-evm-to-svm");
   const t = useTranslations("developers-migrate-hub");
 
-  const chainCards = MIGRATION_NAV.map((group, index) => ({
-    title: tGuides(`docsLayout.groups.${group.key}.label`),
-    body: tGuides(`chainSelector.cards.${index}.body`),
+  const chainCards = CHAIN_GUIDES.map((group) => ({
+    title: t(`chainSelector.${group.key}.title`),
+    body: t(`chainSelector.${group.key}.body`),
     url: group.url,
-    ctaLabel: tGuides(`chainSelector.cards.${index}.button.label`),
-    // The Ethereum overview is the hub itself; don't list it as a guide.
-    guides: group.guides
-      .filter((guide) => !("isOverview" in guide))
-      .map((guide) => ({
-        url: guide.url,
-        label: tGuides(`docsLayout.guides.${guide.key}`),
-      })),
+    ctaLabel: t(`chainSelector.${group.key}.cta`),
+    guides: group.guides.map((guide) => ({
+      url: guide.url,
+      label: guide.title,
+    })),
   }));
 
   const referral = useReferral();
@@ -446,10 +443,16 @@ export function DevelopersChainMigrationPage() {
       >
         <div className="grid gap-10 xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] xl:gap-16">
           <div>
-            <h2 className={H2}>{tGuides("chainSelector.headline")}</h2>
+            <h2 className={H2}>{t("chainSelector.headline")}</h2>
             <p className="nd-body-m text-[#ABABBA] mb-0">
-              {tGuides("chainSelector.body")}
+              {t("chainSelector.body")}
             </p>
+            <div className="mt-6">
+              <TextLink
+                href={MIGRATION_DOCS_URL}
+                label={t("chainSelector.allGuides")}
+              />
+            </div>
           </div>
           <div className="grid gap-4 md:grid-cols-2">
             {chainCards.map((card) => (

@@ -5,6 +5,7 @@ import {
   ACCELERATE_APP_URL,
   BREAKPOINT_APP_URL,
   BREAKPOINT_BADGE_URL,
+  BUILDER_APP_URL,
 } from "./apps-urls";
 import { locales } from "@workspace/i18n/config";
 
@@ -230,8 +231,10 @@ const dissolvedGuideRedirects: RedirectInput[] = withMdVariants([
     destination: "/docs/tools/x402-facilitator",
   },
   {
+    // The AI agents guide is the docs' Tools > AI page (not "Build with AI
+    // agents", intro/coding-with-agents).
     source: "/developers/guides/getstarted/intro-to-ai",
-    destination: "/docs/intro/coding-with-agents",
+    destination: "/developers/docs/tools/ai",
   },
   {
     source: "/developers/guides/getstarted/how-to-verify-a-token",
@@ -282,8 +285,11 @@ const movedDocsRedirects: RedirectInput[] = withMdVariants([
     destination: "/docs/tools/x402-facilitator",
   },
   {
+    // /docs/tools/ai is a docs page again (Build onchain AI agents). Links
+    // from before #1771 to its old sections (now intro/coding-with-agents)
+    // are sent there by the docs app's legacy anchors.
     source: "/docs/tools/ai",
-    destination: "/docs/intro/coding-with-agents",
+    destination: "/developers/docs/tools/ai",
   },
   {
     source: "/docs/references",
@@ -375,38 +381,276 @@ const breakpointSubrouteRedirects: RedirectInput[] = [
 ];
 
 /**
- * The EVM→SVM and Cosmos→SVM guides were consolidated under
- * /developers/migrate-to-solana. Permanent redirects keep the old URLs
- * working: external links and AI agents hold them indefinitely.
+ * The chain migration guides moved into the developer docs, under the Migrate
+ * to Solana tab (/developers/docs/migrate-to-solana). Every URL they have had
+ * redirects straight to its docs page: external links and AI agents hold
+ * them indefinitely. Specific pages come before the catch-alls.
  */
 const chainMigrationRedirects: RedirectInput[] = [
-  // EVM→SVM guides moved 1:1 under /developers/migrate-to-solana
+  // /developers/migrate-to-solana itself stays on the web app: it's the
+  // migration program page (partners, launch support, grants), which links
+  // to these guides.
   {
-    source: "/developers/evm-to-svm/:path+",
-    destination: "/developers/migrate-to-solana/:path+",
+    source: "/developers/migrate-to-solana/ethereum",
+    destination: "/developers/docs/migrate-to-solana/ethereum",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/complete-guide",
+    destination: "/developers/docs/migrate-to-solana/ethereum/complete-guide",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc-standards",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/cosmos",
+    destination: "/developers/docs/migrate-to-solana/cosmos/cosmwasm",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/cosmwasm",
+    destination: "/developers/docs/migrate-to-solana/cosmos/cosmwasm",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/cosmos/cosmwasm",
+    destination: "/developers/docs/migrate-to-solana/cosmos/cosmwasm",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/cosmos/app-chain",
+    destination: "/developers/docs/migrate-to-solana/cosmos/app-chain",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/cosmos/app-chain/halt-and-claim",
+    destination:
+      "/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/cosmos/app-chain/ibc-bridge",
+    destination:
+      "/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc20",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards/erc20",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc721",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards/erc721",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc1155",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc1155",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc2981",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc2981",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc4337",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc4337",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc3643",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc3643",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc4626",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc4626",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/eip2612",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/eip2612",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc5192",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc5192",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/erc6551",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc6551",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/eip712",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards/eip712",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/eip1967",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/eip1967",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/consensus",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide#consensus",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/accounts",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide#accounts",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/smart-contracts",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide#programs",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/client-differences",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide#clients-and-nodes",
+    permanent: true,
+  },
+  {
+    source: "/developers/migrate-to-solana/:path+",
+    destination: "/developers/docs/migrate-to-solana",
     permanent: true,
   },
   {
     source: "/developers/evm-to-svm",
-    destination: "/developers/migrate-to-solana/ethereum",
+    destination: "/developers/docs/migrate-to-solana/ethereum",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/complete-guide",
+    destination: "/developers/docs/migrate-to-solana/ethereum/complete-guide",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc20",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards/erc20",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc721",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards/erc721",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc4337",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc4337",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc3643",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc3643",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc4626",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc4626",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/eip2612",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/eip2612",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc-standards",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc1155",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc1155",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc2981",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc2981",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc5192",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc5192",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/erc6551",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/erc6551",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/eip712",
+    destination: "/developers/docs/migrate-to-solana/ethereum/standards/eip712",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/eip1967",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/standards/eip1967",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/consensus",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide#consensus",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/accounts",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide#accounts",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/smart-contracts",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide#programs",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/client-differences",
+    destination:
+      "/developers/docs/migrate-to-solana/ethereum/complete-guide#clients-and-nodes",
+    permanent: true,
+  },
+  {
+    source: "/developers/evm-to-svm/:path+",
+    destination: "/developers/docs/migrate-to-solana/ethereum",
     permanent: true,
   },
   {
     source: "/developers/cosmos-to-svm",
-    destination: "/developers/migrate-to-solana/cosmos/cosmwasm",
-    permanent: true,
-  },
-  // The Cosmos hub only listed two guides, which the docs sidebar now
-  // covers. Temporary so the hub can come back without cached redirects.
-  {
-    source: "/developers/migrate-to-solana/cosmos",
-    destination: "/developers/migrate-to-solana/cosmos/cosmwasm",
-    permanent: false,
-  },
-  // The CosmWasm guide lives under the Cosmos hub
-  {
-    source: "/developers/migrate-to-solana/cosmwasm",
-    destination: "/developers/migrate-to-solana/cosmos/cosmwasm",
+    destination: "/developers/docs/migrate-to-solana/cosmos/cosmwasm",
     permanent: true,
   },
 ];
@@ -589,6 +833,13 @@ export default {
         destination: `${MEDIA_APP_URL}/api/links/:path*`,
         locale: false,
       },
+      // Ask Solana (docs AI agent) proxy. The docs app owns the route handler
+      // that injects X-Ask-Proxy-Secret before forwarding to the bot service.
+      {
+        source: "/api/ask/:path*",
+        destination: `${DOCS_APP_URL}/api/ask/:path*`,
+        locale: false,
+      },
       // Proxy /_next/image requests for /uploads/* to the media app's image
       // optimizer. The web app's /_next/image reads from its own filesystem,
       // but /uploads/ files live in the media app's deployment.
@@ -658,6 +909,33 @@ export default {
         destination: `${ACCELERATE_APP_URL}/accelerate-assets/:path+`,
         locale: false,
       },
+      // Builder (BLDR) app rewrites
+      {
+        source: "/builder",
+        destination: `${BUILDER_APP_URL}/builder`,
+        locale: false,
+      },
+      {
+        source: "/builder/:path*",
+        destination: `${BUILDER_APP_URL}/builder/:path*`,
+        locale: false,
+      },
+      {
+        source: "/:locale/builder",
+        destination: `${BUILDER_APP_URL}/:locale/builder`,
+        locale: false,
+      },
+      {
+        source: "/:locale/builder/:path*",
+        destination: `${BUILDER_APP_URL}/:locale/builder/:path*`,
+        locale: false,
+      },
+      // Builder app static files (assetPrefix: "/builder-assets")
+      {
+        source: "/builder-assets/:path+",
+        destination: `${BUILDER_APP_URL}/builder-assets/:path+`,
+        locale: false,
+      },
       // Templates app rewrites (must come before general /developers rewrites)
       {
         source: "/developers/templates",
@@ -722,6 +1000,16 @@ export default {
         locale: false,
       },
       {
+        source: "/developers/docs",
+        destination: `${DOCS_APP_URL}/developers/docs`,
+        locale: false,
+      },
+      {
+        source: "/developers/docs/:path*",
+        destination: `${DOCS_APP_URL}/developers/docs/:path*`,
+        locale: false,
+      },
+      {
         source: "/developers/cookbook",
         destination: `${DOCS_APP_URL}/developers/cookbook`,
         locale: false,
@@ -751,6 +1039,27 @@ export default {
         destination: `${DOCS_APP_URL}/developers/bootcamp/:path*`,
         locale: false,
       },
+      // Docs app API routes
+      {
+        source: "/api/demo/:path+",
+        destination: `${DOCS_APP_URL}/api/demo/:path+`,
+        locale: false,
+      },
+      {
+        source: "/api/devnet-airdrop",
+        destination: `${DOCS_APP_URL}/api/devnet-airdrop`,
+        locale: false,
+      },
+      {
+        source: "/api/slot-time/tip",
+        destination: `${DOCS_APP_URL}/api/slot-time/tip`,
+        locale: false,
+      },
+      {
+        source: "/api/docs-search",
+        destination: `${DOCS_APP_URL}/api/docs-search`,
+        locale: false,
+      },
       // Docs app with locale
       {
         source: "/:locale/docs",
@@ -775,6 +1084,16 @@ export default {
       {
         source: "/:locale/developers/:path*.md",
         destination: `${DOCS_APP_URL}/:locale/developers/:path*.md`,
+        locale: false,
+      },
+      {
+        source: "/:locale/developers/docs",
+        destination: `${DOCS_APP_URL}/:locale/developers/docs`,
+        locale: false,
+      },
+      {
+        source: "/:locale/developers/docs/:path*",
+        destination: `${DOCS_APP_URL}/:locale/developers/docs/:path*`,
         locale: false,
       },
       {
@@ -856,7 +1175,7 @@ export default {
     { source: "/news/tags/case-studies", destination: "/news" },
     {
       source: "/developers/moving-to-svm",
-      destination: "/developers/evm-to-svm",
+      destination: "/developers/docs/migrate-to-solana/ethereum",
     },
     {
       source: "/developers/moving-to-svm/cosmwasm",
@@ -965,7 +1284,8 @@ export default {
     },
     {
       source: "/cli",
-      destination: "/docs/intro/installation#install-the-solana-cli",
+      destination:
+        "/developers/docs/intro/installation/dependencies#install-solana-cli",
     },
     {
       source: "/setup",
@@ -1119,13 +1439,14 @@ export default {
       source: "/docs/core/transactions/versions",
       destination: "/docs/advanced/versions",
     },
+    // Rent has its own page in the docs again.
     {
       source: "/docs/core/rent",
-      destination: "/docs/core/fees",
+      destination: "/developers/docs/core/rent",
     },
     {
       source: "/docs/intro/rent",
-      destination: "/docs/core/fees",
+      destination: "/developers/docs/core/rent",
     },
     {
       source: "/docs/intro/transaction_fees",
@@ -1733,7 +2054,7 @@ export default {
     },
     {
       source: "/developers/guides/getstarted/evm-to-svm",
-      destination: "/developers/evm-to-svm",
+      destination: "/developers/docs/migrate-to-solana/ethereum",
     },
     {
       source: "/developers/guides/getstarted/how-to-create-a-token",
@@ -1747,9 +2068,11 @@ export default {
       source: "/developers/guides/getstarted/rust-to-solana",
       destination: "/docs/intro/quick-start",
     },
+    // The scaffold guides' create-solana-dapp nextjs-anchor walkthrough is
+    // the cookbook's CRUD dApp guide.
     {
       source: "/developers/guides/getstarted/scaffold-nextjs-anchor",
-      destination: "/docs#deploy-your-first-solana-application",
+      destination: "/developers/cookbook/development/crud-dapp",
     },
     {
       source: "/developers/guides/wallets/add-solana-wallet-adapter-to-nextjs",
@@ -1769,7 +2092,7 @@ export default {
     },
     {
       source: "/developers/guides/getstarted/full-stack-solana-development",
-      destination: "/docs#deploy-your-first-solana-application",
+      destination: "/developers/cookbook/development/crud-dapp",
     },
     {
       source: "/docs/toolkit/:path*",

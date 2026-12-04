@@ -39,7 +39,12 @@ import {
 } from "./dashboard-copy";
 import { DashboardControls } from "./dashboard-controls";
 import { ChartGrid, DataError, KpiGrid } from "./dashboard-charts";
-import { fetchData, fetchRpcFilters } from "./dashboard-fetch";
+import {
+  fetchData,
+  fetchRpcFilters,
+  fetchStablecoinCoverage,
+  fetchValidatorStats,
+} from "./dashboard-fetch";
 import {
   filterRowsForCharts,
   getChartsForTab,
@@ -64,6 +69,16 @@ import {
 import { DataResourceCarousel } from "./dashboard-resources";
 import { ProviderLinkTable } from "./provider-link-table";
 import { SenderProviderExperience } from "./sender-provider-experience";
+import {
+  getVisibleCoverageProviders,
+  StablecoinCoverageTable,
+} from "./stablecoin-coverage";
+import type {
+  StablecoinCoverageResponse,
+  StablecoinCoverageRow,
+} from "./stablecoin-coverage-data";
+import { ValidatorDiversitySection } from "./validator-diversity";
+import type { ValidatorStatsResponse } from "./validator-stats-data";
 
 export { getSenderEconomicsItems } from "./sender-provider-experience";
 export { applyQueryUpdates } from "./dashboard-query";
@@ -77,6 +92,7 @@ export {
 export type { KpiAggregation } from "./dashboard-types";
 
 const emptyRows: MetricRow[] = [];
+const emptyCoverageRows: StablecoinCoverageRow[] = [];
 
 export function SolanaDataDashboard() {
   const locale = useLocale();
@@ -96,6 +112,8 @@ export function SolanaDataDashboard() {
   } = useDashboardQueryParams();
   const isRpcTab = activeTab === "rpc";
   const isSendersTab = activeTab === "senders";
+  const isStablecoinsTab = activeTab === "stablecoins";
+  const isNetworkTab = activeTab === "network";
   const isLiveInfrastructureTab = isRpcTab || isSendersTab;
   const { data: rpcFilters } = useSWR<RpcLatencyFiltersResponse>(
     isRpcTab ? "/api/rpc/filters" : null,
@@ -132,6 +150,29 @@ export function SolanaDataDashboard() {
     fetchDashboardData,
     isLiveInfrastructureTab ? rpcDataSWRConfig : dataSWRConfig,
   );
+  const fetchCoverage = useCallback(
+    (url: string) => fetchStablecoinCoverage(url, errorMessages),
+    [errorMessages],
+  );
+  const {
+    data: stablecoinCoverage,
+    error: stablecoinCoverageError,
+    isLoading: isStablecoinCoverageLoading,
+  } = useSWR<StablecoinCoverageResponse>(
+    isStablecoinsTab ? "/api/databricks/stablecoin-coverage" : null,
+    fetchCoverage,
+    dataSWRConfig,
+  );
+  const fetchValidatorStatsData = useCallback(
+    (url: string) => fetchValidatorStats(url, errorMessages),
+    [errorMessages],
+  );
+  const { data: validatorStats, isLoading: isValidatorStatsLoading } =
+    useSWR<ValidatorStatsResponse>(
+      isNetworkTab ? "/api/databricks/validator-stats" : null,
+      fetchValidatorStatsData,
+      dataSWRConfig,
+    );
   const rows = useMemo(
     () =>
       filterRowsForCharts(
@@ -148,6 +189,10 @@ export function SolanaDataDashboard() {
   );
   const selectedProviderList = useMemo(
     () => getSelectedProviderList(selectedProviders, availableProviders),
+    [availableProviders, selectedProviders],
+  );
+  const coverageProviders = useMemo(
+    () => getVisibleCoverageProviders(selectedProviders, availableProviders),
     [availableProviders, selectedProviders],
   );
   const updateQuery = useDashboardQueryUpdater(
@@ -356,10 +401,17 @@ export function SolanaDataDashboard() {
                 />
               ) : null}
 
+              {isNetworkTab ? (
+                <ValidatorDiversitySection
+                  epochs={validatorStats?.epochs ?? []}
+                  isLoading={isValidatorStatsLoading}
+                />
+              ) : null}
+
               <ChartGrid
                 activeCharts={activeCharts}
                 activeTab={activeTab}
-                isConnectedToPrevious={hasKpiGrid}
+                isConnectedToPrevious={hasKpiGrid || isNetworkTab}
                 isLoading={isInitialLoading}
                 isRefreshing={isRefreshing}
                 range={range}
@@ -368,6 +420,15 @@ export function SolanaDataDashboard() {
                 selectedProviders={selectedProviders}
                 visibleCharts={visibleCharts}
               />
+
+              {isStablecoinsTab ? (
+                <StablecoinCoverageTable
+                  error={stablecoinCoverageError}
+                  isLoading={isStablecoinCoverageLoading}
+                  providers={coverageProviders}
+                  rows={stablecoinCoverage?.rows ?? emptyCoverageRows}
+                />
+              ) : null}
             </>
           )
         ) : null}

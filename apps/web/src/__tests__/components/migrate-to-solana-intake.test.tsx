@@ -8,10 +8,6 @@ import { DevelopersChainMigrationPage } from "@/app/[locale]/developers/migrate-
 import { INTAKE_FORM_URL } from "@/app/[locale]/developers/migrate-to-solana/migration-program";
 
 vi.mock("next/dynamic", () => ({ default: () => () => null }));
-vi.mock("@workspace/ui/landing", () => ({ HtmlParser: () => null }));
-vi.mock("@/app/components/docs-code-snippet", () => ({
-  DocsCodeSnippet: () => null,
-}));
 
 let messages: AbstractIntlMessages;
 
