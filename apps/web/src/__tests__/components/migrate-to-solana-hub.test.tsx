@@ -200,6 +200,23 @@ describe("Migrate to Solana hub", () => {
     expect(row.textContent).toContain("Liquidity");
   });
 
+  it("points to the RPC and wallet directories instead of listing them", () => {
+    renderPage();
+    expect(
+      screen
+        .getByRole("link", { name: "Compare Solana RPC providers" })
+        .getAttribute("href"),
+    ).toBe("/rpc");
+    expect(
+      screen
+        .getByRole("link", { name: "Browse Solana wallets" })
+        .getAttribute("href"),
+    ).toBe("/wallets");
+    for (const name of ["Triton One", "Solflare", "Backpack", "Phantom"]) {
+      expect(screen.queryByRole("link", { name: `Visit ${name}` })).toBeNull();
+    }
+  });
+
   it("links Squads to its free multisig plan", () => {
     renderPage();
     expect(

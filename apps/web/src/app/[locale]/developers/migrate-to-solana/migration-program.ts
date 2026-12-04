@@ -46,6 +46,10 @@ export const OFFICE_HOURS_URL = "";
 
 export const GRANTS_URL = "https://solana.org/grants-funding";
 
+/** Directories for teams that want to compare more providers than the partners. */
+export const RPC_DIRECTORY_URL = "/rpc";
+export const WALLET_DIRECTORY_URL = "/wallets";
+
 /** What a partner helps with; labels live in partners.supports.<key>. */
 export type PartnerSupport =
   | "rpc"
@@ -53,8 +57,7 @@ export type PartnerSupport =
   | "security"
   | "multisig"
   | "tokens"
-  | "liquidity"
-  | "wallets";
+  | "liquidity";
 
 export type MigrationPartner = {
   /** Also the i18n key for an optional offer: partners.offers.<id> */
@@ -117,13 +120,6 @@ export const PARTNERS: MigrationPartner[] = [
     companyId: "squads",
   },
   {
-    id: "triton",
-    name: "Triton One",
-    url: "https://triton.one",
-    supports: ["rpc"],
-    companyId: "triton",
-  },
-  {
     id: "ottersec",
     name: "OtterSec",
     url: "https://osec.io",
@@ -179,26 +175,6 @@ export const PARTNERS: MigrationPartner[] = [
     name: "Meteora",
     url: "https://www.meteora.ag",
     supports: ["liquidity"],
-  },
-  {
-    id: "solflare",
-    name: "Solflare",
-    url: "https://www.solflare.com",
-    supports: ["wallets"],
-    companyId: "solflare",
-  },
-  {
-    id: "backpack",
-    name: "Backpack",
-    url: "https://backpack.app",
-    supports: ["wallets"],
-  },
-  {
-    id: "phantom",
-    name: "Phantom",
-    url: "https://phantom.com",
-    supports: ["wallets"],
-    companyId: "phantom",
   },
 ];
 
