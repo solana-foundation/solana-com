@@ -11,10 +11,18 @@ describe("getProviderLinks", () => {
     expect(getProviderLinks("network").map((link) => link.name)).toEqual([
       "Allium",
       "Blockworks",
-      "Token Terminal",
+      "Solscan",
+      "Stakewiz",
+      "Validators App",
     ]);
     expect(getProviderLinks("stablecoins").map((link) => link.name)).toEqual([
-      ...providerLinkNames,
+      "Allium",
+      "Birdeye",
+      "Blockworks",
+      "DeFiLlama",
+      "Dune",
+      "RWA",
+      "Top Ledger",
     ]);
   });
 

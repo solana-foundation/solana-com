@@ -3,12 +3,15 @@ import type { DashboardTab } from "./data-config";
 /** Providers shown in the per-tab link table, in display order. */
 export const providerLinkNames = [
   "Allium",
+  "Birdeye",
   "Blockworks",
   "DeFiLlama",
   "Dune",
   "RWA",
-  "Token Terminal",
+  "Solscan",
+  "Stakewiz",
   "Top Ledger",
+  "Validators App",
 ] as const;
 
 export type ProviderLinkName = (typeof providerLinkNames)[number];
@@ -20,8 +23,6 @@ const alliumSolanaDocs =
 const duneDocs = "https://docs.dune.com/data-catalog";
 const topLedgerResearch = "https://research.topledger.xyz";
 const blockworksSolana = "https://app.blockworks.com/projects/solana/analytics";
-const tokenTerminalSolana =
-  "https://tokenterminal.com/explorer/projects/solana";
 
 /**
  * Where each provider's Solana data for a tab lives: a public page for that
@@ -37,7 +38,6 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-overview`,
     DeFiLlama: "https://defillama.com/chain/solana",
     Dune: `${duneDocs}/solana/overview`,
-    "Token Terminal": tokenTerminalSolana,
     "Top Ledger": `${topLedgerResearch}/rev/cost_and_capacity`,
   },
   network: {
@@ -47,12 +47,11 @@ export const providerLinks: Record<
   },
   stablecoins: {
     Allium: `${alliumSolanaDocs}/stablecoins`,
+    Birdeye: "https://birdeyeterminal.com/solana/insights/stablecoins",
     Blockworks: `${blockworksSolana}/solana-stablecoins-new`,
     DeFiLlama: "https://defillama.com/stablecoins/solana",
     Dune: `${duneDocs}/curated/stablecoins/activity-enriched/stablecoins-solana-activity-enriched`,
     RWA: "https://app.rwa.xyz/networks/solana",
-    "Token Terminal":
-      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana&stablecoinsBridged=true",
     "Top Ledger": `${topLedgerResearch}/rwas/stablecoins`,
   },
   defi: {

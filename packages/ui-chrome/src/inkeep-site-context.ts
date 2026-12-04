@@ -54,7 +54,7 @@ const DEVELOPER_ITEMS: {
   },
   {
     titleKey: "nav.developers.tutorials.chain-migration",
-    href: "/developers/migrate-to-solana",
+    href: "/developers/docs/migrate-to-solana",
   },
   {
     titleKey: "nav.build.resources.items.templates.title",

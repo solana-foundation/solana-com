@@ -138,7 +138,10 @@ export function groupUpgradesByRelease(
   }
 
   const nonEmptyGroups = groups.filter(
-    (group) => group.overview !== null || group.upgrades.length > 0,
+    (group) =>
+      group.overview !== null ||
+      group.upgrades.length > 0 ||
+      group.clients.length > 0,
   );
 
   const plannedGroups = nonEmptyGroups

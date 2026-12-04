@@ -28,11 +28,14 @@ Use this app for the main `solana.com` experience.
 - English-only Learn pages may use the default-locale fallback until localized
   sources are available; these are explicit exclusions in `.lingo/config.json`
 - Vitest is used here for unit tests
-- Wallet-directory records are owned by `packages/ecosystem-data`, while this
-  app owns their presentation and filtering UI
+- Wallet and RPC directory records are owned by `packages/ecosystem-data`, while
+  this app owns their presentation and filtering UI
 - All styling changes on this branch must use Tailwind utility classes. CSS
   Modules (`*.module.css`) are not an option; migrate existing module styles
   when modifying a surface.
+- Icons: `@boxicons/react` icons default to the `basic` outline pack. Prefer the
+  filled style: pass `pack="filled"`, as in
+  `<Robot pack="filled" aria-hidden />`.
 
 ## Commands
 

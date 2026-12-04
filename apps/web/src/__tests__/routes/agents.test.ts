@@ -75,6 +75,8 @@ describe("/agents.md", () => {
       "text/markdown; charset=utf-8",
     );
     expect(await response.text()).toMatch(/^# /);
+    expect(response.headers.get("Content-Language")).toBe("en");
+    expect(response.headers.get("Link")).toContain('rel="canonical"');
   });
 });
 
@@ -82,13 +84,14 @@ describe("/agents content negotiation", () => {
   const request = (path: string, accept: string) =>
     new NextRequest(`https://solana.com${path}`, { headers: { accept } });
 
-  it.each(["/agents", "/fr/agents"])(
+  it.each(["/agents", "/en/agents", "/fr/agents", "/agents/"])(
     "rewrites %s to the Markdown twin for Accept: text/markdown",
     async (path) => {
       const response = await middleware(request(path, "text/markdown"));
       expect(response.headers.get("x-middleware-rewrite")).toBe(
         "https://solana.com/agents.md",
       );
+      expect(response.headers.get("Vary")).toMatch(/\bAccept\b/);
     },
   );
 
@@ -99,6 +102,53 @@ describe("/agents content negotiation", () => {
     expect(response.headers.get("x-middleware-rewrite") ?? "").not.toContain(
       "agents.md",
     );
+    expect(response.headers.get("Vary")).toMatch(/\bAccept\b/);
+    expect(response.headers.get("Link")).toContain(
+      '<https://solana.com/agents.md>; rel="alternate"; type="text/markdown"; hreflang="en"',
+    );
+    // Preserve next-intl's locale discovery links.
+    expect(response.headers.get("Link")).toContain('hreflang="fr"');
+  });
+
+  it.each([
+    "text/markdown;q=0",
+    "text/html, text/markdown;q=0.5",
+    "text/*;q=0.9, text/markdown;q=0.1",
+    "*/*",
+    "",
+    "text/markdown-extra",
+    "text/markdown;q=invalid",
+  ])("keeps HTML for Accept: %s", async (accept) => {
+    const response = await middleware(request("/agents", accept));
+    expect(response.headers.get("x-middleware-rewrite") ?? "").not.toContain(
+      "agents.md",
+    );
+  });
+
+  it.each([
+    "TEXT/MARKDOWN",
+    "text/markdown; charset=utf-8",
+    "text/html;q=0.5, text/markdown;q=0.9",
+    "text/markdown, */*",
+    "text/html;q=0, text/markdown;q=0.5, */*",
+  ])("serves Markdown for Accept: %s", async (accept) => {
+    const response = await middleware(request("/agents", accept));
+    expect(response.headers.get("x-middleware-rewrite")).toBe(
+      "https://solana.com/agents.md",
+    );
+  });
+
+  it("serves localized Markdown URLs from the English endpoint", async () => {
+    const response = await middleware(request("/fr/agents.md", "*/*"));
+    expect(response.headers.get("x-middleware-rewrite")).toBe(
+      "https://solana.com/agents.md",
+    );
+  });
+
+  it("leaves the direct Markdown endpoint free of locale redirects", async () => {
+    const response = await middleware(request("/agents.md", "*/*"));
+    expect(response.headers.get("x-middleware-next")).toBe("1");
+    expect(response.headers.get("location")).toBeNull();
   });
 });
 
