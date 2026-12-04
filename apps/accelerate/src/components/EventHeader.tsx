@@ -7,32 +7,31 @@ import { useTranslations } from "@workspace/i18n/client";
 import { Link } from "@workspace/i18n/routing";
 import { LanguageSelector } from "@solana-com/ui-chrome";
 import { getImagePath } from "@/config";
+import { accelerateNavEvents, type AccelerateNavEventKey } from "@/data/events";
 import { LumaModal } from "./LumaModal";
 
 const navLinkStyle =
-  "font-semibold uppercase tracking-[0.05em] text-white transition-colors hover:text-white/80 text-button";
+  "whitespace-nowrap font-semibold uppercase tracking-[0.05em] text-white transition-colors hover:text-white/80 text-button";
 const activeNavLinkStyle =
-  "font-semibold uppercase tracking-[0.05em] text-accelerate-green transition-colors hover:text-accelerate-green/80 text-button";
+  "whitespace-nowrap font-semibold uppercase tracking-[0.05em] text-accelerate-green transition-colors hover:text-accelerate-green/80 text-button";
 
 type EventHeaderProps = {
   variant: "hero" | "page";
   translationPrefix: string;
-  homePath: string;
-  agendaPath: string | null;
   logoImage: string;
   logoAlt: string;
   logoHomePath?: string;
-  showSpeakersNav?: boolean;
   showCta?: boolean;
   ctaLabel?: string;
   lumaId?: string;
-  activeNav?: "agenda";
+  /** The event this page belongs to, highlighted in the nav. */
+  currentEvent?: AccelerateNavEventKey;
 };
 
 type NavigationLink = {
   href: string;
   label: string;
-  id?: "agenda";
+  current: boolean;
 };
 
 export function EventCtaArrow({ className }: { className?: string }) {
@@ -66,16 +65,13 @@ function NavigationItem({
 }) {
   const className = active ? activeNavLinkStyle : navLinkStyle;
 
-  if (link.href.startsWith("#")) {
-    return (
-      <a href={link.href} className={className} onClick={onClick}>
-        {link.label}
-      </a>
-    );
-  }
-
   return (
-    <Link href={link.href} className={className} onClick={onClick}>
+    <Link
+      href={link.href}
+      className={className}
+      aria-current={link.current ? "page" : undefined}
+      onClick={onClick}
+    >
       {link.label}
     </Link>
   );
@@ -84,48 +80,50 @@ function NavigationItem({
 export function EventHeader({
   variant,
   translationPrefix,
-  homePath,
-  agendaPath,
   logoImage,
   logoAlt,
   logoHomePath = "/accelerate",
-  showSpeakersNav = true,
   // Accelerate events that have concluded should remain navigational archives,
   // rather than presenting an unavailable ticket flow.
   showCta = false,
   ctaLabel,
   lumaId = "accelerate-miami",
-  activeNav,
+  currentEvent,
 }: EventHeaderProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const t = useTranslations(translationPrefix);
+  const tSeries = useTranslations("accelerate.homepage.nav");
   const isHero = variant === "hero";
-  const hashPath = (hash: "speakers" | "sponsors" | "faq") =>
-    isHero ? `#${hash}` : `${homePath}#${hash}`;
 
   useEffect(() => {
     document.body.style.overflow = mobileMenuOpen ? "hidden" : "";
+    if (!mobileMenuOpen) return;
+    // The menu is hidden from xl up, so close it there to release the lock.
+    const desktop = window.matchMedia("(min-width: 1280px)");
+    const onDesktopChange = (event: MediaQueryListEvent) => {
+      if (event.matches) setMobileMenuOpen(false);
+    };
+    desktop.addEventListener("change", onDesktopChange);
     return () => {
       document.body.style.overflow = "";
+      desktop.removeEventListener("change", onDesktopChange);
     };
   }, [mobileMenuOpen]);
 
-  const navigationLinks: NavigationLink[] = [
-    ...(showSpeakersNav
-      ? [{ href: hashPath("speakers"), label: t("nav.speakers") }]
-      : []),
-    ...(agendaPath
-      ? [{ href: agendaPath, label: t("nav.agenda"), id: "agenda" as const }]
-      : []),
-    { href: hashPath("sponsors"), label: t("nav.sponsors") },
-    { href: hashPath("faq"), label: t("nav.faq") },
-  ];
+  // Every Accelerate header lists the same events, so each page reaches the rest.
+  const navigationLinks: NavigationLink[] = accelerateNavEvents.map(
+    (event) => ({
+      href: event.href,
+      label: tSeries(event.key),
+      current: event.key === currentEvent,
+    }),
+  );
 
   const ticketButton = (mobile = false) => (
     <LumaModal lumaId={lumaId}>
       <button
         type="button"
-        className={`btn-outline-gradient ${mobile ? "mt-2 w-full" : ""} px-7 py-4 text-button`}
+        className={`btn-outline-gradient ${mobile ? "mt-2 w-full" : ""} whitespace-nowrap px-7 py-4 text-button`}
       >
         <span>{ctaLabel || t("nav.requestToJoin")}</span>
         <EventCtaArrow />
@@ -136,7 +134,7 @@ export function EventHeader({
   const logoHeight = isHero ? "lg:h-[100px]" : "lg:h-[80px]";
   const headerContent = (
     <>
-      <Link href={logoHomePath} className="flex items-center">
+      <Link href={logoHomePath} className="flex shrink-0 items-center">
         <Image
           src={getImagePath(logoImage)}
           alt={logoAlt}
@@ -147,13 +145,9 @@ export function EventHeader({
         />
       </Link>
 
-      <nav className="hidden items-center gap-[38px] md:flex">
+      <nav className="hidden items-center gap-[38px] xl:flex">
         {navigationLinks.map((link) => (
-          <NavigationItem
-            key={link.href}
-            link={link}
-            active={link.id === activeNav}
-          />
+          <NavigationItem key={link.href} link={link} active={link.current} />
         ))}
         <LanguageSelector className="!text-white/60 hover:!text-white" />
         {showCta && ticketButton()}
@@ -163,7 +157,7 @@ export function EventHeader({
         type="button"
         aria-label={mobileMenuOpen ? t("nav.closeMenu") : t("nav.openMenu")}
         aria-expanded={mobileMenuOpen}
-        className="flex h-10 w-10 items-center justify-center text-white md:hidden"
+        className="flex h-10 w-10 items-center justify-center text-white xl:hidden"
         onClick={() => setMobileMenuOpen(true)}
       >
         <svg
@@ -183,7 +177,7 @@ export function EventHeader({
   return (
     <>
       {isHero ? (
-        <header className="relative z-20 flex items-center justify-between px-6 py-5 lg:px-[240px] lg:py-5">
+        <header className="relative z-20 flex items-center justify-between gap-6 px-6 py-5 lg:px-[60px] min-[1680px]:px-[240px]">
           {headerContent}
         </header>
       ) : (
@@ -196,7 +190,7 @@ export function EventHeader({
 
       <AnimatePresence>
         {mobileMenuOpen && (
-          <div key="mobile-menu" className="fixed inset-0 z-30 md:hidden">
+          <div key="mobile-menu" className="fixed inset-0 z-30 xl:hidden">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -240,7 +234,7 @@ export function EventHeader({
                   <NavigationItem
                     key={link.href}
                     link={link}
-                    active={link.id === activeNav}
+                    active={link.current}
                     onClick={() => setMobileMenuOpen(false)}
                   />
                 ))}

@@ -13,6 +13,7 @@ import {
   HomepageFooter,
 } from "@/components/homepage";
 import { SeoJsonLd } from "@/components/SeoJsonLd";
+import { VelocityMarquee } from "@/components/VelocityMarquee";
 import { buildEventSeriesStructuredData } from "../seo";
 import { getPageMetadata } from "../metadata";
 import { getTranslations } from "@workspace/i18n/server";
@@ -40,6 +41,7 @@ export async function generateMetadata({
     keywords: [
       ...new Set([
         ...config.siteMetadata.keywords,
+        "Solana Accelerate 2027",
         "Solana Accelerate 2026",
         "Solana events",
         "Hong Kong blockchain event",
@@ -56,6 +58,11 @@ export default async function HomePage({ params }: PageProps) {
     namespace: "accelerate.metadata",
   });
 
+  const tHome = await getTranslations({
+    locale,
+    namespace: "accelerate.homepage",
+  });
+
   return (
     <main className="relative overflow-x-clip bg-black text-white">
       <SeoJsonLd
@@ -65,11 +72,27 @@ export default async function HomePage({ params }: PageProps) {
           events: [
             {
               event: {
+                ...config.events.hongKong2027,
+                name: t("hongKong2027.eventName"),
+                description: t("hongKong2027.eventDescription"),
+              },
+              path: "/hong-kong",
+            },
+            {
+              event: {
+                ...config.events.miami2027,
+                name: t("miami2027.eventName"),
+                description: t("miami2027.eventDescription"),
+              },
+              path: "/",
+            },
+            {
+              event: {
                 ...config.events.hongKong,
                 name: t("hongKong.eventName"),
                 description: t("hongKong.eventDescription"),
               },
-              path: "/hong-kong",
+              path: "/hong-kong/2026",
             },
             {
               event: {
@@ -87,11 +110,13 @@ export default async function HomePage({ params }: PageProps) {
       <HeroWaveWrapper>
         <HomepageHero />
       </HeroWaveWrapper>
-      <EventLineup />
+      <VelocityMarquee text={tHome("marquee")} />
+      <EventLineup edition="upcoming" />
+      <StayUpdated />
+      <EventLineup edition="past" />
       <Highlights />
       <VideoCarousel />
       <KeyStats />
-      <StayUpdated />
       <HomepageFooter />
     </main>
   );
