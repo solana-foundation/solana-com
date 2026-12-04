@@ -316,20 +316,23 @@ export function SolanaDataDashboard() {
               {t("header.description")}
             </p>
             {isLiveInfrastructureTab ? null : (
-              <p className="nd-body-s text-nd-mid-em-text/80 mt-3 pt-1 max-w-[560px]">
-                {t.rich("header.disclaimer", {
-                  link: (chunks) => (
-                    <a
-                      className="text-nd-high-em-text underline underline-offset-2"
-                      href={backfillRequestsUrl}
-                      rel="noopener noreferrer"
-                      target="_blank"
-                    >
-                      {chunks}
-                    </a>
-                  ),
-                })}
-              </p>
+              <div className="nd-body-s text-nd-mid-em-text/80 mt-3 pt-1 max-w-[560px]">
+                <p>{t("header.disclaimer")}</p>
+                <p className="mt-1">
+                  {t.rich("header.disclaimerAction", {
+                    link: (chunks) => (
+                      <a
+                        className="text-nd-high-em-text underline underline-offset-2"
+                        href={backfillRequestsUrl}
+                        rel="noopener noreferrer"
+                        target="_blank"
+                      >
+                        {chunks}
+                      </a>
+                    ),
+                  })}
+                </p>
+              </div>
             )}
           </div>
         </header>
