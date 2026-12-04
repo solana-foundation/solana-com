@@ -477,7 +477,20 @@ export function DevelopersChainMigrationPage() {
                 </div>
               ) : null}
             </div>
-            <table className="mt-12 block w-full border-collapse md:table">
+            <div className="mt-8 flex flex-col gap-3 md:flex-row md:items-center md:gap-6">
+              <p className="nd-body-m text-[#ABABBA] mb-0">
+                {t("partners.directory.body")}
+              </p>
+              <TextLink
+                href={RPC_DIRECTORY_URL}
+                label={t("partners.directory.rpc")}
+              />
+              <TextLink
+                href={WALLET_DIRECTORY_URL}
+                label={t("partners.directory.wallets")}
+              />
+            </div>
+            <table className="mt-10 block w-full border-collapse md:table">
               <thead className="hidden md:table-header-group">
                 <tr>
                   {(["partner", "supports", "offer"] as const).map((col) => (
@@ -497,19 +510,6 @@ export function DevelopersChainMigrationPage() {
                 ))}
               </tbody>
             </table>
-            <div className="mt-8 flex flex-col gap-3 md:flex-row md:items-center md:gap-6">
-              <p className="nd-body-m text-[#ABABBA] mb-0">
-                {t("partners.directory.body")}
-              </p>
-              <TextLink
-                href={RPC_DIRECTORY_URL}
-                label={t("partners.directory.rpc")}
-              />
-              <TextLink
-                href={WALLET_DIRECTORY_URL}
-                label={t("partners.directory.wallets")}
-              />
-            </div>
             {PARTNER_APPLICATION_URL ? (
               <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
                 <Plus
