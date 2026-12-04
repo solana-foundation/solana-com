@@ -261,6 +261,20 @@ describe("gRPC provider experience", () => {
     ).toBeInTheDocument();
   });
 
+  it("captions the chart with how to read each metric", () => {
+    renderExperience();
+    const controls = screen.getByRole("group", { name: "Chart metric" });
+    const lagCaption = "Lower is better · 0.0 = arrived first";
+    expect(screen.getByText(lagCaption)).toBeInTheDocument();
+    fireEvent.click(
+      within(controls).getByRole("button", { name: "Miss rate" }),
+    );
+    expect(screen.queryByText(lagCaption)).not.toBeInTheDocument();
+    expect(screen.getByText("Lower is better")).toBeInTheDocument();
+    fireEvent.click(within(controls).getByRole("button", { name: "Uptime" }));
+    expect(screen.queryByText(/Lower is better/)).not.toBeInTheDocument();
+  });
+
   it("shows miss rates and switches the comparison to miss rate over time", () => {
     renderExperience();
     const table = screen.getByRole("table");

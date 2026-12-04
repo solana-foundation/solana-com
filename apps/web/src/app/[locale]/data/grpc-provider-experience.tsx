@@ -557,6 +557,15 @@ export function GrpcProviderExperience({
                   </TooltipPortal>
                 </Tooltip>
               </div>
+              {percentile === "Uptime" ? null : (
+                <p className="m-0 mt-1 font-brand-mono text-[11px] leading-[1.42] font-bold uppercase text-nd-mid-em-text/70">
+                  {t(
+                    percentile === "Miss Rate"
+                      ? "grpcExperience.missRateChartCaption"
+                      : "grpcExperience.chartCaption",
+                  )}
+                </p>
+              )}
             </div>
             <div
               role="group"
