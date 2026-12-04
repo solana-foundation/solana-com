@@ -302,8 +302,9 @@ phases:
 
 When `phases` is set, it replaces the single row that `release` and `stage`
 would place. Keep `stage` for the article as a whole: it is the badge on the
-article page. A version collapses as done once its own phase is `live`, while
-the later phases stay listed as in flight under their versions.
+article page, and `metrics` show only there, not on phase rows. A version
+collapses as done once its own phase is `live`, while the later phases stay
+listed as in flight under their versions.
 
 ## Protocol Versions
 

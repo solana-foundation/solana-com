@@ -91,6 +91,7 @@ describe("groupUpgradesByRelease", () => {
     const phased = upgrade({
       slug: "phased",
       subtitle: "The whole rollout",
+      metrics: [{ value: "90%", label: "Whole rollout" }],
       release: "old",
       stage: "partially_active",
       phases: [
@@ -102,7 +103,7 @@ describe("groupUpgradesByRelease", () => {
     const groups = groupUpgradesByRelease([phased], releases);
 
     expect(groups.find((g) => g.key === "old")?.upgrades).toMatchObject([
-      { slug: "phased", stage: "live", subtitle: "Steps 1-2" },
+      { slug: "phased", stage: "live", subtitle: "Steps 1-2", metrics: [] },
     ]);
     expect(groups.find((g) => g.key === "next")?.upgrades).toMatchObject([
       {

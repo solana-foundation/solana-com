@@ -90,7 +90,7 @@ function compareUpgradeOrder(a: UpgradeListItem, b: UpgradeListItem): number {
  * An upgrade with phases is listed once per phase, under that phase's version
  * with its own stage and subtitle, so a finished version can collapse while
  * the remaining work stays visible where it ships. Every row links to the
- * same article.
+ * same article. Metrics describe the whole rollout, so rows omit them.
  */
 function toListingRows(upgrade: UpgradeListItem): UpgradeListItem[] {
   if (upgrade.phases.length === 0) {
@@ -99,6 +99,7 @@ function toListingRows(upgrade: UpgradeListItem): UpgradeListItem[] {
 
   return upgrade.phases.map((phase) => ({
     ...upgrade,
+    metrics: [],
     release: phase.release,
     stage: phase.stage,
     subtitle: phase.subtitle || upgrade.subtitle,
