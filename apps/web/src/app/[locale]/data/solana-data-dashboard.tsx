@@ -429,9 +429,7 @@ export function SolanaDataDashboard() {
             rpcRegionsByInfra={rpcRegionsByInfra}
             rpcTimeframe={rpcTimeframe}
             selectedProviders={selectedProviders}
-            showProviderControls={
-              showProviderControls && !isSendersTab && !isGrpcTab
-            }
+            showProviderControls={showProviderControls && !isSendersTab}
             showRangeControl={!isLiveInfrastructureTab}
             showRpcFilterControls={isRpcTab}
             showTimeframeControl={isLiveInfrastructureTab}
