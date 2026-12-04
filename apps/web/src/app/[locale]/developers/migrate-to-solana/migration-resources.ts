@@ -61,6 +61,26 @@ export const RESOURCE_GROUPS: {
   items: MigrationResource[];
 }[] = [
   {
+    key: "ai",
+    items: [
+      {
+        title: "Solana Developer MCP",
+        publisher: "Solana",
+        url: "https://mcp.solana.com/",
+      },
+      {
+        title: "Solana AI Agent Skills",
+        publisher: "Solana",
+        url: "/skills",
+      },
+      {
+        title: "Coding with agents",
+        publisher: "Solana",
+        url: "/developers/docs/intro/coding-with-agents",
+      },
+    ],
+  },
+  {
     key: "guides",
     items: [
       {
@@ -87,26 +107,6 @@ export const RESOURCE_GROUPS: {
         title: "DePIN Quickstart Guide",
         publisher: "Solana",
         url: "/developers/cookbook/depin",
-      },
-    ],
-  },
-  {
-    key: "ai",
-    items: [
-      {
-        title: "Solana Developer MCP",
-        publisher: "Solana",
-        url: "https://mcp.solana.com/",
-      },
-      {
-        title: "Solana AI Agent Skills",
-        publisher: "Solana",
-        url: "/skills",
-      },
-      {
-        title: "Coding with agents",
-        publisher: "Solana",
-        url: "/developers/docs/intro/coding-with-agents",
       },
     ],
   },

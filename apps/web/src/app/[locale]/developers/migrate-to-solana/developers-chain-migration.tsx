@@ -553,6 +553,11 @@ export function DevelopersChainMigrationPage() {
               <h3 className="font-brand text-xl font-medium text-white mb-6">
                 {t(`resources.groups.${group.key}`)}
               </h3>
+              {t.has(`resources.groupBodies.${group.key}`) ? (
+                <p className="nd-body-m text-[#ABABBA] -mt-3 mb-6">
+                  {t(`resources.groupBodies.${group.key}`)}
+                </p>
+              ) : null}
               <ResourceList items={group.items} />
             </div>
           ))}

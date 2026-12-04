@@ -322,6 +322,19 @@ describe("Migrate to Solana hub", () => {
     }
   });
 
+  it("lists the AI tools first with a description", () => {
+    expect(RESOURCE_GROUPS[0]!.key).toBe("ai");
+    renderPage();
+    const section = document.getElementById("migration-resources")!;
+    const headings = within(section)
+      .getAllByRole("heading", { level: 3 })
+      .map((h) => h.textContent);
+    expect(headings[0]).toBe("AI tools");
+    expect(
+      within(section).getByText(/Connect your coding agent to the Solana/),
+    ).toBeTruthy();
+  });
+
   it("links real case studies under launch support", () => {
     renderPage();
     for (const study of CASE_STUDY_EXAMPLES) {
