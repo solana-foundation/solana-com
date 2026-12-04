@@ -47,7 +47,8 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-supply-staking-and-validators`,
     Solscan: "https://analytics.solscan.io",
     Stakewiz: "https://stakewiz.com",
-    "Token Terminal": "https://tokenterminal.com/explorer/projects/solana/metrics/all?tab=network",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/metrics/all?tab=network",
     "Validators App": "https://www.validators.app",
   },
   stablecoins: {
@@ -66,14 +67,16 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-spot-dexs`,
     DeFiLlama: "https://defillama.com/chain/solana?dexsVolume=true&tvl=false",
     Dune: `${duneDocs}/curated/dex-trades/solana/overview`,
-    "Token Terminal": "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
     "Top Ledger": `${topLedgerResearch}/dex/volume`,
   },
   lending: {
     Allium: `${alliumSolanaDocs}/lending`,
     Blockworks: `${blockworksSolana}/solana-lending`,
     DeFiLlama: "https://defillama.com/protocols/lending/solana",
-    "Token Terminal": "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
   },
   perps: {
     Allium: `${alliumSolanaDocs}/perpetuals`,
