@@ -43,7 +43,7 @@ export const providerLinks: Record<
   network: {
     Allium: `${alliumSolanaDocs}/staking`,
     Blockworks: `${blockworksSolana}/solana-supply-staking-and-validators`,
-    "Token Terminal": `${tokenTerminalSolana}/metrics/number-of-validators`,
+    "Token Terminal": `${tokenTerminalSolana}/metrics/all?tab=network`,
   },
   stablecoins: {
     Allium: `${alliumSolanaDocs}/stablecoins`,
@@ -52,7 +52,7 @@ export const providerLinks: Record<
     Dune: `${duneDocs}/curated/stablecoins/activity-enriched/stablecoins-solana-activity-enriched`,
     RWA: "https://app.rwa.xyz/networks/solana",
     "Token Terminal":
-      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana&stablecoinsBridged=true",
+      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana",
     "Top Ledger": `${topLedgerResearch}/rwas/stablecoins`,
   },
   defi: {
@@ -60,14 +60,14 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-spot-dexs`,
     DeFiLlama: "https://defillama.com/chain/solana?dexsVolume=true&tvl=false",
     Dune: `${duneDocs}/curated/dex-trades/solana/overview`,
-    "Token Terminal": `${tokenTerminalSolana}/metrics/ecosystem-dex-trading-volume`,
+    "Token Terminal": `${tokenTerminalSolana}/ecosystem/projects`,
     "Top Ledger": `${topLedgerResearch}/dex/volume`,
   },
   lending: {
     Allium: `${alliumSolanaDocs}/lending`,
     Blockworks: `${blockworksSolana}/solana-lending`,
     DeFiLlama: "https://defillama.com/protocols/lending/solana",
-    "Token Terminal": `${tokenTerminalSolana}/metrics/ecosystem-active-loans`,
+    "Token Terminal": `${tokenTerminalSolana}/ecosystem/projects`,
   },
   perps: {
     Allium: `${alliumSolanaDocs}/perpetuals`,
