@@ -562,12 +562,14 @@ export function DevelopersChainMigrationPage() {
             </div>
           ))}
         </div>
-        <h3 className="font-brand text-2xl font-medium text-white mt-16 mb-2">
-          {t("resources.examplesTitle")}
-        </h3>
-        <p className="nd-body-m text-[#ABABBA] mb-6 max-w-2xl">
-          {t("resources.examplesBody")}
-        </p>
+        <div className="mt-20 mb-8 flex max-w-2xl flex-col gap-3">
+          <h3 className="font-brand text-2xl font-medium leading-[1.2] text-white m-0">
+            {t("resources.examplesTitle")}
+          </h3>
+          <p className="nd-body-m text-[#ABABBA] m-0">
+            {t("resources.examplesBody")}
+          </p>
+        </div>
         <div className="grid gap-4 md:grid-cols-3">
           {MIGRATION_EXAMPLES.map((example) => (
             <div key={example.key} className={`p-8 ${CARD}`}>
