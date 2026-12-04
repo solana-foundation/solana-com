@@ -10,6 +10,7 @@ export const providerLinkNames = [
   "RWA",
   "Solscan",
   "Stakewiz",
+  "Token Terminal",
   "Top Ledger",
   "Validators App",
 ] as const;
@@ -38,6 +39,7 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-overview`,
     DeFiLlama: "https://defillama.com/chain/solana",
     Dune: `${duneDocs}/solana/overview`,
+    "Token Terminal": "https://tokenterminal.com/explorer/projects/solana",
     "Top Ledger": `${topLedgerResearch}/rev/cost_and_capacity`,
   },
   network: {
@@ -45,6 +47,8 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-supply-staking-and-validators`,
     Solscan: "https://analytics.solscan.io",
     Stakewiz: "https://stakewiz.com",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/metrics/all?tab=network",
     "Validators App": "https://www.validators.app",
   },
   stablecoins: {
@@ -54,6 +58,8 @@ export const providerLinks: Record<
     DeFiLlama: "https://defillama.com/stablecoins/solana",
     Dune: `${duneDocs}/curated/stablecoins/activity-enriched/stablecoins-solana-activity-enriched`,
     RWA: "https://app.rwa.xyz/networks/solana",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana&stablecoinsBridged=true",
     "Top Ledger": `${topLedgerResearch}/rwas/stablecoins`,
   },
   defi: {
@@ -61,12 +67,16 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-spot-dexs`,
     DeFiLlama: "https://defillama.com/chain/solana?dexsVolume=true&tvl=false",
     Dune: `${duneDocs}/curated/dex-trades/solana/overview`,
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
     "Top Ledger": `${topLedgerResearch}/dex/volume`,
   },
   lending: {
     Allium: `${alliumSolanaDocs}/lending`,
     Blockworks: `${blockworksSolana}/solana-lending`,
     DeFiLlama: "https://defillama.com/protocols/lending/solana",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
   },
   perps: {
     Allium: `${alliumSolanaDocs}/perpetuals`,

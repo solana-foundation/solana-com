@@ -1156,6 +1156,14 @@ function formatWholePercentNumber(value: number, locale: string) {
 }
 
 function formatCompactNumber(value: number, locale: string) {
+  // Sub-cent values (e.g. median fees in USD) would round to 0 with fixed
+  // fraction digits, so show them with significant digits instead.
+  if (value !== 0 && Math.abs(value) < 0.01) {
+    return new Intl.NumberFormat(locale, {
+      maximumSignificantDigits: 3,
+    }).format(value);
+  }
+
   return new Intl.NumberFormat(locale, {
     maximumFractionDigits: value >= 10 ? 1 : 2,
     notation: "compact",

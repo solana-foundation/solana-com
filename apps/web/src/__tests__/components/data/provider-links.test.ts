@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   getProviderLinks,
-  providerLinkNames,
   providerLinks,
 } from "@/app/[locale]/data/provider-links";
 
@@ -13,6 +12,7 @@ describe("getProviderLinks", () => {
       "Blockworks",
       "Solscan",
       "Stakewiz",
+      "Token Terminal",
       "Validators App",
     ]);
     expect(getProviderLinks("stablecoins").map((link) => link.name)).toEqual([
@@ -22,6 +22,7 @@ describe("getProviderLinks", () => {
       "DeFiLlama",
       "Dune",
       "RWA",
+      "Token Terminal",
       "Top Ledger",
     ]);
   });
@@ -45,6 +46,24 @@ describe("getProviderLinks", () => {
     );
     expect(providerLinks.defi.DeFiLlama).toBe(
       "https://defillama.com/chain/solana?dexsVolume=true&tvl=false",
+    );
+  });
+
+  it("uses the requested Token Terminal pages", () => {
+    expect(providerLinks.overview["Token Terminal"]).toBe(
+      "https://tokenterminal.com/explorer/projects/solana",
+    );
+    expect(providerLinks.network["Token Terminal"]).toBe(
+      "https://tokenterminal.com/explorer/projects/solana/metrics/all?tab=network",
+    );
+    expect(providerLinks.stablecoins["Token Terminal"]).toBe(
+      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana&stablecoinsBridged=true",
+    );
+    expect(providerLinks.defi["Token Terminal"]).toBe(
+      "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
+    );
+    expect(providerLinks.lending["Token Terminal"]).toBe(
+      "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
     );
   });
 });
