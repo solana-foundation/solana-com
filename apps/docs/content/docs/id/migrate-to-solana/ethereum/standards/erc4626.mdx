@@ -1,0 +1,262 @@
+---
+title: "ERC4626 di Solana: Tokenized Vault"
+sidebarTitle: "ERC4626: Tokenized vault"
+description: "Bangun vault bergaya ERC4626 di Solana dengan program, token account milik PDA, dan share mint. Mencakup pemetaan fungsi, perhitungan share, dan jebakan umum."
+type: guide
+---
+
+ERC4626 menstandarkan vault: Anda menyetor aset, menerima share, dan menukarkan share
+untuk mendapatkan aset dalam jumlah proporsional. Solana tidak memiliki standar vault. Anda membangun
+model yang sama dari sebuah program, token account yang dikendalikan program, dan share
+mint. Panduan ini menunjukkan komponen dan perhitungannya.
+
+## Apa yang didefinisikan ERC4626 [#what-erc4626-defines]
+
+Vault ERC4626 adalah kontrak ERC20 yang menyimpan satu token dasar.
+Penyetor menerima token share, dan rasio total aset terhadap total share
+menentukan harga satu share. Standar ini menetapkan antarmukanya, sehingga agregator dan
+front end dapat mengintegrasikan vault mana pun dengan cara yang sama, apa pun strategi yang berjalan di baliknya.
+
+Siklus hidupnya memiliki empat titik masuk: `deposit` dan `mint` memasukkan aset, sedangkan
+`withdraw` dan `redeem` mengeluarkannya. Fungsi view seperti `convertToShares`
+dan `previewDeposit` memungkinkan klien menghitung jumlah sebelum mengirim transaksi.
+
+## Akun-akun di balik vault Solana [#vault-accounts]
+
+Kontrak ERC4626 sekaligus berperan sebagai vault, kustodian, dan token share. Di
+Solana, semuanya adalah akun terpisah yang dikendalikan oleh satu program melalui
+[PDA](/developers/docs/core/pda):
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Satu program vault dapat melayani banyak vault. Setiap vault adalah sekumpulan akun.</p>
+
+| Komponen | Akun | Fungsi |
+| --- | --- | --- |
+| Aset dasar | Mint yang sudah ada | Token yang diterima vault, seperti USDC |
+| Share | Mint baru dengan PDA sebagai mint authority | Melacak kepemilikan proporsional atas vault |
+| Kustodi | Sebuah token account yang dimiliki oleh PDA | Menyimpan aset yang disetor |
+| State vault | Akun data kecil | Menyimpan share mint, total aset, PDA bump, dan pengaturan |
+| Authority | PDA yang diturunkan dari alamat state vault | Menandatangani transfer keluar dari vault dan pencetakan share |
+
+## Fungsi ERC4626 di Solana [#function-map]
+
+Fungsi yang mengubah state menjadi instruksi pada program Anda. Fungsi view
+menjadi pembacaan akun di sisi klien.
+
+| ERC4626 | Solana | Cara pemetaannya |
+| --- | --- | --- |
+| `asset()` | Alamat mint aset dasar | Baca dari token account vault atau state vault. |
+| `totalAssets()` | Field pada state vault | Baca total yang dilacak program di state vault. Saldo token aktual dapat diubah oleh siapa saja yang mengirim token ke vault. |
+| `totalSupply()` | Supply share mint | Baca `supply` dari share mint. |
+| `deposit()`, `mint()` | Instruksi deposit | Transfer aset ke vault dan cetak share untuk penyetor. Varian `mint` dengan jumlah share pasti membulatkan aset ke atas. |
+| `withdraw()`, `redeem()` | Instruksi redeem | Bakar share milik pemegang dan transfer aset keluar, ditandatangani oleh PDA. Varian `withdraw` dengan jumlah aset pasti membulatkan share ke atas. |
+| `convertTo*`, `preview*` | Perhitungan atau simulasi di sisi klien | Hitung dari kedua saldo, atau simulasikan transaksi untuk melihat perubahan saldo yang tepat sebelum menandatangani. |
+| Transfer token share | Transfer Token Program | Share adalah token biasa. Dompet dan program lain memperlakukannya seperti mint mana pun. |
+| Redeem untuk pemilik lain | Delegate pada akun share | Pemegang share menyetujui sebuah delegate, yang kemudian menandatangani redeem. |
+
+## Deposit dan redeem [#deposit-and-redeem]
+
+Deposit adalah satu instruksi yang melakukan dua Cross Program Invocation (CPI) ke
+Token Program. Penyetor pertama menerima share satu banding satu. Penyetor
+berikutnya menerima `assets × share supply ÷ total assets`. Contoh ini menghitung
+dari total yang dilacak vault di state-nya, sehingga token yang dikirim langsung ke
+vault tidak dapat mengubah harga share.
+
+<Steps>
+<Step title="Pengguna memanggil deposit">
+
+Transaksi mencantumkan token account milik pengguna, token account vault, share
+mint, dan state vault.
+
+</Step>
+<Step title="Hitung share">
+
+Program membaca supply share dan total aset yang dilacak, lalu menghitung
+jumlah share yang akan dicetak.
+
+</Step>
+<Step title="Transfer aset masuk">
+
+Sebuah CPI memindahkan aset dari pengguna ke vault. Tanda tangan pengguna
+mengotorisasinya.
+
+</Step>
+<Step title="Cetak share">
+
+Sebuah CPI mencetak share untuk pengguna. PDA menandatangani sebagai mint authority, dan program
+menambahkan deposit ke total yang dilacak.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Redeem berjalan ke arah sebaliknya. Pemegang menerima `shares × total
+assets ÷ share supply`.
+
+<Steps>
+<Step title="Pengguna memanggil redeem">
+
+Transaksi mencantumkan akun yang sama seperti pada deposit.
+
+</Step>
+<Step title="Hitung aset">
+
+Program menghitung aset yang menjadi hak pengguna untuk share tersebut.
+
+</Step>
+<Step title="Bakar share">
+
+Sebuah CPI membakar share dari akun share milik pengguna.
+
+</Step>
+<Step title="Transfer aset keluar">
+
+Sebuah CPI memindahkan aset ke pengguna. PDA menandatangani untuk token account vault.
+
+</Step>
+</Steps>
+
+## Perbedaan desain [#design-differences]
+
+<Columns cols={2}>
+<Card title="Vault ERC4626">
+
+- Satu kontrak berperan sebagai vault sekaligus token share.
+- Banyak vault menambahkan guard `nonReentrant` pada deposit dan redeem.
+- Fungsi view pada kontrak mengembalikan hasil pratinjau.
+- Setiap vault adalah deployment kontrak baru.
+
+</Card>
+<Card title="Vault Solana">
+
+- Token share adalah mint terpisah yang dikendalikan oleh PDA vault.
+- Runtime memblokir reentrancy dari Token Program kembali ke program Anda.
+- Setiap akun dicantumkan di awal, sehingga dompet dapat mensimulasikan transaksi dan menampilkan
+  perubahan saldo.
+- Satu program dapat membuat vault dalam jumlah berapa pun sebagai akun baru.
+
+</Card>
+</Columns>
+
+## Jebakan yang perlu diperiksa [#pitfalls]
+
+Bug pada vault biasanya berupa bug perhitungan atau validasi akun. Periksa setiap poin sebelum
+Anda melakukan deploy.
+
+- Hitung share sebelum mentransfer token. Data akun yang Anda muat sebelumnya
+  tidak diperbarui setelah CPI kecuali Anda memuatnya ulang.
+- Bulatkan demi keuntungan vault: bulatkan share ke bawah saat deposit dan aset ke bawah saat
+  redeem. Varian dengan output pasti membulatkan ke arah sebaliknya, yakni share ke atas pada withdraw
+  dan aset ke atas pada mint.
+- Lacak total aset di state vault, seperti pada contoh. Vault yang membaca
+  saldo token aktualnya memungkinkan penyerang mendonasikan token ke vault kosong dan
+  menggelembungkan harga share.
+- Lakukan perhitungan dalam `u128` dengan operasi yang diperiksa (checked), kembalikan error saat overflow atau
+  pembagian dengan nol, dan tolak deposit yang akan mencetak nol share.
+- Validasi bahwa token account vault, share mint, dan seed PDA sesuai dengan
+  state vault. Pemanggil yang memilih akun yang mereka berikan.
+- Turunkan PDA authority vault dari alamat state vault. Satu PDA
+  yang dipakai bersama oleh semua vault akan memegang otoritas atas seluruhnya.
+- Jika mint dasar menggunakan Token Extensions dengan biaya transfer, vault
+  menerima lebih sedikit dari jumlah yang dikirim. Muat ulang token account vault setelah
+  transfer dan kreditkan selisihnya.
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Tinjau mint, token account, dan delegate.
+
+</Card>
+<Card title="CPI Token" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Transfer, cetak, dan bakar token dari program Anda sendiri.
+
+</Card>
+<Card title="Daftar periksa keamanan" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Periksa validasi akun dan CPI sebelum Anda melakukan deploy.
+
+</Card>
+</Columns>

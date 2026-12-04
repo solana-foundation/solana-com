@@ -1,0 +1,600 @@
+---
+title: Confidential Balances -integrointiopas
+sidebarTitle: "Confidential Balances -integrointiopas"
+description:
+  Opi integroimaan Confidential Balances -toimintoa käyttävät tokenit lompakoihin, selaimiin, pörsseihin ja muihin sovelluksiin.
+---
+
+## Tausta
+
+Confidential Balances -laajennuksen avulla Token-2022-mintit voivat pitää siirtomäärät
+ja tilien saldot salattuina ketjussa. Saldot on salattu, joten niiden
+näyttäminen edellyttää omistajan salauksenpurkuavaimia, ja lähettäminen vaatii
+zero-knowledge-todisteiden luomista asiakasohjelmassa.
+
+Tämä opas on tarkoitettu tiimeille, jotka **integroivat** Confidential Balances -tokeneita (lompakot,
+selaimet, pörssit, säilyttäjät, indeksoijat), ei mintin määrittäville
+liikkeeseenlaskijoille. Jos rakennat taustalla olevaa kulkua alusta alkaen, aloita
+alla linkitetyistä vaiheittaisista sivuista. Tämä opas keskittyy siihen, mitä tuotteesi
+tarvitsee tehdäkseen näiden tokenien tuen hyvin.
+
+Tilien osoitteet, mint ja kunkin tilin omistaja pysyvät **julkisina**. Vain
+määrät ja saldot salataan, joten kaikki muu, myös se, kuka tekee kauppaa
+kenen kanssa, pysyy näkyvillä. Tämä tarjoaa luottamuksellisuuden julkisilta
+tarkkailijoilta, ei anonymiteettiä.
+
+### Resurssit
+
+- [Confidential Balances -yleiskatsaus ja vaiheittaiset oppaat](/developers/docs/tokens/extensions/confidential-transfer)
+- [Laajennuksen Rust-koodi](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [`@solana-program/token-2022` JS-asiakas](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (instruktiot, tilan jäsennys, avainten johtaminen ja korkean tason
+  apufunktiot luottamuksellisiin siirtoihin)
+- [`@solana/zk-sdk` WASM SDK](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (salausprimitiivit ja todistedatan luonti)
+- [`@solana-program/zk-elgamal-proof` JS-asiakas](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (todisteiden varmennusinstruktiot)
+- [`spl-token-client` Rust-crate](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (korkean tason päästä päähän -apufunktiot Rustille)
+
+## Tiivistelmä
+
+- Jokaisella luottamuksellisella token accountilla on edelleen **julkinen saldo** sekä
+  salattu **odottava** ja **käytettävissä oleva** saldo. Token voi siirtyä vapaasti
+  julkisen ja luottamuksellisen tilan välillä.
+- Luottamuksellisen saldon **näyttämiseen** tarvitaan omistajan avaimet.
+  Suositeltu tapa on johtaa ne omistajan lompakosta, purkaa käytettävissä oleva
+  saldo AES-avaimella (nopea) ja purkaa odottavat määrät ElGamal-avaimella
+  tarvittaessa.
+- Luottamukselliseen **lähettämiseen** luodaan ZK-todisteet asiakasohjelmassa (yhtäsuuruus,
+  salatekstin kelvollisuus, arvoalue), yleensä väliaikaisille **proof context state
+  accounteille**, ja sen jälkeen lähetetään siirto. Sekä `@solana-program/token-2022` (JS)
+  että `spl-token-client` (Rust) tarjoavat korkean tason apufunktiot, jotka rakentavat todisteet
+  ja ajoittavat transaktiot puolestasi.
+- Luottamukselliset siirrot ovat aiemmin vaatineet useita toisistaan riippuvia transaktioita,
+  koska todisteet ylittivät transaktion kokorajan. Transaktioformaatti v1
+  nostaa tätä rajaa, minkä ansiosta luottamuksellinen siirto voidaan suorittaa
+  yhdessä ketjussa tapahtuvassa transaktiossa.
+- Lompakko, joka ei lisää tukea, toimii silti: se näyttää julkisen saldon,
+  ja tavalliset siirrot toimivat edelleen. Luottamukselliset varat pysyvät kaikkien
+  luottamuksellisuuden tuntevien asiakasohjelmien saatavilla omistajan avaimilla.
+
+## Termit
+
+- **ElGamal keypair**: omistajan julkisen avaimen keypair, jota käytetään saldojen salaamiseen
+  ja ZK-todisteiden rakentamiseen. Julkinen avain tallennetaan jokaiselle määritetylle tilille.
+- **AES-avain**: omistajan symmetrinen avain, jolla salataan "purettavissa oleva
+  käytettävissä oleva saldo", jotta omistaja voi lukea käytettävissä olevan saldonsa
+  vakioajassa ratkaisematta diskreettiä logaritmia.
+- **Odottava saldo**: talletusten tai saapuvien siirtojen kautta vastaanotettujen varojen salattu saldo,
+  jota ei ole vielä otettu käyttöön. Sitä ei voi käyttää suoraan.
+- **Käytettävissä oleva saldo**: salattu saldo, joka voidaan siirtää tai nostaa.
+- **Apply (käyttöönotto)**: vaihe, joka siirtää odottavan saldon käytettävissä olevaan.
+- **Proof context state account**: väliaikainen ketjussa oleva tili, joka sisältää
+  esivarmennetun ZK-todisteen. Luottamuksellinen instruktio viittaa siihen, ja sen jälkeen
+  se suljetaan rent-maksun takaisin saamiseksi.
+- **Auditor (tarkastaja)**: mintin valinnainen globaali ElGamal-avain. Kun se on asetettu, jokaisen
+  siirron määrä salataan lisäksi tällä avaimella, jotta nimetty taho
+  voi purkaa sen.
+
+## Tilimalli ja saldot
+
+Kun tili on määritetty Confidential Balances -toimintoa varten,
+`ConfidentialTransferAccount`-laajennus tallentaa (muun muassa) seuraavat kentät:
+
+- `elgamal_pubkey`: tilin ElGamal-julkinen avain.
+- `pending_balance_lo` / `pending_balance_hi`: odottavan saldon ElGamal-salatekstit,
+  jaettuna alempiin ja ylempiin bitteihin (ylempien bittien purku on
+  kalliimpaa, joten ne pidetään erillään).
+- `available_balance`: käytettävissä olevan saldon ElGamal-salateksti.
+- `decryptable_available_balance`: saman käytettävissä olevan saldon **AES**-salateksti,
+  jonka omistaja voi purkaa välittömästi. Tätä kenttää käytetään
+  näyttämiseen.
+- `allow_confidential_credits` / `allow_non_confidential_credits`: hyväksyykö
+  tili tällä hetkellä saapuvia luottamuksellisia tai julkisia hyvityksiä.
+- `pending_balance_credit_counter` ja `maximum_pending_balance_credit_counter`:
+  kuinka monta hyvitystä odottavaan saldoon on kertynyt ja mikä on yläraja, ennen kuin
+  käyttöönotto (apply) vaaditaan.
+
+Kaikki nämä kentät palautetaan jäsennetyssä tilatiedossa tavallisen RPC:n kautta.
+Kuka tahansa voi lukea salatekstit, mutta vain avaimen haltijat voivat palauttaa taustalla olevat
+määrät.
+
+## Avainten hallinta
+
+Jokainen luottamuksellinen tili käyttää kahta avainta: **ElGamal keypair** salaukseen
+ja todisteisiin sekä **AES-avain** nopeaan saldon purkuun. Se, miten nämä avaimet tuotetaan ja
+tallennetaan, on integroinnin valinta. Muutama yleinen vaihtoehto:
+
+- **Johda lompakon allekirjoituksesta (suositeltu oletus).** Omistaja allekirjoittaa
+  kanonisen, toimialueen mukaan erotetun viestin, ja avaimet johdetaan tästä
+  allekirjoituksesta, joten ne ovat toistettavissa pelkästä lompakosta eikä niitä tarvitse
+  tallentaa. Vakiojohtaminen sitoo avaimet vain pääasialliseen lompakkoon
+  eikä käytä lainkaan seed-arvoa, joten asiakasohjelmat eivät voi vahingossa johtaa eri
+  avaimia: yksi lompakko vastaa yhtä ElGamal keypairia ja yhtä AES-avainta kaikilla minteillä
+  ja token accounteilla.
+- **Johda itsenäisestä avainmateriaalista.** Passkeyjä, suojattuja enklaaveja tai
+  MPC-ratkaisuja varten johda avaimet WebAuthn PRF -tulosteesta tai muusta lähtöavainmateriaalista,
+  jotta luottamukselliset avaimet eivät ole sidottuja tilin allekirjoitusavaimeen.
+  `@solana/zk-sdk` tarjoaa tähän funktiot `ConfidentialKeys.fromIkm` ja
+  `ConfidentialKeys.fromPrf`.
+- **Luo ja hallitse suoraan.** Säilytys- ja MPC-palveluntarjoajat saattavat mieluummin
+  luoda avaimet itse ja hallita niitä kuten mitä tahansa muuta arkaluonteista avainmateriaalia.
+
+`@solana-program/token-2022`-asiakas sisältää apufunktiot suositellulle tavalle:
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  Luottamukselliset avaimet ovat salauksenpurkuavaimia. Käsittele johtamisviestin allekirjoituspyyntöä
+  kuin käyttäjän saldojen yksityisen näkymän avaamista. Johda avaimet mieluummin
+  tarvittaessa kuin tallennat ne. Jos tallennat ne (esimerkiksi säilytyspalvelussa),
+  suojaa ne samalla huolellisuudella kuin allekirjoitusavaimet. Lompakoiden tulisi
+  tarjota tämä allekirjoitus erillisen johtamiskulun kautta ja kieltäytyä yleisistä
+  signMessage-pyynnöistä viesteille, jotka alkavat merkkijonolla `solana-conf-bal/v1`, koska
+  tämä allekirjoitus on käyttäjän salauksenpurkuavaimien lähtöavainmateriaalia.
+</Warning>
+
+Johtamisen apufunktiot palauttavat sarjallistettua avainmateriaalia. Korkean tason toimintojen
+apufunktiot (esitetään myöhemmin) ottavat WASM-muotoiset `ElGamalKeypair`- ja `AeKey`-oliot, joten
+rakenna ne uudelleen tavuista tarvittaessa:
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## Tilien luominen ja määrittäminen
+
+Ennen kuin tili voi pitää luottamuksellista saldoa, sillä on oltava
+`ConfidentialTransferAccount`-laajennus, joka kasvattaa
+token accountin kokoa noin 295 tavulla (noin 0,0015 SOL:n verran lisää rent-maksua). Käyttöönotto tapahtuu kahdessa vaiheessa:
+luo token account ja määritä sitten laajennus.
+
+Määrittäminen edellyttää normaalisti, että **tilin omistaja** allekirjoittaa ja toimittaa todisteen
+siitä, että hän omistaa tilille asetettavan ElGamal-julkisen avaimen. Lompakko tai
+pörssi voi luoda ja rahoittaa käyttäjälle pelkän token accountin, mutta se ei voi
+määrittää luottamuksellista laajennusta käyttäjän puolesta ilman tätä
+allekirjoitusta.
+
+Tämän vuoksi vältä luottamuksellisten tilien hiljaista luomista jokaiselle
+käyttäjälle: se maksaa ylimääräistä rent-maksua ja vaatii silti omistajan osallistumisen. Määritä
+ensimmäisellä käyttökerralla tai silloin, kun käyttäjä ottaa Confidential Balances -toiminnon käyttöön.
+
+**ElGamal-rekisteri** poistaa tilikohtaisen omistajavaiheen. Käyttäjä rekisteröi
+ElGamal-julkisen avaimensa kerran (allekirjoittaen todisteen rekisteröinnin yhteydessä), ja
+rekisterimerkintää voi käyttää uudelleen kaikilla minteillä. Tämän jälkeen kolmas osapuoli voi
+määrittää käyttäjälle luottamukselliset tilit komennolla
+`ConfigureAccountWithRegistry`, joka ei vaadi omistajan allekirjoitusta tai todistetta
+määrityshetkellä, vain rent-maksun maksajan. Tämä on oikea mekanismi, jos
+haluat luoda luottamukselliset tilit käyttäjille sujuvasti.
+
+ElGamal-rekisteriohjelma (`spl-elgamal-registry`) on otettu käyttöön osoitteessa
+`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg` mainnetissä ja devnetissä.
+
+<Info>
+  Rustin `spl-token-client`-kirjastossa on apufunktio, joka määrittää token accountin
+  rekisterin avulla (`confidential_transfer_configure_token_account_with_registry`).
+  `@solana-program/token-2022` JS -asiakkaassa on vain matalan tason
+  `getConfigureConfidentialTransferAccountWithRegistryInstruction`-rakentaja: siinä
+  ei ole asiakasta rekisteriohjelmalle eikä apufunktiota, joka rakentaisi
+  rekisteröintitodisteen. Luo ja päivitä rekisteritilit Rustista
+  `spl-elgamal-registry-interface`-kirjaston instruktioilla `create_registry` ja `update_registry`.
+</Info>
+
+## Saldojen näyttäminen
+
+Vankka integraatio näyttää julkisen saldon tavallisella token-saldolla,
+tunnistaa luottamuksellisen laajennuksen ja, kun käyttäjä on avannut avaimensa,
+purkaa ja näyttää käytettävissä olevan saldon.
+
+Käytettävissä oleva saldo kannattaa lukea kentästä `decryptable_available_balance`
+AES-avaimella, mikä tapahtuu vakioajassa. ElGamal-kentän `available_balance`
+purkaminen suoraan edellyttää diskreetin logaritmin ratkaisemista, ja sitä tulisi välttää
+säännöllisessä näyttämisessä.
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+Kun käyttäjä ei ole avannut avaimiaan, näytä julkinen saldo ja ilmaise,
+että luottamuksellinen saldo on olemassa mutta lukittu, nollan näyttämisen sijaan.
+
+## Siirtojen vastaanottaminen
+
+Saapuvat talletukset ja siirrot päätyvät **odottavaan** saldoon, eikä niitä voi
+käyttää ennen käyttöönottoa (apply). Jokainen hyvitys kasvattaa
+`pending_balance_credit_counter`-laskuria. Kun se saavuttaa arvon
+`maximum_pending_balance_credit_counter`, tili ei voi vastaanottaa enempää
+luottamuksellisia hyvityksiä ennen kuin omistaja ottaa odottavan saldon käyttöön.
+
+Integraatioiden, jotka pitävät varoja käyttäjien puolesta, tulisi:
+
+- Näyttää odottava ja käytettävissä oleva saldo erikseen, jotta käyttäjät ymmärtävät, miksi
+  juuri vastaanotettua määrää ei voi vielä käyttää.
+- Ottaa odottava saldo käyttöön käyttäjän puolesta sopivina hetkinä (esimerkiksi
+  ennen lähetystä), jotta saldot eivät jää jumiin.
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Katso koko kulku sivulta
+[Apply Pending Balance](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance).
+
+## Siirtojen lähettäminen
+
+Luottamuksellinen siirto vaatii kolme zero-knowledge-todistetta, jotka luodaan
+asiakasohjelmassa:
+
+- **Yhtäsuuruustodiste** siitä, että lähettäjän uuden saldon salateksti salaa saman
+  arvon kuin tuore sitoumus, jonka lähettäjä voi avata.
+- **Salatekstin kelvollisuustodiste** siitä, että siirtomäärän salatekstit ovat
+  oikeaoppisesti muodostettuja lähde-, kohde- ja (jos asetettu) tarkastaja-avaimilla.
+- **Arvoaluetodiste** siitä, että määrä ja lähettäjän jäljellä oleva saldo ovat kelvollisia
+  ei-negatiivisia kokonaislukuja, mikä estää arvon luomisen tyhjästä.
+
+Nämä todisteet ovat suurempia kuin vanhan ja v0-transaktion kokoraja sallii
+sisällytettäväksi suoraan, joten tavallinen tapa on luoda **proof context state accountit**,
+varmentaa jokainen todiste niihin, viitata niihin siirtoinstruktiosta ja sitten
+sulkea ne rent-maksun takaisin saamiseksi. Tämä kattaa useita toisistaan riippuvia transaktioita. Transaktioformaatti
+v1 nostaa tätä rajaa, minkä ansiosta luottamuksellinen siirto voidaan suorittaa
+yhdessä ketjussa tapahtuvassa transaktiossa, ja tämä yksinkertaistaa kulkua.
+
+Todisteita ei tarvitse koota käsin. Molemmat asiakkaat tarjoavat
+korkean tason apufunktion, joka rakentaa todisteet ja tuottaa lähetettävät
+instruktiot:
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Jos tarvitset hienojakoisempaa hallintaa, myös matalamman tason rakennuspalikat ovat saatavilla:
+`@solana/zk-sdk` luo kunkin todisteen datan
+(`CiphertextCommitmentEqualityProofData`,
+`BatchedGroupedCiphertext3HandlesValidityProofData`,
+`BatchedRangeProofU128Data`), `@solana-program/zk-elgamal-proof` tarjoaa
+todisteiden varmennusinstruktiot ja `@solana-program/token-2022` tarjoaa
+`confidentialTransfer`- ja context state account -instruktiot.
+
+Katso yksityiskohtainen instruktiosarja sivulta
+[Transfer Tokens](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens).
+
+## Nostaminen
+
+Nostaminen siirtää varat luottamuksellisesta käytettävissä olevasta saldosta takaisin
+julkiseen saldoon, jonka jälkeen ne toimivat kuten mikä tahansa tavallinen token-saldo.
+Nostaminen vaatii myös todisteita (yhtäsuuruus- ja arvoaluetodiste), jotka on tarjolla
+funktiona `getConfidentialWithdrawInstructionPlan` JS-asiakkaassa ja
+`confidential_transfer_withdraw` Rust-asiakkaassa. Ota mahdollinen odottava saldo käyttöön
+ensin, jotta koko määrä on käytettävissä. Katso
+[Withdraw Tokens](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens).
+
+## Liittyvät luottamukselliset laajennukset
+
+Kaksi valinnaista laajennusta perustuu Confidential Balances -toimintoon. Molemmat ovat pääosin
+liikkeeseenlaskijan vastuulla, mutta kumpikin muuttaa jotakin, mikä integroijan tulee huomioida:
+
+- **Luottamukselliset siirtomaksut.** Kun mint yhdistää luottamukselliset siirrot
+  [siirtomaksuun](/developers/docs/tokens/extensions/transfer-fees), lähetykset käyttävät maksullista
+  siirtopolkua (`confidential_transfer_transfer_with_fee` Rust-asiakkaassa),
+  ja pidätetty maksu salataan kuten määräkin. Pidätettyjen maksujen kerääminen
+  (harvest ja withdraw) on maksuvaltuutetun tehtävä, ei integroijan.
+- **Luottamuksellinen mint ja burn.** Tämän laajennuksen sisältävä mint laskee liikkeeseen ja polttaa
+  tarjontaa luottamuksellisesti, mikä poistaa käytöstä julkisen talletus- ja nostopolun.
+  Tokeneita ei voi siirtää julkisen ja luottamuksellisen saldon välillä tällaisella
+  mintillä, joten älä tarjoa talletusta tai nostoa sille.
+
+Molempien protokollatason yksityiskohdat löytyvät
+[Confidential Balances -dokumentaatiosta](https://www.solana-program.com/docs/confidential-balances).
+
+## Luottamuksellisten siirtotransaktioiden jäsentäminen
+
+Selaimien ja indeksoijien täytyy tunnistaa ja merkitä luottamukselliset siirrot
+voimatta lukea määriä. `@solana-program/token-2022`-asiakas tarjoaa funktion
+`identifyToken2022Instruction`, jolla luokitellaan jokainen Token-2022-instruktio,
+sekä instruktiokohtaiset jäsentimet (esimerkiksi
+`parseConfidentialTransferInstruction`) tilien ja ei-salaisten kenttien
+purkamiseen. Salatut määrät pysyvät salatekstinä: näytä ne luottamuksellisina
+sen sijaan, että tulkitsisit tavut numeroksi.
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+Indeksoinnin rajoitukset, joihin kannattaa varautua:
+
+- **Luottamuksellisilla siirroilla ei ole määriä.** `ConfidentialTransfer` sisältää
+  salattuja määriä, joten siitä ei voi laskea volyymi-, virta- tai siirtokoon analytiikkaa.
+  Merkitse nämä siirrot luottamuksellisiksi sen sijaan, että tallentaisit nollan tai raa'an salatekstin.
+- **Ei saldomuutoksia.** Luottamukselliset siirrot eivät muuta julkista token-saldoa,
+  joten useimpien siirtojen indeksoinnin pohjana oleva token-saldojen ennen/jälkeen-vertailu
+  ei tallenna niitä. Odottava ja käytettävissä oleva saldo ovat salatekstejä.
+- **Talletukset ja nostot ovat selkokielisiä.** `ConfidentialDeposit` ja
+  `ConfidentialWithdraw` sisältävät selkokieliset määrät, joten voit edelleen indeksoida
+  luottamukselliseen altaaseen ja sieltä pois menevän virran, mutta et sen sisäisiä siirtoja.
+- **Yksi siirto kattaa nykyisin useita transaktioita.** Proof context state
+  accountit luodaan, niitä käytetään ja ne suljetaan siirron ympärillä, joten yhdistä
+  toisiinsa liittyvät transaktiot sen sijaan, että käsittelisit jokaista erikseen. Tämä yksinkertaistuu,
+  kun yhden transaktion luottamukselliset siirrot tulevat käyttöön (katso yllä).
+- **Tarkastajan mintit ovat purettavissa.** Jos mintillä on globaali tarkastaja ja sinulla on
+  tarkastajan avain, voit purkaa kyseisen mintin siirtomäärät (katso alla).
+
+## Tarkastajat ja vaatimustenmukaisuus
+
+Mint voi määrittää **globaalin tarkastajan** ElGamal-julkisen avaimen. Kun se on asetettu, jokaisen
+luottamuksellisen siirron on sisällettävä tarkastajan avaimella salattu määrä,
+joten tarkastajan salaisen avaimen haltija voi purkaa kaikki kyseisen mintin siirtomäärät.
+Kelvollisuustodiste kattaa tarkastajan salatekstin, joten integroijana
+sinun ei tarvitse tehdä lähetyspolulla mitään erityistä, kunhan välität tarkastajan avaimen
+mintin määrityksistä (korkean tason apufunktiot lukevat sen puolestasi).
+
+Jos tuotteesi on tarkastaja (esimerkiksi säännelty liikkeeseenlaskija tai
+vaatimustenmukaisuuspalvelun tarjoaja), puramme siirtomäärät tarkastajan salaisella avaimella samalla tavalla
+kuin omistaja purkaa oman saldonsa. Omistajat voivat myös jakaa avaimensa valikoidusti
+tietylle osapuolelle paljastamatta niitä julkisesti – vaikka vakiomuotoisessa lompakkoon sidotussa johtamisessa
+samat avaimet kattavat kaikki omistajan luottamukselliset saldot, joten niiden jakaminen paljastaa jokaisen
+luottamuksellisen tilin, ei vain yhtä.
+
+### Transaktioiden seuranta (KYT)
+
+Know-your-transaction- ja AML-palveluntarjoajille luottamukselliset siirrot muuttavat sitä,
+mikä on havaittavissa, mutta eivät kokonaismallia:
+
+- **Osoite- ja graafianalyysi ei muutu.** Lähettäjät, vastaanottajat, mintit ja
+  tilien omistajat pysyvät julkisina, joten osoitteiden seulonta, pakotteiden täsmäytys ja
+  vastapuolten graafianalyysi toimivat samoin kuin minkä tahansa tokenin kohdalla.
+- **Määräpohjaiset heuristiikat tarvitsevat tarkastajan avaimen.** Pilkkominen (structuring),
+  kynnysraportointi ja volyymiin perustuva riskipisteytys eivät pysty lukemaan luottamuksellisten siirtojen
+  määriä itsenäisesti. Talletus- ja nostomäärät pysyvät selkokielisinä, joten
+  luottamukselliseen altaaseen tulevien ja sieltä lähtevien virtojen koko on edelleen näkyvissä.
+- **Kattavuus tulee tarkastajamallista.** Minteillä, jotka määrittävät globaalin
+  tarkastajan, palveluntarjoaja, joka toimii tarkastajan avaimella (tai saa
+  valikoidun paljastuksen käyttäjältä tai liikkeeseenlaskijalta), voi palauttaa siirtomäärät.
+  Säännellyissä ympäristöissä toimivien liikkeeseenlaskijoiden tulisi suunnitella tarkastajan määrittämistä
+  tai valikoidun paljastuksen tukemista, jotta seuranta on mahdollista.
+
+## Taaksepäin yhteensopivuus
+
+- Luottamuksellisella token accountilla on aina julkinen saldo. Lompakot ja sovellukset,
+  jotka eivät tue laajennusta, toimivat edelleen ja näyttävät julkisen saldon.
+- Tavalliset siirrot toimivat edelleen julkiselle saldolle, kunhan
+  kohde sallii ei-luottamukselliset hyvitykset.
+- Luottamukselliset saldot eivät näy työkaluissa, jotka eivät tue niitä, mutta varat
+  eivät katoa: mikä tahansa luottamuksellisuuden tunteva asiakasohjelma voi käyttää niitä omistajan
+  avaimilla.
+- Koska määrät on salattu, tarjonta- ja volyymitason analytiikka, joka perustuu
+  siirtomäärien lukemiseen, ei näe luottamuksellista toimintaa. Suunnittele kojelaudat
+  ja kirjanpito tämän mukaisesti.
+
+## Suositellut integrointiprioriteetit alustoittain
+
+### Yleiset vaatimukset
+
+| Vaatimus                   | Kuvaus                                                                                                                                                     | Prioriteetti |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Tunnista laajennus          | Tunnista Confidential Balances minteillä ja tileillä ja käsittele näitä tokeneita eksplisiittisesti sen sijaan, että olettaisit pelkästään julkisen mallin.                              | **P0**   |
+| Älä koskaan menetä luottamuksellisia varoja | Vaikka täyttä tukea ei olisikaan, tuo esiin, että luottamuksellinen saldo on olemassa, jotta käyttäjät eivät oleta tilinsä olevan tyhjä.                                            | **P0**   |
+| Luotettava avainten hallinta          | Valitse avainstrategia ElGamal- ja AES-avaimille. Avainten johtaminen omistajan lompakosta on suositeltu oletus; jos tallennat avaimia, suojaa ne kuten allekirjoitusavaimet. | **P0**   |
+
+---
+
+### Lompakot
+
+| Vaatimus                          | Kuvaus                                                                                                          | Prioriteetti |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| Julkisen saldon näyttäminen               | Näytä julkinen saldo aina käyttämällä tavallisia token-saldon lukukutsuja.                                                   | **P0**   |
+| Käytettävissä olevan saldon avaaminen ja näyttäminen | Anna käyttäjän avata avaimet allekirjoituksella ja näytä salattu käytettävissä oleva saldo purettuna (AES-purettavan saldon avulla). | **P0**   |
+| Odottavan ja käytettävissä olevan saldon erottelu            | Näytä odottavat saldot erikseen ja kehota ottamaan ne käyttöön, kun varoja on vastaanotettu.                                     | **P1**   |
+| Odottavien saldojen automaattinen käyttöönotto          | Ota odottavat saldot käyttöön sopivissa kohdissa (esim. ennen lähetystä), jotta varat eivät jää jumiin.                           | **P1**   |
+| Luottamuksellinen lähetys                  | Tue talletus-, siirto- ja nostotoimintoja asiakaspuolella tuotettavilla todisteilla.                                     | **P1**   |
+| Lukitun tilan käyttökokemus                      | Kun avaimia ei ole avattu, ilmaise selvästi, että luottamuksellinen saldo on olemassa, sen sijaan että näyttäisit nollan.                 | **P1**   |
+| Perehdytys / opastus               | Auta käyttäjiä ymmärtämään, mikä pysyy yksityisenä (summat ja saldot) ja miksi avaimet täytyy avata.                             | **P2**   |
+
+---
+
+### Selaimet ja indeksoijat
+
+| Vaatimus                                 | Kuvaus                                                                                                     | Prioriteetti |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| Luottamuksellisten tilien ja mint-tilien merkitseminen       | Merkitse selvästi tilit ja mint-tilit, jotka käyttävät laajennusta, ja näytä julkinen saldo.                            | **P0**   |
+| Luottamuksellisten instruktioiden jäsentäminen             | Pura configure-, deposit-, apply-, transfer- ja withdraw-instruktiot ja näytä niiden tyyppi (ei summia). | **P0**   |
+| Älä näytä salattuja summia lukuina | Älä koskaan esitä salatekstikenttiä selväkielisinä saldoina; näytä ne luottamuksellisina.                   | **P0**   |
+| Julkisten talletus- ja nostovirtojen indeksointi         | Tallenna talletusten ja nostojen selväkieliset summat, jotta luottamuksellisen poolin sisään- ja ulosvirtaa voidaan seurata.         | **P1**   |
+| Useista transaktioista koostuvien siirtojen yhdistäminen       | Ryhmittele yhden luottamuksellisen siirron muodostavat todisteen valmistelu-, siirto- ja siivoustransaktiot.               | **P1**   |
+| Tarkastajamäärityksen näyttäminen                  | Tuo esiin, onko mint-tilille määritetty yleinen tarkastaja.                                                         | **P1**   |
+| Todistetilin elinkaari                     | Tunnista proof context state -tilin luonti ja sulkeminen, jotta transaktiot näkyvät ymmärrettävästi.                       | **P2**   |
+
+---
+
+### Pörssit ja säilytyspalvelut
+
+| Vaatimus                         | Kuvaus                                                                                                                                                            | Prioriteetti |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Julkisen ja luottamuksellisen tilan seuranta | Huomioi sekä julkiset että luottamukselliset saldot, kun talletuksia hyvitetään ja omistuksia lasketaan.                                                                      | **P0**   |
+| Odottavien saldojen käyttöönotto talletuksissa           | Ota odottavat saldot käyttöön, kun luottamuksellisia talletuksia saapuu, jotta hyvitetyt summat ovat oikein.                                                                             | **P0**   |
+| Avainten turvallinen käsittely                 | Jos säilytät luottamuksellisia varoja, hallinnoi ElGamal- ja AES-avaimia yhtä tiukasti kuin allekirjoitusavaimia.                                                                | **P0**   |
+| Tilien luonti rekisterin kautta   | Kun luot käyttäjille luottamuksellisia tilejä, pyydä käyttäjiä rekisteröimään ElGamal-avain kerran ja luo tilit rekisterin kautta sen sijaan, että vaadittaisiin allekirjoitus jokaista tiliä kohden. | **P1**   |
+| Nostot käyttäjille                | Tue luottamuksellisia tai julkisia nostoja kohdetilin määritysten mukaan.                                                                         | **P1**   |
+| Vaatimustenmukaisuuden ja tarkastajien tuki        | Käytä tarvittaessa tarkastaja-avaimia tai valikoivaa paljastamista raportointivelvoitteiden täyttämiseksi.                                                                                | **P1**   |
+| Sisäinen kirjanpito raakasummien pohjalta  | Täsmäytä puretut summat reunalla ja tallenna ne; älä yritä summata salatekstejä.                                                               | **P1**   |
+
+---
+
+### Vaatimustenmukaisuus- ja KYT-palveluntarjoajat
+
+| Vaatimus                   | Kuvaus                                                                                                      | Prioriteetti |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| Osoitteiden ja verkkokaavion seulonta   | Seulo lähettäjät, vastaanottajat, mint-tilit ja omistajat sekä tee vastapuolten verkkokaavioanalyysi; nämä pysyvät julkisina.            | **P0**   |
+| Julkisten talletusten ja nostojen seuranta | Seuraa selväkielisiä talletus- ja nostosummia luottamuksellisen poolin havaittavina sisään- ja ulostulopisteinä. | **P0**   |
+| Summien näkyvyys tarkastaja-avaimella | Pura tarkastajan käyttöön otetuilla mint-tileillä siirtosummat tarkastaja-avaimella summapohjaisen havaitsemisen tukemiseksi.     | **P1**   |
+| Valikoivan paljastamisen vastaanotto   | Tue käyttäjien tai liikkeeseenlaskijoiden omistajan avaimilla jakamia summien paljastuksia.                                      | **P2**   |

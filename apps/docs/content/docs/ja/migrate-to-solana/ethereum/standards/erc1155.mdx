@@ -1,0 +1,149 @@
+---
+title: "Solana上のERC1155:マルチトークンコレクション"
+sidebarTitle: "ERC1155:マルチトークンコレクション"
+description: "ERC1155のトークンID、残高、バッチ転送を、Solanaのmint、token account、複数のinstructionsを含むトランザクションに対応付けます。"
+type: guide
+---
+
+ERC1155では、1つのコントラクトで代替性・非代替性を問わず多数のトークンタイプを管理し、複数のトークンを1回の呼び出しでまとめて移動できます。Solanaでは、各トークンタイプはToken Programに属するmintであり、1つのトランザクションで任意の数のトークンを転送できます。
+
+## ERC1155の定義 [#what-erc1155-defines]
+
+ERC1155コントラクトは、トークンIDとオーナーごとに残高を保存します。あるIDは大量に発行される通貨、別のIDは唯一無二のアイテムにできます。`safeBatchTransferFrom`は複数のIDを一度に移動するため、トークンごとにERC20またはERC721を1回ずつ呼び出す場合に比べてガスを節約できます。
+
+<Columns cols={2}>
+<Card title="ERC1155:1つのコントラクトで多数のトークンID">
+
+- 残高は、IDとオーナーによるネストされたマッピングに保存されます。
+- IDが代替性か唯一無二かは、その供給量によって決まります。
+- バッチ関数は、複数のIDを1回の呼び出しで移動します。
+
+</Card>
+<Card title="Solana:1つのプログラム、IDごとに1つのmint">
+
+- 各トークンタイプは、Token Programに属するmintです。
+- mintの供給量と小数桁数によって、代替性かどうかが決まります。
+- 1つのトランザクションに、mintごとの転送instructionを含めます。
+
+</Card>
+</Columns>
+
+## トークンIDはmintになる [#token-ids-as-mints]
+
+ERC1155のトークンIDごとに1つのmintを作成します。すべてのmintが同じToken Programを使用するため、トークンタイプの追加はトランザクション1回で済み、デプロイは不要です。mintとtoken accountについては、[ERC20ガイド](/developers/docs/migrate-to-solana/ethereum/standards/erc20)で解説していますので、まだお読みでない場合はご覧ください。
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Shared by every token type"]
+    P -->|owns| P0["Mint: gold<br/>Supply 1,000,000, fungible"]
+    P -->|owns| P1["Mint: potion<br/>Supply 500, 0 decimals"]
+    P -->|owns| P2["Mint: sword<br/>Supply 1, unique"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="67e6100a05df">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm.svg" alt="Three ERC1155 token IDs as three mints." />
+</div>
+
+<p className="sol-caption">3つのERC1155トークンIDを3つのmintとして表現した図。</p>
+
+| ERC1155のトークンタイプ | Solanaのmint |
+| --- | --- |
+| 通貨などの代替性ID | 小数桁数を持ち、供給量の大きいmint |
+| スタック可能なアイテムなどの半代替性ID | 小数桁数が0で、供給量が1を超えるmint |
+| 非代替性ID | 小数桁数が0で供給量が1のmint、またはMetaplex Coreアセット |
+
+## SolanaにおけるERC1155の関数 [#function-map]
+
+トークンIDの引数を、mintアドレスに置き換えます。
+
+| ERC1155 | Solana | 対応のしかた |
+| --- | --- | --- |
+| `balanceOf(owner, id)` | token accountの残高 | そのmintについて、オーナーのassociated token accountを読み取ります。 |
+| `balanceOfBatch()` | 複数のアカウントの読み取り | `getMultipleAccounts`を使えば、1回のRPC呼び出しで複数のtoken accountを取得できます。 |
+| `safeTransferFrom()` | `TransferChecked` | そのmintについて、2者のオーナーのtoken account間で転送します。Solanaには受信側のコールバックがないため、受取人のアドレスは自分で確認してください。 |
+| `safeBatchTransferFrom()` | 複数のinstructions | mintごとに転送instructionを1つずつ、同じトランザクションに追加します。 |
+| `setApprovalForAll()` | 同等の機能なし | デリゲートはtoken accountごとに承認します。ウォレットが保有するすべてのトークンを対象にできるオペレーターは存在しません。 |
+| `uri(id)` | メタデータの`uri` | 各mintは、名前、シンボル、URIを含む独自のメタデータを持ちます。 |
+
+## バッチ転送 [#batch-transfers]
+
+バッチ転送とは、1つのトランザクションにまとめた転送instructionsのリストです。instructionsは順番に、かつアトミックに実行されます。1つでも失敗すると、すべて適用されません。
+
+```ts
+const instructions = [
+  // Token ID 1: a stackable item with 0 decimals
+  getTransferCheckedInstruction({
+    source: potionSource,
+    mint: potionMint,
+    destination: potionDestination,
+    authority: sender,
+    amount: 50n,
+    decimals: 0,
+  }),
+  // Token ID 2: a unique item
+  getTransferCheckedInstruction({
+    source: swordSource,
+    mint: swordMint,
+    destination: swordDestination,
+    authority: sender,
+    amount: 1n,
+    decimals: 0,
+  }),
+];
+```
+
+<Note>
+
+**トランザクションサイズに注意**
+
+転送ごとに、送信元アカウント、送信先アカウント、mintがトランザクションに追加されます。レガシーまたはv0トランザクションは1,232バイト、v1トランザクションは4,096バイトまで格納できます。非常に大きなバッチは、複数のトランザクションに分割してください。v0トランザクションでは、アドレスルックアップテーブルも利用できます。これはアドレスをオンチェーンに保存し、トランザクションからインデックスで参照できるようにするものです。
+
+</Note>
+
+## コレクションとメタデータ [#collections-and-metadata]
+
+ERC1155コントラクトのアドレスは、そのトークンIDをグループ化します。Solanaではmintは互いに独立しているため、メタデータを使って関連付けます。
+
+<Columns cols={3}>
+<Card title="Metaplexメタデータ" href="/developers/docs/tokens/metaplex" arrow>
+
+各mintに、同じコレクションNFTを参照するメタデータアカウントを持たせ、コレクションの権限者にそれぞれを検証してもらいます。
+
+</Card>
+<Card title="メタデータ拡張" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+Token Extensionsのmintに、名前、シンボル、URIを保存します。
+
+</Card>
+<Card title="トークングループ" href="/developers/docs/tokens/extensions/group-member" arrow>
+
+1つのmintをグループにし、他のmintをそのメンバーとして登録します。
+
+</Card>
+</Columns>
+
+## 次のステップ [#next-steps]
+
+<Columns cols={3}>
+<Card title="Solana上のERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+mint account、token account、転送について学びます。
+
+</Card>
+<Card title="Solana上のERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Solanaで利用できるNFT規格を比較します。
+
+</Card>
+<Card title="トークンの転送" href="/developers/docs/tokens/basics/transfer-tokens" arrow>
+
+転送に署名して送信する完全なコードを確認します。
+
+</Card>
+</Columns>

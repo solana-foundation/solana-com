@@ -1,0 +1,247 @@
+---
+title: Xác thực
+description: Tài liệu tham khảo dành cho nhà vận hành về xác thực
+anchorAliases:
+  typescript-examples: client-implementation
+---
+
+Kora hỗ trợ hai phương thức xác thực tùy chọn để bảo vệ endpoint RPC của bạn: xác thực bằng API Key và xác thực bằng HMAC. Hướng dẫn này bao gồm cách thiết lập, triển khai và các thực hành bảo mật tốt nhất.
+
+Xác thực là tùy chọn nhưng **rất được khuyến nghị** đối với các triển khai production. Nếu không có xác thực, bất kỳ ai phát hiện ra endpoint Kora của bạn đều có thể gửi giao dịch và tiêu hao số dư SOL của bạn.
+
+| Phương thức      | Mức độ bảo mật | Trường hợp sử dụng                                  | Độ phức tạp |
+| ----------- | -------------- | ----------------------------------------- | ---------- |
+| **Không có**    | ⚠️ Không có        | Phát triển, kiểm thử, định giá với biên lợi nhuận cao | Không có       |
+| **API Key** | Cơ bản          | Ứng dụng nội bộ, client đáng tin cậy            | Thấp        |
+| **HMAC**    | Cao           | API công khai, mạng không đáng tin cậy           | Trung bình     |
+| **Cả hai**    | Tối đa        | Môi trường yêu cầu bảo mật cao                | Trung bình     |
+
+Xác thực Kora được cấu hình trong tệp `kora.toml`, tại mục `[kora.auth]`.
+
+Trong tài liệu này:
+
+- [Xác thực bằng API Key](#api-key-authentication)
+- [Xác thực bằng HMAC](#hmac-authentication)
+- [Xác thực kết hợp](#combined-authentication)
+- [Các thực hành bảo mật tốt nhất](#security-best-practices)
+- [Các endpoint được miễn trừ](#exempt-endpoints)
+- [Khắc phục sự cố](#troubleshooting)
+
+## Xác thực bằng API Key
+
+Xác thực bằng khóa bí mật dùng chung đơn giản thông qua các HTTP header. Bạn có thể tạo API key mới bằng lệnh `openssl` (hoặc một lệnh tương tự) trong terminal của mình:
+
+```bash
+openssl rand -hex 32
+```
+
+### Cấu hình máy chủ
+
+- Thêm `KORA_API_KEY` vào tệp .env (biến môi trường) của bạn (được ưu tiên) hoặc
+- Thêm `api_key` vào tệp `kora.toml` của bạn:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"  # Use a strong, unique key
+```
+
+Khóa này sẽ được yêu cầu trên toàn cục đối với mọi yêu cầu gửi đến endpoint RPC của Kora.
+
+### Triển khai phía client
+
+Đưa API key vào header `x-api-key` trong mỗi yêu cầu:
+
+**Ví dụ với cURL:**
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: kora_live_sk_1234567890abcdef" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+Các ví dụ JavaScript trên trang này là các ES module sử dụng `await` ở cấp cao nhất (top-level). Hãy lưu chúng thành tệp `.mjs`, hoặc đặt `"type": "module"` trong tệp `package.json` của bạn.
+
+**Ví dụ JavaScript sử dụng Kora SDK:**
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  apiKey: process.env.KORA_API_KEY
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**Ví dụ JavaScript sử dụng fetch:**
+
+```javascript
+async function callKora(method, params = []) {
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.KORA_API_KEY //'kora_live_sk_1234567890abcdef'
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method,
+      params,
+      id: 1
+    })
+  });
+
+  return response.json();
+}
+
+const config = await callKora("getConfig");
+console.log(config);
+```
+
+## Xác thực bằng HMAC
+
+Thay vì gửi API key kèm theo mỗi yêu cầu, HMAC tạo ra một chữ ký mật mã duy nhất, chứng minh rằng bạn biết một khóa bí mật mà không cần tiết lộ nó. Mỗi chữ ký bao gồm một dấu thời gian và hết hạn sau 5 phút, do đó các yêu cầu bị chặn bắt không thể bị phát lại. Kẻ tấn công cũng không thể tạo yêu cầu mới vì họ không có khóa bí mật của bạn.
+
+### Cấu hình máy chủ
+
+- Thêm `KORA_HMAC_SECRET` vào tệp .env (biến môi trường) của bạn (được ưu tiên) hoặc
+- Thêm `hmac_secret` toàn cục vào tệp `kora.toml` của bạn (tối thiểu 32 ký tự — bạn có thể
+  tạo một khóa bằng `openssl rand -hex 32` hoặc lệnh tương tự):
+
+```toml
+[kora.auth]
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+### Cách HMAC hoạt động
+
+1. Client tạo một thông điệp bằng cách nối: `{timestamp}{request_body}`
+2. Client ký thông điệp bằng HMAC-SHA256 với khóa bí mật dùng chung
+3. Client gửi yêu cầu kèm các header chứa dấu thời gian và chữ ký
+4. Máy chủ xác thực chữ ký và dấu thời gian (phải nằm trong vòng 5 phút)
+
+### Triển khai phía client
+
+Để sử dụng HMAC ở phía client, bạn có thể dùng Kora SDK hoặc thư viện `crypto` trong JavaScript:
+
+1. Tạo một dấu thời gian
+2. Tạo phần thân yêu cầu
+3. Tạo một thông điệp bằng cách nối dấu thời gian và phần thân (ví dụ:
+   `message = timestamp + body`)
+4. Tạo chữ ký bằng cách ký thông điệp với khóa bí mật HMAC (sử dụng phương thức
+   `crypto.createHmac`)
+5. Gửi yêu cầu kèm các header dấu thời gian (`x-timestamp`) và chữ ký
+   (`x-hmac-signature`)
+
+**Ví dụ JavaScript sử dụng Kora SDK:**
+
+Kora SDK trừu tượng hóa quy trình xác thực HMAC, vì vậy bạn chỉ cần gọi phương thức mong muốn và SDK sẽ tự xử lý việc xác thực cho bạn.
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  hmacSecret: process.env.KORA_HMAC_SECRET
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**Ví dụ JavaScript sử dụng thư viện `crypto`:**
+
+```javascript
+import crypto from "node:crypto";
+
+async function callKoraHMAC(method, params = []) {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    method,
+    params,
+    id: 1
+  });
+
+  // Create HMAC signature
+  const message = timestamp + body;
+  const signature = crypto
+    .createHmac("sha256", process.env.KORA_HMAC_SECRET) // kora_hmac_your-strong-hmac-secret-key
+    .update(message)
+    .digest("hex");
+
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-timestamp": timestamp,
+      "x-hmac-signature": signature
+    },
+    body: body
+  });
+
+  return response.json();
+}
+
+const config = await callKoraHMAC("getConfig");
+console.log(config);
+```
+
+## Xác thực kết hợp
+
+Bạn có thể bật đồng thời cả hai phương thức xác thực để đạt mức bảo mật tối đa:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+Khi cả hai được cấu hình, client phải gửi các header `x-api-key`, `x-timestamp` và `x-hmac-signature`.
+
+## Các thực hành bảo mật tốt nhất
+
+- **Sử dụng khóa mạnh, ngẫu nhiên**: Tối thiểu 32 ký tự với entropy cao
+- **Xoay vòng định kỳ**: Thay đổi khóa theo chu kỳ (hằng tháng/hằng quý)
+- **Lưu trữ an toàn**: Sử dụng biến môi trường hoặc công cụ quản lý secret (Railway
+  secrets, AWS Secrets Manager, v.v.)
+- **Không bao giờ hardcode**: Giữ khóa tránh xa mã nguồn và nhật ký (log)
+- **Sử dụng HTTPS**: Luôn dùng TLS trong môi trường production để bảo vệ khóa khi truyền tải
+- **Giám sát truy cập**: Theo dõi các mẫu xác thực bất thường hoặc các lần thất bại lặp đi lặp lại
+
+## Các endpoint được miễn trừ
+
+Các kiểm tra tình trạng (health check) được miễn xác thực. Kora cung cấp `liveness` dưới dạng một phương thức JSON-RPC, đồng thời phục vụ nó dưới dạng đường dẫn HTTP `GET /liveness` thông thường mà máy chủ chuyển đổi thành một lệnh gọi JSON-RPC `liveness`. Các bước kiểm tra API key và HMAC bỏ qua mọi yêu cầu có phương thức JSON-RPC là `liveness`, nên cả hai dạng đều hoạt động mà không cần header xác thực:
+
+```bash
+# Both work even with authentication enabled
+curl http://localhost:8080/liveness
+
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"liveness"}'
+```
+
+Một lần kiểm tra thành công sẽ trả về HTTP 200. Phương thức `liveness` phải luôn được bật trong
+[`[kora.enabled_methods]`](/developers/docs/tools/kora/operators/configuration)
+(mặc định đã được bật). Nếu bạn tắt nó, cả hai dạng đều sẽ bị từ chối. Giới hạn tốc độ (rate limiting) vẫn được áp dụng cho các kiểm tra tình trạng.
+
+## Khắc phục sự cố
+
+Phản hồi 401 có phần thân rỗng, vì vậy `response.json()` và Kora SDK sẽ thất bại với lỗi `SyntaxError: Unexpected end of JSON input`. Hãy kiểm tra `response.status` trước khi phân tích cú pháp khi bạn gọi Kora bằng `fetch`.
+
+**401 Unauthorized với API Key:**
+
+- Xác minh API key chính xác và khớp với cấu hình máy chủ
+- Kiểm tra rằng header `x-api-key` đang được gửi đi
+- Đảm bảo không có khoảng trắng thừa trong khóa
+
+**401 Unauthorized với HMAC:**
+
+- Xác minh dấu thời gian còn hiện hành (trong vòng 5 phút)
+- Kiểm tra rằng cách tạo thông điệp khớp với: `{timestamp}{body}`
+- Đảm bảo khóa bí mật HMAC khớp với cấu hình máy chủ
+- Xác minh chữ ký là chuỗi hex viết thường

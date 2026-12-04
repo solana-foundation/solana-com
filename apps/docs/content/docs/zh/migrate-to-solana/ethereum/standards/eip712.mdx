@@ -1,0 +1,137 @@
+---
+title: "Solana 上的 EIP-712:签名与验证消息"
+sidebarTitle: "EIP-712:类型化数据签名"
+description: "使用 Solana 链下消息签名、Ed25519 验证和 PDA 签名,替代 EIP-712 类型化数据和 ERC1271。"
+type: guide
+---
+
+EIP-712 定义了以太坊钱包如何对结构化数据进行签名,使用户能够看清自己所批准的内容,合约也能够验证签名。Solana 钱包使用账户的 Ed25519 密钥对消息进行签名,程序则通过签名验证指令来验证这些签名。
+
+## EIP-712 的定义 [#what-eip712-defines]
+
+EIP-712 会将类型化结构体与域分隔符(domain separator)一起进行哈希,域分隔符中包含应用名称、链 ID 和验证合约。钱包会显示各个字段,合约则通过 `ecrecover` 恢复签名者。许可(permit)、订单簿和免 Gas 流程都建立在它之上。ERC1271 通过 `isValidSignature` 将验证扩展到合约钱包。
+
+## Solana 上的消息签名 [#signing-on-solana]
+
+Solana 钱包有两种[消息签名](/developers/docs/frontend/messages-and-auth)方式。钱包支持时请使用链下消息,不支持时再退而使用原始消息。
+
+<Columns cols={2}>
+<Card title="链下消息: solana:signOffchainMessage">
+
+- 将你的文本包装为标准格式。
+- 不会被误认为交易。
+- 会指明必须签名的账户。硬件钱包可以对这种格式进行签名,不过是否支持取决于设备。
+
+</Card>
+<Card title="原始消息: solana:signMessage">
+
+- 严格对应用传入的字节进行签名。
+- 大多数软件钱包都支持。
+- 字节中没有任何内容表明它是一条消息。
+
+</Card>
+</Columns>
+
+| 组成部分 | EIP-712 | Solana |
+| --- | --- | --- |
+| 签名方案 | secp256k1 | Ed25519 |
+| 消息格式 | 与域分隔符一起哈希的类型化结构体 | 包裹在你的文本外层的链下消息信封 |
+| 域绑定 | 域中包含链 ID 和验证合约 | 你在消息中包含的字段,例如你的域名和程序 ID |
+| 链上验证 | 合约中的 `ecrecover` | 由你的程序检查的 Ed25519 验证指令 |
+| 合约钱包 | ERC1271 `isValidSignature` | PDA 通过 CPIs 在链上签名 |
+
+## 在服务器上验证签名 [#verify-offchain]
+
+对于登录和其他链下操作,由你的后端验证签名,不涉及交易或手续费。
+
+<Steps>
+<Step title="服务器发出质询">
+
+其中包含你的域名、nonce 和过期时间。
+
+</Step>
+<Step title="钱包签名">
+
+用户在钱包中批准该消息。
+
+</Step>
+<Step title="服务器验证">
+
+服务器根据用户的地址检查 Ed25519 签名。
+
+</Step>
+<Step title="服务器消耗 nonce">
+
+服务器会拒绝同一消息的第二次使用。
+
+</Step>
+</Steps>
+
+## 在程序中验证签名 [#verify-onchain]
+
+在程序内部验证 Ed25519 签名会消耗过多算力,而且验证程序无法通过 CPI 调用。因此,交易中需要包含一条 Ed25519 签名验证程序的指令,你的程序则使用[指令内省](/developers/docs/core/instructions/instruction-introspection)来确认该指令校验了预期的签名者和消息。对于链下消息,被签名的字节在你的文本之前包含签名域、版本和签名者列表,因此请将完整的已签名消息传给验证指令,并在你的程序中对其进行解析。
+
+<Steps>
+<Step title="用户签名消息">
+
+例如,一个包含价格和过期时间的订单。
+
+</Step>
+<Step title="中继器构建交易">
+
+它先添加验证指令,再添加你的程序的指令。
+
+</Step>
+<Step title="运行时验证">
+
+如果签名无效,交易将失败。
+
+</Step>
+<Step title="程序检查">
+
+它读取验证指令,并将签名者和已签名字节与预期值进行比较。
+
+</Step>
+</Steps>
+
+<Warning>
+
+**检查验证指令的内容**
+
+验证指令可以指向另一条指令中的数据,因此仅凭它的存在不能证明任何事情。请确认它的程序 ID,确认它恰好包含你预期数量的签名,并确认每个偏移量中的指令索引都指向验证指令本身。然后,将这些偏移量处的公钥和消息字节与你预期的值进行比较。只从真实的 Instructions sysvar 地址加载指令。
+
+</Warning>
+
+## 设计消息 [#message-design]
+
+EIP-712 的域分隔符可防止签名在其他应用或链上被重放。在 Solana 上,需要把同样的保护措施放进消息本身。
+
+- 包含你的应用域名以及将使用该签名的程序 ID。
+- 包含集群信息,这样 Devnet 签名就无法在 Mainnet 上使用。
+- 包含 nonce,并由你的程序或服务器将其标记为已使用。
+- 包含过期时间,并拒绝过期后的消息。
+- 撰写消息时要让用户能够读懂自己所批准的内容。
+
+## 来自程序的签名 [#contract-signatures]
+
+ERC1271 之所以存在,是因为合约钱包没有私钥。Solana 程序同样没有私钥,但它也不需要链下签名:它在 cross-program invocation 中为其 [PDA](/developers/docs/core/pda) 签名,从而在链上授权操作。如果多签钱包或智能钱包必须批准一条链下消息,请让其成员签名,并根据该钱包存储的所有者来验证这些签名。
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="消息与身份验证" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+使用经过测试的代码签名和验证消息。
+
+</Card>
+<Card title="Solana 上的 EIP-2612" href="/developers/docs/migrate-to-solana/ethereum/standards/eip2612">
+
+用一笔交易替代 permit 签名。
+
+</Card>
+<Card title="Solana 上的 ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+使用 PDA 构建智能钱包。
+
+</Card>
+</Columns>

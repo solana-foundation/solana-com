@@ -1,0 +1,232 @@
+---
+title: "ERC721 Solanassa: NFT:t ilman älysopimusta"
+sidebarTitle: "ERC721: Ei-fungibiliset tokenit"
+description: "Yhdistä ERC721 Solanan NFT:hin: mint-osoitteet token ID:iden sijaan, Metaplex-metadata, NFT-standardit, siirrot ja @solana/kit-esimerkit."
+type: guide
+---
+
+ERC721-kokoelma on älysopimus, joka seuraa, kuka omistaa kunkin token ID:n. Solanan
+NFT on oma tilojen joukkonsa, joka tunnistetaan omasta osoitteestaan, eikä
+kokoelmasopimusta ole. Tämä opas yhdistää jokaisen ERC721-käsitteen sen Solana-vastineeseen.
+
+## Näin NFT:t toimivat Solanassa [#how-nfts-work]
+
+Alkuperäisessä Solanan NFT-mallissa NFT on token, jonka tarjonta on yksi.
+[Token Program](/developers/docs/tokens) omistaa mintin ja haltijan token accountin, ja
+metadata-tili lisää nimen, symbolin ja URI:n. Token ID:tä ei ole: jokaisella
+NFT:llä on oma mint-osoitteensa.
+
+Jos et ole lukenut [ERC20-opasta](/developers/docs/migrate-to-solana/ethereum/standards/erc20), aloita siitä.
+Siinä selitetään mint accountit ja token accountit, joita NFT:t käyttävät uudelleen.
+
+| Osa | ERC721 | Solana |
+| --- | --- | --- |
+| Tunniste | Sopimuksen osoite ja `tokenId` | NFT:n mint-osoite |
+| Omistus | Sopimuksen sisäinen omistajakartoitus | Sen token accountin omistaja, joka sisältää yksittäisen yksikön |
+| Metadata | `tokenURI()` sopimuksessa | Metadata-tili, jossa on nimi, symboli ja URI |
+| Kokoelma | Sopimus | Kokoelma-NFT, johon jokainen kohde viittaa ja jonka kokoelman authority varmentaa |
+| Tarjontaraja | Sopimuslogiikka | Tarjonta 1 ja 0 desimaalia. Master edition -tili pitää hallussaan mint authorityä, joten lisää ei voi mintata. |
+| Rojaltit | ERC2981, markkinapaikoille valinnainen | Metadatassa määritelty myyjän maksu (seller fee). Jotkin standardit rajoittavat siirrot ohjelmiin, jotka maksavat sen. |
+
+## Valitse NFT-standardi [#standards]
+
+ERC721 on yksi rajapinta. Solanassa on useita NFT-standardeja, ja niissä
+tehdään kompromisseja lompakkotuen, kustannusten ja ominaisuuksien suhteen:
+
+<Columns cols={2}>
+<Card title="Metaplex Token Metadata" href="/developers/docs/tokens/metaplex" arrow>
+
+Token Programin mint, jonka tarjonta on 1, sekä metadata- ja edition-tilit.
+Lompakot ja markkinapaikat tukevat sitä laajasti.
+
+</Card>
+<Card title="Metaplex Core" href="https://www.metaplex.com/docs/smart-contracts/core">
+
+Yksi tili NFT:tä kohden, ja lisäosat (plugins) rojalteille, jäädytykselle ja attribuuteille.
+Mintaus maksaa vähemmän, koska luodaan vähemmän tilejä.
+
+</Card>
+<Card title="Pakatut NFT:t" href="https://www.metaplex.com/docs/smart-contracts/bubblegum-v2">
+
+Vain jokaisen NFT:n hash tallennetaan ketjuun Merkle-puutilille, jota
+Metaplex Bubblegum hallinnoi. Indeksoijat tarjoavat NFT-datan. Sopii kokoelmiin,
+joissa on erittäin suuri määrä kohteita.
+
+</Card>
+<Card title="Token Extensions" href="/developers/docs/tokens/extensions/dynamic-metadata-nft" arrow>
+
+Token Extensions -mint, joka tallentaa metadatansa mintille itselleen ilman erillistä
+metadata-ohjelmaa.
+
+</Card>
+</Columns>
+
+Tämä opas käyttää jatkossa Metaplex Token Metadataa, joka vastaa lähimmin sitä,
+miten ERC721-kehittäjät ajattelevat mintejä ja siirtoja. Core- ja pakatut NFT:t käyttävät
+samoihin toimintoihin omia instruktioitaan.
+
+## ERC721-funktiot Solanassa [#function-map]
+
+Token Metadatan kanssa ERC721-funktiot vastaavat tilien lukemista ja Token Program
+-instruktioita.
+
+| ERC721 | Solana | Miten se vastaa |
+| --- | --- | --- |
+| `name()`, `symbol()` | Metadatakentät | Lue `name` ja `symbol` NFT:n metadata-tililtä. |
+| `tokenURI()` | Metadatan `uri` | Lue `uri` metadata-tililtä. Se osoittaa ketjun ulkopuoliseen JSON-tiedostoon, jossa on kuva ja attribuutit. |
+| `ownerOf()` | Token accountin omistaja | Etsi token account, jolla NFT:n yksittäinen yksikkö on, ja lue sen omistaja. |
+| `balanceOf()` | Indeksoijakysely | Listaa lompakon NFT:t sellaisen RPC-palveluntarjoajan kautta, joka tukee Digital Asset Standard (DAS) -rajapintaa. |
+| `transferFrom()` | `TransferChecked` | Siirrä 1 yksikkö 0 desimaalilla vastaanottajan token accountiin. |
+| `safeTransferFrom()` | Ei vastinetta | Solanassa ei ole vastaanottajan callbackia. Siirto menee token accountiin, jonka täytyy jo olla olemassa, mutta mikään ei tarkista, että sen omistaja voi siirtää NFT:n, joten tarkista vastaanottajan osoite itse. |
+| `approve()` | Delegaatti | Hyväksy yksi delegaatti NFT:n token accountille. |
+| `setApprovalForAll()` | Ei vastinetta | Delegointi tehdään kullekin token accountille erikseen. Mikään operaattori ei voi siirtää kaikkia lompakon NFT:itä. |
+
+## Mintaa NFT [#mint-an-nft]
+
+ERC721-tokenin mintaus kutsuu kokoelmasopimuksen funktiota. Mintaus
+Token Metadatalla luo NFT:n tilit yhdessä transaktiossa. SDK:t rakentavat
+nämä instruktiot puolestasi, ja vaiheet näyttävät, mitä ne tekevät:
+
+<Steps>
+<Step title="Luo mint">
+
+Luo mint account, jonka desimaalit ovat 0. Sen osoite tunnistaa NFT:n.
+
+</Step>
+<Step title="Mintaa yksi yksikkö">
+
+Mintaa täsmälleen 1 token ensimmäisen haltijan token accountiin.
+
+</Step>
+<Step title="Liitä metadata">
+
+Luo metadata-tili, jossa on nimi, symboli ja URI, joka osoittaa ketjun
+ulkopuoliseen JSON-tiedostoon. Aseta kokoelma, joka on kokoelma-NFT:n mint-osoite.
+Kokoelman authority varmentaa sitten kohteen, ja sovellukset luottavat vain
+varmennettuihin kokoelmaviittauksiin.
+
+</Step>
+<Step title="Luo master edition">
+
+Master edition -tili ottaa haltuunsa mint authorityn, joten tarjonta pysyy
+arvossa 1.
+
+</Step>
+</Steps>
+
+## Lue NFT-tiedot [#read-nft-data]
+
+Hae metadata-tili nimeä, symbolia ja URI:a varten. Omistajan löytämiseksi
+etsi token account, jolla NFT on, ja lue sen `owner`-kenttä. Tämä
+haku kutsuu metodia `getTokenLargestAccounts`, jonka julkiset RPC-päätepisteet
+hylkäävät rate limit -virheellä, joten esimerkki käyttää RPC-palveluntarjoajan URL-osoitetta:
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchToken } from "@solana-program/token";
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+const rpc = createSolanaRpc("<RPC_PROVIDER_URL>");
+const mint = address("<NFT_MINT_ADDRESS>");
+
+// name(), symbol(), and tokenURI()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol, metadata.data.uri);
+
+// ownerOf(): the owner of the token account that holds the single unit
+const { value } = await rpc.getTokenLargestAccounts(mint).send();
+const [largest] = value;
+if (largest?.amount !== "1") throw new Error("No token account holds this NFT");
+const tokenAccount = await fetchToken(rpc, largest.address);
+console.log(tokenAccount.data.owner);
+```
+
+<Note>
+
+**Käytä indeksoijaa omistaja- ja kokoelmakyselyihin**
+
+Kysymykset, kuten kuka omistaa NFT:n, mitä NFT:itä lompakolla on tai mitkä NFT:t
+kuuluvat kokoelmaan, kattavat monta tiliä. RPC-palveluntarjoajat vastaavat niihin
+[Digital Asset Standard API:n](https://www.metaplex.com/docs/dev-tools/das-api) kautta,
+joka kattaa myös Core- ja pakatut NFT:t.
+
+</Note>
+
+## Siirto ja hyväksyntä [#transfer]
+
+NFT:n siirtäminen on sama [tokenin
+siirto](/developers/docs/migrate-to-solana/ethereum/standards/erc20#transfer) kuin
+fungible-tokenilla, määränä 1 ja 0 desimaalia. Luo vastaanottajan
+associated token account samassa transaktiossa, jos sitä ei ole olemassa.
+
+```ts
+getTransferCheckedInstruction({
+  source, // the current holder's token account
+  mint,
+  destination, // the recipient's token account
+  authority: holder,
+  amount: 1n,
+  decimals: 0,
+});
+```
+
+<Warning>
+
+**Kaikki NFT:t eivät käytä tavallista tokenin siirtoa**
+
+[Ohjelmoitavat
+NFT:t](https://www.metaplex.com/docs/smart-contracts/token-metadata/pnfts) siirretään
+Token Metadata -ohjelman kautta, jotta rojaltisäännöt tulevat sovellettaviksi. Core- ja
+pakatuilla NFT:illä on omat siirtoinstruktionsa. Tarkista standardi,
+ennen kuin rakennat transaktion.
+
+</Warning>
+
+Ethereumin markkinapaikat pyytävät `setApprovalForAll`-oikeutta. Solanan markkinapaikat toimivat
+NFT kohtaisesti: haltija hyväksyy markkinapaikkaohjelman PDA:n
+[delegaatiksi](/developers/docs/tokens/basics/approve-delegate) kyseisen NFT:n token
+accountille tai siirtää NFT:n escrow-tilille, jota ohjelma hallitsee.
+
+## Kompromissit [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC721: Sopimus kokoelmaa kohden">
+
+- Jokainen kokoelma voi mukauttaa mintaus- ja siirtologiikkaa.
+- Token ID:t sijaitsevat yhdessä sopimuksessa, joten sopimuksen tapahtumat (events) ja valinnaiset
+  luettelointifunktiot kattavat koko kokoelman.
+- Jokainen kokoelma on oma käyttöönottonsa, joka vaatii oman tarkastuksensa.
+- Rojaltit riippuvat siitä, että jokainen markkinapaikka noudattaa ERC2981:tä.
+
+</Card>
+<Card title="Solanan NFT:t: Jaetut ohjelmat, yksi osoite per NFT">
+
+- Mintaus on transaktio auditoituja ohjelmia vastaan.
+- Jokainen NFT on oma tilojensa joukkonsa, joten kokoelmakyselyt vaativat indeksoijan.
+- Standardeja on useita, ja lompakoiden ja markkinapaikkojen täytyy tukea valitsemaasi
+  standardia.
+- Ohjelmoitavat NFT:t ja Core-lisäosat voivat rajoittaa siirrot ohjelmiin, jotka maksavat
+  rojalteja.
+
+</Card>
+</Columns>
+
+## Seuraavat askeleet [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 Solanassa" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Opi mint accountit, token accountit ja siirrot.
+
+</Card>
+<Card title="Metaplex-metadata" href="/developers/docs/tokens/metaplex" arrow>
+
+Luo ja päivitä tokenin metadata-tili.
+
+</Card>
+<Card title="Täydellinen opas" href="/developers/docs/migrate-to-solana/ethereum/complete-guide">
+
+Tutustu tileihin, ohjelmiin ja PDA:ihin.
+
+</Card>
+</Columns>

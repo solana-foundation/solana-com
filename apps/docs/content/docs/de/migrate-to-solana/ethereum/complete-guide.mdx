@@ -1,0 +1,971 @@
+---
+title: "Ein vollständiger Leitfaden zur Solana-Entwicklung für Ethereum-Entwickler"
+sidebarTitle: "Vollständiger Leitfaden"
+description: "Ordnen Sie Ethereum-Konten, -Contracts, -Transaktionen, -Fees und -Tools Solana zu, portieren Sie einen Solidity-Contract nach Anchor und vergleichen Sie den Konsens beider Netzwerke."
+type: guide
+---
+
+Solana-Programme speichern keinen State, eine Transaktion kann mehrere Programme aufrufen, und
+der Fee-Druck bleibt auf die Konten begrenzt, in die eine Transaktion schreibt. Dieser Leitfaden ordnet
+Ethereums Konten, Contracts, Transaktionen, Fees und Tools ihren Solana-
+Entsprechungen zu, portiert einen Solidity-Contract Schritt für Schritt und vergleicht, wie die beiden
+Netzwerke Konsens erreichen.
+
+## Auf einen Blick [#at-a-glance]
+
+Nutzen Sie diese Tabelle beim Lesen zum Nachschlagen. Jede Zeile verknüpft ein Ethereum-Konzept mit
+dem Abschnitt, der sein Solana-Pendant erklärt.
+
+| Konzept | Ethereum | Solana |
+| --- | --- | --- |
+| [Konsens](#consensus) | Gasper: Casper-FFG plus LMD-GHOST | Alpenglow: Votor-Abstimmung und Finalität |
+| [Finalität](#consensus) | Etwa 13 Minuten (zwei epochs) | Etwa 150 Millisekunden |
+| [State](#accounts) | Storage innerhalb jedes Contract-Kontos | Datenkonten, die Programmen gehören |
+| [Benutzerkonto](#accounts) | Extern verwaltetes Konto (EOA) | Konto im Besitz des System Program, kontrolliert von einem keypair |
+| [Smart Contract](#programs) | Contract-Konto mit Code und Storage | Programm: ein ausführbares Konto ohne eigenen State |
+| [Konto-Abstraktion](#accounts) | ERC4337 und EIP-7702 | Fee Payer, mehrere Signer und PDAs im Basisprotokoll |
+| [Validator-Software](#clients-and-nodes) | Ein Execution Client plus ein Consensus Client | Ein Validator-Client |
+
+## Das mentale Modell: Programme und Konten [#mental-model]
+
+Das Kontenmodell ist die größte Umstellung beim Wechsel von Ethereum. Ein Solidity-
+Contract hält seinen Code und seinen Storage an einer Adresse. Ein Solana-Programm ist
+zustandslos: Es speichert selbst nichts, und jede Anweisung übergibt die
+Konten, die sie liest und beschreibt.
+
+Solana nutzt dieses Design, um Transaktionen parallel auszuführen. Jede Transaktion
+deklariert ihre Konten vorab, sodass die Runtime Transaktionen, die nicht in dieselben
+Konten schreiben, gleichzeitig auf separaten Kernen ausführen kann.
+
+```mermaid
+flowchart TD
+    C["Counter contract<br/>One address holds everything."]
+    C -->|holds| C0["Code<br/>increment()"]
+    C -->|holds| C1["Storage<br/>count"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2afeb6ff4fa7">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm.svg" alt="On Ethereum, one contract address holds the code and the count." />
+</div>
+
+<p className="sol-caption">Auf Ethereum hält eine Contract-Adresse den Code und den Zählerstand.</p>
+
+```mermaid
+flowchart TD
+    P["Counter program<br/>increment instruction, no state"]
+    P -->|owns| P0["Counter account<br/>count: 3"]
+    P -->|owns| P1["Counter account<br/>count: 12"]
+    P -->|owns| P2["Counter account<br/>count: 40"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="4c02a197edd1">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+</div>
+
+<p className="sol-caption">Auf Solana bedient ein einziges Counter-Programm beliebig viele Counter-Konten.</p>
+
+Im Code deklariert der Solidity-Contract `count` als State-Variable. Das Anchor-
+Programm deklariert einen Kontotyp `Counter` und führt dieses Konto im
+`Increment`-Kontext auf. Der Aufrufer wählt, welches Counter-Konto übergeben wird.
+
+```solidity Solidity
+contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+### Ein Programm, viele Konten
+
+Zustandslose Programme sind wiederverwendbar. Auf Ethereum ist jeder neue ERC20-Token ein neues
+Contract-Deployment. Auf Solana ist ein neuer Token ein neues **mint account** unter dem
+bereits deployten Token Program. Das mint account hält den Supply, die
+Dezimalstellen und wer minten oder einfrieren darf.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once"]
+    P -->|owns| P0["Mint account<br/>Token A: supply, decimals, authorities"]
+    P -->|owns| P1["Mint account<br/>Token B: supply, decimals, authorities"]
+    P -->|owns| P2["Token accounts<br/>Each holder's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="3a0cc634824c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+</div>
+
+<p className="sol-caption">Das Erstellen eines Tokens sendet eine Transaktion an das Token Program. Sie schreiben kein Rust und deployen keinen Contract.</p>
+
+```bash Terminal
+spl-token create-token
+```
+
+## Konten [#accounts]
+
+Ethereum kennt zwei Arten von Konten, und ein Contract-Konto hält seinen eigenen
+Storage. Auf Solana ist jeder Teil des State ein Konto mit denselben fünf
+Feldern. Dieser Abschnitt vergleicht beide Modelle Feld für Feld.
+
+### Ethereum-Konten
+
+Beide Arten von Ethereum-Konten haben eine Adresse und können ETH halten. Sie unterscheiden sich darin,
+was sie kontrolliert:
+
+<Columns cols={2}>
+<Card title="Extern verwaltetes Konto: Von einem Private Key kontrolliert">
+
+- Signiert und startet Transaktionen.
+- Hält ein Guthaben und eine Nonce.
+- Hat keinen Code, es sei denn, es delegiert mit EIP-7702 an einen Contract.
+
+</Card>
+<Card title="Contract-Konto: Von seinem Code kontrolliert">
+
+- Läuft, wenn eine Transaktion oder ein anderer Contract es aufruft.
+- Hält Code und Storage.
+- Hat keinen Private Key und kann daher keine Transaktion starten.
+
+</Card>
+</Columns>
+
+| Feld | Beschreibung |
+| --- | --- |
+| `nonce` | Anzahl der Transaktionen, die das Konto gesendet hat. Bei einem Contract die Anzahl der Contracts, die er erstellt hat. |
+| `balance` | ETH, die das Konto hält, in wei. |
+| `codeHash` | Hash des EVM-Codes des Kontos. Ein EOA ohne Delegation hat den Hash von leerem Code. |
+| `storageRoot` | Root-Hash des Merkle-Patricia-Tries, der den Storage des Contracts enthält. |
+
+### Solana-Konten
+
+Auf Solana sind Wallets, Programme, Token-Guthaben und Anwendungs-State allesamt
+[Konten](/developers/docs/core/accounts). Ein Konto funktioniert wie eine Datei: Es hat
+eine Adresse, hält Bytes und trägt Metadaten, die der Runtime mitteilen, wer es
+ändern darf. Jedes Konto hat dieselben fünf Felder:
+
+| Feld | Beschreibung |
+| --- | --- |
+| `lamports` | Guthaben in lamports, der kleinsten Einheit von SOL. Das Äquivalent zu `balance`. |
+| `data` | Byte-Array, das das Konto speichert. Bei einem Programm ist das der ausführbare Code oder ein Verweis darauf. |
+| `owner` | Programm, dem das Konto gehört. Nur der Eigentümer kann `data` ändern oder lamports abziehen. |
+| `executable` | Ob das Konto ein Programm ist. |
+| `rent_epoch` | Legacy-Feld. Die rent-Erhebung ist deaktiviert, daher ändert sich das Feld nicht mehr. |
+
+Aus diesen Feldern ergeben sich drei Regeln:
+
+- **Programme besitzen Daten.** Ein Programm speichert State in Konten, die ihm gehören, und die
+  Runtime lehnt Schreibzugriffe von jedem anderen Programm ab. Ein Wallet ist ein Konto im Besitz
+  des System Program.
+- **Programme können Adressen kontrollieren.** Eine [Program Derived Address
+  (PDA)](/developers/docs/core/pda) wird aus einer Programm-ID und einer Reihe von
+  Seeds abgeleitet und hat keinen Private Key. Nur das Programm, das sie abgeleitet hat, kann
+  für sie signieren. PDAs ersetzen Solidity-Mappings: Leiten Sie pro Schlüssel eine Adresse ab
+  und speichern Sie den Wert in diesem Konto.
+- **Storage erfordert eine Kaution.** Jedes Konto hält ein Mindestguthaben an lamports im
+  Verhältnis zu seiner Datengröße, genannt [rent](/developers/docs/core/rent). Rent
+  ist eine erstattbare Kaution, keine wiederkehrende Fee: Sie zahlen sie beim Erstellen des
+  Kontos und erhalten sie zurück, wenn Sie das Konto schließen.
+
+### Feld für Feld
+
+Die meisten Ethereum-Kontofelder haben ein Solana-Pendant. Zwei lassen sich nicht eins zu
+eins abbilden: die Nonce und die Storage-Root.
+
+| Ethereum | Solana | Hinweise |
+| --- | --- | --- |
+| `balance` | `lamports` | Beide halten das Guthaben des nativen Tokens. |
+| `nonce` | Kein Pendant | Solana-Transaktionen laufen mit einem aktuellen Blockhash ab, nicht mit einer Konto-Nonce. |
+| `codeHash` | `executable` und `data` | Ein program account ist als ausführbar markiert und speichert den Code. |
+| `storageRoot` | `data` in separaten Konten | Der State liegt in Datenkonten, die dem Programm gehören. |
+| Kein Pendant | `owner` | Jedes Solana-Konto nennt das Programm, das es kontrolliert. |
+
+### Konto-Abstraktion
+
+Auf Ethereum kann nur ein EOA eine Transaktion starten und Gas bezahlen, sodass gesponserte
+Fees, Batching und benutzerdefinierte Signaturregeln zusätzliche Mechanik benötigen. ERC4337 hat
+diese Mechanik über einen separaten EntryPoint-Contract, Bundler und Paymaster ergänzt,
+und ging im März 2023 im Ethereum-Mainnet live. EIP-7702, Teil des Pectra-
+Upgrades im Mai 2025, erlaubt es einem EOA, an Contract-Code zu delegieren.
+
+Das Transaktionsformat von Solana deckt Fee-Sponsoring und Batching ohne einen
+separaten Standard ab. Benutzerdefinierte Signaturregeln erfordern weiterhin ein Wallet-Programm, das
+über eine PDA signiert:
+
+<Columns cols={3}>
+<Card title="Jedes Wallet kann die Fee zahlen" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Der Fee Payer ist einer der Signer der Transaktion und muss ein Konto im Besitz
+des System Program sein. Er muss nicht der Nutzer sein, sodass gesponserte
+Transaktionen keinen Paymaster-Contract benötigen.
+
+</Card>
+<Card title="Mehrere Anweisungen und Signer" href="/developers/docs/core/transactions" arrow>
+
+Eine Transaktion kann mehrere Anweisungen und mehrere Signaturen enthalten, sodass
+Batching und Multi-Party-Signing keinen Bundler benötigen.
+
+</Card>
+<Card title="Programme signieren für PDAs" href="/developers/docs/core/pda" arrow>
+
+Ein Programm signiert mit `invoke_signed` für seine PDAs, wodurch es Tokens halten und
+benutzerdefinierte Autorisierungsregeln durchsetzen kann.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Eine Grenze bleibt**
+
+Ein Programm kann keine Transaktion starten. Ein externer Signer reicht jede
+Transaktion ein und bezahlt sie: ein Nutzer, ein Relayer oder ein Backend-Dienst.
+
+</Note>
+
+## Programme [#programs]
+
+Ein [Programm](/developers/docs/core/programs) ist das Konto, das ausführbaren
+Code hält. Jede Anweisung nennt die Konten, die sie liest und beschreibt, und die Runtime
+übergibt diese Konten an das Programm:
+
+<Steps>
+<Step title="Anweisung trifft ein">
+
+Sie nennt eine Programm-ID, eine Liste von Konten und ein Byte-Array mit instruction data.
+
+</Step>
+<Step title="Runtime lädt Konten">
+
+Die Runtime prüft Signaturen und lädt jedes Konto, das die Anweisung auflistet.
+
+</Step>
+<Step title="Programm wird ausgeführt">
+
+Ein Entrypoint erhält die Programm-ID, die Konten und die instruction data.
+
+</Step>
+<Step title="Änderungen werden committet">
+
+Die Runtime behält die Kontoänderungen nur, wenn die Owner-Regeln eingehalten werden und jede
+Anweisung erfolgreich ist.
+
+</Step>
+</Steps>
+
+- Ein Programm ist ein Konto, bei dem `executable` auf true gesetzt ist. Ein Loader-Programm
+  besitzt es.
+- Programme werden zu sBPF kompiliert, dem Bytecode-Format von Solana. Die meisten sind in Rust
+  geschrieben, und jede Sprache mit einem LLVM-Backend, das sBPF als Ziel unterstützt, funktioniert.
+- Da der State in Konten liegt, bedient ein deploytes Programm beliebig viele
+  Nutzer und Assets, ohne erneut deployt zu werden.
+
+### Native Programme und die Solana Program Library
+
+Solana wird mit Programmen ausgeliefert, die die meisten Anwendungen aufrufen, statt sie neu zu schreiben.
+Native Programme stellen Kernfunktionen bereit: Das System Program erstellt Konten und
+überträgt SOL. Die Solana Program Library (SPL) deckt Tokens und verwandte
+Funktionen ab: Das Token Program mintet und überträgt Tokens, und das Associated
+Token Account Program erstellt das token account jedes Wallets an einer abgeleiteten Adresse.
+
+### Programme schreiben
+
+Die meisten Teams schreiben Programme in Rust mit [Anchor](https://www.anchor-lang.com/), einem
+Framework, das Code für Kontovalidierung und Serialisierung generiert.
+
+Ein ohne Framework geschriebenes Rust-Programm teilt sich üblicherweise in diese Dateien auf:
+
+| Datei | Zweck |
+| --- | --- |
+| `lib.rs` | Registriert die Module |
+| `entrypoint.rs` | Entrypoint des Programms |
+| `instruction.rs` | Programm-API und (De-)Serialisierung der instruction data |
+| `processor.rs` | Programmlogik |
+| `state.rs` | Kontotypen und (De-)Serialisierung des State |
+| `error.rs` | Programmspezifische Fehler |
+
+### Deployment und Upgrade
+
+Entwickeln und testen Sie gegen einen lokalen Validator oder Devnet und deployen Sie dann ins Mainnet.
+Clients erreichen jeden Cluster über dessen RPC-Endpunkt. Die öffentlichen Endpunkte werden
+gemeinsam genutzt und sind ratenbegrenzt, nutzen Sie daher in der Produktion einen RPC-Provider:
+
+| Cluster | RPC-Endpunkt |
+| --- | --- |
+| Mainnet | `https://api.mainnet.solana.com` |
+| Testnet | `https://api.testnet.solana.com` |
+| Devnet | `https://api.devnet.solana.com` |
+| Localhost | `http://localhost:8899` |
+
+```bash Terminal
+solana program deploy <PROGRAM_FILEPATH>
+```
+
+Das Deployment lädt das kompilierte Programm hoch und erstellt ein program account. Dessen
+Adresse ist die Programm-ID, auf die jede Anweisung verweist.
+
+Programme sind standardmäßig upgradefähig. Die Upgrade-Authority des Programms kann
+den Code ersetzen, während die Programm-ID gleich bleibt, sodass Sie keinen Proxy-Contract benötigen. Um
+ein Programm unveränderlich zu machen, entfernen Sie die Upgrade-Authority:
+
+```bash Terminal
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+## Transaktionen und Anweisungen [#transactions]
+
+Eine [Anweisung](/developers/docs/core/instructions) ist ein Aufruf an ein Programm,
+das Äquivalent zu einem Funktionsaufruf auf einem Ethereum-Contract. Eine
+[Transaktion](/developers/docs/core/transactions) bündelt eine oder mehrere
+Anweisungen mit den Signaturen, die sie autorisieren.
+
+```mermaid
+flowchart LR
+    SIG["Signatures<br/>One per required signer. The first signer pays the fee."]
+    MSG["Message<br/>Everything the signers sign."]
+    MSG --> M0["Account addresses<br/>Every account the instructions read or write."]
+    MSG --> M1["Recent blockhash<br/>Expires the transaction after 150 blocks, about 30 seconds."]
+    MSG --> I0["Instruction 1: transfer tokens<br/>Program: Token Program<br/>Accounts: Source, destination, owner<br/>Data: Amount"]
+    MSG --> I1["Instruction 2: call your program<br/>Program: Your program ID<br/>Accounts: Accounts your program needs<br/>Data: Arguments"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9e5d95b775fd">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+</div>
+
+<p className="sol-caption">Eine Transaktion führt ihre Anweisungen der Reihe nach aus. Schlägt eine fehl, schlägt die gesamte Transaktion fehl.</p>
+
+<Columns cols={2}>
+<Card title="Ethereum-Transaktion">
+
+- Ruft einen Contract auf. Batching erfordert einen Multicall-Contract.
+- Hat einen Absender. Jeder Contract sieht seinen unmittelbaren Aufrufer als `msg.sender`.
+- Wird durch die Konto-Nonce des Absenders geordnet.
+- Muss den State-Zugriff nicht vorab deklarieren.
+
+</Card>
+<Card title="Solana-Transaktion">
+
+- Enthält mehrere Anweisungen, jede an ein beliebiges Programm, und führt sie
+  atomar aus.
+- Kann mehrere Signer haben, und der Fee Payer muss nicht der Nutzer sein.
+- Verwendet einen aktuellen Blockhash und läuft nach 150 Blöcken ab, etwa 30 Sekunden.
+- Listet jedes Konto, das sie liest oder beschreibt, vor der Ausführung auf.
+
+</Card>
+</Columns>
+
+### Vom Wallet zur Finalität
+
+Solana hat keinen öffentlichen Mempool. Ein RPC-Node leitet eine Transaktion direkt an den
+aktuellen Leader und die nächsten Leader im Zeitplan weiter. Wird die Transaktion nicht
+vor Ablauf ihres Blockhash aufgenommen, signiert der Client eine neue mit einem frischen
+Blockhash.
+
+<Steps>
+<Step title="Erstellen und signieren">
+
+Ihre App erstellt die Transaktion, und das Wallet signiert sie.
+
+</Step>
+<Step title="Über RPC senden">
+
+Der RPC-Node leitet sie an den aktuellen und die kommenden Leader weiter.
+
+</Step>
+<Step title="Ausführen">
+
+Der Leader führt die Anweisungen aus und fügt die Transaktion einem Block hinzu.
+
+</Step>
+<Step title="Finalisieren">
+
+Validatoren stimmen ab, und der Block ist etwa 150 Millisekunden nach seiner
+Erzeugung final.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Commitment-Level wählen**
+
+RPC-Lesezugriffe und Bestätigungen akzeptieren ein
+[`commitment`](/developers/docs/core/transactions/confirmation)-Level, das das Zählen von
+Blockbestätigungen auf Ethereum ersetzt. `processed` ist der neueste Block des Nodes
+und kann noch übersprungen werden. `finalized` ist ein Block mit einem
+Finalisierungszertifikat. `confirmed` liefert denselben Block wie `finalized` und
+bleibt aus Kompatibilitätsgründen erhalten. Verwenden Sie `finalized`, bevor Sie Waren versenden, Gelder freigeben
+oder Abrechnungsdatensätze schreiben.
+
+</Note>
+
+### Andere Programme aufrufen
+
+Eine [Cross-Program Invocation (CPI)](/developers/docs/core/cpi) liegt vor, wenn ein Programm
+eine Anweisung auf einem anderen aufruft, so wie ein Solidity-Contract einen anderen
+Contract aufruft. Drei Regeln unterscheiden sich von der EVM:
+
+- Die Transaktion muss vor Beginn der Ausführung jedes Konto auflisten, das die gesamte
+  Aufrufkette berührt.
+- Der Callee erhält nur die Signer- und Schreibrechte, die der Aufrufer hält,
+  und verbraucht dasselbe Compute-Budget.
+- Verwenden Sie `invoke`, wenn die ursprünglichen Signer den Aufruf abdecken. Verwenden Sie `invoke_signed`,
+  wenn Ihr Programm für eine seiner PDAs signiert.
+
+## Fee und lokale Fee-Märkte [#fees]
+
+Eine Solana-Transaktion zahlt bis zu drei Arten von Kosten. Beträge sind in lamports angegeben: 1
+SOL entspricht 1.000.000.000 lamports. Compute Units übernehmen die Rolle von Gas.
+
+<Columns cols={3}>
+<Card title="Basis-Fee">
+
+**5.000 lamports.** Wird pro Signatur berechnet. Die Hälfte wird verbrannt, die Hälfte geht an den
+Validator.
+
+</Card>
+<Card title="priority fee">
+
+**Optional.** Compute-Unit-Limit multipliziert mit dem von Ihnen festgelegten Compute-Unit-Preis,
+in Mikro-lamports pro Compute Unit. Alles geht an den Validator, der
+den Block produziert.
+
+</Card>
+<Card title="Rent">
+
+**Erstattbare Kaution.** Bemessen nach den Bytes, die ein Konto speichert. Sie erhalten sie zurück,
+wenn Sie das Konto schließen.
+
+</Card>
+</Columns>
+
+### Lokale Fee-Märkte
+
+Da jede Transaktion die Konten deklariert, in die sie schreibt, bepreist Solana
+Konkurrenz pro Konto. Ein beliebter NFT-Mint erhöht die priority fees für Transaktionen,
+die in die Konten des Mints schreiben. Ein USDC-Transfer, der andere Konten im
+selben Block berührt, zahlt weiterhin die übliche Fee. Auf Ethereum kann ein einzelner stark ausgelasteter Contract
+die Basis-Fee für jede Transaktion im Block erhöhen.
+
+Siehe [Fee](/developers/docs/core/fees), um zu erfahren, wie Sie ein Compute-Unit-Limit und
+einen -Preis festlegen.
+
+## Limits, die beim Design zu beachten sind [#limits]
+
+Solana begrenzt, was eine Transaktion und ein Block leisten können. Prüfen Sie ein migriertes Design
+anhand dieser Zahlen, bevor Sie Code schreiben. Die Block-Limits sind per Feature-Gate gesteuert,
+bestätigen Sie daher die aktuellen Werte in der [Compute-
+Budget](/developers/docs/core/fees/compute-budget)-Referenz.
+
+<Columns cols={3}>
+<Card title="Transaktionsgröße">
+
+**1.232 Bytes.** 4.096 Bytes mit dem v1-Transaktionsformat.
+
+</Card>
+<Card title="Compute pro Transaktion">
+
+**1,4 Mio. Compute Units.** Standard sind 200.000 pro Anweisung, bis Sie
+mehr anfordern.
+
+</Card>
+<Card title="Compute pro Block">
+
+**50 Mio. Compute Units.** Wird von allen Transaktionen im Block gemeinsam genutzt. Dieses Limit
+skaliert mit der slot-Zeit.
+
+</Card>
+<Card title="Compute pro Konto">
+
+**20 Mio. Compute Units.** Pro Block, für Transaktionen, die in dasselbe Konto schreiben.
+Dieses Limit skaliert mit der slot-Zeit.
+
+</Card>
+<Card title="Stack-Tiefe der Anweisungen">
+
+**5.** Die Top-Level-Anweisung plus vier verschachtelte CPIs. SIMD-0268 erhöht das
+Limit auf 9, sobald es aktiviert wird.
+
+</Card>
+<Card title="Blockhash-Lebensdauer">
+
+**150 Blöcke.** Etwa 30 Sekunden. Danach kann die Transaktion nicht mehr
+aufgenommen werden.
+
+</Card>
+</Columns>
+
+### Reentrancy
+
+Die Runtime blockiert den üblichen Reentrancy-Pfad `A -> B -> A` mit einem
+`ReentrancyNotAllowed`-Fehler, sodass Sie dafür keinen `nonReentrant`-Guard benötigen.
+Ein Programm kann sich weiterhin direkt selbst aufrufen, innerhalb der Grenzen für Stack-Tiefe und Compute.
+Das Risiko verlagert sich: Aufrufer wählen die Konten und instruction
+data, die sie an Ihr Programm übergeben, validieren Sie also jedes Konto und jedes CPI-Ziel.
+Die vollständige Liste der [Programm-
+beschränkungen](/developers/docs/programs/limitations) finden Sie hier.
+
+## Sprachen und Tooling [#tooling]
+
+Die meisten EVM-Tools haben ein direktes Solana-Pendant.
+
+| EVM-Tool | Solana-Äquivalent | Verwendung |
+| --- | --- | --- |
+| Hardhat node, Anvil | [Solana Test Validator](https://docs.anza.xyz/cli/examples/test-validator), [Surfpool](https://github.com/txtx/surfpool) | Ein lokales Netzwerk. Surfpool kann den Mainnet-State forken. |
+| Foundry-Tests | [LiteSVM](https://github.com/LiteSVM/litesvm), [Mollusk](https://github.com/anza-xyz/mollusk) | Schnelle In-Process-Programmtests. |
+| Ethers, viem | [@solana/kit](https://github.com/anza-xyz/kit) | Transaktionen aus JavaScript erstellen, signieren und senden. |
+| Remix | [Solana Playground](https://playground.solana.com) | Programme im Browser schreiben und deployen. |
+| ABI | Anchor IDL | Eine JSON-Beschreibung der Anweisungen und Konten eines Programms, die zur Generierung von Clients dient. |
+| Etherscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/), [Orb](https://orbmarkets.io/) | Transaktionen, Konten und Programme untersuchen. |
+| scaffold-eth | [create-solana-dapp](https://github.com/solana-foundation/create-solana-dapp) | Scaffolding einer Full-Stack-App. |
+
+### Programmiersprachen
+
+Die meisten Solana-Programme sind in Rust geschrieben, üblicherweise mit dem [Anchor-
+Framework](https://www.anchor-lang.com/), das Kontovalidierung und
+Serialisierung übernimmt.
+
+Auf der Client-Seite gibt es SDKs für die meisten Sprachen:
+
+| Sprache | SDK |
+| --- | --- |
+| JavaScript und TypeScript | [@solana/kit](https://github.com/anza-xyz/kit) (Legacy: [@solana/web3.js](https://github.com/solana-foundation/solana-web3.js)) |
+| Rust | [solana_sdk](https://docs.rs/solana-sdk/latest/solana_sdk/) |
+| Python | [solana-py](https://github.com/michaelhly/solana-py) |
+| Go | [solana-go](https://github.com/solana-foundation/solana-go) |
+| Java | [solanaj](https://github.com/skynetcap/solanaj) |
+| C# | [Solnet](https://github.com/bmresearch/Solnet) |
+| C++ | [solcpp](https://github.com/mschneider/solcpp) |
+
+### Programmquellcode lesen
+
+Auf Ethereum liest du den Quellcode eines Contracts auf Etherscan, nachdem der Deployer ihn verifiziert hat. Das Solana-Pendant sind [verifizierte
+Builds](/developers/docs/programs/verified-builds). Der Autor baut das
+Programm deterministisch und hinterlegt Repository und Commit onchain.
+Der [Verifizierungsdienst von OtterSec](https://github.com/otter-sec/solana-verified-programs-api) reproduziert
+den Build aus diesem Repository, und Explorer zeigen das Ergebnis auf der Seite
+des Programms an. Ein Programm ohne verifizierten Build zeigt nur Bytecode. Behandle es wie einen
+nicht verifizierten Contract.
+
+## Solidity-Muster auf Solana [#patterns]
+
+Die meisten Solidity-Idiome haben ein Solana-Äquivalent, auch wenn sich nur wenige
+Zeile für Zeile übertragen lassen. Nutze diese Übersicht, wenn du einen Contract liest, den du portieren möchtest.
+
+| Solidity | Solana | Wie es abgebildet wird |
+| --- | --- | --- |
+| `mapping` | Program Derived Addresses | Leite aus seeds pro Schlüssel eine Konten-Adresse ab und speichere den Wert unter dieser Adresse. |
+| `msg.sender` | `Signer`-Konten | Eine Transaktion kann mehrere Signer haben, und der Fee Payer kann jemand anderes sein. Liste jeden erforderlichen Signer unter den Konten auf und prüfe ihn. |
+| `constructor` | Eine Initialisierungs-Anweisung | Erstelle und befülle die Konten des Programms in einer eigenen Anweisung und verhindere, dass diese zweimal ausgeführt wird. |
+| `onlyOwner` | Signer- und Adressprüfungen | Speichere die Adresse der Authority in den Konten oder in einer Konstante und verlange, dass diese Adresse signiert. |
+| `view`-Funktionen | Lesen von Konten auf Client-Seite | Konten-Daten sind öffentlich. Rufe sie per RPC ab und dekodiere sie, ohne das Programm aufzurufen. |
+| Proxy-Upgrades | Upgrade-Authority | Programme sind standardmäßig upgradefähig. Führe ein erneutes Deployment unter derselben Programm-ID durch oder entferne die Authority, um das Programm unveränderlich zu machen. |
+| `nonReentrant` | Konten- und CPI-Validierung | Die Runtime blockiert indirekte Reentrancy. Prüfe die Owner der Konten, die PDA-seeds und die Programm-IDs, die du aufrufst. |
+| Ein ERC20-Contract | Ein mint account | Erstelle einen mint account über das Token Program, anstatt Token-Code zu deployen. |
+
+### Mappings werden zu PDAs
+
+Eine [Program Derived Address (PDA)](/developers/docs/core/pda) bietet dir das
+Schlüssel-Wert-Lookup, das `mapping` liefert. Die seeds bilden den Schlüssel, und die
+Konten an den abgeleiteten Adressen enthalten die Werte. In diesem Beispiel leiten der String
+`balance` und der Public Key des Signers pro Nutzer eine eigene Adresse für das Guthaben ab:
+
+```solidity Solidity
+mapping(address => uint256) public balances;
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+## Einen Solidity-Contract portieren [#port-a-contract]
+
+Diese Schritt-für-Schritt-Anleitung portiert einen kleinen Voting-Contract. Die Solidity-Version speichert pro Kandidat
+die Stimmenzahl in einem Mapping, legt die Kandidatenliste in ihrem
+Constructor fest und stellt eine Funktion zum Abstimmen bereit:
+
+```solidity
+contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}
+```
+
+<Steps>
+<Step title="Funktionen auf Anweisungen abbilden">
+
+Der Constructor wird zu `init_candidate`, und `voteForCandidate` wird zu
+`vote_for_candidate`. Jede Anweisung erhält einen Context, der ihre Konten auflistet.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Konten für die Stimmen definieren">
+
+Ersetze das Mapping `votesReceived` durch den Konten-Typ `Candidate`. `InitSpace`
+berechnet, wie viele Bytes die Konten benötigen.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}
+```
+
+</Step>
+<Step title="Konten pro Kandidat ableiten">
+
+Verwende den Kandidatennamen als PDA-seed. `init` erstellt die Konten, `payer`
+finanziert den rent-Deposit, und `space` fügt 8 Bytes für den Discriminator hinzu, das Tag,
+das Anchor an den Anfang der Konten schreibt, um deren Typ zu kennzeichnen. Ein seed fasst
+höchstens 32 Bytes, hashe daher längere Namen. Der Context `VoteCandidate`, hier nicht gezeigt,
+verwendet dieselben seeds mit `mut` anstelle von `init`.
+
+```rust
+#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Einschränken, wer Kandidaten hinzufügen darf">
+
+Ein Solidity-Constructor läuft einmalig für den Deployer. Eine Solana-Anweisung kann jeder
+aufrufen, daher prüft `init_candidate`, ob der Signer der Owner ist. Diese Prüfung
+ersetzt sowohl den Constructor als auch `onlyOwner`. `OnlyOwnerError` ist ein benutzerdefiniertes
+Error-Enum, hier nicht gezeigt.
+
+```rust
+const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}
+```
+
+</Step>
+<Step title="Deployen und abstimmen">
+
+Erstelle mit `anchor init` ein Projekt, füge den Programmcode hinzu und setze die Konstante `OWNER`
+auf die Adresse der Wallet, die deine Tests ausführt. Führe `anchor build` aus,
+dann `anchor test`, um auf einem lokalen Validator zu deployen und `init_candidate` sowie
+`vote_for_candidate` aus einem Test aufzurufen. Die Anleitung [Dein erstes
+Programm erstellen](/developers/docs/programs/build-first-program) führt durch
+diesen Workflow.
+
+</Step>
+<Step title="Ergebnisse auslesen">
+
+Rufe die `Candidate`-Konten vom Client ab. In einem Anchor-Test gibt
+`program.account.candidate.all()` jeden Kandidaten mit seiner Stimmenzahl zurück.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Was passiert mit den View-Funktionen?**
+
+`validCandidate` wird nicht mehr benötigt: `vote_for_candidate` schlägt fehl, wenn die
+Konten des Kandidaten nicht existieren. Der Getter `votesReceived` wandert zum
+Client, der die `Candidate`-Konten direkt ausliest.
+
+</Note>
+
+## Sicherheits-Checkliste [#security]
+
+Reentrancy ist ein Standardpunkt in einem EVM-Security-Review. Auf Solana sind die wichtigsten
+Punkte die Validierung von Konten und CPIs, da Aufrufer die Konten und
+instruction data kontrollieren, die sie übergeben. Prüfe jeden Punkt, bevor du ein migriertes
+Programm deployst.
+
+- Validiere bei allen Konten Owner, Adresse oder PDA-seeds, Discriminator und Datenlänge sowie ihre Beziehung zu den anderen Konten in der Anweisung.
+- Verlange jede Authority als expliziten Signer oder als validierte PDA. Es gibt kein
+  implizites `msg.sender`.
+- Lehne doppelte veränderbare Konten ab, wenn die Anweisung getrennte
+  Guthaben, Vaults oder Config-Konten erwartet.
+- Fixiere CPI-Ziele auf die erwarteten Programm-IDs, damit ein Aufrufer weder ein
+  Programm noch Konten austauschen kann.
+- Verhindere, dass die Initialisierung zweimal läuft, besonders bei Helfern wie
+  `init_if_needed`.
+- Schließe Konten, indem du ihre lamports abziehst und den Zustand als geschlossen markierst, damit
+  sie nicht in derselben Transaktion wiederbelebt werden können.
+- Nutze Checked Math und prüfe, ob Token-Decimals, Mint-Adressen und das
+  Token Program zu deinen Solidity-Annahmen passen.
+- Teste Konten-Austausch, Signer-Spoofing, beliebige CPI-Programm-IDs,
+  doppelte beschreibbare Konten, Reinitialisierung, das Schließen von Konten und veraltete
+  Lesezugriffe nach einem CPI.
+
+## Konsens und Finalität [#consensus]
+
+Ethereum und Solana nutzen beide Proof of Stake (PoS): Validatoren staken Token, um sich das Recht
+zu verdienen, Blöcke zu produzieren und darüber abzustimmen. Die beiden Chains unterscheiden sich darin, wie
+Validatoren zu einer Einigung kommen und wie lange ein Block braucht, bis er final ist.
+
+<Columns cols={2}>
+<Card title="Ethereum-Finalität">
+
+**~13 Minuten.** Zwei epochs an Attestations unter Gasper.
+
+</Card>
+<Card title="Solana-Finalität">
+
+**~150 Millisekunden.** Eine oder zwei Runden von Votor-Votes unter Alpenglow.
+
+</Card>
+</Columns>
+
+### Ethereum: Gasper
+
+Ethereum startete mit Proof of Work und wechselte mit dem Merge im
+September 2022 zu Proof of Stake. Der Konsensalgorithmus Gasper kombiniert zwei Teile:
+
+- **LMD-GHOST** ist die Fork-Choice-Regel. Konkurrieren mehrere Blöcke, veröffentlichen Validatoren
+  Attestations, und die Chain folgt dem Zweig mit dem meisten Stake
+  dahinter, wobei die jeweils letzte Attestation jedes Validators zählt.
+- **Casper-FFG** ist das Finality Gadget. Es markiert Checkpoint-Blöcke als justified
+  und anschließend als finalized, sobald zwei Drittel des Stakes über zwei epochs hinweg attestiert haben.
+
+### Solana: Alpenglow
+
+Alpenglow ist das Konsensprotokoll von Solana. Seine Voting-Komponente **Votor**
+finalisiert einen Block in einer oder zwei Abstimmungsrunden:
+
+<Steps>
+<Step title="Der Leader produziert einen Block">
+
+Der für den slot eingeteilte Validator baut einen Block und verbreitet ihn über
+Turbine.
+
+</Step>
+<Step title="Validatoren stimmen ab">
+
+Validatoren senden Votes direkt aneinander. Votes sind keine Transaktionen innerhalb von
+Blöcken.
+
+</Step>
+<Step title="Votes bilden ein Zertifikat">
+
+Votes werden zu einem stakegewichteten Zertifikat aggregiert: 80 % des Stakes in einer Runde oder
+60 % des Stakes in jeder von zwei Runden.
+
+</Step>
+<Step title="Der Block ist final">
+
+Ein Block mit Finalisierungszertifikat ist final. Ihn rückgängig zu machen, würde mehr
+als 20 % des Stakes erfordern, der gegen das Protokoll handelt.
+
+</Step>
+</Steps>
+
+Alpenglow hat Tower BFT im Oktober 2026 im Mainnet abgelöst. Tower BFT war eine Variante
+von Practical Byzantine Fault Tolerance (PBFT), die Proof of History (PoH)
+als gemeinsame Uhr nutzte und Votes als Onchain-Transaktionen aufzeichnete. Votor ersetzte
+diese Voting-Schicht, und Proof of History ist kein Bestandteil mehr davon, wie Validatoren
+zu einer Einigung kommen.
+
+Alpenglow hat eine zweite Komponente, **Rotor**, die geplant und noch nicht live ist.
+Solana verbreitet Blöcke weiterhin mit Turbine, seinem baumbasierten Broadcast-Protokoll.
+Rotor wird es durch eine einzelne Relay-Schicht ersetzen, die die Netzwerk-Hops
+zwischen dem Leader und den anderen Validatoren reduziert.
+
+<Note>
+
+**Was sich für deine App ändert**
+
+Signieren, Senden und Lesen von Transaktionen funktionieren wie bisher, und die Finalität
+tritt früher ein. Siehe [Commitment Levels](#transactions), um zu erfahren, auf welches Level
+du warten solltest.
+
+</Note>
+
+| Rolle | Ethereum | Solana |
+| --- | --- | --- |
+| Sybil-Resistenz | Proof of Stake (vor 2022 Proof of Work) | Proof of Stake |
+| Finalität | Casper-FFG-Checkpoints | Votor-Zertifikate |
+| Voting und Fork Choice | LMD-GHOST-Attestations | Votor-Votes (vor Alpenglow Tower BFT mit PoH) |
+| Block-Propagierung | Gossip | Turbine (Rotor geplant) |
+
+## Clients und Nodes [#clients-and-nodes]
+
+Beide Netzwerke haben mehr als einen Validator-Client, was den Schaden begrenzt, den ein Bug
+in einer Implementierung anrichten kann. Sie unterscheiden sich darin, wie die Software aufgeteilt ist.
+
+<Columns cols={2}>
+<Card title="Ethereum: Zwei Clients pro Validator">
+
+- Ein Execution Client empfängt Transaktionen, führt sie in der EVM aus und hält den
+  State.
+- Ein Consensus Client führt Proof of Stake aus und einigt sich auf die Blöcke, die der Execution
+  Client validiert hat.
+
+</Card>
+<Card title="Solana: Ein Client pro Validator">
+
+- Ein einzelner Validator-Client führt Transaktionen aus, produziert Blöcke und stimmt ab.
+
+</Card>
+</Columns>
+
+### Validator-Clients
+
+Der Anteil der Ethereum-Validatoren, die den jeweiligen Client betreiben, wird auf
+[clientdiversity.org](https://clientdiversity.org/#distribution) erfasst.
+
+| Netzwerk und Rolle | Clients |
+| --- | --- |
+| Ethereum Execution | Geth (Go), Nethermind (C#), Besu (Java), Erigon (Go), Reth (Rust) |
+| Ethereum Consensus | Lighthouse (Rust), Prysm (Go), Teku (Java), Nimbus (Nim), Lodestar (TypeScript) |
+| Solana-Validator | Agave (Rust), Jito-Solana (Rust, ein Fork von Agave), Firedancer (C), Sig (Zig) |
+
+### Node-Typen
+
+Ethereum klassifiziert Nodes danach, wie viel Historie sie speichern: Full, Archive und
+Light. Solana klassifiziert sie danach, ob sie abstimmen. Wegen des hohen Transaktionsvolumens ist es
+unpraktisch, dass jeder Node das vollständige Ledger vorhält, daher wird die Historie aus
+externen Archiven bereitgestellt.
+
+| Rolle | Ethereum | Solana |
+| --- | --- | --- |
+| Stimmt im Konsens ab | Validator, der einen Full Node betreibt | Abstimmender Validator |
+| Bedient Lesezugriffe von Apps und sendet Transaktionen | Full oder Archive Node hinter einem RPC-Endpunkt | RPC-Node: verifiziert jeden Block und stimmt nicht ab |
+| Hält die vollständige Historie vor | Archive Node | Externe Archive wie Bigtable-basierte Warehouses oder Old Faithful |
+| Verifiziert nur Block-Header | Light Node | Kein weit verbreitetes Äquivalent |
+
+Anwendungen auf beiden Chains lesen und schreiben in der Regel über einen RPC-Provider. Einige
+Provider bedienen sowohl Ethereum als auch Solana. Siehe die [Liste der Solana-RPC-
+Provider](https://solana.com/rpc).
+
+## Nächste Schritte [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC-Standards" href="/developers/docs/migrate-to-solana/ethereum/standards">
+
+Finde das Solana-Äquivalent zu dem Standard, den du portierst.
+
+</Card>
+<Card title="ERC20 auf Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Erstelle und übertrage Token mit dem Token Program.
+
+</Card>
+<Card title="Quickstart" href="/developers/docs/quickstart" arrow>
+
+Sende deine ersten Transaktionen auf Solana.
+
+</Card>
+</Columns>

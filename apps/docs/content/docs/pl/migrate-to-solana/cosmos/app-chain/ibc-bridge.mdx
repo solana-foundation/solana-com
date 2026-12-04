@@ -1,0 +1,294 @@
+---
+title: "Most IBC dla działającego app chain"
+sidebarTitle: "Most IBC"
+description: "Utrzymaj działanie łańcucha Cosmos SDK i połącz jego token z Solaną za pomocą programu light client Tendermint, modułu escrow i mintów weryfikowanych dowodami. Obejmuje architekturę, operatorów, uprawnienia, limity oraz projekt referencyjny Akash."
+type: guide
+---
+
+Skorzystaj z tego przewodnika, gdy łańcuch Cosmos nadal działa, a chcesz mieć jego token na
+Solanie. Opisuje [programy](/developers/docs/core/programs), moduł Cosmos,
+operatorów i uprawnienia potrzebne w moście opartym na light client, na podstawie
+opublikowanego projektu Akash jako wzorca.
+
+**Zachowaj łańcuch. Udowodnij każdy mint.** Tokeny są blokowane w Cosmos i mintowane
+na Solanie wyłącznie na podstawie dowodu, który programy Solany weryfikują samodzielnie,
+za pomocą light client Twojego łańcucha.
+
+<Columns cols={3}>
+<Card title="Weryfikowane, nie poświadczane">
+
+Program light client sprawdza podpisy walidatorów na nagłówkach Cosmos, a
+program tokenowy sprawdza dowód stanu każdego depozytu.
+
+</Card>
+<Card title="Podaż pozostaje w Cosmos">
+
+Każdy token na Solanie jest zabezpieczony przez escrow w Cosmos. Monitoruj tę niezmienniczą
+zależność nieprzerwanie.
+
+</Card>
+<Card title="Operacja ciągła">
+
+Relayerzy, reporterzy, strażnicy pauzy i posiadacze uprawnień do aktualizacji potrzebują
+właścicieli przez cały czas działania mostu.
+
+</Card>
+</Columns>
+
+## Kiedy zbudować most zamiast zatrzymywać łańcuch [#when-to-use]
+
+Zbuduj most, gdy łańcuch Cosmos nadal działa, a chcesz mieć jego token na Solanie: dla
+płynności, portfeli i aplikacji na Solanie, podczas gdy walidatorzy, zarządzanie i
+reszta produktu pozostają tam, gdzie są.
+
+W tym projekcie kanoniczna podaż pozostaje w Cosmos. Każdy token na Solanie jest
+zabezpieczony tokenem zablokowanym w escrow w Cosmos, a strona Solany wykonuje mint dopiero
+po zweryfikowaniu tej blokady onchain za pomocą light client łańcucha Cosmos.
+Nie ma multisiga ani oracle poświadczającego depozyty.
+
+Jeśli planujesz wycofanie łańcucha, użyj zamiast tego [zatrzymania łańcucha i
+claim](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim)
+albo najpierw zbuduj most, a ostateczny claim przeprowadź później.
+[Przegląd](/developers/docs/migrate-to-solana/cosmos/app-chain) porównuje
+te ścieżki.
+
+Ten przewodnik opiera się na projekcie
+[Akash](https://github.com/akash-network/node/tree/main/contracts/solana)
+opublikowanym dla mostu AKT, który jest najpełniejszym przykładem open source. W chwili
+pisania przewodnika nie działał on na mainnecie.
+
+## Architektura [#architecture]
+
+Całą pracę wykonują trzy programy Solany i jeden moduł Cosmos, połączone przez relayerów
+offchain, których może uruchomić każdy. Transfer przechodzi przez sześć kroków:
+
+| Krok | Gdzie | Co się dzieje |
+| --- | --- | --- |
+| 1 | Cosmos | Posiadacz wysyła komunikat depozytu ze wskazaniem odbiorcy na Solanie i kwoty. |
+| 2 | Cosmos | Moduł escrow blokuje tokeny i zapisuje rekord transferu w stanie łańcucha. |
+| 3 | Relayer do Solany | Relayer przesyła nowsze nagłówki Cosmos. Program light client weryfikuje podpisy walidatorów i zapisuje korzeń konsensusu. |
+| 4 | Relayer do Solany | Relayer przesyła dowód przynależności rekordu transferu do konta bufora dowodu. |
+| 5 | Relayer do Solany | Relayer wywołuje mint. Program tokenowy sprawdza dowód względem zapisanego korzenia. Jeśli odbiorca jest nieprawidłowy, zapisuje trwałe unieważnienie (void); w przeciwnym razie sprawdza limity mintu i mintuje tokeny SPL. |
+| 6 | Reporterzy do Cosmos | Reporterzy odczytują sfinalizowany wynik na Solanie i zgłaszają go z powrotem. Moduł escrow rozlicza transfer albo zwraca środki. |
+
+- **Moduł escrow w Cosmos** blokuje depozyty i przechowuje w stanie łańcucha rekord każdego
+  transferu, identyfikowanego unikalnym ID.
+- **Program light client na Solanie** śledzi łańcuch Cosmos. Przyjmuje nowy nagłówek
+  tylko wtedy, gdy podpisało go wystarczająco wielu członków zbioru walidatorów, któremu już ufa,
+  a następnie zapisuje korzeń stanu tego bloku.
+- **Program tokenowy na Solanie** jest właścicielem mintu. Wykonuje mint tylko po otrzymaniu
+  dowodu stanu, że rekord transferu istnieje pod korzeniem zweryfikowanym przez light client.
+- **Access manager** kontroluje, kto może przesyłać aktualizacje nagłówków do
+  light client.
+
+Relayerzy przenoszą nagłówki i dowody, ale nie mogą sfałszować żadnego z nich, więc
+złośliwy relayer może opóźniać transfery, ale nie może tworzyć tokenów.
+
+## Programy Solany [#solana-programs]
+
+### Light client
+
+Nie musisz pisać light client samodzielnie. Projekt IBC contracts publikuje
+programy Solany, w tym light client Tendermint ICS-07 oraz access manager, w repozytorium
+[ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana).
+Akash wdraża fork tych programów przypięty do konkretnego commita.
+
+Dowody stanu są większe, niż pozwala jedna transakcja Solany, więc relayer
+przesyła je we fragmentach do konta bufora dowodu przed wywołaniem mint. Koszt weryfikacji
+nagłówka rośnie wraz z rozmiarem zbioru walidatorów, dlatego zmierz go
+na rzeczywistej liczbie walidatorów Twojego łańcucha, zanim ustalisz opłaty relayerów.
+
+### Program tokenowy
+
+Program tokenowy przechowuje mint authority jako PDA, więc żaden klucz nie może mintować poza
+kontrolami programu. Jego instrukcja mint wygląda tak:
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **Jedno konto statusu na transfer** zapobiega replayom. Mint i void tworzą to
+  samo konto, więc gdy uda się jedno z nich, drugie nie może się wykonać.
+- **Nieprawidłowi odbiorcy skutkują unieważnieniem (void)**, a nie błędem. Trwały void to
+  możliwy do udowodnienia wynik, którego strona Cosmos może użyć do zwrotu depozytu.
+- **Limity mintu** na transfer i na dobę ograniczają szkody wynikające z błędu lub
+  przejętego weryfikatora.
+- **Tylko wywołania najwyższego poziomu.** Akash przyjmuje wywołania mint wyłącznie jako instrukcje
+  najwyższego poziomu, poprzedzone jedynie instrukcjami compute budget, co
+  ogranicza możliwości kompozycji dostępne dla atakującego.
+- **Brak freeze authority.** Akash tworzy mint z klasycznym Token Program,
+  sześcioma miejscami dziesiętnymi, zerową podażą początkową i metadanymi Metaplex.
+
+## Moduł escrow w Cosmos [#cosmos-module]
+
+Strona Cosmos potrzebuje modułu, który robi więcej niż blokowanie tokenów. W module
+`x/sink` Akash każdy transfer przechodzi przez jawne stany:
+
+| Stan | Znaczenie |
+| --- | --- |
+| Pending | Zablokowany w Cosmos, jeszcze niezmintowany ani niezunieważniony na Solanie |
+| Minted | Zmintowany na Solanie; escrow nadal go zabezpiecza |
+| Voided | Udowodnione unieważnienie na Solanie; kwalifikuje się do zwrotu |
+| Refund pending | Zwrot zażądany i oczekujący na zakończenie okna na zgłoszenie sprzeciwu |
+| Refunded | Zwrócony deponentowi w Cosmos |
+
+Saldo escrow modułu musi zawsze być równe sumie kwot w stanach pending, minted,
+voided i refund pending, a escrow stojące za mintami musi być równe
+podaży na Solanie. Monitoruj obie niezmienniczości nieprzerwanie.
+
+W tym projekcie Cosmos nie może bezpośrednio weryfikować stanu Solany. Zamiast tego grupa
+niezależnych reporterów odczytuje sfinalizowane wyniki na Solanie i zgłasza je z powrotem, a
+moduł działa tylko na podstawie kworum większego niż dwie trzecie z nich, po upływie
+okna na zgłoszenie sprzeciwu. Zarządzanie może też potwierdzać lub unieważniać transfery. To jest
+założenie zaufania, które warto wyjaśnić posiadaczom: zwroty zależą od reporterów i
+zarządzania, natomiast mint zależy wyłącznie od weryfikacji onchain.
+
+Inne szczegóły obsługiwane przez Akash w module: adres escrow jest zablokowany przed
+otrzymywaniem zwykłych przelewów bankowych, komunikat depozytu musi być jedynym komunikatem w
+swojej transakcji, a depozyty, zwroty i konta mają własne limity szybkości.
+
+## Operatorzy offchain [#operators]
+
+- **Relayerzy** obserwują depozyty w Cosmos, utrzymują aktualność light client, przesyłają
+  dowody i wywołują mint. Wywołania mint i void nie wymagają uprawnień. Aktualizacje nagłówków
+  wymagają roli relayera z access managera, chyba że otworzysz relayowanie dla
+  wszystkich.
+- **Reporterzy** uruchamiają własne węzły Cosmos i Solany, więc jeden zawodny dostawca
+  RPC nie może wprowadzić kworum w błąd. Podpisują raporty w Cosmos i nie posiadają
+  kluczy Solany. Akash planuje siedmiu reporterów z kworum wynoszącym pięciu.
+
+### Co się dzieje, gdy przestają działać
+
+Relayerzy wpływają na żywotność (liveness), nie na bezpieczeństwo. Jeśli nikt nie aktualizuje light client
+dłużej niż jego okres zaufania, klient wygasa, mint się zatrzymuje, a odzyskanie działania
+wymaga zarządzanego przepięcia na nowego klienta. Wstrzymaj depozyty w Cosmos, zanim to
+nastąpi, aby posiadacze nie blokowali tokenów, których nie można zmintować. Reporterzy, którzy
+przestaną działać, sami nigdy nie wywołają zwrotu ani weta.
+
+Zasil konta opłat relayerów na kilka dni aktualizacji nagłówków, buforów dowodów oraz
+rent dla token account i ustaw alerty przy niskim saldzie.
+
+## Uprawnienia i limity [#authorities]
+
+Kto może zaktualizować program tokenowy, light client lub access manager,
+może mintować bez limitu, podmieniając program albo weryfikator, któremu on ufa.
+Traktuj wszystkie trzy uprawnienia do aktualizacji jako jeden poziom bezpieczeństwa.
+
+| Uprawnienie | Zalecany posiadacz |
+| --- | --- |
+| Upgrade authority dla wszystkich trzech programów oraz instrukcje administracyjne programu tokenowego | Multisig z time lockiem, taki jak [Squads](https://squads.xyz), z członkami korzystającymi z portfeli sprzętowych |
+| Strażnik pauzy na Solanie | Klucz dyżurny, który może tylko wstrzymać mintowanie; wznowić może wyłącznie multisig |
+| Strażnik pauzy w Cosmos | Klucz lub grupa ustalona przez zarządzanie, która może wyłączyć depozyty lub zwroty; ponownie włączyć je może tylko zarządzanie |
+| Rola relayera | Jeden klucz hot na relayera, który może aktualizować nagłówki, ale nie może ich fałszować |
+| Parametry modułu escrow | Zarządzanie Cosmos |
+
+Zacznij od niskich limitów mintu na transfer i dobowych, a podnoś je dopiero po tym, jak
+most zadziała pod rzeczywistym obciążeniem. Akash ustawia wyższe limity dla jednego planowanego
+transferu początkowego, a potem je obniża.
+
+## Ograniczenia projektu [#design-limits]
+
+- **Jeden kierunek.** Projekt Akash mintuje na Solanie, ale nie ma ścieżki spalenia i
+  zwolnienia z powrotem do Cosmos; jedyną drogą powrotną jest zwrot depozytu, który nigdy
+  nie został zmintowany. Ścieżka powrotna wymaga, aby Cosmos weryfikował stan Solany, przez
+  light client Solany w Cosmos lub inne poświadczenie, któremu jesteś gotów zaufać.
+- **Podaż na dwóch łańcuchach.** Serwisy z danymi rynkowymi, eksploratory i giełdy muszą
+  wiedzieć, że podaż na Solanie jest zabezpieczona przez escrow w Cosmos, a nie jest dodatkową
+  emisją. Opublikuj razem adres mintu i adres escrow.
+- **Wybór programu tokenowego.** Program Akash obsługuje wyłącznie klasyczny Token Program.
+  Jeśli potrzebujesz Token Extensions, zaprojektuj ścieżkę mintu i limity z ich uwzględnieniem
+  od samego początku.
+- **Ciągła obsługa.** W przeciwieństwie do programu claim most nigdy się nie kończy.
+  Zaplanuj obsadę dla relayerów, reporterów, monitoringu i reagowania na incydenty na
+  cały czas jego działania.
+
+## Studium przypadku: Akash [#case-study-akash]
+
+Akash, łańcuch Cosmos SDK dla zdecentralizowanych obliczeń, opublikował swój most AKT w
+[akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana),
+obok modułu `x/sink` w tym samym repozytorium. Zawiera program
+AKT, build light client i access managera, relayera i reportera w TypeScript
+z buildami wydaniowymi, runbooki wdrożeniowe oraz zakres audytu.
+
+Jego własna dokumentacja stwierdza, że nie działał on na mainnecie i że przed startem
+wciąż wymagane są audyty programów, modułu i usług. Traktuj go jako projekt referencyjny
+i sprawdź w repozytorium aktualny status.
+
+### Rozwiązania warte skopiowania
+
+- **Dowody weryfikowane w programie tokenowym.** Program AKT sam sprawdza dowód stanu
+  względem korzenia zapisanego przez light client, zamiast ufać
+  osobnemu programowi poświadczającemu.
+- **Mint i void współdzielą jedno konto statusu,** dzięki czemu każdy transfer kończy się
+  dokładnie raz.
+- **Pauza jest oddzielona od wznowienia.** Klucze dyżurne mogą natychmiast zatrzymać mintowanie lub
+  depozyty, ale tylko multisig lub zarządzanie może je ponownie włączyć.
+- **Spisane niezmienniki.** Runbook wdrożeniowy wskazuje równania podaży, które
+  operatorzy muszą monitorować, więc niezgodność jest alertem, a nie analizą powłamaniową.
+
+## Lista kontrolna przed startem [#launch-checklist]
+
+- Zleć audyt programu tokenowego, wdrażanego buildu light client, modułu Cosmos
+  oraz usług relayera i reportera.
+- Przygotuj weryfikowalne buildy i zapisz razem hashe programów, commity i IDL-e.
+- Przenieś wszystkie trzy uprawnienia do aktualizacji na multisig z time lockiem i zweryfikuj je
+  onchain.
+- Zainicjuj light client z checkpointu, który niezależnie zweryfikujesz.
+- Ustaw niskie limity mintu, wyznacz strażników pauzy na obu łańcuchach i przećwicz pauzę
+  oraz wznowienie.
+- Uruchom co najmniej dwóch relayerów i pełny zestaw reporterów na niezależnej
+  infrastrukturze.
+- Monitoruj niezmienniki escrow i podaży, aktualność light client oraz salda kont
+  opłat, z alertami.
+- Opublikuj adres mintu, adres escrow i metadane tokena w portfelach,
+  eksploratorach, giełdach i serwisach z danymi rynkowymi przed pierwszym depozytem.
+- Przećwicz cały przepływ na devnecie lub testnecie z kopią swojego łańcucha,
+  w tym void i zwrot.

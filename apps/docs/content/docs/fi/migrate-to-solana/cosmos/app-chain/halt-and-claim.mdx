@@ -1,0 +1,880 @@
+---
+title: "Ketjun pysäytys ja lunastus Solanassa"
+sidebarTitle: "Pysäytys ja lunastus"
+description: "Toimintaohje Cosmos SDK- tai CosmWasm-sovellusketjun alasajoon ja uudelleenlanseeraukseen Solanassa: hallinto, ketjun pysäytys, tilannekuva, Merkle-lunastukset ennakkorekisteröinnillä tai Cosmos-avainallekirjoituksilla, vesting, ohjelmien migraatio, käyttäjäviestintä ja käytöstäpoisto."
+type: guide
+---
+
+Käytä tätä toimintaohjetta, kun poistat käytöstä live-tilassa olevan Cosmos SDK- tai CosmWasm-ketjun ja
+siirrät käyttäjät, omaisuuserät, hallinnon ja tuoteinfrastruktuurin Solanaan. Ohje
+noudattaa todellista migraatiojärjestystä: päätöksenteko, alasajon toimenpiteet,
+[token-arkkitehtuuri](/developers/docs/tokens), osoitteiden linkitys, Solana-lanseeraus,
+[ohjelmien migraatio](/developers/docs/core/programs), käyttäjäviestintä ja
+käytöstäpoisto.
+
+**Käsittele tätä koordinoituna alasajona ja uudelleenlanseerauksena.** Cosmos-sovellusketjun
+migraatio ei ole tavallinen ketjupäivitys. Ajat alas toimivan Layer 1 -ketjun,
+säilytät sen hallussa pitämät velvoitteet ja lanseeraat tuotteen, tokenin,
+hallinnon ja toiminnan uudelleen Solanassa.
+
+<Columns cols={3}>
+<Card title="Suunnittele alasajo ennen uudelleenkirjoitusta">
+
+Hallinto, validator-operaattorien koordinointi, IBC-katkaisupäivät, ilmoitukset pörsseille ja arkistointistrategia
+täytyy lukita ennen kuin kohdeohjelmat ovat valmiita.
+
+</Card>
+<Card title="Erota token-migraatio tuotemigraatiosta">
+
+Tilannekuvan säännöt, lunastusvirrat, siltamekanismit ja lunastamattomien tokenien käytäntö tulisi
+toteuttaa selkeinä projekteina, joilla on omat vastuuhenkilönsä, operaattorinsa ja tukiohjeistuksensa.
+
+</Card>
+<Card title="Lanseeraa Solanassa kuin tuotantosiirtymä">
+
+Token mint, metadata, holvin valtuutukset, lunastusohjelma, likviditeetti,
+hallinto ja käyttäjäviestintä täytyy kaikki ottaa käyttöön järjestyksessä, jota voit harjoitella
+ja perustella.
+
+</Card>
+</Columns>
+
+## Ennen kuin aloitat [#before-you-start]
+
+Tämä toimintaohje kattaa pysäytys ja lunastus -polun: Cosmos-ketju pysähtyy, ja haltijat
+lunastavat saldonsa Solanassa. Jos ketjun täytyy jatkaa toimintaansa, noudata sen sijaan
+[IBC-siltaopasta](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge).
+[Sovellusketjun
+yleiskatsaus](/developers/docs/migrate-to-solana/cosmos/app-chain) vertailee
+kahta polkua ja kartoittaa Cosmos-käsitteet Solanaan.
+
+**Edellytys:** CosmWasm-sopimusten ja mukautettujen
+moduulien uudelleenkirjoittaminen Solana-ohjelmiksi on kuvattu [CosmWasm-migraatio-oppaassa](/developers/docs/migrate-to-solana/cosmos/cosmwasm). Alla olevat vaiheet
+oletavat, että uudelleenkirjoitus on suunniteltu tai työn alla.
+
+Solanassa [ohjelma](/developers/docs/core/programs) on suoritettava onchain-koodi,
+[tili](/developers/docs/core/accounts) on pysyvä tila, jota ohjelmat lukevat ja kirjoittavat, ja [transaktio](/developers/docs/core/transactions)
+on allekirjoitettu ohjepaketti, joka pyytää ohjelmia tekemään työtä.
+
+[Sentinel](https://github.com/sentinel-official/sentinel-solana) on tämän polun
+referenssitoteutus. Sen suunnitteluratkaisut näkyvät koko toimintaohjeessa
+ja ne on tiivistetty [tapaustutkimuksessa](#case-study-sentinel).
+
+## Vaihe 0: Suunnittelu ja ilmoitus [#planning-announcement]
+
+### Sisäinen yhteensovitus
+
+Tee tämä ennen kuin mitään julkista viestiä lähetetään.
+
+- Sovi sisäisesti tavoiteltavasta pysäytysikkunasta. Yhdeksänkymmentä päivää julkisesta ilmoituksesta
+  on järkevä vähimmäisaika.
+- Inventoi kaikki käyttäjien hallussa olevat omaisuuserät: likvidit saldot, stakatut saldot, unbonding-tilassa olevat varat,
+  LP-positiot, NFT:t, vesting, escrow ja sopimusten saldot.
+- Kartoita jokainen sopimus ja moduuli yhteen kolmesta lopputuloksesta: migraatio, korvaaminen tai
+  poistaminen käytöstä.
+- Auditoi kaikki aktiiviset IBC-kanavat ja tunnista ulkoiset relayer-operaattorit ja
+  vastapuolten tiimit.
+- Ota yhteyttä merkittäviin validator-operaattoreihin yksityisesti ennen julkista ilmoitusta.
+- Anna listatuille pörsseille riittävän pitkä varoitusaika ennen kuin julkinen migraatioikkuna
+  alkaa.
+- Valmistele koordinoitu käyttäjäviestintäsuunnitelma: synkronoidut ilmoitukset
+  kaikissa kanavissasi sekä pysyvät banneri-ilmoitukset sivustollasi, sovelluksissasi
+  ja lohkoselaimissa, joista jokainen linkittää migraation pääsivulle. Vaiheen 6
+  [kanavakohtainen viestintäsuunnitelma](#user-migration) on
+  pohja, jonka täyttämisen voit aloittaa jo nyt.
+- Laadi hallintoehdotus ja tekninen alasajon toimintaohje rinnakkain.
+- Päätä, mitä migraatioportaalin täytyy tehdä identiteetin linkitystä ja
+  lunastuksia varten.
+
+### Yhteisön hallinto
+
+Vaikka tiimi voisi koordinoida validator-pysäytyksen ilman muodollista hallintoa,
+hallinnon ohittaminen yleensä tuhoaa luottamuksen. Toiminnallisesti selkein tapa on
+julkaista ensin mielipidekartoituskeskustelu ja vasta myöhemmin sitova hallintotoimi.
+
+Ehdotuksen tulisi selittää uusi Solana-omaisuuserä selkeästi. Useimmista migroiduista fungible-
+tokeneista tulee [SPL-tokeneita](/developers/docs/tokens): tokeneita, joita hallinnoivat Solanan
+token-ohjelmat eikä käytöstä poistettu Cosmos-ketjusi.
+
+```text
+Title: [Deprecation Proposal] Shut Down CHAIN_NAME and Migrate to Solana
+
+Summary:
+The team proposes to sunset CHAIN_NAME on DATE, migrate TOKEN to Solana as an SPL token,
+and redirect development resources to the Solana ecosystem.
+
+Rationale:
+- Security, liquidity, ecosystem, or product fit reasons
+- Data supporting the decision
+
+Migration plan:
+- Token migration architecture
+- Smart contract migration path
+- Timeline and exchange coordination
+- Unclaimed token policy
+```
+
+### Suositeltu aikajana
+
+```text
+Day 0:   Public announcement and forum proposal
+Day 14:  On-chain governance vote opens
+Day 21:  Governance vote closes
+Day 28:  Migration portal opens and exchange work begins
+Day 90:  Chain halts at the pre-announced block height
+Day 180: Optional migration-claim deadline
+```
+
+Suurten yhteisöjen kannattaa suosia pidempiä ikkunoita, ei lyhyempiä.
+
+## Vaihe 1: Cosmos-ketjun alasajo (tekninen) [#cosmos-shutdown]
+
+### Aseta pysäytyslohkon korkeus
+
+Valitse korkeus, joka on riittävän kaukana tulevaisuudessa, jotta validator-operaattorit, pörssit, relayerit
+ja käyttäjät ehtivät toimia. Jokaisen validator-operaattorin tulee asettaa sama pysäytyskorkeus.
+
+```toml
+# ~/.chain/config/app.toml
+halt-height = 12345678
+```
+
+```bash Terminal
+chaind start --halt-height=12345678
+```
+
+Pysäytyslohko vahvistetaan. Solmut pysähtyvät ennen seuraavan lohkon käsittelyä. Jos
+ketju käyttää vanhempaa Cosmos SDK -versiota, vaadi täsmälleen samat binäärit
+kaikilta validator-operaattoreilta ennen pysäytystä.
+
+### Vie lopullinen tila
+
+```bash Terminal
+chaind export --height=12345678 --for-zero-height > final_state.json
+```
+
+Käytä saatua tilaa kanonisena tietueena saldojen poimintaan ja myöhempään
+auditointityöhön.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.bank.balances' > final_balances.json
+cat final_state.json | jq '.app_state.staking.delegations' > final_delegations.json
+cat final_state.json | jq '.app_state.staking.unbonding_delegations' > final_unbonding.json
+```
+
+### Laske kanoninen tilannekuva
+
+1:1-token-migraatiossa yhdistä pankkisaldot, delegoinnit, unbonding-tilassa olevat varat, moduulien
+saldot, jotka aiot kunnioittaa, sekä sopimuspuolen token-saldot, jotka lupaat
+säilyttää.
+
+```python
+# snapshot_merge.py - pseudocode
+snapshot = {}
+
+for entry in balances:
+    addr = entry["address"]
+    amount = sum(c["amount"] for c in entry["coins"] if c["denom"] == "utoken")
+    snapshot[addr] = snapshot.get(addr, 0) + int(amount)
+
+for delegation in delegations:
+    addr = delegation["delegator_address"]
+    tokens = shares_to_tokens(delegation["shares"], delegation["validator_address"])
+    snapshot[addr] = snapshot.get(addr, 0) + int(tokens)
+
+for entry in unbonding:
+    addr = entry["delegator_address"]
+    for ubd in entry["entries"]:
+        snapshot[addr] = snapshot.get(addr, 0) + int(ubd["balance"])
+```
+
+Älä luota putkeen, ennen kuin loppusummat täsmäävät varantoon, jonka aiot
+säilyttää. Sentinelin `sentinel-snapshot`-työkalu on Go-referenssi tähän vaiheeseen:
+ennen saldojen lukemista se tarkistaa pysäytyslohkon otsakkeen validator-joukon yli
+kahden kolmasosan allekirjoittamaa commitia vastaan ja laskee tilajuuren uudelleen, minkä jälkeen se
+täsmäyttää jokaisen lehden sekä treasuryn kokonaisvarantoon pysäytyskorkeudella.
+Se merkitsee myös moduuli- ja IBC-escrow-osoitteet, joiden saldot jäisivät muuten
+lunastamattomiksi.
+
+### Käsittele IBC-kanavat
+
+- Pysäytä relayerit ennen pysäytystä, jotta jonoon ei tule uusia paketteja.
+- Tyhjennä tai aikakatkaise käsittelyssä olevat paketit tarkoituksellisesti.
+- Ilmoita vastapuolten ketjuille ja relayer-operaattoreille todelliset päivämäärät, ei epämääräisiä
+  varoituksia.
+
+Transfer (ICS-20) -kanavia ei voi sulkea pakolla komennolla `close-init`; transfer-moduuli
+hylkää käyttäjän käynnistämät sulkemiset. Aja ne alas pysäyttämällä
+relayerit ja antamalla käsittelyssä olevien pakettien vanhentua, ja sovi sitten vastapuolten kanssa
+pysäytyspäivästä.
+
+### Validator-operaattorien poistuminen
+
+- Pyydä validator-operaattoreita arkistoimaan lopullinen solmun tila ja allekirjoitustilatiedostot.
+- Maksa tai täsmäytä kaikki lopulliset komissiot tai tukivelvoitteet ennen kuin ne
+  katoavat.
+- Julkaise muodollinen validator-operaattorien poistumismuistio, jossa on pysäytyskorkeus, viennin
+  vaiheet ja arkistointiodotukset.
+
+```text
+Subject: Validator Offboarding - Action Required
+
+The chain will halt at block HEIGHT on DATE.
+1. Configure halt-height=HEIGHT
+2. Export final state after halt
+3. Archive your node data to cold storage
+4. Confirm your final commission destination
+```
+
+## Vaihe 2: Token-migraation arkkitehtuuri [#token-migration-architecture]
+
+Useimmissa ketjun alasajoissa selkein ratkaisu on tilannekuvaan perustuva Merkle-puu
+-lunastusohjelma Solanassa. Sen sijaan että pitäisit sillan käynnissä Cosmos-ketjun
+pysähdyttyä, viimeistelet saldot off-chain, sitoudut yhteen Merkle-juureen Solanassa, rahoitat
+lunastusholvin ja annat jokaisen käyttäjän todistaa oikeutensa kerran.
+
+Merkle-juuri on tiivis kryptografinen sitoumus koko lunastustiedostoon.
+Lunastusholvi on [token
+account](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account),
+joka rahoitetaan migraation varannolla. Lunastus-
+[ohjelma](/developers/docs/core/programs) varmentaa jokaisen todisteen, vapauttaa
+oikean määrän [SPL-tokeneita](/developers/docs/tokens) ja kirjaa, että lunastus
+on suoritettu. Toimiva referenssi löytyy [esimerkkinä olevasta Merkle-token-
+lunastusohjelmasta](https://github.com/solana-foundation/program-examples/tree/main/tokens/merkle-tree-token-claimer).
+
+### Suositeltu arkkitehtuuri: Merkle-puu-lunastusohjelma
+
+1. Ota lopullinen Cosmos-tilannekuva ja normalisoi saldoaineisto, jonka aiot
+   kunnioittaa.
+2. Muunna jokainen lunastus deterministiseksi lehdeksi. Ennakkorekisteröinnissä lehti
+   nimeää Solana-vastaanottajan: `{index, recipient, amount}`. Allekirjoituslunastuksissa
+   se nimeää sen sijaan Cosmos-tilin: `{index, cosmos_address,
+   amount}`. Katso [osoitteiden linkitys](#address-linking).
+3. Rakenna Merkle-puu off-chain ja julkaise juuri sekä koko tilannekuva-
+   artefakti yhteisön tarkasteltavaksi.
+4. Ota käyttöön Solana-lunastusohjelma, joka tallentaa Merkle-juuren, holvin
+   [valtuutuksen](/developers/docs/references/terminology#authority), [token
+   mintin](/developers/docs/references/terminology#token-mint) tai token-holvi-
+   tilit ja lunastusikkunan.
+5. Rahoita lunastusholvi koko migraatiovarannolla.
+6. Vaadi jokaista lunastajaa toimittamaan määränsä, lehtensä indeksi ja Merkle-todiste,
+   merkitse sitten kyseinen lehti lunastetuksi onchain-tilassa ja siirrä heidän SPL-
+   tokeninsa.
+
+### Mitä Solana-lunastusohjelman tulisi hallita
+
+Alla olevissa Rust-tyylisissä structeissa `Address` on Solana SDK:n nykyinen tyyppi
+osoitteelle: tilin, ohjelman, mintin, holvin tai lompakon base58-koodattu [julkinen
+avain](/developers/docs/references/terminology#public-key-pubkey). Anchor-ohjelmat kutsuvat edelleen samaa 32-tavuista
+tyyppiä nimellä `Pubkey`, minkä vuoksi tämän oppaan Anchor-koodinpätkät käyttävät sitä nimeä.
+
+```rust
+pub struct Distributor {
+    pub merkle_root: [u8; 32],
+    pub mint: Address,
+    pub vault: Address,
+    pub vault_authority_bump: u8,
+    pub claim_window_end_ts: i64,
+}
+
+pub struct ClaimStatus {
+    pub index: u64,
+    pub claimed: bool,
+}
+```
+
+Yksinkertainen toteutus käyttää yhtä [Program Derived Address
+(PDA)](/developers/docs/core/pda) -osoitetta tai bittikarttamerkintää lehti-indeksiä kohden kaksoislunastusten
+estämiseksi. PDA on deterministinen osoite, jota ohjelma hallitsee käyttäjän
+yksityisen avaimen sijaan. Lunastus-
+[ohje](/developers/docs/core/instructions) laskee lehden tiivisteen uudelleen,
+varmentaa Merkle-todisteen tallennettua juurta vasten, siirtää tai lyö (mint) täsmälleen oikean
+SPL-määrän ja kirjaa sitten lunastuksen tilan ennen paluuta.
+
+Suurilla haltijamäärillä jaa lunastukset shardeihin: yksi Merkle-juuri ja yksi
+lunastusbittikartta shardia kohden, ja shardi johdetaan Cosmos-osoitteesta. Sentinel
+käyttää 128 shardia, joista kullakin on enintään 8 KiB:n bittikartta-PDA, mikä pitää todisteet
+lyhyinä ja välttää yhden rent-maksavan kuittitilin jokaista lunastusta kohden.
+
+```rust
+pub fn claim(
+    ctx: Context<Claim>,
+    index: u64,
+    amount: u64,
+    proof: Vec<[u8; 32]>,
+) -> Result<()> {
+    require!(!ctx.accounts.claim_status.claimed, ClaimError::AlreadyClaimed);
+    require!(
+        verify_proof(
+            ctx.accounts.distributor.merkle_root,
+            hash_leaf(index, ctx.accounts.recipient.key(), amount),
+            &proof,
+        ),
+        ClaimError::InvalidProof
+    );
+
+    transfer_from_vault(&ctx, amount)?;
+    ctx.accounts.claim_status.claimed = true;
+    Ok(())
+}
+```
+
+`transfer_from_vault` on kohta, jossa tapahtuu [Cross Program Invocation
+(CPI)](/developers/docs/core/cpi): lunastusohjelma kutsuu SPL Token
+-ohjelmaa siirtääkseen tokenit holvista lunastajan token-tilille. Koska
+holvin valtuutus on PDA, ohjelma allekirjoittaa kyseisen CPI:n valtuutuksen
+siemenillä (seeds) yksityisen avaimen sijaan. Anchorissa siirto näyttää tältä:
+
+```rust
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        token::Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+Jos lunastuskohtainen rent on merkittävä mittakaavassasi, rent-vapaa variantti seuraa käytettyjä lunastuksia
+Merkle-tilassa kuittitilien sijaan. Jokainen lunastus toimittaa poissulkemistodisteen
+siitä, ettei sen lehti ole vielä tallennetussa käytettyjen lunastusten juuressa, sekä päivitetyn
+juuren, joka sisältää sen; ohjelma varmentaa molemmat samaa sisarpolkua vasten
+ja vaihtaa sitten juuren paikallaan. Solana Foundationin [private-channel
+escrow
+-ohjelma](https://github.com/solana-foundation/solana-private-channels/blob/main/private-channel-escrow-program/program/src/processor/release_funds.rs)
+toteuttaa tämän mallin harvalla Merkle-puulla. Se on halvempi ylläpitää
+ja poistaa lunastajilta rent-esteen, mutta vastineeksi lunastukset
+jonotetaan juuritilillä ja todistepalvelusi täytyy seurata kehittyvää käytettyjen
+lunastusten joukkoa.
+
+### Miksi tämä arkkitehtuuri on yleensä parempi
+
+- Tarvitset vain yhden kanonisen saldoviennin, et live-ketjujen välistä relay-yhteyttä alasajon
+  jälkeen.
+- Kuka tahansa voi auditoida julkaistun lunastustiedoston ja laskea Merkle-juuren
+  uudelleen ennen lanseerausta.
+- Onchain-ohjelma pysyy pienenä: todisteen varmennus, tokenien vapautus ja
+  uudelleentoiston esto.
+- Tukitoiminnot yksinkertaistuvat, koska jokainen epäonnistunut lunastus liittyy tiettyyn
+  lehteen, todisteeseen ja vastaanottajan osoitteeseen.
+
+### Lunastamattomien tokenien käytäntö
+
+| Käytäntö | Kuvaus | Kompromissi |
+| --- | --- | --- |
+| Poltto | Lunastamattomat saldot katoavat ikkunan jälkeen. | Yksinkertainen mutta rankaiseva. |
+| Yhteisön treasury | Lunastamattomat saldot siirtyvät multisigin tai DAO:n hallintaan. | Joustava mutta poliittisesti herkkä. |
+| Pidennetty lunastus-escrow | Pidä saldoja pidempään lunastusajan hallinnoidussa escrow'ssa. | Käyttäjäystävällinen mutta vaatii enemmän operatiivista työtä. |
+| Pysyvä ohjelma-escrow | Jätä lunastamattomat saldot ikuisesti lunastettaviksi ohjelman escrow'ssa ilman määräaikaa. | Vähiten vihamielinen käyttäjille, mutta "todellinen" kiertävä tarjonta jää pysyvästi epävarmaksi. |
+| Vähenevät lunastukset | Rakenna lunastusohjelmaan vähenemiskerroin: esimerkiksi 100 % allokaatiosta ensimmäisenä vuonna, sitten lineaarisesti nollaan toisen vuoden loppuun mennessä. | Luo kiireellisyyttä ilman jyrkkää pudotusta, mutta lisää ohjelmalogiikkaa ja tarvitsee silti kohteen vähenneelle jäännökselle. |
+
+Pitkä tai pysyvä escrow-pohjainen lunastusikkuna on yleensä vähiten vihamielinen
+vaihtoehto oikeille käyttäjille.
+
+## Osoitteiden linkitys [#address-linking]
+
+Cosmos-käyttäjillä on yleensä Bech32-koodattuja tilin osoitteita, joiden taustalla on secp256k1-
+avaimet, kun taas Solana-lompakot käyttävät base58-koodattuja Ed25519-[julkisia
+avaimia](/developers/docs/references/terminology#public-key-pubkey). Kumpaakaan ei voi
+johtaa toisesta, joten jokaisen lunastuksen täytyy pystyä todistamaan, että Solanassa
+tokenit vastaanottava henkilö hallitsee tilannekuvassa olevaa Cosmos-tiliä.
+
+Pidä kerrokset erillään suunnittelussasi: Bech32 on osoitemuoto, Cosmos-
+tilien avaimet ovat yleensä secp256k1-avaimia transaktioiden allekirjoitukseen, ja validator-
+konsensusavaimet ovat täysin eri identiteetti. Älä oleta, että validator-avaimen
+tai solmuoperaattorin identiteetin tulisi vastata käyttäjän lunastusta.
+
+Osoitteet voi linkittää kahdella tavalla. Monet migraatiot tarjoavat molemmat.
+
+|  | Ennakkorekisteröinti | Allekirjoituslunastus |
+| --- | --- | --- |
+| Milloin haltija toimii | Ennen tilannekuvaa, Cosmosissa | Tilannekuvan jälkeen, Solanassa |
+| Mitä lehti sisältää | Solana-vastaanottajan | Cosmos-osoitteen |
+| Mitä lunastusohjelma tarkistaa | Allekirjoittaja on lehdessä oleva vastaanottaja | Cosmos-avaimen secp256k1-allekirjoitus Solana-vastaanottajan yli |
+| Lompakkovaatimus | Mikä tahansa Cosmos-lompakko ennen pysäytystä | Cosmos-lompakko, joka allekirjoittaa mielivaltaista dataa (ADR-036), kuten Keplrin `signArbitrary` |
+| Haltijat, jotka myöhästyvät | Tarvitsevat varapolun | Voivat lunastaa milloin tahansa ohjelman sallimana aikana |
+
+### Vaihtoehto 1: ennakkorekisteröinti
+
+Anna käyttäjien rekisteröidä Solana-osoitteensa Cosmosissa ennen tilannekuvaa, jotta
+migraatioartefakti sisältää jo aiotun määränpään. Lunastusohjelma
+tarkistaa sitten vain, että allekirjoittaja vastaa lehdessä olevaa vastaanottajaa.
+
+#### Esimerkki: ennakkorekisteröintitietue
+
+```json
+{
+  "cosmos_address": "osmo1...",
+  "solana_address": "7Yp...base58...",
+  "snapshot_height": 12345678,
+  "nonce": "migration-v1"
+}
+```
+
+### Vaihtoehto 2: allekirjoituslunastus Cosmos-avaimella
+
+Haltija allekirjoittaa alkuperäisellä Cosmos-avaimellaan viestin, joka nimeää Solana-
+lompakon, johon maksu tehdään. Lunastusohjelma palauttaa secp256k1-julkisen avaimen tästä
+allekirjoituksesta, johtaa siitä Cosmos-osoitteen ja tarkistaa kyseisen osoitteen Merkle-todisteen.
+Mitään ei tarvitse tehdä ennen tilannekuvaa, ja transaktion voi maksaa
+kuka tahansa, koska edunsaaja määräytyy allekirjoituksesta.
+
+Käytä ADR-036-muotoa, jota Cosmos-lompakot jo tukevat mielivaltaisen
+datan allekirjoittamiseen. Lompakko allekirjoittaa tämän amino JSON -sign docin SHA-256-tiivisteen:
+
+```json
+{
+  "account_number": "0",
+  "chain_id": "",
+  "fee": { "amount": [], "gas": "0" },
+  "memo": "",
+  "msgs": [
+    {
+      "type": "sign/MsgSignData",
+      "value": {
+        "data": "BASE64(claim:SOLANA_BENEFICIARY:ROOTS_COMMITMENT_HEX:CLAIM_PROGRAM_ID)",
+        "signer": "osmo1..."
+      }
+    }
+  ],
+  "sequence": "0"
+}
+```
+
+Yllä oleva sign doc on sisennetty luettavuuden vuoksi. Lompakko allekirjoittaa eri tavujono:
+sama dokumentti kompaktina JSON:ina ilman välilyöntejä, avaimet aakkosjärjestyksessä
+jokaisella tasolla ja `data` standardina base64:nä täytteellä. Ohjelmasi
+täytyy muodostaa täsmälleen nämä tavut ennen tiivistämistä, muuten kelvolliset lompakon
+allekirjoitukset eivät varmenna. Tarkista toteutuksesi tätä
+testivektoria vasten:
+
+```text
+Payload (UTF-8):
+claim:9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin:00000000000000000000000000000000000000000000000000000000000000aa:Claim1111111111111111111111111111111111111
+
+Signer:
+osmo1example
+
+Signed bytes (compact JSON, keys sorted, data as padded standard base64):
+{"account_number":"0","chain_id":"","fee":{"amount":[],"gas":"0"},"memo":"","msgs":[{"type":"sign/MsgSignData","value":{"data":"Y2xhaW06OXhRZVd2RzgxNmJVeDlFUGpIbWFUMjN5dlZNMlpXYnJycFpiOVB1c1ZGaW46MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhYTpDbGFpbTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=","signer":"osmo1example"}}],"sequence":"0"}
+
+SHA-256 of the signed bytes:
+09a87f23fa7dd8b180b992efb6fd8c4f1616844e230c8cb785495b211c397ea9
+```
+
+Sisällytä payloadiin kaikki, mihin allekirjoituksen on sitouduttava: edunsaaja,
+sitoumus tilannekuvan juuriin ja lunastusohjelman ID. Ilman kahta viimeistä
+yhdelle käyttöönotolle tai aineistolle tehty allekirjoitus voitaisiin toistaa toista
+vastaan. Ohjelmapuolella käytetään
+[`sol_secp256k1_recover`](/developers/docs/core/programs/syscall-reference)
+-syscallia:
+
+```rust
+// Sketch of the claim check. Helpers such as adr036_sign_doc, is_high_s,
+// compress, hash160, and hash_leaf are yours to implement. adr036_sign_doc must
+// return the exact compact, sorted-key bytes shown in the test vector above.
+let payload = format!(
+    "claim:{}:{}:{}",
+    beneficiary,               // Solana wallet that receives the tokens
+    hex(&roots_commitment),    // ties the signature to this snapshot
+    crate::ID,                 // ties the signature to this program
+);
+let digest = sha256(adr036_sign_doc(&cosmos_address, payload.as_bytes()).as_bytes());
+
+require!(!is_high_s(&signature), ClaimError::MalleableSignature);
+let key = secp256k1_recover(&digest, recovery_id, &signature)
+    .map_err(|_| ClaimError::BadSignature)?;
+
+// A Cosmos account address is RIPEMD160(SHA256(compressed public key)).
+require!(
+    hash160(&compress(&key.to_bytes())) == cosmos_address_bytes,
+    ClaimError::WrongSigner
+);
+require!(
+    verify_proof(root, hash_leaf(index, &cosmos_address_bytes, amount), &proof),
+    ClaimError::InvalidProof
+);
+```
+
+Tuotannossa tärkeät yksityiskohdat:
+
+- **Hylkää high-S-allekirjoitukset** ennen palautusta, jotta jokaisella lunastuksella on täsmälleen yksi
+  kelvollinen allekirjoitus.
+- **Kokeile molempia recovery ID:itä**, kun lompakko ei palauta sitä. Palautus on
+  halpaa verrattuna epäonnistuneeseen lunastukseen.
+- **Käsittele tilit, jotka eivät ole koskaan lähettäneet transaktiota.** Niiden julkinen avain ei ole
+  ketjussa, joten tilannekuva ei voi sisältää sitä. Sido lehteen paikkamerkkiavain
+  ja hyväksy mikä tahansa palautettu avain, jonka tiiviste vastaa osoitetta.
+- **Tilit ilman käyttökelpoista avainta**, kuten moduulitilit ja IBC-escrow-
+  osoitteet, eivät voi allekirjoittaa. Ohjaa niiden saldot treasuryyn sen sijaan, että jättäisit
+  ne lunastamattomiksi.
+
+Sentinelin jakelija toteuttaa tämän virran päästä päähän, mukaan lukien shardatut juuret
+ja vesting. Katso `sentinel-programs/programs/distributor` ja
+`distributor_adr036`-crate
+[sentinel-solana](https://github.com/sentinel-official/sentinel-solana)-repossa.
+
+## Vaihe 3: Lanseeraus Solanassa [#launching-on-solana]
+
+### Luo SPL-token
+
+[SPL-tokenilla](/developers/docs/tokens) on [mint
+-tili](/developers/docs/tokens#mint-account), joka määrittää tokenin
+desimaalit, varannon hallinnan ja valtuutukset. Valitse migroidun tokenin tarkkuus
+harkitusti ja päätä, tarvitsetko tavallisen [Token
+Program](/developers/docs/references/terminology#token-program) -ohjelman vai [Token
+Extensions](/developers/docs/tokens/extensions) -laajennukset esimerkiksi siirtomaksuja,
+metadataa tai compliance-hallintaa varten.
+
+```bash Terminal
+solana-keygen new --outfile migration-authority.json
+solana config set --keypair migration-authority.json
+solana config set --url mainnet-beta
+
+spl-token create-token --decimals 6 > token_address.txt
+```
+
+[mainnet-beta](/developers/docs/references/terminology#cluster) on Solanan
+tuotantoklusteri. Harjoittele koko lanseeraus paikallisella validatorilla tai devnetissä
+ennen kuin ajat nämä komennot oikeasti.
+
+Koska otat joka tapauksessa käyttöön lunastusohjelman, harkitse mintin luomista
+deterministisesti kyseisestä ohjelmasta CLI-keypairin sijaan: alusta
+mint [PDA](/developers/docs/core/pda)-osoitteessa ohjelman hallitseman
+valtuutuksen kanssa, jolloin mint-osoite johdetaan ohjelmastasi ja valtuutuksen
+siirto on selkeää ohjelmalogiikkaa eikä operatiivinen vaihe. [Create-token-ohjelman
+esimerkki](https://github.com/solana-foundation/program-examples/tree/main/tokens/create-token)
+näyttää mintin luomisen ohjelmakoodista.
+
+### Lisää metadata
+
+Ilman [token-metadataa](/developers/docs/tokens/metaplex) lompakot ja
+aggregaattorit näyttävät epäselvän mint-osoitteen. Korjaa tämä ennen kuin ohjaat käyttäjät
+uudelle ketjulle.
+
+Liitä se [Metaplex Token Metadata
+-ohjelmalla](/developers/docs/tokens/metaplex), joka toimii sekä
+Token Programin että Token-2022:n mintien kanssa, tai käytä sisäänrakennettua [metadata-
+laajennusta](/developers/docs/tokens/extensions/metadata), jos loit mintin
+Token-2022:lla. Jos skriptaat lanseerauksen CLI:n käyttämisen sijaan, [Create a
+Token Mint](/developers/docs/tokens/basics/create-mint) käy läpi samat
+vaiheet koodina ja linkittää molemmat metadata-vaihtoehdot lopussa. Kumpikin polku osoittaa
+isännöimääsi JSON-tiedostoon:
+
+```json
+{
+  "name": "Your Token Name",
+  "symbol": "TKN",
+  "description": "Migrated from CHAIN_NAME Cosmos chain to Solana.",
+  "image": "https://your-metadata-server.com/logo.png",
+  "external_url": "https://yourproject.com"
+}
+```
+
+### Lyö varanto ja lukitse valtuutukset harkitusti
+
+```bash Terminal
+spl-token create-account MINT_ADDRESS
+spl-token mint MINT_ADDRESS 1000000000
+spl-token authorize MINT_ADDRESS mint --disable
+spl-token authorize MINT_ADDRESS freeze --disable
+```
+
+Mint-valtuutus voi luoda lisää tokeneita, ja freeze-valtuutus voi jäädyttää token
+accountit. Peruuta nämä
+[valtuutukset](/developers/docs/references/terminology#authority) vasta kun olet
+varmistanut varannon, holvin säilytyksen ja operatiiviset allekirjoittajat. Niiden poistaminen käytöstä on
+yksisuuntainen toimenpide.
+
+### Multisig, token-luettelot ja likviditeetti
+
+- Siirrä treasuryn ja migraatiovaultin hallinta multisigille, kuten [Squads](https://squads.xyz).
+- Siirrä treasury-varat, joita tarvitset heti ensimmäisenä päivänä: natiivi USDC siirtyy Cosmoksesta (Noble) Solanaan Circlen [Cross-Chain Transfer Protocol](https://developers.circle.com/cctp) -protokollan kautta, ja muille varoille tarvitaan vakiintunut bridge-reitti, jonka olet harjoitellut ensin pienellä siirrolla.
+- Rahoita operatiiviset lompakot mainnetin SOL-tokeneilla käyttöönottoja, rent-maksuja ja fee payer -tilejä varten ennen siirtymäviikkoa, ja tutustu ekosysteemin tukiohjelmiin [Solana Foundationin avustus- ja rahoitussivulla](https://solana.org/grants-funding).
+- Lähetä token-metadata niille markkinapaikoille ja rekistereille, joihin käyttäjäsi luottavat.
+- Täytä likviditeetillä vähintään yksi merkittävä likviditeettipaikka ennen migraatiotungosta.
+
+## Vaihe 4: Älysopimusten / ohjelmien migraatio [#program-migration]
+
+Itse sopimuksen uudelleenkirjoitus on käsitelty [CosmWasm-migraatio-oppaassa](/developers/docs/migrate-to-solana/cosmos/cosmwasm). Käytännössä tässä vaiheessa päätetään, mikä livenä olevan ketjun tila täytyy säilyttää ja miten se esitetään Solana-tileinä.
+
+### Luokittele jokainen sopimus ja moduuli
+
+```text
+Category A - Migrate with state
+Category B - Migrate logic only
+Category C - Deprecate
+Category D - Replace with native Solana equivalents
+```
+
+Suunnittele kategorian A kohteille kohteena oleva [tilirakenne](/developers/docs/core/accounts) ennen migraatiotehtävien kirjoittamista. Solana-ohjelmat ovat tilattomia suoritettavia tiedostoja, joten pysyvien saldojen, positioiden, aikataulujen ja konfiguraation täytyy sijaita kyseisen ohjelman omistamilla tileillä.
+
+### Vestingin migraatio
+
+Taloudelliset velvoitteet, kuten vesting-aikataulut, vaativat tarkan käsittelyn. Vie ne eksplisiittisesti ja alusta vastaavat Solana-tilat, älä käytä ad hoc -taulukoita. [Anchor](/developers/docs/references/terminology#anchor) on Rust-kehys Solana-ohjelmille; sen `#[account]` merkitsee structin, joka serialisoidaan Solana-tiliksi.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.wasm.contracts' |   python3 extract_vesting.py > vesting_positions.json
+```
+
+```rust
+#[account]
+pub struct VestingSchedule {
+    pub recipient: Pubkey,
+    pub total_amount: u64,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+    pub claimed_amount: u64,
+    pub bump: u8,
+}
+```
+
+Tilan ympärillä olevaan ohjelmaan tarvitaan kaksi instruktiota: rahoitusinstruktio, joka lukitsee tokenit, ja claim-instruktio, joka vapauttaa vain ajan myötä avautuneen osuuden.
+
+- **`create_new_vest`:** validoi aikataulu ennen sen kirjoittamista: määrät yli nollan, `start_timestamp` ennen `end_timestamp`-arvoa ja vastaanottaja, joka vastaa viedystä Cosmos-datasta. Alusta aikataulun [PDA](/developers/docs/core/pda) vakailla seed-arvoilla, kuten `[b"vesting", recipient]`, tallenna bump, aseta `claimed_amount` nollaan ja siirrä koko allokaatio ohjelman PDA-valtuuden omistamaan vaultiin samassa transaktiossa, jotta aikataulu ei voi koskaan olla olemassa ilman rahoitusta.
+- **`claim_vest`:** vaadi, että lunastaja allekirjoittaa ja vastaa arvoa `schedule.recipient`, lue nykyinen aika Clock-sysvarista ja laske avautunut määrä tarkistetulla laskennalla: lineaarinen interpolointi aikaleimojen välillä sekä mahdolliset viedyt cliff-säännöt. Maksa `vested - claimed_amount`, päivitä `claimed_amount` ennen vaultista siirtämistä PDA-allekirjoittajan kautta ja hylkää claimit, joissa mitään uutta ei ole avautunut.
+
+Tätä ei tarvitse suunnitella tyhjästä. Solana developer bootcampin [token-vesting-projekti](https://github.com/solana-developers/developer-bootcamp-2024/tree/main/project-8-token-vesting) on rakennettavissa oleva Anchor-ohjelma, jolla on täsmälleen tämä instruktiorakenne (aikataulutilien luonti ja sen jälkeen Clock-ohjattu claim cliff-käsittelyllä), ja Bonfidan [token-vesting-ohjelma](https://github.com/Bonfida/token-vesting) on Kudelskin auditoima toteutus, joka on otettu käyttöön mainnetissä. Jos viedyt aikataulusi ovat tavallisia cliff-plus-lineaarisia, harkitse myös niiden lataamista olemassa olevaan vesting-tuotteeseen, kuten [Jupiter Lock](https://lock.jup.ag) -palveluun tai [Streamflow](https://streamflow.finance)-palveluun, oman ohjelman ylläpitämisen sijaan.
+
+Jos vesting-tilit kuuluvat token-migraatioon, ne voi kuljettaa myös itse claimissa. Sentinelin leafit sisältävät likvidin määrän, lukitun määrän ja vesting-aikataulun hashin. Claim-hetkellä ohjelma maksaa likvidin osuuden, tarkistaa aikataulun hashia vasten ja avaa vesting-tilin lukitulle osuudelle, jonka kuka tahansa voi laukaista vapauttaakseen avautuneet tokenit edunsaajalle. Suuret aikataulut ladataan ensin osissa puskuritiliin, koska ne eivät mahdu yhteen transaktioon.
+
+### NFT-migraatio
+
+CW721-metadata on lähempänä Solanan metadataa kuin miltä näyttää. CW721-token osoittaa off-chain-JSONiin `token_uri`:n kautta (tai tallentaa samat kentät on-chain metadata-laajennukseensa), ja nämä kentät noudattavat OpenSea-tyylistä standardia. [Metaplex JSON](https://www.metaplex.com/docs/smart-contracts/core/json-schema#json-schema-fields) jakaa ydinkentät, joten `name`, `description`, `image`, `animation_url`, `external_url` ja `attributes` siirtyvät yleensä muuttumattomina; hyvin muodostettua olemassa olevaa `token_uri`:a voi usein käyttää sellaisenaan.
+
+Kartoita erot huolella: Metaplex JSON odottaa myös `category`-kentän ja `properties.files`-taulukon, jossa on URI ja MIME-tyyppi jokaiselle tiedostolle; royalty-asetukset siirtyvät pois JSONista onchain-royalty-asetuksiin, kuten Metaplex Core Royalties Pluginiin; ja vain CW721:ssä olevilla kentillä, kuten `background_color` ja `youtube_url`, ei ole suoraa vastinetta. Siirrä kaikki metadata ja media, jota et hallitse, pysyvään tallennukseen ennen kuin lähdeketju pysähtyy.
+
+- Valitse [Solanan NFT- tai digitaalisen omaisuuden standardi](/developers/docs/tokens/metaplex) ennen claim-logiikan kirjoittamista. Suurille kokoelmille [Bubblegumin pakatut NFT:t](https://www.metaplex.com/docs/smart-contracts/bubblegum-v2) pitävät massamintauksen edullisena (miljoonalle omaisuuserälle noin 5 SOL kaikkineen), mutta lompakot ja markkinapaikat lukevat ne DAS-API-indeksoijien kautta tavallisten tilihakujen sijaan, joten varmista ensin, että kohdetyökalusi tukevat niitä.
+- Säilytä alkuperätiedot ja tunnisteet tarkoituksella siellä, missä ulkoiset integraatiot niistä riippuvat.
+- Jaa samalla Merkle-mallilla kuin token-claimerissa: ota CW721-omistuksista snapshot `{contract, token_id, owner, solana_address}`-leaveina, julkaise juuri ja anna jokaisen omistajan lunastaa vastaavan Solana-omaisuuserän mint (pakattujen omaisuuserien kohdalla claim-instruktio mintaa CPI:llä Bubblegumiin).
+
+### DeFi-positiot
+
+**Likviditeettipositiot:** ota snapshot LP-saldoista ja omaisuuserien suhteista, jotka on kunnioitettava migraatiohetkellä. Päätä, saavatko käyttäjät migroidut LP-positiot, alla olevat omaisuuserät vai uuden likviditeettiohjelmamerkinnän Solanassa.
+
+**Lainaus ja lainanotto:** ota snapshot vakuuksista, veloista ja riskitilasta. Ratkaise luottotappiot ja poikkeukset ennen migraatiota, jotta et tuo maksukyvyttömyyttä uuteen ympäristöön.
+
+**Delegointi ja palkkiot:** määrittele, miten staking, odottava unbonding ja kertyneet palkkiot kuvautuvat Solana-puolen tuotteeseen.
+
+### Mikä ei yleensä migroidu 1:1
+
+- **Validaattoritoiminta:** sovelluksellasi ei ole siirron jälkeen enää omaa validaattorijoukkoa.
+- **IBC-kanavat ja client-tila:** nämä vaativat uuden ketjujen välisen integraatiosuunnitelman eikä kirjaimellista porttausta.
+- **Moduulien sisäosat:** Cosmos-moduulien parametrit ja store-rakenteet harvoin kuvautuvat siististi Solana-tilirakenteisiin.
+- **Indeksoijaoletukset:** kojelaudat ja tukityökalut tarvitsevat yleensä uuden lukumallin, joka on rakennettu Solana-tilien ja lokien ympärille.
+
+### Solana-rajoitteet, jotka on huomioitava suunnittelussa
+
+- **Ohjelmat ovat tilattomia:** pysyvän migraatiodatan täytyy sijaita tileillä, ei suoritettavassa tiedostossa.
+- **Tilin varaamisella on hinta:** tilin koko, rent ja koon muuttamisen strategia vaikuttavat sekä migraatiosuunnitteluun että käyttäjäkokemukseen.
+- **Transaktioiden koko on rajattu:** suuret claimit, todistepayloadit tai fan-out-tehtävät on ehkä jaettava osiin usealle instruktiolle tai erälle.
+- **Laskentateho per transaktio on rajallinen:** kallis varmennus tai usean ohjelman työnkulut vaativat budjetointia ja profilointia ennen tuotantoon vientiä.
+- **Operatiivisten tehtävien on oltava uudelleenkäynnistettäviä:** suurissa migraatioissa on varauduttava uudelleenyrityksiin, osittaiseen valmistumiseen ja jatkettavaan suoritukseen.
+- **Lukumallit siirtyvät usein off-chainiin:** kojelaudat, auditoinnit ja tukityökalut perustuvat yleensä indeksoituun tilidataan eikä on-chain-kyselypisteisiin.
+
+## Vaihe 5: Hallinnon migraatio [#governance-migration]
+
+[Realms](https://realms.today) on Solanan pääasiallinen DAO- ja treasury-hallintakäyttöliittymä. Se perustuu [SPL Governance](https://github.com/solana-labs/solana-program-library/tree/master/governance) -ohjelmaan, eli Solanan hallintaohjelmaan, ja tarjoaa ehdotusten työnkulut, äänestysasetukset, DAO-treasuryt sekä hallitun suorituksen esimerkiksi treasury-siirroille ja [ohjelmapäivityksille](/developers/docs/core/programs/program-deployment).
+
+Jos Cosmos-ketjusi käytti on-chain-hallintoa signalointiin, treasuryn hallintaan tai päivitysten hyväksyntään, lähin Solana-natiivi kohde on yleensä Realm sekä yksi tai useampi hallittu treasury. Migraatio ei ole yksi yhteen: Cosmos-hallinto ohjaa ketjun tilaa, kun taas Solana-hallinto ohjaa yleensä omaisuutta, ohjelmavaltuuksia ja operatiivisia työnkulkuja.
+
+| Cosmos-malli | Solana-kohde |
+| --- | --- |
+| Tekstiehdotukset | Snapshot tai muu off-chain-hallintoprosessi |
+| Parametrimuutokset | Hallittu admin-ohjelma tai multisigin hallitsema ohjelmavaltuus |
+| Päivitysehdotukset | Squads tai vastaava hallittu päivitysvaltuusvirta |
+| Yhteisöpooli | Realms tai treasury-multisig |
+
+### Realms vs. Squads
+
+Molempia kuvataan treasury-hallinnaksi, mikä tekee niistä helppoja sekoittaa. Ne ratkaisevat eri ongelmia:
+
+- **[Realms](https://realms.today) on token-painotettua hallintoa.** Äänivalta tulee Realmiin talletetuista yhteisö- (tai neuvosto-) tokeneista, tokenin haltijat äänestävät ehdotuksista ja hyväksytyt ehdotukset suorittavat instruktionsa on-chain. Se on lähin vastine Cosmoksen `x/gov`-moduulille ja yhteisöpoolille.
+- **[Squads](https://squads.xyz) on multisig.** Pieni, nimetty joukko jäsenavaimia hyväksyy transaktiot M-of-N-kynnysarvoa vasten; token-äänestystä ei ole. Se on työkalu operatiiviseen säilytykseen: päivittäisiin treasury-toimiin, ohjelman päivitysvaltuuteen sekä mint- tai freeze-valtuuksiin.
+
+Useimmat tiimit päätyvät käyttämään molempia: yhteisötason päätökset ja yhteisön treasury sijaitsevat Realmissa, kun taas operatiiviset valtuudet ja käyttövarat ovat Squads-multisigissä, joka itse on vastuussa DAO:lle.
+
+### Näin migroit hallinnon siististi
+
+- Luo uusi DAO Realmsissa ennen token-lanseerausta tai sen rinnalla, jotta treasuryn hallinta ja ohjelmavaltuus eivät ole väliaikaisella allekirjoittajalla tarpeettoman pitkään.
+- Päätä, tuleeko hallintovalta migroidusta yhteisötokenista, neuvostotokenista vai kaksitasoisesta rakenteesta, jossa pienempi neuvosto hoitaa kiireelliset toimet.
+- Siirrä treasury-varat, mint-valtuus, freeze-valtuus ja päivitysvaltuus harkitusti hallittuihin tileihin sen sijaan, että jättäisit ne deployer-lompakoihin.
+- Kirjoita toistuvat Cosmos-ehdotustyypit uudelleen eksplisiittisiksi Solana-toiminnoiksi: treasury-siirrot, parametripäivitykset admin-ohjelmien kautta ja ohjelmapäivitykset hallitun suorituksen kautta.
+
+### Käytännön vastaavuudet
+
+Päivitysvaltuus on allekirjoittaja, jolla on oikeus korvata päivitettävän Solana-ohjelman suoritettava koodi. Cosmoksen ohjelmistopäivitysehdotuksesta tulee yleensä Solanan ohjelmapäivitysehdotus sen jälkeen, kun kyseinen valtuus on siirretty hallinnolle. Treasury- ja yhteisöpoolipäätöksistä tulee yleensä Realmsin treasury-ehdotuksia, jotka hallitut lompakot suorittavat.
+
+Keskeinen suunnitteluvalinta on, kuka voi tehdä ehdotuksia ja kuka voi vetota. Monet migraatiot alkavat turvallisuussyistä neuvoston hallitsemalla Realmilla ja laajenevat kohti laajempaa token-äänestystä, kun token, treasury ja ohjelmavaltuudet on vakiinnutettu Solanaan.
+
+## Vaihe 6: Käyttäjien migraatio ja viestintä [#user-migration]
+
+### Viestintäsuunnitelma
+
+Tämä on suunnitelma, jonka laadit [suunnittelun ja ilmoituksen](#planning-announcement) aikana, nyt toteutettuna todellisilla päivämäärillä. Päivä 0 on julkinen ilmoitus.
+
+| Kanava | Ajoitus | Tarkoitus |
+| --- | --- | --- |
+| Blogikirjoitus | Päivä 0 | Täydet perustelut, aikataulu ja migraation toimintamekaniikka |
+| Discord, Telegram, X | Päivä 0 | Lyhytmuotoinen ilmoitus ja muistutusrytmi |
+| Sähköposti | Päivä 0 | Suora ilmoitus tunnetuille käyttäjille ja kumppaneille |
+| Sivuston, sovelluksen ja explorerin bannerit | Päivä 0 – pysäytykseen | Pysyvä lähtölaskenta ja linkki virallisille migraatiotiedoille |
+| Validaattori- ja pörssiyhteistyö | Ennen julkista lanseerausta | Operatiivinen ennakkovaroitus ja siirtymän koordinointi |
+
+### Migraatioportaalin vaatimukset
+
+- Yhdistä Cosmos- ja Solana-lompakot samassa kulussa. Solana-puolella [wallet-adapter](https://github.com/anza-xyz/wallet-adapter) on vakiintunut React-integraatio, ja [@solana/kit react-app -esimerkki](https://github.com/anza-xyz/kit/tree/main/examples/react-app) näyttää täydellisen yhteydenotto- ja sisäänkirjautumiskulun, joka on rakennettu uudemmilla wallet-standard-hookeilla.
+- Näytä oikeutus ja lunastettava määrä viralliselta snapshotilta.
+- Tue valitsemaasi osoitteiden yhdistämistapaa: näytä ennalta rekisteröidyt kohteet tai pyydä ADR-036-allekirjoitus Cosmos-lompakolta [allekirjoitusclaimeja](#address-linking) varten.
+- Tarjoa tilan seuranta, transaktioallekirjoitukset ja käyttäjälle näkyvä auditointijälki.
+
+Portaali on [Token Migration Architecture](#token-migration-architecture) -osion claim-ohjelman käyttöliittymä: se hakee käyttäjän leafin julkaistusta claims-tiedostosta, hakee Merkle-todisteen, lähettää claim-transaktion ja tuo tuloksena olevan allekirjoituksen näkyviin auditointijälkenä.
+
+### Pörssiyhteistyö
+
+Säilytysalustat tarvitsevat uuden mint-osoitteen, muuntosuhteen, siirtymäpäivän, testitransaktion ja todellisen teknisen yhteyshenkilön. Suuret pörssit tarvitsevat yleensä enemmän varoaikaa kuin yhteisösi.
+
+## Vaihe 7: Cosmos-infrastruktuurin käytöstä poisto [#decommissioning]
+
+### Tee ensin kaikesta inventaario
+
+Solanassa [RPC](/developers/docs/rpc)-palvelut tarjoavat tili- ja transaktiodataa lompakoille, indeksoijille, kojelaudoille ja tukityökaluille. Pidä riittävästi Cosmos-RPC-, LCD-, gRPC- ja explorer-infrastruktuuria käynnissä, jotta käyttäjät voivat tarkistaa historian, kun Solana-puolen tuotteesta tulee totuuden lähde.
+
+```text
+Validators:
+  - primary validator
+  - sentry nodes
+  - seed nodes
+
+API and RPC:
+  - public RPC
+  - LCD or REST
+  - gRPC
+  - websocket
+
+Indexers and explorers:
+  - Mintscan, Big Dipper, internal explorer
+
+Relayers:
+  - Hermes or Go Relayer instances
+
+Storage and DNS:
+  - databases
+  - snapshots
+  - subdomains
+```
+
+### Arkistoi ennen sulkemista
+
+```bash Terminal
+tar -czf chain-archive-final-$(date +%Y%m%d).tar.gz ~/.chain/
+aws s3 cp chain-archive-final-*.tar.gz s3://your-archive-bucket/
+
+chaind export --height=HALT_HEIGHT > final_state_archive.json
+gzip final_state_archive.json
+aws s3 cp final_state_archive.json.gz s3://your-archive-bucket/
+```
+
+Nämä arkistot ovat tärkeitä oikeudellisen tuen, käyttäjäriitojen, treasuryn auditoitavuuden ja historiallisen varmennuksen kannalta.
+
+### Käytöstä poiston järjestys
+
+1. Pysäytä relayerit.
+2. Pysäytä validaattorit ja vie lopullinen tila.
+3. Pidä vain luku -tilaiset RPC- tai LCD-palvelut käynnissä niin kauan, että käyttäjät ja explorerit voivat kysellä historiaa.
+4. Ohjaa vanhat sovellusdomainit uuteen Solana-tuotteeseen.
+5. Siirrä vanha infrastruktuuri eksplisiittiseen arkisto- tai poistotilaan sen sijaan, että sammuttaisit sen hiljaa.
+
+### Rekisterin ja DNS:n siivous
+
+- Päivitä chain-registry ja julkiset dokumentit merkitsemään ketju käytöstä poistetuksi.
+- Ilmoita relayer-operaattoreille ja vastapuolille.
+- Ohjaa uudelleen tai poista käytöstä vanhat RPC-, LCD- ja sovellusdomainit tunnetun aikataulun mukaan.
+- Merkitse vanhat token-tunnisteet vanhentuneiksi markkinadatapinnoissa, missä mahdollista.
+
+## Täysi migraation tarkistuslista [#full-migration-checklist]
+
+### Päätökset ja suunnittelu
+
+- Sovi sisäisesti kohdeketjusta, migraation laajuudesta ja pysäytysikkunasta.
+- Suorita juridinen tarkastus ja omaisuusinventaario.
+- Luokittele sopimukset ja moduulit migroitaviksi, korvattaviksi tai poistettaviksi.
+- Auditoi IBC-kanavat, relayerit, vastapuolet, validaattorit ja pörssiriippuvuudet.
+
+### Yhteisö ja viestintä
+
+- Julkaise foorumilla perustelut ennen sitovaa hallintotoimea.
+- Koordinoi pörssit, validaattorit, relayerit ja vastapuolet ennen julkista ryntäystä.
+- Julkaise toistuva muistutusaikataulu tarkkoine päivämäärineen ja korkeuksineen.
+
+### Cosmoksen sulkeminen
+
+- Aseta ja varmista pysäytyskorkeus kaikilla validaattoreilla.
+- Keskeytä relayerit ja pura IBC tarvittaessa.
+- Vie lopullinen tila ja johda viralliset saldo- ja oikeuskirjanpidot.
+- Arkistoi solmudata ja tilaartefaktit pysyvään tallennukseen.
+
+### SPL-lanseeraus ja migraation mekaniikka
+
+- Luo token mint, metadata, treasury-tilit ja multisig-hallintataso.
+- Varmista, että halt and claim on oikea tie; vertaa sitä [IBC-siltaan](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge).
+- Valitse osoitteiden yhdistämistapa: ennakkorekisteröinti, allekirjoitusclaimit tai molemmat.
+- Määritä lunastamattomien tokenien käytäntö ennen lanseerausta.
+- Ota käyttöön ja harjoittele claim- tai bridge-ohjelmat.
+
+### Hallinnon migraatio
+
+- Luo uusi Realm, neuvosto ja hallitut treasury-tilit ennen kriittisten valtuuksien luovuttamista.
+- Siirrä mint-valtuus, freeze-valtuus, treasuryn hallinta ja ohjelman päivitysvaltuus valittuun hallintajärjestelmään.
+- Päätä, mitkä toiminnot vaativat token-äänestyksen, neuvoston hyväksynnän tai multisig-suorituksen siirtymäkauden aikana.
+
+### Ohjelmien ja tuotteen migraatio
+
+- Luo tilalliset velvoitteet, kuten vesting, escrow ja palkkiot, uudelleen harkitusti.
+- Kirjoita frontend ja tukityökalut uudelleen Solana-lompakoille ja transaktiosemantiikalle.
+
+### Migraation jälkeiset toiminnot
+
+- Seuraa claimien valmistumisastetta ja tukijonoja.
+- Julkaise migraation jälkeinen raportti, jossa on kokonaismäärät, määräajat ja jäännöskäytäntö.
+- Poista käytöstä tai arkistoi jäljellä oleva Cosmos-infrastruktuuri julkisen aikataulun mukaan.
+
+## Opi muilta tiimeiltä [#learn-from-others]
+
+#### Mikä toimi aiemmissa migraatioissa
+
+- Yksisuuntaiset migraatioikkunat, joilla oli julkinen määräaika ja pörssikoordinaatio, loivat kiireen ja korkean valmistumisasteen.
+- Julkiset tarjouspyynnöt tai arviointiprosessit antoivat yhteisölle todellisen päätöksentekokehyksen ylimalkaisen ilmoituksen sijaan.
+- 60–90 päivän pitkät varoajat vähensivät jumiin jääneitä saldoja ja tukikaaosta.
+- Ketjun tilan arkistointi säilytti auditoitavuuden ja historiallisen tukidatan.
+
+#### Mikä epäonnistui
+
+- Lyhyet ilmoitusajat jättivät merkittävän osan tarjonnasta jumiin.
+- Pörssikoordinaation ohittaminen jätti säilytyskäyttäjät jälkeen.
+- Tiimit, jotka eivät arkistoineet tilaa, menettivät auktoritatiivisen tallenteen saldoista ja protokollan historiasta.
+
+## Tapaustutkimus: Sentinel [#case-study-sentinel]
+
+Sentinel ylläpitää hajautettua VPN:ää omalla Cosmos SDK -ketjullaan ja siirtää sen Solanaan tämän polun avulla. Koodi on avointa lähdekoodia repositoriossa [sentinel-solana](https://github.com/sentinel-official/sentinel-solana), joka on monorepo ohjelmille, Go SDK:lle, clientille, daemonille ja snapshot-työkaluille. Mainnet-käyttöönottoa ei ollut julkaistu tämän oppaan kirjoitushetkellä, joten tarkista nykyinen tila repositoriosta.
+
+### Mitä he rakensivat
+
+- **dVPN-ohjelma**, joka korvaa ketjun node-, provider-, plan- ja subscription-moduulit ja jossa käyttäjien ja nodejen välillä on escrow-maksukanavat.
+- **Distributor-ohjelma**, joka maksaa lopullisen snapshotin Token-2022-vaultista allekirjoitusclaimeilla, 128 shardatulla Merkle-juurella, claim-bittikartalla per shardi ja leaveihin kuljetetulla vestingillä.
+- **Go-kielellä kirjoitettu snapshot-työkalu**, joka varmentaa pysäytystilan validaattorijoukkoa vasten ja täsmäyttää jokaisen leafin kokonaistarjontaan.
+- **Go-client**, joka generoidaan ohjelmien IDL-tiedostoista jokaisessa buildissa ja jota SDK ja daemon käyttävät solana-gon kautta.
+
+### Kopioinnin arvoisia suunnitteluvalintoja
+
+- **Ei ennakkorekisteröintiä.** Haltijat allekirjoittavat Cosmos-avaimellaan snapshotin jälkeen, ja allekirjoitus lukitsee Solana-edunsaajan, joten joku muu voi maksaa transaktiomaksun.
+- **Itsensä tarkistava setup.** Viimeinen genesis-vaihe kieltäytyy suorittamasta, ellei juuret vastaa odotettua sitoumusta, vault sisällä ole täsmälleen lunastettavissa olevaa kokonaismäärää, vault plus treasury vastaa mint-tarjontaa ja mint- ja freeze-valtuudet on jo peruttu.
+- **Korjaukset vain ennen viimeistelyä.** Kokonaismäärät ja bittikartat voi korjata
+  asetusvaiheessa. Viimeisen vaiheen jälkeen mikään ylläpitäjän ohje ei voi muuttaa
+  claimeja. Ohjelman päivitysvaltuus on edelleen olemassa, joten säilytä se
+  multisig-lompakossa.

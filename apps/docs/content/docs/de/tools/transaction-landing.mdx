@@ -1,0 +1,424 @@
+---
+title: Transaction Landing
+sidebarTitle: "Transaction Landing"
+description:
+  "So werden Transaktionen im Mainnet aufgenommen: RPC-Anbieter, Sendeeinstellungen, priority fees, Compute-Limits, Wiederholungsversuche, Bestätigungsstufen und Fehlerbehandlung."
+---
+
+## RPC-Infrastruktur
+
+[Öffentliche Endpunkte](/developers/docs/references/clusters#solana-public-rpc-endpoints)
+(`api.mainnet.solana.com`) sind ratenbegrenzt und bieten kein SLA. Sie eignen sich
+für die Entwicklung und sind nicht für Produktions-Workloads gedacht. Verwende
+für die Produktion einen [privaten RPC-Anbieter](https://solana.com/rpc).
+
+Vergleiche bei der Wahl eines RPC-Anbieters Folgendes:
+
+- **Zuverlässigkeit**: ein SLA mit Verfügbarkeitszusage
+- **Latenz**: geografische Nähe zu deinen Nutzern und Servern
+- **Methodenabdeckung**: die RPC-Methoden, die dein Workload benötigt, sowie eine
+  historische Tiefe, die deinen Abstimmungszeitraum abdeckt
+- **Transaction Landing**: Staked Connections, priority fee APIs und Bundle-Unterstützung,
+  sofern dein Workload darauf angewiesen ist
+- **Umgang mit Zugangsdaten**: separate Schlüssel pro Umgebung und eine Möglichkeit,
+  sie zu rotieren
+
+Eine vollständige Liste von RPC-Anbietern findest du im Leitfaden
+[RPC-Infrastrukturanbieter](https://solana.com/rpc).
+
+### Redundante RPC-Konfiguration
+
+Wie jeder Netzwerkdienstanbieter können auch RPC-Anbieter Ausfälle oder Phasen
+eingeschränkter Leistung haben. Damit deine Anwendung widerstandsfähig ist,
+solltest du sie so konfigurieren, dass sie mehrere RPC-Anbieter verwendet.
+
+[Solana Kit](https://github.com/anza-xyz/kit/tree/main/packages/rpc-transport-http)
+bietet eine Bibliothek zum Anpassen von RPC-Transports, mit der du deinen
+eigenen redundanten RPC-Client bauen kannst. Hier ein Beispiel, wie du damit
+einen redundanten RPC-Client erstellen kannst:
+
+```ts
+import { RpcTransport } from "@solana/rpc-spec";
+import { RpcResponse } from "@solana/rpc-spec-types";
+import { createHttpTransport } from "@solana/rpc-transport-http";
+
+// Create a transport for each RPC server
+const transports = [
+  createHttpTransport({ url: "https://mainnet-beta.my-server-1.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-2.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-3.com" })
+];
+
+// Create a wrapper transport that distributes requests to them
+let nextTransport = 0;
+async function roundRobinTransport<TResponse>(
+  ...args: Parameters<RpcTransport>
+): Promise<RpcResponse<TResponse>> {
+  const transport = transports[nextTransport];
+  nextTransport = (nextTransport + 1) % transports.length;
+  return await transport(...args);
+}
+```
+
+Wenn du keine eigenen Routing-Tools bauen möchtest, kannst du einen
+Drittanbieter-Dienst wie [Iron Forge](https://www.ironforge.sanctum.so/) verwenden, der das
+Routing für dich übernimmt.
+
+## Transaction Landing
+
+Im Devnet werden Transaktionen recht problemlos aufgenommen. Im Mainnet konkurrierst du um
+Blockplatz. Um die Chancen zu erhöhen, dass deine Transaktion in einen
+Block aufgenommen wird, solltest du sicherstellen, dass du deine Transaktion korrekt zusammengestellt hast. Das
+bedeutet:
+
+- vor dem Senden der Transaktion einen aktuellen Blockhash einzubinden
+- eine priority fee-Anweisung mit einer wettbewerbsfähigen
+  priority fee in die Transaktion aufzunehmen
+- eine Compute-Unit-Limit-Anweisung in die Transaktion aufzunehmen, mit einem Compute-Unit-Limit,
+  das auf den geschätzten für die Transaktion benötigten Compute Units basiert
+
+Außerdem solltest du weitere Tools wie Jito Bundles in Betracht ziehen, um die
+Chancen zu erhöhen, dass deine Transaktion in einen Block aufgenommen wird. Sehen wir uns diese Tools
+genauer an.
+
+### Konfiguration für das Senden von Transaktionen
+
+Konfiguriere beim Senden von Transaktionen im Mainnet diese Parameter für optimale
+Landing-Raten:
+
+**Blockhash-Verwaltung:**
+
+- Mit dem Commitment `confirmed` abrufen
+- Speichere den von `getLatestBlockhash` zurückgegebenen Wert `lastValidBlockHeight` – er zeigt
+  dir, wann deine Transaktion abläuft
+- Ein Blockhash ist für 150 Blöcke gültig, bei 200-ms-Slots etwa 30 Sekunden. Zur
+  Umrechnung von Slots in Echtzeit siehe
+  [Settlement und Finalität](/developers/docs/defi/finality)
+
+**Sendeoptionen:**
+
+- `maxRetries: 0` – Automatische RPC-Wiederholungen deaktivieren. Übernimm die Wiederholungsversuche selbst,
+  damit du den Blockhash bei Bedarf erneuern kannst.
+- `skipPreflight: true` – Simulation vor dem Senden überspringen. Verwende dies nur, wenn die
+  Transaktion bereits simuliert wurde, zum Beispiel um ihre Compute Units
+  zu schätzen. Lass es andernfalls auf `false`, damit die Simulation Fehler erkennt, bevor eine Gebühr
+  anfällt.
+
+```typescript
+import { createSolanaRpc } from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+
+// 1. Get blockhash with confirmed commitment
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// 2. Build and sign your transaction with the blockhash
+// ... (transaction building code)
+
+// 3. Send with production settings
+const signature = await rpc
+  .sendTransaction(encodedTransaction, {
+    encoding: "base64",
+    maxRetries: 0n, // Handle retries yourself
+    skipPreflight: true, // Only after the transaction has been simulated
+    preflightCommitment: "confirmed"
+  })
+  .send();
+
+// 4. Track expiration using lastValidBlockHeight
+const { lastValidBlockHeight } = latestBlockhash;
+// Stop retrying when current block height exceeds lastValidBlockHeight
+```
+
+### priority fees verwenden
+
+Jede Solana-Transaktion erfordert eine Transaktionsgebühr, die in SOL bezahlt wird. Die Transaktions-
+gebühren bestehen aus zwei Teilen: der Basisgebühr und der priority fee. Die Hälfte der
+Basisgebühr wird verbrannt, die andere Hälfte geht an die Validatoren, die die
+Transaktion verarbeiten. Die priority fee ist eine optionale Gebühr, die die Wahrscheinlichkeit erhöht, dass der
+aktuelle Leader deine Transaktion verarbeitet.
+
+**So funktionieren Fee:**
+
+```
+Total fee = Base fee (5,000 lamports per signature) + Priority fee
+Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
+Priority fee (v1 only) = Absolute total in lamports set in the message config
+```
+
+Die Basisgebühr ist eine Protokollkonstante; siehe
+[Transaktions-Fee](/developers/docs/core/fees). Die Höhe der priority fee ändert sich mit der
+Nachfrage, lies daher die aktuelle Verteilung über
+[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)
+oder die Fee-API eines Anbieters aus, statt sie der Dokumentation zu entnehmen.
+
+**Beispielimplementierung:**
+
+Das Paket
+[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)
+stellt eine Hilfsfunktion bereit, mit der sich die Anweisung für den Compute-Unit-
+Preis (in Micro-Lamports) einfach aktualisieren oder an eine Transaktion anhängen lässt.
+
+```typescript
+import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
+
+const tx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([myInstructions], m),
+  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+);
+```
+
+**Fee-Schätzungen abrufen:** Die meisten RPC-Anbieter bieten priority fee APIs an:
+
+- [Carbium Priority Fee API](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
+- [Helius Priority Fee API](https://docs.helius.dev/solana-apis/priority-fee-api)
+- [QuickNode Priority Fee Add-on](https://marketplace.quicknode.com/add-on/solana-priority-fee)
+- [Triton Priority Fees API](https://docs.triton.one/chains/solana/improved-priority-fees-api)
+
+Die vollständige Fee-Mechanik findest du unter [Transaktions-Fee](/developers/docs/core/fees) und in unserem
+Leitfaden:
+[So fügst du einer Transaktion priority fees hinzu](/developers/cookbook/transactions/add-priority-fees).
+
+### Compute Units optimieren
+
+Compute ist auf Solana im Grunde ein Maß für die Menge an Arbeit, die das Programm
+leistet. Eine Transaktion darf höchstens 1,4 Millionen Compute Units verbrauchen, eine feste Obergrenze. Die
+Limits pro Block und pro beschreibbarem Konto sind über Feature Gates gesteuert
+([SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md),
+[SIMD-0306](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0306-raise-account-cu-limits.md))
+und skalieren mit der Slot-Zeit gemäß
+[SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md).
+Bei der aktuellen Zielzeit von 200 ms betragen sie 50 Millionen Compute Units pro Block und 20
+Millionen pro beschreibbarem Konto und Block. Prüfe die aktuellen Werte anhand der
+aktiven Feature Gates; [Compute Budget](/developers/docs/core/fees/compute-budget)
+erklärt den Mechanismus.
+
+Beim Einreichen einer Transaktion musst du die Menge an Compute schätzen, die
+verbraucht wird, und das Compute-Unit-Limit entsprechend setzen – das ist im Grunde
+eine Anforderung, wie viel der Gesamtkapazität für deine
+Transaktion reserviert werden soll. In der Praxis heißt das: Eine korrekte Schätzung der
+für deine Transaktion benötigten Compute Units ist entscheidend dafür, dass deine Transaktion in
+einen Block aufgenommen wird (und wichtig für die Verwaltung deiner priority fees).
+
+Die Solana JSON RPC API hat eine
+Methode [`simulatetransaction`](/developers/docs/rpc/http/simulatetransaction), mit der sich die für eine Transaktion benötigten Compute Units
+schätzen lassen, einschließlich einer Schätzung der Compute Units, die verbraucht werden.
+[`@solana/kit`](https://github.com/anza-xyz/kit) stellt Hilfsfunktionen bereit, die die Ressourcenlimits einer Transaktion
+schätzen und in einem Schritt in der Nachricht setzen
+(intern mit der Methode `simulatetransaction`). Bei Transaktionen der Version 1
+schätzen diese Helfer auch das Limit für die Größe der geladenen Konten-Daten.
+
+```ts
+import {
+  estimateResourceLimitsFactory,
+  estimateAndSetResourceLimitsFactory
+} from "@solana/kit";
+
+const estimateResourceLimits = estimateResourceLimitsFactory({ rpc });
+const estimateAndSetResourceLimits = estimateAndSetResourceLimitsFactory(
+  estimateResourceLimits
+);
+const txWithResourceLimits = await estimateAndSetResourceLimits(tx);
+```
+
+<Info>
+  Wenn du Transaktionen mit einem Kit-Plugin-Client erstellst und sendest, brauchst du
+  diesen Schritt in der Regel nicht – der Client fügt die Compute-Budget-Anweisungen beim
+  Senden (`.sendTransaction()`) automatisch hinzu. Der oben beschriebene manuelle Ablauf gilt für den Fall, dass du
+  Transaktionen direkt mit `@solana/kit` zusammenstellst.
+</Info>
+
+Wenn du in der Produktion denselben Transaktionstyp mehrfach wiederholst,
+solltest du erwägen, die Compute-Schätzung für diesen Transaktionstyp zu cachen, um den Aufwand
+der Schätzung der Compute Units bei jedem Mal zu vermeiden.
+
+### Jito Bundles
+
+Jito Bundles fassen mehrere Transaktionen zusammen, sodass sie atomar und in
+der angegebenen Reihenfolge ausgeführt werden, wenn ein mit Jito verbundener Leader sie aufnimmt. Bundles werden mit einem Tip an das
+Jito-Netzwerk übermittelt; dieser ist ein Anreiz für die Aufnahme, aber keine
+Garantie dafür.
+
+**Ressourcen:**
+
+- [Jito-Dokumentation](https://docs.jito.wtf/lowlatencytxnsend/)
+- [🎥 Video: Jito Bundles](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
+- [QuickNode-Leitfaden zu Jito Bundles](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+
+### Wiederholungsstrategien
+
+Transaktionen können aus vielen Gründen fehlschlagen. Anders als herkömmliche Zahlungs-APIs, die
+sofort Erfolg oder Misserfolg zurückmelden, erfordert eine Solana-Transaktion eine Nachverfolgung
+der Bestätigung.
+
+**Zentrale Konzepte:**
+
+- **Ablauf des Blockhashs**: Eine Transaktion ist ab ihrem Blockhash 150 Blöcke lang gültig,
+  bei 200-ms-Slots etwa 30 Sekunden. Die Zeit variiert mit der Blockproduktion,
+  verwende daher `lastValidBlockHeight`, um zu erkennen, ob der Blockhash
+  abgelaufen ist
+- **Idempotenz**: Das erneute Senden derselben signierten Transaktion ist unbedenklich; sie trägt
+  dieselbe Signatur und wird höchstens einmal ausgeführt. Eine mit einem neuen
+  Blockhash neu erstellte Transaktion ist eine neue Transaktion, baue sie also erst neu auf, wenn der Blockhash der ursprünglichen
+  abgelaufen ist
+- **Exponentielles Backoff**: Überlaste das Netzwerk nicht mit schnellen Wiederholungen
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  sendAndConfirmTransactionFactory,
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED
+} from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+const rpcSubscriptions = createSolanaRpcSubscriptions(process.env.RPC_WSS_URL!);
+
+const sendAndConfirmTransaction = sendAndConfirmTransactionFactory({
+  rpc,
+  rpcSubscriptions
+});
+
+// Send with automatic confirmation tracking and block height monitoring
+try {
+  await sendAndConfirmTransaction(signedTransaction, {
+    commitment: "confirmed",
+    // Optional: abort after 45 seconds
+    abortSignal: AbortSignal.timeout(45_000)
+  });
+} catch (e) {
+  if (isSolanaError(e, SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED)) {
+    // Blockhash expired—rebuild transaction with fresh blockhash and retry
+    rebuildAndRetryTransaction(); // implement your own logic for rebuilding and retrying the transaction
+  }
+  throw e;
+}
+```
+
+Die `sendAndConfirmTransactionFactory` aus `@solana/kit` übernimmt das Bestätigungs-
+Polling und die Verfolgung der Blockhöhe automatisch. Sie wirft
+`SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED`, wenn der Blockhash der Transaktion abläuft,
+ein Zeichen dafür, dass du die Transaktion mit einem frischen Blockhash neu erstellen musst.
+
+### Weitere Ressourcen
+
+- [Bestätigung & Finalität](/developers/docs/core/transactions/confirmation)
+- [Helius: How to Land Transactions on Solana](https://www.helius.dev/blog/how-to-land-transactions-on-solana)
+- [QuickNode: Strategies to Optimize Solana Transactions](https://www.quicknode.com/docs/solana/transactions)
+
+## Bestätigungsstufen verstehen
+
+Solana bietet drei Commitment-Stufen:
+
+| Stufe       | Definition                | Anwendungsfall                             |
+| ----------- | ------------------------- | ------------------------------------ |
+| `processed` | In einem Block, noch nicht abgestimmt | Nur für unmittelbares Feedback in der Oberfläche    |
+| `confirmed` | Wie `finalized`       | Bestehender Code; Entfernung geplant   |
+| `finalized` | Von Validatoren zertifiziert   | Anzeige für Nutzer und Aufzeichnungen      |
+
+Ein Block wird etwa 150 Millisekunden nach seiner Erzeugung finalisiert, und
+`confirmed` meldet denselben Block, das Warten auf `finalized` kostet also nichts
+extra. Verwende `finalized` für alles, was in ein maßgebliches Buchführungssystem einfließt. Verkürze jedes
+Timeout, jeden Wiederholungsversuch und jede Verzögerung in der Oberfläche, die auf eine Wartezeit von mehreren Sekunden ausgelegt war.
+[Settlement und Finalität](/developers/docs/defi/finality) erklärt, wie Finalität
+funktioniert, welche Stufe für den Blockhash und welche für das Ergebnis zu verwenden ist und warum
+Protokoll-Finalität nicht dasselbe ist wie rechtliche Endgültigkeit.
+
+Mehr zur Prüfung des Transaktionsstatus findest du unter
+[Interaktion mit Solana](/developers/docs/payments/interacting-with-solana).
+
+## Fehlerbehandlung
+
+Solana Kit stellt typisierte Fehler über `isSolanaError()` bereit. Verwende spezifische Fehlercodes
+statt Zeichenfolgenabgleich:
+
+```typescript
+import {
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE,
+  SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+  SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND,
+  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  type SolanaErrorCode
+} from "@solana/kit";
+
+function handlePaymentError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  // Errors arrive wrapped, sometimes several levels deep (for example
+  // "Transaction simulation failed" from client.sendTransaction), with the
+  // specific code further down the `cause` chain. Check every level.
+  const chain: unknown[] = [];
+  for (let c: unknown = error; c; c = isSolanaError(c) ? c.cause : undefined) {
+    chain.push(c);
+  }
+  const has = (code: SolanaErrorCode) =>
+    chain.some((c) => isSolanaError(c, code));
+
+  // Blockhash expired—rebuild and retry
+  if (
+    has(SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED) ||
+    has(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+  ) {
+    return { message: "Transaction expired—rebuilding", retryable: true };
+  }
+
+  // Insufficient SOL for fees
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE)) {
+    return { message: "Not enough SOL for fees", retryable: false };
+  }
+
+  // Fee payer account has never been funded ("no record of a prior credit")
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND)) {
+    return { message: "Fee payer account is not funded", retryable: false };
+  }
+
+  // Insufficient SOL or token balance: the System Program and the Token
+  // programs both return custom error 1. Other programs use code 1 for
+  // other errors, so check `context.index` if your transaction calls them.
+  if (
+    chain.some(
+      (c) =>
+        isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) &&
+        c.context.code === 1
+    )
+  ) {
+    return { message: "Insufficient balance", retryable: false };
+  }
+
+  // Unknown error
+  console.error("Payment error:", error);
+  return { message: "Payment failed—please retry", retryable: true };
+}
+```
+
+Fehler der Preflight-Simulation werden mit einem übergeordneten Fehler `Transaction simulation
+failed` abgelehnt und tragen den spezifischen Code weiter unten in der `cause`-Kette, weshalb
+der Handler jede Ebene prüft. `BLOCK_HEIGHT_EXCEEDED` wird auf der
+obersten Ebene geworfen.
+
+**Häufige Fehlercodes:**
+
+| Fehlercode                   | Ursache                 | Behebung                                                                                                 |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `BLOCK_HEIGHT_EXCEEDED`      | Blockhash abgelaufen     | Mit frischem Blockhash neu erstellen                                                                             |
+| `BLOCKHASH_NOT_FOUND`        | Blockhash nicht gefunden   | Mit frischem Blockhash neu erstellen                                                                             |
+| `INSUFFICIENT_FUNDS_FOR_FEE` | Nicht genug SOL        | Fee Payer aufladen oder [Fee-Abstraktion](/developers/docs/payments/send-payments/payment-processing/fee-abstraction) nutzen |
+| `INSTRUCTION_ERROR__CUSTOM` (Code 1) | Nicht genug SOL oder Token für die Überweisung | Nutzer benötigt mehr Guthaben                                                          |
+| `ACCOUNT_NOT_FOUND`          | Konto fehlt oder Fee Payer nicht aufgeladen | Fee Payer aufladen oder das ATA in der Transaktion erstellen |
+
+## Gasless-Transaktionen
+
+Nutzer erwarten, in Stablecoins zu bezahlen, statt SOL für Netzwerkgebühren zu beschaffen. Gasless-
+Transaktionen lösen dieses Problem – ähnlich wie Venmo-Nutzer nicht an ACH-Gebühren denken.
+Siehe
+[Fee-Abstraktion](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)
+für die vollständige Implementierung.

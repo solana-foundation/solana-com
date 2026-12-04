@@ -1,0 +1,1134 @@
+---
+title: Transaktion rakenne
+sidebarTitle: "Transaktion rakenne"
+description:
+  "Solana-transaktion anatomia: allekirjoitukset, viestin muoto, otsikko, tilien osoitteet, blockhash, käännetyt instruktiot, binäärikoodaus ja kokorajoitus."
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: Signatures, Message (Header, Account addresses, Recent blockhash, Instructions), Transaction binary format, SOL transfer example */}
+
+<Info>
+  **Yhteenveto**
+
+  Transaktio koostuu allekirjoituksista ja viestistä. Viesti sisältää otsikon,
+  tilien osoitteet, viimeisimmän blockhashin ja käännetyt instruktiot.
+  Serialisoidun transaktion enimmäiskoko on 1 232 tavua (v1-formaatissa 4 096 tavua).
+</Info>
+
+[`Transaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction/src/lib.rs#L193)
+-rakenteella on kaksi ylätason kenttää:
+
+- `signatures`: allekirjoitusten taulukko
+- `message`: transaktion tiedot, mukaan lukien käsiteltävien
+  instruktioiden luettelo
+
+```rust Transaction
+pub struct Transaction {
+    pub signatures: Vec<Signature>,
+    pub message: Message,
+}
+```
+
+<Frame caption="Transaktio koostuu allekirjoituksista ja viestistä, jonka ne allekirjoittavat.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/tx_format-light.svg" alt="A transaction is its signatures plus the message they sign." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/tx_format.svg" alt="A transaction is its signatures plus the message they sign." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/tx_format-sm-light.svg" alt="A transaction is its signatures plus the message they sign." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/tx_format-sm.svg" alt="A transaction is its signatures plus the message they sign." />
+</Frame>
+
+Transaktion serialisoitu kokonaiskoko ei saa ylittää arvoa
+[`PACKET_DATA_SIZE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/packet/src/lib.rs#L32)
+(1 232 tavua). Tämä raja on 1 280 tavua (IPv6:n vähimmäis-MTU) vähennettynä
+48 tavulla verkko-otsikoita varten (40 tavua IPv6 + 8 tavua fragmenttiotsikko). Nämä 1 232
+tavua sisältävät sekä [`signatures`](#signatures)-taulukon että
+[`message`](#message)-structin.
+
+<Info>
+  **v1-transaktiot nostavat rajan 4 096 tavuun**
+
+  Tämä sivu kuvaa legacy-transaktioformaatin, jota myös v0-formaatti
+  noudattaa lukuun ottamatta versioetuliitettä ja address lookup table -taulukoita. [v1-formaatti](/developers/docs/core/transactions/versioned-transactions#v1-format)
+  nostaa kokorajan 4 096 tavuun ja käyttää erilaista siirtoasettelua.
+</Info>
+
+<Frame caption="Allekirjoitusten ja viestin on yhdessä mahduttava yhteen 1 232 tavun pakettiin.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/issues_with_legacy_txs-light.svg" alt="Signatures and message together must fit in one 1,232-byte packet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/issues_with_legacy_txs.svg" alt="Signatures and message together must fit in one 1,232-byte packet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/issues_with_legacy_txs-sm-light.svg" alt="Signatures and message together must fit in one 1,232-byte packet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/issues_with_legacy_txs-sm.svg" alt="Signatures and message together must fit in one 1,232-byte packet." />
+</Frame>
+
+## Allekirjoitukset
+
+`signatures`-kenttä on pakattuun muotoon koodattu taulukko
+[`Signature`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/signature/src/lib.rs#L34)
+-arvoja. Jokainen `Signature` on serialisoidun `Message`-viestin 64-tavuinen Ed25519-allekirjoitus,
+joka on allekirjoitettu allekirjoittajatilin yksityisellä avaimella. Jokaista
+transaktion instruktioissa viitattua [allekirjoittajatiliä](#account-addresses) kohden
+tarvitaan yksi allekirjoitus.
+
+Jokainen allekirjoitus tuotetaan yksityisellä avaimella. Se, missä avain sijaitsee – paikallinen
+keypair, pilvipohjainen HSM tai KMS vai hallinnoitu lompakkopalvelu – on tuotantoympäristön
+suunnittelupäätös. Katso
+[Allekirjoittaminen tuotannossa](/developers/docs/core/transactions/signing-in-production).
+
+Taulukon ensimmäinen allekirjoitus kuuluu **kulujen maksajalle** (fee payer), tilille, joka
+maksaa transaktion
+[perusmaksun ja priorisointimaksun](/developers/docs/core/fees/fee-structure#base-fee). Tämä
+ensimmäinen allekirjoitus toimii myös **transaktiotunnisteena**, jolla transaktio
+haetaan verkosta. Transaktiotunnisteesta käytetään yleisesti nimitystä
+**transaktion allekirjoitus**.
+
+Kulujen maksajan vaatimukset:
+
+- Sen on oltava viestin ensimmäinen tili (indeksi 0) ja allekirjoittaja.
+- Sen on oltava tili, jonka omistaja on System Program, tai nonce-tili (tarkistaa
+  [`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)).
+- Tilillä on oltava vähintään kulujen kokonaismäärä (nonce-tilillä kulut sekä
+  tilin vuokravapaa vähimmäissaldo); muuten transaktio epäonnistuu virheeseen
+  `InsufficientFundsForFee`.
+- Tili ei saa muuttua vuokravapaasta vuokraa maksavaksi, kun kulu veloitetaan:
+  vuokravapaan kulujen maksajan saldon on pysyttävä vähintään vuokravapaan vähimmäissaldon tasolla tai tyhjennyttävä täsmälleen 0 lamports-yksikköön. Muuten transaktio epäonnistuu virheeseen
+  `InsufficientFundsForRent`.
+
+## Viesti
+
+`message`-kenttä on
+[`Message`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/legacy.rs#L161)
+-struct, joka sisältää transaktion hyötykuorman:
+
+- `header`: viestin [otsikko](#header)
+- `account_keys`: taulukko transaktion instruktioiden tarvitsemista
+  [tilien osoitteista](#account-addresses)
+- `recent_blockhash`: [blockhash](#recent-blockhash), joka toimii transaktion aikaleimana
+- `instructions`: taulukko [instruktioita](#instructions)
+
+```rust Message
+pub struct Message {
+    /// The message header, identifying signed and read-only `account_keys`.
+    pub header: MessageHeader,
+
+    /// All the account keys used by this transaction.
+    #[serde(with = "short_vec")]
+    pub account_keys: Vec<Pubkey>,
+
+    /// The id of a recent ledger entry.
+    pub recent_blockhash: Hash,
+
+    /// Programs that will be executed in sequence and committed in
+    /// one atomic transaction if all succeed.
+    #[serde(with = "short_vec")]
+    pub instructions: Vec<CompiledInstruction>,
+}
+```
+
+### Otsikko
+
+`header`-kenttä on
+[`MessageHeader`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/lib.rs#L109)
+-struct, jossa on kolme `u8`-kenttää. Ne jakavat `account_keys`-taulukon
+oikeusryhmiin:
+
+- `num_required_signatures`: transaktion vaatimien
+  allekirjoitusten kokonaismäärä.
+- `num_readonly_signed_accounts`:
+  allekirjoittavien tilien määrä, jotka ovat vain luku -tilassa.
+- `num_readonly_unsigned_accounts`:
+  allekirjoittamattomien tilien määrä, jotka ovat vain luku -tilassa.
+
+```rust MessageHeader
+pub struct MessageHeader {
+    /// The number of signatures required for this message to be considered
+    /// valid. The signers of those signatures must match the first
+    /// `num_required_signatures` of [`Message::account_keys`].
+    pub num_required_signatures: u8,
+
+    /// The last `num_readonly_signed_accounts` of the signed keys are read-only
+    /// accounts.
+    pub num_readonly_signed_accounts: u8,
+
+    /// The last `num_readonly_unsigned_accounts` of the unsigned keys are
+    /// read-only accounts.
+    pub num_readonly_unsigned_accounts: u8,
+}
+```
+
+<Info>
+  **Legacy- ja versioidut viestietuliitteet**
+
+  Legacy-transaktioviestissä viestin ensimmäinen tavu on
+  `num_required_signatures`, jota seuraavat kaksi muuta `MessageHeader`-tavua.
+  Versioidussa transaktioviestissä ensimmäinen tavu on sen sijaan versioetuliite;
+  kolmitavuinen `MessageHeader` alkaa heti tämän etuliitteen jälkeen. Katso
+  [versioidut transaktiot](/developers/docs/core/transactions/versioned-transactions),
+  joissa on v0- ja v1-viestien täydelliset asettelut.
+</Info>
+
+<Frame caption="Otsikon kolme lukumäärää määrittävät jokaiselle account_keys-taulukon tilille sen oikeudet.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/message_header-light.svg" alt="The header's three counts give every account in account_keys its permissions." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/message_header.svg" alt="The header's three counts give every account in account_keys its permissions." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/message_header-sm-light.svg" alt="The header's three counts give every account in account_keys its permissions." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/message_header-sm.svg" alt="The header's three counts give every account in account_keys its permissions." />
+</Frame>
+
+### Tilien osoitteet
+
+[`account_keys`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/legacy.rs#L168)
+-kenttä on pakattuun muotoon koodattu julkisten avainten taulukko. Jokainen alkio tunnistaa
+tilin, jota vähintään yksi transaktion instruktioista käyttää. Taulukon on
+sisällettävä jokainen tili, ja sen on noudatettava tätä tiukkaa järjestystä:
+
+1. Allekirjoittaja + kirjoitettava
+2. Allekirjoittaja + vain luku
+3. Ei-allekirjoittaja + kirjoitettava
+4. Ei-allekirjoittaja + vain luku
+
+<Note>
+  Tämän tiukan järjestyksen ansiosta `account_keys`-taulukko voidaan yhdistää viestin
+  [`header`](#header)-kentän kolmeen lukumäärään, jolloin jokaisen tilin oikeudet voidaan päätellä
+  ilman tilikohtaisia metatietolippuja. Otsikon lukumäärät
+  jakavat taulukon yllä lueteltuihin neljään oikeusryhmään.
+</Note>
+
+<Frame caption="Tilien osoitteet on järjestetty oikeuksien mukaan; otsikon lukumäärät merkitsevät rajat.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/compat_array_of_account_addresses-light.svg" alt="Account addresses are ordered by permission; the header counts mark the boundaries." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/compat_array_of_account_addresses.svg" alt="Account addresses are ordered by permission; the header counts mark the boundaries." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/compat_array_of_account_addresses-sm-light.svg" alt="Account addresses are ordered by permission; the header counts mark the boundaries." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/compat_array_of_account_addresses-sm.svg" alt="Account addresses are ordered by permission; the header counts mark the boundaries." />
+</Frame>
+
+### Viimeisin blockhash
+
+`recent_blockhash`-kenttä on 32-tavuinen hash, jolla on kaksi tarkoitusta:
+
+1. **Aikaleima**: todistaa, että transaktio on luotu äskettäin.
+2. **Kaksoiskäsittelyn esto**: estää saman transaktion käsittelyn kahdesti.
+
+Blockhash vanhenee 150 lohkon jälkeen, eli noin 30 sekunnissa, kun slot-aika on 200 ms. Jos blockhash ei ole enää voimassa, kun
+transaktio saapuu, se hylätään virheellä `BlockhashNotFound`, ellei kyseessä
+ole kelvollinen [durable nonce -transaktio](/developers/docs/core/transactions/durable-nonces).
+
+<Note>
+  RPC-metodilla [`getLatestBlockhash`](/developers/docs/rpc/http/getlatestblockhash)
+  saat haettua nykyisen blockhashin ja viimeisen lohkokorkeuden, johon asti
+  blockhash on voimassa.
+</Note>
+
+### Instruktiot
+
+[`instructions`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/legacy.rs#L176)
+-kenttä on pakattuun muotoon koodattu taulukko
+[`CompiledInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/message/src/compiled_instruction.rs#L21)
+-structeja. Jokainen `CompiledInstruction` viittaa tileihin `account_keys`-taulukon indeksillä
+eikä täydellä julkisella avaimella. Se sisältää:
+
+1. `program_id_index`: indeksi `account_keys`-taulukkoon,
+   joka tunnistaa kutsuttavan ohjelman.
+2. `accounts`: taulukko `account_keys`-indeksejä,
+   jotka määrittävät ohjelmalle välitettävät tilit.
+3. `data`: tavutaulukko, joka sisältää instruktion
+   erottimen (discriminator) ja serialisoidut argumentit.
+
+```rust CompiledInstruction
+pub struct CompiledInstruction {
+    /// Index into the transaction keys array indicating the program account that executes this instruction.
+    pub program_id_index: u8,
+    /// Ordered indices into the transaction keys array indicating which accounts to pass to the program.
+    #[serde(with = "short_vec")]
+    pub accounts: Vec<u8>,
+    /// The program input data.
+    #[serde(with = "short_vec")]
+    pub data: Vec<u8>,
+}
+```
+
+<Frame caption="Jokainen käännetty instruktio nimeää ohjelmansa ja tilinsä account_keys-taulukon indeksien avulla.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/compact_array_of_ixs-light.svg" alt="Each compiled instruction names its program and accounts by index into account_keys." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/compact_array_of_ixs.svg" alt="Each compiled instruction names its program and accounts by index into account_keys." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/compact_array_of_ixs-sm-light.svg" alt="Each compiled instruction names its program and accounts by index into account_keys." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/compact_array_of_ixs-sm.svg" alt="Each compiled instruction names its program and accounts by index into account_keys." />
+</Frame>
+
+## Transaktion binäärimuoto
+
+Transaktiot serialisoidaan pakatulla koodausmenetelmällä. Kaikki vaihtelevan pituiset
+taulukot (allekirjoitukset, tiliavaimet, instruktiot) alkavat compact-u16-
+pituuskoodauksella. Tämä formaatti käyttää arvoille 0–127 yhtä tavua ja suuremmille
+arvoille 2–3 tavua.
+
+**Legacy-transaktion asettelu** (siirrettäessä verkossa):
+
+| Kenttä                     | Koko                          | Kuvaus                                     |
+| ------------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`          | 1–3 tavua (compact-u16)       | Allekirjoitusten määrä                            |
+| `signatures`              | `num_signatures` x 64 tavua   | Ed25519-allekirjoitukset                              |
+| `num_required_signatures` | 1 tavu                        | `MessageHeader`-kenttä 1                         |
+| `num_readonly_signed`     | 1 tavu                        | `MessageHeader`-kenttä 2                         |
+| `num_readonly_unsigned`   | 1 tavu                        | `MessageHeader`-kenttä 3                         |
+| `num_account_keys`        | 1–3 tavua (compact-u16)       | Staattisten tiliavainten määrä                   |
+| `account_keys`            | `num_account_keys` x 32 tavua | Julkiset avaimet                                     |
+| `recent_blockhash`        | 32 tavua                      | Blockhash                                       |
+| `num_instructions`        | 1–3 tavua (compact-u16)       | Instruktioiden määrä                          |
+| `instructions`            | vaihteleva                      | [Käännettyjen instruktioiden](#instructions) taulukko |
+
+Jokainen käännetty instruktio serialisoidaan seuraavasti:
+
+| Kenttä              | Koko                    | Kuvaus                |
+| ------------------ | ----------------------- | -------------------------- |
+| `program_id_index` | 1 tavu                  | Indeksi tiliavaimiin    |
+| `num_accounts`     | 1–3 tavua (compact-u16) | Tili-indeksien määrä  |
+| `account_indices`  | `num_accounts` x 1 tavu | Tiliavainten indeksit        |
+| `data_len`         | 1–3 tavua (compact-u16) | Kentän instruction data pituus |
+| `data`             | `data_len` tavua        | Jäsentämätön instruction data    |
+
+### Koon laskeminen
+
+Kun `PACKET_DATA_SIZE` = 1 232 tavua, käytettävissä oleva tila voidaan
+laskea:
+
+```
+Total = 1232 bytes
+ - compact-u16(num_sigs)          # 1 byte
+ - num_sigs * 64                  # signature bytes
+ - 3                              # message header
+ - compact-u16(num_keys)          # 1 byte
+ - num_keys * 32                  # account key bytes
+ - 32                             # recent blockhash
+ - compact-u16(num_ixs)           # 1 byte
+ - sum(instruction_sizes)         # per-instruction overhead + data
+```
+
+## Esimerkki: SOL-siirtotransaktio
+
+Alla oleva kaavio näyttää, miten transaktiot ja instruktiot toimivat yhdessä, jotta
+käyttäjät voivat olla vuorovaikutuksessa verkon kanssa. Tässä esimerkissä SOL-varoja siirretään tililtä
+toiselle.
+
+Lähettäjätilin
+[metatiedot](/developers/docs/core/instructions/instruction-structure#account-metadata)
+osoittavat, että sen on allekirjoitettava transaktio. Näin System Program
+voi vähentää lamports-yksiköitä. Sekä lähettäjän että vastaanottajan tilien on oltava kirjoitettavia, jotta
+niiden lamport-saldo voi muuttua. Instruktion suorittamiseksi
+lähettäjän lompakko lähettää transaktion, joka sisältää sen allekirjoituksen sekä
+viestin, jossa on SOL-siirtoinstruktio.
+
+<Frame caption="Lähettäjä allekirjoittaa; instruktio listaa lähettäjän kirjoitettavaksi allekirjoittajaksi ja vastaanottajan kirjoitettavaksi tiliksi.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/sol-transfer-light.svg" alt="The sender signs; the instruction lists the sender as a writable signer and the receiver as writable." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/sol-transfer.svg" alt="The sender signs; the instruction lists the sender as a writable signer and the receiver as writable." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/sol-transfer-sm-light.svg" alt="The sender signs; the instruction lists the sender as a writable signer and the receiver as writable." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/sol-transfer-sm.svg" alt="The sender signs; the instruction lists the sender as a writable signer and the receiver as writable." />
+</Frame>
+
+Kun transaktio on lähetetty, System Program käsittelee siirtoinstruktion
+ja päivittää molempien tilien lamport-saldon.
+
+<Frame caption="System Program veloittaa lähettäjää ja hyvittää vastaanottajaa.">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/sol-transfer-process-light.svg" alt="The System Program debits the sender and credits the receiver." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/sol-transfer-process.svg" alt="The System Program debits the sender and credits the receiver." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/sol-transfer-process-sm-light.svg" alt="The System Program debits the sender and credits the receiver." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/sol-transfer-process-sm.svg" alt="The System Program debits the sender and credits the receiver." />
+</Frame>
+
+<Warning>
+
+**Tarkista vastaanottaja ennen SOL-varojen lähettämistä**
+
+System Program -siirto lisää lamports-yksiköitä **mihin tahansa** tiliin. Protokollatasolla ei ole
+tarkistusta siitä, voiko vastaanottaja siirtää SOL-varat takaisin pois. Lamports-yksiköitä voi
+siirtää pois vain tilin omistajaohjelma, joten SOL-varojen lähettäminen
+[token mint](/developers/docs/tokens/basics/create-mint) -tilille, ohjelmalle tai
+[PDA](/developers/docs/core/pda)-osoitteelle, jota et hallitse, **voi johtaa varojen pysyvään menetykseen** – vain
+omistajaohjelman määrittämä valtuutettu taho voi palauttaa ne. Jos SOL lähetetään kohteeseen
+[token account](/developers/docs/tokens/basics/create-token-account), sen voi palauttaa vain kyseisen
+tilin omistaja, ei koskaan lähettäjä.
+
+SPL-**token**-siirrot suojaavat osittain itse itseään: Token Program hylkää
+siirron, jonka tilit eivät vastaa odotettua mintiä. Natiiveilla **SOL**-siirroilla
+ei ole tällaista suojaa, joten lähettäjän on tarkistettava vastaanottaja ennen allekirjoittamista. Katso
+[Osoitteen vahvistaminen](/developers/docs/payments/send-payments/verify-address), jossa on täydellinen
+luokituslogiikka.
+
+</Warning>
+
+Alla oleva esimerkki näyttää yllä olevien kaavioiden mukaisen koodin. Katso System
+Programin
+[`transfer`-funktio](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/system/src/system_processor.rs#L210).
+
+<Note>
+  Rust-välilehti vaatii `solana-sdk` 4.x:n, joka vastaa nykyistä
+  `solana-client`-kirjastoa. Uusimman `solana-sdk`-version (5.x) kanssa transaktiotyyppi ei
+  enää vastaa sitä, mitä `solana-client` odottaa. Asenna riippuvuudet
+  seuraavasti:
+
+  ```bash
+  cargo add solana-sdk@4 solana-client solana-commitment-config anyhow
+  cargo add tokio --features full
+  cargo add solana-system-interface --features bincode
+  ```
+</Note>
+
+<CodeGroup>
+
+```ts Kit highlight={32-37}
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { systemProgram } from "@solana-program/system";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)))
+  .use(systemProgram());
+
+const sender = client.payer;
+const recipient = await generateKeyPairSigner();
+
+const LAMPORTS_PER_SOL = 1_000_000_000n;
+const transferAmount = lamports(LAMPORTS_PER_SOL / 100n); // 0.01 SOL
+
+// Check balance before transfer
+const { value: preBalance1 } = await client.rpc
+  .getBalance(sender.address)
+  .send();
+const { value: preBalance2 } = await client.rpc
+  .getBalance(recipient.address)
+  .send();
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = client.system.instructions.transferSol({
+  source: sender,
+  destination: recipient.address,
+  amount: transferAmount // 0.01 SOL in lamports
+});
+
+const transactionSignature = await client.sendTransaction([
+  transferInstruction
+]);
+
+// Check balance after transfer
+const { value: postBalance1 } = await client.rpc
+  .getBalance(sender.address)
+  .send();
+const { value: postBalance2 } = await client.rpc
+  .getBalance(recipient.address)
+  .send();
+
+console.log(
+  "Sender prebalance:",
+  Number(preBalance1) / Number(LAMPORTS_PER_SOL)
+);
+console.log(
+  "Recipient prebalance:",
+  Number(preBalance2) / Number(LAMPORTS_PER_SOL)
+);
+console.log(
+  "Sender postbalance:",
+  Number(postBalance1) / Number(LAMPORTS_PER_SOL)
+);
+console.log(
+  "Recipient postbalance:",
+  Number(postBalance2) / Number(LAMPORTS_PER_SOL)
+);
+console.log("Transaction Signature:", transactionSignature.context.signature);
+```
+
+```ts title="Web3.js v3" highlight={31-36}
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+  Connection
+} from "@solana/web3.js";
+
+// Create a connection to cluster
+const connection = new Connection("http://localhost:8899", "confirmed");
+
+// Generate sender and recipient keypairs
+const sender = await Keypair.generate();
+const recipient = await Keypair.generate();
+
+// Fund sender with airdrop
+const airdropSignature = await connection.requestAirdrop(
+  sender.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction(airdropSignature, "confirmed");
+
+// Check balance before transfer
+const preBalance1 = await connection.getBalance(sender.publicKey);
+const preBalance2 = await connection.getBalance(recipient.publicKey);
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+// Add the transfer instruction to a new transaction
+const transaction = new Transaction().add(transferInstruction);
+
+// Send the transaction to the network
+const transactionSignature = await sendAndConfirmTransaction(
+  connection,
+  transaction,
+  [sender] // signer
+);
+
+// Check balance after transfer
+const postBalance1 = await connection.getBalance(sender.publicKey);
+const postBalance2 = await connection.getBalance(recipient.publicKey);
+
+console.log("Sender prebalance:", Number(preBalance1) / LAMPORTS_PER_SOL);
+console.log("Recipient prebalance:", Number(preBalance2) / LAMPORTS_PER_SOL);
+console.log("Sender postbalance:", Number(postBalance1) / LAMPORTS_PER_SOL);
+console.log("Recipient postbalance:", Number(postBalance2) / LAMPORTS_PER_SOL);
+console.log("Transaction Signature:", transactionSignature);
+```
+
+```rs Rust
+use anyhow::Result;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL, signature::Signer, signer::keypair::Keypair,
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::transfer;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Create a connection to cluster
+    let connection = RpcClient::new_with_commitment(
+        "http://localhost:8899".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+
+    // Generate sender and recipient keypairs
+    let sender = Keypair::new();
+    let recipient = Keypair::new();
+
+    // Fund sender with airdrop
+    let airdrop_signature = connection
+        .request_airdrop(&sender.pubkey(), LAMPORTS_PER_SOL)
+        .await?;
+    loop {
+        let confirmed = connection.confirm_transaction(&airdrop_signature).await?;
+        if confirmed {
+            break;
+        }
+    }
+
+    // Check balance before transfer
+    let pre_balance1 = connection.get_balance(&sender.pubkey()).await?;
+    let pre_balance2 = connection.get_balance(&recipient.pubkey()).await?;
+
+    // Define the amount to transfer
+    let transfer_amount = LAMPORTS_PER_SOL / 100; // 0.01 SOL
+
+    // Create a transfer instruction for transferring SOL from sender to recipient
+    let transfer_instruction = transfer(&sender.pubkey(), &recipient.pubkey(), transfer_amount);
+
+    // Add the transfer instruction to a new transaction
+    let mut transaction =
+        Transaction::new_with_payer(&[transfer_instruction], Some(&sender.pubkey()));
+    let blockhash = connection.get_latest_blockhash().await?;
+    transaction.sign(&[&sender], blockhash);
+
+    // Send the transaction to the network
+    let transaction_signature = connection
+        .send_and_confirm_transaction(&transaction)
+        .await?;
+
+    // Check balance after transfer
+    let post_balance1 = connection.get_balance(&sender.pubkey()).await?;
+    let post_balance2 = connection.get_balance(&recipient.pubkey()).await?;
+
+    println!(
+        "Sender prebalance: {}",
+        pre_balance1 as f64 / LAMPORTS_PER_SOL as f64
+    );
+    println!(
+        "Recipient prebalance: {}",
+        pre_balance2 as f64 / LAMPORTS_PER_SOL as f64
+    );
+    println!(
+        "Sender postbalance: {}",
+        post_balance1 as f64 / LAMPORTS_PER_SOL as f64
+    );
+    println!(
+        "Recipient postbalance: {}",
+        post_balance2 as f64 / LAMPORTS_PER_SOL as f64
+    );
+    println!("Transaction Signature: {}", transaction_signature);
+
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)" highlight={31-36}
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+  Connection
+} from "@solana/web3.js";
+
+// Create a connection to cluster
+const connection = new Connection("http://localhost:8899", "confirmed");
+
+// Generate sender and recipient keypairs
+const sender = Keypair.generate();
+const recipient = new Keypair();
+
+// Fund sender with airdrop
+const airdropSignature = await connection.requestAirdrop(
+  sender.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction(airdropSignature, "confirmed");
+
+// Check balance before transfer
+const preBalance1 = await connection.getBalance(sender.publicKey);
+const preBalance2 = await connection.getBalance(recipient.publicKey);
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+// Add the transfer instruction to a new transaction
+const transaction = new Transaction().add(transferInstruction);
+
+// Send the transaction to the network
+const transactionSignature = await sendAndConfirmTransaction(
+  connection,
+  transaction,
+  [sender] // signer
+);
+
+// Check balance after transfer
+const postBalance1 = await connection.getBalance(sender.publicKey);
+const postBalance2 = await connection.getBalance(recipient.publicKey);
+
+console.log("Sender prebalance:", preBalance1 / LAMPORTS_PER_SOL);
+console.log("Recipient prebalance:", preBalance2 / LAMPORTS_PER_SOL);
+console.log("Sender postbalance:", postBalance1 / LAMPORTS_PER_SOL);
+console.log("Recipient postbalance:", postBalance2 / LAMPORTS_PER_SOL);
+console.log("Transaction Signature:", transactionSignature);
+```
+
+</CodeGroup>
+
+Seuraava esimerkki näyttää sellaisen transaktion rakenteen, joka sisältää
+yhden SOL-siirtoinstruktion.
+
+<CodeGroup>
+
+```ts Kit
+import {
+  createClient,
+  generateKeyPairSigner,
+  lamports,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstructions,
+  pipe,
+  signTransactionMessageWithSigners,
+  getCompiledTransactionMessageDecoder
+} from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { systemProgram } from "@solana-program/system";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)))
+  .use(systemProgram());
+
+const { value: latestBlockhash } = await client.rpc.getLatestBlockhash().send();
+
+const sender = client.payer;
+const recipient = await generateKeyPairSigner();
+
+// Define the amount to transfer
+const LAMPORTS_PER_SOL = 1_000_000_000n;
+const transferAmount = lamports(LAMPORTS_PER_SOL / 100n); // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = client.system.instructions.transferSol({
+  source: sender,
+  destination: recipient.address,
+  amount: transferAmount
+});
+
+// Create transaction message
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+  (tx) => appendTransactionMessageInstructions([transferInstruction], tx)
+);
+
+const signedTransaction =
+  await signTransactionMessageWithSigners(transactionMessage);
+
+// Decode the messageBytes
+const compiledTransactionMessage =
+  getCompiledTransactionMessageDecoder().decode(signedTransaction.messageBytes);
+
+console.log(JSON.stringify(compiledTransactionMessage, null, 2));
+```
+
+```ts title="Web3.js v3"
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  Keypair,
+  Connection
+} from "@solana/web3.js";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const { blockhash, lastValidBlockHeight } =
+  await connection.getLatestBlockhash();
+
+// Generate sender and recipient keypairs
+const sender = await Keypair.generate();
+const recipient = await Keypair.generate();
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+const transaction = new Transaction({
+  blockhash,
+  lastValidBlockHeight,
+  feePayer: sender.publicKey
+}).add(transferInstruction);
+await transaction.sign(sender);
+
+const compiledMessage = transaction.compileMessage();
+console.log(JSON.stringify(compiledMessage, null, 2));
+```
+
+```rs Rust
+use anyhow::Result;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL, signature::Signer, signer::keypair::Keypair,
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::transfer;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let connection = RpcClient::new_with_commitment(
+        "http://localhost:8899".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+
+    // Fetch the latest blockhash and last valid block height
+    let blockhash = connection.get_latest_blockhash().await?;
+
+    // Generate sender and recipient keypairs
+    let sender = Keypair::new();
+    let recipient = Keypair::new();
+
+    // Create a transfer instruction for transferring SOL from sender to recipient
+    let transfer_instruction = transfer(
+        &sender.pubkey(),
+        &recipient.pubkey(),
+        LAMPORTS_PER_SOL / 100, // 0.01 SOL
+    );
+
+    let mut transaction =
+        Transaction::new_with_payer(&[transfer_instruction], Some(&sender.pubkey()));
+    transaction.sign(&[&sender], blockhash);
+
+    println!("{:#?}", transaction);
+
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  Keypair,
+  Connection
+} from "@solana/web3.js";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+const { blockhash, lastValidBlockHeight } =
+  await connection.getLatestBlockhash();
+
+// Generate sender and recipient keypairs
+const sender = Keypair.generate();
+const recipient = new Keypair();
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+const transaction = new Transaction({
+  blockhash,
+  lastValidBlockHeight,
+  feePayer: sender.publicKey
+}).add(transferInstruction);
+transaction.sign(sender);
+
+const compiledMessage = transaction.compileMessage();
+console.log(JSON.stringify(compiledMessage, null, 2));
+```
+
+</CodeGroup>
+
+Alla oleva koodi näyttää edellisten koodinpätkien tulosteen.
+Muoto vaihtelee SDK:iden välillä,
+mutta huomaa, että jokainen instruktio sisältää samat vaaditut tiedot.
+
+<CodeGroup>
+
+```json Kit
+{
+  "version": 0,
+  "header": {
+    "numSignerAccounts": 1,
+    "numReadonlySignerAccounts": 0,
+    "numReadonlyNonSignerAccounts": 1
+  },
+  "staticAccounts": [
+    "HoCy8p5xxDDYTYWEbQZasEjVNM5rxvidx8AfyqA4ywBa",
+    "5T388jBjovy7d8mQ3emHxMDTbUF8b7nWvAnSiP3EAdFL",
+    "11111111111111111111111111111111"
+  ],
+  "lifetimeToken": "EGCWPUEXhqHJWYBfDirq3mHZb4qDpATmYqBZMBy9TBC1",
+  "instructions": [
+    {
+      "programAddressIndex": 2,
+      "accountIndices": [0, 1],
+      "data": {
+        "0": 2,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 128,
+        "5": 150,
+        "6": 152,
+        "7": 0,
+        "8": 0,
+        "9": 0,
+        "10": 0,
+        "11": 0
+      }
+    }
+  ]
+}
+```
+
+```json title="Web3.js v3"
+{
+  "header": {
+    "numRequiredSignatures": 1,
+    "numReadonlySignedAccounts": 0,
+    "numReadonlyUnsignedAccounts": 1
+  },
+  "accountKeys": [
+    "EPLUagqZZAuAtJ5LSbK7eeXjqeTdesd4q8WhoqVrfG3g",
+    "9Txf5pi5jzm7FydFAsQafk7xn5wY9yN2UNm5LW15qvcK",
+    "11111111111111111111111111111111"
+  ],
+  "recentBlockhash": "2qYPgehzMKXcMt4Ku1tKAk9DACKUbtYEY9EUEN42cseT",
+  "instructions": [
+    {
+      "programIdIndex": 2,
+      "accounts": [0, 1],
+      "data": "3Bxs4NN8M2Yn4TLb"
+    }
+  ],
+  "indexToProgramIds": {}
+}
+```
+
+```txt Rust
+Transaction {
+    signatures: [
+        FwPdamXXvZMbmHeyEf9tqEHfDGL5TPe43XpZda7HS5Fr2tqcMXDpZKvGM4s52UrmPYzf1obrVPbAuXYtHFH5h7j,
+    ],
+    message: Message {
+        header: MessageHeader {
+            num_required_signatures: 1,
+            num_readonly_signed_accounts: 0,
+            num_readonly_unsigned_accounts: 1,
+        },
+        account_keys: [
+            HkzoMCYBNXVmyhajh5SjsYp9VPoHt2kkx4FZQDd3JSxL,
+            6uZfBq4fnLCnbULazkPrFgPwwCaQBs8NnaGfAnyVdikS,
+            11111111111111111111111111111111,
+        ],
+        recent_blockhash: 4QMYZBXZytyR9RAH2NmZqpQMu5enYLybSzQkB4Wv8X2z,
+        instructions: [
+            CompiledInstruction {
+                program_id_index: 2,
+                accounts: [
+                    0,
+                    1,
+                ],
+                data: [
+                    2,
+                    0,
+                    0,
+                    0,
+                    128,
+                    150,
+                    152,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            },
+        ],
+    },
+}
+```
+
+```json title="Web3.js (legacy)"
+{
+  "header": {
+    "numRequiredSignatures": 1,
+    "numReadonlySignedAccounts": 0,
+    "numReadonlyUnsignedAccounts": 1
+  },
+  "accountKeys": [
+    "EPLUagqZZAuAtJ5LSbK7eeXjqeTdesd4q8WhoqVrfG3g",
+    "9Txf5pi5jzm7FydFAsQafk7xn5wY9yN2UNm5LW15qvcK",
+    "11111111111111111111111111111111"
+  ],
+  "recentBlockhash": "2qYPgehzMKXcMt4Ku1tKAk9DACKUbtYEY9EUEN42cseT",
+  "instructions": [
+    {
+      "programIdIndex": 2,
+      "accounts": [0, 1],
+      "data": "3Bxs4NN8M2Yn4TLb"
+    }
+  ],
+  "indexToProgramIds": {}
+}
+```
+
+</CodeGroup>
+
+### Tarkista vastaanottaja ennen siirtoa
+
+Koska SOL-siirto onnistuu mihin tahansa tiliin, tarkista vastaanottaja ennen
+allekirjoittamista. Hae tili ja lähetä vain System Program -lompakkoon (tai
+rahoittamattomaan
+[on-curve](/developers/docs/payments/send-payments/verify-address#on-curve-addresses)
+-osoitteeseen); hylkää mintit, token account -tilit, ohjelmat ja PDA:t, joita et hallitse.
+
+```ts Kit
+import {
+  type Address,
+  createSolanaRpc,
+  fetchJsonParsedAccount,
+  isOffCurveAddress
+} from "@solana/kit";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const SYSTEM_PROGRAM = "11111111111111111111111111111111" as Address;
+
+/**
+ * Throws if `recipient` cannot safely receive native SOL.
+ *
+ * Only System Program wallets (or unfunded on-curve addresses) are safe. Any
+ * other account locks the lamports because no authority can debit them.
+ */
+async function assertSafeSolRecipient(recipient: Address): Promise<void> {
+  const account = await fetchJsonParsedAccount(rpc, recipient);
+
+  if (!account.exists) {
+    // Off-curve = a PDA with no account; reject conservatively.
+    if (isOffCurveAddress(recipient)) {
+      throw new Error(
+        "Recipient is a PDA with no account; SOL would be locked"
+      );
+    }
+    // On-curve = an unfunded wallet, safe to fund.
+    return;
+  }
+
+  if (account.programAddress !== SYSTEM_PROGRAM) {
+    throw new Error(
+      `Recipient is owned by ${account.programAddress}, not a wallet; SOL would be locked`
+    );
+  }
+}
+
+// A wallet: safe.
+await assertSafeSolRecipient(
+  "H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS" as Address
+);
+
+// The USDC mint: rejected before any SOL leaves the sender.
+await assertSafeSolRecipient(
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" as Address
+);
+```
+
+<Note>
+  Tämä koodinpätkä tarkistaa natiivit SOL-vastaanottajat. Täydellisen luokittelun,
+  joka käsittelee myös SPL-token-lähetykset (token account -tilit, ATA:t, Token-2022), löydät sivulta [Osoitteen
+  vahvistaminen](/developers/docs/payments/send-payments/verify-address).
+</Note>
+
+## Transaktion tietojen hakeminen
+
+Lähettämisen jälkeen voit hakea transaktion tiedot transaktion allekirjoituksella
+ja RPC-metodilla [getTransaction](/developers/docs/rpc/http/gettransaction).
+
+<Note>
+  Voit löytää transaktion myös [Solana
+  Explorerilla](https://explorer.solana.com).
+</Note>
+
+```json title="Transaction Data"
+{
+  "blockTime": 1745196488,
+  "meta": {
+    "computeUnitsConsumed": 150,
+    "err": null,
+    "fee": 5000,
+    "innerInstructions": [],
+    "loadedAddresses": {
+      "readonly": [],
+      "writable": []
+    },
+    "logMessages": [
+      "Program 11111111111111111111111111111111 invoke [1]",
+      "Program 11111111111111111111111111111111 success"
+    ],
+    "postBalances": [989995000, 10000000, 1],
+    "postTokenBalances": [],
+    "preBalances": [1000000000, 0, 1],
+    "preTokenBalances": [],
+    "rewards": [],
+    "status": {
+      "Ok": null
+    }
+  },
+  "slot": 13049,
+  "transaction": {
+    "message": {
+      "header": {
+        "numReadonlySignedAccounts": 0,
+        "numReadonlyUnsignedAccounts": 1,
+        "numRequiredSignatures": 1
+      },
+      "accountKeys": [
+        "8PLdpLxkuv9Nt8w3XcGXvNa663LXDjSrSNon4EK7QSjQ",
+        "7GLg7bqgLBv1HVWXKgWAm6YoPf1LoWnyWGABbgk487Ma",
+        "11111111111111111111111111111111"
+      ],
+      "recentBlockhash": "7ZCxc2SDhzV2bYgEQqdxTpweYJkpwshVSDtXuY7uPtjf",
+      "instructions": [
+        {
+          "accounts": [0, 1],
+          "data": "3Bxs4NN8M2Yn4TLb",
+          "programIdIndex": 2,
+          "stackHeight": null
+        }
+      ],
+      "indexToProgramIds": {}
+    },
+    "signatures": [
+      "3jUKrQp1UGq5ih6FTDUUt2kkqUfoG2o4kY5T1DoVHK2tXXDLdxJSXzuJGY4JPoRivgbi45U2bc7LZfMa6C4R3szX"
+    ]
+  },
+  "version": "legacy"
+}
+```
+
+Raaka vastaus tunnistaa tilit indeksin perusteella ja tallentaa sisäiset (CPI)
+instruktiot koodattuina blobeina. Jos haluat muuntaa ne osoitteiksi ja käydä läpi koko
+instruktiopuun, katso
+[Transaktion introspektio](/developers/docs/core/transactions/transaction-introspection).

@@ -1,0 +1,973 @@
+---
+title: "Panduan Lengkap Pengembangan Solana untuk Developer Ethereum"
+sidebarTitle: "Panduan lengkap"
+description: "Petakan akun, kontrak, transaksi, biaya, dan tooling Ethereum ke Solana, pindahkan kontrak Solidity ke Anchor, dan bandingkan konsensus pada kedua jaringan."
+type: guide
+---
+
+Program Solana tidak menyimpan state, satu transaksi dapat memanggil beberapa program, dan
+tekanan biaya tetap bersifat lokal pada akun-akun yang ditulis oleh transaksi. Panduan ini memetakan
+akun, kontrak, transaksi, biaya, dan tooling Ethereum ke padanannya di Solana,
+memindahkan kontrak Solidity langkah demi langkah, dan membandingkan cara kedua
+jaringan mencapai konsensus.
+
+## Sekilas [#at-a-glance]
+
+Gunakan tabel ini sebagai acuan saat Anda membaca. Setiap baris menautkan konsep Ethereum ke
+bagian yang menjelaskan padanannya di Solana.
+
+| Konsep | Ethereum | Solana |
+| --- | --- | --- |
+| [Konsensus](#consensus) | Gasper: Casper-FFG plus LMD-GHOST | Alpenglow: voting dan finalitas Votor |
+| [Finalitas](#consensus) | Sekitar 13 menit (dua epoch) | Sekitar 150 milidetik |
+| [State](#accounts) | Penyimpanan di dalam setiap akun kontrak | Akun data yang dimiliki oleh program |
+| [Akun pengguna](#accounts) | Externally owned account (EOA) | Akun yang dimiliki oleh System Program dan dikendalikan oleh keypair |
+| [Smart contract](#programs) | Akun kontrak yang menyimpan kode dan penyimpanan | Program: akun yang dapat dieksekusi tanpa state sendiri |
+| [Account abstraction](#accounts) | ERC4337 dan EIP-7702 | Fee payer, banyak penanda tangan, dan PDA di protokol dasar |
+| [Perangkat lunak validator](#clients-and-nodes) | Satu klien eksekusi plus satu klien konsensus | Satu klien validator |
+
+## Model mental: program dan akun [#mental-model]
+
+Model akun adalah perubahan terbesar saat Anda berpindah dari Ethereum. Kontrak Solidity
+menyimpan kode dan penyimpanannya di satu alamat. Program Solana bersifat
+stateless: program tidak menyimpan apa pun sendiri, dan setiap instruksi meneruskan
+akun yang dibaca dan ditulisnya.
+
+Solana menggunakan desain ini untuk menjalankan transaksi secara paralel. Setiap transaksi
+mendeklarasikan akunnya di awal, sehingga runtime dapat mengeksekusi transaksi yang
+tidak menulis akun yang sama secara bersamaan pada core yang terpisah.
+
+```mermaid
+flowchart TD
+    C["Counter contract<br/>One address holds everything."]
+    C -->|holds| C0["Code<br/>increment()"]
+    C -->|holds| C1["Storage<br/>count"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2afeb6ff4fa7">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm.svg" alt="On Ethereum, one contract address holds the code and the count." />
+</div>
+
+<p className="sol-caption">Di Ethereum, satu alamat kontrak menyimpan kode sekaligus hitungannya.</p>
+
+```mermaid
+flowchart TD
+    P["Counter program<br/>increment instruction, no state"]
+    P -->|owns| P0["Counter account<br/>count: 3"]
+    P -->|owns| P1["Counter account<br/>count: 12"]
+    P -->|owns| P2["Counter account<br/>count: 40"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="4c02a197edd1">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+</div>
+
+<p className="sol-caption">Di Solana, satu program counter melayani sejumlah akun counter.</p>
+
+Dalam kode, kontrak Solidity mendeklarasikan `count` sebagai variabel state. Program
+Anchor mendeklarasikan tipe akun `Counter` dan mencantumkan akun tersebut dalam konteks
+`Increment`. Pemanggil memilih akun counter mana yang diteruskan.
+
+```solidity Solidity
+contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+### Satu program, banyak akun
+
+Program stateless dapat digunakan kembali. Di Ethereum, setiap token ERC20 baru adalah deployment
+kontrak baru. Di Solana, token baru adalah **mint account** baru di bawah
+Token Program yang sudah di-deploy. mint account mencatat suplai,
+desimal, dan siapa yang boleh mencetak atau membekukan token.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once"]
+    P -->|owns| P0["Mint account<br/>Token A: supply, decimals, authorities"]
+    P -->|owns| P1["Mint account<br/>Token B: supply, decimals, authorities"]
+    P -->|owns| P2["Token accounts<br/>Each holder's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="3a0cc634824c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+</div>
+
+<p className="sol-caption">Membuat token cukup dengan mengirim satu transaksi ke Token Program. Anda tidak perlu menulis Rust dan tidak perlu men-deploy kontrak.</p>
+
+```bash Terminal
+spl-token create-token
+```
+
+## Akun [#accounts]
+
+Ethereum memiliki dua jenis akun, dan akun kontrak menyimpan penyimpanannya sendiri.
+Di Solana, setiap bagian state adalah akun dengan lima field yang sama. Bagian ini
+membandingkan kedua model tersebut field demi field.
+
+### Akun Ethereum
+
+Kedua jenis akun Ethereum memiliki alamat dan dapat menyimpan ETH. Perbedaannya terletak pada
+apa yang mengendalikannya:
+
+<Columns cols={2}>
+<Card title="Externally owned account: Dikendalikan oleh private key">
+
+- Menandatangani dan memulai transaksi.
+- Memiliki saldo dan nonce.
+- Tidak memiliki kode kecuali didelegasikan ke kontrak dengan EIP-7702.
+
+</Card>
+<Card title="Akun kontrak: Dikendalikan oleh kodenya">
+
+- Berjalan saat transaksi atau kontrak lain memanggilnya.
+- Menyimpan kode dan penyimpanan.
+- Tidak memiliki private key, sehingga tidak dapat memulai transaksi.
+
+</Card>
+</Columns>
+
+| Field | Deskripsi |
+| --- | --- |
+| `nonce` | Jumlah transaksi yang telah dikirim akun. Untuk kontrak, jumlah kontrak yang telah dibuatnya. |
+| `balance` | ETH yang dimiliki akun, dalam wei. |
+| `codeHash` | Hash dari kode EVM akun. EOA tanpa delegasi memiliki hash dari kode kosong. |
+| `storageRoot` | Root hash dari Merkle Patricia trie yang menyimpan penyimpanan kontrak. |
+
+### Akun Solana
+
+Di Solana, dompet, program, saldo token, dan state aplikasi semuanya adalah
+[akun](/developers/docs/core/accounts). Akun bekerja seperti file: akun memiliki
+alamat, menyimpan byte, dan membawa metadata yang memberi tahu runtime siapa yang boleh
+mengubahnya. Setiap akun memiliki lima field yang sama:
+
+| Field | Deskripsi |
+| --- | --- |
+| `lamports` | Saldo dalam lamport, satuan terkecil dari SOL. Padanan dari `balance`. |
+| `data` | Byte array yang disimpan akun. Untuk program, ini adalah kode yang dapat dieksekusi atau penunjuk ke kode tersebut. |
+| `owner` | Program yang memiliki akun. Hanya pemilik yang dapat mengubah `data` atau mengurangi lamport. |
+| `executable` | Menunjukkan apakah akun adalah program. |
+| `rent_epoch` | Field lama. Pemungutan rent dinonaktifkan, sehingga field ini tidak lagi berubah. |
+
+Tiga aturan berikut berasal dari field-field ini:
+
+- **Program memiliki data.** Program menyimpan state di akun yang dimilikinya, dan
+  runtime menolak penulisan dari program lain mana pun. Dompet adalah akun yang dimiliki oleh
+  System Program.
+- **Program dapat mengendalikan alamat.** [Program Derived Address
+  (PDA)](/developers/docs/core/pda) diturunkan dari ID program dan sekumpulan
+  seed, dan tidak memiliki private key. Hanya program yang menurunkannya yang dapat menandatangani
+  atas namanya. PDA menggantikan mapping Solidity: turunkan satu alamat untuk setiap key
+  dan simpan nilainya di akun tersebut.
+- **Penyimpanan membutuhkan deposit.** Setiap akun menyimpan saldo lamport minimum
+  yang sebanding dengan ukuran datanya, disebut [rent](/developers/docs/core/rent). Rent
+  adalah deposit yang dapat dikembalikan, bukan biaya berulang: Anda membayarnya saat membuat
+  akun dan mendapatkannya kembali saat menutup akun.
+
+### Field demi field
+
+Sebagian besar field akun Ethereum memiliki padanan di Solana. Dua di antaranya tidak dipetakan satu
+ke satu: nonce dan storage root.
+
+| Ethereum | Solana | Catatan |
+| --- | --- | --- |
+| `balance` | `lamports` | Keduanya menyimpan saldo token native. |
+| `nonce` | Tidak ada padanan | Transaksi Solana kedaluwarsa bersama recent blockhash, bukan nonce akun. |
+| `codeHash` | `executable` dan `data` | Sebuah program account ditandai executable dan menyimpan kode. |
+| `storageRoot` | `data` di akun terpisah | State berada di akun data yang dimiliki oleh program. |
+| Tidak ada padanan | `owner` | Setiap akun Solana menyebutkan program yang mengendalikannya. |
+
+### Account abstraction
+
+Di Ethereum, hanya EOA yang dapat memulai transaksi dan membayar gas, sehingga biaya yang disponsori,
+batching, dan aturan penandatanganan kustom memerlukan mekanisme tambahan. ERC4337 menambahkan
+mekanisme tersebut melalui kontrak EntryPoint terpisah, bundler, dan paymaster,
+dan mulai berjalan di mainnet Ethereum pada Maret 2023. EIP-7702, bagian dari upgrade
+Pectra pada Mei 2025, memungkinkan EOA mendelegasikan ke kode kontrak.
+
+Format transaksi Solana mencakup sponsor biaya dan batching tanpa
+standar terpisah. Aturan penandatanganan kustom tetap memerlukan program wallet, yang menandatangani
+melalui PDA:
+
+<Columns cols={3}>
+<Card title="Dompet mana pun dapat membayar biaya" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Fee payer adalah salah satu penanda tangan transaksi dan harus berupa akun yang dimiliki
+oleh System Program. Fee payer tidak harus pengguna, sehingga transaksi yang
+disponsori tidak memerlukan kontrak paymaster.
+
+</Card>
+<Card title="Beberapa instruksi dan penanda tangan" href="/developers/docs/core/transactions" arrow>
+
+Satu transaksi dapat membawa beberapa instruksi dan beberapa tanda tangan, sehingga
+batching dan penandatanganan multi-pihak tidak memerlukan bundler.
+
+</Card>
+<Card title="Program menandatangani untuk PDA" href="/developers/docs/core/pda" arrow>
+
+Program menandatangani untuk PDA miliknya dengan `invoke_signed`, sehingga dapat menyimpan token dan
+menerapkan aturan otorisasi kustom.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Satu batasan tetap ada**
+
+Program tidak dapat memulai transaksi. Penanda tangan eksternal mengirimkan dan membayar
+setiap transaksi: pengguna, relayer, atau layanan backend.
+
+</Note>
+
+## Program [#programs]
+
+[Program](/developers/docs/core/programs) adalah akun yang menyimpan kode yang dapat
+dieksekusi. Setiap instruksi menyebutkan akun yang dibaca dan ditulisnya, dan runtime
+meneruskan akun-akun tersebut ke program:
+
+<Steps>
+<Step title="Instruksi tiba">
+
+Instruksi menyebutkan ID program, daftar akun, dan byte array instruction data.
+
+</Step>
+<Step title="Runtime memuat akun">
+
+Runtime memeriksa tanda tangan dan memuat setiap akun yang tercantum dalam instruksi.
+
+</Step>
+<Step title="Program mengeksekusi">
+
+Satu entrypoint menerima ID program, akun, dan instruction data.
+
+</Step>
+<Step title="Perubahan di-commit">
+
+Runtime mempertahankan perubahan akun hanya jika aturan pemilik terpenuhi dan setiap
+instruksi berhasil.
+
+</Step>
+</Steps>
+
+- Program adalah akun dengan `executable` yang diatur ke true. Sebuah program loader memilikinya.
+- Program dikompilasi ke sBPF, format bytecode Solana. Sebagian besar ditulis dalam Rust,
+  dan bahasa apa pun dengan backend LLVM yang menargetkan sBPF dapat digunakan.
+- Karena state berada di akun, satu program yang telah di-deploy melayani sejumlah
+  pengguna dan aset tanpa perlu di-deploy ulang.
+
+### Program native dan Solana Program Library
+
+Solana dilengkapi program yang dipanggil oleh sebagian besar aplikasi alih-alih menulis ulang.
+Program native menyediakan fungsi inti: System Program membuat akun dan
+mentransfer SOL. Solana Program Library (SPL) mencakup token dan fungsi terkait:
+Token Program melakukan mint dan transfer token, dan Associated
+Token Account Program membuat token account untuk setiap dompet di alamat turunan.
+
+### Menulis program
+
+Sebagian besar tim menulis program dalam Rust dengan [Anchor](https://www.anchor-lang.com/), sebuah
+framework yang menghasilkan kode validasi akun dan serialisasi.
+
+Program Rust yang ditulis tanpa framework biasanya terbagi menjadi file-file berikut:
+
+| File | Tujuan |
+| --- | --- |
+| `lib.rs` | Mendaftarkan modul |
+| `entrypoint.rs` | Entrypoint ke program |
+| `instruction.rs` | API program dan (de)serialisasi instruction data |
+| `processor.rs` | Logika program |
+| `state.rs` | Tipe akun dan (de)serialisasi state |
+| `error.rs` | Error khusus program |
+
+### Deploy dan upgrade
+
+Kembangkan dan uji pada validator lokal atau Devnet, lalu deploy ke Mainnet.
+Klien mengakses setiap cluster melalui endpoint RPC-nya. Endpoint publik
+bersifat bersama dan dibatasi lajunya, jadi gunakan penyedia RPC di produksi:
+
+| Cluster | Endpoint RPC |
+| --- | --- |
+| Mainnet | `https://api.mainnet.solana.com` |
+| Testnet | `https://api.testnet.solana.com` |
+| Devnet | `https://api.devnet.solana.com` |
+| Localhost | `http://localhost:8899` |
+
+```bash Terminal
+solana program deploy <PROGRAM_FILEPATH>
+```
+
+Deploy mengunggah program yang telah dikompilasi dan membuat sebuah program account. Alamat
+akun tersebut adalah ID program yang dirujuk oleh setiap instruksi.
+
+Program dapat di-upgrade secara default. Upgrade authority program dapat mengganti
+kode sementara ID program tetap sama, sehingga Anda tidak memerlukan kontrak proxy. Untuk
+jadikan program immutable, hapus upgrade authority:
+
+```bash Terminal
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+## Transaksi dan instruksi [#transactions]
+
+[Instruksi](/developers/docs/core/instructions) adalah satu panggilan ke satu program,
+setara dengan pemanggilan fungsi pada kontrak Ethereum. [Transaksi](/developers/docs/core/transactions)
+mengemas satu atau beberapa instruksi bersama tanda tangan yang mengotorisasinya.
+
+```mermaid
+flowchart LR
+    SIG["Signatures<br/>One per required signer. The first signer pays the fee."]
+    MSG["Message<br/>Everything the signers sign."]
+    MSG --> M0["Account addresses<br/>Every account the instructions read or write."]
+    MSG --> M1["Recent blockhash<br/>Expires the transaction after 150 blocks, about 30 seconds."]
+    MSG --> I0["Instruction 1: transfer tokens<br/>Program: Token Program<br/>Accounts: Source, destination, owner<br/>Data: Amount"]
+    MSG --> I1["Instruction 2: call your program<br/>Program: Your program ID<br/>Accounts: Accounts your program needs<br/>Data: Arguments"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9e5d95b775fd">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+</div>
+
+<p className="sol-caption">Transaksi menjalankan instruksinya secara berurutan. Jika satu gagal, seluruh transaksi gagal.</p>
+
+<Columns cols={2}>
+<Card title="Transaksi Ethereum">
+
+- Memanggil satu kontrak. Batching memerlukan kontrak multicall.
+- Memiliki satu pengirim. Setiap kontrak melihat pemanggil langsungnya sebagai `msg.sender`.
+- Diurutkan berdasarkan nonce akun pengirim.
+- Tidak harus mendeklarasikan akses state di awal.
+
+</Card>
+<Card title="Transaksi Solana">
+
+- Membawa beberapa instruksi, masing-masing ke program mana pun, dan mengeksekusinya
+  secara atomik.
+- Dapat memiliki beberapa penanda tangan, dan fee payer tidak harus pengguna.
+- Menggunakan recent blockhash dan kedaluwarsa setelah 150 blok, sekitar 30 detik.
+- Mencantumkan setiap akun yang dibaca atau ditulis sebelum eksekusi.
+
+</Card>
+</Columns>
+
+### Dari dompet hingga finalitas
+
+Solana tidak memiliki mempool publik. Node RPC meneruskan transaksi langsung ke
+leader saat ini dan leader berikutnya dalam jadwal. Jika transaksi tidak
+dimasukkan sebelum blockhash-nya kedaluwarsa, klien menandatangani transaksi baru dengan
+blockhash yang baru.
+
+<Steps>
+<Step title="Bangun dan tandatangani">
+
+Aplikasi Anda membangun transaksi dan dompet menandatanganinya.
+
+</Step>
+<Step title="Kirim melalui RPC">
+
+Node RPC meneruskannya ke leader saat ini dan leader yang akan datang.
+
+</Step>
+<Step title="Eksekusi">
+
+Leader menjalankan instruksi dan menambahkan transaksi ke sebuah blok.
+
+</Step>
+<Step title="Finalisasi">
+
+Validator memberikan suara, dan blok menjadi final sekitar 150 milidetik setelah
+diproduksi.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Pilih commitment level**
+
+Pembacaan dan konfirmasi RPC menerima level
+[`commitment`](/developers/docs/core/transactions/confirmation), yang
+menggantikan penghitungan konfirmasi blok di Ethereum. `processed` adalah
+blok terbaru node dan masih dapat dilewati. `finalized` adalah blok dengan
+sertifikat finalisasi. `confirmed` mengembalikan blok yang sama dengan `finalized` dan
+dipertahankan demi kompatibilitas. Gunakan `finalized` sebelum Anda mengirim barang, mencairkan dana,
+atau menulis catatan penyelesaian.
+
+</Note>
+
+### Memanggil program lain
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) adalah satu program
+yang memanggil instruksi pada program lain, seperti kontrak Solidity memanggil kontrak
+lain. Tiga aturan berbeda dari EVM:
+
+- Transaksi harus mencantumkan setiap akun yang disentuh seluruh rantai panggilan sebelum
+  eksekusi dimulai.
+- Callee hanya menerima hak signer dan writable yang dimiliki pemanggil,
+  dan menggunakan compute budget yang sama.
+- Gunakan `invoke` ketika penanda tangan asli mencakup panggilan tersebut. Gunakan `invoke_signed`
+  ketika program Anda menandatangani untuk salah satu PDA miliknya.
+
+## Biaya dan pasar biaya lokal [#fees]
+
+Transaksi Solana membayar hingga tiga jenis biaya. Jumlah dinyatakan dalam lamport: 1
+SOL sama dengan 1.000.000.000 lamport. Compute unit berperan sebagai gas.
+
+<Columns cols={3}>
+<Card title="Biaya dasar">
+
+**5.000 lamport.** Dikenakan per tanda tangan. Setengah dibakar dan setengah diberikan ke
+validator.
+
+</Card>
+<Card title="Biaya prioritas">
+
+**Opsional.** Batas compute unit dikalikan harga compute unit yang Anda tetapkan,
+dalam micro-lamport per compute unit. Seluruhnya diberikan ke validator yang
+memproduksi blok.
+
+</Card>
+<Card title="Rent">
+
+**Deposit yang dapat dikembalikan.** Besarnya ditentukan oleh jumlah byte yang disimpan akun. Anda mendapatkannya kembali
+saat menutup akun.
+
+</Card>
+</Columns>
+
+### Pasar biaya lokal
+
+Karena setiap transaksi mendeklarasikan akun yang ditulisnya, Solana menetapkan harga
+kontensi per akun. Mint NFT yang populer menaikkan biaya prioritas untuk transaksi
+yang menulis akun mint tersebut. Transfer USDC yang menyentuh akun lain di
+blok yang sama tetap membayar biaya normal. Di Ethereum, satu kontrak yang sibuk dapat
+menaikkan biaya dasar untuk setiap transaksi dalam blok.
+
+Lihat [biaya](/developers/docs/core/fees) untuk cara menetapkan batas dan harga
+compute unit.
+
+## Batasan yang perlu diperhitungkan dalam desain [#limits]
+
+Solana membatasi apa yang dapat dilakukan satu transaksi dan satu blok. Periksa desain hasil migrasi
+terhadap angka-angka ini sebelum Anda menulis kode. Batas blok bersifat feature-gated,
+jadi pastikan nilai terbaru di referensi [compute
+budget](/developers/docs/core/fees/compute-budget).
+
+<Columns cols={3}>
+<Card title="Ukuran transaksi">
+
+**1.232 byte.** 4.096 byte dengan format transaksi v1.
+
+</Card>
+<Card title="Compute per transaksi">
+
+**1,4 juta compute unit.** Defaultnya adalah 200.000 per instruksi hingga Anda meminta
+lebih banyak.
+
+</Card>
+<Card title="Compute per blok">
+
+**50 juta compute unit.** Dibagi oleh setiap transaksi dalam blok. Batas ini
+menyesuaikan dengan waktu slot.
+
+</Card>
+<Card title="Compute per akun">
+
+**20 juta compute unit.** Per blok, untuk transaksi yang menulis akun yang sama.
+Batas ini menyesuaikan dengan waktu slot.
+
+</Card>
+<Card title="Kedalaman stack instruksi">
+
+**5.** Instruksi tingkat atas ditambah empat CPI bersarang. SIMD-0268 menaikkan
+batas menjadi 9 setelah diaktifkan.
+
+</Card>
+<Card title="Masa berlaku blockhash">
+
+**150 blok.** Sekitar 30 detik. Setelah itu, transaksi tidak dapat lagi
+dimasukkan.
+
+</Card>
+</Columns>
+
+### Reentrancy
+
+Runtime memblokir jalur reentrancy umum `A -> B -> A` dengan error
+`ReentrancyNotAllowed`, sehingga Anda tidak memerlukan guard `nonReentrant` untuk itu.
+Program masih dapat memanggil dirinya sendiri secara langsung, dalam batas kedalaman stack dan
+compute. Risikonya berpindah ke tempat lain: pemanggil memilih akun dan instruction
+data yang mereka teruskan ke program Anda, jadi validasi setiap akun dan setiap target CPI.
+Lihat daftar lengkap [batasan
+program](/developers/docs/programs/limitations).
+
+## Bahasa dan tooling [#tooling]
+
+Sebagian besar tool EVM memiliki padanan langsung di Solana.
+
+| Tool EVM | Padanan Solana | Kegunaan |
+| --- | --- | --- |
+| Hardhat node, Anvil | [Solana Test Validator](https://docs.anza.xyz/cli/examples/test-validator), [Surfpool](https://github.com/txtx/surfpool) | Jaringan lokal. Surfpool dapat melakukan fork state mainnet. |
+| Pengujian Foundry | [LiteSVM](https://github.com/LiteSVM/litesvm), [Mollusk](https://github.com/anza-xyz/mollusk) | Pengujian program in-process yang cepat. |
+| Ethers, viem | [@solana/kit](https://github.com/anza-xyz/kit) | Membangun, menandatangani, dan mengirim transaksi dari JavaScript. |
+| Remix | [Solana Playground](https://playground.solana.com) | Menulis dan men-deploy program di browser. |
+| ABI | Anchor IDL | Deskripsi JSON dari instruksi dan akun program, digunakan untuk menghasilkan klien. |
+| Etherscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/), [Orb](https://orbmarkets.io/) | Memeriksa transaksi, akun, dan program. |
+| scaffold-eth | [create-solana-dapp](https://github.com/solana-foundation/create-solana-dapp) | Membuat scaffold aplikasi full-stack. |
+
+### Bahasa pemrograman
+
+Sebagian besar program Solana ditulis dalam Rust, biasanya dengan [framework
+Anchor](https://www.anchor-lang.com/), yang menangani validasi akun dan
+serialisasi.
+
+Di sisi klien, SDK tersedia untuk sebagian besar bahasa:
+
+| Bahasa | SDK |
+| --- | --- |
+| JavaScript dan TypeScript | [@solana/kit](https://github.com/anza-xyz/kit) (lama: [@solana/web3.js](https://github.com/solana-foundation/solana-web3.js)) |
+| Rust | [solana_sdk](https://docs.rs/solana-sdk/latest/solana_sdk/) |
+| Python | [solana-py](https://github.com/michaelhly/solana-py) |
+| Go | [solana-go](https://github.com/solana-foundation/solana-go) |
+| Java | [solanaj](https://github.com/skynetcap/solanaj) |
+| C# | [Solnet](https://github.com/bmresearch/Solnet) |
+| C++ | [solcpp](https://github.com/mschneider/solcpp) |
+
+### Membaca source program
+
+Di Ethereum, Anda membaca source kontrak di Etherscan setelah deployer
+memverifikasinya. Padanan di Solana adalah [verified
+builds](/developers/docs/programs/verified-builds). Penulis membangun
+program secara deterministik dan mencatat repositori serta commit onchain.
+[Layanan verifikasi
+OtterSec](https://github.com/otter-sec/solana-verified-programs-api) mereproduksi
+build dari repositori tersebut, dan explorer menampilkan hasilnya di halaman
+program. Program tanpa verified build hanya menampilkan bytecode. Perlakukan
+seperti kontrak yang belum diverifikasi.
+
+## Pola Solidity di Solana [#patterns]
+
+Sebagian besar idiom Solidity memiliki padanan di Solana, meskipun hanya sedikit
+yang bisa diterjemahkan baris demi baris. Gunakan peta ini saat Anda membaca
+kontrak yang ingin Anda porting.
+
+| Solidity | Solana | Pemetaannya |
+| --- | --- | --- |
+| `mapping` | Program Derived Address | Turunkan satu alamat akun per key dari seeds, lalu simpan nilainya di akun tersebut. |
+| `msg.sender` | Akun `Signer` | Sebuah transaksi dapat memiliki beberapa signer, dan pembayar biaya bisa jadi orang lain. Daftarkan setiap signer yang diperlukan sebagai akun, lalu periksa. |
+| `constructor` | Instruksi initialize | Buat dan isi akun-akun program dalam instruksi khusus, dan cegah instruksi itu berjalan dua kali. |
+| `onlyOwner` | Pemeriksaan signer dan alamat | Simpan alamat authority di sebuah akun atau konstanta, lalu wajibkan alamat tersebut menandatangani. |
+| Fungsi `view` | Pembacaan akun di sisi klien | Data akun bersifat publik. Ambil dan dekode lewat RPC tanpa memanggil program. |
+| Upgrade proxy | Upgrade authority | Program dapat di-upgrade secara default. Deploy ulang ke program ID yang sama, atau hapus authority agar program menjadi immutable. |
+| `nonReentrant` | Validasi akun dan CPI | Runtime memblokir reentrancy tidak langsung. Verifikasi pemilik akun, seeds PDA, dan program ID yang Anda panggil. |
+| Kontrak ERC20 | Sebuah mint account | Buat mint di bawah Token Program alih-alih men-deploy kode token. |
+
+### Mapping menjadi PDA
+
+Sebuah [Program Derived Address (PDA)](/developers/docs/core/pda) memberi Anda
+pencarian key-ke-nilai yang disediakan oleh `mapping`. Seeds adalah key-nya, dan
+akun di alamat turunan menyimpan nilainya. Pada contoh ini, string
+`balance` dan kunci publik signer menurunkan satu akun saldo per pengguna:
+
+```solidity Solidity
+mapping(address => uint256) public balances;
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+## Porting kontrak Solidity [#port-a-contract]
+
+Panduan ini mem-porting kontrak voting kecil. Versi Solidity menyimpan jumlah
+suara per kandidat dalam sebuah mapping, menetapkan daftar kandidat di
+constructor-nya, dan menyediakan satu fungsi untuk memberikan suara:
+
+```solidity
+contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}
+```
+
+<Steps>
+<Step title="Petakan fungsi ke instruksi">
+
+Constructor menjadi `init_candidate`, dan `voteForCandidate` menjadi
+`vote_for_candidate`. Setiap instruksi menerima context yang mendaftar akun-akunnya.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Definisikan akun yang menyimpan suara">
+
+Ganti mapping `votesReceived` dengan tipe akun `Candidate`. `InitSpace`
+menghitung berapa byte yang dibutuhkan akun.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}
+```
+
+</Step>
+<Step title="Turunkan satu akun per kandidat">
+
+Gunakan nama kandidat sebagai seed PDA. `init` membuat akun, `payer`
+mendanai deposit rent-nya, dan `space` menambahkan 8 byte untuk discriminator, yaitu tag
+yang ditulis Anchor di awal setiap akun untuk mengidentifikasi tipenya. Sebuah seed menampung
+paling banyak 32 byte, jadi lakukan hash pada nama yang lebih panjang. Context `VoteCandidate`, yang tidak ditampilkan,
+menggunakan seeds yang sama dengan `mut` sebagai pengganti `init`.
+
+```rust
+#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Batasi siapa yang dapat menambahkan kandidat">
+
+Constructor Solidity berjalan sekali, untuk deployer. Siapa pun dapat memanggil instruksi
+Solana, sehingga `init_candidate` memeriksa bahwa signer adalah owner. Pemeriksaan ini
+menggantikan constructor sekaligus `onlyOwner`. `OnlyOwnerError` adalah enum
+error kustom yang tidak ditampilkan.
+
+```rust
+const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}
+```
+
+</Step>
+<Step title="Deploy dan beri suara">
+
+Buat proyek dengan `anchor init`, tambahkan kode program, dan atur konstanta `OWNER`
+ke alamat wallet yang menjalankan pengujian Anda. Jalankan `anchor build`,
+lalu `anchor test` untuk men-deploy ke validator lokal dan memanggil `init_candidate` serta
+`vote_for_candidate` dari sebuah pengujian. [Bangun program pertama
+Anda](/developers/docs/programs/build-first-program) membahas alur kerja
+ini langkah demi langkah.
+
+</Step>
+<Step title="Baca hasilnya">
+
+Ambil akun `Candidate` dari klien. Dalam pengujian Anchor,
+`program.account.candidate.all()` mengembalikan setiap kandidat beserta jumlah suaranya.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Bagaimana nasib fungsi view?**
+
+`validCandidate` tidak lagi diperlukan: `vote_for_candidate` gagal ketika
+akun kandidat tidak ada. Getter `votesReceived` pindah ke
+klien, yang membaca akun `Candidate` secara langsung.
+
+</Note>
+
+## Checklist keamanan [#security]
+
+Reentrancy adalah item standar dalam tinjauan keamanan EVM. Di Solana, item utamanya
+adalah validasi akun dan CPI, karena pemanggil mengontrol akun dan
+instruction data yang mereka kirim. Periksa setiap item sebelum Anda men-deploy
+program hasil migrasi.
+
+- Validasi pemilik setiap akun, alamat atau seeds PDA, discriminator, dan panjang
+  data, serta hubungannya dengan akun lain dalam instruksi.
+- Wajibkan setiap authority sebagai signer eksplisit atau PDA yang tervalidasi. Tidak ada
+  `msg.sender` implisit.
+- Tolak akun mutable duplikat ketika instruksi mengharapkan saldo, vault, atau akun
+  config yang terpisah.
+- Kunci target CPI ke program ID yang diharapkan agar pemanggil tidak dapat mengganti
+  program atau akun.
+- Lindungi inisialisasi agar tidak berjalan dua kali, terutama dengan helper seperti
+  `init_if_needed`.
+- Tutup akun dengan menguras lamports-nya dan menandai state sebagai tertutup, agar
+  tidak dapat dihidupkan kembali dalam transaksi yang sama.
+- Gunakan checked math, dan pastikan bahwa desimal token, alamat mint, dan
+  token program sesuai dengan asumsi Solidity Anda.
+- Uji penggantian akun, pemalsuan signer, program ID CPI sembarang,
+  akun writable duplikat, reinisialisasi, penutupan akun, dan pembacaan
+  usang setelah CPI.
+
+## Konsensus dan finalitas [#consensus]
+
+Ethereum dan Solana sama-sama menggunakan Proof of Stake (PoS): validators melakukan staking token
+untuk mendapatkan hak memproduksi blok dan memberikan suara atasnya. Kedua chain berbeda dalam cara
+validators mencapai kesepakatan dan dalam berapa lama sebuah blok menjadi final.
+
+<Columns cols={2}>
+<Card title="Finalitas Ethereum">
+
+**~13 menit.** Dua epoch attestation di bawah Gasper.
+
+</Card>
+<Card title="Finalitas Solana">
+
+**~150 milidetik.** Satu atau dua putaran suara Votor di bawah Alpenglow.
+
+</Card>
+</Columns>
+
+### Ethereum: Gasper
+
+Ethereum diluncurkan dengan Proof of Work dan beralih ke Proof of Stake lewat Merge pada
+September 2022. Algoritma konsensusnya, Gasper, menggabungkan dua bagian:
+
+- **LMD-GHOST** adalah aturan fork choice. Ketika beberapa blok bersaing, validators
+  menerbitkan attestation, dan chain mengikuti cabang dengan stake terbanyak
+  di belakangnya, dengan menghitung attestation terbaru dari setiap validator.
+- **Casper-FFG** adalah finality gadget. Ia menandai blok checkpoint sebagai justified
+  lalu finalized setelah dua pertiga stake melakukan attestation selama dua epoch.
+
+### Solana: Alpenglow
+
+Alpenglow adalah protokol konsensus Solana. Komponen pemungutan suaranya, **Votor**,
+memfinalisasi sebuah blok dalam satu atau dua putaran suara:
+
+<Steps>
+<Step title="Leader memproduksi blok">
+
+Validator yang dijadwalkan untuk slot tersebut membangun blok dan menyiarkannya dengan
+Turbine.
+
+</Step>
+<Step title="Validators memberikan suara">
+
+Validators mengirim suara langsung satu sama lain. Suara bukanlah transaksi di dalam
+blok.
+
+</Step>
+<Step title="Suara membentuk sertifikat">
+
+Suara diagregasi menjadi sertifikat berbobot stake: 80% stake dalam satu putaran, atau
+60% stake pada masing-masing dari dua putaran.
+
+</Step>
+<Step title="Blok menjadi final">
+
+Blok dengan sertifikat finalisasi bersifat final. Membalikkannya membutuhkan
+lebih dari 20% stake yang bertindak melawan protokol.
+
+</Step>
+</Steps>
+
+Alpenglow menggantikan Tower BFT di Mainnet pada Oktober 2026. Tower BFT adalah varian
+dari Practical Byzantine Fault Tolerance (PBFT) yang menggunakan Proof of History (PoH)
+sebagai jam bersama dan mencatat suara sebagai transaksi onchain. Votor menggantikan
+lapisan pemungutan suara tersebut, dan Proof of History tidak lagi menjadi bagian dari cara validators
+mencapai kesepakatan.
+
+Alpenglow memiliki komponen kedua, **Rotor**, yang direncanakan dan belum aktif.
+Solana masih menyebarkan blok dengan Turbine, protokol broadcast berbasis pohon miliknya.
+Rotor akan menggantikannya dengan satu lapisan relay yang memangkas hop jaringan
+antara leader dan validators lainnya.
+
+<Note>
+
+**Apa yang berubah untuk aplikasi Anda**
+
+Menandatangani, mengirim, dan membaca transaksi bekerja dengan cara yang sama, dan finalitas
+tiba lebih cepat. Lihat [commitment level](#transactions) untuk mengetahui level mana yang perlu
+ditunggu.
+
+</Note>
+
+| Peran | Ethereum | Solana |
+| --- | --- | --- |
+| Ketahanan Sybil | Proof of Stake (Proof of Work sebelum 2022) | Proof of Stake |
+| Finalitas | Checkpoint Casper-FFG | Sertifikat Votor |
+| Pemungutan suara dan fork choice | Attestation LMD-GHOST | Suara Votor (Tower BFT dengan PoH sebelum Alpenglow) |
+| Propagasi blok | Gossip | Turbine (Rotor direncanakan) |
+
+## Klien dan node [#clients-and-nodes]
+
+Kedua jaringan memiliki lebih dari satu klien validator, yang membatasi dampak bug
+di satu implementasi. Keduanya berbeda dalam cara perangkat lunaknya dipisahkan.
+
+<Columns cols={2}>
+<Card title="Ethereum: Dua klien per validator">
+
+- Klien eksekusi menerima transaksi, menjalankannya di EVM, dan menyimpan
+  state.
+- Klien konsensus menjalankan Proof of Stake dan menyepakati blok yang telah divalidasi
+  oleh klien eksekusi.
+
+</Card>
+<Card title="Solana: Satu klien per validator">
+
+- Satu klien validator mengeksekusi transaksi, memproduksi blok, dan memberikan suara.
+
+</Card>
+</Columns>
+
+### Klien validator
+
+Pangsa validators Ethereum yang menjalankan masing-masing klien dilacak di
+[clientdiversity.org](https://clientdiversity.org/#distribution).
+
+| Jaringan dan peran | Klien |
+| --- | --- |
+| Eksekusi Ethereum | Geth (Go), Nethermind (C#), Besu (Java), Erigon (Go), Reth (Rust) |
+| Konsensus Ethereum | Lighthouse (Rust), Prysm (Go), Teku (Java), Nimbus (Nim), Lodestar (TypeScript) |
+| Validator Solana | Agave (Rust), Jito-Solana (Rust, fork dari Agave), Firedancer (C), Sig (Zig) |
+
+### Jenis node
+
+Ethereum mengklasifikasikan node berdasarkan seberapa banyak riwayat yang disimpan: full, archive, dan
+light. Solana mengklasifikasikannya berdasarkan apakah node ikut memberikan suara. Volume transaksinya membuat
+setiap node tidak praktis untuk menyimpan ledger penuh, sehingga riwayat disediakan dari
+arsip eksternal.
+
+| Peran | Ethereum | Solana |
+| --- | --- | --- |
+| Memberikan suara dalam konsensus | Validator yang menjalankan full node | Validator pemberi suara |
+| Melayani pembacaan aplikasi dan mengirimkan transaksi | Full node atau archive node di balik endpoint RPC | Node RPC: memverifikasi setiap blok dan tidak memberikan suara |
+| Menyimpan riwayat lengkap | Archive node | Arsip eksternal seperti warehouse berbasis Bigtable atau Old Faithful |
+| Hanya memverifikasi header blok | Light node | Tidak ada padanan yang banyak digunakan |
+
+Aplikasi di kedua chain biasanya membaca dan menulis melalui penyedia RPC. Beberapa
+penyedia melayani Ethereum dan Solana sekaligus. Lihat [daftar penyedia
+RPC Solana](https://solana.com/rpc).
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="Standar ERC" href="/developers/docs/migrate-to-solana/ethereum/standards">
+
+Temukan padanan Solana dari standar yang sedang Anda porting.
+
+</Card>
+<Card title="ERC20 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Buat dan transfer token dengan Token Program.
+
+</Card>
+<Card title="Quickstart" href="/developers/docs/quickstart" arrow>
+
+Kirim transaksi pertama Anda di Solana.
+
+</Card>
+</Columns>

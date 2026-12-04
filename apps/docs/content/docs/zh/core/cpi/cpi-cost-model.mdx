@@ -1,0 +1,150 @@
+---
+title: CPI 成本模型与数据同步
+sidebarTitle: "CPI 成本模型与数据同步"
+description:
+  Solana 上的 CPI 计算成本、调用方与被调用方之间的账户数据同步、PDA 签名机制以及返回数据。
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **摘要**
+
+  每次 CPI 的基础消耗为 946 CU，另加序列化成本。账户数据会在被调用方执行前后进行同步。PDA 签名使用调用方的程序 ID。返回数据上限为 1,024 字节。
+</Info>
+
+## CPI 成本模型
+
+CPI 成本从同一笔交易的计算预算中扣除（共享计量器）。每次 `invoke` / `invoke_signed` 调用的完整成本公式如下：
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### 成本明细
+
+| 成本组成                         | 公式                                                                                                                                       | 来源                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 调用（固定）                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU（SIMD-0339 之前为 1,000） | 在 [CPI 入口](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)处收取                                                                                                                                                                                       |
+| instruction data 序列化         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250。在 [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569) 中收取。                                                |
+| 账户元数据（account meta）序列化（SIMD-0339） | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | 每个 `AccountMeta` 为 34 字节（32 字节 pubkey + 1 字节 is_signer + 1 字节 is_writable）。在 [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567) 中收取。                                                                                                |
+| 账户信息（account info）转换（SIMD-0339）   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80 字节（32 key + 32 owner + 8 lamports + 8 data_len）。在 [translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981) 中收取。 |
+| 单账户数据                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | 在 [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374) 中按账户收取，并对[可执行账户](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060)收取。                               |
+| 被调用方执行                       | 被调用程序消耗的全部 CU                                                                                                      | 在被调用方执行期间从共享计量器中扣除。                                                                                                                                                                                                                                          |
+
+### 成本计算示例
+
+一次 CPI，包含 100 字节的 instruction data、5 个 account meta、5 个 account info（每个账户数据为 1,000 字节）：
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## 账户数据同步
+
+在一次 CPI 过程中，账户状态会在两个时间点于调用方与被调用方之间同步，以确保双方看到一致的账户数据视图。
+
+### CPI 前同步（调用方到被调用方）
+
+在被调用方执行之前，
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+会将调用方进行中的修改复制到被调用方的账户视图中：
+
+| 字段        | 方向        | 时机                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | 调用方 -> 被调用方 | 如果该值与被调用方当前视图中的值不同                                                                |
+| 数据长度  | 调用方 -> 被调用方 | 如果调用方调整了账户大小。不得超过 `original_data_len + MAX_PERMITTED_DATA_INCREASE`（10 KiB）。 |
+| 数据内容 | 调用方 -> 被调用方 | 如果账户数据可修改（`can_data_be_changed` 检查通过）                                                 |
+| Owner        | 调用方 -> 被调用方 | 最后设置，以便数据和 lamport 的变更在旧 owner 下获得许可                                                |
+
+### CPI 后同步（被调用方到调用方）
+
+被调用方返回后，
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+会将被调用方的修改复制回调用方的视图。此操作仅对标记为可写的账户执行：
+
+| 字段        | 方向        | 时机                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | 被调用方 -> 调用方 | 始终复制回去                                                                                                                                                                                                                       |
+| Owner        | 被调用方 -> 调用方 | 始终复制回去                                                                                                                                                                                                                       |
+| 数据长度  | 被调用方 -> 调用方 | 如果发生变化。VM 数据切片指针和序列化的长度字段会被更新。如果账户被缩小，释放的内存会被清零。如果新长度超过 `original_data_len + MAX_PERMITTED_DATA_INCREASE`，则返回 `InvalidRealloc`。 |
+| 数据内容 | 被调用方 -> 调用方 | 从被调用方的数据缓冲区复制到调用方的序列化数据区域                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  运行时会将账户的字节同步回你的程序，但不会更新你在 CPI 之前反序列化的结构体。如果代码先读取余额，再调用 Token Program，然后继续使用旧值，就是在过期数据上工作，并且将该结构体写回可能会覆盖被调用方所做的修改。
+
+  CPI 之后，在读取或写入账户之前，请重新反序列化（原生 Rust、Pinocchio），或调用 `ctx.accounts.vault.reload()?`（Anchor）。若要了解一次代币转账实际转移了多少，请比较 CPI 前后的余额。
+</Security>
+
+### Realloc 限制
+
+在 CPI 期间，账户数据最多可调整到比当前顶层指令开始时的账户数据长度多
+[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17)
+= 10,240 字节（10 KiB）。此限制在
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)
+（CPI 前）和
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)
+（CPI 后）中均会强制执行。超出限制将返回 `InvalidRealloc`。
+
+## PDA 签名
+
+调用 `invoke_signed` 时，运行时会根据提供的 seed 和调用方的程序 ID 派生 PDA 地址。这一过程发生在
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661) 中：
+
+1. 验证签名者 seed 数组：最多包含
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   （16）组签名者 seed。
+2. 验证每组 seed：每组最多
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   （16）个 seed，每个 seed 最长
+   [`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)
+   （32）字节。
+3. 使用这些 seed 和**调用方的程序 ID**（而非被调用方的）调用
+   [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)。
+4. 如果这些 seed 无法生成有效的 PDA（即生成的点位于 ed25519 曲线上），CPI 将失败并返回
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36)。
+5. 派生出的 PDA pubkey 会被收集起来，并作为有效签名者传递给
+   `prepare_next_instruction`。在权限检查期间，如果被调用方账户被标记为签名者，且其 pubkey 与这些派生的 PDA 之一匹配，则签名者检查通过。
+
+<Note>
+  PDA 是使用**调用方**的程序 ID 派生的，而不是被调用方的。这意味着只有拥有该 PDA 的程序（即用其 ID 派生该 PDA 的程序）才能代表它进行签名。程序无法为由其他程序派生的 PDA 签名。
+</Note>
+
+## 返回数据
+
+程序可以通过返回数据机制向调用方回传数据，该机制使用两个系统调用：
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439)：
+  为当前指令设置最多
+  [`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)
+  （1,024）字节的返回数据。成本为
+  `data_len / cpi_bytes_per_unit + syscall_base_cost` CU。
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440)：
+  读取最近执行的指令所设置的返回数据，并返回该数据及设置它的程序 ID。成本为
+  `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` CU（32 字节用于程序 ID）。
+
+返回数据按交易存储，并会被每个调用 `sol_set_return_data` 的指令覆盖。在每次程序调用开始时，运行时会
+[将返回数据重置](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)
+为空。CPI 返回后，调用方可以读取被调用方（或被调用方所调用的任何程序）最后设置的返回数据。
+
+<Note>
+  返回数据上限为 1,024 字节。只有调用链中**最后**一个调用 `sol_set_return_data` 的程序，才决定调用方所看到的内容。如果被调用方进一步发起 CPI 并设置了返回数据，则被调用方自己的返回数据会被覆盖。
+</Note>

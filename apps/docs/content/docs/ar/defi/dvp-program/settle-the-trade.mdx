@@ -1,0 +1,278 @@
+---
+title: تسوية الصفقة
+sidebarTitle: "تسوية الصفقة"
+description:
+  تعيد سلطة التسوية فحص الشروط المخزّنة، وتنشئ أربعة token accounts للمستلمين، وترسل SettleDvp لنقل ساقَي الصفقة الممولة في معاملة واحدة، ثم تنتظر حتى تصل المعاملة إلى حالة finalized قبل تسجيل النتيجة.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/fund-the-legs
+related:
+  - /developers/docs/defi/dvp-program/unwind-a-trade
+"og:title": Settle a DvP Trade on Solana
+"twitter:title": Settle a DvP Trade on Solana
+---
+
+يتم توقيع `SettleDvp` من قبل سلطة التسوية المحددة في سجل الصفقة. وفي
+معاملة واحدة تنقل التعليمة `amount_a` من ساق الأصل إلى وجهة طرف ساق النقد،
+وتنقل `amount_b` من ساق النقد إلى وجهة طرف ساق الأصل،
+وتعيد أي فائض في أي من حسابَي الضمان إلى طرف الساق المعنية، وتغلق السجل
+وحسابَي الضمان معًا. وإذا تعذّر إكمال أي من هذه التحويلات، تفشل التعليمة
+ولا يتحرك أي شيء.
+
+تتابع هذه الصفحة ما سبق في [إنشاء صفقة](/developers/docs/defi/dvp-program/create-a-trade)
+و[تمويل الساقين](/developers/docs/defi/dvp-program/fund-the-legs)؛ إذ تنتقل إليها قيم العميل والموقّعين
+و`trade` وحسابات token accounts الخاصة بالأطراف.
+
+## إعادة التحقق قبل التوقيع
+
+توقّع سلطة التسوية المعاملة التي تنقل الساقين معًا، لذا
+تجري القراءة نفسها التي يجريها كل طرف قبل التوقيع: المالك، والحجم، والأطراف،
+وعملات mint، والمبالغ، وتاريخ الانتهاء، والوجهتين (راجع
+[تمويل الساقين](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms)). كما
+يعيد البرنامج نفسه عند التسوية التحقق من أن كل mint لا يزال تابعًا لـ token
+program المسجّل عند الإنشاء، ولا يحمل أي امتداد محظور، وله سلطة mint نفسها
+التي كانت عند إنشاء الصفقة؛ وبالتالي لا يمكن تسوية صفقة تتضمن mint أُعيد إنشاؤه
+بامتداد محظور أو ببرنامج token مختلف أو بسلطة mint مختلفة.
+
+## إنشاء حسابات المستلمين
+
+تكتب التسوية في أربعة token accounts لا ينشئها البرنامج:
+
+| الحساب                | يستلم                     | المالك                           |
+| ---------------------- | ---------------------------- | ------------------------------- |
+| `userADestinationAtaB` | ساق النقد (`amount_b`)    | `user_a_settlement_destination` |
+| `userBDestinationAtaA` | ساق الأصل (`amount_a`)   | `user_b_settlement_destination` |
+| `userAAtaA`            | أي فائض في ساق الأصل | `user_a`                        |
+| `userBAtaB`            | أي فائض في ساق النقد  | `user_b`                        |
+
+لا تُستخدم حسابات الفائض إلا عندما يحتوي حساب الضمان على أكثر من المبلغ
+المتفق عليه، لكن بإمكان أي شخص يملك الـ mint أن يُحدث فائضًا بإرسال بضع وحدات
+أساسية إلى حساب الضمان. وإذا لم يكن حساب الاسترداد موجودًا، تفشل عملية
+التسوية بأكملها، لذا أنشئ الحسابات الأربعة جميعها بصورة idempotent ضمن المعاملة نفسها.
+
+سلطة التسوية هي `payer` لعمليات الإنشاء هذه، لذا فهي تدفع rent
+عن كل حساب غير موجود بعد، بحد أقصى أربعة حسابات لكل صفقة. يبلغ حجم Token-2022
+token account لـ mint بلا امتدادات 170 بايت، وتبلغ تكلفته 1,513,840
+lamports (نحو 0.0015 SOL) على mainnet وdevnet حتى نوفمبر 2026؛ أما الحسابات
+الخاصة بعملات mint التي تضيف امتداداتها بيانات إلى الحساب فتكلّف أكثر. اقرأ المبلغ الحالي
+باستخدام طريقة RPC المسماة `getMinimumBalanceForRentExemption`. احرص على إبقاء ما يكفي من SOL
+لدى سلطة التسوية لتغطيته، أو مرّر موقّعًا ممولًا بشكل منفصل، مثل
+`payerSigner`، بوصفه `payer` (وهو الوسيط الأول في Rust). وإذا لم يستطع الدافع
+تغطية rent، تفشل معاملة التسوية بأكملها ولا يتحرك أي شيء.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import {
+      findAssociatedTokenPda,
+      getCreateAssociatedTokenIdempotentInstruction,
+    } from "@solana-program/token-2022";
+
+    const destinationA = t.userASettlementDestination; // defaults to userA
+    const destinationB = t.userBSettlementDestination; // defaults to userB
+
+    const [userADestinationAtaB] = await findAssociatedTokenPda({
+      mint: mintB,
+      owner: destinationA,
+      tokenProgram: tokenProgramB,
+    });
+    const [userBDestinationAtaA] = await findAssociatedTokenPda({
+      mint: mintA,
+      owner: destinationB,
+      tokenProgram: tokenProgramA,
+    });
+    // userAAtaA and userBAtaB are from fund the legs.
+
+    const createRecipientAccounts = [
+      { ata: userADestinationAtaB, owner: destinationA, mint: mintB, tokenProgram: tokenProgramB },
+      { ata: userBDestinationAtaA, owner: destinationB, mint: mintA, tokenProgram: tokenProgramA },
+      { ata: userAAtaA, owner: userA, mint: mintA, tokenProgram: tokenProgramA },
+      { ata: userBAtaB, owner: userB, mint: mintB, tokenProgram: tokenProgramB },
+    ].map(({ ata, owner, mint, tokenProgram }) =>
+      getCreateAssociatedTokenIdempotentInstruction({
+        payer: authoritySigner,
+        ata,
+        owner,
+        mint,
+        tokenProgram,
+      }),
+    );
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use spl_associated_token_account_client::address::get_associated_token_address_with_program_id;
+    use spl_associated_token_account_client::instruction::create_associated_token_account_idempotent;
+
+    let authority: Pubkey = pubkey!("SETTLEMENT_AUTHORITY_ADDRESS_HERE");
+    let destination_a = trade.user_a_settlement_destination; // defaults to user_a
+    let destination_b = trade.user_b_settlement_destination; // defaults to user_b
+
+    let user_a_destination_ata_b =
+        get_associated_token_address_with_program_id(&destination_a, &mint_b, &token_program_b);
+    let user_b_destination_ata_a =
+        get_associated_token_address_with_program_id(&destination_b, &mint_a, &token_program_a);
+    let user_a_ata_a = get_associated_token_address_with_program_id(&user_a, &mint_a, &token_program_a);
+    let user_b_ata_b = get_associated_token_address_with_program_id(&user_b, &mint_b, &token_program_b);
+
+    let create_recipient_accounts = [
+        create_associated_token_account_idempotent(&authority, &destination_a, &mint_b, &token_program_b),
+        create_associated_token_account_idempotent(&authority, &destination_b, &mint_a, &token_program_a),
+        create_associated_token_account_idempotent(&authority, &user_a, &mint_a, &token_program_a),
+        create_associated_token_account_idempotent(&authority, &user_b, &mint_b, &token_program_b),
+    ];
+    ```
+
+  </Tab>
+</Tabs>
+
+## التسوية
+
+يخبر `legAExtrasCount` البرنامج بعدد الحسابات الملحقة بعد القائمة
+الثابتة التي تعود إلى transfer hook الخاص بتحويل ساق الأصل؛ وتعود البقية إلى
+ساق النقد. بالنسبة إلى عملات mint التي لا تحتوي على transfer hooks، مرّر القيمة صفر ولا تُلحق شيئًا. إن
+memo program account مطلوب في التعليمة ولا يُستخدم إلا مع الوجهات
+التي تتطلب memo.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { MEMO_PROGRAM_ADDRESS } from "@solana-program/memo";
+    import { getSettleDvpInstruction } from "./dvp";
+
+    const settleInstruction = getSettleDvpInstruction({
+      settlementAuthority: authoritySigner,
+      swapDvp,
+      mintA,
+      mintB,
+      dvpAtaA: escrowA,
+      dvpAtaB: escrowB,
+      userADestinationAtaB,
+      userBDestinationAtaA,
+      userAAtaA,
+      userBAtaB,
+      tokenProgramA,
+      tokenProgramB,
+      memoProgram: MEMO_PROGRAM_ADDRESS,
+      legAExtrasCount: 0,
+    });
+
+    const { context: settleContext } = await client.sendTransaction([
+      ...createRecipientAccounts,
+      settleInstruction,
+    ]);
+    const settleSignature = settleContext.signature;
+    console.log("Submitted:", settleSignature);
+
+    // sendTransaction returns at the client's commitment (confirmed by default).
+    // Wait for finalized before recording the trade as settled.
+    let finalized = false;
+    for (let attempt = 0; attempt < 30 && !finalized; attempt++) {
+      const {
+        value: [status],
+      } = await client.rpc.getSignatureStatuses([settleSignature]).send();
+      if (status?.err) {
+        throw new Error("Settle transaction failed");
+      }
+      finalized = status?.confirmationStatus === "finalized";
+      if (!finalized) {
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+      }
+    }
+    if (!finalized) {
+      // A closed record means it settled; an open one is safe to settle again.
+      throw new Error("Settle not finalized after 60s; read the trade record");
+    }
+    console.log("Settled:", settleSignature);
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::instructions::SettleDvpBuilder;
+
+    const MEMO_PROGRAM_ID: Pubkey = pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+    let settle_ix = SettleDvpBuilder::new()
+        .settlement_authority(authority)
+        .swap_dvp(swap_dvp)
+        .mint_a(mint_a)
+        .mint_b(mint_b)
+        .dvp_ata_a(escrow_a)
+        .dvp_ata_b(escrow_b)
+        .user_a_destination_ata_b(user_a_destination_ata_b)
+        .user_b_destination_ata_a(user_b_destination_ata_a)
+        .user_a_ata_a(user_a_ata_a)
+        .user_b_ata_b(user_b_ata_b)
+        .token_program_a(token_program_a)
+        .token_program_b(token_program_b)
+        .memo_program(MEMO_PROGRAM_ID)
+        .leg_a_extras_count(0)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+```mermaid
+flowchart TD
+  subgraph TX["One SettleDvp transaction, signed by the settlement authority"]
+    EA["Escrow A<br/>asset leg"] -->|amount_a| BD["userBDestinationAtaA<br/>user_b's settlement destination"]
+    EB["Escrow B<br/>cash leg"] -->|amount_b| AD["userADestinationAtaB<br/>user_a's settlement destination"]
+    EA -.->|any surplus| UA["userAAtaA<br/>user_a"]
+    EB -.->|any surplus| UB["userBAtaB<br/>user_b"]
+  end
+  TX --> X["Record and both escrows closed<br/>Their rent to the settlement authority"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="bdf52e98817f">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/bdf52e98817f-light.svg" alt="Settle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/bdf52e98817f.svg" alt="Settle diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/bdf52e98817f-sm-light.svg" alt="Settle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/bdf52e98817f-sm.svg" alt="Settle diagram" />
+</div>
+
+### Transfer hooks
+
+لا يسرد IDL المُنشأ سوى الحسابات الثابتة، لذا لا تعرف الأدوات المُنشأة
+شيئًا عن حسابات hook. حلّ account metas الإضافية لكل hook mint
+بالطريقة نفسها التي تتبعها عند تحويل مباشر لذلك الـ token، ثم ألحقها
+بالتعليمة: حسابات ساق الأصل أولًا ثم حسابات ساق النقد، مع ضبط
+`legAExtrasCount` على عدد حسابات المجموعة الأولى. في TypeScript، وزّع
+الـ metas المحلولة على مصفوفة `accounts` الخاصة بالتعليمة؛ وفي Rust، استخدم
+`add_remaining_accounts` على الأداة المُنشئة. الحد الأقصى هو 32 حسابًا لكل ساق،
+بما في ذلك برنامج hook وحساب التحقق؛ وقد يصبح حد الحسابات في المعاملة هو القيد الأول
+عندما تحمل الساقان hooks. يزيل البرنامج علامة الموقّع
+من كل حساب يُمرَّر، لذا لا يستطيع hook الحصول على توقيع سلطة التسوية
+عبر هذا المسار.
+
+## تسجيل النتيجة
+
+اعتبر الصفقة مسوّاة عندما تصل معاملة التسوية إلى `finalized`
+(راجع [التسوية والنهائية](/developers/docs/defi/finality)). لم يعد
+السجل وحسابا الضمان موجودين بعد التسوية، لذا يحتفظ النظام الذي يحتاج
+إلى الشروط لاحقًا بها من قراءته السابقة للتسوية أو من المعاملة
+التي أنشأت الصفقة. وقد آل rent الحسابات المغلقة إلى سلطة
+التسوية.
+
+## أخطاء التسوية
+
+يعني `LegNotFunded` أن حساب ضمان يحتوي على أقل من المبلغ المتفق عليه؛ ويعني `DvpExpired`
+و`SettlementTooEarly` أن النافذة الزمنية قد فاتت؛ ويعني `MintAuthorityChanged`
+و`BlockedMintExtension` أن mint قد تغيّر بعد الإنشاء؛
+ويعني `RecipientAtaMismatch` أن token account الخاص بالوجهة أو الاسترداد مفقود أو
+لم يعد يعود إلى المالك والـ mint المتوقعين، وغالبًا بسبب تخطي خطوة
+إنشاء الحساب المذكورة أعلاه. وفي جميع الحالات لم يتحرك أي شيء، ويمكن
+للأطراف التراجع عن الصفقة، وذلك رهنًا بسلطات الـ mint (راجع
+[التراجع عن صفقة](/developers/docs/defi/dvp-program/unwind-a-trade)).
+
+## الخطوات التالية
+
+- [التراجع عن صفقة](/developers/docs/defi/dvp-program/unwind-a-trade): استرداد الساقين
+  الممولتين عندما لا تتم تسوية الصفقة

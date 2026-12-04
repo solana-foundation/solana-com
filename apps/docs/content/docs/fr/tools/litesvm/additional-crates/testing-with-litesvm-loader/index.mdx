@@ -1,0 +1,199 @@
+---
+title: Démarrage rapide
+description:
+  Découvrez comment utiliser la crate litesvm-loader pour tester le déploiement de programmes évolutifs (upgradeable)
+---
+
+[Voir `litesvm-loader` sur crates.io](https://crates.io/crates/litesvm-loader)
+
+## Installation
+
+Assurez-vous de disposer de toutes les dépendances nécessaires :
+
+```bash
+cargo add --dev litesvm litesvm-loader solana-keypair@3 solana-signer@3
+```
+
+Si votre test appelle directement le programme déployé, ajoutez également les crates Solana
+d'instruction et de transaction utilisées par votre test :
+
+```bash
+cargo add --dev solana-instruction@3 solana-message@4 solana-transaction@4
+```
+
+## Qu'est-ce que litesvm-loader ?
+
+La crate `litesvm-loader` fournit des helpers pour déployer des programmes via le
+loader BPF upgradeable dans LiteSVM. Utilisez-la lorsque votre test a besoin de
+program accounts appartenant au loader, de program data accounts ou du comportement de l'autorité de mise à niveau, plutôt que
+d'insérer directement un programme avec `svm.add_program(...)`.
+
+<Steps>
+<Step title="Déploiement évolutif">
+- Crée le compte buffer du loader
+- Écrit les octets du programme par blocs
+- Déploie le program account final avec le loader BPF upgradeable
+- Utilise le keypair du programme fourni comme ID du programme
+</Step>
+
+<Step title="Gestion de l'autorité de mise à niveau">
+- Modifie l'autorité de mise à niveau d'un programme déjà déployé
+- Permet d'attribuer une nouvelle autorité
+- Permet de passer `None` pour rendre le programme immuable
+</Step>
+
+<Step title="État réel du loader">
+- Reproduit le même modèle de comptes du loader que celui vu par votre programme on-chain
+- Permet aux tests d'inspecter les program accounts et les program data accounts
+- Aide à détecter les erreurs masquées par l'insertion directe d'un programme
+</Step>
+</Steps>
+
+<Info>
+  Pour la plupart des tests, `svm.add_program(program_id, program_bytes)` reste la
+  façon la plus rapide et la plus simple de charger un programme. Utilisez `litesvm-loader` lorsque la
+  structure des comptes du loader ou l'autorité de mise à niveau fait partie de ce que vous devez tester.
+</Info>
+
+## Exemple rapide
+
+Voici un exemple complet qui déploie un programme via le loader upgradeable
+puis fait pivoter son autorité :
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_loader::{deploy_upgradeable_program, set_upgrade_authority};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+#[test]
+fn test_upgradeable_deployment() {
+    let mut svm = LiteSVM::new();
+
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    // Use the keypair that should own the program ID.
+    // For Anchor programs, this is usually target/deploy/<program>-keypair.json.
+    let program = Keypair::new();
+    let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+    deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+
+    let program_account = svm.get_account(&program.pubkey()).unwrap();
+    assert!(program_account.executable);
+
+    let new_authority = Keypair::new();
+    set_upgrade_authority(
+        &mut svm,
+        &payer,
+        &program.pubkey(),
+        &payer,
+        Some(&new_authority.pubkey()),
+    )
+    .unwrap();
+}
+```
+
+## Choisir le keypair du programme
+
+`deploy_upgradeable_program` utilise l'argument `program_kp` comme adresse du
+programme. Si votre programme déclare un ID fixe, chargez le keypair de déploiement généré
+plutôt que de créer un keypair aléatoire :
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+## Appeler le programme déployé
+
+Après le déploiement, appelez le programme comme vous le feriez pour n'importe quel
+programme chargé dans LiteSVM. Construisez une instruction pour votre programme, signez la
+transaction, puis envoyez-la via la même instance `LiteSVM` :
+
+```rust
+use solana_instruction::Instruction;
+use solana_message::Message;
+use solana_transaction::Transaction;
+
+let instruction = Instruction::new_with_bytes(
+    program.pubkey(),
+    &[],  // instruction data for your program
+    vec![], // account metas for your program
+);
+
+let message = Message::new(&[instruction], Some(&payer.pubkey()));
+let tx = Transaction::new(&[&payer], message, svm.latest_blockhash());
+
+svm.send_transaction(tx).unwrap();
+```
+
+## Composants clés
+
+### deploy_upgradeable_program
+
+| Argument        | Description                                                   |
+| --------------- | ------------------------------------------------------------- |
+| `svm`           | Instance `LiteSVM` mutable qui reçoit le programme déployé |
+| `payer_kp`      | Payeur des frais et autorité de mise à niveau initiale                       |
+| `program_kp`    | Keypair dont la clé publique devient l'ID du programme               |
+| `program_bytes` | Octets du programme SBF compilé, généralement issus de `target/deploy/*.so` |
+
+`deploy_upgradeable_program` crée un buffer du loader, écrit les octets du programme
+par blocs de 512 octets, puis déploie le programme en prévoyant de l'espace pour de futures mises à niveau.
+
+### set_upgrade_authority
+
+| Argument                    | Description                                                    |
+| --------------------------- | -------------------------------------------------------------- |
+| `svm`                       | Instance `LiteSVM` mutable contenant le programme déployé     |
+| `from_keypair`              | Payeur des frais et autorité signataire de la transaction            |
+| `program_address`           | ID du programme dont l'autorité doit changer                       |
+| `current_authority_keypair` | Keypair de l'autorité de mise à niveau actuelle                              |
+| `new_authority_address`     | Adresse de la nouvelle autorité, ou `None` pour rendre le programme immuable |
+
+<Warning>
+  Dans l'implémentation actuelle du helper, la transaction générée est signée par
+  `from_keypair`. Lorsque vous changez l'autorité de mise à niveau, passez l'autorité actuelle comme `from_keypair`, ou conservez
+  le même compte pour le payeur et l'autorité actuelle.
+</Warning>
+
+## Workflows courants
+
+### Déployer avec l'ID de programme déclaré
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+### Rendre un programme immuable
+
+```rust
+set_upgrade_authority(
+    &mut svm,
+    &payer,
+    &program.pubkey(),
+    &payer,
+    None,
+)
+.unwrap();
+```
+
+## Dépannage
+
+### Erreurs courantes
+
+| Erreur                                                                 | Cause                                                                          | Solution                                                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `ProgramAccountNotFound` ou échecs d'instruction sur un mauvais ID | Le déploiement a utilisé un `Keypair` aléatoire alors que le programme attend un ID déclaré | Lisez `target/deploy/<program>-keypair.json` et passez ce keypair à `deploy_upgradeable_program`     |
+| `InsufficientFunds`                                                   | Le payeur ne dispose pas d'assez de lamports pour le buffer du loader et les program accounts | Effectuez un airdrop de lamports supplémentaires avant le déploiement                                                               |
+| Panic : `Transaction::sign failed with error NotEnoughSigners` lors du changement d'autorité | `from_keypair` n'est pas l'autorité actuelle ; le helper signe uniquement avec `from_keypair` et ne peut pas renvoyer d'erreur | Passez l'autorité actuelle comme `from_keypair`, ou utilisez le même keypair pour le payeur et l'autorité actuelle |
+| Le déploiement du programme est plus lent que prévu                            | Le déploiement via le loader écrit les octets à l'aide de véritables instructions du loader                | Utilisez `svm.add_program(...)` lorsque vous n'avez pas besoin de l'état du loader ni du comportement de l'autorité de mise à niveau            |

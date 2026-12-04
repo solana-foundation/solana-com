@@ -1,0 +1,216 @@
+---
+title: Introspection συναλλαγών
+sidebarTitle: "Introspection συναλλαγών"
+description:
+  Αποκωδικοποιήστε και επιθεωρήστε μια επιβεβαιωμένη συναλλαγή Solana με το @solana/transaction-introspection - επιλύστε δείκτες λογαριασμών και διευθύνσεις lookup table, διατρέξτε εξωτερικές και εσωτερικές (CPI) εντολές και αναλύστε τις με clients προγραμμάτων.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions/transaction-structure
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/rpc/http/gettransaction
+---
+
+<Info>
+  **Σύνοψη**
+
+  Το `@solana/transaction-introspection` μετατρέπει μια απόκριση RPC του `getTransaction` σε
+  μια λίστα εντολών με πραγματικές διευθύνσεις. Επιλύει τους δείκτες λογαριασμών
+  (συμπεριλαμβανομένων των διευθύνσεων από lookup tables), αποκωδικοποιεί τις εσωτερικές εντολές CPI και διατρέχει
+  ολόκληρο το δέντρο εντολών με τη σειρά που εμφανίζεται στον explorer.
+</Info>
+
+<Info>
+  Ψάχνετε πώς ένα πρόγραμμα επιθεωρεί τις γειτονικές εντολές _onchain_ κατά την εκτέλεση;
+  Αυτό είναι το sysvar Instructions - δείτε το [Introspection
+  εντολών](/developers/docs/core/instructions/instruction-introspection). Αυτή η σελίδα
+  αφορά την αποκωδικοποίηση μιας συναλλαγής _offchain_ από μια απόκριση RPC.
+</Info>
+
+Μια απόκριση του [`getTransaction`](/developers/docs/rpc/http/gettransaction) δεν σας δίνει
+μια έτοιμη προς χρήση λίστα εντολών. Οι λογαριασμοί αποθηκεύονται ως αριθμητικοί δείκτες, οι
+[συναλλαγές με έκδοση](/developers/docs/core/transactions/versioned-transactions) χωρίζουν
+τους λογαριασμούς αυτούς σε στατικά κλειδιά και διευθύνσεις που φορτώνονται από
+[Address Lookup Tables](/developers/docs/core/transactions/versioned-transactions), ενώ οι
+εσωτερικές εντολές από cross-program invocations (CPIs) φτάνουν ως κωδικοποιημένα blobs
+στα μεταδεδομένα της συναλλαγής.
+
+Το `@solana/transaction-introspection` κάνει αυτή την επίλυση για εσάς. Αποκωδικοποιεί τη
+wire συναλλαγή, αντιστοιχίζει κάθε δείκτη λογαριασμού πίσω στο `Address` του, κανονικοποιεί τις
+εσωτερικές εντολές και επιστρέφει τις εντολές με την ίδια σειρά εξωτερικής-και-μετά-εσωτερικής
+που εμφανίζει ένας block explorer. Οι εντολές που επιστρέφονται ταιριάζουν απευθείας με τα
+helpers `parseXInstruction` των clients που παράγονται από το codama (π.χ. `@solana-program/*`).
+
+```shell Terminal
+npm install @solana/transaction-introspection @solana/kit @solana/instructions @solana-program/token
+```
+
+## Αποκωδικοποίηση της απόκρισης
+
+Ανακτήστε τη συναλλαγή με κωδικοποίηση wire-format και περάστε την απόκριση στη
+`decodeTransactionFromRpcResponse`.
+
+```ts title="Decode a transaction"
+import { createSolanaRpc, signature } from "@solana/kit";
+import { decodeTransactionFromRpcResponse } from "@solana/transaction-introspection";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const txid =
+  "4UFK4rGHADtybYjMhpk7y5Dq3V95SjM1tvD2WkBGjZUtPKxgmj6yxiHDy1V969NusK1XXpYP7H6HhdjWAn5hDxMf";
+
+const rpcTx = await rpc
+  .getTransaction(signature(txid), {
+    commitment: "confirmed",
+    encoding: "base64",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+if (!rpcTx) throw new Error(`Transaction ${txid} not found`);
+
+const { compiledMessage, loadedAddresses } =
+  decodeTransactionFromRpcResponse(rpcTx);
+```
+
+Τα υπόλοιπα αποσπάσματα επαναχρησιμοποιούν τα `rpcTx`, `compiledMessage` και `loadedAddresses`
+από αυτό το βήμα.
+
+<Info>
+  **Προετοιμασία για συναλλαγές v1**
+
+  Η [μορφή v1](/developers/docs/core/transactions/versioned-transactions#v1-format) είναι
+  ενεργή, οπότε περάστε `maxSupportedTransactionVersion: 1`, διαφορετικά η ανάκτηση αποτυγχάνει σε
+  συναλλαγές v1. Η `decodeTransactionFromRpcResponse` χειρίζεται εξίσου τα `legacy`, `0` και
+  `1` (από το `@solana/kit` 7.0). Σημειώστε ότι ένα μήνυμα v1 φέρει τα όριά του σε πόρους
+  σε ένα αντικείμενο `transactionConfig` αντί για εντολές ComputeBudget,
+  επομένως ο κώδικας που ανακτά όρια compute ή priority fees
+  σαρώνοντας τις αποκωδικοποιημένες εντολές δεν βρίσκει τίποτα για το v1.
+</Info>
+
+<Warning>
+  Κάντε την ανάκτηση με κωδικοποίηση `base64`, `base58` ή `json`.
+  Η `decodeTransactionFromRpcResponse` απορρίπτει τις αποκρίσεις `jsonParsed` - αυτή η
+  κωδικοποίηση ζητά από τον κόμβο RPC να αναλύσει τις εντολές στην πλευρά του διακομιστή, επομένως
+  δεν μένει τίποτα προς αποκωδικοποίηση στον client.
+</Warning>
+
+## Διατρέξτε τις εντολές
+
+Η `walkInstructions` επιστρέφει όλες τις εντολές - εξωτερικές και εσωτερικές - ως πίνακα με
+τη σειρά που τις εμφανίζει ένας block explorer: κάθε εξωτερική εντολή ακολουθείται αμέσως από
+τις εσωτερικές εντολές που παρήγαγαν τα CPIs της. Κάθε εντολή φέρει ένα πεδίο `trace`
+που περιγράφει τη θέση της στην ιεραρχία κλήσεων.
+
+```ts title="Walk every instruction"
+import { walkInstructions } from "@solana/transaction-introspection";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  const location =
+    ix.trace.kind === "outer"
+      ? `outer[${ix.trace.index}]`
+      : `inner[${ix.trace.outerIndex}/${ix.trace.innerIndex}]`;
+  console.log(location, ix.programAddress, ix.accounts?.length ?? 0);
+}
+```
+
+Το `trace` είναι discriminated union: `{ kind: "outer", index }` για εντολή ανώτατου
+επιπέδου ή `{ kind: "inner", outerIndex, innerIndex, stackHeight? }` για εντολή
+CPI ένθετη κάτω από μια εξωτερική.
+
+Το `meta` είναι προαιρετικό - περάστε απευθείας το `rpcTx.meta` ακόμη και όταν μπορεί να είναι `null`. Χωρίς
+meta, η `walkInstructions` επιστρέφει μόνο τις εξωτερικές εντολές.
+
+## Ανάλυση με client προγράμματος
+
+Κάθε εντολή από την `walkInstructions` είναι ένα `ResolvedInstruction`, οπότε λειτουργεί
+απευθείας με τα predicates από το `@solana/instructions` και με τα
+helpers `identifyXInstruction` / `parseXInstruction` που παράγονται από τους
+clients `@solana-program/*` - χωρίς βήμα μετατροπής.
+
+Αυτό το παράδειγμα ελέγχει κάθε εντολή `SyncNative` του Token Program σε μια
+συναλλαγή, είτε εκτελέστηκε στο ανώτατο επίπεδο είτε μέσα σε ένα CPI.
+
+```ts title="Find and parse SyncNative instructions"
+import {
+  isInstructionForProgram,
+  isInstructionWithAccounts,
+  isInstructionWithData
+} from "@solana/instructions";
+import { walkInstructions } from "@solana/transaction-introspection";
+import {
+  identifyTokenInstruction,
+  parseSyncNativeInstruction,
+  TOKEN_PROGRAM_ADDRESS,
+  TokenInstruction
+} from "@solana-program/token";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  if (!isInstructionForProgram(ix, TOKEN_PROGRAM_ADDRESS)) continue;
+  if (!isInstructionWithData(ix) || !isInstructionWithAccounts(ix)) continue;
+  if (identifyTokenInstruction(ix) !== TokenInstruction.SyncNative) continue;
+
+  const parsed = parseSyncNativeInstruction(ix);
+  console.log(ix.trace, parsed);
+}
+```
+
+## Helpers χαμηλότερου επιπέδου
+
+Η `walkInstructions` καλύπτει τις περισσότερες ανάγκες, αλλά το πακέτο εκθέτει και τα στοιχεία στα οποία
+βασίζεται:
+
+- Η `getInstructionsFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  επιστρέφει μόνο τις εξωτερικές εντολές, με επιλυμένους λογαριασμούς και αποκωδικοποιημένα δεδομένα.
+- Η `getInnerInstructionsFromMeta(meta, accountMetas)` αποκωδικοποιεί τις εσωτερικές εντολές
+  CPI από τα μεταδεδομένα της συναλλαγής.
+- Η `getAccountMetasFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  επιστρέφει την πλήρη λίστα λογαριασμών με τη σειρά της συναλλαγής - την είσοδο που χρειάζεται το προηγούμενο
+  helper για να επιλύσει τους δείκτες λογαριασμών των εσωτερικών εντολών.
+
+```ts title="Resolve outer and inner instructions separately"
+import {
+  getAccountMetasFromCompiledTransactionMessage,
+  getInnerInstructionsFromMeta,
+  getInstructionsFromCompiledTransactionMessage
+} from "@solana/transaction-introspection";
+
+const outer = getInstructionsFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+const accountMetas = getAccountMetasFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+if (!rpcTx.meta) throw new Error("Transaction metadata missing");
+const inner = getInnerInstructionsFromMeta(rpcTx.meta, accountMetas);
+```
+
+<Info>
+  **Χρησιμοποιείτε Rust;**
+
+  Δεν υπάρχει ισοδύναμο αυτού του πακέτου σε Rust. Για να λάβετε αναλυμένες εντολές από
+  Rust, ζητήστε `UiTransactionEncoding::JsonParsed` από το
+  [`getTransaction`](/developers/docs/rpc/http/gettransaction) και αφήστε τον κόμβο RPC να επιλύσει
+  τους λογαριασμούς και τις εσωτερικές εντολές για εσάς.
+</Info>
+
+## Δείτε επίσης
+
+- [Δομή συναλλαγής](/developers/docs/core/transactions/transaction-structure) - η
+  ανατομία της απόκρισης που αποκωδικοποιεί αυτό το πακέτο
+- [Συναλλαγές με έκδοση](/developers/docs/core/transactions/versioned-transactions) - πώς
+  οι Address Lookup Tables χωρίζουν τους λογαριασμούς σε στατικές και φορτωμένες ομάδες
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction) - η μέθοδος RPC που
+  επιστρέφει τη συναλλαγή

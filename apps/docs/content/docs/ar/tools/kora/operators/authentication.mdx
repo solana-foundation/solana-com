@@ -1,0 +1,240 @@
+---
+title: المصادقة
+description: الدليل المرجعي للمشغّل حول المصادقة
+anchorAliases:
+  typescript-examples: client-implementation
+---
+
+يدعم Kora طريقتين اختياريتين للمصادقة لتأمين نقطة نهاية RPC الخاصة بك: المصادقة بمفتاح API والمصادقة باستخدام HMAC. يغطي هذا الدليل الإعداد والتنفيذ وأفضل ممارسات الأمان.
+
+المصادقة اختيارية، لكننا **نوصي بها بشدة** في بيئات الإنتاج. فبدون المصادقة، يمكن لأي شخص يكتشف نقطة نهاية Kora الخاصة بك إرسال المعاملات واستهلاك رصيدك من SOL.
+
+| الطريقة      | مستوى الأمان | حالة الاستخدام                                  | التعقيد |
+| ----------- | -------------- | ----------------------------------------- | ---------- |
+| **بدون**    | ⚠️ لا يوجد        | التطوير والاختبار والتسعير ذو الهامش المرتفع | لا يوجد       |
+| **مفتاح API** | أساسي          | التطبيقات الداخلية والعملاء الموثوقون            | منخفض        |
+| **HMAC**    | مرتفع           | واجهات API العامة والشبكات غير الموثوقة           | متوسط     |
+| **كلاهما**    | أقصى مستوى        | البيئات عالية الأمان                | متوسط     |
+
+يتم إعداد المصادقة في Kora في ملف `kora.toml` ضمن القسم `[kora.auth]`.
+
+في هذا المستند:
+
+- [المصادقة بمفتاح API](#api-key-authentication)
+- [المصادقة باستخدام HMAC](#hmac-authentication)
+- [المصادقة المدمجة](#combined-authentication)
+- [أفضل ممارسات الأمان](#security-best-practices)
+- [نقاط النهاية المستثناة](#exempt-endpoints)
+- [استكشاف الأخطاء وإصلاحها](#troubleshooting)
+
+## المصادقة بمفتاح API
+
+مصادقة بسيطة بسر مشترك باستخدام ترويسات HTTP. يمكنك إنشاء مفتاح API جديد باستخدام الأمر `openssl` (أو أمر مشابه) في الطرفية لديك:
+
+```bash
+openssl rand -hex 32
+```
+
+### إعداد الخادم
+
+- أضف `KORA_API_KEY` إلى ملف .env (متغيرات البيئة) (له الأولوية)، أو
+- أضف `api_key` إلى ملف `kora.toml`:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"  # Use a strong, unique key
+```
+
+سيكون هذا المفتاح مطلوبًا على مستوى النظام لجميع الطلبات المرسلة إلى نقطة نهاية Kora RPC.
+
+### التنفيذ من جانب العميل
+
+قم بتضمين مفتاح API في ترويسة `x-api-key` مع كل طلب:
+
+**مثال باستخدام cURL:**
+
+```bash
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: kora_live_sk_1234567890abcdef" \
+  -d '{"jsonrpc": "2.0", "method": "getConfig", "id": 1}'
+```
+
+أمثلة JavaScript في هذه الصفحة هي وحدات ES تستخدم `await` على المستوى الأعلى. احفظها كملفات `.mjs`، أو عيّن `"type": "module"` في ملف `package.json` الخاص بك.
+
+**مثال JavaScript باستخدام Kora SDK:**
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  apiKey: process.env.KORA_API_KEY
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**مثال JavaScript باستخدام fetch:**
+
+```javascript
+async function callKora(method, params = []) {
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.KORA_API_KEY //'kora_live_sk_1234567890abcdef'
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method,
+      params,
+      id: 1
+    })
+  });
+
+  return response.json();
+}
+
+const config = await callKora("getConfig");
+console.log(config);
+```
+
+## المصادقة باستخدام HMAC
+
+بدلاً من إرسال مفتاح API مع كل طلب، ينشئ HMAC توقيعًا تشفيريًا فريدًا يثبت أنك تعرف سرًا دون الكشف عنه. يتضمن كل توقيع طابعًا زمنيًا وتنتهي صلاحيته بعد 5 دقائق، لذا لا يمكن إعادة تشغيل الطلبات التي تم اعتراضها. ولا يستطيع المهاجمون إنشاء طلبات جديدة لأنهم لا يملكون مفتاحك السري.
+
+### إعداد الخادم
+
+- أضف `KORA_HMAC_SECRET` إلى ملف .env (متغيرات البيئة) (له الأولوية)، أو
+- أضف `hmac_secret` عامًا إلى ملف `kora.toml` (بحد أدنى 32 حرفًا — يمكنك إنشاء واحد باستخدام `openssl rand -hex 32` أو ما يماثله):
+
+```toml
+[kora.auth]
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+### كيف يعمل HMAC
+
+1. ينشئ العميل رسالة عن طريق ربط: `{timestamp}{request_body}`
+2. يوقّع العميل الرسالة باستخدام HMAC-SHA256 مع السر المشترك
+3. يرسل العميل الطلب مع ترويستي الطابع الزمني والتوقيع
+4. يتحقق الخادم من التوقيع والطابع الزمني (يجب أن يكون ضمن 5 دقائق)
+
+### التنفيذ من جانب العميل
+
+لاستخدام HMAC من جانب العميل، يمكنك استخدام Kora SDK أو مكتبة `crypto` في JavaScript:
+
+1. أنشئ طابعًا زمنيًا
+2. أنشئ نص الطلب
+3. أنشئ رسالة عن طريق ربط الطابع الزمني بنص الطلب (مثلًا: `message = timestamp + body`)
+4. أنشئ توقيعًا عن طريق توقيع الرسالة باستخدام سر HMAC (باستخدام الدالة `crypto.createHmac`)
+5. أرسل الطلب مع ترويستي الطابع الزمني (`x-timestamp`) والتوقيع (`x-hmac-signature`)
+
+**مثال JavaScript باستخدام Kora SDK:**
+
+تُخفي Kora SDK تفاصيل عملية المصادقة باستخدام HMAC، لذا يمكنك ببساطة استدعاء الدالة التي تريدها وستتولى SDK أمر المصادقة نيابةً عنك.
+
+```javascript
+import { KoraClient } from "@solana/kora";
+
+const kora = new KoraClient({
+  rpcUrl: "http://localhost:8080",
+  hmacSecret: process.env.KORA_HMAC_SECRET
+});
+
+const config = await kora.getConfig();
+console.log(config);
+```
+
+**مثال JavaScript باستخدام مكتبة `crypto`:**
+
+```javascript
+import crypto from "node:crypto";
+
+async function callKoraHMAC(method, params = []) {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    method,
+    params,
+    id: 1
+  });
+
+  // Create HMAC signature
+  const message = timestamp + body;
+  const signature = crypto
+    .createHmac("sha256", process.env.KORA_HMAC_SECRET) // kora_hmac_your-strong-hmac-secret-key
+    .update(message)
+    .digest("hex");
+
+  const response = await fetch("http://localhost:8080", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-timestamp": timestamp,
+      "x-hmac-signature": signature
+    },
+    body: body
+  });
+
+  return response.json();
+}
+
+const config = await callKoraHMAC("getConfig");
+console.log(config);
+```
+
+## المصادقة المدمجة
+
+يمكنك تفعيل طريقتي المصادقة معًا في الوقت نفسه لتحقيق أقصى درجات الأمان:
+
+```toml
+[kora.auth]
+api_key = "kora_live_sk_1234567890abcdef"
+hmac_secret = "kora_hmac_your-strong-hmac-secret-key"
+```
+
+عند إعداد الطريقتين معًا، يجب على العملاء إرسال الترويسات `x-api-key` و`x-timestamp` و`x-hmac-signature`.
+
+## أفضل ممارسات الأمان
+
+- **استخدم مفاتيح قوية وعشوائية**: 32 حرفًا على الأقل مع إنتروبيا عالية
+- **قم بالتدوير بانتظام**: غيّر المفاتيح دوريًا (شهريًا/ربع سنويًا)
+- **التخزين الآمن**: استخدم متغيرات البيئة أو أنظمة إدارة الأسرار (مثل Railway secrets وAWS Secrets Manager وغيرها)
+- **لا تكتبها داخل الشيفرة أبدًا**: أبقِ المفاتيح بعيدًا عن الشيفرة المصدرية والسجلات
+- **استخدم HTTPS**: استخدم TLS دائمًا في بيئة الإنتاج لحماية المفاتيح أثناء النقل
+- **راقب الوصول**: انتبه لأنماط المصادقة غير المعتادة أو حالات الفشل المتكررة
+
+## نقاط النهاية المستثناة
+
+فحوصات الصحة مستثناة من المصادقة. يوفّر Kora الدالة `liveness` كطريقة JSON-RPC، ويقدّمها أيضًا كمسار HTTP عادي `GET /liveness` يحوّله الخادم إلى استدعاء JSON-RPC من نوع `liveness`. تتجاوز عمليات التحقق من مفتاح API وHMAC أي طلب تكون طريقة JSON-RPC فيه `liveness`، لذا تعمل الصيغتان دون ترويسات مصادقة:
+
+```bash
+# Both work even with authentication enabled
+curl http://localhost:8080/liveness
+
+curl -X POST http://localhost:8080 \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"liveness"}'
+```
+
+يعيد الفحص الناجح الرمز HTTP 200. يجب أن تظل الطريقة `liveness` مفعّلة في [`[kora.enabled_methods]`](/developers/docs/tools/kora/operators/configuration) (وهي مفعّلة افتراضيًا). وإذا عطّلتها، فسيتم رفض الصيغتين. ولا يزال تحديد المعدل ينطبق على فحوصات الصحة.
+
+## استكشاف الأخطاء وإصلاحها
+
+تحتوي استجابة 401 على نص فارغ، لذا يفشل كل من `response.json()` وKora SDK مع الخطأ `SyntaxError: Unexpected end of JSON input`. تحقق من `response.status` قبل التحليل عند استدعاء Kora باستخدام `fetch`.
+
+**401 Unauthorized مع مفتاح API:**
+
+- تحقق من أن مفتاح API صحيح ويطابق إعدادات الخادم
+- تأكد من إرسال ترويسة `x-api-key`
+- تأكد من عدم وجود مسافات زائدة في المفتاح
+
+**401 Unauthorized مع HMAC:**
+
+- تحقق من أن الطابع الزمني حالي (ضمن 5 دقائق)
+- تأكد من تطابق بناء الرسالة: `{timestamp}{body}`
+- تأكد من أن سر HMAC يطابق إعدادات الخادم
+- تحقق من أن التوقيع بصيغة hex بأحرف صغيرة

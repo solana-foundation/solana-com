@@ -1,0 +1,267 @@
+---
+title: "ERC4626 na Solanie: tokenizowane skarbce"
+sidebarTitle: "ERC4626: tokenizowane skarbce"
+description: "Zbuduj skarbiec w stylu ERC4626 na Solanie z programem, token account należącym do PDA i mintem udziałów. Omawia mapę funkcji, matematykę udziałów i pułapki."
+type: guide
+---
+
+ERC4626 standaryzuje skarbce: wpłacasz aktywo, otrzymujesz udziały i wymieniasz
+udziały na proporcjonalną ilość aktywa. Solana nie ma standardu skarbców.
+Ten sam model budujesz z programu, token account kontrolowanego przez program
+oraz mintu udziałów. Ten przewodnik pokazuje poszczególne elementy i matematykę.
+
+## Co definiuje ERC4626 [#what-erc4626-defines]
+
+Skarbiec ERC4626 to kontrakt ERC20, który przechowuje jeden token bazowy.
+Deponenci otrzymują tokeny udziałowe, a stosunek łącznych aktywów do łącznej
+liczby udziałów wyznacza cenę udziału. Standard określa interfejs, więc
+agregatory i aplikacje frontendowe integrują każdy skarbiec w ten sam sposób,
+niezależnie od strategii działającej w tle.
+
+Cykl życia obejmuje cztery punkty wejścia: `deposit` i `mint` wprowadzają
+aktywa, a `withdraw` i `redeem` je wyprowadzają. Funkcje widoku, takie jak
+`convertToShares` i `previewDeposit`, pozwalają klientom obliczyć kwoty przed
+wysłaniem transakcji.
+
+## Konta stojące za skarbcem na Solanie [#vault-accounts]
+
+Kontrakt ERC4626 jest jednocześnie skarbcem, depozytariuszem i tokenem
+udziałowym. Na Solanie są to osobne konta, które jeden program kontroluje przez
+[PDA](/developers/docs/core/pda):
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Jeden program skarbca może obsługiwać wiele skarbców. Każdy skarbiec to zestaw kont.</p>
+
+| Element | Konto | Przeznaczenie |
+| --- | --- | --- |
+| Aktywo bazowe | Istniejący mint | Token akceptowany przez skarbiec, np. USDC |
+| Udziały | Nowy mint z PDA jako mint authority | Śledzi proporcjonalne udziały we własności skarbca |
+| Przechowywanie | Token account należący do PDA | Przechowuje zdeponowane aktywa |
+| Stan skarbca | Małe konto danych | Zapisuje mint udziałów, łączne aktywa, bump PDA i ustawienia |
+| Authority | PDA wyprowadzone z adresu stanu skarbca | Podpisuje transfery ze skarbca oraz emisje udziałów |
+
+## Funkcje ERC4626 na Solanie [#function-map]
+
+Funkcje zmieniające stan stają się instrukcjami Twojego programu. Funkcje widoku
+stają się odczytami kont po stronie klienta.
+
+| ERC4626 | Solana | Sposób mapowania |
+| --- | --- | --- |
+| `asset()` | Adres mintu aktywa bazowego | Odczytaj go z token account skarbca lub ze stanu skarbca. |
+| `totalAssets()` | Pole stanu skarbca | Odczytaj sumę śledzoną przez program w stanie skarbca. Aktualne saldo tokenów może zmienić każdy, kto wyśle tokeny do skarbca. |
+| `totalSupply()` | Podaż mintu udziałów | Odczytaj `supply` z mintu udziałów. |
+| `deposit()`, `mint()` | Instrukcja wpłaty | Prześlij aktywa do skarbca i wyemituj udziały dla deponenta. Wariant `mint` z dokładną liczbą udziałów zaokrągla aktywa w górę. |
+| `withdraw()`, `redeem()` | Instrukcja wykupu | Spal udziały posiadacza i prześlij aktywa na zewnątrz, z podpisem PDA. Wariant `withdraw` z dokładną ilością aktywów zaokrągla udziały w górę. |
+| `convertTo*`, `preview*` | Obliczenia po stronie klienta lub symulacja | Oblicz na podstawie dwóch sald lub zasymuluj transakcję, aby przed podpisaniem zobaczyć dokładne zmiany sald. |
+| Transfery tokenów udziałowych | Transfery przez Token Program | Udziały to zwykły token. Portfele i inne programy obsługują je jak każdy mint. |
+| Wykup na rzecz innego właściciela | Delegat na koncie udziałów | Posiadacz udziałów zatwierdza delegata, który następnie podpisuje wykup. |
+
+## Wpłata i wykup [#deposit-and-redeem]
+
+Wpłata to jedna instrukcja, która wykonuje dwa wywołania Cross Program
+Invocation (CPI) do Token Program. Pierwszy deponent otrzymuje udziały w
+stosunku jeden do jednego. Kolejni deponenci otrzymują
+`aktywa × podaż udziałów ÷ łączne aktywa`. Przykład oblicza wartość na
+podstawie sumy śledzonej przez skarbiec w jego stanie, więc tokeny wysłane
+bezpośrednio do skarbca nie mogą zmienić ceny udziału.
+
+<Steps>
+<Step title="Użytkownik wywołuje wpłatę">
+
+Transakcja wymienia token accounts użytkownika, token account skarbca, mint
+udziałów oraz stan skarbca.
+
+</Step>
+<Step title="Oblicz udziały">
+
+Program odczytuje podaż udziałów i śledzone łączne aktywa, a następnie oblicza
+liczbę udziałów do wyemitowania.
+
+</Step>
+<Step title="Prześlij aktywa do skarbca">
+
+CPI przenosi aktywa od użytkownika do skarbca. Autoryzuje je podpis
+użytkownika.
+
+</Step>
+<Step title="Wyemituj udziały">
+
+CPI emituje udziały dla użytkownika. PDA podpisuje jako mint authority, a
+program dodaje wpłatę do śledzonej sumy.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Wykup przebiega w przeciwnym kierunku. Posiadacz otrzymuje
+`udziały × łączne aktywa ÷ podaż udziałów`.
+
+<Steps>
+<Step title="Użytkownik wywołuje wykup">
+
+Transakcja wymienia te same konta co wpłata.
+
+</Step>
+<Step title="Oblicz aktywa">
+
+Program oblicza aktywa należne za udziały.
+
+</Step>
+<Step title="Spal udziały">
+
+CPI spala udziały z konta udziałów użytkownika.
+
+</Step>
+<Step title="Prześlij aktywa na zewnątrz">
+
+CPI przenosi aktywa do użytkownika. PDA podpisuje w imieniu token account skarbca.
+
+</Step>
+</Steps>
+
+## Różnice w projekcie [#design-differences]
+
+<Columns cols={2}>
+<Card title="Skarbiec ERC4626">
+
+- Jeden kontrakt jest zarazem skarbcem i tokenem udziałowym.
+- Wiele skarbców dodaje zabezpieczenie `nonReentrant` do wpłaty i wykupu.
+- Funkcje widoku w kontrakcie zwracają podglądy.
+- Każdy skarbiec to nowe wdrożenie kontraktu.
+
+</Card>
+<Card title="Skarbiec na Solanie">
+
+- Token udziałowy to osobny mint kontrolowany przez PDA skarbca.
+- Środowisko uruchomieniowe blokuje reentrancję z Token Program z powrotem do
+  Twojego programu.
+- Każde konto jest wymienione z góry, więc portfele symulują transakcję i
+  pokazują zmiany sald.
+- Jeden program może utworzyć dowolną liczbę skarbców jako nowe konta.
+
+</Card>
+</Columns>
+
+## Pułapki do sprawdzenia [#pitfalls]
+
+Błędy w skarbcach to zwykle błędy w matematyce lub walidacji kont. Sprawdź
+każdy punkt przed wdrożeniem.
+
+- Oblicz udziały, zanim prześlesz tokeny. Dane konta wczytane wcześniej nie
+  aktualizują się po CPI, dopóki nie wczytasz ich ponownie.
+- Zaokrąglaj na korzyść skarbca: udziały w dół przy wpłacie, a aktywa w dół przy
+  wykupie. Warianty z dokładnym wynikiem zaokrąglają w drugą stronę: udziały w
+  górę przy `withdraw`, a aktywa w górę przy `mint`.
+- Śledź łączne aktywa w stanie skarbca, tak jak w przykładzie. Skarbiec, który
+  odczytuje aktualne saldo tokenów, pozwala atakującemu przekazać tokeny do
+  pustego skarbca i zawyżyć cenę udziału.
+- Wykonuj obliczenia w `u128` z operacjami sprawdzanymi, zwracaj błąd przy
+  przepełnieniu lub dzieleniu przez zero i odrzucaj wpłaty, które wyemitowałyby
+  zero udziałów.
+- Sprawdź, czy token account skarbca, mint udziałów i seedy PDA zgadzają się ze
+  stanem skarbca. Wywołujący sami wybierają konta, które przekazują.
+- Wyprowadź PDA authority skarbca z adresu stanu skarbca. Jedno PDA współdzielone
+  przez wszystkie skarbce miałoby władzę nad każdym z nich.
+- Jeśli bazowy mint używa Token Extensions z opłatami transferowymi, skarbiec
+  otrzyma mniej niż wysłana kwota. Po transferze wczytaj ponownie token account
+  skarbca i zaksięguj różnicę.
+
+## Kolejne kroki [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 na Solanie" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Przypomnij sobie mincie, token accounts i delegatów.
+
+</Card>
+<Card title="Token CPI" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Przesyłaj, emituj i spalaj tokeny z własnego programu.
+
+</Card>
+<Card title="Lista kontrolna bezpieczeństwa" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Sprawdź walidację kont i CPI przed wdrożeniem.
+
+</Card>
+</Columns>

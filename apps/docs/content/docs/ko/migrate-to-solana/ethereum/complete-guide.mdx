@@ -1,0 +1,861 @@
+---
+title: "이더리움 개발자를 위한 Solana 개발 완벽 가이드"
+sidebarTitle: "완벽 가이드"
+description: "이더리움의 계정, 컨트랙트, 트랜잭션, 수수료, 도구를 Solana에 대응시키고, Solidity 컨트랙트를 Anchor로 포팅하며, 두 네트워크의 합의 방식을 비교합니다."
+type: guide
+---
+
+Solana 프로그램은 상태를 보관하지 않고, 하나의 트랜잭션이 여러 프로그램을 호출할 수 있으며, 수수료 경쟁은 트랜잭션이 쓰기 대상으로 지정한 계정 범위 안에서만 발생합니다. 이 가이드는 이더리움의 계정, 컨트랙트, 트랜잭션, 수수료, 도구를 Solana의 대응 개념과 연결하고, Solidity 컨트랙트를 단계별로 포팅하며, 두 네트워크가 합의에 도달하는 방식을 비교합니다.
+
+## 한눈에 보기 [#at-a-glance]
+
+읽으면서 이 표를 참조용으로 활용하세요. 각 행은 이더리움 개념을 해당 Solana 대응 개념을 설명하는 섹션과 연결합니다.
+
+| 개념 | 이더리움 | Solana |
+| --- | --- | --- |
+| [합의](#consensus) | Gasper: Casper-FFG + LMD-GHOST | Alpenglow: Votor 투표 및 파이널리티 |
+| [파이널리티](#consensus) | 약 13분 (2 epoch) | 약 150밀리초 |
+| [상태](#accounts) | 각 컨트랙트 계정 내부의 스토리지 | 프로그램이 소유한 데이터 계정 |
+| [사용자 계정](#accounts) | 외부 소유 계정(EOA) | System Program이 소유하고 keypair로 제어되는 계정 |
+| [스마트 컨트랙트](#programs) | 코드와 스토리지를 보유한 컨트랙트 계정 | 프로그램: 자체 상태가 없는 실행 가능 계정 |
+| [계정 추상화](#accounts) | ERC4337 및 EIP-7702 | 기본 프로토콜에 내장된 수수료 납부자, 다중 서명자, PDA |
+| [validator 소프트웨어](#clients-and-nodes) | 실행 클라이언트 + 합의 클라이언트 | 단일 validator 클라이언트 |
+
+## 사고방식의 전환: 프로그램과 계정 [#mental-model]
+
+이더리움에서 넘어올 때 가장 크게 달라지는 부분이 계정 모델입니다. Solidity 컨트랙트는 코드와 스토리지를 한 주소에 함께 보관합니다. Solana 프로그램은 상태가 없습니다. 프로그램 자체에는 아무것도 저장하지 않으며, 모든 인스트럭션이 읽고 쓸 계정을 직접 전달합니다.
+
+Solana는 이 설계를 이용해 트랜잭션을 병렬로 실행합니다. 각 트랜잭션이 사용할 계정을 미리 선언하므로, 런타임은 같은 계정에 쓰지 않는 트랜잭션들을 별도의 코어에서 동시에 실행할 수 있습니다.
+
+```mermaid
+flowchart TD
+    C["Counter contract<br/>One address holds everything."]
+    C -->|holds| C0["Code<br/>increment()"]
+    C -->|holds| C1["Storage<br/>count"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2afeb6ff4fa7">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm.svg" alt="On Ethereum, one contract address holds the code and the count." />
+</div>
+
+<p className="sol-caption">이더리움에서는 하나의 컨트랙트 주소가 코드와 카운트 값을 모두 보관합니다.</p>
+
+```mermaid
+flowchart TD
+    P["Counter program<br/>increment instruction, no state"]
+    P -->|owns| P0["Counter account<br/>count: 3"]
+    P -->|owns| P1["Counter account<br/>count: 12"]
+    P -->|owns| P2["Counter account<br/>count: 40"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="4c02a197edd1">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+</div>
+
+<p className="sol-caption">Solana에서는 하나의 카운터 프로그램이 임의의 수의 카운터 계정을 처리합니다.</p>
+
+코드에서 Solidity 컨트랙트는 `count`를 상태 변수로 선언합니다. Anchor 프로그램은 `Counter` 계정 타입을 선언하고 `Increment` 컨텍스트에 해당 계정을 나열합니다. 어떤 카운터 계정을 전달할지는 호출자가 선택합니다.
+
+```solidity Solidity
+contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+### 하나의 프로그램, 여러 개의 계정
+
+상태가 없는 프로그램은 재사용할 수 있습니다. 이더리움에서는 새로운 ERC20 토큰마다 새 컨트랙트를 배포해야 합니다. Solana에서는 이미 배포된 Token Program 아래에 새로운 **mint account**를 만들면 됩니다. mint account에는 공급량, 소수 자릿수, 그리고 발행 또는 동결 권한을 가진 주체가 기록됩니다.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once"]
+    P -->|owns| P0["Mint account<br/>Token A: supply, decimals, authorities"]
+    P -->|owns| P1["Mint account<br/>Token B: supply, decimals, authorities"]
+    P -->|owns| P2["Token accounts<br/>Each holder's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="3a0cc634824c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+</div>
+
+<p className="sol-caption">토큰을 만들려면 Token Program에 트랜잭션 하나를 보내면 됩니다. Rust 코드를 작성하거나 컨트랙트를 배포할 필요가 없습니다.</p>
+
+```bash Terminal
+spl-token create-token
+```
+
+## 계정 [#accounts]
+
+이더리움에는 두 종류의 계정이 있으며, 컨트랙트 계정은 자체 스토리지를 보유합니다. Solana에서는 모든 상태가 동일한 다섯 개의 필드를 가진 계정입니다. 이 섹션에서는 두 모델을 필드별로 비교합니다.
+
+### 이더리움 계정
+
+두 종류의 이더리움 계정 모두 주소가 있고 ETH를 보유할 수 있습니다. 차이는 계정을 제어하는 주체에 있습니다.
+
+<Columns cols={2}>
+<Card title="외부 소유 계정: 개인 키로 제어">
+
+- 트랜잭션에 서명하고 시작합니다.
+- 잔액과 nonce를 보유합니다.
+- EIP-7702로 컨트랙트에 위임하지 않는 한 코드가 없습니다.
+
+</Card>
+<Card title="컨트랙트 계정: 코드로 제어">
+
+- 트랜잭션이나 다른 컨트랙트가 호출할 때 실행됩니다.
+- 코드와 스토리지를 보유합니다.
+- 개인 키가 없으므로 트랜잭션을 시작할 수 없습니다.
+
+</Card>
+</Columns>
+
+| 필드 | 설명 |
+| --- | --- |
+| `nonce` | 계정이 전송한 트랜잭션 수. 컨트랙트의 경우 해당 컨트랙트가 생성한 컨트랙트 수. |
+| `balance` | 계정이 보유한 ETH(wei 단위). |
+| `codeHash` | 계정의 EVM 코드 해시. 위임이 없는 EOA는 빈 코드의 해시를 가집니다. |
+| `storageRoot` | 컨트랙트의 스토리지를 담고 있는 Merkle Patricia 트라이의 루트 해시. |
+
+### Solana 계정
+
+Solana에서는 지갑, 프로그램, 토큰 잔액, 애플리케이션 상태가 모두 [계정](/developers/docs/core/accounts)입니다. 계정은 파일처럼 동작합니다. 주소가 있고, 바이트를 보관하며, 누가 변경할 수 있는지 런타임에 알려 주는 메타데이터를 가지고 있습니다. 모든 계정은 동일한 다섯 개의 필드를 가집니다.
+
+| 필드 | 설명 |
+| --- | --- |
+| `lamports` | SOL의 최소 단위인 lamports로 표시한 잔액. `balance`에 해당합니다. |
+| `data` | 계정이 저장하는 바이트 배열. 프로그램의 경우 실행 코드 또는 그에 대한 포인터입니다. |
+| `owner` | 계정을 소유한 프로그램. 소유자만 `data`를 변경하거나 lamports를 차감할 수 있습니다. |
+| `executable` | 계정이 프로그램인지 여부. |
+| `rent_epoch` | 레거시 필드. rent 징수가 비활성화되어 이 필드는 더 이상 변하지 않습니다. |
+
+이 필드들에서 세 가지 규칙이 도출됩니다.
+
+- **프로그램이 데이터를 소유합니다.** 프로그램은 자신이 소유한 계정에 상태를 저장하며, 런타임은 다른 프로그램의 쓰기를 거부합니다. 지갑은 System Program이 소유한 계정입니다.
+- **프로그램이 주소를 제어할 수 있습니다.** [Program Derived Address (PDA)](/developers/docs/core/pda)는 프로그램 ID와 시드 집합에서 파생되며 개인 키가 없습니다. 해당 주소를 파생한 프로그램만 그 주소를 대신해 서명할 수 있습니다. PDA는 Solidity의 매핑을 대신합니다. 키마다 주소 하나를 파생하고 그 계정에 값을 저장합니다.
+- **스토리지에는 보증금이 필요합니다.** 각 계정은 데이터 크기에 비례하는 최소 lamport 잔액을 보유해야 하며, 이를 [rent](/developers/docs/core/rent)라고 합니다. rent는 반복적으로 내는 수수료가 아니라 환불 가능한 보증금입니다. 계정을 만들 때 지불하고, 계정을 닫으면 돌려받습니다.
+
+### 필드별 비교
+
+이더리움 계정의 대부분의 필드는 Solana에 대응하는 필드가 있습니다. nonce와 storage root 두 가지는 일대일로 대응되지 않습니다.
+
+| 이더리움 | Solana | 참고 |
+| --- | --- | --- |
+| `balance` | `lamports` | 둘 다 네이티브 토큰 잔액을 보관합니다. |
+| `nonce` | 대응 항목 없음 | Solana 트랜잭션은 계정 nonce가 아니라 최근 블록해시를 통해 만료됩니다. |
+| `codeHash` | `executable` 및 `data` | program account는 executable로 표시되며 코드를 저장합니다. |
+| `storageRoot` | 별도 계정의 `data` | 상태는 프로그램이 소유한 데이터 계정에 보관됩니다. |
+| 대응 항목 없음 | `owner` | 모든 Solana 계정은 자신을 제어하는 프로그램을 명시합니다. |
+
+### 계정 추상화
+
+이더리움에서는 EOA만 트랜잭션을 시작하고 가스를 지불할 수 있으므로, 수수료 대납, 배치 처리, 맞춤 서명 규칙에는 추가 장치가 필요합니다. ERC4337은 별도의 EntryPoint 컨트랙트, 번들러, 페이마스터를 통해 이러한 장치를 도입했으며, 2023년 3월 이더리움 메인넷에 적용되었습니다. 2025년 5월 Pectra 업그레이드에 포함된 EIP-7702는 EOA가 컨트랙트 코드에 위임할 수 있게 해 줍니다.
+
+Solana의 트랜잭션 형식은 별도의 표준 없이도 수수료 대납과 배치 처리를 지원합니다. 맞춤 서명 규칙에는 여전히 지갑 프로그램이 필요하며, 이 프로그램은 PDA를 통해 서명합니다.
+
+<Columns cols={3}>
+<Card title="어떤 지갑이든 수수료를 낼 수 있습니다" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+수수료 납부자는 트랜잭션의 서명자 중 한 명이며 System Program이 소유한 계정이어야 합니다. 사용자일 필요는 없으므로, 수수료 대납 트랜잭션에 페이마스터 컨트랙트가 필요하지 않습니다.
+
+</Card>
+<Card title="여러 인스트럭션과 서명자" href="/developers/docs/core/transactions" arrow>
+
+하나의 트랜잭션에 여러 인스트럭션과 여러 서명을 담을 수 있으므로, 배치 처리와 다자간 서명에 번들러가 필요하지 않습니다.
+
+</Card>
+<Card title="프로그램이 PDA를 대신해 서명" href="/developers/docs/core/pda" arrow>
+
+프로그램은 `invoke_signed`로 자신의 PDA를 대신해 서명할 수 있으며, 이를 통해 토큰을 보유하고 맞춤 인증 규칙을 적용할 수 있습니다.
+
+</Card>
+</Columns>
+
+<Note>
+
+**남아 있는 한 가지 제약**
+
+프로그램은 트랜잭션을 시작할 수 없습니다. 모든 트랜잭션은 사용자, 릴레이어, 백엔드 서비스 같은 외부 서명자가 제출하고 비용을 지불합니다.
+
+</Note>
+
+## 프로그램 [#programs]
+
+[프로그램](/developers/docs/core/programs)은 실행 가능한 코드를 보관하는 계정입니다. 각 인스트럭션은 읽고 쓸 계정을 명시하고, 런타임은 해당 계정들을 프로그램에 전달합니다.
+
+<Steps>
+<Step title="인스트럭션 도착">
+
+인스트럭션은 프로그램 ID, 계정 목록, instruction data 바이트 배열을 지정합니다.
+
+</Step>
+<Step title="런타임이 계정 로드">
+
+런타임은 서명을 확인하고 인스트럭션에 나열된 모든 계정을 로드합니다.
+
+</Step>
+<Step title="프로그램 실행">
+
+하나의 엔트리포인트가 프로그램 ID, 계정, instruction data를 받습니다.
+
+</Step>
+<Step title="변경 사항 커밋">
+
+소유자 규칙이 지켜지고 모든 인스트럭션이 성공한 경우에만 런타임이 계정 변경 사항을 유지합니다.
+
+</Step>
+</Steps>
+
+- 프로그램은 `executable`이 true로 설정된 계정입니다. 로더 프로그램이 이를 소유합니다.
+- 프로그램은 Solana의 바이트코드 형식인 sBPF로 컴파일됩니다. 대부분 Rust로 작성되며, sBPF를 타깃으로 하는 LLVM 백엔드가 있는 언어라면 모두 사용할 수 있습니다.
+- 상태가 계정에 있기 때문에, 한 번 배포한 프로그램 하나로 다시 배포하지 않고도 수많은 사용자와 자산을 처리할 수 있습니다.
+
+### 네이티브 프로그램과 Solana Program Library
+
+Solana에는 대부분의 애플리케이션이 다시 작성하는 대신 호출해서 쓰는 프로그램들이 내장되어 있습니다. 네이티브 프로그램은 핵심 기능을 제공합니다. System Program은 계정을 생성하고 SOL을 전송합니다. Solana Program Library(SPL)는 토큰과 관련 기능을 다룹니다. Token Program은 토큰을 발행하고 전송하며, Associated Token Account Program은 각 지갑의 token account를 파생된 주소에 생성합니다.
+
+### 프로그램 작성
+
+대부분의 팀은 계정 검증 및 직렬화 코드를 생성해 주는 프레임워크인 [Anchor](https://www.anchor-lang.com/)와 함께 Rust로 프로그램을 작성합니다.
+
+프레임워크 없이 작성한 Rust 프로그램은 보통 다음과 같은 파일로 나뉩니다.
+
+| 파일 | 용도 |
+| --- | --- |
+| `lib.rs` | 모듈 등록 |
+| `entrypoint.rs` | 프로그램의 엔트리포인트 |
+| `instruction.rs` | 프로그램 API 및 instruction data (역)직렬화 |
+| `processor.rs` | 프로그램 로직 |
+| `state.rs` | 계정 타입 및 상태 (역)직렬화 |
+| `error.rs` | 프로그램별 에러 |
+
+### 배포 및 업그레이드
+
+로컬 validator나 Devnet에서 개발하고 테스트한 뒤 Mainnet에 배포합니다. 클라이언트는 각 클러스터의 RPC 엔드포인트를 통해 접속합니다. 공개 엔드포인트는 공유되며 요청 횟수가 제한되므로, 프로덕션에서는 RPC 제공업체를 사용하세요.
+
+| 클러스터 | RPC 엔드포인트 |
+| --- | --- |
+| Mainnet | `https://api.mainnet.solana.com` |
+| Testnet | `https://api.testnet.solana.com` |
+| Devnet | `https://api.devnet.solana.com` |
+| Localhost | `http://localhost:8899` |
+
+```bash Terminal
+solana program deploy <PROGRAM_FILEPATH>
+```
+
+배포하면 컴파일된 프로그램이 업로드되고 program account가 생성됩니다. 이 계정의 주소가 모든 인스트럭션이 참조하는 프로그램 ID입니다.
+
+프로그램은 기본적으로 업그레이드할 수 있습니다. 프로그램의 업그레이드 권한자는 프로그램 ID를 그대로 유지한 채 코드를 교체할 수 있으므로 프록시 컨트랙트가 필요하지 않습니다. 프로그램을 불변으로 만들려면 업그레이드 권한을 제거하세요.
+
+```bash Terminal
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+## 트랜잭션과 인스트럭션 [#transactions]
+
+[인스트럭션](/developers/docs/core/instructions)은 하나의 프로그램에 대한 한 번의 호출로, 이더리움 컨트랙트의 함수 호출에 해당합니다. [트랜잭션](/developers/docs/core/transactions)은 하나 이상의 인스트럭션을 이를 승인하는 서명과 함께 묶은 것입니다.
+
+```mermaid
+flowchart LR
+    SIG["Signatures<br/>One per required signer. The first signer pays the fee."]
+    MSG["Message<br/>Everything the signers sign."]
+    MSG --> M0["Account addresses<br/>Every account the instructions read or write."]
+    MSG --> M1["Recent blockhash<br/>Expires the transaction after 150 blocks, about 30 seconds."]
+    MSG --> I0["Instruction 1: transfer tokens<br/>Program: Token Program<br/>Accounts: Source, destination, owner<br/>Data: Amount"]
+    MSG --> I1["Instruction 2: call your program<br/>Program: Your program ID<br/>Accounts: Accounts your program needs<br/>Data: Arguments"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9e5d95b775fd">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+</div>
+
+<p className="sol-caption">트랜잭션은 인스트럭션을 순서대로 실행합니다. 하나라도 실패하면 트랜잭션 전체가 실패합니다.</p>
+
+<Columns cols={2}>
+<Card title="이더리움 트랜잭션">
+
+- 하나의 컨트랙트를 호출합니다. 배치 처리에는 multicall 컨트랙트가 필요합니다.
+- 발신자가 한 명입니다. 각 컨트랙트는 직접 호출자를 `msg.sender`로 인식합니다.
+- 발신자 계정의 nonce 순서대로 처리됩니다.
+- 상태 접근을 미리 선언할 필요가 없습니다.
+
+</Card>
+<Card title="Solana 트랜잭션">
+
+- 각각 임의의 프로그램을 대상으로 하는 여러 인스트럭션을 담고 원자적으로 실행합니다.
+- 서명자가 여러 명일 수 있으며, 수수료 납부자가 사용자일 필요는 없습니다.
+- 최근 블록해시를 사용하며 150블록(약 30초) 후에 만료됩니다.
+- 실행 전에 읽거나 쓰는 모든 계정을 나열합니다.
+
+</Card>
+</Columns>
+
+### 지갑에서 파이널리티까지
+
+Solana에는 공개 멤풀이 없습니다. RPC 노드는 트랜잭션을 현재 리더와 일정상 다음 리더들에게 곧바로 전달합니다. 블록해시가 만료되기 전에 트랜잭션이 포함되지 않으면 클라이언트는 새 블록해시로 다시 서명합니다.
+
+<Steps>
+<Step title="빌드 및 서명">
+
+앱이 트랜잭션을 만들고 지갑이 서명합니다.
+
+</Step>
+<Step title="RPC로 전송">
+
+RPC 노드가 이를 현재 리더와 다가오는 리더들에게 전달합니다.
+
+</Step>
+<Step title="실행">
+
+리더가 인스트럭션을 실행하고 트랜잭션을 블록에 추가합니다.
+
+</Step>
+<Step title="파이널라이즈">
+
+validator들이 투표하고, 블록은 생성된 지 약 150밀리초 후에 확정됩니다.
+
+</Step>
+</Steps>
+
+<Note>
+
+**커밋먼트 수준 선택**
+
+RPC 읽기와 확인 요청은 [`commitment`](/developers/docs/core/transactions/confirmation) 수준을 받으며, 이는 이더리움에서 블록 컨펌 수를 세는 방식을 대체합니다. `processed`는 노드의 최신 블록이며 여전히 건너뛰어질 수 있습니다. `finalized`는 파이널라이제이션 인증서가 있는 블록입니다. `confirmed`는 `finalized`와 동일한 블록을 반환하며 호환성을 위해 유지됩니다. 상품을 발송하거나, 자금을 지급하거나, 정산 기록을 쓰기 전에는 `finalized`를 사용하세요.
+
+</Note>
+
+### 다른 프로그램 호출
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi)는 Solidity 컨트랙트가 다른 컨트랙트를 호출하듯 한 프로그램이 다른 프로그램의 인스트럭션을 호출하는 것입니다. EVM과 다른 규칙이 세 가지 있습니다.
+
+- 트랜잭션은 실행이 시작되기 전에 전체 호출 체인이 접근하는 모든 계정을 나열해야 합니다.
+- 피호출 프로그램은 호출자가 가진 서명자 권한과 쓰기 권한만 받으며, 동일한 컴퓨트 예산에서 비용을 소모합니다.
+- 원래 서명자들이 호출을 충분히 승인하는 경우에는 `invoke`를 사용하세요. 프로그램이 자신의 PDA 중 하나를 대신해 서명해야 하는 경우에는 `invoke_signed`를 사용하세요.
+
+## 수수료와 로컬 수수료 시장 [#fees]
+
+Solana 트랜잭션은 최대 세 가지 비용을 지불합니다. 금액은 lamports 단위이며, 1 SOL은 1,000,000,000 lamports입니다. 컴퓨트 유닛이 가스 역할을 합니다.
+
+<Columns cols={3}>
+<Card title="기본 수수료">
+
+**5,000 lamports.** 서명당 부과됩니다. 절반은 소각되고 절반은 validator에게 돌아갑니다.
+
+</Card>
+<Card title="우선순위 수수료">
+
+**선택 사항.** 컴퓨트 유닛 한도에 사용자가 설정한 컴퓨트 유닛 가격(컴퓨트 유닛당 마이크로 lamports)을 곱한 금액입니다. 전액이 블록을 생성하는 validator에게 돌아갑니다.
+
+</Card>
+<Card title="Rent">
+
+**환불 가능한 보증금.** 계정이 저장하는 바이트 수에 따라 정해집니다. 계정을 닫으면 돌려받습니다.
+
+</Card>
+</Columns>
+
+### 로컬 수수료 시장
+
+각 트랜잭션이 쓰기 대상 계정을 선언하기 때문에, Solana는 계정별로 경쟁 비용을 책정합니다. 인기 있는 NFT 민팅은 해당 민팅의 계정에 쓰는 트랜잭션의 우선순위 수수료만 높입니다. 같은 블록에서 다른 계정을 다루는 USDC 전송은 평소와 같은 수수료를 냅니다. 이더리움에서는 혼잡한 컨트랙트 하나가 블록 내 모든 트랜잭션의 기본 수수료를 올릴 수 있습니다.
+
+컴퓨트 유닛 한도와 가격을 설정하는 방법은 [수수료](/developers/docs/core/fees)를 참고하세요.
+
+## 설계 시 고려해야 할 한도 [#limits]
+
+Solana는 하나의 트랜잭션과 하나의 블록이 처리할 수 있는 양에 상한을 둡니다. 마이그레이션한 설계는 코드를 작성하기 전에 이 수치와 대조해 확인하세요. 블록 한도는 기능 게이트로 제어되므로, 현재 값은 [컴퓨트 예산](/developers/docs/core/fees/compute-budget) 문서에서 확인하세요.
+
+<Columns cols={3}>
+<Card title="트랜잭션 크기">
+
+**1,232바이트.** v1 트랜잭션 형식에서는 4,096바이트입니다.
+
+</Card>
+<Card title="트랜잭션당 컴퓨트">
+
+**140만 컴퓨트 유닛.** 더 요청하기 전까지 기본값은 인스트럭션당 200,000입니다.
+
+</Card>
+<Card title="블록당 컴퓨트">
+
+**5,000만 컴퓨트 유닛.** 블록 내 모든 트랜잭션이 공유합니다. 이 한도는 slot 시간에 따라 조정됩니다.
+
+</Card>
+<Card title="계정당 컴퓨트">
+
+**2,000만 컴퓨트 유닛.** 같은 계정에 쓰는 트랜잭션에 대한 블록당 한도입니다. 이 한도는 slot 시간에 따라 조정됩니다.
+
+</Card>
+<Card title="인스트럭션 스택 깊이">
+
+**5.** 최상위 인스트럭션과 중첩된 CPI 네 개입니다. SIMD-0268이 활성화되면 한도가 9로 늘어납니다.
+
+</Card>
+<Card title="블록해시 수명">
+
+**150블록.** 약 30초입니다. 그 이후에는 트랜잭션이 더 이상 포함될 수 없습니다.
+
+</Card>
+</Columns>
+
+### 재진입
+
+런타임은 일반적인 `A -> B -> A` 재진입 경로를 `ReentrancyNotAllowed` 에러로 차단하므로, 이를 위해 `nonReentrant` 가드를 둘 필요가 없습니다. 프로그램은 스택 깊이와 컴퓨트 한도 안에서 자기 자신을 직접 호출할 수는 있습니다. 위험은 다른 곳으로 옮겨 갑니다. 호출자가 프로그램에 전달하는 계정과 instruction data를 직접 선택하므로, 모든 계정과 모든 CPI 대상을 검증해야 합니다. 전체 목록은 [프로그램 제약 사항](/developers/docs/programs/limitations)을 참고하세요.
+
+## 언어와 도구 [#tooling]
+
+대부분의 EVM 도구에는 직접 대응하는 Solana 도구가 있습니다.
+
+| EVM 도구 | Solana 대응 도구 | 용도 |
+| --- | --- | --- |
+| Hardhat 노드, Anvil | [Solana Test Validator](https://docs.anza.xyz/cli/examples/test-validator), [Surfpool](https://github.com/txtx/surfpool) | 로컬 네트워크. Surfpool은 메인넷 상태를 포크할 수 있습니다. |
+| Foundry 테스트 | [LiteSVM](https://github.com/LiteSVM/litesvm), [Mollusk](https://github.com/anza-xyz/mollusk) | 빠른 인프로세스 프로그램 테스트. |
+| Ethers, viem | [@solana/kit](https://github.com/anza-xyz/kit) | JavaScript에서 트랜잭션 빌드, 서명, 전송. |
+| Remix | [Solana Playground](https://playground.solana.com) | 브라우저에서 프로그램 작성 및 배포. |
+| ABI | Anchor IDL | 클라이언트 생성에 사용되는, 프로그램의 인스트럭션과 계정에 대한 JSON 설명. |
+| Etherscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/), [Orb](https://orbmarkets.io/) | 트랜잭션, 계정, 프로그램 조회. |
+| scaffold-eth | [create-solana-dapp](https://github.com/solana-foundation/create-solana-dapp) | 풀스택 앱 스캐폴딩. |
+
+### 프로그래밍 언어
+
+대부분의 Solana 프로그램은 Rust로 작성되며, 계정 검증과 직렬화를 처리해 주는 [Anchor 프레임워크](https://www.anchor-lang.com/)를 함께 사용하는 경우가 많습니다.
+
+클라이언트 측에서는 대부분의 언어용 SDK가 있습니다.
+
+| 언어 | SDK |
+| --- | --- |
+| JavaScript 및 TypeScript | [@solana/kit](https://github.com/anza-xyz/kit) (레거시: [@solana/web3.js](https://github.com/solana-foundation/solana-web3.js)) |
+| Rust | [solana_sdk](https://docs.rs/solana-sdk/latest/solana_sdk/) |
+| Python | [solana-py](https://github.com/michaelhly/solana-py) |
+| Go | [solana-go](https://github.com/solana-foundation/solana-go) |
+| Java | [solanaj](https://github.com/skynetcap/solanaj) |
+| C# | [Solnet](https://github.com/bmresearch/Solnet) |
+| C++ | [solcpp](https://github.com/mschneider/solcpp) |
+
+### 프로그램 소스 읽기
+
+Ethereum에서는 배포자가 검증을 마치면 Etherscan에서 컨트랙트 소스를 읽을 수 있습니다. Solana에서 이에 해당하는 기능은 [검증된
+빌드](/developers/docs/programs/verified-builds)입니다. 작성자가 프로그램을
+결정론적으로 빌드하고 저장소와 커밋을 온체인에 기록합니다.
+[OtterSec의 검증
+서비스](https://github.com/otter-sec/solana-verified-programs-api)는 해당 저장소에서
+빌드를 재현하며, 익스플로러는 그 결과를 프로그램 페이지에
+표시합니다. 검증된 빌드가 없는 프로그램은 바이트코드만 표시됩니다. 검증되지 않은
+컨트랙트처럼 취급하세요.
+
+## Solana에서의 Solidity 패턴 [#patterns]
+
+대부분의 Solidity 관용구에는 Solana의 대응 개념이 있지만, 한 줄씩 그대로 옮겨지는 경우는 드뭅니다.
+포팅할 컨트랙트를 읽을 때 이 표를 참고하세요.
+
+| Solidity | Solana | 대응 방식 |
+| --- | --- | --- |
+| `mapping` | Program Derived Address | seed로 키마다 계정 주소를 하나씩 파생하고, 그 계정에 값을 저장합니다. |
+| `msg.sender` | `Signer` 계정 | 트랜잭션에는 여러 서명자가 있을 수 있고, 수수료 지불자가 다른 사람일 수도 있습니다. 필요한 서명자를 각각 계정으로 나열하고 검증하세요. |
+| `constructor` | 초기화 인스트럭션 | 전용 인스트럭션에서 프로그램의 계정을 생성하고 채우며, 두 번 실행되지 않도록 막습니다. |
+| `onlyOwner` | 서명자 및 주소 검사 | 권한자의 주소를 계정이나 상수에 저장하고, 해당 주소의 서명을 요구합니다. |
+| `view` 함수 | 클라이언트 측 계정 읽기 | 계정 데이터는 공개되어 있습니다. 프로그램을 호출하지 않고 RPC로 가져와 디코딩하세요. |
+| 프록시 업그레이드 | 업그레이드 권한 | 프로그램은 기본적으로 업그레이드할 수 있습니다. 동일한 프로그램 ID로 다시 배포하거나, 권한을 제거해 프로그램을 불변으로 만들 수 있습니다. |
+| `nonReentrant` | 계정 및 CPI 검증 | 런타임이 간접 재진입을 차단합니다. 계정 소유자, PDA seed, 그리고 호출하는 프로그램 ID를 검증하세요. |
+| ERC20 컨트랙트 | mint account | 토큰 코드를 배포하는 대신 Token Program으로 mint를 생성하세요. |
+
+### Mapping은 PDA가 됩니다
+
+[Program Derived Address(PDA)](/developers/docs/core/pda)는
+`mapping`이 제공하는 키-값 조회 기능을 제공합니다. seed가 키가 되고,
+파생된 주소의 계정이 값을 보관합니다. 다음 예제에서는 문자열
+`balance`와 서명자의 공개 키로 사용자마다 하나의 잔액 계정을 파생합니다:
+
+```solidity Solidity
+mapping(address => uint256) public balances;
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+## Solidity 컨트랙트 포팅하기 [#port-a-contract]
+
+이 안내에서는 작은 투표 컨트랙트를 포팅합니다. Solidity 버전은 후보별 득표 수를
+mapping에 저장하고, 생성자에서 후보 목록을 설정하며, 투표하는 함수를 하나 제공합니다:
+
+```solidity
+contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}
+```
+
+<Steps>
+<Step title="함수를 인스트럭션에 대응시키기">
+
+생성자는 `init_candidate`가 되고, `voteForCandidate`는
+`vote_for_candidate`가 됩니다. 각 인스트럭션은 필요한 계정을 나열하는 컨텍스트를 받습니다.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="득표를 저장할 계정 정의하기">
+
+`votesReceived` mapping을 `Candidate` 계정 타입으로 대체합니다. `InitSpace`는
+계정에 필요한 바이트 수를 계산합니다.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}
+```
+
+</Step>
+<Step title="후보마다 계정 하나씩 파생하기">
+
+후보 이름을 PDA seed로 사용합니다. `init`은 계정을 생성하고, `payer`는
+rent 예치금을 부담하며, `space`는 discriminator를 위해 8바이트를 추가합니다.
+discriminator는 Anchor가 각 계정의 맨 앞에 기록해 계정 타입을 식별하는 태그입니다. seed는
+최대 32바이트까지 담을 수 있으므로 더 긴 이름은 해시하세요. 여기에 나오지 않은 `VoteCandidate` 컨텍스트는
+`init` 대신 `mut`를 사용하고 동일한 seed를 사용합니다.
+
+```rust
+#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="후보를 추가할 수 있는 주체 제한하기">
+
+Solidity 생성자는 배포자를 위해 한 번만 실행됩니다. Solana 인스트럭션은 누구나 호출할 수 있으므로
+`init_candidate`는 서명자가 소유자인지 확인합니다. 이 검사는 생성자와 `onlyOwner`의
+역할을 모두 대신합니다. `OnlyOwnerError`는 여기에 나오지 않은 사용자 정의
+오류 enum입니다.
+
+```rust
+const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}
+```
+
+</Step>
+<Step title="배포하고 투표하기">
+
+`anchor init`으로 프로젝트를 만들고 프로그램 코드를 추가한 다음, `OWNER`
+상수를 테스트를 실행하는 지갑의 주소로 설정합니다. `anchor build`를 실행한 뒤
+`anchor test`로 로컬 validator에 배포하고, 테스트에서 `init_candidate`와
+`vote_for_candidate`를 호출합니다. [첫 프로그램
+빌드하기](/developers/docs/programs/build-first-program)에서 이
+워크플로를 단계별로 안내합니다.
+
+</Step>
+<Step title="결과 읽기">
+
+클라이언트에서 `Candidate` 계정을 가져옵니다. Anchor 테스트에서는
+`program.account.candidate.all()`이 각 후보와 득표 수를 반환합니다.
+
+</Step>
+</Steps>
+
+<Note>
+
+**view 함수는 어떻게 되었나요?**
+
+`validCandidate`는 더 이상 필요하지 않습니다. 후보 계정이 존재하지 않으면
+`vote_for_candidate`가 실패하기 때문입니다. `votesReceived` getter는
+클라이언트로 옮겨 가며, 클라이언트가 `Candidate` 계정을 직접 읽습니다.
+
+</Note>
+
+## 보안 체크리스트 [#security]
+
+재진입은 EVM 보안 검토의 기본 항목입니다. Solana에서는 호출자가 전달하는 계정과
+instruction data를 직접 제어하기 때문에 계정 및 CPI 검증이 핵심 항목입니다. 마이그레이션한
+프로그램을 배포하기 전에 각 항목을 확인하세요.
+
+- 모든 계정의 소유자, 주소 또는 PDA seed, discriminator, 데이터 길이와 함께 해당 계정이
+  인스트럭션 내 다른 계정들과 맺는 관계를 검증하세요.
+- 각 권한자를 명시적인 서명자 또는 검증된 PDA로 요구하세요. 암묵적인
+  `msg.sender`는 없습니다.
+- 인스트럭션이 별도의 잔액, 볼트, 설정 계정을 기대하는 경우 중복된 변경 가능 계정을
+  거부하세요.
+- 호출자가 프로그램이나 계정을 바꿔치기할 수 없도록 CPI 대상을 예상되는 프로그램 ID로
+  고정하세요.
+- 특히 `init_if_needed` 같은 헬퍼를 사용할 때 초기화가 두 번 실행되지 않도록
+  보호하세요.
+- 계정의 lamport를 모두 비우고 상태를 닫힘으로 표시해 계정을 닫으세요. 그래야 같은 트랜잭션 안에서
+  되살릴 수 없습니다.
+- checked math를 사용하고, 토큰 소수 자릿수, mint 주소, 토큰 프로그램이 Solidity에서 가정한 내용과
+  일치하는지 확인하세요.
+- 계정 대체, 서명자 위조, 임의의 CPI 프로그램 ID, 중복된 쓰기 가능 계정, 재초기화, 계정 닫기,
+  CPI 이후의 오래된 읽기를 테스트하세요.
+
+## 합의와 파이널리티 [#consensus]
+
+Ethereum과 Solana는 모두 지분 증명(PoS)을 사용합니다. validator는 토큰을 스테이킹하여
+블록을 생성하고 투표할 권리를 얻습니다. 두 체인은 validator가 합의에 도달하는 방식과
+블록이 확정되기까지 걸리는 시간에서 차이가 있습니다.
+
+<Columns cols={2}>
+<Card title="Ethereum 파이널리티">
+
+**약 13분.** Gasper 기반에서 2 epoch 동안의 attestation이 필요합니다.
+
+</Card>
+<Card title="Solana 파이널리티">
+
+**약 150밀리초.** Alpenglow 기반에서 Votor 투표 1~2라운드가 필요합니다.
+
+</Card>
+</Columns>
+
+### Ethereum: Gasper
+
+Ethereum은 작업 증명으로 시작해 2022년 9월 Merge를 통해 지분 증명으로 전환했습니다.
+합의 알고리즘인 Gasper는 두 부분으로 구성됩니다:
+
+- **LMD-GHOST**는 포크 선택 규칙입니다. 여러 블록이 경쟁할 때 validator가
+  attestation을 게시하고, 체인은 각 validator의 최신 attestation을 기준으로
+  가장 많은 스테이크가 지지하는 브랜치를 따릅니다.
+- **Casper-FFG**는 파이널리티 장치입니다. 스테이크의 3분의 2가 2 epoch에 걸쳐 attestation을 하면
+  체크포인트 블록을 justified 상태로, 이어서 finalized 상태로 표시합니다.
+
+### Solana: Alpenglow
+
+Alpenglow는 Solana의 합의 프로토콜입니다. 투표 구성 요소인 **Votor**는
+1~2라운드의 투표로 블록을 확정합니다:
+
+<Steps>
+<Step title="리더가 블록 생성">
+
+해당 slot에 배정된 validator가 블록을 만들고 Turbine으로 브로드캐스트합니다.
+
+</Step>
+<Step title="validator가 투표">
+
+validator는 서로에게 직접 투표를 전송합니다. 투표는 블록 안의 트랜잭션이 아닙니다.
+
+</Step>
+<Step title="투표가 인증서를 형성">
+
+투표는 스테이크 가중 인증서로 집계됩니다. 한 라운드에서 스테이크의 80%, 또는 두 라운드 각각에서
+스테이크의 60%가 필요합니다.
+
+</Step>
+<Step title="블록 확정">
+
+파이널리제이션 인증서를 받은 블록은 확정됩니다. 이를 되돌리려면 스테이크의 20% 이상이
+프로토콜에 반하여 행동해야 합니다.
+
+</Step>
+</Steps>
+
+Alpenglow는 2026년 10월 메인넷에서 Tower BFT를 대체했습니다. Tower BFT는 Practical Byzantine Fault Tolerance(PBFT)의 변형으로,
+Proof of History(PoH)를 공유 시계로 사용하고 투표를 온체인 트랜잭션으로 기록했습니다.
+Votor가 해당 투표 계층을 대체했으며, Proof of History는 더 이상 validator가
+합의에 도달하는 방식에 포함되지 않습니다.
+
+Alpenglow에는 두 번째 구성 요소인 **Rotor**가 있으며, 아직 계획 단계로 적용되지 않았습니다.
+Solana는 여전히 트리 기반 브로드캐스트 프로토콜인 Turbine으로 블록을 전파합니다.
+Rotor는 이를 단일 릴레이 계층으로 대체하여 리더와 다른 validator 사이의
+네트워크 홉을 줄일 예정입니다.
+
+<Note>
+
+**앱에 달라지는 점**
+
+트랜잭션 서명, 전송, 조회 방식은 동일하며 파이널리티는
+더 빨리 도달합니다. 어느 레벨까지 기다려야 하는지는 [커밋먼트 레벨](#transactions)을
+참고하세요.
+
+</Note>
+
+| 역할 | Ethereum | Solana |
+| --- | --- | --- |
+| 시빌 공격 저항 | 지분 증명(2022년 이전에는 작업 증명) | 지분 증명 |
+| 파이널리티 | Casper-FFG 체크포인트 | Votor 인증서 |
+| 투표 및 포크 선택 | LMD-GHOST attestation | Votor 투표(Alpenglow 이전에는 PoH 기반 Tower BFT) |
+| 블록 전파 | Gossip | Turbine(Rotor 계획 중) |
+
+## 클라이언트와 노드 [#clients-and-nodes]
+
+두 네트워크 모두 validator 클라이언트가 둘 이상 있어, 한 구현체의 버그가 미치는
+피해를 제한할 수 있습니다. 소프트웨어를 나누는 방식은 서로 다릅니다.
+
+<Columns cols={2}>
+<Card title="Ethereum: validator당 클라이언트 2개">
+
+- 실행 클라이언트는 트랜잭션을 받아 EVM에서 실행하고 상태를 유지합니다.
+- 합의 클라이언트는 지분 증명을 실행하며, 실행 클라이언트가 검증한 블록에 대해 합의합니다.
+
+</Card>
+<Card title="Solana: validator당 클라이언트 1개">
+
+- 단일 validator 클라이언트가 트랜잭션 실행, 블록 생성, 투표를 모두 수행합니다.
+
+</Card>
+</Columns>
+
+### validator 클라이언트
+
+각 클라이언트를 실행하는 Ethereum validator의 비율은
+[clientdiversity.org](https://clientdiversity.org/#distribution)에서 확인할 수 있습니다.
+
+| 네트워크 및 역할 | 클라이언트 |
+| --- | --- |
+| Ethereum 실행 | Geth (Go), Nethermind (C#), Besu (Java), Erigon (Go), Reth (Rust) |
+| Ethereum 합의 | Lighthouse (Rust), Prysm (Go), Teku (Java), Nimbus (Nim), Lodestar (TypeScript) |
+| Solana validator | Agave (Rust), Jito-Solana (Rust, Agave의 포크), Firedancer (C), Sig (Zig) |
+
+### 노드 유형
+
+Ethereum은 노드를 저장하는 히스토리의 양에 따라 풀 노드, 아카이브 노드, 라이트 노드로 분류합니다.
+Solana는 투표 여부에 따라 분류합니다. 트랜잭션 양이 많아 모든 노드가 전체 원장을 보관하는 것은
+현실적이지 않으므로, 히스토리는 외부 아카이브에서 제공됩니다.
+
+| 역할 | Ethereum | Solana |
+| --- | --- | --- |
+| 합의에서 투표 | 풀 노드를 실행하는 validator | 투표하는 validator |
+| 앱의 읽기 요청을 처리하고 트랜잭션을 제출 | RPC 엔드포인트 뒤의 풀 노드 또는 아카이브 노드 | RPC 노드: 모든 블록을 검증하지만 투표하지 않음 |
+| 전체 히스토리 보관 | 아카이브 노드 | Bigtable 기반 웨어하우스나 Old Faithful 같은 외부 아카이브 |
+| 블록 헤더만 검증 | 라이트 노드 | 널리 배포된 대응 개념 없음 |
+
+두 체인의 애플리케이션은 대개 RPC 제공업체를 통해 읽고 씁니다. 일부
+제공업체는 Ethereum과 Solana를 모두 지원합니다. [Solana RPC
+제공업체 목록](https://solana.com/rpc)을 참고하세요.
+
+## 다음 단계 [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC 표준" href="/developers/docs/migrate-to-solana/ethereum/standards">
+
+포팅하려는 표준에 대응하는 Solana 표준을 찾아보세요.
+
+</Card>
+<Card title="Solana의 ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Token Program으로 토큰을 생성하고 전송하세요.
+
+</Card>
+<Card title="퀵스타트" href="/developers/docs/quickstart" arrow>
+
+Solana에서 첫 트랜잭션을 전송해 보세요.
+
+</Card>
+</Columns>

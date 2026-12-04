@@ -1,0 +1,154 @@
+---
+title: "Solana 上的 EIP-2612：在一笔交易中完成授权与操作"
+sidebarTitle: "EIP-2612：Permit 授权"
+description: "了解为什么 Solana 不需要 permit 函数：将授权和操作合并到一笔交易中，并由赞助方支付费用。"
+type: guide
+---
+
+EIP-2612 为 ERC20 增加了 `permit`，使持有者可以通过链下签名授权支出方。它省去了单独的授权交易，并允许由他人支付 gas 费。Solana 交易本身就具备这两项特性，无需任何代币扩展。
+
+## Permit 在以太坊上解决的问题 [#what-permit-solves]
+
+标准的 ERC20 流程需要两笔交易：持有者先授权一个合约，再调用花费这些代币的合约。两笔交易的 gas 费都由持有者支付。使用 EIP-2612 后，持有者只需签署一条 EIP-712 消息，一次 `permit` 调用即可根据该签名设置授权额度。
+
+<Columns cols={2}>
+<Card title="不使用 permit 的 ERC20">
+
+- 交易 1：`approve(spender, amount)`。
+- 交易 2：调用 `transferFrom` 的操作。
+- 持有者需要为两笔交易都准备 ETH。
+
+</Card>
+<Card title="使用 EIP-2612 的 ERC20">
+
+- 持有者在链下签署一条类型化消息。
+- 一笔交易先调用 `permit`，再执行操作。
+- 可由中继器提交并支付 gas 费。
+
+</Card>
+</Columns>
+
+## Solana 如何满足同样的需求 [#solana-equivalents]
+
+三项协议特性取代了 permit 扩展，而且 Token Program 无需任何改动：
+
+<Columns cols={3}>
+<Card title="单笔交易包含多条指令" href="/developers/docs/core/transactions" arrow>
+
+将授权和操作放在同一笔交易中。两者要么都成功，要么都失败。
+
+</Card>
+<Card title="独立的费用支付方" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+由中继器或你的后端支付费用，持有者只需签名进行授权。
+
+</Card>
+<Card title="委托方" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+当支出方需要在稍后执行操作时，可将其授权为委托方，并指定固定数量。
+
+</Card>
+</Columns>
+
+| 需求 | EIP-2612 | Solana |
+| --- | --- | --- |
+| 一步完成授权与操作 | `permit` 与操作合并在一次调用中 | 一笔交易中的两条指令 |
+| 持有者无需支付费用 | 由中继器提交已签名的 permit | 中继器作为费用支付方签名 |
+| 重放保护 | 签名消息中包含每个所有者独立的 nonce 和截止时间 | 交易的最近区块哈希，同时也决定了交易的过期时间 |
+| 签名格式 | 绑定到代币域的 EIP-712 类型化数据 | 持有者对交易本身的签名 |
+| 代币改动 | 代币必须实现该扩展 | 无需改动。所有代币的工作方式都相同。 |
+
+## 在一笔交易中完成授权与操作 [#approve-and-act]
+
+在同一笔交易中添加一条 [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate) 指令和你的程序指令。授权的数量应恰好等于下一条指令要花费的数量，这样就不会留下多余的额度。如果实际花费可能更少，请在末尾添加一条 `Revoke` 指令。一个 token account 只有一个委托方，因此新的授权会替换已有的授权。
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**很多时候可以省略授权**
+
+持有者的签名适用于所有将持有者列为签名者的指令，并延伸到该指令发起的 CPI。因此，你的程序可以直接转移持有者的代币，无需委托方。若想限制程序可转移的数量，请使用授权。
+
+</Note>
+
+## 由赞助方支付费用 [#sponsored-transactions]
+
+若要为持有者提供免 gas 的体验，可将赞助方设为费用支付方。持有者和赞助方对同一笔交易签名，持有者无需为费用准备 SOL。赞助方还可以为交易创建的任何账户支付 rent 押金。
+
+<Steps>
+<Step title="构建">
+
+将赞助方设为费用支付方，并添加持有者的指令。
+
+</Step>
+<Step title="持有者签名">
+
+该签名授权授权操作和后续操作。
+
+</Step>
+<Step title="赞助方签名">
+
+该签名授权支付费用。
+
+</Step>
+<Step title="发送">
+
+网络向赞助方收取费用。
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## 何时仍需要链下签名 [#offchain-signatures]
+
+有些设计会先收集签名，稍后再据此执行操作，例如订单簿或意图系统。有两种工具可以满足这类需求：
+
+- **签名消息**：持有者使用钱包对链下消息签名，你的程序通过检查同一笔交易中的 Ed25519 签名验证指令来验证该签名。在消息中包含 nonce 或订单 ID，并让程序将其记录为已使用，这样每条签名消息只能生效一次。再添加一个过期时间，以限制未使用签名的有效期。
+- **[持久 nonce](/developers/docs/core/transactions/durable-nonces)**：使用持久 nonce 代替最近区块哈希的交易不会过期，因此中继器可以稍后再提交。它需要一个 nonce 账户，并且在 nonce 权限方推进 nonce 之前一直有效。持久 nonce 计划在 2027 年初前后被替换，因此在基于它构建之前，请先查看链接页面。
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 指南中的授权" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+对比 ERC20 授权额度与 Solana 委托方。
+
+</Card>
+<Card title="Solana 上的 ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+将 Paymaster 和智能账户映射到 Solana。
+
+</Card>
+<Card title="费用赞助" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+查看一个经过测试的赞助转账示例。
+
+</Card>
+</Columns>

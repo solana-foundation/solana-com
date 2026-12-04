@@ -1,0 +1,203 @@
+---
+title: "通过 IBC 桥接持续运行的应用链"
+sidebarTitle: "IBC 桥"
+description: "保持 Cosmos SDK 链持续运行,并借助 Tendermint 轻客户端程序、托管模块和经证明验证的铸造,将其代币桥接到 Solana。内容涵盖架构、运营方、权限、限制以及 Akash 参考设计。"
+type: guide
+---
+
+当 Cosmos 链继续运行、而你希望其代币上线 Solana 时,请使用本指南。本指南以 Akash 公开发布的设计为参考,介绍轻客户端桥所需的[程序](/developers/docs/core/programs)、Cosmos 模块、运营方和权限方。
+
+**保留原链,验证每一次铸造。** 代币在 Cosmos 上锁定,只有在 Solana 程序通过你所在链的轻客户端自行验证了证明之后,才会在 Solana 上铸造。
+
+<Columns cols={3}>
+<Card title="经过验证,而非仅靠证明声明">
+
+轻客户端程序检查 Cosmos 区块头上的验证者签名,代币程序检查每笔存款的存储证明。
+
+</Card>
+<Card title="供应量留在 Cosmos">
+
+Solana 上的每一枚代币都由 Cosmos 上的托管资产作为支撑。请持续监控这一不变量。
+
+</Card>
+<Card title="持续进行的运营工作">
+
+只要桥在运行,中继器、报告者、暂停守护者和升级权限方就需要有人负责。
+
+</Card>
+</Columns>
+
+## 何时选择桥接而非停机 [#when-to-use]
+
+当 Cosmos 链继续运行、但你希望其代币上线 Solana 时,请选择桥接:借助 Solana 的流动性、钱包和应用,同时验证者、治理以及产品的其余部分保持不变。
+
+在这一设计中,标准供应量保留在 Cosmos 上。Solana 上的每一枚代币都由锁定在 Cosmos 托管中的一枚代币作为支撑,Solana 端只有在通过 Cosmos 链的轻客户端于链上验证该锁定之后才会铸造。没有任何多签或预言机为存款作证。
+
+如果你计划让该链退役,请改用[停机并领取](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim),或者先桥接,稍后再进行最终领取。[概览](/developers/docs/migrate-to-solana/cosmos/app-chain)对这几种路径做了比较。
+
+本指南遵循 [Akash](https://github.com/akash-network/node/tree/main/contracts/solana) 为桥接 AKT 而发布的设计,这是目前最完整的开源示例。撰写本指南时,该设计尚未在主网上运行。
+
+## 架构 [#architecture]
+
+三个 Solana 程序和一个 Cosmos 模块负责完成工作,并通过任何人都可以运行的链下中继器相互连接。一次转账要经过六个步骤:
+
+| 步骤 | 位置 | 发生的事情 |
+| --- | --- | --- |
+| 1 | Cosmos | 持有者发送一条存款消息,指明 Solana 接收方和金额。 |
+| 2 | Cosmos | 托管模块锁定代币,并在链状态中存储一条转账记录。 |
+| 3 | 中继器 → Solana | 中继器提交较新的 Cosmos 区块头。轻客户端程序验证验证者签名并存储共识根。 |
+| 4 | 中继器 → Solana | 中继器将该转账记录的成员证明上传到证明缓冲账户。 |
+| 5 | 中继器 → Solana | 中继器调用 mint。代币程序根据已存储的根校验证明。如果接收方无效,则记录一个永久作废;否则检查铸造限额并铸造 SPL 代币。 |
+| 6 | 报告者 → Cosmos | 报告者读取 Solana 上已最终确认的结果并回报。托管模块据此完成结算或退款。 |
+
+- **Cosmos 上的托管模块**负责锁定存款,并在链状态中保存每笔转账的记录,以唯一 ID 作为键。
+- **Solana 上的轻客户端程序**负责跟踪 Cosmos 链。只有当新区块头获得其已信任的验证者集合中足够多成员签名时,它才会接受该区块头,然后存储该区块的状态根。
+- **Solana 上的代币程序**拥有铸币权。只有在获得存储证明、证明该转账记录存在于轻客户端已验证的根之下时,它才会铸造。
+- **访问管理器**控制谁可以向轻客户端提交区块头更新。
+
+中继器负责搬运区块头和证明,但无法伪造其中任何一个,因此恶意中继器只能延迟转账,而无法凭空创造代币。
+
+## Solana 程序 [#solana-programs]
+
+### 轻客户端
+
+你无需自行编写轻客户端。IBC contracts 项目发布了多个 Solana 程序,其中包括 ICS-07 Tendermint 轻客户端和访问管理器,位于 [ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana)。Akash 部署的是这些程序的一个分叉,并固定在特定提交上。
+
+存储证明的体积超出单笔 Solana 交易所允许的大小,因此中继器会在调用 mint 之前,将其分块上传到证明缓冲账户。区块头验证的成本会随验证者集合的规模增长,因此在确定中继器手续费之前,请对照你所在链的真实验证者数量进行测算。
+
+### 代币程序
+
+代币程序以 PDA 的形式持有铸币权限,因此任何密钥都无法绕过该程序的检查进行铸造。其 mint 指令如下所示:
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **每笔转账对应一个状态账户**,以防止重放。mint 和 void 创建的是同一个账户,因此其中一个成功后,另一个就无法再执行。
+- **无效接收方会变成作废**,而不是报错。永久作废是一种可证明的结果,Cosmos 端可据此退还存款。
+- **单笔和每日铸造限额**可限制程序漏洞或验证方被攻破时造成的损失。
+- **仅限顶层调用。** Akash 只接受作为顶层指令的 mint 调用,且前面只能有计算预算指令,这缩小了攻击者可以组合的操作范围。
+- **没有冻结权限。** Akash 使用经典的 Token Program 创建铸币,精度为六位小数,初始供应量为零,并带有 Metaplex 元数据。
+
+## Cosmos 托管模块 [#cosmos-module]
+
+Cosmos 端需要的模块不仅仅是锁定代币。在 Akash 的 `x/sink` 模块中,每笔转账都会经历明确的状态:
+
+| 状态 | 含义 |
+| --- | --- |
+| 待处理 | 已在 Cosmos 上锁定,尚未在 Solana 上铸造或作废 |
+| 已铸造 | 已在 Solana 上铸造;托管资产继续为其提供支撑 |
+| 已作废 | 已在 Solana 上证明作废;可申请退款 |
+| 退款待处理 | 已请求退款,正在等待质疑窗口期结束 |
+| 已退款 | 已退还给 Cosmos 上的存款人 |
+
+模块的托管余额必须始终等于待处理、已铸造、已作废和退款待处理金额之和,并且支撑铸造的托管资产必须等于 Solana 上的供应量。请持续监控这两个不变量。
+
+在这一设计中,Cosmos 无法直接验证 Solana 的状态。取而代之的是,由一组独立的报告者读取 Solana 上已最终确认的结果并回报,模块只有在超过三分之二的报告者达成法定人数,并经过质疑窗口期之后才会执行。治理也可以确认转账或将其作废。这是需要向持有者说明的信任假设:退款依赖于报告者和治理,而铸造仅依赖于链上验证。
+
+Akash 在模块中处理的其他细节包括:托管地址被禁止接收普通的 bank 转账,存款消息必须是其所在交易中的唯一消息,并且存款、退款和账户各自都有速率限制。
+
+## 链下运营方 [#operators]
+
+- **中继器**监视 Cosmos 上的存款,保持轻客户端处于最新状态,上传证明并调用 mint。mint 和 void 调用无需许可。区块头更新需要访问管理器授予的中继器角色,除非你向所有人开放中继。
+- **报告者**各自运行自己的 Cosmos 和 Solana 节点,因此单个有问题的 RPC 提供方无法误导法定人数。他们在 Cosmos 上签署报告,不持有任何 Solana 密钥。Akash 计划设置七名报告者,法定人数为五。
+
+### 它们停止运行时会发生什么
+
+中继器影响的是活性,而非安全性。如果超过信任期都没有人更新轻客户端,客户端就会过期,铸造随之停止,恢复则需要通过治理重新固定到新的客户端。请在此之前先在 Cosmos 上暂停存款,以免持有者锁定了无法铸造的代币。沉默的报告者本身不会触发退款或否决。
+
+请为中继器的手续费支付账户充值,使其足以支撑数天的区块头更新、证明缓冲账户以及 token account 的 rent,并对低余额设置告警。
+
+## 权限与限制 [#authorities]
+
+任何能够升级代币程序、轻客户端或访问管理器的人,都可以通过替换程序或其所信任的验证器来无限制地铸造。请将这三个升级权限视为同一安全层级。
+
+| 权力 | 建议持有方 |
+| --- | --- |
+| 三个程序的升级权限,以及代币程序的管理指令 | 带时间锁的多签,例如 [Squads](https://squads.xyz),成员使用硬件钱包 |
+| Solana 上的暂停守护者 | 一个值班密钥,只能暂停铸造;只有多签才能恢复 |
+| Cosmos 上的暂停守护者 | 由治理设定的密钥或群组,可以关闭存款或退款;只有治理才能重新开启 |
+| 中继器角色 | 每个中继器一个热密钥,可以更新区块头,但无法伪造区块头 |
+| 托管模块参数 | Cosmos 治理 |
+
+从较低的单笔和每日铸造上限开始,仅在桥经受过真实负载的运行之后再提高。Akash 为一笔计划内的初始转账设置了更高的上限,并在之后将其调低。
+
+## 设计限制 [#design-limits]
+
+- **单向。** Akash 的设计支持在 Solana 上铸造,但没有销毁并释放回 Cosmos 的路径;唯一的返回路径是对从未铸造的存款进行退款。要实现返回路径,需要 Cosmos 能够验证 Solana 的状态,可以通过 Cosmos 上的 Solana 轻客户端,或你愿意信任的其他证明机制来实现。
+- **两条链上的供应量。** 行情数据网站、浏览器和交易所需要知道,Solana 上的供应量由 Cosmos 托管资产作为支撑,而不是额外增发。请同时公布铸币地址和托管地址。
+- **代币程序的选择。** Akash 的程序仅支持经典的 Token Program。如果你需要 Token Extensions,请从一开始就为其设计铸造路径和限额。
+- **持续运营。** 与领取程序不同,桥永远不会“完成”。只要它在运行,就需要为中继器、报告者、监控和事件响应安排人手。
+
+## 案例研究：Akash [#case-study-akash]
+
+Akash 是一条面向去中心化算力的 Cosmos SDK 链,其 AKT 桥发布在 [akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana),与 `x/sink` 模块位于同一代码仓库。其中包括 AKT 程序、轻客户端和访问管理器的构建、带有发布构建的 TypeScript 中继器和报告者、部署运行手册以及审计范围。
+
+其自身文档指出,该设计尚未在主网上运行,并且在上线之前仍需对程序、模块和服务进行审计。请将其视为参考设计,并查看代码仓库了解当前状态。
+
+### 值得借鉴的设计选择
+
+- **在代币程序中验证证明。** AKT 程序自行对照轻客户端存储的根检查存储证明,而不是信任另一个独立的证明程序。
+- **mint 和 void 共用一个状态账户**,这使每笔转账都只会被处理一次。
+- **暂停与恢复相分离。** 值班密钥可以立即停止铸造或存款,但只有多签或治理才能重新开启。
+- **书面化的不变量。** 部署运行手册列出了运营方必须监控的供应量等式,因此出现不一致时会触发告警,而不是事后取证。
+
+## 上线检查清单 [#launch-checklist]
+
+- 审计代币程序、你所部署的轻客户端构建、Cosmos 模块以及中继器和报告者服务。
+- 生成可验证的构建,并将程序哈希、提交和 IDL 一并记录。
+- 将三个升级权限全部转移到带时间锁的多签,并在链上验证。
+- 从你独立验证过的检查点初始化轻客户端。
+- 设置较低的铸造上限,在两条链上分别指定暂停守护者,并演练一次暂停与恢复。
+- 在独立的基础设施上至少运行两个中继器和完整的报告者集合。
+- 监控托管和供应量不变量、轻客户端的新鲜度以及手续费支付账户的余额,并设置告警。
+- 在首笔存款之前,向钱包、浏览器、交易所和行情数据网站公布铸币地址、托管地址和代币元数据。
+- 在 devnet 或 testnet 上使用你所在链的副本演练完整流程,包括一次作废和一次退款。
