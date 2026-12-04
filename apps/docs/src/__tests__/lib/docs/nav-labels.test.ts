@@ -84,7 +84,7 @@ describe("navigation labels", () => {
     expect(navLabel("ja", "groups", "Build a checkout")).toBe(
       "Build a checkout",
     );
-    expect(navLabel("de", "tabs", "Payments")).toBe("Payments");
+    expect(navLabel("xx", "tabs", "Payments")).toBe("Payments");
     expect(navLabel("en", "tags", "~30 min")).toBe("~30 min");
     expect(navLabel("ja", "tags", undefined)).toBeUndefined();
   });
