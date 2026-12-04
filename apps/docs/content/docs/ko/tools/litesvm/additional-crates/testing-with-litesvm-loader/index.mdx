@@ -1,0 +1,199 @@
+---
+title: 빠른 시작
+description:
+  litesvm-loader crate를 사용해 업그레이드 가능한 프로그램 배포를 테스트하는 방법을 알아보세요
+---
+
+[crates.io에서 `litesvm-loader` 보기](https://crates.io/crates/litesvm-loader)
+
+## 설치
+
+필요한 모든 의존성이 있는지 확인하세요:
+
+```bash
+cargo add --dev litesvm litesvm-loader solana-keypair@3 solana-signer@3
+```
+
+테스트에서 배포된 프로그램을 직접 호출한다면, 테스트에 사용하는 Solana
+instruction 및 transaction crate도 함께 추가하세요:
+
+```bash
+cargo add --dev solana-instruction@3 solana-message@4 solana-transaction@4
+```
+
+## litesvm-loader란?
+
+`litesvm-loader` crate는 LiteSVM 내에서 BPF 업그레이드 가능 로더를 통해
+프로그램을 배포하는 헬퍼를 제공합니다. `svm.add_program(...)`으로 프로그램을 직접 삽입하는 대신,
+테스트에 로더 소유의 program account, program data account 또는
+업그레이드 권한 동작이 필요할 때 사용하세요.
+
+<Steps>
+<Step title="업그레이드 가능한 배포">
+- 로더 버퍼 계정을 생성합니다
+- 프로그램 바이트를 청크 단위로 기록합니다
+- BPF 업그레이드 가능 로더로 최종 program account를 배포합니다
+- 제공된 프로그램 keypair를 프로그램 ID로 사용합니다
+</Step>
+
+<Step title="업그레이드 권한 관리">
+- 이미 배포된 프로그램의 업그레이드 권한을 변경합니다
+- 새 권한 지정을 지원합니다
+- `None`을 전달하여 프로그램을 불변(immutable) 상태로 만들 수 있습니다
+</Step>
+
+<Step title="실제 로더 상태">
+- 프로그램이 온체인에서 보는 것과 동일한 로더 계정 모델을 그대로 실행합니다
+- 테스트에서 program account와 program data account를 검사할 수 있습니다
+- 프로그램을 직접 삽입하면 드러나지 않는 실수를 잡아내는 데 도움이 됩니다
+</Step>
+</Steps>
+
+<Info>
+  대부분의 테스트에서는 `svm.add_program(program_id, program_bytes)`가 여전히
+  프로그램을 로드하는 가장 빠르고 간단한 방법입니다. 로더 계정 레이아웃이나
+  업그레이드 권한이 테스트 대상에 포함될 때 `litesvm-loader`를 사용하세요.
+</Info>
+
+## 간단한 예제
+
+다음은 업그레이드 가능 로더를 통해 프로그램을 배포한 다음
+권한을 교체하는 전체 예제입니다:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_loader::{deploy_upgradeable_program, set_upgrade_authority};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+#[test]
+fn test_upgradeable_deployment() {
+    let mut svm = LiteSVM::new();
+
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    // Use the keypair that should own the program ID.
+    // For Anchor programs, this is usually target/deploy/<program>-keypair.json.
+    let program = Keypair::new();
+    let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+    deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+
+    let program_account = svm.get_account(&program.pubkey()).unwrap();
+    assert!(program_account.executable);
+
+    let new_authority = Keypair::new();
+    set_upgrade_authority(
+        &mut svm,
+        &payer,
+        &program.pubkey(),
+        &payer,
+        Some(&new_authority.pubkey()),
+    )
+    .unwrap();
+}
+```
+
+## 프로그램 keypair 선택하기
+
+`deploy_upgradeable_program`은 `program_kp` 인자를 프로그램
+주소로 사용합니다. 프로그램에 고정된 ID가 선언되어 있다면, 임의의 keypair를
+생성하는 대신 생성된 배포용 keypair를 로드하세요:
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+## 배포된 프로그램 호출하기
+
+배포 후에는 LiteSVM으로 로드한 다른 프로그램을 호출할 때와 같은 방식으로
+프로그램을 호출합니다. 프로그램에 대한 instruction을 만들고, 트랜잭션에
+서명한 뒤, 동일한 `LiteSVM` 인스턴스로 전송하세요:
+
+```rust
+use solana_instruction::Instruction;
+use solana_message::Message;
+use solana_transaction::Transaction;
+
+let instruction = Instruction::new_with_bytes(
+    program.pubkey(),
+    &[],  // instruction data for your program
+    vec![], // account metas for your program
+);
+
+let message = Message::new(&[instruction], Some(&payer.pubkey()));
+let tx = Transaction::new(&[&payer], message, svm.latest_blockhash());
+
+svm.send_transaction(tx).unwrap();
+```
+
+## 주요 구성 요소
+
+### deploy_upgradeable_program
+
+| 인자        | 설명                                                   |
+| --------------- | ------------------------------------------------------------- |
+| `svm`           | 배포된 프로그램을 받는 변경 가능한 `LiteSVM` 인스턴스 |
+| `payer_kp`      | 수수료 지불자이자 초기 업그레이드 권한                       |
+| `program_kp`    | 공개 키가 프로그램 ID가 되는 keypair               |
+| `program_bytes` | 컴파일된 SBF 프로그램 바이트, 보통 `target/deploy/*.so`에서 가져옵니다 |
+
+`deploy_upgradeable_program`은 로더 버퍼를 생성하고, 프로그램 바이트를
+512바이트 청크 단위로 기록한 다음, 향후 업그레이드를 위한 여유 공간을 두고 프로그램을 배포합니다.
+
+### set_upgrade_authority
+
+| 인자                    | 설명                                                    |
+| --------------------------- | -------------------------------------------------------------- |
+| `svm`                       | 배포된 프로그램이 포함된 변경 가능한 `LiteSVM` 인스턴스     |
+| `from_keypair`              | 수수료 지불자이자 트랜잭션의 서명 권한            |
+| `program_address`           | 권한을 변경할 프로그램 ID                       |
+| `current_authority_keypair` | 현재 업그레이드 권한 keypair                              |
+| `new_authority_address`     | 새 권한 주소. 프로그램을 불변(immutable) 상태로 만들려면 `None` |
+
+<Warning>
+  현재 헬퍼 구현에서는 생성된 트랜잭션이 `from_keypair`로 서명됩니다.
+  업그레이드 권한을 변경할 때는 현재 권한을 `from_keypair`로 전달하거나,
+  수수료 지불자와 현재 권한을 동일하게 유지하세요.
+</Warning>
+
+## 일반적인 워크플로
+
+### 선언된 프로그램 ID로 배포하기
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+### 프로그램을 불변 상태로 만들기
+
+```rust
+set_upgrade_authority(
+    &mut svm,
+    &payer,
+    &program.pubkey(),
+    &payer,
+    None,
+)
+.unwrap();
+```
+
+## 문제 해결
+
+### 일반적인 오류
+
+| 오류                                                                 | 원인                                                                          | 해결 방법                                                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `ProgramAccountNotFound` 또는 잘못된 ID에 대한 instruction 실패 | 프로그램이 선언된 ID를 기대하는데 배포 시 임의의 `Keypair`를 사용했습니다 | `target/deploy/<program>-keypair.json`을 읽어 해당 keypair를 `deploy_upgradeable_program`에 전달하세요     |
+| `InsufficientFunds`                                                   | 지불자에게 로더 버퍼 및 program account를 위한 lamports가 충분하지 않습니다 | 배포 전에 lamports를 더 에어드롭하세요                                                               |
+| 권한 변경 시 패닉: `Transaction::sign failed with error NotEnoughSigners` | `from_keypair`가 현재 권한이 아닙니다. 헬퍼는 `from_keypair`로만 서명하며 오류를 반환할 수 없습니다 | 현재 권한을 `from_keypair`로 전달하거나, 지불자와 현재 권한을 동일한 keypair로 유지하세요 |
+| 프로그램 배포가 예상보다 느립니다                            | 로더 배포는 실제 로더 instruction을 통해 바이트를 기록합니다                | 로더 상태나 업그레이드 권한 동작이 필요하지 않다면 `svm.add_program(...)`을 사용하세요            |

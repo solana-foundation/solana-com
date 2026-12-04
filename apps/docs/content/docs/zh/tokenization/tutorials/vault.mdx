@@ -1,0 +1,154 @@
+---
+title: 为门控代币准备金库
+sidebarTitle: "准备金库"
+description:
+  "在资产管理人的金库能够持有门控代币之前，先做好准备：演示门控会拦截未列入名单的金库，将其加入允许列表，并确认暂停对它有何影响。"
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/vault-architectures
+  - /developers/docs/tokenization/nav-strikes
+  - /developers/docs/defi/dvp-program
+"og:title": Prepare a Fund Vault for a Gated Token on Solana
+"twitter:title": Prepare a Fund Vault for a Gated Token on Solana
+---
+
+import TransferVaultBlocked from "/snippets/examples/paths/assets/gated-token/transfer-vault-blocked.mdx";
+import AddressVault from "/snippets/examples/paths/assets/gated-token/address-vault.mdx";
+import ReadVault from "/snippets/examples/paths/assets/gated-token/read-vault.mdx";
+import TransferVaultPaused from "/snippets/examples/paths/assets/gated-token/transfer-vault-paused.mdx";
+
+持有门控代币的资产管理人金库，与其他任何持有者一样受该门控约束。如果在部署时没有将金库的账户加入允许列表，首次存款就会失败。
+
+本教程涵盖金库部署中与代币相关的部分：演示门控同样适用于金库，将金库加入允许列表，并验证其账户。教程沿用[为持有者设置门控](/developers/docs/tokenization/tutorials/issuing/gate-the-holders)中的 mint，因此 `$MINT` 和 `$LIST` 应已在同一网络上导出。
+
+<Note>
+Mosaic 负责发行和运营代币，不负责部署金库。以下步骤使用一个普通的密钥文件来代替金库的权限账户。
+</Note>
+
+<Steps titleSize="h2">
+
+<Step title="搭建金库权限账户">
+
+在已部署的金库中，该地址是由金库程序拥有的 PDA。这里用密钥文件代替，足以演示允许列表的交互：门控只检查地址，因此无论在允许列表模式还是阻止列表模式下，PDA 与 keypair 的处理方式都相同。
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-vault.json
+export VAULT=$(solana-keygen pubkey ~/.config/solana/demo-vault.json)
+```
+
+切换到真实金库时，请将程序的 PDA（而非钱包）加入允许列表，其派生方式需与程序自身的派生方式一致。关于金库的 token account 为何应由 PDA 拥有，请参阅[程序与权限设计](/developers/docs/tokenization/design/program-and-authority-design#a-pda)。
+
+</Step>
+
+<Step title="演示门控会拦截未列入名单的金库">
+
+在加入允许列表之前，先确认失败的表现：在金库不在列表中的情况下，让持有者使用[为持有者设置门控](/developers/docs/tokenization/tutorials/issuing/gate-the-holders#show-that-the-gate-rejects-a-non-holder)中的 `transfer` 脚本，以 `$VAULT 1` 运行，将资产转入金库。
+
+<TransferVaultBlocked />
+
+转账失败了。金库的 token account 创建时处于冻结状态，而由于金库不在列表中，门控程序以自定义程序错误 `0x1002`（4098）拒绝了对它的无许可解冻。程序并不能豁免于门控。包含解冻指令的存款会因该错误而失败；不包含解冻指令的存款则因账户被冻结而失败（`0x11`）。
+
+</Step>
+
+<Step title="将金库涉及的每个账户加入允许列表">
+
+开始之前先列出这些账户。针对门控代币的金库，至少需要将金库的钱包或 PDA 加入此 mint 的列表；如果基金份额本身也是受限代币，还需要将每位参与者的钱包加入份额 mint 的列表。以下命令处理的是第一种情况：
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $VAULT
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $VAULT
+```
+</CodeGroup>
+
+对名单上的每个地址重复此操作。遗漏任何一个，都会在参与者尝试交易时失败。
+
+</Step>
+
+<Step title="确认存款路径可用">
+
+再次运行同样的转账。这次转账成功并输出其签名；与发行教程中一样，唯一改变的只是列表条目。
+
+<CodeGroup>
+```bash TypeScript
+npx tsx transfer.ts $VAULT 1
+```
+
+```bash Rust
+cargo run --release --bin transfer -- $VAULT 1
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="验证每个账户的门控状态">
+
+上线之前，读取金库依赖的每个账户并确认其状态。这是应当自动化的部署前检查。首先派生金库的 token account 地址，可以使用 `spl-token`，也可以使用[托管人教程](/developers/docs/tokenization/tutorials/custodian#derive-the-token-account-address-before-it-exists)中的 `derive-ata` 脚本，并以 `$VAULT` 运行：
+
+<AddressVault />
+
+将其输出的 `Associated token address` 导出为 `VAULT_ATA`：
+
+```bash Terminal
+export VAULT_ATA=<the associated token address>
+```
+
+然后使用 `spl-token` 读取该账户，或以 `$VAULT_ATA` 运行 `read-account` 脚本：
+
+<ReadVault />
+
+**State** 必须显示为 `Initialized`。`Frozen` 表示该账户被门控拒之门外，任何涉及它的存款或结算都会失败。
+
+</Step>
+
+<Step title="确认暂停对金库有何影响">
+
+代币暂停会让金库与其他一切一同停摆：暂停期间，处理中的请求无法结算。发行方操作：
+
+<CodeGroup>
+```bash TypeScript
+npx tsx pause.ts
+```
+
+```bash Rust
+cargo run --release --bin pause
+```
+</CodeGroup>
+
+代币暂停后，同样的存款会失败，错误为 `0x43`（67），即 Token-2022 的 `MintPaused`：
+
+<TransferVaultPaused />
+
+然后恢复，发行方操作：
+
+<CodeGroup>
+```bash TypeScript
+npx tsx resume.ts
+```
+
+```bash Rust
+cargo run --release --bin resume
+```
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## 构建金库本身
+
+其余的决策事项见[金库架构](/developers/docs/tokenization/custody/vault-architectures)：设计采用同步模式还是请求—结算模式，请求提交时托管什么，如何执行截止时间，谁可以发布估值，以及无法结算的请求会如何处理。
+
+如果认购或赎回要通过 [DvP 程序](/developers/docs/defi/dvp-program)结算，请注意它会拒绝带有 Scaled UI Amount 的 mint，而本教程使用的 mint 正是如此。
+
+## 后续步骤
+
+- [金库架构](/developers/docs/tokenization/custody/vault-architectures)：程序背后的设计决策
+- [NAV strikes](/developers/docs/tokenization/nav-strikes)：面向基金的完整请求—结算实现
+- [Vault Standard Suite](https://github.com/solana-foundation/vault)：可供阅读和改造的参考金库程序（部署和审查状态请参阅其代码仓库）

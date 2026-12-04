@@ -1,0 +1,251 @@
+---
+title: Rahoita osuudet
+sidebarTitle: "Rahoita osuudet"
+description:
+  Tarkista DvP-kaupan tallennetut ehdot ja rahoita osuus tavallisella TransferChecked-siirrolla sen escrow-tilille.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/create-a-trade
+related:
+  - /developers/docs/defi/dvp-program/settle-the-trade
+  - /developers/docs/defi/dvp-program/unwind-a-trade
+"og:title": Fund a DvP Trade on Solana
+"twitter:title": Fund a DvP Trade on Solana
+---
+
+Rahoitus on tavallinen `TransferChecked`-siirto osuuden escrow-tilille, joten
+mikä tahansa lompakko tai säilytysjärjestelmä, joka pystyy lähettämään
+tokensiirron, voi rahoittaa osuuden. Vain kauppatietueen lukeminen ennen
+rahoitusta vaatii DvP-asiakasohjelman. Ohjelma tarkistaa escrow-saldot vasta
+selvityksessä; mikään ei tarkista siirtoa sen saapuessa, joten kunkin osapuolen
+tulee lukea kauppatietue ennen siirtoa.
+
+Tämä sivu jatkaa sivulta
+[luo kauppa](/developers/docs/defi/dvp-program/create-a-trade); asiakasohjelma ja
+allekirjoittajat siirtyvät mukana.
+
+## Tarkista ehdot
+
+Tietueen luominen on avointa kaikille, ja escrow-osoitteet johdetaan pelkästään
+tietueesta ja mintistä, ei koskaan ehdoista. Siirto escrow-tilille voi siis
+osua ehtoihin, joista et ole sopinut, mukaan lukien selvityskohteet, jotka
+ohjaavat vastapuolesi tuotot kolmanteen osoitteeseen. Lue `SwapDvp`-tili ennen
+rahoitusta ja tarkista se sovittua kauppaa vasten.
+
+`verifySwapDvp` TypeScriptissä ja `verify::decode_swap_dvp_account` Rustissa
+varmistavat, että tilin omistaa DvP-ohjelma, että se on tasan 458 tavun kokoinen
+ja että se sijaitsee osoitteessa, joka johdetaan sen omista kentistä
+(`fetchSwapDvpChecked` suorittaa vain kaksi ensimmäistä tarkistusta). Tavalliset
+`fetchSwapDvp`- ja `decodeSwapDvp`-lukijat eivät tee mitään näistä tarkistuksista.
+Osapuolten, määrien, aikojen ja kohteiden tarkistukset tekee kutsuja sovittua
+kauppaa vasten.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { unwrapOption } from "@solana/kit";
+    import { verifySwapDvp } from "./dvp";
+
+    const trade = await verifySwapDvp(client.rpc, swapDvp);
+    const t = trade.data;
+
+    const expectedAmountA = 1_000_000_000n;
+    const expectedAmountB = 998_500_000n;
+    const expectedEarliestSettlement: bigint | null = null; // as agreed
+    const expectedExpiry = agreedExpiry; // as agreed, unix seconds
+
+    if (
+      t.userA !== userA ||
+      t.userB !== userB ||
+      t.mintA !== mintA ||
+      t.mintB !== mintB ||
+      t.settlementAuthority !== settlementAuthority ||
+      t.tokenProgramA !== tokenProgramA ||
+      t.tokenProgramB !== tokenProgramB ||
+      t.amountA !== expectedAmountA ||
+      t.amountB !== expectedAmountB ||
+      unwrapOption(t.earliestSettlementTimestamp) !== expectedEarliestSettlement ||
+      t.expiryTimestamp !== expectedExpiry ||
+      t.userASettlementDestination !== userA ||
+      t.userBSettlementDestination !== userB
+    ) {
+      throw new Error("Stored terms do not match the agreed trade; do not fund");
+    }
+
+    if (t.expiryTimestamp <= BigInt(Math.floor(Date.now() / 1000)) + 60n) {
+      throw new Error("Trade expires too soon to fund safely");
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::verify::decode_swap_dvp_account;
+    use solana_client::rpc_client::RpcClient;
+    use solana_commitment_config::CommitmentConfig;
+
+    // Read at confirmed: a record created moments ago is not visible at finalized yet.
+    let rpc = RpcClient::new_with_commitment(
+        "https://api.devnet.solana.com".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+    let account = rpc.get_account(&swap_dvp)?;
+    let trade = decode_swap_dvp_account(&swap_dvp, &account)?;
+
+    let expected_amount_a: u64 = 1_000_000_000;
+    let expected_amount_b: u64 = 998_500_000;
+    let expected_earliest_settlement: Option<i64> = None; // as agreed
+    let expected_expiry: i64 = agreed_expiry; // as agreed, unix seconds
+
+    if trade.user_a != user_a
+        || trade.user_b != user_b
+        || trade.mint_a != mint_a
+        || trade.mint_b != mint_b
+        || trade.settlement_authority != settlement_authority
+        || trade.token_program_a != token_program_a
+        || trade.token_program_b != token_program_b
+        || trade.amount_a != expected_amount_a
+        || trade.amount_b != expected_amount_b
+        || trade.earliest_settlement_timestamp != expected_earliest_settlement
+        || trade.expiry_timestamp != expected_expiry
+        || trade.user_a_settlement_destination != user_a
+        || trade.user_b_settlement_destination != user_b
+    {
+        return Err("stored terms do not match the agreed trade; do not fund".into());
+    }
+
+    let now_seconds: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    if trade.expiry_timestamp <= now_seconds + 60 {
+        return Err("trade expires too soon to fund safely".into());
+    }
+    ```
+
+  </Tab>
+</Tabs>
+
+Jos loit tietueen itse, odotetut arvot ovat ne, jotka lähetit sivulla
+[luo kauppa](/developers/docs/defi/dvp-program/create-a-trade), mukaan lukien
+`agreedExpiry` (`agreed_expiry` Rustissa), ja tämä lukeminen vahvistaa, että
+tietue tallentui lähetetyssä muodossa. Jos vastapuolesi tai selvitysvaltuutettu
+loi tietueen, aseta jokainen odotettu arvo, myös erääntymisaika unix-sekunteina,
+vastaamaan ehtoja, joista sovitte ketjun ulkopuolella.
+
+## Siirto escrow-tilille
+
+Rahoita osuus täsmälleen sovitulla määrällä. Ohjelma rajaa selvityksen määrään
+`amount_x` ja palauttaa ylimääräisen osuuden osapuolelle, joten ylimäärä ei
+katoa, mutta se lisää selvitykseen toisen siirron ja voi epäonnistua joidenkin
+transfer hookien kanssa (katso huomautukset alla).
+
+Käytä `TransferChecked`-siirtoa, älä tarkistamatonta `Transfer`-siirtoa.
+Token-2022-mintit, joiden laajennukset riippuvat mint accountista, kuten
+Pausable, hylkäävät siirron, joka ei sisällä sitä, ja mint, jolla on transfer
+hook, vaatii hookin tilien selvittämisen ja liittämisen samalla tavalla kuin
+minkä tahansa muun kyseisen tokenin siirron kohdalla.
+
+<Tabs>
+  <Tab title="TypeScript">
+    Omaisuuserän osuuden osapuoli rahoittaa escrow A:n allekirjoittajana `userASigner`:
+
+    ```ts
+    import {
+      findAssociatedTokenPda,
+      getTransferCheckedInstruction,
+    } from "@solana-program/token-2022";
+
+    const [userAAtaA] = await findAssociatedTokenPda({
+      mint: mintA,
+      owner: userA,
+      tokenProgram: tokenProgramA,
+    });
+    const [userBAtaB] = await findAssociatedTokenPda({
+      mint: mintB,
+      owner: userB,
+      tokenProgram: tokenProgramB,
+    });
+
+    const fundAssetLeg = getTransferCheckedInstruction({
+      source: userAAtaA,
+      mint: mintA,
+      destination: escrowA,
+      authority: userASigner,
+      amount: t.amountA,
+      decimals: 6,
+    }, { programAddress: tokenProgramA });
+
+    await client.sendTransaction([fundAssetLeg]);
+    ```
+
+    Käteisosuuden osapuoli tekee saman escrow B:lle käyttäen arvoja `userBAtaB`, `mintB`,
+    `userBSigner`, `t.amountB` ja `{ programAddress: tokenProgramB }`.
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use spl_associated_token_account_client::address::get_associated_token_address_with_program_id;
+    use spl_token_2022_interface::instruction::transfer_checked;
+
+    let user_a_ata_a =
+        get_associated_token_address_with_program_id(&user_a, &mint_a, &token_program_a);
+
+    let fund_asset_leg = transfer_checked(
+        &token_program_a,
+        &user_a_ata_a,
+        &mint_a,
+        &escrow_a,
+        &user_a,
+        &[],
+        trade.amount_a,
+        6,
+    )?;
+    ```
+
+    Käteisosuuden osapuoli rakentaa saman instruktion escrow B:lle käyttäen arvoja `mint_b`,
+    `user_b` ja `trade.amount_b`.
+
+  </Tab>
+</Tabs>
+
+Rahoitussiirto, joka näkyy tilassa [`processed`](/developers/docs/rpc#configuring-state-commitment),
+voi silti kadota, jos sen lohko ohitetaan. Ohjelma lukee escrow-saldon ketjussa
+selvityksen yhteydessä, joten Settle, joka lähetetään perille menemättömän
+rahoitussiirron perusteella, epäonnistuu virheeseen `LegNotFunded` eikä mitään
+siirry; haittana on epäonnistunut Settle ja uusi yritys.
+Käsittele osuutta rahoitettuna vasta, kun sen siirto on `finalized`.
+
+## Huomautukset
+
+- **Wrapped SOL -osuudet.** Ohjelma lukee natiivin escrow-tilin saldon
+  synkronoinnin jälkeen, joten järjestelmäsiirrolla wrapped SOL -escrow-tilille
+  lähetetyt lamports-määrät lasketaan mukaan. Älä koskaan lähetä SOL-tokeneita
+  escrow-tilille minkään muun mintin osalta: ohjelma ei voi palauttaa niitä, ja
+  ne päätyvät sille, joka sulkee tilin.
+- **Rajoitetut mintit.** Mintillä, jonka Default Account State on frozen, escrow
+  luodaan jäädytettynä ja siirto epäonnistuu, kunnes liikkeeseenlaskija
+  sulattaa tilin tai hyväksyy sen. [Yleiskatsaus](/developers/docs/defi/dvp-program#mint-configuration-constraints)
+  kuvaa yhteistoiminnan Token ACL:n kanssa.
+- **Transfer hookit.** Rahoita hookin sisältävät escrow-tilit täsmälleen sovitulla
+  määrällä. Jos ylimäärä pakottaa palautuksen selvityksessä, palautus käyttää
+  uudelleen osuuden hook-tilejä eri kohteella ja määrällä, minkä jotkin hookit
+  hylkäävät. Korjaus on Reclaim, uudelleenrahoitus tasan oikealla määrällä ja
+  uusi selvitys.
+- **Rahoitus erääntymisen jälkeen.** Mikään ei estä siirtoa `expiry_timestamp`-ajan
+  jälkeen. Se menee perille, selvitys ei ole enää mahdollinen, ja osuuden
+  osapuoli saa sen takaisin Reclaim-instruktiolla kaupan ollessa avoin tai
+  Recover-instruktiolla sen sulkeuduttua. Katso
+  [kaupan purkaminen](/developers/docs/defi/dvp-program/unwind-a-trade).
+- **Kuka rahoittaa ensin.** Ohjelma ei määrää osuuksien järjestystä. Järjestys on
+  osapuolten asia; kumpikin osapuoli voi lunastaa oman osuutensa takaisin milloin
+  tahansa ennen selvitystä, ellei mint-valtuutettu (jäädytys, keskeytys tai
+  transfer hook) estä escrow-tiliä.
+
+## Seuraavat vaiheet
+
+- [Selvitä kauppa](/developers/docs/defi/dvp-program/settle-the-trade): selvitysvaltuutettu
+  vaihtaa molemmat osuudet yhdessä transaktiossa
+- [Pura kauppa](/developers/docs/defi/dvp-program/unwind-a-trade): rahoitetun osuuden
+  palauttaminen, kun kauppa ei selviä

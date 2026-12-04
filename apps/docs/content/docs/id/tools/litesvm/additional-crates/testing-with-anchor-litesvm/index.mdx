@@ -1,0 +1,322 @@
+---
+title: Panduan Memulai
+description:
+  Pelajari cara menggunakan anchor-litesvm untuk menguji program Anchor dengan sintaks yang disederhanakan
+---
+
+[Lihat `anchor-litesvm` di crates.io](https://crates.io/crates/anchor-litesvm)
+
+## Instalasi
+
+`anchor init` membuat tes LiteSVM, `programs/<program-name>/tests/test_initialize.rs`,
+dengan dev-dependency `litesvm` miliknya sendiri. `anchor-litesvm` membawa versi
+`litesvm` sendiri, dan tipe dari dua salinan crate tidak dapat dicampur (pada Anchor 1.2.2,
+kedua set dependensi bahkan tidak dapat dikompilasi bersama). Dari
+folder program, `programs/<program-name>`, hapus tes yang dihasilkan beserta
+dependensinya, lalu tambahkan `anchor-litesvm`:
+
+```bash
+rm tests/test_initialize.rs
+cargo remove --dev litesvm solana-message solana-transaction solana-signer solana-keypair
+cargo add --dev anchor-litesvm litesvm-utils anchor-lang@1 solana-sdk@3
+```
+
+Impor `LiteSVM`, `Keypair`, `Pubkey`, dan `Signer` dari `anchor_litesvm`
+alih-alih menambahkan dependensi `litesvm` yang terpisah.
+
+<Warning>
+**`build_with_program` panik dengan `Failed to add program: Instruction(InvalidAccountData)`?**
+`anchor-litesvm` 0.4 dan `litesvm-utils` 0.4 menggunakan LiteSVM 0.11, yang tidak dapat memuat
+program SBPF v3. Anchor 1.2 dan yang lebih baru, serta Solana CLI 4.3 dan yang lebih baru, membangun SBPF
+v3 secara default. Hingga crate ini beralih ke LiteSVM yang lebih baru, bangun program Anda
+untuk SBPF v0 dan jalankan tes tanpa membangunnya ulang:
+
+- **Anchor 1.2 dan yang lebih baru:**
+
+  ```bash
+  anchor build --arch v0
+  anchor test --skip-build
+  ```
+
+- **Anchor 1.1.x pada Solana CLI 4.3 atau yang lebih baru**, di mana `anchor build`
+  biasa gagal dengan `Platform tools v1.52 is incompatible with SBPFv3`: bangun
+  program tanpa IDL, lalu bangun IDL secara terpisah.
+
+  ```bash
+  anchor build --no-idl -- --arch v0
+  anchor idl build -p my_program -o target/idl/my_program.json
+  anchor test --skip-build
+  ```
+
+Anchor 1.1.2 yang diinstal dengan AVM, sebagaimana disiapkan oleh installer Solana, menggunakan Solana
+CLI 3.1.10, yang membangun SBPF v0, sehingga tidak memerlukan solusi sementara.
+</Warning>
+
+## Penyiapan Proyek
+
+1. Bangun program (untuk SBPF v0, seperti dijelaskan di atas), lalu salin IDL-nya dari
+   `target/idl/` ke folder `idls/` di root workspace.
+   `declare_program!(my_program)` membaca `idls/my_program.json` saat kompilasi
+   dan menghasilkan tipe klien serta ID program, `my_program::ID`.
+
+   ```bash
+   mkdir -p idls && cp target/idl/my_program.json idls/
+   ```
+
+   Lakukan ini sebelum Anda menulis tes yang memanggil `declare_program!`: `anchor build`
+   mengompilasi tes Anda saat membangun IDL, sehingga tes yang tidak dapat menemukan
+   IDL-nya akan membuat build gagal. Salin ulang IDL setelah Anda mengubah
+   instruksi, akun, atau event pada program.
+
+2. Letakkan tes Anda di `programs/my_program/tests/`. Contoh-contoh di halaman ini
+   memuat program dari sana, tiga folder ke atas:
+   `include_bytes!("../../../target/deploy/my_program.so")`. Jika tes Anda
+   berada di crate lain, gunakan path yang berfungsi dari crate mana pun di workspace:
+   `include_bytes!(concat!(env!("CARGO_TARGET_TMPDIR"), "/../deploy/my_program.so"))`.
+
+## Apa itu anchor-litesvm?
+
+Crate `anchor-litesvm` menyediakan **sintaks yang disederhanakan, mirip
+anchor-client**, tetapi tanpa overhead RPC. Crate ini mencapai **pengurangan kode sebesar 78%**
+dibandingkan LiteSVM mentah sambil tetap menjaga keamanan tipe dengan tipe Anchor.
+
+<Steps>
+<Step title="AnchorContext">
+- Konteks tes yang kompatibel dengan produksi
+- Pola API yang sama dengan anchor-client
+- Mengelola instance LiteSVM, payer, dan program
+- Menjalankan instruksi tanpa overhead RPC
+</Step>
+
+<Step title="Program API">
+- Pembuatan instruksi yang fluent
+- Penanganan akun dan argumen yang aman tipe
+- Sintaks anchor-client yang familier
+</Step>
+
+<Step title="Deserialisasi Akun">
+- Mengambil dan mendeserialisasi akun Anchor
+- Penanganan discriminator otomatis
+- Dukungan untuk PDA dan layout kustom
+</Step>
+
+<Step title="Parsing Event">
+- Mengurai event dari log transaksi
+- Memastikan event dipancarkan
+- Deserialisasi event yang aman tipe
+</Step>
+</Steps>
+
+## Contoh Singkat
+
+Dengan Anchor 1.0, gunakan `declare_program!` untuk menghasilkan tipe klien dari IDL
+program Anda. Makro ini membuat modul `client::accounts::*` dan `client::args::*`
+untuk pembuatan instruksi yang aman tipe, beserta ID program:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_lang::system_program;
+use anchor_litesvm::{AnchorLiteSVM, Signer, TestHelpers};
+
+// Generate client types and the program ID from your program's IDL
+anchor_lang::declare_program!(my_program);
+
+#[test]
+fn test_anchor_program() {
+    // One-line setup with the program ID from the IDL
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        my_program::ID,
+        include_bytes!("../../../target/deploy/my_program.so"),
+    );
+
+    // Create a funded account via TestHelpers on ctx.svm
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    // Derive PDA
+    let seed: u64 = 42;
+    let pda = ctx.svm.get_pda(
+        &[b"user", user.pubkey().as_ref(), &seed.to_le_bytes()],
+        &my_program::ID,
+    );
+
+    // Build instruction using generated client types
+    let ix = ctx.program()
+        .accounts(my_program::client::accounts::Initialize {
+            user: user.pubkey(),
+            user_account: pda,
+            system_program: system_program::ID,
+        })
+        .args(my_program::client::args::Initialize {
+            seed,
+            name: "test".to_string(),
+        })
+        .instruction()
+        .unwrap();
+
+    // Execute and assert in one chain
+    ctx.execute_instruction(ix, &[&user])
+        .unwrap()
+        .assert_success();
+
+    // Fetch and deserialize the account
+    let account: my_program::accounts::MyAccount = ctx.get_account(&pda).unwrap();
+    assert_eq!(account.name, "test");
+}
+```
+
+<Info>
+  `declare_program!(my_program)` membaca IDL dari `idls/my_program.json` saat
+  kompilasi (makro ini mencari direktori `idls` di direktori crate dan
+  direktori induknya). `my_program::ID` adalah alamat di dalam IDL, sama seperti
+  `declare_id!` pada program Anda. `anchor_lang` juga harus berada dalam cakupan di tempat Anda memanggil
+  makro, jadi tambahkan `use anchor_lang::prelude::*;` di atasnya.
+</Info>
+
+## Perbandingan: LiteSVM Mentah vs anchor-litesvm
+
+### Sebelum (LiteSVM Mentah)
+
+```rust
+use litesvm::LiteSVM;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use solana_program::instruction::{AccountMeta, Instruction};
+use solana_message::Message;
+use solana_transaction::Transaction;
+
+let mut svm = LiteSVM::new();
+svm.add_program(program_id, program_bytes).unwrap();
+
+let payer = Keypair::new();
+svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+// Manually compute 8-byte discriminator
+let discriminator = {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"global:initialize");
+    let result = hasher.finalize();
+    result[..8].to_vec()
+};
+
+// Manually serialize args and build instruction
+let mut data = discriminator;
+data.extend_from_slice(&borsh::to_vec(&args).unwrap());
+
+let accounts = vec![
+    AccountMeta::new(user.pubkey(), true),
+    AccountMeta::new(user_pda, false),
+    AccountMeta::new_readonly(system_program::id(), false),
+];
+
+let ix = Instruction::new_with_bytes(program_id, &data, accounts);
+let tx = Transaction::new_signed_with_payer(
+    &[ix],
+    Some(&payer.pubkey()),
+    &[&payer],
+    svm.latest_blockhash(),
+);
+svm.send_transaction(tx).unwrap();
+
+// Manually deserialize with discriminator skip
+let account_data = svm.get_account(&pda).unwrap().data;
+let account: MyAccount = MyAccount::try_deserialize(
+    &mut &account_data[8..]
+).unwrap();
+```
+
+### Sesudah (anchor-litesvm)
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, Signer, TestHelpers};
+
+anchor_lang::declare_program!(my_program);
+
+let mut ctx = AnchorLiteSVM::build_with_program(my_program::ID, program_bytes);
+let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+let ix = ctx.program()
+    .accounts(my_program::client::accounts::Initialize {
+        user: user.pubkey(),
+        user_account: user_pda,
+        system_program: anchor_lang::system_program::ID,
+    })
+    .args(my_program::client::args::Initialize { seed, name: "test".to_string() })
+    .instruction()
+    .unwrap();
+
+ctx.execute_instruction(ix, &[&user]).unwrap().assert_success();
+
+let account: my_program::accounts::MyAccount = ctx.get_account(&user_pda).unwrap();
+```
+
+## Komponen Utama
+
+### Builder AnchorLiteSVM
+
+| Metode                          | Deskripsi                    |
+| ------------------------------- | ------------------------------ |
+| `new()`                         | Membuat instance builder baru |
+| `with_payer(keypair)`           | Mengatur keypair payer kustom    |
+| `deploy_program(id, bytes)`     | Menambahkan program untuk di-deploy       |
+| `build()`                       | Membangun AnchorContext       |
+| `build_with_program(id, bytes)` | Pintasan untuk satu program |
+| `build_with_programs(programs)` | Men-deploy beberapa program       |
+
+### AnchorContext
+
+| Metode                               | Deskripsi                                                       |
+| ------------------------------------ | ----------------------------------------------------------------- |
+| `svm`                                | Akses langsung ke instance `LiteSVM` di baliknya (field publik) |
+| `program_id`                         | ID program (field publik)                                     |
+| `program()`                          | Mengembalikan `Program` untuk pembuatan instruksi                        |
+| `payer()`                            | Mengambil `Keypair` payer                                           |
+| `execute_instruction(ix, signers)`   | Menjalankan satu instruksi                                      |
+| `execute_instructions(ixs, signers)` | Menjalankan beberapa instruksi dalam satu tx                           |
+| `send_and_confirm_transaction(&tx)`  | Mengirim transaksi mentah                                            |
+| `get_account<T>(pubkey)`             | Mengambil dan mendeserialisasi akun Anchor                           |
+| `get_account_unchecked<T>(pubkey)`   | Mengambil tanpa pemeriksaan discriminator                                 |
+| `create_funded_account(lamports)`    | Membuat dan mendanai keypair baru                                     |
+| `airdrop(pubkey, lamports)`          | Airdrop SOL ke sebuah alamat                                         |
+| `latest_blockhash()`                 | Mengambil blockhash saat ini                                         |
+| `account_exists(pubkey)`             | Memeriksa apakah suatu akun ada                                        |
+| `deploy_program(id, bytes)`          | Men-deploy program tambahan (melalui `ProgramTestExt`)               |
+
+### Program
+
+| Metode               | Deskripsi                                            |
+| -------------------- | ------------------------------------------------------ |
+| `accounts(accounts)` | Mengatur akun instruksi (tipe `ToAccountMetas` apa pun)   |
+| `args(args)`         | Mengatur argumen instruksi (tipe `InstructionData` apa pun) |
+| `instruction()`      | Membangun `Instruction` akhir                          |
+| `id()`               | Mengambil ID program                                     |
+
+### ctx.svm — TestHelpers & AssertionHelpers
+
+`ctx.svm` adalah field `LiteSVM` publik dengan trait `TestHelpers` dan `AssertionHelpers`
+yang tersedia melalui `litesvm-utils`:
+
+| Metode                                                    | Deskripsi               |
+| --------------------------------------------------------- | ------------------------- |
+| `ctx.svm.create_funded_account(lamports)`                 | Membuat dan mendanai sebuah keypair |
+| `ctx.svm.create_token_mint(authority, decimals)`          | Membuat mint token SPL  |
+| `ctx.svm.create_associated_token_account(mint, owner)`    | Membuat ATA             |
+| `ctx.svm.mint_to(mint, token_account, authority, amount)` | Mencetak (mint) token               |
+| `ctx.svm.get_pda(seeds, program_id)`                      | Menurunkan alamat PDA      |
+| `ctx.svm.get_pda_with_bump(seeds, program_id)`            | Menurunkan PDA beserta bump seed |
+| `ctx.svm.assert_token_balance(token_account, expected)`   | Memastikan saldo token sesuai      |
+| `ctx.svm.assert_account_closed(pubkey)`                   | Memastikan akun telah ditutup |
+| `ctx.svm.assert_sol_balance(pubkey, expected)`            | Memastikan saldo SOL sesuai        |
+
+## Pemecahan Masalah
+
+### Error Umum
+
+| Error                                                    | Penyebab                                       | Solusi                                                                 |
+| -------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------ |
+| `Failed to add program: Instruction(InvalidAccountData)` | Program dibangun sebagai SBPF v3            | Bangun untuk SBPF v0, seperti dijelaskan di bagian [Instalasi](#installation)      |
+| `AccountNotFound`                                        | Akun tidak ada                       | Pastikan akun sudah dibuat sebelum diambil                                |
+| `DiscriminatorMismatch`                                  | Tipe akun salah                          | Pastikan Anda menggunakan struct akun yang benar                           |
+| `DeserializationError`                                   | Data akun tidak valid                        | Periksa apakah akun telah diinisialisasi dengan benar                                  |
+| Tidak ada program yang ditambahkan                                        | Memanggil `build()` tanpa `deploy_program()` | Tambahkan setidaknya satu program sebelum membangun                                 |
+| Tipe klien tidak ditemukan                                     | `declare_program!` tidak dipanggil               | Salin IDL dari `target/idl/` ke `idls/`, lalu panggil `declare_program!` |

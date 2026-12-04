@@ -1,0 +1,198 @@
+---
+title: Швидкий старт
+description:
+  Дізнайтеся, як використовувати крейт litesvm-loader для тестування розгортання програм з можливістю оновлення
+---
+
+[Переглянути `litesvm-loader` на crates.io](https://crates.io/crates/litesvm-loader)
+
+## Встановлення
+
+Переконайтеся, що у вас встановлено всі необхідні залежності:
+
+```bash
+cargo add --dev litesvm litesvm-loader solana-keypair@3 solana-signer@3
+```
+
+Якщо ваш тест напряму викликає розгорнуту програму, також додайте крейти Solana
+для інструкцій і транзакцій, які використовує ваш тест:
+
+```bash
+cargo add --dev solana-instruction@3 solana-message@4 solana-transaction@4
+```
+
+## Що таке litesvm-loader?
+
+Крейт `litesvm-loader` надає допоміжні функції для розгортання програм через
+BPF upgradeable loader всередині LiteSVM. Використовуйте його, коли вашому тесту потрібні program accounts, якими володіє loader, programdata accounts
+або поведінка upgrade authority, замість безпосереднього додавання програми через `svm.add_program(...)`.
+
+<Steps>
+<Step title="Розгортання з можливістю оновлення">
+- Створює буферний акаунт loader
+- Записує байти програми частинами
+- Розгортає фінальний program account за допомогою BPF upgradeable loader
+- Використовує наданий keypair програми як ID програми
+</Step>
+
+<Step title="Керування upgrade authority">
+- Змінює upgrade authority для вже розгорнутої програми
+- Підтримує призначення нового authority
+- Підтримує передавання `None`, щоб зробити програму незмінною
+</Step>
+
+<Step title="Реальний стан loader">
+- Відтворює ту саму модель акаунтів loader, яку бачить ваша програма в ончейні
+- Дає змогу тестам перевіряти program accounts і programdata accounts
+- Допомагає виявляти помилки, які приховує пряме додавання програми
+</Step>
+</Steps>
+
+<Info>
+  Для більшості тестів `svm.add_program(program_id, program_bytes)` залишається
+  найшвидшим і найпростішим способом завантажити програму. Використовуйте `litesvm-loader`, коли
+  структура акаунтів loader або upgrade authority є частиною того, що потрібно протестувати.
+</Info>
+
+## Швидкий приклад
+
+Ось повний приклад, який розгортає програму через upgradeable loader,
+а потім змінює її authority:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_loader::{deploy_upgradeable_program, set_upgrade_authority};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+#[test]
+fn test_upgradeable_deployment() {
+    let mut svm = LiteSVM::new();
+
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    // Use the keypair that should own the program ID.
+    // For Anchor programs, this is usually target/deploy/<program>-keypair.json.
+    let program = Keypair::new();
+    let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+    deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+
+    let program_account = svm.get_account(&program.pubkey()).unwrap();
+    assert!(program_account.executable);
+
+    let new_authority = Keypair::new();
+    set_upgrade_authority(
+        &mut svm,
+        &payer,
+        &program.pubkey(),
+        &payer,
+        Some(&new_authority.pubkey()),
+    )
+    .unwrap();
+}
+```
+
+## Вибір keypair програми
+
+`deploy_upgradeable_program` використовує аргумент `program_kp` як адресу
+програми. Якщо ваша програма оголошує фіксований ID, завантажте згенерований keypair для розгортання
+замість створення випадкового keypair:
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+## Виклик розгорнутої програми
+
+Після розгортання викликайте програму так само, як і будь-яку програму,
+завантажену в LiteSVM. Створіть інструкцію для своєї програми, підпишіть
+транзакцію та надішліть її через той самий екземпляр `LiteSVM`:
+
+```rust
+use solana_instruction::Instruction;
+use solana_message::Message;
+use solana_transaction::Transaction;
+
+let instruction = Instruction::new_with_bytes(
+    program.pubkey(),
+    &[],  // instruction data for your program
+    vec![], // account metas for your program
+);
+
+let message = Message::new(&[instruction], Some(&payer.pubkey()));
+let tx = Transaction::new(&[&payer], message, svm.latest_blockhash());
+
+svm.send_transaction(tx).unwrap();
+```
+
+## Ключові компоненти
+
+### deploy_upgradeable_program
+
+| Аргумент        | Опис                                                   |
+| --------------- | ------------------------------------------------------------- |
+| `svm`           | Змінюваний екземпляр `LiteSVM`, який отримує розгорнуту програму |
+| `payer_kp`      | Платник комісії та початковий upgrade authority                       |
+| `program_kp`    | Keypair, публічний ключ якого стає ID програми               |
+| `program_bytes` | Байти скомпільованої SBF-програми, зазвичай із `target/deploy/*.so` |
+
+`deploy_upgradeable_program` створює буфер loader, записує байти програми
+частинами по 512 байт і розгортає програму із запасом місця для майбутніх оновлень.
+
+### set_upgrade_authority
+
+| Аргумент                    | Опис                                                    |
+| --------------------------- | -------------------------------------------------------------- |
+| `svm`                       | Змінюваний екземпляр `LiteSVM`, що містить розгорнуту програму     |
+| `from_keypair`              | Платник комісії та authority, що підписує транзакцію            |
+| `program_address`           | ID програми, authority якої потрібно змінити                       |
+| `current_authority_keypair` | Keypair поточного upgrade authority                              |
+| `new_authority_address`     | Адреса нового authority або `None`, щоб зробити програму незмінною |
+
+<Warning>
+  У поточній реалізації допоміжної функції згенерована транзакція підписується
+  за допомогою `from_keypair`. Під час зміни upgrade authority передавайте поточний authority як `from_keypair`
+  або залишайте платника та поточний authority однаковими.
+</Warning>
+
+## Типові сценарії
+
+### Розгортання із заявленим ID програми
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+### Як зробити програму незмінною
+
+```rust
+set_upgrade_authority(
+    &mut svm,
+    &payer,
+    &program.pubkey(),
+    &payer,
+    None,
+)
+.unwrap();
+```
+
+## Усунення несправностей
+
+### Типові помилки
+
+| Помилка                                                                 | Причина                                                                          | Рішення                                                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `ProgramAccountNotFound` або збої інструкцій для неправильного ID | Для розгортання використано випадковий `Keypair`, тоді як програма очікує заявлений ID | Прочитайте `target/deploy/<program>-keypair.json` і передайте цей keypair у `deploy_upgradeable_program`     |
+| `InsufficientFunds`                                                   | У платника недостатньо lamports для буфера loader і program accounts | Зробіть airdrop більшої кількості lamports перед розгортанням                                                               |
+| Panic: `Transaction::sign failed with error NotEnoughSigners` під час зміни authority | `from_keypair` не є поточним authority; допоміжна функція підписує лише за допомогою `from_keypair` і не може повернути помилку | Передайте поточний authority як `from_keypair` або використовуйте один і той самий keypair для платника та поточного authority |
+| Розгортання програми відбувається повільніше, ніж очікувалося                            | Розгортання через loader записує байти за допомогою реальних інструкцій loader                | Використовуйте `svm.add_program(...)`, коли вам не потрібні стан loader або поведінка upgrade authority            |

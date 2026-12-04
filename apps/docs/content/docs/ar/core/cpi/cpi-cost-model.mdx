@@ -1,0 +1,168 @@
+---
+title: نموذج تكلفة CPI ومزامنة البيانات
+sidebarTitle: "نموذج تكلفة CPI ومزامنة البيانات"
+description:
+  تكاليف الحوسبة في CPI، ومزامنة بيانات الحساب بين المستدعي والمستدعى، وآليات توقيع PDA، وبيانات الإرجاع على سولانا.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **الملخص**
+
+  تبلغ التكلفة الأساسية لكل CPI ‏946 وحدة حوسبة (CU) إضافةً إلى تكاليف التسلسل. تتم مزامنة بيانات الحساب قبل تنفيذ البرنامج المستدعى وبعده. يستخدم توقيع PDA معرّف برنامج المستدعي. تقتصر بيانات الإرجاع على 1,024 بايت.
+</Info>
+
+## نموذج تكلفة CPI
+
+تُخصم تكاليف CPI من ميزانية الحوسبة نفسها للمعاملة (عدّاد مشترك). صيغة التكلفة الكاملة لكل استدعاء `invoke` / `invoke_signed`:
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### تفصيل التكلفة
+
+| مكوّن التكلفة                         | الصيغة                                                                                                                                       | المصدر                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| الاستدعاء (ثابت)                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU (1,000 قبل SIMD-0339) | تُحتسب عند [دخول CPI](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)                                                                                                                                                                                       |
+| تسلسل instruction data         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250. تُحتسب في [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).                                                |
+| تسلسل account meta (SIMD-0339) | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | حجم كل `AccountMeta` هو 34 بايت (32 للـ pubkey + 1 لـ is_signer + 1 لـ is_writable). تُحتسب في [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567).                                                                                                |
+| ترجمة معلومات الحساب (SIMD-0339)   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80 بايت (32 key + 32 owner + 8 lamports + 8 data_len). تُحتسب في [translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981). |
+| بيانات كل حساب                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | تُحتسب لكل حساب في [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374) وللـ[حسابات القابلة للتنفيذ](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060).                               |
+| تنفيذ البرنامج المستدعى                       | أي عدد من CU يستهلكه البرنامج المستدعى                                                                                                      | يُخصم من العدّاد المشترك أثناء تنفيذ البرنامج المستدعى.                                                                                                                                                                                                                                          |
+
+### مثال على حساب التكلفة
+
+CPI يتضمن 100 بايت من instruction data، و5 account metas، و5 account infos (يحتوي كل منها على 1,000 بايت من البيانات):
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## مزامنة بيانات الحساب
+
+تتم مزامنة حالة الحساب بين المستدعي والمستدعى عند نقطتين أثناء CPI. وهذا يضمن أن يرى الطرفان عرضًا متسقًا لبيانات الحساب.
+
+### المزامنة قبل CPI (من المستدعي إلى المستدعى)
+
+قبل أن ينفّذ البرنامج المستدعى، تنسخ الدالة
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+التعديلات الجارية لدى المستدعي إلى عرض الحساب لدى المستدعى:
+
+| الحقل        | الاتجاه        | متى                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | المستدعي -> المستدعى | إذا اختلفت القيمة عن العرض الحالي لدى المستدعى                                                                |
+| طول البيانات  | المستدعي -> المستدعى | إذا غيّر المستدعي حجم الحساب. يجب ألا يتجاوز `original_data_len + MAX_PERMITTED_DATA_INCREASE` (10 KiB). |
+| محتوى البيانات | المستدعي -> المستدعى | إذا كانت بيانات الحساب قابلة للتعديل (نجاح `can_data_be_changed`)                                                 |
+| المالك        | المستدعي -> المستدعى | يُعيَّن أخيرًا، بحيث تكون تغييرات البيانات/lamport مسموحة في ظل المالك القديم                                                |
+
+### المزامنة بعد CPI (من المستدعى إلى المستدعي)
+
+بعد عودة البرنامج المستدعى، تنسخ الدالة
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+تعديلات المستدعى إلى عرض المستدعي. ولا تعمل إلا مع
+الحسابات المعلَّمة كقابلة للكتابة:
+
+| الحقل        | الاتجاه        | متى                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | المستدعى -> المستدعي | تُنسخ دائمًا                                                                                                                                                                                                                       |
+| المالك        | المستدعى -> المستدعي | يُنسخ دائمًا                                                                                                                                                                                                                       |
+| طول البيانات  | المستدعى -> المستدعي | إذا تغيّر. يتم تحديث مؤشر شريحة بيانات الآلة الافتراضية (VM) وحقل الطول المسلسل. إذا جرى تقليص الحساب، تُصفَّر الذاكرة المحرَّرة. وإذا تجاوز الطول الجديد `original_data_len + MAX_PERMITTED_DATA_INCREASE`، يُرجع الخطأ `InvalidRealloc`. |
+| محتوى البيانات | المستدعى -> المستدعي | يُنسخ من مخزن بيانات المستدعى المؤقت إلى منطقة البيانات المسلسلة لدى المستدعي                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  تزامن بيئة التشغيل بايتات الحساب مرة أخرى إلى برنامجك، لكنها لا تحدّث بنية (struct) قمت بفك تسلسلها قبل CPI. الشيفرة التي تقرأ رصيدًا ثم تستدعي Token Program ثم تستخدم القيمة القديمة تعمل على بيانات قديمة، وقد تؤدي إعادة كتابة تلك البنية إلى استبدال تغييرات المستدعى.
+
+  بعد CPI، أعد فك التسلسل (في Rust الأصلي وPinocchio) أو استدعِ
+  `ctx.accounts.vault.reload()?` (في Anchor) قبل قراءة الحساب أو الكتابة إليه.
+  ولمعرفة ما نقله تحويل الرمز فعليًا، قارن الأرصدة قبل CPI وبعده.
+</Security>
+
+### حدود إعادة تخصيص الحجم (Realloc)
+
+يمكن تغيير حجم بيانات الحساب أثناء CPI حتى
+[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17)
+= 10,240 بايت (10 KiB) فوق طول بيانات الحساب عند بداية
+التعليمة الحالية ذات المستوى الأعلى. يُفرض هذا الحد في كلٍّ من
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)
+(قبل CPI) و
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)
+(بعد CPI). وتجاوزه يُرجع `InvalidRealloc`.
+
+## توقيع PDA
+
+عند استدعاء `invoke_signed`، تشتق بيئة التشغيل عناوين PDA من seeds المقدَّمة
+ومعرّف برنامج المستدعي. ويحدث ذلك في
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661):
+
+1. يتم التحقق من مصفوفة seeds الموقّعين: بحد أقصى
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16) مجموعة seeds للموقّعين.
+2. يتم التحقق من كل مجموعة seeds: بحد أقصى
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16) seed في المجموعة الواحدة، وبحد أقصى
+   [`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)
+   (32) بايت لكل seed.
+3. يتم استدعاء [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   مع seeds و**معرّف برنامج المستدعي** (وليس معرّف المستدعى).
+4. إذا لم تنتج seeds عنوان PDA صالحًا (أي أن النقطة الناتجة تقع على منحنى
+   ed25519)، يفشل CPI مع الخطأ
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+5. تُجمع قيم pubkey الخاصة بعناوين PDA المشتقة وتُمرَّر إلى
+   `prepare_next_instruction` بوصفها موقّعين صالحين. أثناء التحقق من الصلاحيات، إذا كان
+   حساب لدى المستدعى معلَّمًا كموقّع وتطابق قيمة pubkey الخاصة به أحد عناوين PDA
+   المشتقة هذه، ينجح التحقق من الموقّع.
+
+<Note>
+  يُشتق PDA باستخدام معرّف برنامج **المستدعي** لا المستدعى. وهذا يعني أن البرنامج
+  المالك لـ PDA (الذي استُخدم معرّفه لاشتقاقه) وحده يمكنه التوقيع نيابةً عنه. ولا
+  يمكن لأي برنامج التوقيع عن عناوين PDA المشتقة من برامج أخرى.
+</Note>
+
+## بيانات الإرجاع
+
+يمكن للبرامج تمرير البيانات إلى المستدعين عبر آلية بيانات الإرجاع. وتستخدم
+استدعاءين للنظام (syscalls):
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439):
+  تعيّن ما يصل إلى
+  [`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)
+  (1,024) بايت من بيانات الإرجاع للتعليمة الحالية. التكلفة هي
+  `data_len / cpi_bytes_per_unit + syscall_base_cost` من CU.
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440):
+  تقرأ بيانات الإرجاع التي عيّنتها آخر تعليمة جرى تنفيذها. وتُرجع
+  البيانات مع معرّف البرنامج الذي عيّنها. التكلفة هي
+  `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` من CU (32 بايت
+  لمعرّف البرنامج).
+
+تُخزَّن بيانات الإرجاع لكل معاملة، وتُستبدل مع كل تعليمة تستدعي
+`sol_set_return_data`. عند بداية كل استدعاء لبرنامج، تقوم بيئة التشغيل
+[بإعادة تعيين بيانات الإرجاع](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)
+لتصبح فارغة. وبعد عودة CPI، يمكن للمستدعي قراءة آخر بيانات إرجاع عيّنها
+المستدعى (أو أي برنامج استدعاه المستدعى).
+
+<Note>
+  تقتصر بيانات الإرجاع على 1,024 بايت. و**آخر** برنامج يستدعي
+  `sol_set_return_data` في سلسلة الاستدعاءات هو وحده من يحدد ما يراه المستدعي.
+  وإذا أجرى المستدعى عمليات CPI أخرى تعيّن بيانات إرجاع، فإن بيانات الإرجاع
+  الخاصة بالمستدعى نفسه تُستبدل.
+</Note>

@@ -1,0 +1,182 @@
+---
+title: 成为 x402 Facilitator
+sidebarTitle: "x402 Facilitator"
+description:
+  选择、集成并运营 x402 facilitator,用于 Solana 支付验证与结算。
+"og:title": Verify and Settle x402 Payments on Solana
+"twitter:title": Verify and Settle x402 Payments on Solana
+---
+
+x402 facilitator 为一个或多个资源服务器执行支付验证与结算。它让 API 能够接受链上支付,而无需在每个应用进程中都实现 RPC、交易提交和手续费支付方的逻辑。
+
+facilitator 是一种架构角色,而非必须依赖的第三方。你可以使用托管服务,运营独立的 facilitator,或在资源服务器内部自行承担 facilitator 的职责。
+
+## Facilitator 接口
+
+x402 V2 定义了三个 HTTP 操作:
+
+| 端点     | 用途                                                                       |
+| ------------ | ----------------------------------------------------------------------------- |
+| `/supported` | 列出支持的协议版本、scheme、网络、扩展和签名方 |
+| `/verify`    | 对照支付要求检查支付载荷,但不进行结算         |
+| `/settle`    | 提交或完成支付,并返回结算结果            |
+
+你的资源服务器应在启动或部署期间检查 `/supported`。在所选 facilitator 确认支持该确切的 x402 版本、scheme 和 Solana 网络之前,不要对外提供相应的支付选项。
+
+```bash
+curl https://facilitator.example/supported
+```
+
+若要在 devnet 上测试,可以使用公共 facilitator `https://x402.org/facilitator`。其 `/supported` 响应列出了 Solana devnet(`solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`)上的 `exact` scheme,以及它用于签名的手续费支付方:
+
+```bash
+curl https://x402.org/facilitator/supported
+```
+
+## 履约前先验证
+
+安全的请求处理顺序如下:
+
+1. 使用协议库解析 `PAYMENT-SIGNATURE` 载荷。
+2. 将其与最初提供的确切 `PaymentRequirements` 进行匹配。
+3. 在本地或通过 `/verify` 验证该载荷。
+4. 仅当所选支付流程允许履约后结算时,才执行资源操作。
+5. 调用 `/settle`,并在 `PAYMENT-RESPONSE` 中返回结果。
+
+不同的 scheme 可以定义不同的履约顺序。例如,授权流程可能在资源操作之前验证、之后结算,而另一种 scheme 则可能要求在履约之前完成结算。请遵循所选 scheme 声明的流程,而不要假定所有支付都采用同一种顺序。
+
+<Warning>
+  **将 facilitator 的响应视为支付决策**
+
+  对 facilitator 的流量进行身份验证,校验每一个响应,使用严格的超时设置,并在失败时默认拒绝(fail closed)。网络错误或格式错误的响应并不能证明已完成支付。
+</Warning>
+
+## 选择部署模式
+
+| 模式                   | 适用场景                                                        | 主要职责                                                    |
+| ----------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| 托管 facilitator     | 你希望将运维范围降到最小                       | 审查支持的网络、信任模型、可用性和数据政策  |
+| 专用自托管   | 多个 API 共用签名和结算基础设施        | 保护密钥、RPC、存储,并负责扩容和升级                      |
+| 进程内 facilitation | 单个服务需要完全控制权,并且能够运维链上组件 | 保持支付代码相互隔离,并防止请求负载耗尽其资源 |
+
+### 使用 Pay 实现进程内 facilitation
+
+[Pay.sh](/developers/docs/payments/pay-sh) 只需一条命令即可运行进程内 facilitation。其网关会返回 `402` 质询,自行验证并结算支付,然后为你的 API 提供服务或代理请求,因此你无需运行单独的 facilitator。以下步骤需要 `pay` 0.29.0 或更高版本。若想先在本地试用该流程,请运行 `pay --sandbox gate demo`。
+
+1. 生成 paywall 文件:
+
+   ```shell
+   pay gate scaffold paywall.yml
+   ```
+
+2. 将 `paywall.yml` 中的 `forward_url:` 行替换为指向你的 API 的 `routing` 块。在 `pay` 0.29.0 中,脚手架仍会写入 `forward_url`,而 `pay gate api` 会拒绝该文件,并提示 `` missing field `routing` ``:
+
+   ```yaml paywall.yml
+   routing:
+     type: proxy
+     url: https://api.example.com
+   ```
+
+3. 为每个计量计费的端点添加 x402 scheme。如果没有 `schemes`,网关只会提供 MPP 收费(`mpp/charge`),而不提供 x402。使用 `x402-exact` 时,`402` 响应还会携带针对 `exact` scheme 的 x402 V2 `PAYMENT-REQUIRED` 标头:
+
+   ```yaml paywall.yml
+   endpoints:
+     - method: POST
+       path: "v1/generate"
+       description: "Generate content"
+       metering:
+         schemes: [mpp-charge, x402-exact]
+         dimensions:
+           - direction: usage
+             unit: requests
+             scale: 1
+             tiers:
+               - price_usd: 0.001
+   ```
+
+   使用 `schemes: [x402-exact]` 可仅提供 x402。
+
+4. 使用接收付款的钱包启动网关:
+
+   ```shell
+   pay gate api paywall.yml --recipient <your-wallet-address> --bind 127.0.0.1:1402
+   ```
+
+不要仅仅因为某个 facilitator 的 URL 能响应 `/supported` 就选择它。请审查它如何保护手续费支付方密钥、防止重放、确认交易、处理部分失败以及通报事故。
+
+## 将 Kora 用作 Solana 签名基础设施
+
+[Kora](/developers/docs/tools/kora) 是一种带有交易验证和手续费代付策略的 Solana 签名节点。x402 facilitator 可以将 Kora 用作其签名和提交的后端:
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: Request with PAYMENT-SIGNATURE
+    API->>Facilitator: /verify
+    Facilitator->>Kora: Validate transaction policy
+    Kora-->>Facilitator: Verification result
+    API->>Facilitator: /settle
+    Facilitator->>Kora: Co-sign and submit
+    Kora->>Solana: Send transaction
+    Solana-->>Kora: Confirmation
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: Resource with PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="716a760a2fcc">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/716a760a2fcc.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 与 Kora</p>
+
+Kora 并不取代 x402。资源服务器和 facilitator 仍需实现 x402 V2 的对象和端点;Kora 负责执行 Solana 交易策略,并保护其 RPC 接口背后的手续费支付方签名者。
+
+请参阅 [Kora x402 指南](/developers/docs/tools/kora/guides/x402),获取持续维护的演示和配置。
+
+## 生产环境检查清单
+
+### 密钥与交易策略
+
+- 将 facilitator 密钥和手续费支付方密钥存放在硬件支持的或远程的签名后端中。
+- 仅在所支持的 scheme 需要时,才将 System、Compute Budget、Token、Token-2022 和 Associated Token 程序加入允许列表。
+- 在签名之前,拒绝意外的可写账户、转账授权方、接收方、mint、指令和计算价格。
+- 将收款账户与用于运营的手续费支付方账户分开。
+
+### 重放与幂等性
+
+- 将已使用的支付标识符和交易签名持久化到共享的持久存储中。
+- 使验证与消耗操作保持原子性,以确保两个服务器实例无法同时接受同一份授权。
+- 对有副作用的资源操作要求提供幂等键。
+- 对于合法的重试,返回原始结果,而不是再次收费。
+
+### 可用性与故障处理
+
+- 为 `/verify`、`/settle`、RPC 提交和确认设置有限的超时时间。
+- 区分已拒绝、已过期、待处理、已确认和失败的结算。
+- blockhash 过期后,未经付款方授权新交易,不要重新构建或重新签署交易。
+- 使用多个 RPC 端点,并监控 blockhash 的新鲜度、确认延迟和手续费支付方余额。
+
+### 可观测性
+
+记录资源、质询 ID、所选 scheme 和网络、金额、资产、接收方、付款方地址、交易签名、确认级别、延迟和最终状态。切勿记录编码后的支付凭证、bearer token、私钥或原始的签名方响应。
+
+针对以下情况设置告警:结算失败、重放尝试、策略拒绝、意外的资产或接收方、手续费支付方余额耗尽,以及已验证支付与已履约资源之间的差异。
+
+## 相关资源
+
+- [x402 facilitator 规范](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md#7-facilitator-interface)
+- [Solana 上的 x402](/developers/docs/payments/agentic-payments/x402)
+- [Pay.sh](/developers/docs/payments/pay-sh)
+- [Kora 运营者指南](/developers/docs/tools/kora/operators)
+- [生产就绪](/developers/docs/tools/transaction-landing#rpc-infrastructure)

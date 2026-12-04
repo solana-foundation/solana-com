@@ -1,0 +1,220 @@
+---
+title: Per iniziare
+description: Usa LiteSVM con @solana/kit per test Solana rapidi e in-process
+---
+
+Le suite di test Solana che avviano `solana-test-validator` impiegano secondi per ogni test:
+si resta in attesa dell'avvio del processo, delle connessioni RPC e dei round-trip di rete.
+LiteSVM esegue gli stessi test in millisecondi. Nessun processo esterno, nessuna rete,
+tutto in memoria all'interno del tuo test runner.
+
+<Info>
+  **Testato con:** `@solana/kit@8.6.0`, `@solana/kit-plugin-litesvm@0.23.0`,
+  `@solana/kit-plugin-signer@0.23.0`, `@solana-program/system@0.16.0`,
+  `@solana-program/token@0.18.0` e `litesvm@1.6.1`. Questi pacchetti plugin
+  sono nuovi e cambiano rapidamente. Se riscontri un'incompatibilità, installa queste versioni
+  esatte, ad esempio `npm install @solana/kit@8.6.0 @solana/kit-plugin-litesvm@0.23.0`.
+</Info>
+
+Puoi assemblare un client Kit da `@solana/kit` installando dei plugin con
+`.use()`: un plugin signer
+([`@solana/kit-plugin-signer`](https://www.npmjs.com/package/@solana/kit-plugin-signer)),
+il plugin LiteSVM
+([`@solana/kit-plugin-litesvm`](https://www.npmjs.com/package/@solana/kit-plugin-litesvm))
+e tutti i plugin di programma di cui hai bisogno. Il risultato espone `client.sendTransaction()`,
+`client.rpc` e l'accesso diretto allo stato degli account, al clock e ai sysvar, il tutto
+senza uscire dal tuo processo.
+
+## Avvio rapido
+
+<Steps titleSize="h3">
+
+<Step title="Installa le dipendenze">
+```bash
+npm install @solana/kit @solana/kit-plugin-litesvm @solana/kit-plugin-signer @solana-program/system
+```
+
+</Step>
+
+<Step title="Crea il tuo client">
+```typescript
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { litesvm } from "@solana/kit-plugin-litesvm";
+import { signer } from "@solana/kit-plugin-signer";
+
+// Payer first, then the LiteSVM transport.
+const mySigner = await generateKeyPairSigner();
+const client = createClient().use(signer(mySigner)).use(litesvm());
+
+// Fund the payer
+client.svm.airdrop(client.payer.address, lamports(5_000_000_000n));
+
+// Check the balance
+const balance = client.svm.getBalance(client.payer.address);
+console.log("Balance:", balance, "lamports");
+```
+
+<Info>
+  `createClient()` restituisce un guscio vuoto: ogni `.use(plugin)` vi aggiunge
+  nuove funzionalità. Il plugin `signer()` deve essere installato **prima** di `litesvm()`,
+  perché `litesvm()` legge `client.payer` al momento dell'installazione. `signer(mySigner)` è una scorciatoia per installare lo stesso keypair come
+  `payer` e `identity`: usa `payer()` o `identity()` dello stesso
+  pacchetto se vuoi separare questi ruoli.
+</Info>
+
+<Info>
+  Preferisci una configurazione in una sola riga per esperimenti rapidi? Salta `signer()` e usa
+  `generatedPayer` e `airdropPayer` da `@solana/kit-plugin-signer`:
+  `const client = await createClient().use(generatedPayer()).use(litesvm()).use(airdropPayer(lamports(10_000_000_000n)));`
+  `generatedPayer()` va prima di `litesvm()`, mentre `airdropPayer()` va dopo
+  perché richiede la funzione di airdrop fornita da `litesvm()`. Non
+  combinarli con `signer()` (il payer verrebbe definito due volte).
+</Info>
+
+</Step>
+
+</Steps>
+
+## Comprendere il client
+
+Dopo `.use(signer(...)).use(litesvm())`, il client espone:
+
+| Proprietà                    | Descrizione                                                                                                                                                                                              |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `client.payer`              | Il `TransactionSigner` che hai installato con il plugin `signer()` (impostato anche come `client.identity`)                                                                                                         |
+| `client.identity`           | Il signer del wallet che possiede account, token e autorità                                                                                                                                            |
+| `client.svm`                | Istanza diretta di [`LiteSVM`](https://www.npmjs.com/package/litesvm) per la gestione di account, transazioni e configurazione                                                                               |
+| `client.rpc`                | Interfaccia RPC compatibile con Kit (sottoinsieme: `getAccountInfo`, `getBalance`, `getEpochSchedule`, `getLatestBlockhash`, `getMinimumBalanceForRentExemption`, `getMultipleAccounts`, `getSlot`, `requestAirdrop`) |
+| `client.sendTransaction(s)` | Pianifica, firma e invia istruzioni come transazione                                                                                                                                                       |
+| `client.airdrop`            | Richiede SOL dal faucet di LiteSVM                                                                                                                                                                      |
+| `client.getMinimumBalance`  | Calcola il minimo di lamport per l'esenzione dalla rent                                                                                                                                                              |
+
+### Usare client.svm
+
+Accesso diretto a LiteSVM per:
+
+- Gestione degli account (`setAccount`, `getAccount`, `airdrop`)
+- Esecuzione delle transazioni (`sendTransaction`, `simulateTransaction`)
+- Configurazione (`withSigverify`, `withBlockhashCheck`, ecc.)
+- Manipolazione del tempo (`warpToSlot`, `getClock`)
+
+```typescript
+import { address, generateKeyPairSigner, lamports } from "@solana/kit";
+
+const myAddress = (await generateKeyPairSigner()).address;
+
+// Fund an account
+client.svm.airdrop(myAddress, lamports(1_000_000_000n));
+
+// Set account state directly
+client.svm.setAccount({
+  address: myAddress,
+  data: new Uint8Array([1, 2, 3]),
+  executable: false,
+  lamports: lamports(1_000_000n),
+  programAddress: address("11111111111111111111111111111111"),
+  space: 3n
+});
+
+// Get the latest blockhash
+const blockhash = client.svm.latestBlockhash();
+```
+
+### Usare client.rpc
+
+Interfaccia RPC compatibile con Kit per le operazioni standard:
+
+```typescript
+// Get account info (returns base64-encoded data)
+const { value: account } = await client.rpc.getAccountInfo(myAddress).send();
+
+// Get multiple accounts in one call
+const { value: accounts } = await client.rpc
+  .getMultipleAccounts([myAddress, client.payer.address])
+  .send();
+
+// Get latest blockhash
+const { value: latestBlockhash } = await client.rpc.getLatestBlockhash().send();
+```
+
+<Warning>
+  Il livello RPC supporta solo la **codifica base64**. Richiedere altre codifiche
+  genererà un errore.
+</Warning>
+
+## Configurazione
+
+Configura LiteSVM usando i metodi builder su `client.svm`:
+
+```typescript
+const client = createClient().use(signer(mySigner)).use(litesvm());
+
+// Configure for testing
+client.svm
+  .withSigverify(false) // Skip signature verification
+  .withBlockhashCheck(false) // Skip blockhash validation
+  .withSysvars() // Reset Clock, Rent, and other sysvars to their defaults
+  .withBuiltins() // Enable ed25519, secp256k1
+  .withTransactionHistory(100n); // Store transaction history
+```
+
+## Invio delle transazioni
+
+Aggiungi i plugin di programma dopo il transport: collegano i builder di istruzioni
+al client, così non dovrai mai toccare un `TransactionMessage` grezzo:
+
+```typescript
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { litesvm } from "@solana/kit-plugin-litesvm";
+import { signer } from "@solana/kit-plugin-signer";
+import { systemProgram } from "@solana-program/system";
+
+const mySigner = await generateKeyPairSigner();
+const client = createClient()
+  .use(signer(mySigner))
+  .use(litesvm())
+  .use(systemProgram());
+
+client.svm.airdrop(client.payer.address, lamports(10_000_000_000n));
+
+const recipient = await generateKeyPairSigner();
+
+// Build and send in one call
+await client.system.instructions
+  .transferSol({
+    source: client.payer,
+    destination: recipient.address,
+    amount: lamports(1_000_000_000n)
+  })
+  .sendTransaction();
+```
+
+## Flusso SVM → RPC
+
+Puoi impostare lo stato tramite SVM e leggerlo tramite RPC:
+
+```typescript
+import { address, lamports } from "@solana/kit";
+
+// Set account directly via SVM
+client.svm.setAccount({
+  address: myAddress,
+  data: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+  executable: false,
+  lamports: lamports(1_000_000n),
+  programAddress: address("11111111111111111111111111111111"),
+  space: 4n
+});
+
+// Read via RPC (returns base64-encoded data)
+const { value } = await client.rpc.getAccountInfo(myAddress).send();
+console.log("Data:", value?.data); // ['3q2+7w==', 'base64']
+```
+
+## Prossimi passi
+
+Questo copre il client di base: creazione di account, invio di istruzioni e
+lettura dello stato. Se i tuoi test coinvolgono token SPL (mint, ATA, trasferimenti), la
+[guida al testing dei token](/developers/docs/tools/litesvm/typescript/tokens) mostra come il plugin
+`tokenProgram()` riduce ~40 righe di setup a 3 chiamate. Per un riferimento completo
+alle API, consulta la [documentazione delle API](/developers/docs/tools/litesvm/typescript/api-reference).

@@ -1,0 +1,536 @@
+---
+title: Solana Pay
+sidebarTitle: "Solana Payで使う"
+description: Solana Pay URL、QRコード、決済トランザクションを生成する
+---
+
+<Warning>
+  **Commerce Kit のメンテナンスは終了しました**
+
+  Commerce Kit パッケージには、今後アップデートや修正は提供されません。新しい決済連携には [Solana Pay](/developers/docs/tools/solana-pay) を使用してください。
+</Warning>
+
+`@solana-commerce/solana-pay` パッケージは、決済体験を構築するための [Solana Pay](/developers/docs/tools/solana-pay) の機能一式を提供し、[`@solana/kit`](https://github.com/anza-xyz/kit) ライブラリと互換性があります。URLのエンコード/パース、カスタムスタイル対応のQRコード生成、SOLとSPLトークン両方の転送に対応したトランザクション構築を処理します。
+
+## インストール
+
+```bash
+npm install @solana-commerce/solana-pay
+```
+
+## URLエンコード
+
+### `encodeURL(fields)`
+
+[Solana Pay 仕様](/developers/docs/tools/solana-pay/specification/version1-1)に準拠した Solana Pay URL を作成します。この関数は `solana:` プロトコルのURLを生成し、リンクとして共有したり、モバイルウォレットでスキャンできるQRコードにエンコードしたりできます。
+
+#### パラメータ
+
+- **`fields`** (`TransferRequestURLFields | TransactionRequestURLFields`) -
+  決済URLの設定
+
+転送リクエストのフィールド一覧（詳細は後述）:
+
+| パラメータ   | 型                     | 説明                                                        |
+| ----------- | ------------------------ | ------------------------------------------------------------------ |
+| `recipient` | `Address`                | 加盟店のウォレットアドレス（必須）                                 |
+| `amount`    | `bigint`                 | 1e9 でスケーリングした金額（1 SOL = `1_000_000_000n`）。mint を問わず共通 |
+| `splToken`  | `Address`                | SPLトークンの mint アドレス（SOL の場合は省略）                              |
+| `reference` | `Address` または `Address[]` | 決済を追跡するための一意のリファレンス                          |
+| `label`     | `string`                 | ウォレットに表示される加盟店名                                      |
+| `message`   | `string`                 | 決済前に表示されるメッセージ                                       |
+| `memo`      | `string`                 | トランザクションに添付されるオンチェーンメモ                               |
+
+#### `TransferRequestURLFields`
+
+シンプルな決済リクエスト（直接転送）に使用します:
+
+- **`recipient`** (`Address`、必須) - 決済を受け取る加盟店のウォレットアドレス
+  （base58エンコードされた公開鍵）。文字列、または `@solana/kit` の
+  `Address` 型を指定できます。
+
+- **`amount`** (`bigint`、任意) - **lamport**（最小単位）での決済金額。
+  SOL の場合、1 SOL = 1,000,000,000 lamport（小数点以下9桁）です。`encodeURL` は
+  `amount` クエリパラメータを書き込む際、トークンの小数桁数に関係なく常に 1e9 で除算します
+  （`@solana-commerce/solana-pay@0.1.1` 時点）。USDC のような6桁のトークンでは、
+  9桁にスケーリングした金額を渡してください。1 USDC =
+  `1_000_000_000n` なので、25 USDC = `25_000_000_000n` です。トークンの最小単位
+  （`25_000_000n`）を渡すと `amount=0.025` が生成され、ウォレットは 0.025
+  USDC を要求します。別のスケールが必要な場合は、`amount` が10進数の数値である
+  `@solana/pay` の `encodeURL` を使用してください。
+
+- **`splToken`** (`Address`、任意) - トークン決済用のSPLトークン mint アドレス。
+  省略した場合、決済は SOL とみなされます。
+
+- **`reference`** (`Address | Address[]`、任意) - 決済の追跡に使用する一意のリファレンス
+  アドレス。`generateKeyPairSigner().address` で生成します。リファレンスは
+  読み取り専用アカウントとしてトランザクションに追加されるため、このリファレンスを使って
+  決済を検索できます。
+
+- **`label`** (`string`、任意) - ウォレットでユーザーに表示される、人が読める加盟店名またはアプリ名
+  （例: "Coffee Shop"、"My Store"）。
+
+- **`message`** (`string`、任意) - 決済前にユーザーに表示されるメッセージ
+  （例: "Thanks for your purchase!"、"Tip for great service"）。
+
+- **`memo`** (`string`、任意) - トランザクションに添付されるオンチェーンメモ。
+  Solana 上に永続的に保存されます。注文ID、請求書番号、その他の決済メタデータに便利です。
+
+#### `TransactionRequestURLFields`
+
+複雑な決済リクエスト（instructions を含む）に使用します:
+
+- **`link`** (`URL`、必須) - トランザクションへのリンク
+  ([`Link`](/developers/docs/tools/solana-pay/specification/version1-1#link))。URLにクエリパラメータが含まれる場合は、URLエンコードする必要があります。
+
+- **`label`** (`string`、任意) - ウォレットでユーザーに表示される、人が読める加盟店名またはアプリ名
+  （例: "Coffee Shop"、"My Store"）。
+
+- **`message`** (`string`、任意) - 決済前にユーザーに表示されるメッセージ
+  （例: "Thanks for your purchase!"、"Tip for great service"）。
+
+#### 仕組み
+
+この関数は、有効な Solana Pay URL を構築するために、いくつかの処理を行います:
+
+1. **プロトコルプレフィックス** - `solana:` プロトコルスキームでURLを作成します
+   （`mailto:` や `bitcoin:` と同様）
+
+2. **受取人をパス名として使用** - 受取人の base58 アドレスをURLのパス名として使用します
+   （例: `solana:merchantWalletAddress123...`）
+
+3. **金額の変換** - bigint の lamport 金額を、浮動小数点の精度問題を起こさずに10進数の文字列表現へ変換します。
+
+4. **クエリパラメータ** - すべての任意フィールドとリファレンスを、
+   URLエンコードされたクエリパラメータとして付加します
+
+#### 戻り値
+
+`solana:` プロトコルの `URL` オブジェクト。次のように使用できます:
+
+- `.toString()` で文字列に変換して共有する
+- QRコード生成のために `createQR()` に渡す
+- アンカータグで直接使用する: `<a href={url.toString()}>Pay with Solana</a>`
+
+#### 例: 基本的な決済
+
+```typescript
+import { encodeURL } from "@solana-commerce/solana-pay";
+import { address } from "@solana/kit";
+
+const url = encodeURL({
+  recipient: address("merchantWalletAddress123..."),
+  amount: 100000000n, // 0.1 SOL (100 million lamports)
+  label: "Coffee Shop",
+  message: "Thanks for your order!"
+});
+
+console.log(url.toString());
+// solana:merchantWalletAddress123...?amount=0.1&label=Coffee+Shop&message=Thanks+for+your+order%21
+```
+
+#### 例: SPLトークン決済
+
+```typescript
+import { encodeURL } from "@solana-commerce/solana-pay";
+import { address } from "@solana/kit";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+const url = encodeURL({
+  recipient: address("merchantWallet..."),
+  amount: 25_000_000_000n, // 25 USDC (encodeURL always divides by 1e9 -> amount=25)
+  splToken: usdcMint,
+  label: "USDC Payment",
+  message: "Pay with USDC stablecoin"
+});
+```
+
+#### 例: 追跡付き決済
+
+リファレンスを使って特定の決済を識別します:
+
+```typescript
+import { encodeURL } from "@solana-commerce/solana-pay";
+import { address, generateKeyPairSigner } from "@solana/kit";
+
+// Generate unique reference for this order
+const orderReference = (await generateKeyPairSigner()).address;
+
+const url = encodeURL({
+  recipient: address("merchantWallet..."),
+  amount: 500000000n, // 0.5 SOL
+  reference: orderReference,
+  memo: `Order-${Date.now()}`, // Onchain memo
+  label: "E-commerce Store",
+  message: "Complete your purchase"
+});
+
+// Later, query the blockchain for transactions containing this reference
+// to verify payment was made
+```
+
+## URLパース
+
+### `parseURL(url)`
+
+Solana Pay URL をデコードして検証し、すべての決済パラメータを抽出します。この関数は検証を行い、10進数の文字列の金額を bigint の lamport に戻します。
+
+#### パラメータ
+
+- **`url`** (`string | URL`) - パース対象の Solana Pay URL。文字列または
+  URLオブジェクトを指定できます。
+
+#### 戻り値
+
+パースされた `TransferRequestURLFields` または `TransactionRequestURLFields` オブジェクト。
+
+#### 例: パースと検証
+
+```typescript
+import { parseURL, ParseURLError } from "@solana-commerce/solana-pay";
+
+try {
+  const parsed = parseURL(
+    "solana:merchant123...?amount=1.5&label=Store&reference=ref123..."
+  );
+
+  console.log(parsed.recipient); // Address object
+  console.log(parsed.amount); // 1500000000n (1.5 SOL in lamports)
+  console.log(parsed.label); // "Store"
+  console.log(parsed.reference); // [Address]
+
+  // Convert back to human-readable format
+  const solAmount = Number(parsed.amount) / 1e9;
+  console.log(`Payment of ${solAmount} SOL`);
+} catch (error) {
+  if (error instanceof ParseURLError) {
+    console.error("Invalid Solana Pay URL:", error.message);
+  }
+}
+```
+
+#### 例: URLバリデーター関数
+
+```typescript
+import { parseURL, ParseURLError } from "@solana-commerce/solana-pay";
+
+function validateSolanaPayURL(urlString: string): {
+  valid: boolean;
+  error?: string;
+  data?: any;
+} {
+  try {
+    const parsed = parseURL(urlString);
+    // Additional business logic validation
+    if (parsed.splToken) {
+      return {
+        valid: false,
+        error: "Only SOL payments are supported"
+      };
+    }
+    if (parsed.amount && parsed.amount < 1000000n) {
+      return {
+        valid: false,
+        error: "Amount too small (minimum 0.001 SOL)"
+      };
+    }
+    // etc.
+
+    return {
+      valid: true,
+      data: {
+        recipient: parsed.recipient.toString(),
+        amount: parsed.amount ? Number(parsed.amount) / 1e9 : undefined,
+        token: parsed.splToken?.toString()
+      }
+    };
+  } catch (error) {
+    return {
+      valid: false,
+      error: error instanceof ParseURLError ? error.message : "Unknown error"
+    };
+  }
+}
+```
+
+---
+
+## QRコード生成
+
+### `createQR(url, size, background, color)`
+
+Solana Pay URL に最適化されたSVG形式のQRコードを生成します。この関数は、角丸でカスタマイズ可能な色を備えた、スタイリッシュで高品質なQRコードを生成します。
+
+#### パラメータ
+
+- **`url`** (`string | URL`) - QRコードにエンコードする Solana Pay URL
+- **`size`** (`number`、デフォルト: `512`) - 幅と高さ（ピクセル）
+- **`background`** (`string`、デフォルト: `'white'`) - 背景色（16進数または
+  名前付きカラー）。ウォレットとの互換性のため、明るい色にしてください。
+- **`color`** (`string`、デフォルト: `'black'`) - 前景色/ドットの色（16進数または
+  名前付きカラー）。コントラストを確保するため、暗い色にしてください。
+
+_または、`createStyledQRCode(url, options)` を使用すると、QRコードのスタイル（幅、余白、色、ドットスタイル、角のスタイル、ロゴ、
+ロゴサイズ、ロゴの背景色、ロゴの余白）をより細かく制御できます。_
+
+#### 戻り値
+
+`Promise<string>` - 文字列のSVGマークアップ。次のように使用できます:
+
+- データURLを通じて `img` 要素の src に設定する:
+  ``<img src={`data:image/svg+xml;utf8,${encodeURIComponent(qrCode)}`} />``
+- ファイルに保存する
+
+#### 例
+
+```typescript
+import { createQR, encodeURL } from "@solana-commerce/solana-pay";
+import { address } from "@solana/kit";
+
+async function generatePaymentQR() {
+  const url = encodeURL({
+    recipient: address("merchant..."),
+    amount: 100000000n, // 0.1 SOL
+    label: "Coffee Shop"
+  });
+
+  const qrCode = await createQR(
+    url.toString(),
+    400, // 400x400 pixels
+    "white", // White background
+    "black" // Black foreground
+  );
+
+  // Display in browser
+  document.getElementById("qr-container")!.innerHTML = qrCode;
+
+  // Or use as image source (wrap the SVG markup in a data URL)
+  (document.getElementById("qr-image") as HTMLImageElement).src =
+    `data:image/svg+xml;utf8,${encodeURIComponent(qrCode)}`;
+}
+```
+
+#### 例: ブランドQRコード
+
+```typescript
+import { createStyledQRCode, encodeURL } from "@solana-commerce/solana-pay";
+import { address } from "@solana/kit";
+
+async function createBrandedQR() {
+  const url = encodeURL({
+    recipient: address("merchant..."),
+    amount: 25_000_000_000n, // 25 USDC (encodeURL always divides by 1e9 -> amount=25)
+    splToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
+    label: "Coffee Shop",
+    message: "Scan to pay with USDC"
+  });
+
+  const qr = await createStyledQRCode(url.toString(), {
+    width: 600,
+    margin: 3,
+    color: {
+      dark: "#9945FF", // Solana purple
+      light: "#F5F5DC" // Beige
+    },
+    errorCorrectionLevel: "H", // Higher correction for logo
+    dotStyle: "dots", // Circular dots
+    cornerStyle: "extra-rounded",
+    logo: "/coffee-logo.png", // Your logo
+    logoSize: 120,
+    logoBackgroundColor: "#FFFFFF", // White padding behind logo
+    logoMargin: 10
+  });
+
+  return qr; // SVG string
+}
+```
+
+## トランザクション構築
+
+### `createTransfer(rpc, sender, fields)`
+
+SPLトークン決済の転送用に Solana のトランザクションメッセージを構築します。転送、任意のメモ、リファレンスの instructions を組み立て、RPCクライアントから取得した blockhash の有効期間を設定し、未署名のトランザクションメッセージ（型 `TransactionMessageWithBlockhashLifetime`、Solana Kit と互換）を返します。署名前に手数料支払者を設定する必要があります。`@solana-commerce/solana-pay@0.1.1` では、Token-2022 の mint に対してのみ正しい転送を構築します（下記の警告を参照）。
+
+#### パラメータ
+
+- **`rpc`** (`Rpc<SolanaRpcApi>`) - `@solana/kit` の Solana RPCクライアント。
+  `createSolanaRpc(rpcUrl)` で作成します。
+
+- **`sender`** (`Address`) - 支払者のウォレットアドレス。トランザクションに署名する、
+  残高のあるアカウントである必要があります。
+
+- **`fields`** (`CreateTransferFields`) - 転送の設定:
+  - `recipient` (`Address`、必須) - 送金先のウォレットアドレス
+  - `amount` (`bigint`、必須) - lamport（SOL）またはトークンの最小単位（SPL）での金額
+  - `splToken` (`Address`、任意) - SPLトークンの mint アドレス。省略した場合は
+    SOL の転送を作成します。
+  - `reference` (`Address | Address[]`、任意) - 追跡用のリファレンスアドレス
+  - `memo` (`string`、任意) - オンチェーンのメモテキスト
+
+#### 戻り値
+
+`Promise<TransactionMessageWithBlockhashLifetime>` - 次を備えた完全なトランザクションメッセージ:
+
+- バージョン0形式（アドレスルックアップテーブルに対応）
+- Blockhash の有効期間（トランザクションは150ブロック後、200ms の slot でおよそ30秒後に失効します）
+- SPLトークン決済に必要なすべての instructions（転送 + 任意のメモ）
+- 手数料支払者なし: 署名と送信の前に `setTransactionMessageFeePayer`（または
+  `setTransactionMessageFeePayerSigner`）を呼び出してください
+
+<Warning>
+  `@solana-commerce/solana-pay@0.1.1` 時点では、`splToken` なしの `createTransfer` は
+  SOL の転送を**構築しません**。Token program の `Transfer` instruction を1つだけ返し、
+  `memo` と `reference` は何も通知せずに破棄されるため、トランザクションはオンチェーンで
+  `IncorrectProgramId` により失敗します。SOL の場合は、instructions を自分で構築する（下記の例を参照）か、
+  `@solana/pay` の `createTransfer` を使用してください。
+
+  SPLトークン転送が正しく動作するのは Token-2022 の mint のみです。USDC や USDT のような従来の Token
+  program の mint では、`createTransfer` は Token-2022 の
+  `TransferChecked` instruction を出力するため、トランザクションは
+  `IncorrectProgramId` で失敗します。そのような転送は自分で構築してください（下記の USDC の例を参照）。
+</Warning>
+
+<Note>
+  `createTransfer` は受取人の associated token account を作成しません。
+  SPLトークン決済では、送信前にその mint に対する受取人の token account が
+  すでに存在している必要があります。存在しない場合、転送は失敗します。
+</Note>
+
+#### エラー処理
+
+特定のメッセージとともに `CreateTransferError` をスローします:
+
+- `"sender not found"` - 送信者のアカウントが存在しません
+- `"recipient not found"` - 受取人のアカウントが存在しません
+
+#### 例: SOL決済
+
+`createTransfer` が SOL を正しく処理できるようになるまでは、System program の転送、メモ、リファレンスアカウントを自分で構築してください:
+
+```typescript
+import {
+  address,
+  appendTransactionMessageInstructions,
+  createSolanaRpc,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  lamports,
+  pipe,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  AccountRole
+} from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { getAddMemoInstruction } from "@solana-program/memo";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const sender = await generateKeyPairSigner(); // in a browser, use the wallet's signer
+const reference = (await generateKeyPairSigner()).address;
+
+const transfer = getTransferSolInstruction({
+  source: sender,
+  destination: address("merchant-wallet-address"),
+  amount: lamports(100_000_000n) // 0.1 SOL
+});
+
+const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+
+const txMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (tx) => setTransactionMessageFeePayerSigner(sender, tx),
+  (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+  (tx) =>
+    appendTransactionMessageInstructions(
+      [
+        {
+          ...transfer,
+          // The reference is a read-only account on the transfer instruction
+          accounts: [
+            ...transfer.accounts,
+            { address: reference, role: AccountRole.READONLY }
+          ]
+        },
+        getAddMemoInstruction({ memo: "Coffee purchase" })
+      ],
+      tx
+    )
+);
+
+// Sign with signTransactionMessageWithSigners and send as usual.
+```
+
+payer と RPC プラグインを備えた Kit クライアント
+([Kit クライアント](/developers/docs/frontend/client)) を使うと、クライアントが手数料支払者と有効期間を設定してトランザクションを送信するため、同じ SOL 決済をより短く記述できます:
+
+```typescript
+import { address } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { getAddMemoInstruction } from "@solana-program/memo";
+
+// `client.payer` is the sender's TransactionSigner
+const instructions = [
+  getTransferSolInstruction({
+    source: client.payer,
+    destination: address(MERCHANT_WALLET_ADDRESS),
+    amount: 100_000_000n // 0.1 SOL in lamports
+  }),
+  getAddMemoInstruction({ memo: "Coffee purchase" })
+];
+
+await client.sendTransaction(instructions);
+```
+
+#### 例: USDC決済
+
+USDC は従来の Token program を使用するため、`transferChecked`
+instruction、メモ、リファレンスアカウントを自分で構築してください。受取人の USDC の
+token account がすでに存在している必要があります:
+
+```typescript
+import { AccountRole, address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  getTransferCheckedInstruction,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+import { getAddMemoInstruction } from "@solana-program/memo";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+const merchant = address(MERCHANT_WALLET_ADDRESS);
+// `sender` is the payer's TransactionSigner, `reference` a unique address
+const [source] = await findAssociatedTokenPda({
+  owner: sender.address,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+const [destination] = await findAssociatedTokenPda({
+  owner: merchant,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const transfer = getTransferCheckedInstruction({
+  source,
+  mint: usdcMint,
+  destination,
+  authority: sender,
+  amount: 25_000_000n, // 25 USDC (6 decimals)
+  decimals: 6
+});
+
+const instructions = [
+  getAddMemoInstruction({ memo: "Order #12345" }),
+  {
+    ...transfer,
+    // The reference is a read-only account on the transfer instruction
+    accounts: [
+      ...transfer.accounts,
+      { address: reference, role: AccountRole.READONLY }
+    ]
+  }
+];
+
+// Add them to a transaction message as in the SOL example, or pass them to
+// client.sendTransaction(instructions).
+```

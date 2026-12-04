@@ -1,0 +1,202 @@
+---
+title: 言語と構文
+description: txtx DSL を使って、Surfpool が管理するデプロイメントを記述します。
+---
+
+これは txtx 言語のドキュメントです。ユーザーが記述する Runbook ファイルでは、使用するブロックチェーンとネットワーク、取得するデータ、ブロードキャストするトランザクションを記述します。また、txtx 言語ではリソース間の依存関係を定義したり、1 つのブロックから類似した複数の構成要素を作成したりすることもできます。
+
+## 構文
+
+Runbook は、次のようなコードブロックの連なりで構成されます。
+
+```hcl
+variable "query_path" {
+  description = "An input that can be edited in the web UI!"
+  value = "details"
+  editable = true
+}
+
+action "http_query" "std::send_http_request" {
+  description = "This action will make a GET request to the specified URL!"
+  url = "https://example.com/${variable.query_path.value}"
+}
+
+output "status_code" {
+  description = "This output will be displayed in the Outputs section of the web UI!"
+  value = action.http_query.status_code
+}
+```
+
+各ブロックには、コマンドタイプ（この例では `variable`、`action`、`output`）、参照名（`"query_path"`、`"http_query"`、`"status_code"`）、そしてブロックの内部データ（`{ ... }` の間のすべて）があります。コマンドタイプによっては、コマンド（`"std::send_http_request"`）の指定も必要です。ブロックの内部データは、指定したコマンドタイプとコマンドによって決まります。
+
+### コマンドの参照
+
+あるコマンドは別のコマンドの出力を参照でき、依存するコマンドのチェーンを構築できます。Runbook を実行すると、Surfpool はすべてのコマンドのグラフを作成し、常に正しい順序で実行されるようにします。そのため、Runbook を作成する際は依存関係の循環を避ける必要があります。
+
+別のコマンドの出力は、ブロック内で `command_type.ref_name.output_name` を使って参照できます。以下に例を示します。
+
+```hcl
+variable "my_var" {
+  description = variable.another_var.value // references the `value` output of a `variable` named `another_var`
+  value = action.my_action.data // references the `data` output of an `action` named `my_action`
+}
+```
+
+### 関数
+
+[標準ライブラリ](/developers/docs/tools/surfpool/iac/std/functions)には、名前付き引数を持つ完全なコマンドブロックを記述する代わりに、インラインで記述できる関数がいくつか用意されています。これらの関数はアドオンによって拡張できます。
+
+これらの関数は、明示的な関数呼び出し（例：`add(1, 3)`）のようにも、インラインの算術演算（例：`1 + 3`）のようにも記述できます。関数は他のコマンドの出力を参照することも、新しいコマンドの出力に格納することもできます。以下は、いくつかの関数を使った例です。
+
+```hcl
+variable "one" {
+  value = 1
+}
+variable "two" {
+  value = 2
+}
+variable "addem_up" {
+  value = variable.one + variable.two
+}
+output "add_some_more" {
+  value = add(variable.addem_up + variable.one, variable.two)
+}
+```
+
+## マニフェストと CLI の入力
+
+入力は、CLI の入力として渡すか、`txtx.yml` マニフェストファイルで指定することで、Runbook に提供できます。同じ入力が CLI とマニフェストの両方で指定された場合は、CLI の入力が優先されます。CLI の使い方については、[CLI ドキュメント](/developers/docs/tools/surfpool/toolchain/cli)をご覧ください。マニフェストでは、入力を環境キーでグループ化できるため、同じ Runbook を複数の環境で簡単に使い回せます。
+
+以下は、環境変数を含む設定の例です。
+
+```yaml
+---
+id: protocol-deployment
+name: protocol-deployment
+runbooks:
+  - name: Deploy Protocol
+    description: This runbook deploys the protocol.
+    location: ./deployment
+environments:
+  development:
+    network_id: localnet
+    rpc_api_url: http://localhost:8899
+  devnet:
+    network_id: devnet
+    rpc_api_url: https://api.devnet.solana.com
+  mainnet:
+    network_id: mainnet
+    rpc_api_url: https://api.mainnet.solana.com
+```
+
+この Runbook が読み込むすべての `.tx` ファイルで、入力 `input.network_id` と `input.rpc_api_url` がグローバルスコープで利用可能になります。Web UI がこの Runbook を読み込むと、最初のアクション項目で、読み込む環境を選択できます。新しい環境を選択すると、現在の Runbook がリロードされ、新しい環境変数が実行に挿入されます。
+
+### 状態管理
+
+Surfpool は、Runbook の実行をまたいで状態を管理できます。コントラクトのデプロイを実行する際、状態管理を使ってコントラクトコードと Runbook の入力に対する変更を検出し、Runbook を再実行する必要があるかどうかを判断できます。コントラクトコードや Runbook の入力に変更がない場合、Surfpool は Runbook の再実行を行いません。
+
+状態管理を有効にするには、`txtx.yml` に `state` の値と、状態ファイルを保存する `location` を指定します。
+
+```yaml
+runbooks:
+  - name: Deploy Protocol
+    location: ./deployment
+    state:
+      location: states
+```
+
+## 変数
+
+変数は、他の構成要素から利用できる値を保存するために使用でき、Web UI 上でユーザーが編集することもできます。変数の `editable` フィールドが未指定または `false` の場合、その変数は Web UI の `Variables Review` セクションに、確認用の読み取り専用の値として表示されます。一方、`editable` フィールドが `true` の場合は、Web UI 上で編集可能なフィールドとして表示されます。任意の `description` フィールドを指定すると、変数に関する補足情報を追加できます。以下は変数の例です。
+
+```hcl
+variable "my_var" {
+  description = "Enter your birthday"
+  value = "MM/DD/YYYY"
+  editable = true
+}
+```
+
+## アドオンとデフォルト
+
+addon ブロックでは、Runbook が使用するアドオンを指定できます。addon ブロック内で宣言したフィールドは、そのアドオンに属するすべてのアクションから参照できます。これにより、そのアドオンのカスタムアクションを使用する際にフィールドを省略できます。次の例では、`svm` アドオンを宣言し、`network_id` と `rpc_api_url` フィールドをデフォルトとして設定しています。
+
+```hcl
+addon "svm" {
+  network_id = input.network_id
+  rpc_api_url = input.rpc_api_url
+}
+```
+
+このデフォルト設定を `.tx` ファイルに追加すると、SVM アドオンのすべてのアクションで `network_id` と `rpc_api_url` の両方のフィールドを省略できます。
+
+## フロー
+
+フローを使うと、実行ごとに異なる入力を指定して Runbook を複数回実行できます。flow ブロックで指定したフィールドは、そのフローに属するすべてのアクションから `flow.field_name` で参照できます。これを `addon` ブロックと組み合わせると、次のように便利に活用できます。
+
+```hcl
+// declare some flows
+flow "solana" {
+  rpc_api_url = "https://api.mainnet.solana.com"
+}
+flow "eclipse" {
+  rpc_api_url = "https://mainnetbeta-rpc.eclipse.xyz"
+}
+// declare the evm addon with
+addon "svm" {
+  network_id = "mainnet"
+  rpc_api_url = flow.rpc_api_url
+}
+// the rest of the runbook can now use the svm addon without specifying chain_id or rpc_api_url,
+// and will be executed once for each flow
+```
+
+## 署名者
+
+アドオンは、Surfpool の使用時にトランザクションへ署名するさまざまな方法を提供する署名者（signer）を定義できます。これらの署名者を使うと、ニーモニックや秘密鍵によるトランザクションの署名、Surfpool の Web UI でのウェブウォレットの接続と署名のユーザーへの促し、セキュアエンクレーブを介した非同期の署名、マルチシグウォレットの定義などが可能です。各アドオンの署名者の実装には、それぞれ独自のユースケースとドキュメントがあります。
+
+以下は、署名者の使用例です。
+
+```hcl
+signer "alice" "svm::web_wallet" {
+  expected_address = input.expected_address
+}
+
+action "my_tx" "svm::process_instructions" {
+  ... instruction data
+  signers = [signer.alice]
+}
+```
+
+この例では、`svm::web_wallet` 署名者を使用する `alice` という名前の署名者を定義しています。この署名者の定義により、Web UI にウォレットの接続を促すプロンプトが表示され、メッセージ署名による公開鍵の提供と、このウォレットを署名者とするすべてのトランザクションへの署名が行われます。
+
+## アクション
+
+アクションは、アドオンと[標準ライブラリ](/developers/docs/tools/surfpool/iac/std/actions)によって定義される多目的な構成要素です。各アクションは、そのアクションに渡せる入力（任意のものと必須のもの）、アクションの呼び出しごとに行われる処理、そしてアクションが生成して後続のコマンドから参照できる出力を、それぞれ定義します。
+
+アクションの種類の例としては、HTTP リクエストを送信して結果を出力するもの、トランザクションデータを特定のチェーンのコーデックに合わせてエンコードするもの、ウォレットでトランザクションに署名して署名済みトランザクションのバイト列を出力するもの、トランザクションをネットワークにブロードキャストするものなどがあります。
+
+以下はアクションの例です。
+
+```hcl
+action "deploy_hello_world" "svm::deploy_program" {
+    description = "Deploy the hello_world program"
+    program = svm::get_program_from_anchor_project("hello_world")
+    authority = signer.authority
+    payer = signer.payer
+}
+output "signature" {
+  value = action.deploy_hello_world.signature
+}
+```
+
+## 出力
+
+output コマンドを使うと、Runbook の実行終了時にデータを表示できます。以下は output コマンドの例です。
+
+```hcl
+output "my_output" {
+  description = "An example output. I hope it equals 8."
+  value = 4 + 4
+}
+```

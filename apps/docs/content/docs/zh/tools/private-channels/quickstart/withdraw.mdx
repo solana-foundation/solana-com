@@ -1,0 +1,180 @@
+---
+title: 提取资金
+description:
+  将代币从 Private Channels 实例提取回您的 Solana 钱包
+---
+
+<Info>
+  本页介绍的是 solana-private-channels 提交 `c9e2240` 中的稀疏默克尔树（Sparse Merkle Tree）设计，即部署到 devnet 的程序所对应的源码（参见 [安装](/developers/docs/tools/private-channels/quickstart/installation)）。自提交 `46a8e24`（2026-09-09）起，上游 `main` 分支改用链上提款位图，由 `main` 生成的客户端不再包含 SMT 参数或 `ResetSmtRoot`。
+</Info>
+
+## 概览
+
+从 Private Channels 提款分为两步。第一步，用户在提款程序（Withdraw Program）上调用 `WithdrawFunds`，销毁其通道内的代币余额。第二步，运营方通过提供有效的稀疏默克尔树排除证明，在托管程序（Escrow Program，本演示中位于 devnet）上调用 `ReleaseFunds` 来释放资金。SMT 证明可确保每个提款 nonce 只能使用一次，从而防止双重支付。
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## 第 1 步：在通道上发起提款
+
+在提款程序上调用 `WithdrawFunds`，销毁您在通道内的余额。请使用 `Async` 变体，它会自动派生 `tokenAccount` PDA，也是生产环境推荐的用法：
+
+<Note>
+  `userSigner` 必须是 `TransactionSendingSigner`，例如来自 `@solana/kit-plugin-wallet` 的钱包签名者。如果使用普通的 `KeyPairSigner`，`assertIsTransactionMessageWithSingleSendingSigner` 会抛出 `No TransactionSendingSigner was identified`，并且不会发送任何交易。对于 keypair 脚本，请将最后两个调用替换为 `signTransactionMessageWithSigners` 加 `sendAndConfirmTransactionFactory`，或者使用 `client.sendTransaction([...])`。
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- 提款程序 ID：`J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- 请将此交易提交到网关（`http://localhost:8899`），而不是公共 Solana RPC
+- 如果提供了 `destination`，释放的资金将发送到该钱包，而不是签名者的钱包
+
+## 后续流程
+
+调用 `WithdrawFunds` 后无需再执行任何操作。运营方服务会自动完成结算：
+
+1. `indexer-private-channel` 每 1 秒轮询一次通道中的销毁事件，一旦检测到您的销毁事件，就会写入一条待处理的提款记录
+2. `operator-private-channel` 每 1 秒轮询一次数据库中的待处理记录，并携带所需的 SMT 排除证明，向 Solana devnet 上的托管程序提交 `ReleaseFunds`；它会以 400 毫秒的间隔最多轮询 5 次 devnet 确认结果，之后再重试
+
+在正常情况下，资金通常会在几秒钟内到达您的 devnet 钱包。
+
+## 运营方如何结算（参考）
+
+通道内的销毁完成后，已配置的运营方必须携带有效的 SMT 排除证明，在托管程序上调用 `ReleaseFunds`；若无法证明该提款 nonce 此前未被使用，运营方就无法释放资金。此步骤由 `operator-private-channel` 自动处理，您无需自行调用。
+
+运营方需要提供：
+
+- `amount`：必须与销毁的数量一致
+- `user`：devnet 上的接收钱包
+- `new_withdrawal_root`：本次提款后更新的 SMT 根
+- `transaction_nonce`：此叶子节点的唯一 nonce
+- `sibling_proofs`：512 字节（16 个 32 字节的兄弟节点哈希，用于树证明）
+
+## 验证
+
+运营方调用确认后，查看您的 devnet 代币余额：
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+或通过 RPC 查询：
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## 您已完成快速入门
+
+您已在 devnet 上完整体验了 Private Channels 的整个流程：将 SPL 代币存入托管账户，通过网关发送链下转账，并将资金提取回您的 devnet 钱包。
+
+<Columns cols={2}>
+  <Card
+    title="通道生命周期"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    深入了解参与方以及从存款到提款的完整流程。
+  </Card>
+  <Card
+    title="身份验证与角色"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    为您的集成添加 JWT 身份验证。
+  </Card>
+  <Card
+    title="释放资金参考"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    面向运营方工具的 ReleaseFunds 指令完整参考。
+  </Card>
+  <Card
+    title="稀疏默克尔树"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    了解提款证明如何防止双重支付。
+  </Card>
+</Columns>

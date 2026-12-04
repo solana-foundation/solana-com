@@ -1,0 +1,125 @@
+---
+title: Wpłata tokenów
+description:
+  Wpłać tokeny SPL do instancji escrow Private Channels w sieci devnet
+---
+
+## Przegląd
+
+Instrukcja `Deposit` przenosi tokeny SPL z associated token account użytkownika do associated token account escrow. Po wpłacie tokeny są dostępne do transferów offchain przez gateway. Opcjonalny parametr `recipient` pozwala wpłacającemu zasilić saldo kanału innego użytkownika.
+
+## Wymagania wstępne
+
+- Ukończona instalacja i generowanie klienta
+- Portfel devnet z SOL (na opłaty transakcyjne) oraz tokenem SPL, który chcesz wpłacić
+- Aktywna instancja Private Channels z Twoim mintem na allowliście
+
+## Kod
+
+<Note>
+  `payerSigner` musi być `TransactionSendingSigner`, na przykład podpisującym portfelem z
+  `@solana/kit-plugin-wallet`. W przypadku zwykłego `KeyPairSigner` funkcja
+  `assertIsTransactionMessageWithSingleSendingSigner` zgłasza błąd `No
+  TransactionSendingSigner was identified` i nic nie zostaje wysłane. W skryptach
+  opartych na keypair zastąp dwa ostatnie wywołania funkcją `signTransactionMessageWithSigners`
+  wraz z `sendAndConfirmTransactionFactory` lub użyj `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## Weryfikacja
+
+Po potwierdzeniu transakcji w devnet indexer wykrywa zdarzenie wpłaty
+przez Yellowstone gRPC, a operator mintuje równoważne saldo w kanale. Przed zaksięgowaniem stosowane jest opóźnienie bezpieczeństwa związane z finalnością, dlatego **spodziewaj się ok. 15
+sekund**, zanim saldo kanału będzie dostępne.
+
+Aby to potwierdzić, sprawdź saldo przez gateway (nie przez RPC devnet):
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+Saldo różne od zera potwierdza, że wpłata została zaindeksowana i zaksięgowana. Jeśli po 30 sekundach saldo nadal wynosi zero, sprawdź, czy `indexer-solana` i `operator-solana` są uruchomione (`make docker-devnet-logs`).
+
+## Kolejne kroki
+
+**[Wyślij transfer](/developers/docs/tools/private-channels/quickstart/transfer)** - wyślij
+swój pierwszy transfer offchain

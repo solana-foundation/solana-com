@@ -1,0 +1,156 @@
+---
+title: "Solana 上的 EIP-1967:无需代理的程序升级"
+sidebarTitle: "EIP-1967:可升级代理"
+description: "用 Solana 的升级权限取代可升级代理:重新部署到同一个程序 ID、转移或撤销权限,并迁移账户数据。"
+type: guide
+---
+
+以太坊合约是不可变的,因此可升级系统会通过代理转发调用,EIP-1967 对这种做法进行了标准化。Solana 程序在协议层面就支持升级:升级权限(upgrade authority)可以在同一个程序 ID 下替换代码。
+
+## EIP-1967 的定义 [#what-eip1967-defines]
+
+代理合约保存状态,并通过 `delegatecall` 将每次调用转发给实现合约。EIP-1967 固定了代理存放实现地址和管理员地址的存储槽,这样工具就能找到它们,同时这些存储槽也不会与实现合约的变量冲突。
+
+<Steps>
+<Step title="用户调用代理">
+
+代理地址永远不变。
+
+</Step>
+<Step title="代理委托执行">
+
+`delegatecall` 会针对代理的存储运行实现合约的代码。
+
+</Step>
+<Step title="管理员升级">
+
+管理员将代理指向新的实现合约。
+
+</Step>
+<Step title="存储必须匹配">
+
+新的实现合约必须保持相同的存储布局。
+
+</Step>
+</Steps>
+
+## Solana 上的升级机制 [#upgrades-on-solana]
+
+Solana 程序的地址指向一个 program data account,其中存储着代码和[升级权限](/developers/docs/core/programs/program-deployment)。升级会把新代码写入该账户。调用方继续使用同一个程序 ID,而状态不受影响,因为状态存放在独立的账户中。
+
+```mermaid
+flowchart TD
+    P["Program account<br/>The program ID that clients call"]
+    P -->|points to| P0["Program data account<br/>The executable code and the upgrade authority"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="653c65942071">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-sm-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071-sm.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+</div>
+
+<p className="sol-caption">升级会替换 program data account 中的代码。程序 ID 以及该程序拥有的数据账户保持不变。</p>
+
+<Columns cols={2}>
+<Card title="EIP-1967 代理">
+
+- 需要部署一个代理和一个实现合约。
+- `delegatecall` 会为每次调用增加 gas。
+- 不同版本之间的存储冲突可能破坏状态。
+- 管理员是存储槽中的一个地址。
+
+</Card>
+<Card title="Solana 程序">
+
+- 只需部署一个程序,内置可升级能力。
+- 调用直接发送到程序。
+- 状态存放在各自拥有独立布局的账户中。
+- 升级权限是 program data account 的一个字段。
+
+</Card>
+</Columns>
+
+## 升级、转移或锁定程序 [#upgrade-a-program]
+
+每条命令都需要由升级权限签名。使用 `--final` 移除升级权限后无法撤销。
+
+```bash Terminal
+# Deploy a new build to the same program ID
+solana program deploy ./target/deploy/my_program.so --program-id <PROGRAM_ID>
+
+# Hand the upgrade authority to another keypair
+solana program set-upgrade-authority <PROGRAM_ID> --new-upgrade-authority <NEW_AUTHORITY_KEYPAIR>
+
+# Make the program immutable
+solana program set-upgrade-authority <PROGRAM_ID> --final
+```
+
+<Warning>
+
+**保护好升级权限**
+
+持有升级权限的人可以替换程序的代码。请在上线前将其转移到多签或治理程序。此类地址无法在 CLI 中签名,因此需要使用 `--skip-new-upgrade-authority-signer-check` 来传入。之后,请将新构建写入缓冲账户(buffer account),并通过多签批准升级。同时发布一个[可验证构建](/developers/docs/programs/verified-builds),以便用户确认已部署的代码与你的源代码一致。
+
+</Warning>
+
+## 迁移账户数据 [#state-migrations]
+
+升级只会更改代码,现有账户仍保持旧的布局。请像规划代理背后的存储布局变更一样,规划数据变更。
+
+<Steps>
+<Step title="为账户添加版本">
+
+在每种账户类型中存储一个版本字段,使程序能够区分不同的布局。
+
+</Step>
+<Step title="在末尾追加新字段">
+
+将字段添加到结构体的末尾,并在新代码读取之前调整每个现有账户的大小,除非你已预留了填充空间。重新排序或删除字段会导致现有账户无法反序列化。
+
+</Step>
+<Step title="调整现有账户的大小">
+
+通过重新分配(reallocation,即更改账户数据大小的指令)来扩大账户,并补足额外的 rent 押金。每条指令最多可使账户增长 10 KiB。
+
+</Step>
+<Step title="惰性迁移或批量迁移">
+
+可以在每个账户的所有者下次使用它时再升级该账户,也可以运行脚本,为每个账户调用迁移指令。
+
+</Step>
+</Steps>
+
+## 对比一览 [#comparison]
+
+| 问题 | EIP-1967 代理 | Solana |
+| --- | --- | --- |
+| 什么保持不变? | 代理地址 | 程序 ID |
+| 谁可以升级? | 代理管理员 | 升级权限 |
+| 如何使其不可变? | 放弃管理员权限,或不使用代理进行部署 | 将升级权限设为无 |
+| 状态存放在哪里? | 代理的存储中 | 程序拥有的数据账户中 |
+| 用户如何验证代码? | 实现合约的已验证源代码 | 程序的可验证构建 |
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="程序部署" href="/developers/docs/core/programs/program-deployment" arrow>
+
+了解加载器如何升级程序。
+
+</Card>
+<Card title="可验证构建" href="/developers/docs/programs/verified-builds" arrow>
+
+发布他人可以复现的构建。
+
+</Card>
+<Card title="Solidity 模式" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#patterns">
+
+将其他 Solidity 模式映射到 Solana。
+
+</Card>
+</Columns>

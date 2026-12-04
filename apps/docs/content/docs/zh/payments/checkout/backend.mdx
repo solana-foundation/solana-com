@@ -1,0 +1,251 @@
+---
+title: "在后端确认支付"
+sidebarTitle: "在后端确认"
+description: "只有在服务器通过网络查询到支付记录，并核对金额、收款方和订单引用后，才发货。"
+---
+
+import Stepper from "/snippets/paths/en/checkout/stepper-3.mdx";
+import RpcConcept from "/snippets/concepts/en/rpc.mdx";
+import CommitmentConcept from "/snippets/concepts/en/commitment.mdx";
+import ConfigExample from "/snippets/examples/paths/payments/checkout/config.mdx";
+import PayExample from "/snippets/examples/paths/payments/checkout/pay.mdx";
+import VerifyExample from "/snippets/examples/paths/payments/checkout/verify.mdx";
+import OrdersExample from "/snippets/examples/paths/payments/checkout/orders.mdx";
+import RouteExample from "/snippets/examples/paths/payments/checkout/route.mdx";
+import RunExample from "/snippets/examples/paths/payments/checkout/run.mdx";
+
+<Stepper />
+
+浏览器中的结账流程会返回一个签名。您的服务器获取该
+交易，并在将订单标记为已支付之前，检查它是否为此订单支付了正确数额的 USDC。
+这一步将构建该服务器，并在本地测试网络或 devnet 上运行。
+
+## 1. 创建项目
+
+您需要 Node.js 20.18 或更高版本。创建一个项目文件夹 `solana-payments`，
+并在其中创建一个 `checkout` 文件夹。本教程中的每个文件都放在
+`checkout/` 中，每条命令都在 `solana-payments` 下运行。（《为端点设置付费墙》教程会在它旁边
+添加一个 `paywall-api/` 文件夹。）
+
+```bash Terminal
+mkdir -p solana-payments/checkout && cd solana-payments
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token
+npm install --save-dev tsx
+```
+
+`"type": "module"` 使脚本可以使用顶层 `await`。`tsx` 可直接运行
+TypeScript 文件。这些示例已使用 `@solana/kit` 8.4 和
+`@solana-program/token` 0.17 测试。
+
+您的服务器通过 RPC 读取网络数据：
+
+<RpcConcept />
+
+代码从环境变量中读取网络设置，默认使用
+devnet。将其保存为 `checkout/config.ts`：
+
+<ConfigExample />
+
+将上一步中的支付代码保存为 `checkout/pay.ts`：
+
+<PayExample />
+
+## 2. 验证支付
+
+根据签名和订单，获取交易并检查三项
+内容：交易已成功、包含订单的引用，并且商店的 USDC
+余额恰好增加了订单金额。这里仅读取 USDC
+mint 的余额，因此使用其他任何代币的支付都不会被计入。将其保存为
+`checkout/verify-payment.ts`：
+
+<VerifyExample />
+
+该检查以 `confirmed` 确认级别请求交易：
+
+<CommitmentConcept />
+
+## 3. 添加确认端点
+
+该端点需要查询订单，因此需要一个存放订单的地方。这个
+内存存储用来代替您的数据库。将其保存为 `checkout/orders.ts`：
+
+<OrdersExample />
+
+在生产环境中，请将 `markPaidOnce` 实现为单个数据库事务，并在签名以及每个订单的已支付签名上设置唯一
+约束，这样两个并发请求就不可能同时成功。
+
+该端点接收某个订单的 `{ "signature": "…" }`，运行
+`verifyPayment`，并将订单标记为已支付。它会拒绝已被
+使用过的签名，因此一笔支付不能用于支付两个订单。将 Node.js 版本
+保存为 `checkout/server.ts`。它不使用任何框架，因此该处理函数可直接移植到
+Express、Fastify 或 Hono。Next.js 标签页中是同一个处理函数，作为 App Router
+路由：将其保存到 `app/api/orders/[orderId]/confirm/route.ts`，并让其
+导入指向您的 `config`、`orders` 和 `verify-payment` 文件。
+
+<RouteExample />
+
+<Note>
+  `verifyPayment` 中的 `reference` 是可选的，但请保留它。交易是
+  公开的，如果没有它，任何看到向您商店付款的人都可以将
+  该签名提交给自己的同金额订单。如果您的结账流程无法
+  附带引用，还应检查付款方，例如签名者是否为
+  客户的钱包。
+</Note>
+
+输出显示了您的端点必须处理的三种情况：
+
+- **200**：已确认的支付，金额正确。
+- **402 `already used`**：再次发送相同的签名。
+- **402 `amount mismatch`**：2 USDC 的订单只支付了 1 USDC。
+
+## 4. 在结账流程中调用
+
+使用 `payStore` 构建客户的支付交易，它会附带此端点所要求的
+订单引用。
+
+1. 客户结账时，在服务器上使用新的引用
+   （`(await generateKeyPairSigner()).address`）创建订单，并将订单的
+   `storeOwner`、`amount` 和 `reference` 发送到浏览器。
+2. 在浏览器中调用 `payStore(customer, order)`，其中 `customer` 是
+   钱包的 `TransactionSigner`（例如来自
+   [`@solana/react`](/developers/docs/clients/official/javascript) 的
+   `useWalletAccountTransactionSigner`）。支付确认后，它会返回交易签名。
+3. 将该签名以 `POST` 方式发送到 `/api/orders/<order-id>/confirm`，JSON 请求体
+   为 `{ "signature": "…" }`。
+
+仅当响应为 `200` 且包含
+`"paid": true` 时才显示确认页面。其他任何响应都视为未支付，并让客户
+重试。
+
+<Warning>
+  第 2 步中的二维码组件会在浏览器中自行生成引用，因此
+  对于其支付，`verifyPayment` 会返回 `reference not found`，
+  端点则返回 `402`。若要确认二维码支付，请将服务器上订单的 `reference` 提供给 `encodeURL` 和
+  `watchReference`，然后提交
+  `watchReference` 返回的签名。
+</Warning>
+
+## 5. 在本机运行
+
+现在 `checkout/` 中有五个文件：`config.ts`、`pay.ts`、
+`verify-payment.ts`、`orders.ts` 和 `server.ts`。此脚本同时扮演
+双方的角色：它在 3000 端口启动服务器，创建商店钱包及其 USDC
+账户，创建金额为 1 USDC 的订单 `order-1001`，以客户身份使用
+`payStore` 支付，并将签名两次提交到确认端点。将其保存为
+`checkout/run.ts`：
+
+<RunExample />
+
+该脚本使用密钥文件以客户身份支付：即 `CUSTOMER_KEYPAIR`
+中指定的文件，或 Solana CLI 的默认文件 `~/.config/solana/id.json`。如果
+您还没有密钥文件，请将下面的代码保存为 `solana-payments` 中的 `keygen.ts`。它会
+以相同格式写入一个新的密钥文件，并输出其地址：
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath = join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+密钥文件就是私钥，请不要将其纳入版本控制。
+
+客户需要 SOL 来支付手续费，并且在代码所使用的同一 USDC mint 上至少持有 1 USDC。
+请选择一个网络：
+
+<Tabs>
+<Tab title="Local (Surfpool)">
+
+1. 安装 [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+   并启动一个从 devnet 复制账户的本地网络，这样代码所使用的 devnet
+   USDC mint 就会存在于本地。启动时它会向
+   `~/.config/solana/id.json` 空投 SOL（请先创建密钥文件）：
+
+   ```bash Terminal
+   surfpool start --network devnet
+   ```
+
+2. 在另一个终端中，进入 `solana-payments`，使用 Surfpool 的
+   [`surfnet_setTokenAccount`](/developers/docs/tools/surfpool/rpc/cheatcodes)
+   作弊码为客户提供 10 个测试 USDC。将 `<customer address>` 替换为您的密钥文件的地址：
+
+   ```bash Terminal
+   curl http://127.0.0.1:8899 -s -X POST -H "Content-Type: application/json" -d '
+     {"jsonrpc": "2.0", "id": 1, "method": "surfnet_setTokenAccount",
+      "params": ["<customer address>", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+                 {"amount": 10000000, "state": "initialized"},
+                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"]}'
+   ```
+
+3. 让代码指向 Surfpool：
+
+   ```bash Terminal
+   export RPC_URL=http://127.0.0.1:8899
+   export RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+   ```
+
+</Tab>
+<Tab title="Devnet">
+
+不要设置 `RPC_URL` 和 `RPC_SUBSCRIPTIONS_URL`。将客户的
+地址粘贴到 [Solana Faucet](https://faucet.solana.com/) 以获取 devnet SOL，
+并粘贴到 [Circle 的水龙头](https://faucet.circle.com/)，同时选择 **Solana Devnet**，
+以获取 devnet USDC。
+
+</Tab>
+</Tabs>
+
+然后运行脚本：
+
+```bash Terminal
+npx tsx checkout/run.ts
+```
+
+预期输出与脚本下方所示一致，只是地址和
+签名为您自己的：支付返回 `200` 且包含 `"paid": true`，再次发送相同签名
+则返回 `402` 和 `already used`。每次运行都会创建新的商店
+钱包，因此只要客户有 USDC，您就可以反复运行。
+
+<Note>
+  3000 端口被占用？请为本次运行设置另一个端口，例如
+  `PORT=3001 npx tsx checkout/run.ts`。
+</Note>
+
+### 改为运行测试
+
+本页的代码及其测试位于文档仓库的
+`packages/docs-examples/paths/payments/checkout` 下。测试会启动自己的
+Surfpool 网络并为测试客户充值，因此您无需 Surfpool CLI、密钥、
+SOL 或 USDC。它还会检查 `verifyPayment` 是否会拒绝错误的金额、mint、
+收款方或引用：
+
+```bash Terminal
+git clone https://github.com/solana-foundation/solana-com.git
+cd solana-com
+corepack enable
+pnpm install
+pnpm --filter @workspace/docs-examples exec vitest run paths/payments/checkout
+```
+
+<Note>
+  完整示例位于
+  [`packages/docs-examples/paths/payments/checkout`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/payments/checkout)。
+</Note>

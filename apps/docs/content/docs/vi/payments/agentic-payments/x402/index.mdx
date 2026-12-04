@@ -1,0 +1,382 @@
+---
+title: x402 trên Solana
+sidebarTitle: "Cách x402 hoạt động"
+description:
+  Xây dựng client và resource server x402 V2 hiện hành cho các API HTTP yêu cầu thanh toán, được thanh toán bằng token SPL trên Solana.
+"og:title": Build x402 V2 Payments on Solana
+"twitter:title": Build x402 V2 Payments on Solana
+---
+
+[x402](https://www.x402.org/) là một giao thức thanh toán mở dành cho các tài nguyên
+internet. Resource server trả về `402 Payment Required` kèm các tùy chọn
+thanh toán được chấp nhận, và client tương thích sẽ ký một tùy chọn rồi thử lại
+yêu cầu.
+
+Hướng dẫn này sử dụng x402 V2. Các bản tích hợp V1 dùng các header như `X-PAYMENT` và
+tên mạng như `solana-devnet`. Không dùng các trường V1 đó trong một bản
+tích hợp mới.
+
+Hướng dẫn [Đặt paywall cho một endpoint](/developers/docs/payments/paywall-api) là
+trường hợp ngoại lệ có chủ ý: hướng dẫn này tự xây dựng luồng V1 (`X-PAYMENT`) bằng tay trên
+`@solana/kit`, để bạn thấy được mọi bước kiểm tra mà server thực hiện. [Bước go-live](/developers/docs/payments/paywall-api/go-live) của hướng dẫn đó sẽ chuyển server sang
+SDK V2 được mô tả ở đây.
+
+Để thử toàn bộ luồng trước, hãy làm theo
+[Cho phép agent thanh toán (x402)](/developers/docs/payments/pay-sh#let-an-agent-pay-x402)
+và thực hiện một khoản thanh toán với API sandbox cục bộ.
+
+## Các vai trò trong giao thức
+
+x402 tách biệt ứng dụng HTTP khỏi hạ tầng thanh toán:
+
+- **Client** yêu cầu một tài nguyên, chọn một yêu cầu thanh toán được hỗ trợ,
+  ký payload thanh toán, rồi thử lại.
+- **Resource server** mô tả tài nguyên và các hình thức thanh toán được chấp nhận. Server
+  chỉ đáp ứng yêu cầu sau khi xác minh thành công.
+- **Facilitator** có thể xác minh các payload thanh toán và gửi
+  giao dịch (tùy chọn). Resource server cũng có thể tự đảm nhiệm vai trò facilitator.
+
+## Luồng HTTP V2
+
+Lớp truyền tải HTTP mang các đối tượng giao thức được mã hóa base64 trong ba header:
+
+| Hướng        | Header              | Giá trị                                  |
+| ---------------- | ------------------- | -------------------------------------- |
+| Từ server đến client | `PAYMENT-REQUIRED`  | Một đối tượng `PaymentRequired`             |
+| Từ client đến server | `PAYMENT-SIGNATURE` | Một `PaymentPayload` đã ký              |
+| Từ server đến client | `PAYMENT-RESPONSE`  | Kết quả xác minh và thanh toán |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Solana
+    Client->>API: GET /weather
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Note over Client,API: Client picks a requirement and checks its spend limits
+    Client->>API: GET /weather with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator-->>API: Valid payment authorization
+    API->>Facilitator: POST /settle
+    Facilitator->>Solana: Submit transaction
+    Solana-->>Facilitator: Confirmed transaction
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the weather and PAYMENT-RESPONSE
+    %% focal: GET /weather with PAYMENT-SIGNATURE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="10ff8f40eee2">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-light.svg" alt="x402 V2 Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2.svg" alt="x402 V2 Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm-light.svg" alt="x402 V2 Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm.svg" alt="x402 V2 Flow" />
+</div>
+
+<p className="sol-caption">Luồng x402 V2</p>
+
+Các đối tượng giao thức là dữ liệu truyền tải. Không phân tích hoặc ghép các header đã mã hóa
+bằng cách nối chuỗi; hãy dùng thư viện client hoặc server của x402.
+
+## Mạng và tài sản Solana
+
+x402 V2 xác định các mạng bằng các định danh
+[CAIP-2](https://chainagnostic.org/CAIPs/caip-2):
+
+| Mạng | Định danh                                |
+| ------- | ----------------------------------------- |
+| Mainnet | `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` |
+| Devnet  | `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` |
+
+Các định danh CAIP-2 này là định danh giao thức, không phải toàn bộ giá trị được trả về
+bởi phương thức RPC `getGenesisHash` của Solana. RPC mainnet trả về
+`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`. Khi kiểm tra xem một RPC có
+kết nối với mainnet hay không, hãy so sánh phản hồi của nó với genesis hash đầy đủ đó, sau đó
+cấu hình x402 bằng định danh CAIP-2 của mainnet trong bảng trên.
+
+Các yêu cầu trên Solana xác định mint SPL hoặc Token-2022 trong `asset`, người nhận
+trong `payTo`, và số lượng theo đơn vị cơ sở của token. Nếu bạn chấp nhận một chuỗi giá
+như `"$0.01"`, thư viện server sẽ quy đổi nó sang stablecoin mặc định
+đã được cấu hình.
+
+Các scheme chính trên Solana gồm:
+
+- **`exact`**: Client ủy quyền đúng số tiền trong yêu cầu. Dùng scheme này
+  cho các tài nguyên có giá cố định và các lệnh gọi API theo từng yêu cầu.
+- **`upto`**: Client ủy quyền một mức tối đa và bên bán thanh toán theo mức sử dụng
+  thực tế, tối đa bằng giới hạn đó. Chỉ dùng khi client, server và facilitator
+  đều hỗ trợ bản triển khai `upto` của Solana.
+
+Việc hỗ trợ scheme mang tính vận hành, không chỉ về cú pháp. Trước khi công bố một
+cặp `(scheme, network)`, hãy xác nhận rằng resource server và facilitator của bạn có thể
+xác minh và thanh toán cặp đó trong môi trường production.
+
+## Xây dựng resource server bằng Express
+
+Tạo một dự án và cài đặt các gói x402 V2. `"type": "module"` cho phép các
+script trong trang này dùng `await` ở cấp cao nhất:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @x402/core @x402/express @x402/svm express
+npm install --save-dev @types/express tsx
+```
+
+Đặt địa chỉ người nhận Solana và URL facilitator x402, sau đó bảo vệ một route:
+
+```ts server.ts
+import express from "express";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { paymentMiddleware, x402ResourceServer } from "@x402/express";
+import { ExactSvmScheme } from "@x402/svm/exact/server";
+
+const network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+const payTo = process.env.SOLANA_PAY_TO;
+const facilitatorUrl = process.env.FACILITATOR_URL;
+
+if (!payTo || !facilitatorUrl) {
+  throw new Error("Set SOLANA_PAY_TO and FACILITATOR_URL");
+}
+
+const facilitator = new HTTPFacilitatorClient({ url: facilitatorUrl });
+const resourceServer = new x402ResourceServer(facilitator).register(
+  network,
+  new ExactSvmScheme()
+);
+
+const app = express();
+
+app.use(
+  paymentMiddleware(
+    {
+      "GET /weather": {
+        accepts: [
+          {
+            scheme: "exact",
+            price: "$0.001",
+            network,
+            payTo
+          }
+        ],
+        description: "Weather data",
+        mimeType: "application/json"
+      }
+    },
+    resourceServer
+  )
+);
+
+app.get("/weather", (_req, res) => {
+  res.json({ weather: "sunny", temperature: 21 });
+});
+
+app.listen(4021, () => {
+  console.log("x402 API listening on http://127.0.0.1:4021");
+});
+```
+
+Khởi động server với ví người nhận và một facilitator. Trên devnet, bạn
+có thể dùng facilitator công khai tại `https://x402.org/facilitator`. Facilitator này hỗ trợ
+scheme `exact` trên Solana devnet và trả phí mạng khi thanh toán
+một khoản thanh toán:
+
+```bash
+SOLANA_PAY_TO=<YOUR_WALLET_ADDRESS> FACILITATOR_URL=https://x402.org/facilitator npx tsx server.ts
+```
+
+Một yêu cầu thông thường lúc này sẽ nhận được yêu cầu thanh toán V2:
+
+```bash
+curl -i http://127.0.0.1:4021/weather
+```
+
+Facilitator phải liệt kê hỗ trợ `exact` cho mạng Solana đã cấu hình tại
+endpoint `/supported` của nó (`curl https://x402.org/facilitator/supported`) trước khi
+client có thể hoàn tất ví dụ này.
+
+Trước khi công bố route, hãy tạo associated token account của người nhận
+cho mint được chấp nhận. Hãy cấp phát tài khoản này theo kiểu idempotent trong quá trình thiết lập và quyết định tài khoản
+nào sẽ chi trả rent cho nó. Facilitator có thể tài trợ phí giao dịch thanh toán,
+nhưng điều đó không có nghĩa là nó sẽ tạo tài khoản người nhận hoặc chi trả
+rent cho tài khoản đó.
+
+Script này tạo tài khoản USDC trên devnet cho `SOLANA_PAY_TO` bằng
+lệnh create idempotent, nên chạy lại sẽ không thay đổi gì. Keypair của Solana
+CLI tại `~/.config/solana/id.json` trả rent; hãy nạp devnet
+SOL cho nó từ [faucet.solana.com](https://faucet.solana.com):
+
+```bash
+npm install @solana/kit@^8 @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+```
+
+```ts create-recipient-account.ts
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import {
+  address,
+  createClient,
+  createKeyPairSignerFromBytes
+} from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenIdempotentInstructionAsync,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const payTo = address(process.env.SOLANA_PAY_TO!);
+const usdcMint = address("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(readFileSync(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+// Succeeds whether or not the account already exists
+await client.sendTransaction([
+  await getCreateAssociatedTokenIdempotentInstructionAsync({
+    payer,
+    owner: payTo,
+    mint: usdcMint
+  })
+]);
+
+const [recipientAccount] = await findAssociatedTokenPda({
+  owner: payTo,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+console.log("Recipient USDC account:", recipientAccount);
+```
+
+## Xây dựng client hỗ trợ thanh toán
+
+Cài đặt client fetch và các dependency signer của Solana. `@x402/svm` yêu cầu
+`@solana/kit` 8 trở lên:
+
+```bash
+npm install @scure/base @solana/kit@^8 @x402/fetch @x402/svm
+```
+
+Client ký bằng một keypair devnet dùng một lần, được đọc dưới dạng khóa bí mật base58
+từ `SOLANA_PRIVATE_KEY`. Hãy tạo một keypair bằng Solana CLI và mã hóa
+nó (chạy lệnh này trong thư mục dự án, nơi đã cài đặt `@scure/base`):
+
+```bash
+solana-keygen new --no-bip39-passphrase --outfile client.json
+export SOLANA_PRIVATE_KEY=$(node --input-type=module -e '
+import { base58 } from "@scure/base";
+import { readFileSync } from "node:fs";
+console.log(base58.encode(new Uint8Array(JSON.parse(readFileSync("client.json", "utf8")))));
+')
+```
+
+Gửi USDC devnet đến địa chỉ của client (`solana-keygen pubkey client.json`)
+từ [faucet của Circle](https://faucet.circle.com), chọn Solana Devnet. Client
+không cần SOL: facilitator sẽ trả phí giao dịch.
+
+Client dưới đây chỉ chấp nhận các yêu cầu USDC devnet lên đến `0.01` USDC
+(`10,000` đơn vị cơ sở) trước khi đăng ký scheme Solana:
+
+```ts client.ts
+import { base58 } from "@scure/base";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+import { x402Client, wrapFetchWithPayment } from "@x402/fetch";
+import { ExactSvmScheme } from "@x402/svm/exact/client";
+
+const secret = process.env.SOLANA_PRIVATE_KEY;
+
+if (!secret) {
+  throw new Error("Set SOLANA_PRIVATE_KEY for this development example");
+}
+
+const signer = await createKeyPairSignerFromBytes(base58.decode(secret));
+const client = new x402Client();
+
+client.registerPolicy((_version, requirements) =>
+  requirements.filter(
+    ({ network, asset, amount }) =>
+      network === "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" &&
+      asset === "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU" &&
+      BigInt(amount) <= 10_000n
+  )
+);
+client.register("solana:*", new ExactSvmScheme(signer));
+
+const fetchWithPayment = wrapFetchWithPayment(fetch, client);
+const response = await fetchWithPayment("http://127.0.0.1:4021/weather");
+
+if (!response.ok) {
+  throw new Error(`Request failed with ${response.status}`);
+}
+
+console.log(await response.json());
+console.log(response.headers.get("PAYMENT-RESPONSE"));
+```
+
+Khi server đang chạy, hãy thanh toán cho một yêu cầu:
+
+```bash
+npx tsx client.ts
+```
+
+<Danger>
+  **Dùng signer có giới hạn trong production**
+
+  Khóa trong biến môi trường chỉ được chấp nhận cho tài khoản phát triển dùng một lần.
+  Các agent trong production nên nhận một giao diện ký có giới hạn cho từng khoản thanh toán và
+  giới hạn tích lũy, thay vì dữ liệu khóa riêng tư thô.
+</Danger>
+
+## Yêu cầu xác minh
+
+Đối với scheme `exact` của Solana, việc xác minh không chỉ gồm kiểm tra xem một
+giao dịch có chữ ký hợp lệ hay không. Bên xác minh phải thực thi bố cục
+instruction, số lượng, mint, associated token account của người nhận, quyền
+chuyển, giới hạn compute-budget và các hạn chế về fee-payer như mong đợi.
+
+Ngoài ra hãy xác minh rằng:
+
+- Payload khớp với yêu cầu đã chọn và tài nguyên được yêu cầu.
+- Mạng và tài sản nằm trong danh sách cho phép của dịch vụ của bạn.
+- Ủy quyền chưa hết hạn và chưa bị phát lại.
+- Giao dịch thanh toán đạt mức xác nhận cần thiết trước khi đáp ứng yêu cầu.
+- Việc thử lại không thể thanh toán hoặc đáp ứng cùng một giao dịch mua hai lần.
+
+Hãy dùng SDK tham chiếu hoặc một bản triển khai tuân thủ thay vì tự viết
+bộ xác minh giao dịch không đầy đủ.
+
+## Các bước tiếp theo
+
+<Columns cols={2}>
+  <Card title="Hướng dẫn: Đặt paywall cho một endpoint" href="/developers/docs/payments/paywall-api">
+    Xây dựng từng bước một endpoint có paywall trên mạng cục bộ, với mọi
+    bước kiểm tra thanh toán đều hiển thị rõ.
+  </Card>
+  <Card
+    title="Cho phép agent thanh toán (x402)"
+    href="/developers/docs/payments/pay-sh#let-an-agent-pay-x402"
+  >
+    Hoàn tất một khoản thanh toán x402 V2 với API sandbox cục bộ mà không chuyển
+    tiền thật.
+  </Card>
+  <Card title="Trở thành facilitator x402" href="/developers/docs/tools/x402-facilitator" arrow>
+    So sánh các phương án xác minh và thanh toán được quản lý, tự lưu trữ và chạy trong tiến trình.
+  </Card>
+  <Card title="Dùng x402 với Kora" href="/developers/docs/tools/kora/guides/x402" arrow>
+    Chạy một facilitator tham chiếu với chính sách giao dịch Solana và tài trợ phí
+    do Kora cung cấp.
+  </Card>
+</Columns>
+
+## Tài liệu tham chiếu giao thức
+
+- [Đặc tả giao thức x402](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [Lớp truyền tải HTTP của x402](https://github.com/x402-foundation/x402/blob/main/specs/transports-v2/http.md)
+- [Scheme exact của x402 cho Solana](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_svm.md)

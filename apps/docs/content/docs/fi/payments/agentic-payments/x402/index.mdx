@@ -1,0 +1,383 @@
+---
+title: x402 Solanassa
+sidebarTitle: "Miten x402 toimii"
+description:
+  Rakenna ajantasainen x402 V2 -asiakas ja resurssipalvelin maksumuurilla suojatuille HTTP-rajapinnoille, joiden maksut selvitetään SPL-tokeneilla Solanassa.
+"og:title": Build x402 V2 Payments on Solana
+"twitter:title": Build x402 V2 Payments on Solana
+---
+
+[x402](https://www.x402.org/) on avoin maksuprotokolla internetin
+resursseille. Resurssipalvelin palauttaa vastauksen `402 Payment Required` ja hyväksyttävät
+maksuvaihtoehdot, ja yhteensopiva asiakas allekirjoittaa yhden vaihtoehdon ja lähettää
+pyynnön uudelleen.
+
+Tämä opas käyttää x402 V2:ta. V1-integraatiot käyttivät otsakkeita, kuten `X-PAYMENT`, ja
+verkkojen nimiä, kuten `solana-devnet`. Älä käytä näitä V1-kenttiä uudessa
+integraatiossa.
+
+Opas [Lisää päätepisteelle maksumuuri](/developers/docs/payments/paywall-api) on
+tarkoituksella poikkeus: se rakentaa V1-kulun (`X-PAYMENT`) käsin
+`@solana/kit`-kirjastolla, jotta näet jokaisen tarkistuksen, jonka palvelin tekee. Sen
+[tuotantoon siirtymisen vaihe](/developers/docs/payments/paywall-api/go-live) siirtää kyseisen palvelimen tässä
+kuvattuun V2-SDK:hon.
+
+Jos haluat ensin kokeilla koko kulkua, seuraa opasta
+[Anna agentin maksaa (x402)](/developers/docs/payments/pay-sh#let-an-agent-pay-x402)
+ja tee yksi maksu paikallista sandbox-rajapintaa vasten.
+
+## Protokollan roolit
+
+x402 erottaa HTTP-sovelluksen selvitysinfrastruktuurista:
+
+- **Asiakas** pyytää resurssia, valitsee tuetun maksuvaatimuksen,
+  allekirjoittaa maksun payloadin ja lähettää pyynnön uudelleen.
+- **Resurssipalvelin** kuvaa resurssin ja sen hyväksymät maksut. Se
+  täyttää pyynnön vasta, kun varmennus onnistuu.
+- **Fasilitaattori** voi valinnaisesti varmentaa maksujen payloadit ja lähettää
+  transaktiot. Resurssipalvelin voi myös toimia itse fasilitaattorina.
+
+## HTTP V2 -kulku
+
+HTTP-siirtokerros välittää base64-koodattuja protokollaobjekteja kolmessa otsakkeessa:
+
+| Suunta        | Otsake              | Arvo                                  |
+| ---------------- | ------------------- | -------------------------------------- |
+| Palvelimelta asiakkaalle | `PAYMENT-REQUIRED`  | `PaymentRequired`-objekti             |
+| Asiakkaalta palvelimelle | `PAYMENT-SIGNATURE` | Allekirjoitettu `PaymentPayload`              |
+| Palvelimelta asiakkaalle | `PAYMENT-RESPONSE`  | Varmennuksen ja selvityksen tulos |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Solana
+    Client->>API: GET /weather
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Note over Client,API: Client picks a requirement and checks its spend limits
+    Client->>API: GET /weather with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator-->>API: Valid payment authorization
+    API->>Facilitator: POST /settle
+    Facilitator->>Solana: Submit transaction
+    Solana-->>Facilitator: Confirmed transaction
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the weather and PAYMENT-RESPONSE
+    %% focal: GET /weather with PAYMENT-SIGNATURE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="10ff8f40eee2">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-light.svg" alt="x402 V2 Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2.svg" alt="x402 V2 Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm-light.svg" alt="x402 V2 Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm.svg" alt="x402 V2 Flow" />
+</div>
+
+<p className="sol-caption">x402 V2 -kulku</p>
+
+Protokollaobjektit ovat siirtodataa. Älä jäsennä tai kokoa koodattuja
+otsakkeita merkkijonojen yhdistämisellä; käytä x402-asiakas- tai palvelinkirjastoa.
+
+## Solana-verkot ja omaisuuserät
+
+x402 V2 tunnistaa verkot
+[CAIP-2](https://chainagnostic.org/CAIPs/caip-2)-tunnisteilla:
+
+| Verkko | Tunniste                                |
+| ------- | ----------------------------------------- |
+| Mainnet | `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` |
+| Devnet  | `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` |
+
+Nämä CAIP-2-tunnisteet ovat protokollan tunnisteita, eivät Solanan
+`getGenesisHash`-RPC-metodin palauttama täysi arvo. Mainnet-RPC palauttaa arvon
+`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`. Kun tarkistat, että RPC on
+yhteydessä mainnetiin, vertaa sen vastausta tähän täyteen genesis-tiivisteeseen ja
+määritä sitten x402:lle mainnetin CAIP-2-tunniste yllä olevasta taulukosta.
+
+Solana-vaatimuksissa SPL- tai Token-2022-mint tunnistetaan kentässä `asset`,
+vastaanottaja kentässä `payTo` ja määrä tokenin perusyksiköissä. Jos hyväksyt hintana
+merkkijonon, kuten `"$0.01"`, palvelinkirjasto muuntaa sen määritettyyn
+oletusstablecoiniin.
+
+Solanan tärkeimmät skeemat ovat:
+
+- **`exact`**: Asiakas valtuuttaa vaatimuksessa mainitun tarkan määrän. Käytä sitä
+  kiinteähintaisiin resursseihin ja pyyntökohtaisiin API-kutsuihin.
+- **`upto`**: Asiakas valtuuttaa enimmäismäärän, ja myyjä selvittää todellisen
+  käytön tähän rajaan asti. Käytä sitä vain, jos asiakas, palvelin ja fasilitaattori
+  kaikki tukevat Solanan `upto`-toteutusta.
+
+Skeematuki on operatiivista, ei pelkästään syntaktista. Ennen kuin mainostat
+`(scheme, network)`-paria, varmista, että resurssipalvelimesi ja fasilitaattorisi voivat
+varmentaa ja selvittää kyseisen parin tuotannossa.
+
+## Rakenna Express-resurssipalvelin
+
+Luo projekti ja asenna x402 V2 -paketit. Asetus `"type": "module"` mahdollistaa sen, että tämän sivun
+skriptit voivat käyttää ylätason `await`-lauseketta:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @x402/core @x402/express @x402/svm express
+npm install --save-dev @types/express tsx
+```
+
+Määritä Solana-vastaanottaja ja x402-fasilitaattorin URL-osoite ja suojaa sitten yksi reitti:
+
+```ts server.ts
+import express from "express";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { paymentMiddleware, x402ResourceServer } from "@x402/express";
+import { ExactSvmScheme } from "@x402/svm/exact/server";
+
+const network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+const payTo = process.env.SOLANA_PAY_TO;
+const facilitatorUrl = process.env.FACILITATOR_URL;
+
+if (!payTo || !facilitatorUrl) {
+  throw new Error("Set SOLANA_PAY_TO and FACILITATOR_URL");
+}
+
+const facilitator = new HTTPFacilitatorClient({ url: facilitatorUrl });
+const resourceServer = new x402ResourceServer(facilitator).register(
+  network,
+  new ExactSvmScheme()
+);
+
+const app = express();
+
+app.use(
+  paymentMiddleware(
+    {
+      "GET /weather": {
+        accepts: [
+          {
+            scheme: "exact",
+            price: "$0.001",
+            network,
+            payTo
+          }
+        ],
+        description: "Weather data",
+        mimeType: "application/json"
+      }
+    },
+    resourceServer
+  )
+);
+
+app.get("/weather", (_req, res) => {
+  res.json({ weather: "sunny", temperature: 21 });
+});
+
+app.listen(4021, () => {
+  console.log("x402 API listening on http://127.0.0.1:4021");
+});
+```
+
+Käynnistä palvelin vastaanottajan lompakolla ja fasilitaattorilla. Devnetissä
+voit käyttää julkista fasilitaattoria osoitteessa `https://x402.org/facilitator`. Se tukee
+`exact`-skeemaa Solanan devnetissä ja maksaa verkkomaksun, kun se selvittää
+maksun:
+
+```bash
+SOLANA_PAY_TO=<YOUR_WALLET_ADDRESS> FACILITATOR_URL=https://x402.org/facilitator npx tsx server.ts
+```
+
+Tavallinen pyyntö saa nyt V2-maksuvaatimuksen:
+
+```bash
+curl -i http://127.0.0.1:4021/weather
+```
+
+Fasilitaattorin on ilmoitettava `exact`-tuki määritetylle Solana-verkolle
+`/supported`-päätepisteessään (`curl https://x402.org/facilitator/supported`), ennen kuin
+asiakas voi suorittaa tämän esimerkin loppuun.
+
+Ennen reitin mainostamista luo vastaanottajan associated token account
+hyväksytylle mintille. Luo se idempotentisti asennuksen aikana ja päätä, mikä
+tili rahoittaa sen rent-maksun. Fasilitaattori voi sponsoroida selvitystransaktioiden
+maksuja, mutta se ei tarkoita, että se luo vastaanottajan tilin tai rahoittaa sen
+rent-maksua.
+
+Tämä skripti luo devnet-USDC-tilin osoitteelle `SOLANA_PAY_TO`
+idempotentilla luontikäskyllä, joten sen ajaminen uudelleen ei muuta mitään. Tiedostossa
+`~/.config/solana/id.json` oleva Solana CLI:n keypair-avainpari maksaa rent-maksun; rahoita se devnet-verkon
+SOL-varoilla osoitteesta [faucet.solana.com](https://faucet.solana.com):
+
+```bash
+npm install @solana/kit@^8 @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+```
+
+```ts create-recipient-account.ts
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import {
+  address,
+  createClient,
+  createKeyPairSignerFromBytes
+} from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenIdempotentInstructionAsync,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const payTo = address(process.env.SOLANA_PAY_TO!);
+const usdcMint = address("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(readFileSync(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+// Succeeds whether or not the account already exists
+await client.sendTransaction([
+  await getCreateAssociatedTokenIdempotentInstructionAsync({
+    payer,
+    owner: payTo,
+    mint: usdcMint
+  })
+]);
+
+const [recipientAccount] = await findAssociatedTokenPda({
+  owner: payTo,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+console.log("Recipient USDC account:", recipientAccount);
+```
+
+## Rakenna maksutietoinen asiakas
+
+Asenna fetch-asiakas ja Solana-allekirjoittajan riippuvuudet. `@x402/svm` vaatii
+`@solana/kit`-version 8 tai uudemman:
+
+```bash
+npm install @scure/base @solana/kit@^8 @x402/fetch @x402/svm
+```
+
+Asiakas allekirjoittaa kertakäyttöisellä devnet-keypair-avainparilla, jonka se lukee base58-muotoisena
+salaisena avaimena muuttujasta `SOLANA_PRIVATE_KEY`. Luo sellainen Solana CLI:llä ja koodaa
+se (aja tämä projektikansiossa, johon `@scure/base` on asennettu):
+
+```bash
+solana-keygen new --no-bip39-passphrase --outfile client.json
+export SOLANA_PRIVATE_KEY=$(node --input-type=module -e '
+import { base58 } from "@scure/base";
+import { readFileSync } from "node:fs";
+console.log(base58.encode(new Uint8Array(JSON.parse(readFileSync("client.json", "utf8")))));
+')
+```
+
+Lähetä devnet-USDC:tä asiakkaan osoitteeseen (`solana-keygen pubkey client.json`)
+[Circlen faucetista](https://faucet.circle.com) valitsemalla Solana Devnet. Asiakas ei
+tarvitse SOL-tokeneita: fasilitaattori maksaa transaktiomaksun.
+
+Alla oleva asiakas hyväksyy vain devnet-USDC-vaatimukset aina `0.01` USDC:hen
+(`10,000` perusyksikköä) asti ennen Solana-skeeman rekisteröintiä:
+
+```ts client.ts
+import { base58 } from "@scure/base";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+import { x402Client, wrapFetchWithPayment } from "@x402/fetch";
+import { ExactSvmScheme } from "@x402/svm/exact/client";
+
+const secret = process.env.SOLANA_PRIVATE_KEY;
+
+if (!secret) {
+  throw new Error("Set SOLANA_PRIVATE_KEY for this development example");
+}
+
+const signer = await createKeyPairSignerFromBytes(base58.decode(secret));
+const client = new x402Client();
+
+client.registerPolicy((_version, requirements) =>
+  requirements.filter(
+    ({ network, asset, amount }) =>
+      network === "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" &&
+      asset === "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU" &&
+      BigInt(amount) <= 10_000n
+  )
+);
+client.register("solana:*", new ExactSvmScheme(signer));
+
+const fetchWithPayment = wrapFetchWithPayment(fetch, client);
+const response = await fetchWithPayment("http://127.0.0.1:4021/weather");
+
+if (!response.ok) {
+  throw new Error(`Request failed with ${response.status}`);
+}
+
+console.log(await response.json());
+console.log(response.headers.get("PAYMENT-RESPONSE"));
+```
+
+Kun palvelin on käynnissä, maksa yhdestä pyynnöstä:
+
+```bash
+npx tsx client.ts
+```
+
+<Danger>
+  **Käytä tuotannossa rajoitettua allekirjoittajaa**
+
+  Ympäristömuuttujassa oleva avain kelpaa vain kertakäyttöiselle kehitystilille.
+  Tuotantoagenttien tulee saada allekirjoitusrajapinta, jossa on maksukohtaiset ja
+  kumulatiiviset rajat, ei raakaa yksityisavainmateriaalia.
+</Danger>
+
+## Varmennusvaatimukset
+
+Solanan `exact`-skeemassa varmennus tarkoittaa muutakin kuin sen tarkistamista, että
+transaktiolla on kelvollinen allekirjoitus. Varmentajan on valvottava odotettua
+käskyrakennetta, määrää, mintiä, vastaanottajan associated token accountia, siirtovaltuutta,
+compute budget -rajoja ja fee payer -rajoituksia.
+
+Varmista myös, että:
+
+- Payload vastaa valittua vaatimusta ja pyydettyä resurssia.
+- Palvelusi on sallittanut verkon ja omaisuuserän.
+- Valtuutus ei ole vanhentunut eikä sitä ole toistettu.
+- Selvitys saavuttaa ennen täyttämistä vaaditun vahvistustason.
+- Uudelleenyritys ei voi selvittää tai täyttää samaa ostosta kahdesti.
+
+Käytä viite-SDK:ta tai vaatimukset täyttävää toteutusta sen sijaan, että kirjoittaisit
+osittaisen transaktiovarmentajan.
+
+## Seuraavat askeleet
+
+<Columns cols={2}>
+  <Card title="Opas: Lisää päätepisteelle maksumuuri" href="/developers/docs/payments/paywall-api">
+    Rakenna maksumuurilla suojattu päätepiste vaihe vaiheelta paikallisessa verkossa niin, että
+    jokainen maksutarkistus on näkyvissä.
+  </Card>
+  <Card
+    title="Anna agentin maksaa (x402)"
+    href="/developers/docs/payments/pay-sh#let-an-agent-pay-x402"
+  >
+    Suorita yksi x402 V2 -maksu paikallista sandbox-rajapintaa vasten siirtämättä oikeita
+    varoja.
+  </Card>
+  <Card title="Ryhdy x402-fasilitaattoriksi" href="/developers/docs/tools/x402-facilitator" arrow>
+    Vertaile hallinnoitua, itse ylläpidettyä ja prosessinsisäistä varmennusta ja selvitystä.
+  </Card>
+  <Card title="Käytä x402:ta Koran kanssa" href="/developers/docs/tools/kora/guides/x402" arrow>
+    Aja viitefasilitaattoria, jossa Solana-transaktiopolitiikan ja maksujen
+    sponsoroinnin tarjoaa Kora.
+  </Card>
+</Columns>
+
+## Protokollaviitteet
+
+- [x402-protokollan määrittely](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [x402 HTTP -siirtokerros](https://github.com/x402-foundation/x402/blob/main/specs/transports-v2/http.md)
+- [x402 exact -skeema Solanalle](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_svm.md)

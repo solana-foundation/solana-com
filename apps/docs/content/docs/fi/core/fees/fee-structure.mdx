@@ -1,0 +1,397 @@
+---
+title: Maksurakenne
+sidebarTitle: "Maksurakenne"
+description:
+  "Miten Solanan transaktiomaksut lasketaan: allekirjoituskohtainen perusmaksu, prioriteettimaksun kaava, maksujen jakautuminen sekä maksujen asettaminen laskentabudjetin käskyillä."
+type: reference
+prerequisites:
+  - /developers/docs/core/fees
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/precompiles
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: Fee calculation algorithm, Base fee, Fee distribution, Prioritization fee, Prioritization fee formula, Compute unit price, Transaction scheduling priority, Example */}
+
+<Info>
+  **Yhteenveto**
+
+  Kokonaismaksu = perusmaksu (5 000 lamports/allekirjoitus, 50 % poltetaan) + prioriteettimaksu
+  (CU_price * CU_limit / 1M lamports, 100 % validatorille). Maksu veloitetaan riippumatta siitä,
+  onnistuuko vai epäonnistuuko transaktio.
+</Info>
+
+## Maksun laskenta-algoritmi
+
+Transaktion kokonaismaksun laskee
+[`calculate_fee_details`](https://github.com/anza-xyz/agave/blob/v3.1.8/fee/src/lib.rs#L53-L72):
+
+```text title="Total fee formula"
+total_fee = base_fee + prioritization_fee
+```
+
+Syötteitä ovat transaktioviesti, nykyinen `lamports_per_signature`
+(tällä hetkellä 5 000) sekä laskentabudjetin käskyistä johdettu prioriteettimaksu.
+Kokonaismaksu veloitetaan maksun maksajalta ennen suorituksen alkua. Jos transaktio
+epäonnistuu, maksu veloitetaan silti.
+
+## Perusmaksu
+
+Perusmaksu kattaa Ed25519-allekirjoitusten tarkistuksen kustannukset sekä
+mahdolliset precompile-allekirjoitusten tarkistukset. Maksu veloitetaan jokaisesta
+transaktion allekirjoituksesta, myös Ed25519-, Secp256k1- ja
+Secp256r1-precompile-ohjelmien tarkistamista allekirjoituksista.
+
+Funktio
+[`calculate_signature_fee`](https://github.com/anza-xyz/agave/blob/v3.1.8/fee/src/lib.rs#L75-L92)
+laskee seuraavasti:
+
+```text title="Base fee formula"
+signature_count = num_transaction_signatures
+                + num_ed25519_signatures
+                + num_secp256k1_signatures
+                + num_secp256r1_signatures   (if feature enabled)
+
+base_fee = signature_count * lamports_per_signature
+```
+
+- `num_transaction_signatures`: transaktion Ed25519-allekirjoitusten määrä
+  (tyypillisesti yksi allekirjoittajaa kohden).
+- `num_ed25519_signatures`, `num_secp256k1_signatures`,
+  `num_secp256r1_signatures`: vastaavien precompile-ohjelmien tarkistamat
+  allekirjoitukset.
+- `lamports_per_signature`: tällä hetkellä
+  [5 000 lamports](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/fee-structure/src/lib.rs#L210).
+
+### Maksujen jakautuminen
+
+Perusmaksu ja prioriteettimaksu jaetaan eri tavoin. Ajonaikaisen ympäristön (runtime)
+funktio
+[`calculate_reward_and_burn_fee_details`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/fee_distribution.rs#L85-L98)
+laskee seuraavasti:
+
+```text title="Fee distribution"
+burn_amount     = transaction_fee * 50 / 100
+validator_share = (transaction_fee - burn_amount) + priority_fee
+```
+
+- **Perusmaksu (transaction_fee)**: 50 % [poltetaan](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/fee_distribution.rs#L93)
+  (poistetaan kiertävästä tarjonnasta) ja 50 % menee lohkon tuottavalle
+  validatorille. Polttoprosentti on
+  [`DEFAULT_BURN_PERCENT = 50`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/fee-calculator/src/lib.rs#L70).
+- **Prioriteettimaksu**: 100 % menee validatorille (mitään ei poLteta),
+  [SIMD-0096](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0096-reward-collected-priority-fee-in-entirety.md):n mukaisesti.
+
+Validatorin kokonaispalkkio transaktiosta on:
+
+```text
+validator_reward = (base_fee / 2) + prioritization_fee
+```
+
+## Prioriteettimaksu
+
+Prioriteettimaksu on vapaaehtoinen maksu, joka nostaa transaktion
+ajoitusprioriteettia. Laskentayksikkö (CU) on laskennan yksikkö, jota ajonaikainen
+ympäristö mittaa transaktion suorituksen aikana. Jokainen operaatio (aritmetiikka,
+muistin käyttö, syscall) maksaa kiinteän määrän CU:ita. Voit asettaa
+prioriteettimaksun lisäämällä transaktioon laskentabudjetin käskyjä. (Lisätietoja
+opaskirjasta [Prioriteettimaksujen käyttö](/developers/docs/core/fees).)
+
+### Prioriteettimaksun kaava
+
+Funktio
+[`get_prioritization_fee`](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget/src/compute_budget_limits.rs#L61-L69)
+laskee seuraavasti:
+
+```text title="Prioritization fee formula"
+micro_lamport_fee = compute_unit_price * compute_unit_limit
+prioritization_fee = ceil(micro_lamport_fee / 1,000,000)
+```
+
+| Muuttuja             | Kuvaus                                                                                                                                                                       | Oletus                         |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `compute_unit_price` | Micro-lamports per CU, asetetaan käskyllä `SetComputeUnitPrice`                                                                                                                              | 0 micro-lamports                |
+| `compute_unit_limit` | Suurin määrä CU:ita, jonka transaktio saa kuluttaa, asetetaan käskyllä `SetComputeUnitLimit`                                                                                                            | Käskykohtaisten oletusarvojen summa |
+| `1,000,000`          | Muuntokerroin micro-lamportsista lamportseiksi ([`MICRO_LAMPORTS_PER_LAMPORT`](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget/src/compute_budget_limits.rs#L17)) | --                              |
+
+<Info>
+  **v1-transaktiot asettavat maksun suoraan**
+
+  Tämä hinta kertaa raja -kaava koskee legacy- ja v0-transaktioita. [v1-formaatissa](/developers/docs/core/transactions/versioned-transactions#v1-format)
+  prioriteettimaksu on absoluuttinen kokonaissumma lamportseina, joka asetetaan suoraan
+  viestin konfiguraatiossa – ei CU-kohtaista hintaa, ei kertolaskua eikä pyöristystä.
+</Info>
+
+### Laskentayksikkörajoitus
+
+Laskentayksikkörajoitus on suurin määrä CU:ita, jonka transaktio saa kuluttaa.
+Jos mukana ei ole
+[`SetComputeUnitLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L32)
+-käskyä, oletus lasketaan käskyjen määrästä ja tyypistä (200 000 CU:ta
+muuta kuin sisäänrakennettua käskyä kohden, 3 000 sisäänrakennettua kohden).
+Katso oletusarvon laskennasta lisää kohdasta [Laskentabudjetti](/developers/docs/core/fees/compute-budget).
+
+<Warning>
+  Prioriteettimaksu perustuu pyydettyyn CU-rajaan, ei todelliseen CU-käyttöön.
+  Jos asetat tarvetta korkeamman rajan, maksat käyttämättömistä laskentayksiköistä.
+</Warning>
+
+### Laskentayksikön hinta
+
+Laskentayksikön hinta on vapaaehtoinen micro-lamports-määrä, joka maksetaan
+jokaisesta pyydetystä CU:sta. CU-hinta määrittää suoraan prioriteettimaksun.
+Aseta CU-hinta lisäämällä transaktioon
+[`SetComputeUnitPrice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L35)
+-käsky.
+
+<Note>
+  CU-hinnan oletus on 0, eli myös oletusarvoinen prioriteettimaksu on 0.
+</Note>
+
+Reaaliaikaisia CU-hinta-arvioita tarjoavat alla olevat prioriteettimaksu-API:iden palveluntarjoajat.
+
+| Palveluntarjoaja                                | Prioriteettimaksu-API                                                                  |
+| --------------------------------------- | --------------------------------------------------------------------------------- |
+| [Carbium](https://carbium.sh/)          | [Dokumentaatio](https://carbium.sh/docs/rpc/getpriorityfeeestimate)               |
+| [Helius](https://www.helius.dev/)       | [Dokumentaatio](https://docs.helius.dev/solana-apis/priority-fee-api)             |
+| [QuickNode](https://www.quicknode.com/) | [Dokumentaatio](https://marketplace.quicknode.com/add-on/solana-priority-fee)     |
+| [Triton](https://triton.one/)           | [Dokumentaatio](https://docs.triton.one/chains/solana/improved-priority-fees-api) |
+
+### Transaktioiden ajoitusprioriteetti
+
+Ajoitin asettaa transaktiot järjestykseen funktiolla
+[`calculate_priority_and_cost`](https://github.com/anza-xyz/agave/blob/v3.1.8/core/src/banking_stage/transaction_scheduler/receive_and_buffer.rs#L526-L546):
+
+```text title="Transaction priority formula"
+Priority = reward * 1,000,000 / (cost + 1)
+```
+
+- **reward**: validatorin maksutulo = prioriteettimaksu + perusmaksun
+  polttamaton osuus. Laskee
+  [`calculate_reward_for_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/fee_distribution.rs#L64-L83).
+- **cost**: ajoittimen
+  [arvioitu CU-kustannus](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L37-L57)
+  (allekirjoitusten kustannukset + kirjoituslukkojen kustannukset + instruction data -kustannukset + ohjelman
+  suorituksen kustannukset + ladattujen tilien datakoon kustannus). Katso lisätietoja kohdasta
+  [Laskentabudjetti](/developers/docs/core/fees/compute-budget#scheduler-cost-model).
+- **1,000,000**: kerroin tarkkuuden säilyttämiseksi, koska cost ylittää usein
+  rewardin raakoina lamportseina.
+- **+1**: estää nollalla jaon.
+
+Prioriteetti määrää, missä järjestyksessä transaktiot otetaan ajoittimen
+puskurista suoritettaviksi.
+
+## Esimerkki: CU-rajan ja CU-hinnan asettaminen
+
+Alla olevat esimerkit näyttävät, miten CU-raja ja CU-hinta asetetaan transaktiolle
+Solana-SDK:illa.
+
+| SDK                                    | Lähdekoodiviite                                                                                                                   |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `@solana/web3.js` v3 (Typescript)      | [`ComputeBudgetProgram`](https://github.com/solana-foundation/solana-web3.js/blob/main/packages/web3.js/src/programs/compute-budget.ts) |
+| `@solana/web3.js` (legacy, Typescript) | [`ComputeBudgetProgram`](https://github.com/solana-foundation/solana-web3.js/blob/v1.98.0/src/programs/compute-budget.ts#L218)          |
+| `solana-sdk` (Rust)                    | [`ComputeBudgetInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L24)        |
+
+<CodeGroup>
+
+```ts title="Web3.js v3"
+const limitInstruction = ComputeBudgetProgram.setComputeUnitLimit({
+  units: 300_000
+});
+
+const priceInstruction = ComputeBudgetProgram.setComputeUnitPrice({
+  microLamports: 1
+});
+```
+
+```rust Rust
+let limit_instruction = ComputeBudgetInstruction::set_compute_unit_limit(300_000);
+
+let price_instruction = ComputeBudgetInstruction::set_compute_unit_price(1);
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+const limitInstruction = ComputeBudgetProgram.setComputeUnitLimit({
+  units: 300_000
+});
+
+const priceInstruction = ComputeBudgetProgram.setComputeUnitPrice({
+  microLamports: 1
+});
+```
+
+</CodeGroup>
+
+<Note>
+  Tämän sivun Rust-välilehdet käyttävät Solanan 2.x-crateja. Asenna
+  riippuvuudet seuraavasti (testattu Rustin versioilla 1.89 ja 1.98):
+
+  ```bash
+  cargo add anyhow solana-client@2 solana-commitment-config@2 solana-sdk@2
+  cargo add solana-system-interface@1 solana-compute-budget-interface@2
+  cargo add tokio --features full
+  ```
+</Note>
+
+<CodeGroup>
+
+```ts title="Web3.js v3"
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  Keypair,
+  Connection,
+  ComputeBudgetProgram,
+  sendAndConfirmTransaction
+} from "@solana/web3.js";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+
+const sender = await Keypair.generate();
+const recipient = await Keypair.generate();
+
+const airdropSignature = await connection.requestAirdrop(
+  sender.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction(airdropSignature, "confirmed");
+
+// Create compute budget instructions
+const limitInstruction = ComputeBudgetProgram.setComputeUnitLimit({
+  units: 300_000
+});
+const priceInstruction = ComputeBudgetProgram.setComputeUnitPrice({
+  microLamports: 1
+});
+
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: 0.01 * LAMPORTS_PER_SOL
+});
+
+// Add the compute budget and transfer instructions to a new transaction
+const transaction = new Transaction()
+  .add(limitInstruction)
+  .add(priceInstruction)
+  .add(transferInstruction);
+
+const signature = await sendAndConfirmTransaction(connection, transaction, [
+  sender
+]);
+
+console.log("Transaction Signature:", signature);
+```
+
+```rust Rust
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_commitment_config::CommitmentConfig;
+use solana_compute_budget_interface::ComputeBudgetInstruction;
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL,
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::instruction::transfer;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let client = RpcClient::new_with_commitment(
+        String::from("http://localhost:8899"),
+        CommitmentConfig::confirmed(),
+    );
+
+    let sender = Keypair::new();
+    let recipient = Keypair::new();
+
+    let airdrop_signature = client
+        .request_airdrop(&sender.pubkey(), LAMPORTS_PER_SOL)
+        .await?;
+
+    loop {
+        let confirmed = client.confirm_transaction(&airdrop_signature).await?;
+        if confirmed {
+            break;
+        }
+    }
+
+    // Create compute budget instructions
+    let limit_instruction = ComputeBudgetInstruction::set_compute_unit_limit(300_000);
+    let price_instruction = ComputeBudgetInstruction::set_compute_unit_price(1);
+
+    let transfer_amount = LAMPORTS_PER_SOL / 100;
+    let transfer_instruction = transfer(&sender.pubkey(), &recipient.pubkey(), transfer_amount);
+
+    let recent_blockhash = client.get_latest_blockhash().await?;
+
+    let mut transaction = Transaction::new_with_payer(
+        &[limit_instruction, price_instruction, transfer_instruction],
+        Some(&sender.pubkey()),
+    );
+    transaction.sign(&[&sender], recent_blockhash);
+
+    let signature = client.send_and_confirm_transaction(&transaction).await?;
+    println!("Transaction Signature: {}", signature);
+
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  Keypair,
+  Connection,
+  ComputeBudgetProgram,
+  sendAndConfirmTransaction
+} from "@solana/web3.js";
+
+const connection = new Connection("http://localhost:8899", "confirmed");
+
+const sender = Keypair.generate();
+const recipient = new Keypair();
+
+const airdropSignature = await connection.requestAirdrop(
+  sender.publicKey,
+  LAMPORTS_PER_SOL
+);
+await connection.confirmTransaction(airdropSignature, "confirmed");
+
+// Create compute budget instructions
+const limitInstruction = ComputeBudgetProgram.setComputeUnitLimit({
+  units: 300_000
+});
+const priceInstruction = ComputeBudgetProgram.setComputeUnitPrice({
+  microLamports: 1
+});
+
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: 0.01 * LAMPORTS_PER_SOL
+});
+
+// Add the compute budget and transfer instructions to a new transaction
+const transaction = new Transaction()
+  .add(limitInstruction)
+  .add(priceInstruction)
+  .add(transferInstruction);
+
+const signature = await sendAndConfirmTransaction(connection, transaction, [
+  sender
+]);
+
+console.log("Transaction Signature:", signature);
+```
+
+</CodeGroup>

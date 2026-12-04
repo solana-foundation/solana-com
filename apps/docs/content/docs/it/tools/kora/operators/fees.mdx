@@ -1,0 +1,161 @@
+---
+title: Riferimento sulle commissioni
+description: Riferimento completo per il calcolo delle commissioni di Kora.
+---
+
+_Ultimo aggiornamento: 2025-10-31_
+
+Kora stima le commissioni di transazione quando vengono eseguiti i metodi RPC `estimate_transaction_fee` e
+`sign_transaction`. Per stimare le commissioni, Kora calcola il costo totale
+per l'esecuzione delle transazioni su Solana, includendo le commissioni di rete, i costi di creazione degli
+account e le eventuali commissioni di elaborazione dei pagamenti. Questa guida descrive nel dettaglio ogni
+componente del calcolo delle commissioni.
+
+## Formula di calcolo delle commissioni
+
+La commissione è determinata dal modello di prezzo configurato in `kora.toml`:
+
+- `PriceModel::Free` - Sponsorizza tutte le commissioni di transazione (commissione totale = 0)
+- `PriceModel::Fixed` - Addebita un importo fisso in un token specifico (indipendentemente
+  dalle commissioni di rete)
+- `PriceModel::Margin` - Aggiunge un margine percentuale alle commissioni totali.
+
+Il punto di ingresso principale per la stima della commissione totale usato in `PriceModel::Margin` è
+`FeeConfigUtil::estimate_kora_fee()` in
+[`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs).
+Utilizza la seguente formula generalizzata:
+
+```
+Total Fee = Base Fee
+          + Account Creation Fee
+          + Kora Signature Fee
+          + Fee Payer Outflow
+          + Payment Instruction Fee
+          + Transfer Fee Amount
+          + Margin Adjustment
+```
+
+## Componenti della commissione
+
+| Componente                   | Descrizione                                                                               | Metodo di calcolo                                                                                                                         | Quando si applica                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **Commissione base**                | Commissione di transazione Solana di base che copre la verifica delle firme e l'elaborazione della transazione    | `RpcClient.get_fee_for_message()` - Utilizza il calcolo delle commissioni di Solana basato su compute unit e priority fee                                 | Sempre                                                   |
+| **Commissione di creazione account**    | Saldo minimo per l'esenzione dalla rent per la creazione di nuovi Associated Token Accounts (ATAs)             | `Rent::default().minimum_balance(account_size)` - Calcola la rent in base alla dimensione dei dati dell'account (165-355 byte a seconda delle token extensions) | Quando la transazione crea nuovi ATA                        |
+| **Commissione di firma Kora**      | Commissione aggiuntiva quando Kora firma come fee payer non partecipante                             | Fissa: 5.000 lamports (`LAMPORTS_PER_SIGNATURE`)                                                                                           | Quando il fee payer non è già un firmatario della transazione       |
+| **Outflow del fee payer**       | Totale di SOL che il fee payer invia nella transazione (trasferimenti, creazioni di account, ecc.) | Somma di: trasferimenti System dal fee payer, CreateAccount finanziati dal fee payer, prelievi Nonce dal fee payer                               | Quando il fee payer esegue operazioni del System Program        |
+| **Commissione dell'istruzione di pagamento** | Costo stimato delle priority fee per aggiungere un'istruzione di pagamento nelle transazioni gasless     | Stima fissa: 50 lamports (`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                                                 | Quando il pagamento è richiesto ma non incluso nella transazione |
+| **Commissione di trasferimento**            | Commissioni di trasferimento Token2022 configurate sul mint (ad es. 1% dell'importo trasferito)              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` - In base alla configurazione della commissione di trasferimento del mint                                         | Solo per i trasferimenti Token2022 verso l'indirizzo di pagamento di Kora     |
+| **Adeguamento del margine**       | Ricarico/adeguamento del modello di prezzo di Kora                                                    | Margine configurato in `validation.price` - Può aggiungere un ricarico come % della commissione totale                                                           | Quando `[validation.price]` è presente in kora.toml       |
+
+## Modelli di prezzo e outflow del fee payer
+
+Kora supporta tre modelli di prezzo che determinano come vengono addebitate
+le transazioni agli utenti:
+
+### Prezzo con margine (predefinito)
+
+- **Formula:** `Total Fee = (Base + Outflow + Other Components) × (1 + margin)`
+- **Include l'outflow del fee payer:** Sì
+- **Ideale per:** Implementazioni in produzione in cui le commissioni devono riflettere i costi effettivi
+  con un margine operativo aggiuntivo
+
+### Prezzo fisso
+
+- **Formula:** `Total Fee = Fixed Amount (in specified token)`
+- **Include l'outflow del fee payer:** No
+- **Ideale per:** UX semplificata con prezzi prevedibili in ambienti
+  controllati
+
+### Prezzo gratuito
+
+- **Formula:** `Total Fee = 0`
+- **Include l'outflow del fee payer:** No (l'operatore assorbe tutti i costi)
+- **Ideale per:** Campagne promozionali, test o applicazioni completamente sponsorizzate
+
+---
+
+## ⚠️ Avviso di sicurezza: modelli di prezzo fisso/gratuito
+
+**CRITICO:** I modelli di prezzo fisso/gratuito **NON** includono l'outflow del fee payer
+nell'importo addebitato. Ciò crea un significativo rischio di sicurezza se non viene configurato
+correttamente. Se la policy del fee payer consente trasferimenti o altre operazioni
+di outflow, gli attaccanti possono sfruttarla per svuotare l'account del fee payer.
+
+### Controlli di sicurezza richiesti
+
+Quando si usa il prezzo fisso/gratuito, **DEVI** configurare policy restrittive per il fee payer
+per bloccare TUTTE le operazioni monetarie e di modifica delle autorizzazioni. Kora 2.0.5
+richiede ogni chiave in ciascuna sottosezione che includi (una sottosezione parziale non
+viene caricata e genera un errore come `missing field allow_initialize`), quindi questo blocco
+le imposta tutte su `false`:
+
+```toml
+[validation.fee_payer_policy.system]
+allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
+allow_create_account = false        # Block account creation with lamports
+allow_allocate = false              # Block space allocation
+
+[validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
+allow_withdraw = false              # Block nonce account withdrawals
+
+[validation.fee_payer_policy.spl_token]
+allow_transfer = false              # Block SPL transfers
+allow_burn = false                  # Block SPL token burning
+allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
+allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+```
+
+### Protezioni aggiuntive
+
+1. **Abilita l'autenticazione:** Richiedi sempre l'autenticazione con chiave API o HMAC con
+   il prezzo fisso/gratuito
+2. **Imposta limiti bassi:** Usa valori prudenti per `max_allowed_lamports`
+3. **Monitora l'utilizzo:** Tieni traccia di schemi insoliti di transazioni con outflow elevato
+4. **Valuta il prezzo con margine:** Il prezzo con margine include automaticamente i costi di
+   outflow nelle commissioni
+
+### Avvisi di validazione
+
+Il validatore di configurazione di Kora ti avviserà in caso di configurazioni pericolose:
+
+```bash
+kora --config kora.toml config validate
+```
+
+Avvisi previsti per le configurazioni vulnerabili:
+
+```
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
+    This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
+```

@@ -1,0 +1,1046 @@
+---
+title: "CosmWasm 컨트랙트 포팅하기"
+sidebarTitle: "CosmWasm 컨트랙트"
+description: "CosmWasm 스마트 컨트랙트를 Anchor 기반 Solana 프로그램으로 다시 작성하기 위한 개발자 레퍼런스입니다. 사고방식 전환, 스토리지 매핑, CPI, 테스트, 업그레이드, 보안을 다룹니다."
+type: guide
+---
+
+CosmWasm의 스마트 컨트랙트 로직을 Solana 프로그램으로 포팅할 때 이 가이드를 활용하세요. 이 가이드는 실제 재작성 작업을 기준으로 구성되어 있습니다. 사고방식의 전환, 프로그램이 읽고 쓰는 상태 객체인 [Solana 계정](/developers/docs/core/accounts), 프로그램 간 호출을 위한 [CPI 패턴](/developers/docs/core/cpi), 테스트, [프로그램 업그레이드](/developers/docs/core/programs/program-deployment), 그리고 Solana 고유의 보안 규칙을 다룹니다.
+
+## 설계 개요 [#philosophy-scaling]
+
+이 가이드는 이미 CosmWasm을 알고 있으며, 깔끔하게 옮겨지지 않는 패턴을 억지로 유지하는 대신 합리적인 Solana 아키텍처 결정을 내리고 싶은 Rust 스마트 컨트랙트 개발자를 위한 것입니다.
+
+Solana의 네 가지 개념이 재작성 전체를 좌우합니다. [프로그램](/developers/docs/core/programs)은 온체인에서 실행되는 코드이고, [계정](/developers/docs/core/accounts)은 런타임이 저장하고 로드하는 상태 객체이며, [인스트럭션](/developers/docs/core/instructions)은 하나의 프로그램 핸들러를 실행하라는 요청이고, [트랜잭션](/developers/docs/core/transactions)은 원자적으로 성공하거나 실패하는, 서명된 인스트럭션 묶음입니다.
+
+코드를 다루기 전에 두 체인의 핵심 설계 방향을 먼저 이해하세요.
+
+| 항목 | CosmWasm | Solana / Anchor |
+| --- | --- | --- |
+| 확장 전략 | IBC로 연결된 수평적 앱체인 생태계 | 병렬 실행을 지원하는 단일 고처리량 체인 |
+| 일반적인 블록 주기 | 수 초 | 1초 미만의 slot (Solana에서 리더가 스케줄링하는 시간 구간) |
+| 실행 VM | WASM 바이트코드 | sBPF 바이트코드, Solana의 실행 가능한 프로그램 형식 |
+| 비결정성 | 허용되지 않음 | 허용되지 않음 |
+| 컨트랙트 인스턴스 | 업로드된 코드 하나당 다수의 인스턴스 | 배포된 프로그램은 하나, 상태 계정은 다수 |
+| 확장에 따른 결과 | 체인 단위의 애플리케이션 격리 | 명시적 계정 잠금을 통한 병렬 실행 |
+
+가장 중요한 실질적 결과는 Solana의 병렬 런타임입니다. 트랜잭션은 접근할 모든 계정을 사전에 선언합니다. 그러면 런타임은 해당 계정만 잠그고, 같은 계정에 쓰지 않는 트랜잭션을 동시에 실행할 수 있습니다. 이 요구 사항이 나머지 프로그래밍 모델을 결정합니다.
+
+## 근본적인 전환: 계정 모델 [#account-model]
+
+이는 가장 체화하기 어려운 개념이며, 다른 거의 모든 차이를 설명해 줍니다.
+
+### CosmWasm의 사고 모델
+
+```bash Terminal
+Code Upload (code_id: 42)
+      |
+      |-- instantiate() -> Contract Address A  [owns its own key-value store]
+      |-- instantiate() -> Contract Address B  [owns its own key-value store]
+      '-- instantiate() -> Contract Address C  [owns its own key-value store]
+```
+
+각 컨트랙트 인스턴스는 자체적으로 완결되어 있습니다. 로직과 상태가 같은 주소에 함께 존재하며, `deps.storage`는 컨트랙트의 전용 네임스페이스입니다.
+
+### Solana의 사고 모델
+
+```bash Terminal
+Deployed Program (address: Program111...)
+      |
+      |-- Pool Account A   (PDA)
+      |-- Pool Account B   (PDA)
+      '-- User Account C   (PDA)
+```
+
+[Solana 프로그램](/developers/docs/core/programs)은 상태를 갖지 않는 로직입니다. 상태는 프로그램이 소유한 별도의 [계정](/developers/docs/core/accounts)에 저장됩니다. 소유권이 중요한 이유는 소유자 프로그램만 계정의 데이터를 수정할 수 있고, 클라이언트나 호출하는 프로그램이 필요한 모든 계정을 각 인스트럭션에 명시적으로 전달해야 하기 때문입니다.
+
+### 실무에서 이것이 중요한 이유
+
+- CosmWasm 팩토리는 배포한 자식 컨트랙트의 주소를 저장하는 경우가 많습니다. Solana 프로그램은 대개 주소를 저장하는 대신 결정론적으로 파생합니다.
+- CosmWasm 컨트랙트는 격리된 KV 스토어 하나를 소유합니다. Solana 프로그램은 별도의 계정으로 저장되는 수많은 행에 대한 스키마와 규칙을 정의하는 데이터베이스 엔진에 더 가깝습니다.
+- [트랜잭션](/developers/docs/core/transactions)은 읽거나 쓸 모든 계정을 선언합니다. 이 선언이 병렬 처리를 가능하게 합니다.
+
+### Program Derived Address
+
+[Program Derived Address(PDA)](/developers/docs/core/pda)는 Solana 상태 관리의 핵심입니다. seed와 프로그램 ID, bump seed로부터 파생되는 결정론적인 off-curve 계정 주소입니다. "Off-curve"는 해당 주소에 대한 개인 키가 존재하지 않아, 주소를 파생한 프로그램만 런타임을 통해 서명할 수 있다는 뜻입니다.
+
+첫 번째 프로그램 스니펫에 앞서 한 가지 알아 둘 점이 있습니다. Solana에는 프로그램을 작성하기 위한 프레임워크가 여러 가지 있습니다. 이 가이드의 Rust 예제는 [Anchor](https://www.anchor-lang.com/docs)를 사용합니다. Anchor는 `#[derive(Accounts)]`나 `#[account(...)]` 같은 선언적 매크로를, 직접 작성해야 했을 계정 검증 및 직렬화 코드로 확장해 주는 프레임워크입니다. Anchor는 가장 널리 쓰이는 선택지이지만 유일한 선택지는 아닙니다. 더 저수준인 [Pinocchio](https://github.com/anza-xyz/pinocchio)로 빌드하거나 프레임워크 없이 빌드할 수도 있으며, 각 옵션은 [툴체인 섹션](#project-structure)에서 비교합니다.
+
+#### Solana PDA
+
+```rust
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    pub user: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"counter", user.key().as_ref()],
+        bump,
+    )]
+    pub counter: Account<'info, Counter>,
+}
+```
+
+#### Cosmos map 조회
+
+```rust
+pub const USER_COUNTERS: Map<&Addr, u64> = Map::new("user_counters");
+let count = USER_COUNTERS.load(deps.storage, &info.sender)?;
+```
+
+CosmWasm의 map 조회는 Solana에서 [PDA 파생](/developers/docs/core/pda/pda-derivation)과 계정 역직렬화가 됩니다. 키가 곧 주소입니다.
+
+#### 클라이언트 측 파생
+
+파생은 프로그램 내부에서만 가능한 것이 아닙니다. 어떤 클라이언트든 오프체인에서 같은 주소를 계산해 계정을 직접 가져올 수 있으므로, 프런트엔드와 인덱서는 온체인 레지스트리가 필요 없습니다. [@solana/kit](https://github.com/anza-xyz/kit)을 사용하면 위 seed에 해당하는 TypeScript 코드는 다음과 같습니다.
+
+```ts
+import { getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+
+const [counterPda, bump] = await getProgramDerivedAddress({
+  programAddress: COUNTER_PROGRAM_ADDRESS,
+  seeds: ["counter", getAddressEncoder().encode(userAddress)],
+});
+```
+
+## 프로젝트 구조 및 툴체인 [#project-structure]
+
+CosmWasm과 Solana는 모두 Rust 생태계이지만, 빌드 파이프라인, 배포 모델, 테스트 워크플로는 크게 다릅니다. Solana 프로그램은 런타임이 실행하는 Solana 바이트코드 형식인 [sBPF](/developers/docs/core/programs/program-execution)로 컴파일됩니다.
+
+### CosmWasm 툴체인
+
+```bash Terminal
+rustup target add wasm32-unknown-unknown
+cargo generate --git https://github.com/CosmWasm/cw-template
+cargo build --target wasm32-unknown-unknown --release
+```
+
+주요 크레이트: `cosmwasm-std`, `cw-storage-plus`, `cw-multi-test`, `thiserror`.
+
+### Solana 툴체인 옵션
+
+대부분의 Solana Rust 팀은 [Anchor](https://www.anchor-lang.com/docs)와 [Pinocchio](https://github.com/anza-xyz/pinocchio) 중에서 선택합니다. 둘 다 Solana 런타임을 대상으로 하지만, 서로 다른 트레이드오프를 최적화합니다.
+
+#### Anchor 툴체인
+
+```bash Terminal
+sh -c "$(curl -sSfL https://release.solana.com/stable/install)"
+cargo install --git https://github.com/solana-foundation/anchor anchor-cli
+
+anchor init my_program
+cd my_program
+anchor build
+anchor test
+```
+
+Anchor는 상위 수준 프레임워크입니다. 계정 검증 매크로, [IDL](/developers/docs/references/terminology#idl) 생성, 클라이언트 바인딩, 그리고 모든 기능이 갖춰진 테스트 워크플로를 제공합니다.
+
+IDL은 프로그램의 인스트럭션, 계정, 타입을 기계가 읽을 수 있게 기술한 것입니다. 클라이언트는 이를 사용해 트랜잭션을 안전하게 구성할 수 있으므로, 빠른 반복 개발, 더 나은 사용성, 더 풍부한 예제 생태계를 원할 때 Anchor가 기본 선택이 됩니다.
+
+주요 크레이트: `solana-program`, `anchor-lang`, `anchor-spl`, 그리고 `spl-token` 같은 [SPL Token](/developers/docs/tokens) 라이브러리.
+
+#### Pinocchio 툴체인
+
+```bash Terminal
+cargo add pinocchio
+cargo build-sbf
+```
+
+Pinocchio는 추상화 계층이 훨씬 얇은 저수준 프레임워크입니다. 네이티브 Solana 프로그램 구조에 더 가깝게 유지해 주므로, 인스트럭션 디스패치, 계정 처리, 바이너리 크기, [컴퓨트 예산](/developers/docs/core/fees/compute-budget) 동작을 더 세밀하게 제어하고 싶을 때 유용합니다.
+
+컴퓨트 예산은 컴퓨트 유닛으로 측정되는, 트랜잭션당 실행 작업량에 대한 Solana의 제한입니다. 계정 제약 조건, IDL, 클라이언트 생성에 대한 프레임워크 지원이 필요하다면 Anchor를 사용하세요. 더 가벼운 추상화를 원하고 보일러플레이트와 안전성 검사를 직접 더 많이 책임질 수 있다면 Pinocchio를 사용하세요.
+
+계정 제약 조건은 어떤 계정이 서명해야 하는지, 쓰기 가능해야 하는지, seed와 일치해야 하는지, 소유권 규칙을 만족해야 하는지를 Anchor에 알려 주는 선언적 검사입니다.
+
+### 디렉터리 구조 비교
+
+<CodeGroup>
+
+```bash CosmWasm
+src/
+  contract.rs
+  msg.rs
+  state.rs
+  error.rs
+tests/
+```
+
+```bash title="Anchor / Pinocchio"
+programs/my_program/src/
+  lib.rs
+  instructions/
+    initialize.rs
+    update_position.rs
+    settle.rs
+  state.rs
+  error.rs
+tests/
+  initialize.rs
+  settle.rs
+```
+
+</CodeGroup>
+
+## 진입점: 메시지 vs 인스트럭션 [#entry-points]
+
+CosmWasm은 작업 유형별로 별개의 진입점을 제공합니다. 네이티브 Solana는 직접 디스패치해야 하는 하나의 [인스트럭션](/developers/docs/core/instructions) 프로세서를 제공하며, Anchor는 그 위에 다중 핸들러 추상화를 다시 구축합니다.
+
+Solana에는 별도의 instantiate 단계가 없습니다. 초기화도 하나의 인스트럭션일 뿐이며, 보통 상태 계정을 생성하고 해당 계정이 사용하는 PDA 주소를 파생합니다. 쿼리는 온체인 핸들러가 아니라 [오프체인 RPC 읽기](/developers/docs/rpc/http/getaccountinfo)입니다. 클라이언트가 RPC 노드에서 계정 데이터를 가져와 로컬에서 디코딩합니다. [Kit의 코덱](https://github.com/anza-xyz/kit#codecs)은 이러한 원시 계정 바이트를 구조화된 데이터로 되돌리기 위한, 조합 가능한 디코더를 TypeScript 클라이언트에 제공합니다.
+
+#### 진입점 비교
+
+<CodeGroup>
+
+```rust CosmWasm
+#[entry_point]
+pub fn instantiate(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: InstantiateMsg,
+) -> Result<Response, ContractError> { ... }
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> Result<Response, ContractError> { ... }
+
+#[entry_point]
+pub fn query(
+    deps: Deps,
+    env: Env,
+    msg: QueryMsg,
+) -> StdResult<Binary> { ... }
+```
+
+```rust Pinocchio
+use pinocchio::{entrypoint, AccountView, Address, ProgramResult};
+use solana_program_error::ProgramError;
+
+entrypoint!(process_instruction);
+
+fn process_instruction(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    match instruction_data.first() {
+        Some(0) => instructions::initialize::process(program_id, accounts, instruction_data),
+        Some(1) => instructions::increment::process(program_id, accounts, instruction_data),
+        Some(2) => instructions::reset::process(program_id, accounts, instruction_data),
+        _ => Err(ProgramError::InvalidInstructionData),
+    }
+}
+```
+
+</CodeGroup>
+
+첫 바이트에 대한 `match`는 CosmWasm의 `ExecuteMsg` enum 디스패치를 대체하는 Solana의 방식입니다. instruction data는 페이로드를 핸들러에 할당하는 discriminator로 시작합니다. Pinocchio에서는 이를 직접 정의하고 읽습니다. 여기서는 단일 바이트입니다. Anchor는 같은 메커니즘을 추상화합니다. 각 핸들러의 이름에서 8바이트 discriminator를 파생하고 이를 기준으로 자동 라우팅하기 때문에, 아래 스니펫에는 눈에 보이는 디스패치가 없습니다.
+
+```rust Anchor
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>, start_value: i64) -> Result<()> {
+        ctx.accounts.counter.count = start_value;
+        ctx.accounts.counter.authority = ctx.accounts.user.key();
+        ctx.accounts.counter.bump = ctx.bumps.counter;
+        Ok(())
+    }
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        ctx.accounts.counter.count = ctx.accounts.counter.count
+            .checked_add(1)
+            .ok_or(CounterError::Overflow)?;
+        Ok(())
+    }
+}
+```
+
+## 상태 관리: 컨트랙트 스토리지 vs PDA [#state-management]
+
+CosmWasm에서 사용하던 모든 `Item`이나 `Map`은 Solana에서 명시적인 계정 모델이 필요합니다. 실제로는 각 논리적 항목이 프로그램 소유의 개별 계정이 되는 경우가 많습니다. 이 계정은 [owner 필드](/developers/docs/core/accounts/account-structure)가 프로그램 ID로 설정된 계정이며, 이를 통해 프로그램이 해당 계정의 데이터를 쓸 수 있습니다.
+
+#### 상태 관리 비교
+
+<CodeGroup>
+
+```rust CosmWasm
+use cw_storage_plus::{Item, Map};
+
+pub const CONFIG: Item<Config> = Item::new("config");
+pub const BALANCES: Map<&Addr, Uint128> = Map::new("balances");
+pub const ALLOWANCES: Map<(&Addr, &Addr), Uint128> = Map::new("allowances");
+```
+
+```rust Anchor
+#[account]
+#[derive(InitSpace)]
+pub struct UserBalance {
+    pub owner: Pubkey,
+    pub amount: u64,
+    pub bump: u8,
+}
+
+#[derive(Accounts)]
+pub struct TransferTokens<'info> {
+    pub sender: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"balance", sender.key().as_ref()],
+        bump = sender_balance.bump,
+    )]
+    pub sender_balance: Account<'info, UserBalance>,
+}
+```
+
+```rust Pinocchio
+#[repr(C)]
+pub struct UserBalance {
+    pub owner: Address,
+    pub amount: u64,
+    pub bump: u8,
+}
+
+pub fn process_transfer(
+    program_id: &Address,
+    accounts: &[AccountView],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let [sender, sender_balance, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let (expected_balance, _bump) =
+        Address::derive_program_address(&[b"balance", sender.address().as_ref()], program_id)
+            .ok_or(ProgramError::InvalidSeeds)?;
+
+    if sender_balance.address() != &expected_balance {
+        return Err(ProgramError::InvalidArgument);
+    }
+
+    let balance_data = sender_balance.try_borrow()?;
+    let sender_balance_state = UserBalance::try_from_bytes(&balance_data)?;
+
+    if sender_balance_state.owner != *sender.address() {
+        return Err(ProgramError::IllegalOwner);
+    }
+
+    Ok(())
+}
+```
+
+</CodeGroup>
+
+### Rent와 공간 할당
+
+Solana의 스토리지는 추상화되어 있지 않습니다. 계정은 [rent-exempt](/developers/docs/references/terminology#rent-exempt) 상태를 유지하기에 충분한 [lamport](/developers/docs/references/terminology#lamport)(SOL의 최소 단위)를 보유해야 합니다. rent 면제란 계정이 할당된 데이터 크기만큼 온체인에 머물 수 있는 최소 잔액을 가지고 있다는 뜻이며, 저장하려는 레이아웃에 필요한 공간을 처음부터 충분히 할당해야 합니다. 이름과 달리 rent는 수수료가 아니라 환불 가능한 보증금입니다. lamport는 계정의 상태를 유지하기 위해 계정 안에 에스크로로 보관되며, 계정을 닫으면 전액 반환됩니다.
+
+CLI는 임의의 데이터 크기에 대한 보증금을 출력합니다. 여기서는 8바이트 discriminator와 `UserBalance::INIT_SPACE`를 합친 49바이트입니다.
+
+```bash Terminal
+solana rent 49 -um
+# Rent-exempt minimum: 0.00123192 SOL
+```
+
+```rust
+#[account(
+    init,
+    payer = user,
+    space = 8 + UserBalance::INIT_SPACE,
+)]
+pub user_balance: Account<'info, UserBalance>
+```
+
+Pinocchio에서 같은 할당은 명시적인 System Program CPI입니다. rent sysvar를 읽고, 해당 공간에 필요한 최소 잔액을 계산한 뒤, 프로그램을 소유자로 지정해 계정을 생성합니다.
+
+```rust
+use pinocchio::sysvars::{rent::Rent, Sysvar};
+use pinocchio_system::instructions::CreateAccount;
+
+let lamports = Rent::get()?.try_minimum_balance(space)?;
+
+CreateAccount {
+    from: payer,
+    to: user_balance,
+    lamports,
+    space: space as u64,
+    owner: program_id,
+}
+.invoke()?;
+```
+
+Anchor에서 앞쪽 8바이트는 계정 discriminator입니다. 잘못된 계정 타입을 거부할 수 있도록 Anchor가 계정 데이터 앞에 기록하는 타입 식별자입니다. Pinocchio나 다른 저수준 프레임워크에서는 바이너리 레이아웃을 직접 정의하고 검증해야 합니다. 어느 쪽이든 문자열이나 벡터 같은 가변 길이 필드는 크기를 명시적으로 신중하게 관리해야 합니다.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Metadata {
+    #[max_len(32)]
+    pub name: String,
+    #[max_len(200)]
+    pub uri: String,
+}
+```
+
+나중에 필드를 추가할 수 있다면, 여분의 공간을 미리 할당해 두거나 [`realloc`](/developers/docs/core/accounts/modification-rules) 또는 마이그레이션 경로를 계획하세요. [realloc 프로그램 예제](https://github.com/solana-developers/program-examples/tree/main/basics/realloc)가 크기 조정 흐름을 보여 줍니다.
+
+재할당은 기존 계정의 데이터 길이를 변경하지만, 런타임 제한이 있으며 계정의 rent-exempt 상태를 유지하기 위해 추가 lamport가 필요할 수 있습니다. 기존 Solana 계정은 CosmWasm에서 컨트랙트 로컬 스토리지가 그렇게 느껴지는 것처럼 자동으로 커지지 않습니다.
+
+## 컨트랙트 간 통신: 서브 메시지 vs CPI [#cross-program]
+
+CosmWasm은 비동기 메시지를 통해 컨트랙트를 조합합니다. Solana는 동기식 [Cross Program Invocation(CPI)](/developers/docs/core/cpi)을 통해 프로그램을 조합합니다. CPI는 하나의 Solana 프로그램이 같은 트랜잭션 안에서 다른 프로그램의 인스트럭션을 호출하는 것입니다.
+
+#### 컨트랙트 호출 비교
+
+<CodeGroup>
+
+```rust CosmWasm
+let exec = WasmMsg::Execute {
+    contract_addr: pool_contract.to_string(),
+    msg: to_json_binary(&PoolExecuteMsg::Swap { amount_in, min_amount_out })?,
+    funds: coins(amount_in.u128(), "uatom"),
+};
+
+let sub_msg = SubMsg::reply_on_success(exec, SWAP_REPLY_ID);
+Ok(Response::new().add_submessage(sub_msg))
+```
+
+```rust Solana
+let cpi_ctx = CpiContext::new(
+    ctx.accounts.pool_program.to_account_info(),
+    pool_program::cpi::accounts::Swap {
+        pool: ctx.accounts.pool.to_account_info(),
+        user_src: ctx.accounts.user_src.to_account_info(),
+        user_dst: ctx.accounts.user_dst.to_account_info(),
+        authority: ctx.accounts.user.to_account_info(),
+    },
+);
+
+pool_program::cpi::swap(cpi_ctx, amount_in, min_amount_out)?;
+```
+
+</CodeGroup>
+
+| 항목 | CosmWasm | Solana |
+| --- | --- | --- |
+| 실행 | 비동기 메시지 큐 | 동기식 호출 스택 |
+| 반환 값 | `reply`를 통해 확인 | 즉시 사용 가능 |
+| 사전에 알려진 계정 | 아니요 | 예, 전체 호출 체인에 걸쳐 |
+| 중첩 제한 | 애플리케이션 수준에서 유연하게 설계 | [CPI 깊이에는 제한이 있음](/developers/docs/core/cpi/cpi-cost-model) |
+
+실질적인 결과: Solana에서는 호출자가 전체 CPI 체인에 필요한 모든 계정을 수집해 트랜잭션에 포함해야 합니다.
+
+signer나 writable 같은 계정 권한은 호출자에서 피호출자로 전달되므로, 피호출자는 원래 트랜잭션이 부여하지 않은 권한으로 계정을 사용할 수 없습니다. 그 대가로 더 예측 가능한 실행 환경을 얻습니다.
+
+## 토큰 처리: Bank 모듈 / CW20 vs SPL 토큰 [#token-handling]
+
+CosmWasm은 네이티브 denom 흐름과 CW20 흐름을 분리합니다. Solana는 대체 가능 토큰을 [SPL Token Program](/developers/docs/tokens)을 중심으로 표준화합니다. 여기서 mint account가 토큰을 정의하고, token account가 한 명의 소유자와 하나의 mint에 대한 잔액을 보관합니다.
+
+SOL 자체는 [System Program](/developers/docs/core/programs/builtin-programs#the-system-program)을 통해 이동합니다. System Program은 계정 생성, SOL 전송, 데이터 할당, 소유권 지정을 수행하는 내장 프로그램입니다.
+
+아래의 모든 Solana 스니펫은 이전 섹션에서 설명한 [CPI](/developers/docs/core/cpi)로, System Program 또는 Token Program을 호출합니다. 알아 두어야 할 또 하나의 용어는 [authority](/developers/docs/references/terminology#authority)입니다. 토큰 전송, 토큰 발행, 설정 변경 같은 작업을 수행하도록 프로그램이 허용된 것으로 인식하는 계정 또는 PDA를 뜻합니다.
+
+아래 예제는 세 가지 일반적인 전송 사례를 다룹니다. System Program으로 SOL을 전송하는 경우, Token Program으로 SPL 토큰을 전송하는 경우, 그리고 PDA seed로 서명하여 프로그램이 제어하는 vault에서 토큰을 전송하는 경우입니다.
+
+#### 토큰 처리 비교
+
+<CodeGroup>
+
+```rust CosmWasm
+let payment = info.funds.iter()
+    .find(|c| c.denom == "uatom")
+    .ok_or(ContractError::NoFundsProvided {})?;
+
+let transfer_msg = Cw20ExecuteMsg::TransferFrom {
+    owner: info.sender.to_string(),
+    recipient: env.contract.address.to_string(),
+    amount,
+};
+```
+
+```rust title="Anchor SOL"
+system_program::transfer(
+    CpiContext::new(
+        ctx.accounts.system_program.to_account_info(),
+        system_program::Transfer {
+            from: ctx.accounts.sender.to_account_info(),
+            to: ctx.accounts.recipient.to_account_info(),
+        },
+    ),
+    lamport_amount,
+)?;
+```
+
+```rust title="Anchor SPL"
+token::transfer(
+    CpiContext::new(
+        ctx.accounts.token_program.to_account_info(),
+        Transfer {
+            from: ctx.accounts.sender_token_account.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.sender.to_account_info(),
+        },
+    ),
+    amount,
+)?;
+```
+
+```rust title="Anchor Vault"
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.user_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+```rust title="Native SOL"
+let transfer_ix = system_instruction::transfer(
+    sender.key(),
+    recipient.key(),
+    lamport_amount,
+);
+
+invoke(
+    &transfer_ix,
+    &[
+        sender.clone(),
+        recipient.clone(),
+        system_program.clone(),
+    ],
+)?;
+```
+
+```rust title="Native SPL"
+let transfer_ix = spl_token::instruction::transfer(
+    token_program.key(),
+    sender_token_account.key(),
+    recipient_token_account.key(),
+    sender.key(),
+    &[],
+    amount,
+)?;
+
+invoke(
+    &transfer_ix,
+    &[
+        sender_token_account.clone(),
+        recipient_token_account.clone(),
+        sender.clone(),
+        token_program.clone(),
+    ],
+)?;
+```
+
+```rust title="Native Vault"
+let signer_seeds: [&[u8]; 2] = [b"vault_authority", &[vault_bump]];
+let transfer_ix = spl_token::instruction::transfer(
+    token_program.key(),
+    vault.key(),
+    user_token_account.key(),
+    vault_authority.key(),
+    &[],
+    amount,
+)?;
+
+invoke_signed(
+    &transfer_ix,
+    &[
+        vault.clone(),
+        user_token_account.clone(),
+        vault_authority.clone(),
+        token_program.clone(),
+    ],
+    &[&signer_seeds],
+)?;
+```
+
+</CodeGroup>
+
+| 관심사 | CosmWasm | Solana |
+| --- | --- | --- |
+| 토큰 수신 | `info.funds` 또는 CW20 receive 훅 | 사용자의 token account 또는 [ATA](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)를 명시적으로 전달 |
+| 토큰 전송 | `BankMsg::Send` 또는 CW20 execute | System Program CPI 또는 SPL Token CPI |
+| 토큰 표준 | 토큰마다 CW20 컨트랙트 | 공유 Token Program과 mint account |
+| 프로그램 에스크로 | 컨트랙트 잔액 또는 추적되는 allowance | PDA가 제어하는 vault token account |
+
+[Associated Token Account(ATA)](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)는 지갑과 mint에 대한 관례적인 token account 주소입니다. 결정론적으로 파생되므로, 클라이언트는 사용자에게 token account 주소를 직접 관리하게 하지 않고도 예상되는 token account를 찾거나 생성할 수 있습니다.
+
+Cosmos 개발자가 자주 놓치는 차이점이 있습니다. bank send는 어떤 주소에든 암묵적으로 잔액을 입금하지만, SPL 전송은 수신자의 token account가 이미 초기화되어 있지 않으면 실패합니다. 전송 전에 ATA를 생성하세요. 누구든 어떤 지갑의 ATA든 비용을 내고 생성할 수 있으며, 멱등적 생성(Associated Token Program의 create-idempotent 인스트럭션 또는 Anchor의 `init_if_needed` 제약 조건)을 사용하면 모든 전송 흐름에 안전하게 포함할 수 있습니다.
+
+vault token account는 authority가 사용자 지갑이 아니라 PDA인 일반 token account입니다. 프로그램은 [`invoke_signed`](/developers/docs/core/cpi#invoke-vs-invoke_signed) 또는 Anchor의 signer-seed 헬퍼를 통해 런타임에 PDA seed를 증명할 때에만 해당 vault에서 토큰을 이동할 수 있습니다.
+
+## 직렬화: JSON / serde vs 바이너리 데이터 [#serialization]
+
+CosmWasm 메시지는 JSON 우선이며 CLI 친화적입니다. Solana의 [instruction data](/developers/docs/core/instructions/instruction-structure)와 계정 데이터는 바이너리 우선입니다. 프로그램은 바이트 배열을 받아 프로그램 고유의 레이아웃에 따라 해석합니다.
+
+Anchor는 핸들러를 라우팅하고 레이아웃을 자동으로 검증할 수 있도록 각 인스트럭션과 각 계정 타입 앞에 8바이트 discriminator를 붙입니다. 인스트럭션에서 discriminator는 어떤 핸들러를 실행할지 식별하고, 계정에서는 어떤 계정 타입을 디코딩하는지 식별합니다.
+
+JSON 대비 실질적인 장점 하나는 정수가 정수로 유지된다는 점입니다. JSON 도구에서 정밀도를 보호하기 위해 존재하는 문자열 인코딩 `Uint128` 관례가 필요 없습니다.
+
+Anchor의 IDL 계층 없이 네이티브 Solana 인스트럭션 enum을 작성한다면 `wincode`나 `borsh` 같은 결정론적 바이너리 코덱을 선택하고, 클라이언트가 같은 바이트를 인코딩할 수 있도록 해당 형식을 문서화하세요.
+
+그 대가는 디버깅 용이성입니다. 인스트럭션 바이트는 CLI 계층에서 자연스럽게 사람이 읽을 수 있는 형태가 아니므로, 클라이언트, IDL, 테스트가 인터페이스 계약의 일부가 됩니다.
+
+#### 직렬화 비교
+
+<CodeGroup>
+
+```rust CosmWasm
+#[cw_serde]
+pub enum ExecuteMsg {
+    Transfer { recipient: String, amount: Uint128 },
+    Burn { amount: Uint128 },
+}
+```
+
+```rust Solana
+#[derive(SchemaWrite, SchemaRead)]
+pub enum CounterInstruction {
+    Initialize { start_value: i64 },
+    Increment,
+    Reset { value: i64 },
+}
+```
+
+</CodeGroup>
+
+#### 역직렬화
+
+역직렬화는 RPC 경계의 양쪽에서 이와 대칭을 이룹니다. 프로그램 내부에서는 Anchor의 `Account<'info, T>`가 핸들러가 실행되기 전에 discriminator를 확인하고 바이트를 borsh로 디코딩하므로, 역직렬화는 계정 검증의 일부입니다. Pinocchio나 네이티브 코드에서는 borsh의 `try_from_slice`를 사용하거나, State 섹션의 `try_from_bytes` 예제처럼 원시 바이트를 `#[repr(C)]` 레이아웃으로 재해석하여 직접 처리합니다.
+
+클라이언트에서는 계정 데이터가 RPC에서 원시 바이트로 반환되며, 동일한 레이아웃에 맞춰 디코딩해야 합니다. Anchor 클라이언트는 IDL을 통해 디코딩하고(`program.account.userBalance.fetch(pda)`), Kit 클라이언트는 인코딩에 사용한 것과 같은 [코덱](https://github.com/anza-xyz/kit#codecs)으로 레이아웃을 구성하며, [Codama](https://github.com/codama-idl/codama)는 IDL로부터 이러한 디코더를 생성할 수 있습니다.
+
+```ts
+import { getAddressCodec, getStructCodec, getU64Codec, getU8Codec } from "@solana/kit";
+
+const userBalanceCodec = getStructCodec([
+  ["owner", getAddressCodec()],
+  ["amount", getU64Codec()],
+  ["bump", getU8Codec()],
+]);
+
+// Skip Anchor's 8-byte account discriminator, then decode the layout.
+const state = userBalanceCodec.decode(accountData.slice(8));
+```
+
+## 프로그램 호출하기: 생성된 클라이언트 [#client-generation]
+
+Cosmos에서는 클라이언트가 CosmJS를 통해 JSON 메시지를 보내면 체인이 이를 컨트랙트로 라우팅합니다. Solana에서는 클라이언트가 트랜잭션 전체를 조립합니다. 인스트럭션을 선택하고, 데이터를 인코딩하고, 인스트럭션이 접근하는 모든 계정을 나열합니다. 인스트럭션마다 이를 손으로 작성하는 사람은 없습니다. 클라이언트는 [IDL](/developers/docs/references/terminology#idl)에서 생성되며, 생성된 코드가 계정 관리를 대신 처리해 줍니다.
+
+#### 호출 방식 비교
+
+```ts
+const client = await SigningCosmWasmClient.connectWithSigner(rpcUrl, signer);
+await client.execute(sender, contractAddress, { increment: {} }, "auto");
+```
+
+```ts
+const program = new Program(idl, provider);
+
+await program.methods
+  .increment()
+  .accounts({ user: wallet.publicKey })
+  .rpc();
+```
+
+Anchor 클라이언트는 IDL에서 인스트럭션 형태, 계정 목록, PDA seed 메타데이터를 읽으므로 counter PDA를 직접 파생하고 알려진 프로그램을 스스로 채웁니다. 사용자는 추론할 수 없는 값만 전달하면 됩니다. 호출자가 모든 계정을 나열해야 한다는 앞의 규칙은 와이어 수준에서는 여전히 유효하며, 그 나열을 대신 수행하는 것이 생성된 클라이언트입니다.
+
+### Codama를 사용한 독립형 클라이언트
+
+[Codama](/developers/docs/programs/codama/clients)는 같은 IDL로부터 프레임워크에 의존하지 않는 클라이언트를 생성합니다. `@codama/renderers-js`를 통해 [@solana/kit](https://github.com/anza-xyz/kit)와 호환되는 TypeScript 빌더를, `@codama/renderers-rust`를 통해 Rust 클라이언트를 생성합니다. 생성된 각 인스트럭션 빌더는 입력을 검증하고, 기본값이 있거나 파생 가능한 계정을 해석하며, 인수를 인코딩하고, 전송 준비가 된 인스트럭션을 반환합니다. 계정 디코더와 PDA 헬퍼도 함께 제공되며, Kit 자체의 프로그램 클라이언트도 이런 방식으로 생성됩니다.
+
+```bash Terminal
+npx codama init
+npx codama run js
+```
+
+Anchor 프로젝트는 이를 빌드에 통합할 수 있습니다. `anchor codama generate -l js,rust -p clients target/idl/counter.json`을 실행하거나, Anchor.toml에 `[clients] auto = true`를 설정하면 `anchor build`를 실행할 때마다 클라이언트가 다시 생성됩니다.
+
+## 오류 처리 [#error-handling]
+
+두 생태계 모두 Rust 오류 타입에 의존하지만, Solana에서는 panic이 흔히 도움이 되지 않는 런타임 실패로 뭉뚱그려지기 때문에 panic을 피하는 것이 더 중요합니다. 호출자와 테스트가 실패 경로를 식별할 수 있도록 명시적인 Anchor `#[error_code]` 값이나 네이티브 `ProgramError` 변형을 사용하는 것이 좋습니다.
+
+#### 오류 처리 비교
+
+```rust CosmWasm
+#[derive(Error, Debug, PartialEq)]
+pub enum ContractError {
+    #[error("Unauthorized")]
+    Unauthorized {},
+}
+```
+
+```rust Anchor
+#[error_code]
+pub enum CounterError {
+    #[msg("You are not authorized to perform this action")]
+    Unauthorized,
+    #[msg("Arithmetic overflow")]
+    Overflow,
+}
+```
+
+```rust Anchor
+require!(
+    ctx.accounts.counter.authority == ctx.accounts.user.key(),
+    CounterError::Unauthorized
+);
+```
+
+## 시간 및 블록 정보 [#time-block]
+
+CosmWasm은 `env`에서 합의 시간과 블록 높이를 제공합니다. Solana는 시간과 slot 데이터를 [sysvar](/developers/docs/references/terminology#sysvar)를 통해 노출합니다. sysvar는 클러스터 상태를 프로그램에 노출하는 읽기 전용 시스템 계정입니다. 여기서 가장 흔히 쓰는 것은 `Clock`입니다.
+
+<CodeGroup>
+
+```rust CosmWasm
+let now_secs = env.block.time.seconds();
+let height = env.block.height;
+```
+
+```rust Solana
+let clock = Clock::get()?;
+
+require!(
+    clock.unix_timestamp >= unlock_time,
+    LockError::NotYetUnlockable
+);
+```
+
+</CodeGroup>
+
+순서 지정과 시퀀싱에는 [`clock.slot`](/developers/docs/references/terminology#slot)을 사용하세요. slot은 리더가 스케줄링하는 블록 생성에 대한 Solana의 논리적 시간 단위입니다. 잠금 해제 기간이나 만료 같은 대략적인 실제 시간 확인에는 `clock.unix_timestamp`를 사용하세요. 타임스탬프는 시간 기반 UX에는 충분한 정도로만 취급하고, 완벽한 단조 시계로 간주하지 마세요.
+
+## 테스트 [#testing]
+
+Solana에서는 트랜잭션 구성도 제품 인터페이스의 일부입니다. 좋은 테스트는 순수한 비즈니스 로직뿐 아니라 계정, 서명자, PDA 파생, token account, CPI 동작까지 검증합니다. 서명자는 개인 키로 트랜잭션을 승인한 계정이며, 서명자 여부는 런타임이 실행 전에 확인하는 계정 권한 중 하나입니다.
+
+```rust CosmWasm
+let mut app = App::default();
+let code = ContractWrapper::new(execute, instantiate, query);
+let code_id = app.store_code(Box::new(code));
+```
+
+### LiteSVM
+
+```bash LiteSVM
+cargo add --dev litesvm
+cargo add --dev litesvm-utils
+cargo add --dev litesvm-token
+cargo add --dev anchor-litesvm
+```
+
+```rust LiteSVM
+let mut svm = LiteSVM::new();
+svm.add_program_from_file(PROGRAM_ID, "target/deploy/counter.so")?;
+```
+
+[LiteSVM](https://www.litesvm.com/)은 Rust 중심 Solana 테스트에 적합한 기본 선택지입니다. 실행을 프로세스 내부에서 유지하므로 인스트럭션 단위 테스트, PDA 플로우, 계정 설정, 실패 경로 커버리지에 빠르게 사용할 수 있습니다.
+
+- `litesvm`: 코어 인프로세스 VM.
+- `litesvm-utils`: 설정, 검증, 반복적인 테스트 보일러플레이트를 위한 범용 헬퍼.
+- `litesvm-token`: SPL 토큰 mint, 계정, 전송 시나리오를 위한 헬퍼.
+- `anchor-litesvm`: 프로그램과 계정이 Anchor 타입 및 패턴을 사용할 때 쓰는 Anchor 지원 헬퍼.
+
+참고할 만한 실제 사례: [program-examples 저장소](https://github.com/solana-developers/program-examples)의 모든 프로젝트는 각 프레임워크 구현과 함께 테스트 스위트를 제공하며, LiteSVM의 자체 [테스트 디렉터리](https://github.com/LiteSVM/litesvm/tree/master/crates/litesvm/tests)에서는 하니스가 end-to-end로 실행되는 모습을 볼 수 있습니다.
+
+### Surfpool
+
+```bash Surfpool
+surfpool start
+```
+
+[Surfpool](https://docs.surfpool.run/)은 RPC 워크플로, 디버거 방식의 검사, 클러스터 상태에 대한 온디맨드 접근이 가능한 validator와 유사한 로컬 환경이 필요할 때 유용합니다. 로컬 validator 환경은 devnet이나 mainnet RPC에 의존하지 않고 통합 테스트를 할 수 있는 프라이빗 Solana 클러스터를 제공합니다. [Surfpool GitHub 저장소](https://github.com/solana-foundation/surfpool)도 참고하세요.
+
+기존 컨트랙트 테스트를 개념적으로 옮긴 다음, 서명자 위조, 계정 바꿔치기, CPI 이후의 오래된 읽기, rent로 비용을 충당하는 계정 생성, 계정 종료 동작에 대한 Solana 고유의 케이스를 추가하세요.
+
+계정을 종료하면 lamport가 빠져나가고 계정은 이전 상태 레이아웃으로는 사용할 수 없게 되므로, 프로그램이 에스크로를 해제하거나 상태를 삭제하는 모든 곳에서 테스트하세요.
+
+## 배포 및 업그레이드 [#deployment-upgrades]
+
+CosmWasm은 코드 업로드와 인스턴스화를 분리하고 명시적인 migrate 핸들러를 지원합니다. Solana는 하나의 [프로그램 주소](/developers/docs/core/programs/program-deployment)에 배포하고 업그레이드 권한(upgrade authority) 아래에서 제자리에서 업그레이드합니다. 업그레이드 권한은 프로그램의 바이트코드를 교체할 수 있는 서명자이며, 이를 폐기하면 프로그램은 불변이 됩니다.
+
+<CodeGroup>
+
+```bash CosmWasm
+# CosmWasm
+cargo build --target wasm32-unknown-unknown --release
+wasmd tx wasm store counter_opt.wasm --from wallet
+wasmd tx wasm instantiate CODE_ID '{"count":0}' --from wallet
+```
+
+```bash Anchor
+# Solana / Anchor programs
+anchor build
+anchor deploy
+
+solana program show PROGRAM_ID
+solana program set-upgrade-authority PROGRAM_ID --final
+```
+
+```bash Pinocchio
+# Solana / Pinocchio programs with the Solana CLI
+cargo build-sbf
+solana program deploy ./target/deploy/my_program.so
+
+solana program show PROGRAM_ID
+solana program deploy --program-id PROGRAM_ID ./target/deploy/my_program.so
+solana program set-upgrade-authority PROGRAM_ID --final
+```
+
+</CodeGroup>
+
+### 비용, 주소, 무료 devnet 리허설
+
+배포하면 프로그램 바이너리 크기에 비례한 rent 보증금이 잠기며, 보통 몇 SOL 수준으로 서비스 개시 비용 중 단연 가장 큽니다. 미리 확인해 두세요. 또한 `solana program close`로 프로그램을 닫으면 보증금이 반환됩니다:
+
+```bash Terminal
+solana rent $(wc -c < ./target/deploy/my_program.so)
+```
+
+프로그램 ID는 배포하기 전까지는 일반 keypair이므로, 팀에서는 먼저 알아보기 쉬운 vanity 주소를 생성한 뒤 그 주소로 배포하는 경우가 많습니다:
+
+```bash Terminal
+solana-keygen grind --starts-with CNTR:1
+solana program deploy ./target/deploy/my_program.so --program-id CNTR_KEYPAIR.json
+```
+
+devnet 리허설에는 [kora-deploy](https://github.com/solana-foundation/kora/tree/main/crates/kora-deploy)를 사용하면 SOL이 아예 필요 없습니다. 호스팅된 Kora paymaster가 rent와 수수료를 대신 지불하고, 내 지갑이 프로그램을 업그레이드할 수 있는 유일한 키로 등록되며, 7일 넘게 사용되지 않은 프로그램은 자동으로 회수됩니다.
+
+```bash Terminal
+cargo install kora-deploy
+kora-deploy --program-so ./target/deploy/my_program.so
+```
+
+| 고려 사항 | CosmWasm | Solana |
+| --- | --- | --- |
+| 업로드 vs 인스턴스화 | 별도 단계 | 배포된 프로그램 하나, 다수의 상태 계정 |
+| 업그레이드 방식 | `migrate` 엔트리 포인트 | 프로그램 바이트코드를 제자리에서 교체 |
+| 업그레이드 권한 | 인스턴스의 admin 주소 | 프로그램 업그레이드 권한 키 |
+| 불변성 | admin 해제 | 업그레이드 권한 확정(finalize) |
+
+Solana에서 상태 마이그레이션은 개발자의 책임입니다. 기존 계정에 새 레이아웃이 필요하다면, 상위 호환성을 위해 공간을 미리 할당하거나 보호된 일회성 마이그레이션 인스트럭션을 추가하세요. 마이그레이션 인스트럭션도 하나의 프로그램 인스트럭션일 뿐이지만, 엄격하게 권한을 검증해야 하며 보통 상태 버전 필드로 보호합니다.
+
+## 전체 비교 예제: Counter 컨트랙트 [#counter-example]
+
+카운터 컨트랙트는 불필요한 요소가 많지 않으면서도 상태 레이아웃, 권한, 초기화, 오프체인 읽기를 모델링하게 하므로 마이그레이션의 출발점으로 삼기에 유용합니다. 권한(authority)이란 프로그램이 특정 작업을 수행할 수 있다고 간주하는 계정 또는 PDA를 뜻하며, 보통 서명자 검사, PDA seed 검사 또는 저장된 공개 키 비교로 강제됩니다.
+
+```rust CosmWasm
+pub const COUNTS: Map<&Addr, i32> = Map::new("counts");
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    _env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> Result<Response, ContractError> {
+    match msg {
+        ExecuteMsg::Increment {} => {
+            let count = COUNTS
+                .may_load(deps.storage, &info.sender)?
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(ContractError::Overflow {})?;
+            COUNTS.save(deps.storage, &info.sender, &count)?;
+            Ok(Response::new())
+        }
+        ExecuteMsg::Reset { count } => {
+            COUNTS.save(deps.storage, &info.sender, &count)?;
+            Ok(Response::new())
+        }
+    }
+}
+```
+
+아래 Anchor 예제는 `init_if_needed`를 사용하는데, PDA 계정이 없으면 생성하고 이미 있으면 기존 계정을 불러옵니다. 작은 예제에서는 편리하지만, 프로덕션 코드에서는 기존 계정을 신뢰하기 전에 해당 계정의 권한, seed, 상태 버전을 반드시 검증해야 합니다.
+
+```rust Anchor
+#[account]
+#[derive(InitSpace)]
+pub struct Counter {
+    pub count: i64,
+    pub authority: Pubkey,
+    pub bump: u8,
+}
+
+#[derive(Accounts)]
+pub struct ModifyCounter<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        init_if_needed,
+        payer = user,
+        space = 8 + Counter::INIT_SPACE,
+        seeds = [b"counter", user.key().as_ref()],
+        bump,
+    )]
+    pub counter: Account<'info, Counter>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+```rust Anchor
+pub fn increment(ctx: Context<ModifyCounter>) -> Result<()> {
+    let counter = &mut ctx.accounts.counter;
+    if counter.authority == Pubkey::default() {
+        counter.authority = ctx.accounts.user.key();
+        counter.bump = ctx.bumps.counter;
+    }
+    counter.count = counter.count
+        .checked_add(1)
+        .ok_or(CounterError::Overflow)?;
+    Ok(())
+}
+```
+
+```rust Pinocchio
+#[repr(C)]
+pub struct Counter {
+    pub count: i64,
+    pub authority: Address,
+    pub bump: u8,
+}
+
+pub fn process_increment(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let [user, counter, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let (expected_counter, bump) =
+        Address::derive_program_address(&[b"counter", user.address().as_ref()], program_id)
+            .ok_or(ProgramError::InvalidSeeds)?;
+
+    if counter.address() != &expected_counter {
+        return Err(ProgramError::InvalidArgument);
+    }
+
+    let mut counter_data = counter.try_borrow_mut()?;
+    let counter_state = Counter::try_from_bytes_mut(&mut counter_data)?;
+
+    if counter_state.authority == Address::default() {
+        counter_state.authority = *user.address();
+        counter_state.bump = bump;
+    }
+
+    counter_state.count = counter_state
+        .count
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+
+    Ok(())
+}
+```
+
+중요한 변환은 산술이 아닙니다. CosmWasm의 사용자별 map 엔트리가 Solana에서는 사용자별 PDA 계정이 되며, 읽기는 오프체인에서 해당 PDA를 파생하고 계정을 가져오는 방식으로 이루어진다는 점입니다.
+
+## DEX 포팅: 실전에서 얻은 교훈 [#dex-lessons]
+
+DEX 포팅은 팩토리, 풀, 볼트, LP 토큰, 가격 상태, 멀티 홉 계정 그래프를 모두 다루기 때문에 아키텍처 차이가 가장 빠르게 드러납니다.
+
+Solana 프로그램에서 볼트(vault)는 보통 풀이나 에스크로의 자산을 보관하는 PDA 제어 token account입니다. 멀티 홉 계정 그래프는 하나의 트랜잭션에서 모든 스왑 구간에 필요한 전체 계정 목록입니다.
+
+| 패턴 | CosmWasm | Solana |
+| --- | --- | --- |
+| 팩토리 | 하위 컨트랙트 주소를 저장 | mint seed에서 풀 PDA를 파생 |
+| 풀 생성 | 풀마다 컨트랙트 하나를 인스턴스화 | 풀 계정 하나와 볼트 계정들을 생성 |
+| LP 토큰 | CW20 컨트랙트를 인스턴스화 | SPL mint 생성, 대개 PDA가 제어 |
+| 풀 탐색 | 팩토리 상태 읽기 | 프로그램이 소유한 계정을 오프체인에서 필터링 |
+
+클라이언트 측 복잡성이 눈에 띄게 커집니다. Solana에서 클라이언트는 PDA를 파생하고, 필요할 때 ATA를 생성하며, 전체 트랜잭션에 필요한 모든 계정을 조립해야 합니다. 탐색 플로우에서는 프로그램이 소유한 계정을 찾기 위해 [`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts)나 인덱서를 사용하는 경우가 많습니다. 그 대가로 명시성과 병렬 실행에 유리한 구조를 얻습니다.
+
+팩토리 포팅이 단순한 컨트랙트 재작성이 아닌 이유가 여기에 있습니다. 클라이언트 재작성이자 상태 탐색 재작성이기도 합니다.
+
+## 흔한 함정과 잘못된 사고방식 [#pitfalls]
+
+1. 트랜잭션에 필요한 모든 계정을 포함하는 것을 잊지 마세요. 계정이 전달되지 않으면 프로그램은 그 계정에 접근할 수 없습니다.
+2. 사용자별 또는 풀별로 새 프로그램을 배포하려 하지 마세요. 보통 하나의 프로그램이 많은 계정을 처리합니다.
+3. `init_if_needed`는 날카로운 도구로 취급하세요. 이 Anchor 제약 조건은 계정이 없을 때만 초기화하므로, 명확한 권한, seed, 상태 버전 검증과 함께 사용해야 유효하지 않은 상태의 계정을 조용히 재사용하는 일을 막을 수 있습니다.
+4. 나중에 PDA 서명에 필요한 bump seed는 곳곳에서 다시 계산하지 말고 저장해 두세요.
+5. space 계산에는 항상 8바이트 Anchor discriminator를 포함하세요.
+6. 부동소수점 연산을 사용하지 마세요. 정수와 베이시스 포인트 같은 스케일링된 단위를 사용하세요.
+7. 인증 검사를 인라인 핸들러 코드로만 두지 말고 계정 제약 조건으로 옮기세요.
+8. [CPI 중첩에는 제한이 있다](/developers/docs/core/cpi/cpi-cost-model)는 점을 기억하세요. 매우 깊은 호출 그래프는 평탄화하거나 여러 트랜잭션으로 나눠야 할 수 있습니다.
+9. 계정 크기는 명시적으로 [재할당(reallocate)](/developers/docs/core/accounts/modification-rules)하지 않는 한 고정됩니다.
+10. 순서 지정에는 `clock.slot`을, 대략적인 실제 시간 로직에는 `clock.unix_timestamp`를 사용하세요.
+
+## 마이그레이션 체크리스트 [#migration-checklist]
+
+CosmWasm 컨트랙트를 Anchor로 Solana에 포팅할 때 이 체크리스트를 활용하세요.
+
+### 아키텍처
+
+- 모든 `Item`과 `Map`을 파악하고, 이를 대체할 PDA 또는 계정 타입을 결정하세요.
+- `instantiate`를 하나 이상의 초기화 인스트럭션으로 대체하세요.
+- 온체인 쿼리를 전제로 한 가정을 제거하세요. 읽기는 [RPC](/developers/docs/rpc)를 통해 이루어집니다.
+- 각 `ExecuteMsg` variant를 인스트럭션 핸들러와 계정 그래프에 매핑하세요.
+
+### 상태
+
+- 크기를 명시한 `#[account]` 구조체를 정의하세요.
+- PDA 서명이나 검증에 필요한 곳에 bump 필드를 추가하세요.
+- rent와 가변 길이 데이터를 위한 예산을 확보하세요.
+- 레이아웃이 바뀔 수 있다면 재할당 또는 상위 호환용 여유 공간을 계획하세요.
+
+### 토큰
+
+- 자산이 SOL인 경우 bank send를 System Program 전송으로 대체하세요.
+- CW20 플로우를 [SPL Token](/developers/docs/tokens) CPI와 token account 모델링으로 대체하세요.
+- token account가 필요한 보유자를 위해 [ATA](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account) 생성을 추가하세요.
+- LP 토큰 컨트랙트를 SPL mint account와 mint authority 정책으로 대체하세요.
+- CW721 방식 자산의 경우, 계정 레이아웃을 확정하기 전에 Solana 버전에서 [Metaplex 메타데이터](/developers/docs/tokens/metaplex), [Metaplex Core](https://www.metaplex.com/docs/smart-contracts/core), 또는 다른 NFT 표준 중 무엇을 사용할지 정하세요.
+
+### 보안, 테스트, 배포
+
+- 가능하면 `info.sender` 검사를 서명자 및 계정 제약 조건으로 옮기세요.
+- PDA 파생, 계정 바꿔치기 방어, CPI 이후 오래된 읽기, 계정 초기화 경로를 테스트하세요.
+- 첫 프로덕션 업그레이드 전에 상태 마이그레이션 전략을 정의하세요.
+- 업그레이드 권한을 계속 유지할지, 멀티시그로 이전할지, 아니면 확정하여 없앨지 결정하세요.
+- 출시 전에 [프로덕션 준비 가이드](/developers/docs/tools/transaction-landing#rpc-infrastructure)를 끝까지 확인하세요: 이중화된 RPC, 트랜잭션 랜딩을 위한 우선순위 수수료와 컴퓨트 예산, 재시도 및 확인 전략, 키 관리, 모니터링.
+
+## 빠른 참조 표 [#quick-reference]
+
+익숙한 CosmWasm 기본 요소를 Solana 고유의 계정 및 인스트럭션 패턴으로 포팅할 때 빠른 변환 맵으로 활용하세요. 위에 링크된 섹션에서 이 표에 사용된 Solana 용어를 설명합니다.
+
+| CosmWasm | Anchor / Solana |
+| --- | --- |
+| `Item<T>` | 싱글턴 PDA 계정 |
+| `Map<K, V>` | 결정적 seed를 사용하는 키별 PDA |
+| `IndexedMap` | PDA와 오프체인 필터링 또는 보조 인덱스 계정 |
+| `SnapshotMap` | 버전 관리 계정 또는 커스텀 히스토리 모델 |
+| `instantiate` | init 또는 init_if_needed를 사용하는 initialize 인스트럭션 |
+| `execute` | #[program]의 인스트럭션 핸들러 |
+| `query` | RPC 계정 읽기와 클라이언트 측 디코딩 |
+| `migrate` | 프로그램 업그레이드와 명시적 마이그레이션 인스트럭션 |
+| `reply` | CPI가 동기식이므로 보통 불필요 |
+| `BankMsg::Send` | System Program 전송 CPI 또는 SPL 토큰 CPI |
+| `WasmMsg::Execute` | Anchor CPI 또는 raw invoke |
+| `ContractError` | Anchor #[error_code] enum 또는 ProgramError |
+| `env.block.time` | Clock::get()?.unix_timestamp |
+| `env.block.height` | Clock::get()?.slot |
+| `info.sender` | 서명자와 계정 제약 조건 |
+| `CW20` | SPL mint와 token account 또는 ATA |
+| `CW721` | SPL mint와 Metaplex 메타데이터 또는 Core |
+| `cw-multi-test` | anchor test, local validator, LiteSVM |
+| `Contract instance` | 프로그램과 하나 이상의 소유 계정 |
+| `Contract admin` | 저장된 authority와 업그레이드 권한 정책 |

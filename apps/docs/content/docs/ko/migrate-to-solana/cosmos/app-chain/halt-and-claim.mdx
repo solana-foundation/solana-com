@@ -1,0 +1,711 @@
+---
+title: "Solana에서 체인 중단 및 클레임"
+sidebarTitle: "중단 및 클레임"
+description: "Cosmos SDK 또는 CosmWasm 앱체인을 종료하고 Solana에서 다시 출시하기 위한 런북: 거버넌스, 체인 중단, 스냅샷, 사전 등록 또는 Cosmos 키 서명을 통한 Merkle 클레임, 베스팅, 프로그램 마이그레이션, 사용자 커뮤니케이션, 폐쇄까지 다룹니다."
+type: guide
+---
+
+운영 중인 Cosmos SDK 또는 CosmWasm 체인을 종료하고 사용자, 자산, 거버넌스, 제품 인프라를 Solana로 옮길 때 이 런북을 사용하세요. 이 런북은 실제 마이그레이션 순서인 의사 결정, 종료 작업, [토큰 아키텍처](/developers/docs/tokens), 주소 연결, Solana 출시, [프로그램 마이그레이션](/developers/docs/core/programs), 사용자 커뮤니케이션, 폐쇄 순으로 진행됩니다.
+
+**이 작업은 조율된 종료와 재출시로 다루세요.** Cosmos 앱체인 마이그레이션은 일상적인 체인 업그레이드가 아닙니다. 운영 중인 레이어 1을 종료하고, 그 체인이 보유하던 의무를 보존하며, 제품, 토큰, 거버넌스, 운영을 Solana에서 다시 출시하는 일입니다.
+
+<Columns cols={3}>
+<Card title="재작성에 앞서 종료 계획부터 세우세요">
+
+대상 프로그램을 확정하기 전에 거버넌스, 검증인 조율, IBC 중단 시점, 거래소 공지, 아카이브 전략을 먼저 확정해야 합니다.
+
+</Card>
+<Card title="토큰 마이그레이션과 제품 마이그레이션을 분리하세요">
+
+스냅샷 규칙, 클레임 플로우, 브리지 메커니즘, 미청구 토큰 정책은 각각 담당자, 운영자, 지원 플레이북을 갖춘 별도의 프로젝트로 명확히 정의해야 합니다.
+
+</Card>
+<Card title="Solana 출시를 프로덕션 전환처럼 진행하세요">
+
+토큰 민트, 메타데이터, 볼트 권한, 클레임 프로그램, 유동성, 거버넌스, 사용자 커뮤니케이션은 모두 리허설하고 근거를 설명할 수 있는 순서로 가동되어야 합니다.
+
+</Card>
+</Columns>
+
+## 시작하기 전에 [#before-you-start]
+
+이 런북은 중단 후 클레임 경로를 다룹니다. Cosmos 체인이 멈추고, 보유자는 Solana에서 잔액을 클레임합니다. 체인이 계속 운영되어야 한다면 대신 [IBC 브리지 가이드](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge)를 따르세요. [앱체인 개요](/developers/docs/migrate-to-solana/cosmos/app-chain)에서 두 경로를 비교하고 Cosmos 개념을 Solana에 대응시켜 볼 수 있습니다.
+
+**사전 조건:** CosmWasm 컨트랙트와 커스텀 모듈을 Solana 프로그램으로 재작성하는 코드 수준의 작업은 [CosmWasm 마이그레이션 가이드](/developers/docs/migrate-to-solana/cosmos/cosmwasm)에서 다룹니다. 아래 단계는 해당 재작성이 계획되었거나 진행 중이라고 가정합니다.
+
+Solana에서 [프로그램](/developers/docs/core/programs)은 실행 가능한 온체인 코드이고, [계정](/developers/docs/core/accounts)은 프로그램이 읽고 쓰는 영속적인 상태이며, [트랜잭션](/developers/docs/core/transactions)은 프로그램에 작업을 요청하는 서명된 instruction 묶음입니다.
+
+[Sentinel](https://github.com/sentinel-official/sentinel-solana)은 이 경로의 레퍼런스 구현입니다. 이 런북 곳곳에 Sentinel의 설계 선택이 나오며, [사례 연구](#case-study-sentinel)에 요약되어 있습니다.
+
+## 0단계: 계획 및 공지 [#planning-announcement]
+
+### 내부 합의
+
+공개 메시지를 내보내기 전에 먼저 진행하세요.
+
+- 목표 중단 기간을 내부적으로 합의하세요. 공개 공지로부터 최소 90일 정도가 적절합니다.
+- 사용자가 보유한 모든 자산을 목록화하세요: 유동 잔액, 스테이킹 잔액, 언본딩, LP 포지션, NFT, 베스팅, 에스크로, 컨트랙트 잔액.
+- 모든 컨트랙트와 모듈을 마이그레이션, 대체, 지원 중단 중 하나로 분류하세요.
+- 활성화된 모든 IBC 채널을 점검하고 외부 릴레이어 운영자와 상대 체인 팀을 파악하세요.
+- 공개 공지 전에 주요 검증인 운영자에게 비공개로 먼저 연락하세요.
+- 공개 마이그레이션 기간이 시작되기 전에 상장된 거래소에 충분한 사전 공지를 하세요.
+- 조율된 사용자 커뮤니케이션 계획을 준비하세요: 모든 채널에서 동시에 공지하고, 사이트, 앱, 블록 익스플로러에 고정 배너 알림을 띄우며, 각각 공식 마이그레이션 안내 페이지로 연결합니다. 6단계의 [채널별 커뮤니케이션 계획](#user-migration)을 템플릿으로 삼아 지금부터 채워 나가세요.
+- 거버넌스 제안서와 기술적 종료 런북을 병행해서 작성하세요.
+- 마이그레이션 포털이 신원 연결과 클레임을 위해 어떤 기능을 해야 하는지 결정하세요.
+
+### 커뮤니티 거버넌스
+
+팀이 공식 거버넌스 없이 검증인 중단을 조율할 수 있더라도, 거버넌스를 건너뛰면 대개 신뢰를 잃게 됩니다. 운영상 깔끔한 방법은 먼저 온도 체크 토론을 게시하고, 이후에 구속력 있는 거버넌스 안건을 올리는 것입니다.
+
+제안서에는 새로운 Solana 자산을 명확하게 설명해야 합니다. 마이그레이션되는 대부분의 대체 가능 토큰은 [SPL 토큰](/developers/docs/tokens)이 됩니다. 즉, 종료되는 Cosmos 체인이 아니라 Solana 토큰 프로그램이 관리하는 토큰입니다.
+
+```text
+Title: [Deprecation Proposal] Shut Down CHAIN_NAME and Migrate to Solana
+
+Summary:
+The team proposes to sunset CHAIN_NAME on DATE, migrate TOKEN to Solana as an SPL token,
+and redirect development resources to the Solana ecosystem.
+
+Rationale:
+- Security, liquidity, ecosystem, or product fit reasons
+- Data supporting the decision
+
+Migration plan:
+- Token migration architecture
+- Smart contract migration path
+- Timeline and exchange coordination
+- Unclaimed token policy
+```
+
+### 권장 일정
+
+```text
+Day 0:   Public announcement and forum proposal
+Day 14:  On-chain governance vote opens
+Day 21:  Governance vote closes
+Day 28:  Migration portal opens and exchange work begins
+Day 90:  Chain halts at the pre-announced block height
+Day 180: Optional migration-claim deadline
+```
+
+커뮤니티 규모가 크다면 기간을 짧게 잡기보다 길게 잡는 편이 좋습니다.
+
+## 1단계: Cosmos 체인 종료(기술) [#cosmos-shutdown]
+
+### 중단 블록 높이 설정
+
+검증인, 거래소, 릴레이어, 사용자가 대응할 수 있도록 충분히 먼 미래의 높이를 선택하세요. 모든 검증인은 동일한 중단 높이를 설정해야 합니다.
+
+```toml
+# ~/.chain/config/app.toml
+halt-height = 12345678
+```
+
+```bash Terminal
+chaind start --halt-height=12345678
+```
+
+중단 블록은 커밋됩니다. 노드는 다음 블록을 처리하기 전에 멈춥니다. 체인이 오래된 Cosmos SDK 버전에서 실행 중이라면, 중단 전에 모든 검증인의 바이너리가 정확히 일치하도록 반드시 확인하세요.
+
+### 최종 상태 내보내기
+
+```bash Terminal
+chaind export --height=12345678 --for-zero-height > final_state.json
+```
+
+내보낸 상태를 잔액 추출과 이후 감사 작업을 위한 정본 기록으로 사용하세요.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.bank.balances' > final_balances.json
+cat final_state.json | jq '.app_state.staking.delegations' > final_delegations.json
+cat final_state.json | jq '.app_state.staking.unbonding_delegations' > final_unbonding.json
+```
+
+### 정본 스냅샷 계산
+
+1:1 토큰 마이그레이션의 경우 은행 잔액, 위임, 언본딩, 인정하려는 모듈 잔액, 보존을 약속한 컨트랙트 측 토큰 잔액을 병합하세요.
+
+```python
+# snapshot_merge.py - pseudocode
+snapshot = {}
+
+for entry in balances:
+    addr = entry["address"]
+    amount = sum(c["amount"] for c in entry["coins"] if c["denom"] == "utoken")
+    snapshot[addr] = snapshot.get(addr, 0) + int(amount)
+
+for delegation in delegations:
+    addr = delegation["delegator_address"]
+    tokens = shares_to_tokens(delegation["shares"], delegation["validator_address"])
+    snapshot[addr] = snapshot.get(addr, 0) + int(tokens)
+
+for entry in unbonding:
+    addr = entry["delegator_address"]
+    for ubd in entry["entries"]:
+        snapshot[addr] = snapshot.get(addr, 0) + int(ubd["balance"])
+```
+
+총합이 보존하려는 공급량과 일치하는 것이 확인될 때까지 파이프라인을 신뢰하지 마세요. Sentinel의 `sentinel-snapshot` 도구는 이 단계를 위한 Go 레퍼런스입니다. 잔액을 읽기 전에 중단 헤더를 검증인 집합의 3분의 2를 초과하는 서명이 담긴 커밋과 대조하고 상태 루트를 다시 계산한 다음, 중단 높이에서 모든 리프와 트레저리를 총 공급량과 대조합니다. 또한 그대로 두면 클레임할 수 없게 되는 모듈 및 IBC 에스크로 주소도 표시합니다.
+
+### IBC 채널 처리
+
+- 중단 전에 릴레이어를 일시 중지해 새로운 패킷이 큐에 들어오지 않도록 하세요.
+- 처리 중인 패킷은 의도적으로 비우거나 타임아웃시키세요.
+- 상대 체인과 릴레이어 운영자에게 모호한 경고가 아닌 구체적인 날짜로 알리세요.
+
+전송(ICS-20) 채널은 `close-init`으로 강제 종료할 수 없습니다. 전송 모듈이 사용자가 시작한 종료를 거부하기 때문입니다. 릴레이어를 일시 중지하고 처리 중인 패킷이 타임아웃되도록 둔 뒤, 중단 날짜에 맞춰 상대 체인과 조율하여 채널을 정리하세요.
+
+### 검증인 오프보딩
+
+- 검증인에게 최종 노드 상태와 서명 상태 파일을 아카이브하도록 요청하세요.
+- 검증인이 사라지기 전에 남은 수수료나 지원 의무를 지급하거나 정산하세요.
+- 중단 높이, 내보내기 절차, 아카이브 요건을 담은 공식 검증인 오프보딩 메모를 게시하세요.
+
+```text
+Subject: Validator Offboarding - Action Required
+
+The chain will halt at block HEIGHT on DATE.
+1. Configure halt-height=HEIGHT
+2. Export final state after halt
+3. Archive your node data to cold storage
+4. Confirm your final commission destination
+```
+
+## 2단계: 토큰 마이그레이션 아키텍처 [#token-migration-architecture]
+
+대부분의 체인 종료에서 가장 깔끔한 설계는 스냅샷 기반의 Merkle 트리 클레이머를 Solana에 두는 것입니다. Cosmos 체인이 중단된 뒤에도 브리지를 유지하는 대신, 잔액을 오프체인에서 확정하고, Solana에 Merkle 루트 하나를 커밋하고, 클레임 볼트에 자금을 채운 다음, 각 사용자가 자신의 권리를 한 번 증명하도록 합니다.
+
+Merkle 루트는 전체 클레임 파일에 대한 간결한 암호학적 커밋먼트입니다. 클레임 볼트는 마이그레이션 공급량으로 채워진 [token account](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)입니다. 클레임 [프로그램](/developers/docs/core/programs)은 각 증명을 검증하고, 정확한 [SPL 토큰](/developers/docs/tokens) 수량을 지급하며, 클레임이 완료되었음을 기록합니다. 동작하는 레퍼런스는 [Merkle 토큰 클레이머 예제](https://github.com/solana-foundation/program-examples/tree/main/tokens/merkle-tree-token-claimer)에서 확인할 수 있습니다.
+
+### 권장 아키텍처: Merkle 트리 클레이머
+
+1. 최종 Cosmos 스냅샷을 생성하고, 인정하려는 잔액 데이터셋을 정규화하세요.
+2. 각 클레임을 결정적 리프로 변환하세요. 사전 등록 방식에서는 리프에 Solana 수령인을 명시합니다: `{index, recipient, amount}`. 서명 클레임 방식에서는 대신 Cosmos 계정을 명시합니다: `{index, cosmos_address, amount}`. [주소 연결](#address-linking)을 참고하세요.
+3. Merkle 트리를 오프체인에서 구성하고, 루트와 전체 스냅샷 산출물을 게시하여 커뮤니티가 검토할 수 있도록 하세요.
+4. Merkle 루트, 볼트 [권한](/developers/docs/references/terminology#authority), [토큰 민트](/developers/docs/references/terminology#token-mint) 또는 토큰 볼트 계정, 클레임 기간을 저장하는 Solana 클레임 프로그램을 배포하세요.
+5. 클레임 볼트에 전체 마이그레이션 공급량을 채워 넣으세요.
+6. 각 클레임 신청자가 자신의 수량, 리프 인덱스, Merkle 증명을 제출하도록 요구하고, 온체인 상태에서 해당 리프를 클레임 완료로 표시한 뒤 SPL 토큰을 전송하세요.
+
+### Solana 클레이머가 관리해야 할 것
+
+아래 Rust 스타일 구조체에서 `Address`는 주소를 나타내는 현재 Solana SDK 타입으로, 계정, 프로그램, 민트, 볼트 또는 지갑의 base58로 인코딩된 [공개 키](/developers/docs/references/terminology#public-key-pubkey)입니다. Anchor 프로그램은 여전히 동일한 32바이트 타입을 `Pubkey`라고 부르며, 이 가이드의 Anchor 스니펫에서 그 이름을 사용하는 이유가 여기에 있습니다.
+
+```rust
+pub struct Distributor {
+    pub merkle_root: [u8; 32],
+    pub mint: Address,
+    pub vault: Address,
+    pub vault_authority_bump: u8,
+    pub claim_window_end_ts: i64,
+}
+
+pub struct ClaimStatus {
+    pub index: u64,
+    pub claimed: bool,
+}
+```
+
+간단한 구현에서는 리프 인덱스마다 [Program Derived Address(PDA)](/developers/docs/core/pda) 또는 비트맵 항목 하나를 두어 이중 클레임을 방지합니다. PDA는 사용자의 개인 키가 아니라 프로그램이 제어하는 결정적 주소입니다. 클레임 [instruction](/developers/docs/core/instructions)은 리프 해시를 다시 계산하고, 저장된 루트에 대해 Merkle 증명을 검증하며, 정확한 SPL 수량을 전송하거나 민팅한 다음, 반환하기 전에 클레임 상태를 기록합니다.
+
+보유자 수가 많다면 클레임을 샤드로 나누세요: 샤드마다 Merkle 루트 하나와 클레임 비트맵 하나를 두고, 샤드는 Cosmos 주소에서 도출합니다. Sentinel은 128개의 샤드를 사용하며 각 샤드의 비트맵 PDA는 최대 8 KiB입니다. 이렇게 하면 증명이 짧게 유지되고 클레임마다 rent를 내는 영수증 계정을 둘 필요가 없습니다.
+
+```rust
+pub fn claim(
+    ctx: Context<Claim>,
+    index: u64,
+    amount: u64,
+    proof: Vec<[u8; 32]>,
+) -> Result<()> {
+    require!(!ctx.accounts.claim_status.claimed, ClaimError::AlreadyClaimed);
+    require!(
+        verify_proof(
+            ctx.accounts.distributor.merkle_root,
+            hash_leaf(index, ctx.accounts.recipient.key(), amount),
+            &proof,
+        ),
+        ClaimError::InvalidProof
+    );
+
+    transfer_from_vault(&ctx, amount)?;
+    ctx.accounts.claim_status.claimed = true;
+    Ok(())
+}
+```
+
+`transfer_from_vault`는 [Cross Program Invocation(CPI)](/developers/docs/core/cpi)이 일어나는 지점입니다. 클레임 프로그램이 SPL Token program을 호출하여 볼트의 토큰을 클레임 신청자의 token account로 옮깁니다. 볼트 권한은 PDA이므로, 프로그램은 개인 키 대신 해당 권한의 시드로 이 CPI에 서명합니다. Anchor에서 전송은 다음과 같습니다:
+
+```rust
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        token::Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+규모상 클레임당 rent가 문제가 된다면, 영수증 계정 대신 Merkle 상태로 사용된 클레임을 추적하는 rent가 필요 없는 변형을 쓸 수 있습니다. 각 클레임은 해당 리프가 저장된 사용 완료 클레임 루트에 아직 없다는 배제 증명과, 그 리프가 포함된 갱신된 루트를 함께 제출합니다. 프로그램은 두 가지를 같은 형제 경로로 검증한 뒤 루트를 그 자리에서 교체합니다. Solana Foundation의 [private-channel escrow 프로그램](https://github.com/solana-foundation/solana-private-channels/blob/main/private-channel-escrow-program/program/src/processor/release_funds.rs)이 희소 Merkle 트리로 이 패턴을 구현합니다. 관리 비용이 더 저렴하고 클레임 신청자의 rent 부담이 사라지는 대신, 루트 계정에서 클레임이 직렬화되고 증명 서비스가 계속 변하는 사용 완료 집합을 추적해야 합니다.
+
+### 이 아키텍처가 대체로 더 나은 이유
+
+- 종료 후 실시간 크로스체인 릴레이가 아니라 정본 잔액 내보내기 하나만 있으면 됩니다.
+- 누구나 게시된 클레임 파일을 감사하고 출시 전에 Merkle 루트를 다시 계산해 볼 수 있습니다.
+- 온체인 프로그램은 증명 검증, 토큰 지급, 재생 방지로 작게 유지됩니다.
+- 실패한 클레임이 특정 리프, 증명, 수령 주소와 연결되므로 지원 운영이 더 단순해집니다.
+
+### 미청구 토큰 정책
+
+| 정책 | 설명 | 장단점 |
+| --- | --- | --- |
+| 소각 | 기간이 지나면 미청구 잔액이 사라집니다. | 단순하지만 가혹합니다. |
+| 커뮤니티 트레저리 | 미청구 잔액이 멀티시그 또는 DAO 관리로 이동합니다. | 유연하지만 정치적으로 민감합니다. |
+| 연장 클레임 에스크로 | 거버넌스가 관리하는 에스크로에서 더 긴 클레임 기간 동안 잔액을 보관합니다. | 사용자 친화적이지만 운영 작업이 더 많습니다. |
+| 영구 프로그램 에스크로 | 기한 없이 미청구 잔액을 프로그램 에스크로에서 영원히 클레임할 수 있게 둡니다. | 사용자에게 가장 우호적이지만, "실제" 유통량이 영구적으로 불확실하게 남습니다. |
+| 감소형 클레임 | 클레임 프로그램에 감소 계수를 넣습니다. 예를 들어 첫 1년은 할당량의 100%를 주고, 이후 선형으로 줄어 2년 차에 0이 되도록 합니다. | 급격한 마감 없이 긴박감을 주지만, 프로그램 로직이 늘어나고 감소분을 보낼 대상도 여전히 필요합니다. |
+
+에스크로 기반의 긴 클레임 기간 또는 영구 클레임 기간은 일반 사용자에게 가장 우호적인 선택인 경우가 많습니다.
+
+## 주소 연결 [#address-linking]
+
+Cosmos 사용자는 보통 secp256k1 키 기반의 Bech32 인코딩 계정 주소를 보유하고, Solana 지갑은 base58로 인코딩된 Ed25519 [공개 키](/developers/docs/references/terminology#public-key-pubkey)를 사용합니다. 둘 중 어느 쪽도 다른 쪽에서 도출할 수 없으므로, 모든 클레임에는 Solana에서 토큰을 받는 사람이 스냅샷에 있는 Cosmos 계정을 제어한다는 것을 증명할 방법이 필요합니다.
+
+설계에서 계층을 분리해 두세요: Bech32는 주소 형식이고, Cosmos 계정 키는 보통 트랜잭션 서명용 secp256k1이며, 검증인 합의 키는 완전히 다른 신원입니다. 검증인 키나 노드 운영자 신원이 사용자 클레임에 대응되어야 한다고 가정하지 마세요.
+
+주소를 연결하는 방법은 두 가지입니다. 많은 마이그레이션이 두 방법을 모두 제공합니다.
+
+|  | 사전 등록 | 서명 클레임 |
+| --- | --- | --- |
+| 보유자가 행동하는 시점 | 스냅샷 이전, Cosmos에서 | 스냅샷 이후, Solana에서 |
+| 리프에 담기는 내용 | Solana 수령인 | Cosmos 주소 |
+| 클레임 프로그램이 확인하는 것 | 서명자가 리프에 있는 수령인과 같은지 | Solana 수령인에 대한 Cosmos 키의 secp256k1 서명 |
+| 지갑 요건 | 중단 전의 모든 Cosmos 지갑 | 임의 데이터에 서명할 수 있는 Cosmos 지갑(ADR-036), 예: Keplr의 `signArbitrary` |
+| 놓친 보유자 | 대체 경로가 필요합니다 | 프로그램이 허용하는 언제든지 클레임할 수 있습니다 |
+
+### 옵션 1: 사전 등록
+
+스냅샷 전에 사용자가 Cosmos에서 자신의 Solana 주소를 등록하도록 하면, 마이그레이션 산출물에 의도한 수령 주소가 이미 포함됩니다. 그러면 클레임 프로그램은 서명자가 리프의 수령인과 일치하는지만 확인하면 됩니다.
+
+#### 예시: 사전 등록 레코드
+
+```json
+{
+  "cosmos_address": "osmo1...",
+  "solana_address": "7Yp...base58...",
+  "snapshot_height": 12345678,
+  "nonce": "migration-v1"
+}
+```
+
+### 옵션 2: Cosmos 키를 이용한 서명 클레임
+
+보유자는 원래의 Cosmos 키로 대금을 받을 Solana 지갑을 명시한 메시지에 서명합니다. 클레임 프로그램은 그 서명에서 secp256k1 공개 키를 복구하고, 그 키로부터 Cosmos 주소를 도출한 뒤, 해당 주소에 대한 Merkle 증명을 확인합니다. 스냅샷 전에 해야 할 일이 없고, 수혜자가 서명으로 고정되므로 트랜잭션 비용은 누구든 대신 낼 수 있습니다.
+
+Cosmos 지갑이 임의 데이터 서명을 위해 이미 지원하는 ADR-036 형식을 사용하세요. 지갑은 다음 amino JSON 서명 문서의 SHA-256 해시에 서명합니다:
+
+```json
+{
+  "account_number": "0",
+  "chain_id": "",
+  "fee": { "amount": [], "gas": "0" },
+  "memo": "",
+  "msgs": [
+    {
+      "type": "sign/MsgSignData",
+      "value": {
+        "data": "BASE64(claim:SOLANA_BENEFICIARY:ROOTS_COMMITMENT_HEX:CLAIM_PROGRAM_ID)",
+        "signer": "osmo1..."
+      }
+    }
+  ],
+  "sequence": "0"
+}
+```
+
+위 서명 문서는 읽기 쉽도록 들여쓰기되어 있습니다. 실제로 지갑이 서명하는 바이트열은 다릅니다. 같은 문서를 공백 없는 압축 JSON으로 만들고, 모든 수준에서 키를 알파벳순으로 정렬하며, `data`는 패딩이 포함된 표준 base64로 인코딩한 것입니다. 프로그램은 해싱 전에 정확히 그 바이트를 재구성해야 하며, 그렇지 않으면 유효한 지갑 서명도 검증에 실패합니다. 다음 테스트 벡터로 구현을 확인하세요:
+
+```text
+Payload (UTF-8):
+claim:9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin:00000000000000000000000000000000000000000000000000000000000000aa:Claim1111111111111111111111111111111111111
+
+Signer:
+osmo1example
+
+Signed bytes (compact JSON, keys sorted, data as padded standard base64):
+{"account_number":"0","chain_id":"","fee":{"amount":[],"gas":"0"},"memo":"","msgs":[{"type":"sign/MsgSignData","value":{"data":"Y2xhaW06OXhRZVd2RzgxNmJVeDlFUGpIbWFUMjN5dlZNMlpXYnJycFpiOVB1c1ZGaW46MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhYTpDbGFpbTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=","signer":"osmo1example"}}],"sequence":"0"}
+
+SHA-256 of the signed bytes:
+09a87f23fa7dd8b180b992efb6fd8c4f1616844e230c8cb785495b211c397ea9
+```
+
+서명이 커밋해야 하는 모든 내용을 페이로드에 넣으세요: 수혜자, 스냅샷 루트에 대한 커밋먼트, 클레임 프로그램 ID. 마지막 두 가지가 없으면 한 배포나 데이터셋에 대한 서명을 다른 곳에 재생 공격으로 쓸 수 있습니다. 프로그램 쪽에서는 [`sol_secp256k1_recover`](/developers/docs/core/programs/syscall-reference) 시스콜을 사용합니다:
+
+```rust
+// Sketch of the claim check. Helpers such as adr036_sign_doc, is_high_s,
+// compress, hash160, and hash_leaf are yours to implement. adr036_sign_doc must
+// return the exact compact, sorted-key bytes shown in the test vector above.
+let payload = format!(
+    "claim:{}:{}:{}",
+    beneficiary,               // Solana wallet that receives the tokens
+    hex(&roots_commitment),    // ties the signature to this snapshot
+    crate::ID,                 // ties the signature to this program
+);
+let digest = sha256(adr036_sign_doc(&cosmos_address, payload.as_bytes()).as_bytes());
+
+require!(!is_high_s(&signature), ClaimError::MalleableSignature);
+let key = secp256k1_recover(&digest, recovery_id, &signature)
+    .map_err(|_| ClaimError::BadSignature)?;
+
+// A Cosmos account address is RIPEMD160(SHA256(compressed public key)).
+require!(
+    hash160(&compress(&key.to_bytes())) == cosmos_address_bytes,
+    ClaimError::WrongSigner
+);
+require!(
+    verify_proof(root, hash_leaf(index, &cosmos_address_bytes, amount), &proof),
+    ClaimError::InvalidProof
+);
+```
+
+프로덕션에서 중요한 세부 사항:
+
+- **high-S 서명은 거부하세요.** 복구 전에 거부해야 각 클레임에 유효한 서명이 정확히 하나만 존재합니다.
+- **지갑이 복구 ID를 반환하지 않으면 두 가지를 모두 시도하세요.** 복구는 실패한 클레임에 비하면 비용이 낮습니다.
+- **트랜잭션을 한 번도 보내지 않은 계정을 처리하세요.** 이런 계정의 공개 키는 온체인에 없으므로 스냅샷에 포함할 수 없습니다. 리프에 플레이스홀더 키를 커밋하고, 해시가 주소와 일치하는 복구 키라면 무엇이든 허용하세요.
+- **사용 가능한 키가 없는 계정**, 예를 들어 모듈 계정과 IBC 에스크로 주소는 서명할 수 없습니다. 이들의 잔액은 클레임 불가능한 상태로 두지 말고 트레저리로 보내세요.
+
+Sentinel의 디스트리뷰터는 샤드 루트와 베스팅을 포함해 이 플로우를 처음부터 끝까지 구현합니다. [sentinel-solana](https://github.com/sentinel-official/sentinel-solana)의 `sentinel-programs/programs/distributor`와 `distributor_adr036` 크레이트를 참고하세요.
+
+## 3단계: Solana 출시 [#launching-on-solana]
+
+### SPL 토큰 생성
+
+[SPL 토큰](/developers/docs/tokens)에는 토큰의 소수점 자릿수, 공급량 제어, 권한을 정의하는 [민트 계정](/developers/docs/tokens#mint-account)이 있습니다. 마이그레이션되는 토큰의 정밀도를 신중하게 맞추고, 전송 수수료, 메타데이터, 컴플라이언스 제어 같은 기능이 필요한지에 따라 표준 [Token Program](/developers/docs/references/terminology#token-program)을 쓸지 [Token Extensions](/developers/docs/tokens/extensions)를 쓸지 결정하세요.
+
+```bash Terminal
+solana-keygen new --outfile migration-authority.json
+solana config set --keypair migration-authority.json
+solana config set --url mainnet-beta
+
+spl-token create-token --decimals 6 > token_address.txt
+```
+
+[mainnet-beta](/developers/docs/references/terminology#cluster)는 Solana의 프로덕션 클러스터입니다. 이 명령을 실제로 실행하기 전에 로컬 validator 또는 devnet에서 전체 출시 과정을 리허설하세요.
+
+어차피 클레임 프로그램을 배포하므로, CLI keypair 대신 그 프로그램에서 민트를 결정적으로 생성하는 방안을 고려하세요. 프로그램이 제어하는 권한을 가진 [PDA](/developers/docs/core/pda)에서 민트를 초기화하면 민트 주소가 프로그램에서 도출되고, 권한 이양이 운영 절차가 아니라 명시적인 프로그램 로직이 됩니다. [create-token 프로그램 예제](https://github.com/solana-foundation/program-examples/tree/main/tokens/create-token)에서 프로그램 코드로 민트를 생성하는 방법을 볼 수 있습니다.
+
+### 메타데이터 추가
+
+[토큰 메타데이터](/developers/docs/tokens/metaplex)가 없으면 지갑과 애그리게이터에 알아보기 어려운 민트 주소가 그대로 표시됩니다. 사용자를 새 체인으로 안내하기 전에 반드시 해결하세요.
+
+Token Program과 Token-2022의 민트 모두에서 동작하는 [Metaplex Token Metadata 프로그램](/developers/docs/tokens/metaplex)으로 연결하거나, Token-2022로 민트를 만들었다면 기본 제공되는 [메타데이터 확장](/developers/docs/tokens/extensions/metadata)을 사용하세요. CLI 대신 스크립트로 출시한다면 [토큰 민트 생성](/developers/docs/tokens/basics/create-mint)에서 같은 단계를 코드로 안내하며, 마지막에 두 가지 메타데이터 옵션 링크도 제공합니다. 어느 방법이든 직접 호스팅하는 JSON 파일을 가리킵니다:
+
+```json
+{
+  "name": "Your Token Name",
+  "symbol": "TKN",
+  "description": "Migrated from CHAIN_NAME Cosmos chain to Solana.",
+  "image": "https://your-metadata-server.com/logo.png",
+  "external_url": "https://yourproject.com"
+}
+```
+
+### 공급량 민팅 및 권한 잠금은 신중하게
+
+```bash Terminal
+spl-token create-account MINT_ADDRESS
+spl-token mint MINT_ADDRESS 1000000000
+spl-token authorize MINT_ADDRESS mint --disable
+spl-token authorize MINT_ADDRESS freeze --disable
+```
+
+민트 권한은 더 많은 토큰을 생성할 수 있고, 동결 권한은 token account를 동결할 수 있습니다. 공급량, 볼트 보관, 운영 서명자를 확인한 후에만 이러한 [권한](/developers/docs/references/terminology#authority)을 폐기하세요. 권한을 비활성화하면 되돌릴 수 없습니다.
+
+### 멀티시그, 토큰 목록, 유동성
+
+- 트레저리와 마이그레이션 볼트의 제어권을 [Squads](https://squads.xyz) 같은 멀티시그로 이전하세요.
+- 첫날 필요한 트레저리 자산을 브리지하세요. 네이티브 USDC는 Circle의 [Cross-Chain Transfer Protocol](https://developers.circle.com/cctp)을 통해 Cosmos(Noble)에서 Solana로 이동하며, 그 외 자산은 소액 전송으로 먼저 리허설을 마친 검증된 브리지 경로가 필요합니다.
+- 컷오버 주간 전에 배포, rent, 수수료 납부자(fee payer)용으로 운영 지갑에 메인넷 SOL을 충전하고, 생태계 지원 프로그램은 [Solana Foundation 보조금 및 펀딩 페이지](https://solana.org/grants-funding)를 확인하세요.
+- 사용자가 의존할 거래소와 레지스트리에 토큰 메타데이터를 제출하세요.
+- 마이그레이션 수요가 몰리기 전에 의미 있는 유동성 거래처를 최소 하나는 초기 유동성으로 확보하세요.
+
+## 4단계: 스마트 컨트랙트/프로그램 마이그레이션 [#program-migration]
+
+컨트랙트 재작성 자체는 [CosmWasm 마이그레이션 가이드](/developers/docs/migrate-to-solana/cosmos/cosmwasm)에서 다룹니다. 운영 측면에서 이 단계는 어떤 라이브 체인 상태를 반드시 유지해야 하는지, 그리고 이를 Solana 계정으로 어떻게 표현할지 결정하는 단계입니다.
+
+### 모든 컨트랙트와 모듈을 분류하기
+
+```text
+Category A - Migrate with state
+Category B - Migrate logic only
+Category C - Deprecate
+Category D - Replace with native Solana equivalents
+```
+
+카테고리 A에 해당하는 항목은 마이그레이션 작업을 작성하기 전에 대상 [계정 레이아웃](/developers/docs/core/accounts)을 먼저 설계하세요. Solana 프로그램은 상태를 저장하지 않는 실행 파일이므로, 지속되어야 하는 잔액, 포지션, 스케줄, 설정은 해당 프로그램이 소유한 계정에 저장되어야 합니다.
+
+### 베스팅 마이그레이션
+
+베스팅 스케줄 같은 금융 의무는 정확하게 처리해야 합니다. 임시 스프레드시트가 아니라 명시적으로 내보내서 동등한 Solana 상태로 초기화하세요. Solana 프로그램용 Rust 프레임워크인 [Anchor](/developers/docs/references/terminology#anchor)에서 `#[account]`는 Solana 계정으로 직렬화될 구조체를 표시합니다.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.wasm.contracts' |   python3 extract_vesting.py > vesting_positions.json
+```
+
+```rust
+#[account]
+pub struct VestingSchedule {
+    pub recipient: Pubkey,
+    pub total_amount: u64,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+    pub claimed_amount: u64,
+    pub bump: u8,
+}
+```
+
+이 상태를 둘러싼 프로그램에는 두 가지 인스트럭션이 필요합니다. 토큰을 잠그는 예치 인스트럭션과, 시간이 지나 잠금 해제된 만큼만 지급하는 클레임 인스트럭션입니다.
+
+- **`create_new_vest`:** 스케줄을 기록하기 전에 검증하세요. 금액은 0보다 커야 하고, `start_timestamp`는 `end_timestamp`보다 앞서야 하며, 수령인은 내보낸 Cosmos 데이터와 일치해야 합니다. `[b"vesting", recipient]`와 같은 안정적인 seed로 스케줄 [PDA](/developers/docs/core/pda)를 초기화하고, bump를 저장하고, `claimed_amount`를 0으로 설정한 뒤, 전체 할당량을 같은 트랜잭션 안에서 프로그램의 PDA 권한이 소유한 볼트로 전송하세요. 그래야 자금이 없는 스케줄이 존재할 수 없습니다.
+- **`claim_vest`:** 클레임하는 사람이 서명하고 `schedule.recipient`와 일치하도록 요구하고, Clock sysvar에서 현재 시간을 읽어 checked math로 베스팅된 금액을 계산하세요. 타임스탬프 사이의 선형 보간에 내보낸 클리프 규칙을 더합니다. `vested - claimed_amount`만큼 지급하되, PDA 서명자를 통해 볼트에서 전송하기 전에 `claimed_amount`를 먼저 업데이트하고, 새로 베스팅된 것이 없는 클레임은 거부하세요.
+
+처음부터 설계할 필요는 없습니다. Solana developer bootcamp의 [token-vesting 프로젝트](https://github.com/solana-developers/developer-bootcamp-2024/tree/main/project-8-token-vesting)는 정확히 이 인스트럭션 구조(스케줄 계정 생성 후, 클리프 처리를 포함한 Clock 기반 클레임)를 갖춘 빌드 가능한 Anchor 프로그램이며, Bonfida의 [token-vesting 프로그램](https://github.com/Bonfida/token-vesting)은 Kudelski 감사를 받아 메인넷에 배포된 구현입니다. 내보낸 스케줄이 표준적인 클리프+선형 형태라면, 커스텀 프로그램을 운영하는 대신 [Jupiter Lock](https://lock.jup.ag)이나 [Streamflow](https://streamflow.finance) 같은 기존 베스팅 제품에 로드하는 방법도 고려해 보세요.
+
+베스팅 계정이 토큰 마이그레이션에 포함된다면 클레임 자체에 함께 담을 수도 있습니다. Sentinel의 리프에는 유동 수량, 잠금 수량, 베스팅 스케줄의 해시가 들어 있습니다. 클레임 시점에 프로그램은 유동 부분을 지급하고, 스케줄을 해시와 대조해 검증한 뒤, 잠금 부분에 대한 베스팅 계정을 엽니다. 이 계정은 누구나 트리거하여 잠금 해제된 토큰을 수혜자에게 지급할 수 있습니다. 규모가 큰 스케줄은 하나의 트랜잭션에 들어가지 않기 때문에 먼저 버퍼 계정에 나누어 업로드합니다.
+
+### NFT 마이그레이션
+
+CW721 메타데이터는 보기보다 Solana의 것과 비슷합니다. CW721 토큰은 `token_uri`를 통해 오프체인 JSON을 가리키며(또는 메타데이터 확장에 동일한 필드를 온체인으로 저장하며), 이 필드들은 OpenSea 방식의 표준을 따릅니다. [Metaplex JSON](https://www.metaplex.com/docs/smart-contracts/core/json-schema#json-schema-fields)은 핵심 필드를 공유하므로 `name`, `description`, `image`, `animation_url`, `external_url`, `attributes`는 대개 그대로 이전되며, 형식이 올바른 기존 `token_uri`는 그대로 재사용할 수 있는 경우가 많습니다.
+
+차이점은 의도적으로 매핑하세요. Metaplex JSON은 `category`와 파일마다 URI와 MIME 타입을 담은 `properties.files` 배열도 요구하고, 로열티 설정은 JSON에서 Metaplex Core Royalties Plugin 같은 온체인 로열티 설정으로 옮겨지며, `background_color`나 `youtube_url` 같은 CW721 전용 필드는 직접 대응되는 항목이 없습니다. 직접 관리하지 않는 메타데이터나 미디어는 소스 체인이 중단되기 전에 영구적인 스토리지로 옮겨 호스팅하세요.
+
+- 클레임 로직을 작성하기 전에 [Solana NFT 또는 디지털 자산 표준](/developers/docs/tokens/metaplex)을 선택하세요. 대규모 컬렉션의 경우 [Bubblegum 압축 NFT](https://www.metaplex.com/docs/smart-contracts/bubblegum-v2)를 쓰면 대량 민팅 비용을 감당할 수 있는 수준으로 유지할 수 있지만(자산 100만 개 기준 총 약 5 SOL), 지갑과 마켓플레이스는 단순한 계정 조회가 아닌 DAS-API 인덱서를 통해 이를 읽으므로 대상 도구가 이를 지원하는지 먼저 확인하세요.
+- 외부 연동이 의존하는 출처 정보와 식별자는 의도적으로 보존하세요.
+- 토큰 클레이머와 동일한 Merkle 패턴으로 배포하세요. CW721 소유권을 `{contract, token_id, owner, solana_address}` 리프로 스냅샷하고, 루트를 게시한 뒤, 각 소유자가 대응하는 Solana 자산의 민트를 클레임하도록 합니다(압축 자산의 경우 클레임 인스트럭션이 CPI로 Bubblegum을 호출해 민팅합니다).
+
+### DeFi 포지션
+
+**유동성 포지션:** LP 잔액과 마이그레이션 시점에 반영해야 하는 자산 비율을 스냅샷하세요. 사용자에게 마이그레이션된 LP 포지션, 기초 자산, 또는 Solana의 새로운 유동성 프로그램 항목 중 무엇을 제공할지 결정하세요.
+
+**대출 및 차입:** 담보, 부채, 리스크 상태를 스냅샷하세요. 부실 채권과 정책 예외는 마이그레이션 전에 해결하여 새로운 환경으로 지급불능 상태를 가져오지 않도록 하세요.
+
+**위임과 보상:** 스테이킹, 대기 중인 언본딩, 누적 보상이 Solana 측 제품에 어떻게 매핑될지 정의하세요.
+
+### 일반적으로 1:1로 마이그레이션되지 않는 것
+
+- **밸리데이터 운영:** 이전 후에는 앱이 전용 밸리데이터 세트를 더 이상 소유하지 않습니다.
+- **IBC 채널과 클라이언트 상태:** 그대로 포팅하기보다 새로운 크로스체인 연동 계획이 필요합니다.
+- **모듈 내부 구조:** Cosmos 모듈 파라미터와 스토어 레이아웃은 Solana 계정 레이아웃으로 깔끔하게 매핑되는 경우가 드뭅니다.
+- **인덱서 가정:** 대시보드와 지원 도구는 보통 Solana 계정과 로그를 중심으로 구축된 새로운 읽기 모델이 필요합니다.
+
+### Solana에서 고려해야 할 제약 사항
+
+- **프로그램은 상태를 저장하지 않습니다:** 지속되어야 하는 마이그레이션 데이터는 실행 파일 안이 아닌 계정에 저장되어야 합니다.
+- **계정 할당에는 비용이 듭니다:** 계정 크기, rent, 리사이즈 전략은 마이그레이션 설계와 사용자 경험 모두에 영향을 줍니다.
+- **트랜잭션 크기에는 한계가 있습니다:** 대규모 클레임, 증명 페이로드, 팬아웃 작업은 여러 인스트럭션이나 배치로 나누어야 할 수 있습니다.
+- **트랜잭션당 컴퓨트는 유한합니다:** 비용이 큰 검증이나 다중 프로그램 플로우는 프로덕션 롤아웃 전에 예산 책정과 프로파일링이 필요합니다.
+- **운영 작업은 재시작이 가능해야 합니다:** 대규모 마이그레이션은 재시도, 부분 완료, 이어서 실행하는 상황을 전제로 해야 합니다.
+- **읽기 모델은 오프체인으로 옮겨가는 경우가 많습니다:** 대시보드, 감사, 지원 도구는 보통 온체인 쿼리 진입점이 아니라 인덱싱된 계정 데이터에 의존합니다.
+
+## 5단계: 거버넌스 마이그레이션 [#governance-migration]
+
+[Realms](https://realms.today)는 Solana의 주요 DAO 및 트레저리 관리 인터페이스입니다. Solana 거버넌스 프로그램인 [SPL Governance](https://github.com/solana-labs/solana-program-library/tree/master/governance) 위에서 동작하며, 제안 워크플로, 투표 설정, DAO 트레저리, 그리고 트레저리 전송이나 [프로그램 업그레이드](/developers/docs/core/programs/program-deployment) 같은 작업에 대한 거버넌스 실행을 제공합니다.
+
+Cosmos 체인이 시그널링, 트레저리 제어, 업그레이드 승인에 온체인 거버넌스를 사용했다면, Solana 네이티브에서 가장 가까운 대상은 보통 Realm과 하나 이상의 거버넌스 트레저리입니다. 이 마이그레이션은 일대일 대응이 아닙니다. Cosmos 거버넌스는 체인 상태를 제어하는 반면, Solana 거버넌스는 보통 자산, 프로그램 권한, 운영 워크플로를 제어합니다.
+
+| Cosmos 모델 | Solana 대상 |
+| --- | --- |
+| 텍스트 제안 | Snapshot 또는 기타 오프체인 거버넌스 프로세스 |
+| 파라미터 변경 | 거버넌스 관리자 프로그램 또는 멀티시그가 제어하는 프로그램 권한 |
+| 업그레이드 제안 | Squads 또는 유사한 통제형 업그레이드 권한 플로우 |
+| 커뮤니티 풀 | Realms 또는 트레저리 멀티시그 |
+
+### Realms vs. Squads
+
+둘 다 트레저리 관리로 설명되기 때문에 혼동하기 쉽지만, 해결하는 문제는 서로 다릅니다:
+
+- **[Realms](https://realms.today)는 토큰 가중 거버넌스입니다.** 투표권은 Realm에 예치된 커뮤니티(또는 카운슬) 토큰에서 나오고, 제안은 토큰 보유자가 투표하며, 통과된 제안은 해당 인스트럭션을 온체인에서 실행합니다. Cosmos의 `x/gov` 모듈 및 커뮤니티 풀과 가장 유사합니다.
+- **[Squads](https://squads.xyz)는 멀티시그입니다.** 지정된 소수의 멤버 키가 M-of-N 임계값에 따라 트랜잭션을 승인하며, 토큰 투표는 관여하지 않습니다. 일상적인 트레저리 운영, 프로그램 업그레이드 권한, 민트 또는 프리즈 권한 같은 운영 수탁을 위한 도구입니다.
+
+대부분의 팀은 둘 다 사용합니다. 커뮤니티 차원의 의사결정과 커뮤니티 트레저리는 Realm에 두고, 운영 권한과 운영 자금은 DAO에 책임을 지는 Squads 멀티시그에 둡니다.
+
+### 거버넌스를 깔끔하게 마이그레이션하는 방법
+
+- 트레저리 제어권과 프로그램 권한이 필요 이상으로 오래 임시 서명자에게 있지 않도록, 토큰 출시 전 또는 출시와 함께 Realms에서 새 DAO를 만드세요.
+- 거버넌스 권한을 마이그레이션된 커뮤니티 토큰에서 가져올지, 카운슬 토큰에서 가져올지, 아니면 규모가 작은 카운슬이 긴급 운영을 처리하는 이중 구조로 할지 결정하세요.
+- 트레저리 자산, 민트 권한, 프리즈 권한, 업그레이드 권한을 배포자 지갑에 두지 말고 의도적으로 거버넌스 계정으로 옮기세요.
+- 반복되는 Cosmos 제안 유형을 명시적인 Solana 작업으로 다시 작성하세요. 트레저리 전송, 관리자 프로그램을 통한 파라미터 업데이트, 거버넌스 실행을 통한 프로그램 업그레이드가 이에 해당합니다.
+
+### 실무 매핑
+
+업그레이드 권한이란 업그레이드 가능한 Solana 프로그램의 실행 코드를 교체할 수 있는 서명자입니다. Cosmos의 소프트웨어 업그레이드 제안은 보통 해당 권한이 거버넌스로 이전된 후 Solana 프로그램 업그레이드 제안이 됩니다. 트레저리와 커뮤니티 풀 관련 결정은 보통 거버넌스 지갑이 실행하는 Realms 트레저리 제안이 됩니다.
+
+핵심 설계 선택은 누가 제안하고 누가 거부할 수 있는지입니다. 많은 마이그레이션은 안전을 위해 카운슬이 제어하는 Realm으로 시작한 뒤, 토큰, 트레저리, 프로그램 권한이 Solana에서 안정되면 더 폭넓은 토큰 투표로 확장합니다.
+
+## 6단계: 사용자 마이그레이션 및 커뮤니케이션 [#user-migration]
+
+### 커뮤니케이션 계획
+
+[계획 및 공지](#planning-announcement) 단계에서 작성한 계획이며, 이제 실제 날짜에 맞춰 실행됩니다. 0일차는 공식 발표일입니다.
+
+| 채널 | 시기 | 목적 |
+| --- | --- | --- |
+| 블로그 게시글 | 0일차 | 전체 배경, 타임라인, 마이그레이션 방식 |
+| Discord, Telegram, X | 0일차 | 짧은 공지와 반복 리마인더 |
+| 이메일 | 0일차 | 기존 사용자 및 파트너에게 직접 안내 |
+| 사이트, 앱, 익스플로러 배너 | 0일차부터 중단까지 | 지속적인 카운트다운과 공식 마이그레이션 안내 페이지 링크 |
+| 밸리데이터 및 거래소 아웃리치 | 공식 출시 전 | 운영 사전 안내 및 컷오버 조율 |
+
+### 마이그레이션 포털 요구 사항
+
+- 하나의 플로우에서 Cosmos 지갑과 Solana 지갑을 함께 연결하세요. Solana 측에서는 [wallet-adapter](https://github.com/anza-xyz/wallet-adapter)가 검증된 React 연동이며, [@solana/kit react-app 예제](https://github.com/anza-xyz/kit/tree/main/examples/react-app)는 최신 wallet-standard 훅 기반의 완전한 연결 및 로그인 플로우를 보여줍니다.
+- 공식 스냅샷을 기준으로 자격 여부와 클레임 가능 수량을 표시하세요.
+- 선택한 주소 연결 방식을 지원하세요. 사전 등록된 대상 주소를 보여주거나, [서명 클레임](#address-linking)을 위해 Cosmos 지갑에 ADR-036 서명을 요청하세요.
+- 상태 추적, 트랜잭션 서명, 사용자가 볼 수 있는 감사 추적을 제공하세요.
+
+포털은 [토큰 마이그레이션 아키텍처](#token-migration-architecture)의 클레임 프로그램 위에 구축된 프론트엔드입니다. 게시된 클레임 파일에서 사용자의 리프를 조회하고, Merkle 증명을 가져와 클레임 트랜잭션을 제출하며, 결과로 나온 서명을 감사 추적으로 표시합니다.
+
+### 거래소 조율
+
+수탁형 플랫폼에는 새 민트 주소, 전환 비율, 컷오버 날짜, 테스트 트랜잭션, 그리고 실제 기술 담당자 연락처가 필요합니다. 대형 거래소는 보통 커뮤니티보다 더 긴 사전 공지 기간이 필요합니다.
+
+## 7단계: Cosmos 인프라 폐기 [#decommissioning]
+
+### 먼저 모든 것을 목록화하세요
+
+Solana에서 [RPC](/developers/docs/rpc) 서비스는 지갑, 인덱서, 대시보드, 지원 도구에 계정 및 트랜잭션 데이터를 제공합니다. Solana 측 제품이 기준 데이터가 되는 동안 사용자가 이력을 확인할 수 있도록 Cosmos RPC, LCD, gRPC, 익스플로러 인프라를 충분히 유지하세요.
+
+```text
+Validators:
+  - primary validator
+  - sentry nodes
+  - seed nodes
+
+API and RPC:
+  - public RPC
+  - LCD or REST
+  - gRPC
+  - websocket
+
+Indexers and explorers:
+  - Mintscan, Big Dipper, internal explorer
+
+Relayers:
+  - Hermes or Go Relayer instances
+
+Storage and DNS:
+  - databases
+  - snapshots
+  - subdomains
+```
+
+### 종료 전에 아카이브하기
+
+```bash Terminal
+tar -czf chain-archive-final-$(date +%Y%m%d).tar.gz ~/.chain/
+aws s3 cp chain-archive-final-*.tar.gz s3://your-archive-bucket/
+
+chaind export --height=HALT_HEIGHT > final_state_archive.json
+gzip final_state_archive.json
+aws s3 cp final_state_archive.json.gz s3://your-archive-bucket/
+```
+
+이 아카이브는 법적 지원, 사용자 분쟁, 트레저리 감사 가능성, 이력 검증에 중요합니다.
+
+### 폐기 순서
+
+1. 릴레이어를 중지하세요.
+2. 밸리데이터를 중단하고 최종 상태를 내보내세요.
+3. 사용자와 익스플로러가 이력을 조회할 수 있도록 읽기 전용 RPC 또는 LCD 서비스를 충분히 오래 유지하세요.
+4. 기존 애플리케이션 도메인을 새 Solana 제품으로 리디렉션하세요.
+5. 기존 인프라를 조용히 종료하지 말고 명시적인 아카이브 또는 종료 상태로 전환하세요.
+
+### 레지스트리 및 DNS 정리
+
+- chain-registry와 공개 문서를 업데이트하여 해당 체인이 종료되었음을 표시하세요.
+- 릴레이어 운영자와 카운터파티에 알리세요.
+- 기존 RPC, LCD, 애플리케이션 도메인을 공지된 일정에 따라 리디렉션하거나 종료하세요.
+- 가능한 마켓 데이터 화면에서 기존 토큰 식별자를 지원 중단으로 표시하세요.
+
+## 전체 마이그레이션 체크리스트 [#full-migration-checklist]
+
+### 의사결정 및 계획
+
+- 목적지 체인, 마이그레이션 범위, 중단 기간에 대해 내부적으로 합의하세요.
+- 법률 검토와 자산 목록 작성을 완료하세요.
+- 컨트랙트와 모듈을 마이그레이션, 대체, 지원 중단으로 분류하세요.
+- IBC 채널, 릴레이어, 카운터파티, 밸리데이터, 거래소 의존성을 감사하세요.
+
+### 커뮤니티 및 커뮤니케이션
+
+- 구속력 있는 거버넌스 조치 전에 포럼에 배경 설명을 게시하세요.
+- 공개 후 수요가 몰리기 전에 거래소, 밸리데이터, 릴레이어, 카운터파티와 조율하세요.
+- 정확한 날짜와 블록 높이를 포함한 반복 리마인더 일정을 게시하세요.
+
+### Cosmos 종료
+
+- 모든 밸리데이터에서 중단 블록 높이를 설정하고 확인하세요.
+- 릴레이어를 일시 중지하고 필요한 경우 IBC를 정리(unwind)하세요.
+- 최종 상태를 내보내고 공식 잔액 및 권리 원장을 도출하세요.
+- 노드 데이터와 상태 아티팩트를 영구 스토리지에 아카이브하세요.
+
+### SPL 출시 및 마이그레이션 방식
+
+- 토큰 민트, 메타데이터, 트레저리 계정, 멀티시그 제어 플레인을 생성하세요.
+- 중단 후 클레임 방식이 올바른 경로인지 확인하고, [IBC 브리지](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge)와 비교하세요.
+- 주소 연결 방식을 선택하세요: 사전 등록, 서명 클레임, 또는 둘 다.
+- 출시 전에 미청구 토큰 정책을 정의하세요.
+- 클레임 또는 브리지 프로그램을 배포하고 리허설하세요.
+
+### 거버넌스 마이그레이션
+
+- 핵심 권한을 넘기기 전에 새 Realm, 카운슬, 거버넌스 트레저리 계정을 생성하세요.
+- 민트 권한, 프리즈 권한, 트레저리 제어권, 프로그램 업그레이드 권한을 선택한 거버넌스 시스템으로 이전하세요.
+- 전환 기간 동안 어떤 작업에 토큰 투표, 카운슬 승인, 멀티시그 실행이 필요한지 결정하세요.
+
+### 프로그램 및 제품 마이그레이션
+
+- 베스팅, 에스크로, 보상 같은 상태 유지형 의무를 의도적으로 다시 구현하세요.
+- Solana 지갑과 트랜잭션 방식에 맞게 프론트엔드와 지원 도구를 다시 작성하세요.
+
+### 마이그레이션 이후 운영
+
+- 클레임 완료율과 지원 대기열을 모니터링하세요.
+- 합계, 마감일, 잔여 정책을 담은 마이그레이션 후 보고서를 게시하세요.
+- 남은 Cosmos 인프라를 공개 일정에 따라 종료하거나 아카이브하세요.
+
+## 다른 팀에게서 배우기 [#learn-from-others]
+
+#### 이전 마이그레이션에서 효과가 있었던 것
+
+- 공개 마감일과 거래소 조율을 갖춘 단방향 마이그레이션 기간은 긴박감을 만들고 높은 완료율을 이끌어냈습니다.
+- 공개 제안요청서(RFP) 또는 평가 프로세스는 두루뭉술한 공지 대신 커뮤니티에 실질적인 의사결정 틀을 제공했습니다.
+- 60~90일의 긴 공지 기간은 방치된 잔액과 지원 혼란을 줄였습니다.
+- 체인 상태를 아카이브하면 감사 가능성과 과거 지원 데이터가 보존되었습니다.
+
+#### 실패한 사례
+
+- 짧은 공지 기간 때문에 상당한 공급량이 방치되었습니다.
+- 거래소 조율을 생략해 수탁 사용자가 이전에 포함되지 못했습니다.
+- 상태를 아카이브하지 않은 팀은 잔액과 프로토콜 이력에 대한 신뢰할 수 있는 기록을 잃었습니다.
+
+## 사례 연구: Sentinel [#case-study-sentinel]
+
+Sentinel은 자체 Cosmos SDK 체인에서 탈중앙화 VPN을 운영하며, 이 경로로 Solana로 이전하고 있습니다. 코드는 프로그램, Go SDK, 클라이언트, 데몬, 스냅샷 도구가 들어 있는 모노레포 [sentinel-solana](https://github.com/sentinel-official/sentinel-solana)에서 오픈소스로 공개되어 있습니다. 이 가이드를 작성한 시점에는 메인넷 배포가 공개되지 않았으므로 최신 상태는 저장소에서 확인하세요.
+
+### 구축한 것
+
+- **dVPN 프로그램**은 체인의 노드, 프로바이더, 플랜, 구독 모듈을 대체하며, 사용자와 노드 간에 에스크로 결제 채널을 제공합니다.
+- **디스트리뷰터 프로그램**은 서명 클레임, 128개의 샤딩된 Merkle 루트, 샤드별 클레임 비트맵, 리프에 담긴 베스팅을 통해 Token-2022 볼트에서 최종 스냅샷을 지급합니다.
+- **Go로 작성된 스냅샷 도구**는 밸리데이터 세트를 기준으로 중단 상태를 인증하고 모든 리프를 총공급량과 대조합니다.
+- **Go 클라이언트**는 빌드할 때마다 프로그램의 IDL에서 생성되며, SDK와 데몬이 solana-go를 통해 사용합니다.
+
+### 참고할 만한 설계 선택
+
+- **사전 등록 없음.** 보유자는 스냅샷 이후 Cosmos 키로 서명하고, 그 서명이 Solana 수혜자를 확정하므로 다른 누군가가 트랜잭션 수수료를 낼 수 있습니다.
+- **스스로 검증하는 설정.** 마지막 제네시스 단계는 루트가 예상 커밋먼트와 일치하고, 볼트가 클레임 가능한 총량을 정확히 보유하며, 볼트와 트레저리의 합이 민트 공급량과 같고, 민트 및 프리즈 권한이 이미 폐기된 경우가 아니면 실행을 거부합니다.
+- **최종 확정 전에만 수정할 수 있습니다.** 총량과 비트맵은 설정 단계에서 수정할 수 있습니다. 최종 단계가 끝나면 어떤 관리자 명령으로도 클레임을 변경할 수 없습니다. 다만 프로그램의 업그레이드 권한은 여전히 존재하므로 멀티시그로 보관하세요.

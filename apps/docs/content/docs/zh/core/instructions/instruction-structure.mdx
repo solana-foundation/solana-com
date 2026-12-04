@@ -1,0 +1,526 @@
+---
+title: 指令结构
+sidebarTitle: "指令结构"
+description:
+  Solana 指令结构——program_id、accounts 和 data 字段,AccountMeta 标志 is_signer 和 is_writable,编译后的指令,以及使用 TypeScript 和 Rust 编写的 SOL 转账示例。
+type: conceptual
+prerequisites:
+  - /developers/docs/core/instructions
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/transactions/transaction-structure
+  - /developers/docs/core/cpi
+---
+
+<Info>
+  **摘要**
+
+  一条指令包含 3 个字段:`program_id`(要调用的程序)、
+  `accounts`(带有 is_signer/is_writable 标志的 AccountMeta 列表)以及 `data`
+  (由程序解释的字节数组数据)。
+</Info>
+
+## 指令结构
+
+一个
+[`Instruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/instruction/src/lib.rs#L97)
+由三个字段组成:
+
+- `program_id`:被调用程序的 [ID](#program-id)。
+- `accounts`:一个由
+  [账户元数据](#account-metadata)组成的数组
+- `data`:一个字节数组,包含指令要使用的额外[数据](#data)。
+
+```rust title="Instruction struct"
+pub struct Instruction {
+    /// Pubkey of the program that executes this instruction.
+    pub program_id: Pubkey,
+    /// Metadata describing accounts that should be passed to the program.
+    pub accounts: Vec<AccountMeta>,
+    /// Opaque data passed to the program for its own interpretation.
+    pub data: Vec<u8>,
+}
+```
+
+### 程序 ID
+
+指令的 [`program_id`](/developers/docs/references/terminology#program-id) 是包含该指令执行逻辑的程序的公钥地址。运行时使用该字段将指令路由到正确的程序进行处理。
+
+### 账户元数据
+
+指令的 `accounts` 数组是由
+[`AccountMeta`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/instruction/src/account_meta.rs#L25)
+结构体组成的有序列表。必须为指令交互的每个账户提供元数据。validator 使用这些元数据来确定哪些交易可以并行运行。写入不同账户的交易可以并行执行。
+
+下图展示了一个包含单条指令的交易。该指令的 `accounts` 数组包含两个账户的元数据。
+
+<Frame caption="指令账户列表中的每个条目都是一个 AccountMeta:即一个地址,加上签名者标志和可写标志。">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/accountmeta-light.svg" alt="Each entry in an instruction's accounts list is an AccountMeta: an address plus signer and writable flags." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/accountmeta.svg" alt="Each entry in an instruction's accounts list is an AccountMeta: an address plus signer and writable flags." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/core/transactions/accountmeta-sm-light.svg" alt="Each entry in an instruction's accounts list is an AccountMeta: an address plus signer and writable flags." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/core/transactions/accountmeta-sm.svg" alt="Each entry in an instruction's accounts list is an AccountMeta: an address plus signer and writable flags." />
+</Frame>
+
+每个 `AccountMeta` 包含三个字段:
+
+- pubkey:账户的公钥地址
+- is_signer:如果该账户必须对交易签名,则设置为 `true`
+- is_writable:如果指令会修改该账户的数据,则设置为 `true`
+
+<Note>
+  要了解一条指令需要哪些账户,包括哪些账户必须可写、只读或对交易签名,你需要查阅该指令的实现,它由程序定义。
+</Note>
+
+```rust AccountMeta
+pub struct AccountMeta {
+    /// An account's public key.
+    pub pubkey: Pubkey,
+    /// True if an `Instruction` requires a `Transaction` signature matching `pubkey`.
+    pub is_signer: bool,
+    /// True if the account data or metadata may be mutated during program execution.
+    pub is_writable: bool,
+}
+```
+
+### 数据
+
+指令的 `data` 字段是一个字节数组,用于告诉程序要调用哪个函数,并为该函数提供参数。数据通常以一个或多个用于标识目标函数的判别符或索引字节开头,后面跟着序列化后的参数。编码格式由各个程序自行定义(例如 Borsh 序列化或自定义布局)。
+
+常见的编码约定:
+
+- **核心程序**(System、Stake、Vote):使用经 Bincode 序列化的枚举变体索引,后接序列化的参数。
+- **Anchor 程序**:使用 8 字节判别符(`"global:<function_name>"` 的 SHA-256 哈希的前 8 个字节),后接经 Borsh 序列化的参数。
+
+运行时不会解释 `data` 字段,而是将其原样传递给程序的 `process_instruction` 入口点。
+
+## 编译后的指令
+
+当指令被序列化到交易消息中时,它们会变成
+[`CompiledInstruction`](/developers/docs/core/transactions/transaction-structure#instructions)
+结构体,其中所有公钥都被替换为指向消息 `account_keys` 数组的紧凑整数索引。
+
+## 示例 SOL 转账指令
+
+下面的示例展示了 SOL 转账指令的结构。
+
+<Note>
+  本页的 Rust 标签页使用 2.x 版本的 Solana crate。请通过以下方式安装依赖项(已在 Rust 1.89 和 1.98 上测试):
+
+  ```bash
+  cargo add anyhow solana-sdk@2 solana-system-interface@1
+  cargo add tokio --features full
+  ```
+</Note>
+
+<CodeGroup>
+
+```ts Kit
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaRpc, rpcAirdrop } from "@solana/kit-plugin-rpc";
+import { generatedPayer, airdropPayer } from "@solana/kit-plugin-signer";
+import { systemProgram } from "@solana-program/system";
+
+const client = await createClient()
+  .use(generatedPayer())
+  .use(
+    solanaRpc({
+      rpcUrl: "http://localhost:8899",
+      rpcSubscriptionsUrl: "ws://localhost:8900"
+    })
+  )
+  .use(rpcAirdrop())
+  .use(airdropPayer(lamports(1_000_000_000n)))
+  .use(systemProgram());
+
+// Generate sender and recipient keypairs
+const sender = client.payer;
+const recipient = await generateKeyPairSigner();
+
+// Define the amount to transfer
+const LAMPORTS_PER_SOL = 1_000_000_000n;
+const transferAmount = lamports(LAMPORTS_PER_SOL / 100n); // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = client.system.instructions.transferSol({
+  source: sender,
+  destination: recipient.address,
+  amount: transferAmount
+});
+
+console.log(JSON.stringify(transferInstruction, null, 2));
+```
+
+```ts title="Web3.js v3"
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  Keypair
+} from "@solana/web3.js";
+
+// Generate sender and recipient keypairs
+const sender = await Keypair.generate();
+const recipient = await Keypair.generate();
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+console.log(JSON.stringify(transferInstruction, null, 2));
+```
+
+```rs Rust
+use anyhow::Result;
+use solana_sdk::{native_token::LAMPORTS_PER_SOL, signature::Signer, signer::keypair::Keypair};
+use solana_system_interface::instruction::transfer;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Generate sender and recipient keypairs
+    let sender = Keypair::new();
+    let recipient = Keypair::new();
+
+    // Define the amount to transfer
+    let transfer_amount = LAMPORTS_PER_SOL / 100; // 0.01 SOL
+
+    // Create a transfer instruction for transferring SOL from sender to recipient
+    let transfer_instruction = transfer(&sender.pubkey(), &recipient.pubkey(), transfer_amount);
+
+    println!("{:#?}", transfer_instruction);
+
+    Ok(())
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  Keypair
+} from "@solana/web3.js";
+
+// Generate sender and recipient keypairs
+const sender = Keypair.generate();
+const recipient = new Keypair();
+
+// Define the amount to transfer
+const transferAmount = 0.01; // 0.01 SOL
+
+// Create a transfer instruction for transferring SOL from sender to recipient
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL // Convert transferAmount to lamports
+});
+
+console.log(JSON.stringify(transferInstruction, null, 2));
+```
+
+</CodeGroup>
+
+下面的代码展示了前面代码片段的输出。不同 SDK 的格式会有所不同,但请注意,每条指令都包含相同的三项必需信息:`program_id`、
+`accounts`、`data`。
+
+<CodeGroup>
+
+```json Kit
+{
+  "accounts": [
+    {
+      "address": "Hu28vRMGWpQXN56eaE7jRiDDRRz3vCXEs7EKHRfL6bC",
+      "role": 3,
+      "signer": {
+        "address": "Hu28vRMGWpQXN56eaE7jRiDDRRz3vCXEs7EKHRfL6bC",
+        "keyPair": {
+          "privateKey": {},
+          "publicKey": {}
+        }
+      }
+    },
+    {
+      "address": "2mBY6CTgeyJNJDzo6d2Umipw2aGUquUA7hLdFttNEj7p",
+      "role": 1
+    }
+  ],
+  "programAddress": "11111111111111111111111111111111",
+  "data": {
+    "0": 2,
+    "1": 0,
+    "2": 0,
+    "3": 0,
+    "4": 128,
+    "5": 150,
+    "6": 152,
+    "7": 0,
+    "8": 0,
+    "9": 0,
+    "10": 0,
+    "11": 0
+  }
+}
+```
+
+```json title="Web3.js v3"
+{
+  "keys": [
+    {
+      "pubkey": "3z9vL1zjN6qyAFHhHQdWYRTFAcy69pJydkZmSFBKHg1R",
+      "isSigner": true,
+      "isWritable": true
+    },
+    {
+      "pubkey": "BpvxsLYKQZTH42jjtWHZpsVSa7s6JVwLKwBptPSHXuZc",
+      "isSigner": false,
+      "isWritable": true
+    }
+  ],
+  "programId": "11111111111111111111111111111111",
+  "data": [2, 0, 0, 0, 128, 150, 152, 0, 0, 0, 0, 0]
+}
+```
+
+```txt Rust
+Instruction {
+    program_id: 11111111111111111111111111111111,
+    accounts: [
+        AccountMeta {
+            pubkey: DbEkAfFN4rQcX7W4YdhjrzagyCwKEUbEXioTiWBoKovt,
+            is_signer: true,
+            is_writable: true,
+        },
+        AccountMeta {
+            pubkey: 5QYSRAuoo1bX4NA8z2AEe9akr6byGbQkXqh75RPFrJeu,
+            is_signer: false,
+            is_writable: true,
+        },
+    ],
+    data: [
+        2,
+        0,
+        0,
+        0,
+        128,
+        150,
+        152,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ],
+}
+```
+
+```json title="Web3.js (legacy)"
+{
+  "keys": [
+    {
+      "pubkey": "3z9vL1zjN6qyAFHhHQdWYRTFAcy69pJydkZmSFBKHg1R",
+      "isSigner": true,
+      "isWritable": true
+    },
+    {
+      "pubkey": "BpvxsLYKQZTH42jjtWHZpsVSa7s6JVwLKwBptPSHXuZc",
+      "isSigner": false,
+      "isWritable": true
+    }
+  ],
+  "programId": "11111111111111111111111111111111",
+  "data": [2, 0, 0, 0, 128, 150, 152, 0, 0, 0, 0, 0]
+}
+```
+
+</CodeGroup>
+
+下面的示例展示了如何手动构建转账指令。(`Expanded Instruction` 标签页在功能上与 `Instruction` 标签页等效。)
+
+<Info>
+  在实际开发中,你通常不需要手动构造 `Instruction`。大多数程序都提供带有辅助函数的客户端库,可为你创建指令。如果没有可用的库,你可以手动构建指令。
+</Info>
+
+<Tabs>
+
+<Tab title="Kit">
+
+<CodeGroup>
+
+```ts Instruction
+const transferAmount = lamports(LAMPORTS_PER_SOL / 100n); // 0.01 SOL
+
+const transferInstruction = client.system.instructions.transferSol({
+  source: sender,
+  destination: recipient.address,
+  amount: transferAmount
+});
+```
+
+```ts title="Expanded Instruction"
+const transferAmount = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
+
+// Instruction index for the System Program's transfer instruction
+const TRANSFER_INSTRUCTION_INDEX = 2;
+
+// Create a buffer for the data to include in the instruction
+const instructionData = Buffer.alloc(4 + 8); // uint32 + uint64
+instructionData.writeUInt32LE(TRANSFER_INSTRUCTION_INDEX, 0);
+instructionData.writeBigUInt64LE(transferAmount, 4);
+
+const SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111" as Address;
+
+// Manually create the transfer instruction
+const transferInstruction: Instruction = {
+  programAddress: SYSTEM_PROGRAM_ADDRESS,
+  accounts: [
+    {
+      address: sender.address,
+      role: AccountRole.WRITABLE_SIGNER
+    },
+    {
+      address: recipient.address,
+      role: AccountRole.WRITABLE
+    }
+  ],
+  data: new Uint8Array(instructionData)
+};
+```
+
+</CodeGroup>
+
+</Tab>
+
+<Tab title="Web3.js v3">
+
+<CodeGroup>
+
+```ts Instruction
+const transferAmount = 0.01; // 0.01 SOL
+
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL
+});
+```
+
+```ts title="Expanded Instruction"
+const transferAmount = 0.01; // 0.01 SOL
+
+// Instruction index for the System Program's transfer instruction
+const transferInstructionIndex = 2;
+
+// Create a buffer for the data to include in the instruction
+const instructionData = Buffer.alloc(4 + 8); // uint32 + uint64
+instructionData.writeUInt32LE(transferInstructionIndex, 0);
+instructionData.writeBigUInt64LE(BigInt(transferAmount * LAMPORTS_PER_SOL), 4);
+
+// Manually create a transfer instruction
+const transferInstruction = new TransactionInstruction({
+  keys: [
+    { pubkey: sender.publicKey, isSigner: true, isWritable: true }, // from account, is signer and is writable
+    { pubkey: recipient.publicKey, isSigner: false, isWritable: true } // to account, is not signer but is writable
+  ],
+  programId: SystemProgram.programId,
+  data: instructionData
+});
+```
+
+</CodeGroup>
+
+</Tab>
+
+<Tab title="Rust">
+
+<CodeGroup>
+
+```rs Instruction
+let transfer_amount = LAMPORTS_PER_SOL / 100; // 0.01 SOL
+
+let transfer_instruction = solana_system_interface::instruction::transfer(
+    &sender.pubkey(),
+    &recipient.pubkey(),
+    transfer_amount,
+);
+```
+
+```rs title="Expanded Instruction"
+// Instruction index for the System Program's transfer instruction
+let transfer_instruction_index: u32 = 2;
+
+// Define the amount to transfer
+let transfer_amount = LAMPORTS_PER_SOL / 100; // 0.01 SOL
+
+// Create instruction data manually (12 bytes: 4 for u32 index + 8 for u64 lamports)
+let mut instruction_data = Vec::with_capacity(12);
+instruction_data.extend_from_slice(&transfer_instruction_index.to_le_bytes());
+instruction_data.extend_from_slice(&transfer_amount.to_le_bytes());
+
+// Manually create the transfer instruction
+let transfer_instruction = Instruction {
+    program_id: solana_system_interface::program::ID,
+    accounts: vec![
+        AccountMeta::new(sender.pubkey(), true), // from account, is signer and is writable
+        AccountMeta::new(recipient.pubkey(), false), // to account, is not signer but is writable
+    ],
+    data: instruction_data,
+};
+```
+
+</CodeGroup>
+
+</Tab>
+
+<Tab title="Web3.js (legacy)">
+
+<LegacyWeb3jsNotice />
+
+<CodeGroup>
+
+```ts Instruction
+const transferAmount = 0.01; // 0.01 SOL
+
+const transferInstruction = SystemProgram.transfer({
+  fromPubkey: sender.publicKey,
+  toPubkey: recipient.publicKey,
+  lamports: transferAmount * LAMPORTS_PER_SOL
+});
+```
+
+```ts title="Expanded Instruction"
+const transferAmount = 0.01; // 0.01 SOL
+
+// Instruction index for the System Program's transfer instruction
+const transferInstructionIndex = 2;
+
+// Create a buffer for the data to include in the instruction
+const instructionData = Buffer.alloc(4 + 8); // uint32 + uint64
+instructionData.writeUInt32LE(transferInstructionIndex, 0);
+instructionData.writeBigUInt64LE(BigInt(transferAmount * LAMPORTS_PER_SOL), 4);
+
+// Manually create a transfer instruction
+const transferInstruction = new TransactionInstruction({
+  keys: [
+    { pubkey: sender.publicKey, isSigner: true, isWritable: true }, // from account, is signer and is writable
+    { pubkey: recipient.publicKey, isSigner: false, isWritable: true } // to account, is not signer but is writable
+  ],
+  programId: SystemProgram.programId,
+  data: instructionData
+});
+```
+
+</CodeGroup>
+
+</Tab>
+
+</Tabs>

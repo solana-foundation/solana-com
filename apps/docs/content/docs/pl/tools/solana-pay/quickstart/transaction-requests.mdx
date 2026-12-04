@@ -1,0 +1,427 @@
+---
+title: Żądania transakcji
+description:
+  Twórz interaktywne przepływy płatności z tworzeniem transakcji po stronie serwera
+---
+
+Żądania transakcji umożliwiają interaktywne przepływy płatności, ponieważ pozwalają portfelom
+komunikować się z Twoim serwerem w celu złożenia dowolnej transakcji Solana. Dzięki temu możliwe są
+zaawansowane scenariusze, takie jak mintowanie NFT, dynamiczne ustalanie cen, wieloetapowe
+transakcje DeFi oraz niestandardowa logika biznesowa.
+
+## Przegląd
+
+Żądania transakcji mają następujący format adresu URL:
+
+```
+solana:<server-endpoint-url>
+```
+
+Portfel wysyła do Twojego endpointu dwa żądania HTTP:
+
+1. **Żądanie GET** - pobranie informacji o płatności (etykieta, ikona)
+2. **Żądanie POST** - pobranie transakcji do podpisania
+
+Przykłady na tej stronie, które używają `await` na najwyższym poziomie, muszą być uruchamiane jako moduły ES. Zobacz
+[Użyj modułów ES](/developers/docs/tools/solana-pay/quickstart/installation#use-es-modules).
+
+## Podstawowa konfiguracja
+
+### 1. Zainstaluj zależności
+
+```bash
+npm install @solana/pay@beta @solana/kit@^6.5.0 @solana-program/system@^0.12 \
+  @solana-program/token@^0.12 @solana/kit-plugin-rpc@^0.8 @solana/kit-plugin-payer@^0.8 @solana/kit-plugin-instruction-plan@^0.8
+```
+
+### 2. Utwórz endpoint API
+
+Skonfiguruj endpoint API obsługujący zarówno żądania GET, jak i POST:
+
+```typescript
+// pages/api/pay.ts (Next.js) or similar endpoint
+import { address, createNoopSigner, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { createMerchantClient } from "@solana/pay";
+
+const MERCHANT_WALLET = address(process.env.MERCHANT_WALLET);
+
+export default async function handler(req, res) {
+  if (req.method === "GET") {
+    return handleGet(req, res);
+  }
+
+  if (req.method === "POST") {
+    return handlePost(req, res);
+  }
+
+  return res.status(405).json({ error: "Method not allowed" });
+}
+
+// GET request handler
+async function handleGet(req, res) {
+  const label = "My Store";
+  const icon = "https://mystore.com/icon.png";
+
+  res.status(200).json({
+    label,
+    icon
+  });
+}
+
+// POST request handler
+async function handlePost(req, res) {
+  try {
+    const { account } = req.body;
+
+    if (!account) {
+      return res.status(400).json({ error: "Missing account parameter" });
+    }
+
+    const buyerAddress = address(account);
+
+    // Create the merchant client for building the transaction
+    const merchant = createMerchantClient({
+      rpcUrl: process.env.SOLANA_RPC_URL
+    });
+
+    // Build transfer instruction (createNoopSigner because the wallet signs later)
+    const instruction = getTransferSolInstruction({
+      source: createNoopSigner(buyerAddress),
+      destination: MERCHANT_WALLET,
+      amount: lamports(100_000_000n) // 0.1 SOL
+    });
+
+    // Build a base64-encoded transaction
+    const transaction = merchant.pay.buildTransaction(buyerAddress, [
+      instruction
+    ]);
+
+    res.status(200).json({
+      transaction,
+      message: "Thanks for your purchase!"
+    });
+  } catch (error) {
+    console.error("Transaction creation error:", error);
+    res.status(500).json({ error: "Failed to create transaction" });
+  }
+}
+```
+
+### 3. Utwórz adres URL płatności
+
+Wygeneruj adres URL żądania transakcji:
+
+```typescript
+import { encodeURL } from "@solana/pay";
+
+// Your API endpoint
+const apiUrl = "https://yoursite.com/api/pay";
+
+// Create transaction request URL
+const url = encodeURL({
+  link: new URL(apiUrl)
+});
+
+console.log(url.toString());
+// Output: solana:https://yoursite.com/api/pay
+```
+
+## Po stronie portfela: pobieranie żądań transakcji
+
+Po stronie portfela użyj `fetchTransaction`, aby pobrać i podpisać transakcję
+z adresu URL żądania transakcji:
+
+```typescript
+import { createWalletClient } from "@solana/pay";
+
+const wallet = createWalletClient({
+  rpcUrl: "https://api.mainnet.solana.com",
+  payer: myWalletSigner
+});
+
+// Parse the Solana Pay URL
+const parsed = wallet.pay.parseURL(url);
+
+if ("link" in parsed) {
+  // This is a transaction request — fetch the transaction from the server
+  const transaction = await wallet.pay.fetchTransaction(
+    myWalletSigner.address,
+    parsed.link
+  );
+  // Sign and send the transaction...
+}
+```
+
+## Zaawansowane przykłady
+
+### Płatność tokenem SPL
+
+Utwórz transakcję dla płatności w USDC:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  fetchMint,
+  findAssociatedTokenPda,
+  getTransferCheckedInstruction,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+async function createTokenPaymentInstruction(rpc, buyer, amount) {
+  const USDC_MINT = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+  // Get mint info for decimals
+  const mint = await fetchMint(rpc, USDC_MINT);
+
+  // Derive associated token accounts
+  const [buyerATA] = await findAssociatedTokenPda({
+    owner: buyer,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    mint: USDC_MINT
+  });
+  const [merchantATA] = await findAssociatedTokenPda({
+    owner: MERCHANT_WALLET,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    mint: USDC_MINT
+  });
+
+  // Calculate token amount with decimals
+  const tokenAmount = BigInt(Math.round(amount * 10 ** mint.data.decimals));
+
+  return getTransferCheckedInstruction({
+    source: buyerATA,
+    mint: USDC_MINT,
+    destination: merchantATA,
+    authority: buyer,
+    amount: tokenAmount,
+    decimals: mint.data.decimals
+  });
+}
+```
+
+Token account sprzedawcy dla USDC (`merchantATA`) musi już istnieć, w przeciwnym razie
+transfer zakończy się błędem `Invalid account data for instruction`. Utwórz go raz,
+zanim zaczniesz przyjmować płatności (zobacz
+[Utwórz token account](/developers/docs/tokens/basics/create-token-account)).
+Aby zamiast tego utworzyć go na żądanie, umieść instrukcję tworzenia przed transferem.
+Wtedy kupujący płaci rent za to konto przy pierwszej płatności:
+
+```typescript
+import { createNoopSigner } from "@solana/kit";
+import { getCreateAssociatedTokenIdempotentInstructionAsync } from "@solana-program/token";
+
+const createMerchantATA = await getCreateAssociatedTokenIdempotentInstructionAsync({
+  payer: createNoopSigner(buyer),
+  owner: MERCHANT_WALLET,
+  mint: USDC_MINT
+});
+// buildTransaction(buyer, [createMerchantATA, transferInstruction])
+```
+
+### Dynamiczne ustalanie cen z rabatami
+
+Zaimplementuj dynamiczne ustalanie cen na podstawie danych klienta:
+
+```typescript
+async function handlePost(req, res) {
+  const { account } = req.body;
+  const buyer = address(account);
+
+  // Check if customer holds discount NFT
+  const hasDiscountNFT = await checkForDiscountNFT(buyer);
+
+  // Calculate dynamic price
+  let price = 10; // $10 base price
+  if (hasDiscountNFT) {
+    price = price * 0.8; // 20% discount
+  }
+
+  const merchant = createMerchantClient({
+    rpcUrl: process.env.SOLANA_RPC_URL
+  });
+  const instruction = await createTokenPaymentInstruction(
+    merchant.rpc,
+    buyer,
+    price
+  );
+  const transaction = merchant.pay.buildTransaction(buyer, [instruction]);
+
+  const message = hasDiscountNFT
+    ? `20% discount applied! Total: $${price.toFixed(2)}`
+    : `Total: $${price.toFixed(2)}`;
+
+  res.status(200).json({ transaction, message });
+}
+```
+
+### Integracja z zarządzaniem zamówieniami
+
+Zintegruj z istniejącym systemem zamówień:
+
+```typescript
+import { address, AccountRole, createNoopSigner, lamports } from "@solana/kit";
+
+// Enhanced POST handler with order management
+async function handlePost(req, res) {
+  const { account } = req.body;
+  const { orderId } = req.query;
+
+  if (!orderId) {
+    return res.status(400).json({ error: "Missing order ID" });
+  }
+
+  // Get order details
+  const order = await db.orders.findById(orderId);
+  if (!order || order.status !== "pending") {
+    return res.status(400).json({ error: "Invalid order" });
+  }
+
+  const buyer = address(account);
+
+  // Create payment instruction (createNoopSigner because the wallet signs later)
+  const instruction = getTransferSolInstruction({
+    source: createNoopSigner(buyer),
+    destination: MERCHANT_WALLET,
+    amount: lamports(BigInt(Math.round(order.total * 1e9)))
+  });
+
+  // Add reference for tracking (accounts is readonly, so spread into a new instruction)
+  const withRef = {
+    ...instruction,
+    accounts: [
+      ...(instruction.accounts ?? []),
+      {
+        address: address(order.referenceKey),
+        role: AccountRole.READONLY
+      }
+    ]
+  };
+
+  const merchant = createMerchantClient({ rpcUrl: process.env.SOLANA_RPC_URL });
+  const transaction = merchant.pay.buildTransaction(buyer, [withRef]);
+
+  // Update order status
+  await db.orders.update(orderId, {
+    status: "processing",
+    walletAddress: account
+  });
+
+  res.status(200).json({
+    transaction,
+    message: `Order ${order.id} - ${order.items.length} items`
+  });
+}
+```
+
+## Walidacja płatności
+
+Zweryfikuj zrealizowane transakcje:
+
+```typescript
+import { address } from "@solana/kit";
+import { createMerchantClient } from "@solana/pay";
+
+const merchant = createMerchantClient({
+  rpcUrl: "https://api.mainnet.solana.com"
+});
+
+async function validatePayment(reference, recipient, amount) {
+  try {
+    const found = await merchant.pay.findReference(reference);
+
+    // findReference only locates a signature mentioning the reference address.
+    // validateTransfer checks recipient, amount, and token match.
+    await merchant.pay.validateTransfer(found.signature, {
+      recipient,
+      amount,
+      reference
+    });
+
+    return {
+      success: true,
+      signature: found.signature
+    };
+  } catch (error) {
+    console.error("Payment validation error:", error);
+  }
+
+  return { success: false };
+}
+```
+
+## Obsługa błędów
+
+Zaimplementuj solidną obsługę błędów:
+
+```typescript
+async function handlePost(req, res) {
+  try {
+    const { account } = req.body;
+
+    if (!account) {
+      return res.status(400).json({
+        error: "Missing account parameter",
+        code: "MISSING_ACCOUNT"
+      });
+    }
+
+    let buyer;
+    try {
+      buyer = address(account);
+    } catch {
+      return res.status(400).json({
+        error: "Invalid account address",
+        code: "INVALID_ACCOUNT"
+      });
+    }
+
+    const instruction = getTransferSolInstruction({
+      source: createNoopSigner(buyer),
+      destination: MERCHANT_WALLET,
+      amount: lamports(100_000_000n)
+    });
+
+    const merchant = createMerchantClient({
+      rpcUrl: process.env.SOLANA_RPC_URL
+    });
+    const transaction = merchant.pay.buildTransaction(buyer, [instruction]);
+
+    res.status(200).json({
+      transaction,
+      message: "Payment ready"
+    });
+  } catch (error) {
+    console.error("Transaction request error:", error);
+
+    res.status(500).json({
+      error: "Internal server error",
+      code: "INTERNAL_ERROR"
+    });
+  }
+}
+```
+
+## Najlepsze praktyki
+
+### Bezpieczeństwo
+
+- Waliduj wszystkie parametry wejściowe
+- Obliczaj kwoty wyłącznie po stronie serwera
+- Używaj HTTPS dla wszystkich endpointów
+- Wprowadź ograniczanie liczby żądań (rate limiting)
+- Bezpiecznie przechowuj poufne dane
+
+### Wydajność
+
+- Buforuj często używane dane
+- Korzystaj z puli połączeń
+- Ustaw limity czasu żądań
+- Rozważ użycie webhooków do potwierdzania płatności
+
+### Doświadczenie użytkownika
+
+- Wyświetlaj czytelne komunikaty o błędach
+- Pokazuj postęp transakcji
+- Obsługuj problemy z siecią w sposób przyjazny dla użytkownika
+- Umożliwiaj ponawianie transakcji
