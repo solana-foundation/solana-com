@@ -351,14 +351,19 @@ export default function UpgradesClientPage({
 
   const availableStages = deriveAvailableStages(groups);
   const visibleGroups = filterReleaseGroups(groups, selectedStage);
-  // Releases with nothing left to track sit at the very end, after
-  // Unscheduled, so current and upcoming work stays at the top.
+  // Groups arrive soonest first. Releases with nothing left to track sit at
+  // the very end, after Unscheduled, newest first, so current and upcoming
+  // work stays at the top.
   const versionGroups = visibleGroups.filter(
     (group) => group.kind !== "client",
   );
-  const betaGroups = visibleGroups.filter((group) => group.kind === "client");
+  const betaGroups = visibleGroups
+    .filter((group) => group.kind === "client")
+    .reverse();
   const activeGroups = versionGroups.filter((group) => !group.isCompleted);
-  const completedGroups = versionGroups.filter((group) => group.isCompleted);
+  const completedGroups = versionGroups
+    .filter((group) => group.isCompleted)
+    .reverse();
   // A stage filter is a request to see matching upgrades, so don't hide them
   // inside collapsed versions.
   const openCompleted = selectedStage !== "all";
