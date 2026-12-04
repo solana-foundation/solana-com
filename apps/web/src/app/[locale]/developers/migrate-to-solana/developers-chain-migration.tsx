@@ -480,7 +480,22 @@ export function DevelopersChainMigrationPage() {
                 </div>
               ) : null}
             </div>
-            <div className="mt-8 flex flex-col gap-3 md:flex-row md:items-center md:gap-6">
+            {PARTNER_APPLICATION_URL ? (
+              <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
+                <Plus
+                  className="hidden size-5 text-white/40 sm:block"
+                  aria-hidden
+                />
+                <p className="nd-body-m text-[#ABABBA] mb-0">
+                  {t("partners.becomePartner.body")}
+                </p>
+                <TextLink
+                  href={PARTNER_APPLICATION_URL}
+                  label={t("partners.becomePartner.cta")}
+                />
+              </div>
+            ) : null}
+            <div className="mt-4 flex flex-col gap-3 md:flex-row md:items-center md:gap-6">
               <p className="nd-body-m text-[#ABABBA] mb-0">
                 {t("partners.directory.body")}
               </p>
@@ -513,21 +528,6 @@ export function DevelopersChainMigrationPage() {
                 ))}
               </tbody>
             </table>
-            {PARTNER_APPLICATION_URL ? (
-              <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
-                <Plus
-                  className="hidden size-5 text-white/40 sm:block"
-                  aria-hidden
-                />
-                <p className="nd-body-m text-[#ABABBA] mb-0">
-                  {t("partners.becomePartner.body")}
-                </p>
-                <TextLink
-                  href={PARTNER_APPLICATION_URL}
-                  label={t("partners.becomePartner.cta")}
-                />
-              </div>
-            ) : null}
           </section>
         </>
       ) : null}

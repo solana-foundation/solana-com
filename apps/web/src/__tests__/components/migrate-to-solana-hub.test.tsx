@@ -260,6 +260,20 @@ describe("Migrate to Solana hub", () => {
     expect(screen.queryByText("View Solana Foundation grants")).toBeNull();
   });
 
+  it("invites companies to add themselves with a GitHub pull request", () => {
+    renderPage();
+    const link = screen.getByRole("link", { name: "Open a pull request" });
+    expect(link.getAttribute("href")).toBe(
+      "https://github.com/solana-foundation/solana-com/edit/main/apps/web/src/app/%5Blocale%5D/developers/migrate-to-solana/migration-program.ts",
+    );
+    expect(link.getAttribute("target")).toBe("_blank");
+    // Sits under the section intro, above the partner table.
+    const table = screen.getByRole("table");
+    expect(
+      link.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
   it("links Squads to its free multisig plan", () => {
     renderPage();
     expect(

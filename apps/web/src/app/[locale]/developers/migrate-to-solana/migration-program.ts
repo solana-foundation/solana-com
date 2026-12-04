@@ -38,8 +38,12 @@ export function buildIntakeUrl(formUrl: string, referral: string) {
   return url.toString();
 }
 
-/** Contact or form for companies that want to be listed as partners. */
-export const PARTNER_APPLICATION_URL = "";
+/**
+ * Companies that want to be listed open a pull request adding themselves to
+ * PARTNERS below. GitHub's edit view forks the repo and opens the PR for them.
+ */
+export const PARTNER_APPLICATION_URL =
+  "https://github.com/solana-foundation/solana-com/edit/main/apps/web/src/app/%5Blocale%5D/developers/migrate-to-solana/migration-program.ts";
 
 /** Recurring migration office hours (event page or calendar). */
 export const OFFICE_HOURS_URL = "";
