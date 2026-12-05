@@ -17,6 +17,11 @@ import {
   updateProvidersParam,
 } from "@/app/[locale]/data/solana-data-dashboard";
 import {
+  getGrpcAvailableProviders,
+  hasInvalidProviderParam,
+  isGrpcProviderListReady,
+} from "@/app/[locale]/data/dashboard-providers";
+import {
   getNextSenderComparison,
   getSenderComparisonSeries,
   sortSenderProviderItems,
@@ -555,5 +560,55 @@ describe("RPC chart order", () => {
       "rpc-avg-latency",
       "rpc-error-rate",
     ]);
+  });
+});
+
+describe("gRPC provider list", () => {
+  const offlineRow: MetricRow = {
+    date: "2026-10-26T20:10:00.000Z",
+    metricName: "gRPC Downtime",
+    providerName: "Offline",
+    unit: "Seconds",
+    value: 3600,
+  };
+
+  it("keeps providers seen only in connection events selectable", () => {
+    const providers = getGrpcAvailableProviders(
+      ["Helius", "Alchemy"],
+      [offlineRow, { ...offlineRow, providerName: "Helius" }],
+    );
+    expect(providers).toEqual(["Alchemy", "Helius", "Offline"]);
+    expect(hasInvalidProviderParam("Offline", providers)).toBe(false);
+  });
+
+  it("waits for the data and the filters before judging a saved selection", () => {
+    expect(
+      isGrpcProviderListReady({
+        hasData: true,
+        hasFilters: false,
+        filtersFailed: false,
+      }),
+    ).toBe(false);
+    expect(
+      isGrpcProviderListReady({
+        hasData: false,
+        hasFilters: true,
+        filtersFailed: false,
+      }),
+    ).toBe(false);
+    expect(
+      isGrpcProviderListReady({
+        hasData: true,
+        hasFilters: true,
+        filtersFailed: false,
+      }),
+    ).toBe(true);
+    expect(
+      isGrpcProviderListReady({
+        hasData: true,
+        hasFilters: false,
+        filtersFailed: true,
+      }),
+    ).toBe(true);
   });
 });
