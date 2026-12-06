@@ -18,8 +18,8 @@ chains. Every step in this runbook exists to rule out both.
 <Columns cols={3}>
 <Card title="Freeze before you snapshot">
 
-Stop new activity on EVM first, so the holder list cannot change while you
-build it.
+Stopping your app does not stop onchain transfers. Pause transfers in the
+contract if you can, or check each item's owner again before you move it.
 
 </Card>
 <Card title="Map addresses before you mint">
@@ -30,8 +30,8 @@ go when you do not.
 </Card>
 <Card title="Make every step resumable">
 
-Record each item's state, so a failed batch restarts where it stopped and never
-mints twice.
+Save each item's state and planned asset address before you send, so a failed
+batch restarts where it stopped and never mints twice.
 
 </Card>
 </Columns>
@@ -52,11 +52,15 @@ Test the burn path against a fork of mainnet before you announce dates. An
 owner burn that still checks token approval reverts on every token the owner
 does not hold.
 
+Check whether the contract can pause transfers, for example with a `pause`
+function. If it cannot, holders can still transfer or sell items after the
+snapshot, and you must check each item's owner again before you move it.
+
 ### Decide the order of mint and burn
 
 | Order | If it stops halfway | Use it when |
 | --- | --- | --- |
-| Mint, then burn | The item exists on both chains until the burn lands. With the EVM app frozen, the EVM copy cannot be used, and small batches keep the overlap to minutes. | The EVM app can be frozen. |
+| Mint, then burn | The item exists on both chains until the burn lands. Small batches keep the overlap to minutes, but unless transfers are paused onchain, the EVM copy can still be transferred or sold in that time. | Transfers are paused onchain, or you check each item's owner again just before you mint and before you burn. |
 | Burn, then mint | The holder has nothing until the mint succeeds. Retry the mint. | The EVM side cannot be frozen, so a second live copy is not acceptable even for minutes. |
 
 ## Phase 1: Announce and freeze [#freeze]
@@ -65,9 +69,12 @@ does not hold.
    for holders to act if they must.
 2. Stop new activity on EVM in both the backend and the frontend: mints,
    listings, offers, swaps, and any other onchain actions.
-3. Finish everything in flight: pending reveals, unclaimed rewards, and pending
+3. Pause transfers in the contract if it supports it. Stopping your app does
+   not stop holders transferring items directly or selling them on other
+   marketplaces, and signed orders made before the freeze can still fill.
+4. Finish everything in flight: pending reveals, unclaimed rewards, and pending
    payouts.
-4. Clear open marketplace orders from your database and UI. Signed orders on
+5. Clear open marketplace orders from your database and UI. Signed orders on
    burned items can never fill, including orders on external marketplaces, but
    they still show until you remove them.
 
@@ -85,6 +92,14 @@ classify every holder:
 
 Compare the snapshot with your database and resolve every difference before the
 first batch.
+
+If transfers are not paused onchain, an item can change owners after the
+snapshot. Read each item's owner again just before you mint it, and map the
+current owner instead if it has changed. Read it once more before you burn: if
+the item moved after you minted it, stop and resolve that item by hand, or you
+burn a token that belongs to someone who receives nothing on Solana. A
+holder-run burn avoids this, because it records the owner at the moment they
+burn or approve.
 
 <Note>
 
@@ -128,10 +143,22 @@ chain-specific account type; send the user's items to their own wallet instead.
 
 ### Track every item
 
-Keep a row per item with its state, for example `pending`, `minted` with the
-Solana asset address, `burned` with the EVM transaction hash, and `verified`.
-Every job reads the state first and skips work already done, so a failed batch
-can be rerun safely. Never mint an item that already has an asset address.
+Keep a row per item with its state, for example `pending`, `minted`, `burned`
+with the EVM transaction hash, and `verified`. Every job reads the state first
+and skips work already done.
+
+A saved state alone does not make retries safe. A mint can land onchain after
+the job that sent it stops, before the job records it, and the next run would
+mint the item again. To prevent that:
+
+- Choose the asset address before you send the mint, and save it to the item's
+  row. For a Metaplex Core asset, generate the asset keypair and keep it with
+  the row until the mint is confirmed.
+- When a job resumes, check whether an asset already exists at the saved
+  address. If it does, mark the item `minted` instead of minting it again.
+- Treat a transaction that has not confirmed as unresolved, not failed, until
+  its blockhash expires. Retry with the same asset address, so a repeated mint
+  fails instead of creating a second asset.
 
 ### Batches
 
@@ -175,7 +202,12 @@ can be rerun safely. Never mint an item that already has an asset address.
 - The snapshot, the Solana mints, and the EVM burns reconcile.
 - Every Solana asset is owned by its mapped wallet. Read the asset accounts
   directly; DAS indexes can lag and can still list burned assets.
-- The EVM collection's total supply is zero.
+- The EVM side matches the path you chose:
+  - **Operator-run burn:** the collection's total supply is zero.
+  - **Holder-run burn:** the remaining supply matches the items whose holders
+    have not migrated yet.
+  - **Void and remint:** every EVM token is marked void in your app and
+    metadata, and maps to exactly one Solana asset.
 - Database rows on both sides match the chain.
 - Users spot-check their own items before you announce completion.
 
@@ -185,10 +217,11 @@ can be rerun safely. Never mint an item that already has an asset address.
    app.
 2. Stop EVM listeners, cron jobs, and bots.
 3. Drain EVM system wallets of tokens and gas, and revoke their approvals.
-4. Remove signer roles from the EVM contracts, then transfer ownership to a
+4. Update the collection metadata that marketplaces display to say the
+   collection has moved. Do this before the next step, which can remove the
+   permission to change it.
+5. Remove signer roles from the EVM contracts, then transfer ownership to a
    multisig or renounce it.
-5. Update the collection metadata that marketplaces display to say the
-   collection has moved.
 6. Archive the EVM database and indexer state.
 7. Remove EVM keys, RPC keys, and other secrets from every environment.
 
@@ -198,8 +231,10 @@ can be rerun safely. Never mint an item that already has an asset address.
 
 - Confirm the Solana app runs in production.
 - Check the EVM contract's burn rules and test the burn on a mainnet fork.
+- Check whether the contract can pause transfers.
 - Choose the order of mint and burn.
-- Announce dates and freeze new EVM activity.
+- Announce dates, freeze new EVM activity, and pause transfers onchain if you
+  can.
 - Snapshot holders onchain at a fixed block and reconcile with the database.
 - Map every holder to a validated Solana wallet, or to custody.
 
@@ -208,12 +243,18 @@ can be rerun safely. Never mint an item that already has an asset address.
 - Run a small pilot batch and verify it on both chains before the rest.
 - Track each item's state and run resumable batches, one kind of holder at a
   time.
+- Save each item's planned asset address before you send its mint, and check
+  it onchain when a job resumes.
+- If transfers are not paused, check each item's owner again before you mint
+  and before you burn.
 - Fund the mint payer for every asset.
 - Copy media and carry metadata, royalties, and provenance.
 - Re-point records keyed by token ID, and fix duplicate checks.
 
 ### After the move
 
-- Verify counts and ownership against the chain on both sides.
+- Verify counts and ownership against the chain on both sides, with the EVM
+  check that fits your burn path.
 - Keep the EVM app read-only, then redirect it.
-- Drain wallets, remove roles, archive data, and delete secrets.
+- Update the collection metadata, then drain wallets, remove roles, archive
+  data, and delete secrets.
