@@ -1,0 +1,219 @@
+---
+title: "Retire an EVM app and move its items to Solana"
+sidebarTitle: "Retire EVM"
+description: "Runbook for retiring an EVM deployment once the Solana app is live: freeze the EVM app, snapshot holders, map them to Solana wallets, mint each item on Solana and burn it on EVM, re-point offchain records, verify, and decommission."
+type: guide
+---
+
+Use this runbook when the Solana version of your app is live and the EVM
+deployment is ready to retire. Every item still on the EVM chain is minted again
+on Solana to the same holder and burned on the EVM chain, and the EVM contracts
+and services shut down. If the Solana app does not exist yet, start with [run
+both chains](/developers/docs/migrate-to-solana/ethereum/live-app/run-both-chains).
+
+**Each item must end up in exactly one place.** A burn without a mint leaves a
+holder with nothing. A mint without a burn leaves the same item live on two
+chains. Every step in this runbook exists to rule out both.
+
+<Columns cols={3}>
+<Card title="Freeze before you snapshot">
+
+Stop new activity on EVM first, so the holder list cannot change while you
+build it.
+
+</Card>
+<Card title="Map addresses before you mint">
+
+Know every holder's Solana wallet before the first batch, and decide where items
+go when you do not.
+
+</Card>
+<Card title="Make every step resumable">
+
+Record each item's state, so a failed batch restarts where it stopped and never
+mints twice.
+
+</Card>
+</Columns>
+
+## Before you start [#before-you-start]
+
+### Check what the EVM contract allows
+
+What the contract lets you burn decides who has to act:
+
+| The contract lets | Path | What holders do |
+| --- | --- | --- |
+| The owner or an admin burn any token | Operator-run burn | Nothing |
+| Only holders burn, or approve a burner | Holder-run burn | Each holder signs a burn or an approval, usually on a migration page. Expect a long tail. |
+| Nobody burn | Void and remint | Nothing. The EVM tokens keep existing and can still trade elsewhere, so mark them void in your app and metadata, and state clearly that the app no longer honors them. |
+
+Test the burn path against a fork of mainnet before you announce dates. An
+owner burn that still checks token approval reverts on every token the owner
+does not hold.
+
+### Decide the order of mint and burn
+
+| Order | If it stops halfway | Use it when |
+| --- | --- | --- |
+| Mint, then burn | The item exists on both chains until the burn lands. With the EVM app frozen, the EVM copy cannot be used, and small batches keep the overlap to minutes. | The EVM app can be frozen. |
+| Burn, then mint | The holder has nothing until the mint succeeds. Retry the mint. | The EVM side cannot be frozen, so a second live copy is not acceptable even for minutes. |
+
+## Phase 1: Announce and freeze [#freeze]
+
+1. Announce the dates in the app and in your usual channels, with enough notice
+   for holders to act if they must.
+2. Stop new activity on EVM in both the backend and the frontend: mints,
+   listings, offers, swaps, and any other onchain actions.
+3. Finish everything in flight: pending reveals, unclaimed rewards, and pending
+   payouts.
+4. Clear open marketplace orders from your database and UI. Signed orders on
+   burned items can never fill, including orders on external marketplaces, but
+   they still show until you remove them.
+
+## Phase 2: Snapshot holders [#snapshot]
+
+Read ownership from the chain at a fixed block, not from your database. Then
+classify every holder:
+
+| Holder | What to do |
+| --- | --- |
+| A user's wallet | Mint to that user's Solana wallet. |
+| An ERC4337 smart wallet | Map it through the user's account. The smart wallet address has no key and no Solana counterpart. |
+| Your own system wallets, such as vaults, inventory, treasury, or bots | Mint to the matching Solana system wallet. |
+| A contract you do not control | Review it by hand. |
+
+Compare the snapshot with your database and resolve every difference before the
+first batch.
+
+<Note>
+
+**Tokens that represent offchain items**
+
+If your tokens can be redeemed for physical or other offchain items, burn the
+ones already redeemed without minting them again on Solana. Otherwise a claimed
+item can be redeemed a second time. Re-point each inventory record to the new
+Solana asset instead of creating a new record.
+
+</Note>
+
+## Phase 3: Map holders to Solana addresses [#address-mapping]
+
+EVM and Solana addresses are unrelated: neither can be derived from the other.
+Use one of these mappings for every holder:
+
+- **From the shared account.** If users sign in through an embedded wallet
+  provider that creates a Solana wallet for the same login, read it from the
+  account. Create one for any user who does not have one before you mint.
+- **A signed claim.** The holder signs a message with their EVM key that names
+  the Solana address. Put the source address, the destination address, and both
+  chain names in the message, verify the signature on the server, and store it.
+- **Custody.** For holders you cannot map, mint to a custody wallet you control
+  and release each item when its holder claims it.
+
+```text
+I authorize the migration of my collectibles to Solana.
+
+EVM address: 0x...
+Solana recipient: <base58 address>
+```
+
+Validate every destination before you mint to it. It must be a valid base58
+address of 32 bytes and on the Ed25519 curve, because a PDA cannot sign and
+items sent to one stay stuck unless a program releases them. Never copy an
+address that exists only on the source chain, such as a smart wallet or a
+chain-specific account type; send the user's items to their own wallet instead.
+
+## Phase 4: Mint and burn [#mint-and-burn]
+
+### Track every item
+
+Keep a row per item with its state, for example `pending`, `minted` with the
+Solana asset address, `burned` with the EVM transaction hash, and `verified`.
+Every job reads the state first and skips work already done, so a failed batch
+can be rerun safely. Never mint an item that already has an asset address.
+
+### Batches
+
+- **Pilot:** run one small batch through the whole flow first, verify it on
+  both chains and in your database, then scale up.
+- **Solana:** mint one Metaplex Core asset per transaction, or a few, within the
+  [size limit](/developers/docs/migrate-to-solana/ethereum/complete-guide#limits).
+- **EVM:** an owner batch burn can burn many tokens per transaction.
+- **Cost:** a payer funds rent for every new asset. Fund it for the whole
+  collection before you start, or use a dedicated payer wallet for the
+  migration.
+- **Grouping:** move one kind of holder at a time, such as system wallets first
+  and user wallets next. Each batch is then easy to check against the snapshot.
+
+### Metadata and media
+
+- Reuse the metadata JSON and map it to Metaplex fields. The [Cosmos NFT
+  migration
+  notes](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim#nft-migration)
+  list the fields that carry over and the ones that change.
+- If your app stores media files under the EVM token ID, such as
+  `media/1234.png`, copy each file to a path that uses the new asset's address
+  before you mint. The asset's metadata then points to a file that already
+  exists.
+- Move royalties into the Core royalties plugin.
+- Keep the EVM contract address and token ID in your database, or in the
+  asset's attributes, so provenance survives.
+
+## Phase 5: Re-point offchain records [#records]
+
+- **Everything keyed by token ID:** activity, price history, favorites, and
+  analytics. Token IDs collide across chains, so key
+  them by chain plus ID, or by the new asset address.
+- **Duplicate checks:** if your app rejects duplicate items, for example by
+  serial number, make the check skip burned rows. Otherwise the reminted item
+  is rejected as a duplicate of the EVM item.
+- **History:** keep EVM activity readable from the item's page after the move.
+
+## Phase 6: Verify [#verify]
+
+- The snapshot, the Solana mints, and the EVM burns reconcile.
+- Every Solana asset is owned by its mapped wallet. Read the asset accounts
+  directly; DAS indexes can lag and can still list burned assets.
+- The EVM collection's total supply is zero.
+- Database rows on both sides match the chain.
+- Users spot-check their own items before you announce completion.
+
+## Phase 7: Decommission EVM [#decommission]
+
+1. Keep the EVM app read-only for a set window, then redirect it to the Solana
+   app.
+2. Stop EVM listeners, cron jobs, and bots.
+3. Drain EVM system wallets of tokens and gas, and revoke their approvals.
+4. Remove signer roles from the EVM contracts, then transfer ownership to a
+   multisig or renounce it.
+5. Update the collection metadata that marketplaces display to say the
+   collection has moved.
+6. Archive the EVM database and indexer state.
+7. Remove EVM keys, RPC keys, and other secrets from every environment.
+
+## Full migration checklist [#full-migration-checklist]
+
+### Before the move
+
+- Confirm the Solana app runs in production.
+- Check the EVM contract's burn rules and test the burn on a mainnet fork.
+- Choose the order of mint and burn.
+- Announce dates and freeze new EVM activity.
+- Snapshot holders onchain at a fixed block and reconcile with the database.
+- Map every holder to a validated Solana wallet, or to custody.
+
+### The move
+
+- Run a small pilot batch and verify it on both chains before the rest.
+- Track each item's state and run resumable batches, one kind of holder at a
+  time.
+- Fund the mint payer for every asset.
+- Copy media and carry metadata, royalties, and provenance.
+- Re-point records keyed by token ID, and fix duplicate checks.
+
+### After the move
+
+- Verify counts and ownership against the chain on both sides.
+- Keep the EVM app read-only, then redirect it.
+- Drain wallets, remove roles, archive data, and delete secrets.

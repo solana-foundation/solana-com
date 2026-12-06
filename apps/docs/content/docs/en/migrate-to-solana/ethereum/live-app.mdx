@@ -1,0 +1,97 @@
+---
+title: "Migrate a live EVM app"
+sidebarTitle: "Live app"
+description: "Move a production EVM app to Solana with its users, NFTs, backend, and indexer: run both chains side by side, then move holders' assets to Solana and retire the EVM deployment. Includes a concept map for the app stack."
+type: guide
+---
+
+The [complete guide](/developers/docs/migrate-to-solana/ethereum/complete-guide)
+ports contracts. A live app also has users with wallets and balances, a backend
+that signs and indexes, a marketplace, and offchain records keyed by token ID.
+These guides cover moving all of it. They are based on a real migration.
+
+**Decide whether the EVM app keeps running.** That choice sets what you build
+first, who has to act, and what your team operates afterwards.
+
+<Columns cols={3}>
+<Card title="Run both chains">
+
+Fork the app, launch it on Solana next to the EVM deployment, and share user
+accounts across both. Nothing moves until you decide it should.
+
+</Card>
+<Card title="Retire EVM">
+
+Retire the EVM deployment: freeze it, mint each holder's items on Solana to
+their Solana wallet, burn them on EVM, and shut down the EVM infrastructure.
+
+</Card>
+<Card title="Usually both, in order">
+
+Running both chains first proves the Solana app with real users before you
+retire anything on EVM.
+
+</Card>
+</Columns>
+
+## Two migration paths [#two-paths]
+
+- **[Run both
+  chains](/developers/docs/migrate-to-solana/ethereum/live-app/run-both-chains):**
+  fork the frontend and backend, write the Solana programs, and launch on Solana
+  while the EVM app keeps running. Users sign in once and can use either app.
+- **[Retire
+  EVM](/developers/docs/migrate-to-solana/ethereum/live-app/retire-evm):**
+  freeze the EVM app, mint each holder's items on Solana, and burn them on the
+  EVM chain. The EVM contracts and services retire.
+
+|  | Run both chains | Retire EVM |
+| --- | --- | --- |
+| What happens to the EVM app | It keeps running unchanged. | It freezes, then retires. |
+| What holders do | Nothing. They can start using the Solana app when they want. | Nothing, if you can find their Solana address from their account. Otherwise they sign once with their EVM key to name one. |
+| Where assets live | On both chains. Each item lives on one of them. | On Solana only. |
+| What you operate | Two stacks: contracts and programs, two backends, two indexers, and two sets of hot keys. | The Solana stack, plus a read-only EVM archive for a while. |
+| When EVM infrastructure can retire | Not while both apps run. | After the remint is verified and the read-only window closes. |
+| Main risk | The two apps drift apart feature by feature. | An item that exists on both chains, or on neither, partway through. |
+
+## Choose a path [#choose-a-path]
+
+Answer these questions before you design anything else:
+
+- **Is the Solana app proven?** Retiring EVM before the Solana app has run in
+  production leaves nothing to fall back on. Run both chains first unless the
+  app is small.
+- **Can you burn without the holders?** An operator-run burn needs an owner or
+  admin burn function on the EVM contract. If only holders can burn, every
+  holder has to sign, and some never will. Check the contract now, while you
+  can still plan around it.
+- **Do you know every holder's Solana address?** If users sign in through an
+  embedded wallet provider that creates a Solana wallet for the same account,
+  you can map addresses without asking them. Otherwise plan a signed claim.
+- **What else is keyed by token ID?** Activity history, price history, and
+  analytics all key on the EVM token ID. Each needs a
+  step that re-points it to the Solana asset.
+
+## Concept map: EVM app stack to Solana [#concept-map]
+
+For contract-level concepts such as storage, `msg.sender`, and gas, see the
+[EVM concept map](/developers/docs/migrate-to-solana/ethereum#concept-map). This
+table covers the app built around the contracts.
+
+| EVM app stack | Solana | What changes |
+| --- | --- | --- |
+| Contract events, read by an indexer such as Ponder or The Graph | [Anchor CPI events](/developers/docs/programs/anchor-events#choose-between-log-and-cpi-events), read by your own listener or a provider's streams and webhooks | Program logs can be truncated, so emit events that indexers read from transaction data. Make ingest idempotent, because the same event can arrive twice. |
+| Signed offchain orders, such as Seaport, stored in your database | Listing and bid accounts in a marketplace program, with bids escrowed onchain | Every list, cancel, buy, offer, and accept is a transaction. Your database follows the chain instead of storing signatures. |
+| Permit2, or an ERC20 `approve` before a contract pulls funds | The holder signs the transfer instruction in the same transaction | There is no standing allowance to revoke. A program can hold funds in a token account that its PDA owns. |
+| EIP-5792 `wallet_sendCalls` batches | Several instructions in one transaction | The batch is atomic, but it must fit the transaction size limit. Larger batches need several transactions or [address lookup tables](/developers/docs/core/transactions/versioned-transactions#address-lookup-tables). |
+| ERC4337 smart wallets, paymasters, and relayers | A fee payer key held by your server | The server builds the transaction and signs as fee payer, then the user signs. Sponsor rent for accounts the user creates, not only fees. See [fee sponsorship](/developers/docs/core/fees/fee-sponsorship). |
+| Chainlink VRF | A VRF oracle such as Switchboard, ORAO, or MagicBlock, or commit-reveal with a server seed and a user seed | Never derive randomness from slot hashes or the clock. Validators and users can influence both. |
+| Checksummed hex addresses, often stored lowercase | Case-sensitive base58 addresses of 32 to 44 characters | Lowercasing a Solana address corrupts it. Widen address columns from 42 to 44 characters and transaction hash columns from 66 to 88. |
+| A `uint256` token ID | The asset's address: a Metaplex Core asset or a mint | IDs are no longer sequential. Every offchain record keyed by token ID needs a new key. |
+| ERC721 contract per collection | A [Metaplex Core](/developers/docs/migrate-to-solana/ethereum/standards/erc721) collection and its assets | Royalties and transfer rules live in plugins on the collection or asset. Minting needs no custom program. |
+| Server signatures that a contract checks, such as mint vouchers | A server key that the program requires as a co-signer | The server signs the transaction itself. Bind the co-signer to the account it authorizes, so one approval cannot be reused on another. |
+| `ownerOf` calls and NFT APIs | Reading the asset account, or the DAS API | DAS indexes can lag by minutes and can still list burned assets. Read the account when ownership decides a payment or a transfer. |
+| One RPC endpoint for the browser and the server | A restricted, domain-locked RPC key in the browser and a private key on the server | The browser only reads. The server sends every transaction. |
+| `Ownable` and `AccessControl` roles | Signer keys recorded in program config accounts | Split roles across keys: upgrade authority, admin, operator, crank, co-signer, collection authority, fee payer, and treasury. Every hot key needs SOL and monitoring. |
+| Proxy upgrades and storage layouts | The program's upgrade authority, plus explicit migrations for account layouts | Code upgrades in place, but existing accounts keep their old layout. See the [EIP-1967 guide](/developers/docs/migrate-to-solana/ethereum/standards/eip1967). |
+| A testnet such as Base Sepolia, with faucet USDC | Devnet, plus a test token mint you control | You can mint test tokens to testers whenever they need them. |
