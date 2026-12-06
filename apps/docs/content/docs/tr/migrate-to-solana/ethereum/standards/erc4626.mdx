@@ -1,0 +1,264 @@
+---
+title: "Solana'da ERC4626: Tokenleştirilmiş Vault'lar"
+sidebarTitle: "ERC4626: Tokenleştirilmiş vault'lar"
+description: "Solana'da bir program, PDA'ya ait bir token account ve bir pay mint'i ile ERC4626 tarzı bir vault oluşturun. Fonksiyon eşlemesini, pay matematiğini ve tuzakları kapsar."
+type: guide
+---
+
+ERC4626, vault'ları standartlaştırır: bir varlık yatırırsınız, pay alırsınız ve
+payları karşılığında varlığın orantılı bir miktarını çekersiniz. Solana'da vault
+standardı yoktur. Aynı modeli bir program, programın kontrol ettiği bir token
+account ve bir pay mint'i ile kurarsınız. Bu rehber parçaları ve matematiği
+gösterir.
+
+## ERC4626 neyi tanımlar [#what-erc4626-defines]
+
+Bir ERC4626 vault'u, tek bir temel token tutan bir ERC20 kontratıdır.
+Para yatıranlar pay token'ları alır ve toplam varlıkların toplam paylara oranı
+bir payın fiyatını belirler. Standart arayüzü sabitlediği için, arkada hangi
+strateji çalışırsa çalışsın, aggregator'lar ve front end'ler her vault'u aynı
+şekilde entegre eder.
+
+Yaşam döngüsünün dört giriş noktası vardır: `deposit` ve `mint` varlıkları içeri,
+`withdraw` ve `redeem` ise dışarı taşır. `convertToShares` ve `previewDeposit`
+gibi view fonksiyonları, istemcilerin işlem göndermeden önce miktarları
+hesaplamasını sağlar.
+
+## Solana vault'unun arkasındaki hesaplar [#vault-accounts]
+
+Bir ERC4626 kontratı aynı anda vault, saklayıcı ve pay token'ıdır. Solana'da bunlar,
+tek bir programın [PDA](/developers/docs/core/pda) aracılığıyla kontrol ettiği ayrı hesaplardır:
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Tek bir vault programı birçok vault'a hizmet verebilir. Her vault bir hesap kümesidir.</p>
+
+| Parça | Hesap | Amaç |
+| --- | --- | --- |
+| Temel varlık | Mevcut bir mint | Vault'un kabul ettiği token, örneğin USDC |
+| Paylar | PDA'nın mint yetkilisi olduğu yeni bir mint | Vault üzerindeki orantılı sahipliği izler |
+| Saklama | PDA'ya ait bir token account | Yatırılan varlıkları tutar |
+| Vault durumu | Küçük bir veri hesabı | Pay mint'ini, toplam varlıkları, PDA bump değerini ve ayarları saklar |
+| Yetki | Vault durum hesabının adresinden türetilen bir PDA | Vault'tan çıkan transferleri ve pay mint işlemlerini imzalar |
+
+## Solana'da ERC4626 fonksiyonları [#function-map]
+
+Durumu değiştiren fonksiyonlar programınızın instruction'ları olur. View
+fonksiyonları istemcide hesap okumalarına dönüşür.
+
+| ERC4626 | Solana | Nasıl eşleşir |
+| --- | --- | --- |
+| `asset()` | Temel mint adresi | Vault token account'undan veya vault durumundan okuyun. |
+| `totalAssets()` | Vault durum alanı | Programın vault durumunda takip ettiği toplamı okuyun. Canlı token bakiyesi, vault'a token gönderen herkes tarafından değiştirilebilir. |
+| `totalSupply()` | Pay mint arzı | Pay mint'inden `supply` değerini okuyun. |
+| `deposit()`, `mint()` | Bir deposit instruction'ı | Varlıkları vault'a aktarın ve yatıran kişiye pay mint edin. Tam pay miktarı isteyen `mint` varyantı varlık miktarını yukarı yuvarlar. |
+| `withdraw()`, `redeem()` | Bir redeem instruction'ı | Sahibin paylarını yakın ve varlıkları dışarı aktarın; işlemi PDA imzalar. Tam varlık miktarı isteyen `withdraw` varyantı pay miktarını yukarı yuvarlar. |
+| `convertTo*`, `preview*` | İstemci tarafı matematik veya simülasyon | İki bakiyeden hesaplayın veya imzalamadan önce kesin bakiye değişikliklerini görmek için işlemi simüle edin. |
+| Pay token transferleri | Token Program transferleri | Paylar normal bir token'dır. Cüzdanlar ve diğer programlar onları herhangi bir mint gibi işler. |
+| Başka bir sahip adına redeem | Pay hesabında bir delegate | Pay sahibi bir delegate'i onaylar, redeem işlemini ardından o imzalar. |
+
+## Deposit ve redeem [#deposit-and-redeem]
+
+Bir deposit, Token Program'a iki cross-program invocation (CPI) yapan tek bir
+instruction'dır. İlk yatıran kişi bire bir pay alır. Sonraki yatıranlar
+`assets × share supply ÷ total assets` kadar pay alır. Örnek, hesaplamayı vault'un
+durumunda takip ettiği toplamdan yapar; bu nedenle doğrudan vault'a gönderilen
+token'lar pay fiyatını değiştiremez.
+
+<Steps>
+<Step title="Kullanıcı deposit'i çağırır">
+
+İşlem; kullanıcının token account'larını, vault token account'unu, pay mint'ini
+ve vault durumunu listeler.
+
+</Step>
+<Step title="Payları hesapla">
+
+Program pay arzını ve takip edilen toplam varlıkları okur, ardından mint edilecek
+payları hesaplar.
+
+</Step>
+<Step title="Varlıkları içeri aktar">
+
+Bir CPI varlıkları kullanıcıdan vault'a taşır. Kullanıcının imzası bunu
+yetkilendirir.
+
+</Step>
+<Step title="Payları mint et">
+
+Bir CPI kullanıcıya pay mint eder. PDA mint yetkilisi olarak imzalar ve program
+deposit'i takip edilen toplama ekler.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Redeem ters yönde çalışır. Sahip `shares × total
+assets ÷ share supply` kadar varlık alır.
+
+<Steps>
+<Step title="Kullanıcı redeem'i çağırır">
+
+İşlem, deposit ile aynı hesapları listeler.
+
+</Step>
+<Step title="Varlıkları hesapla">
+
+Program, paylar karşılığında ödenecek varlıkları hesaplar.
+
+</Step>
+<Step title="Payları yak">
+
+Bir CPI payları kullanıcının pay hesabından yakar.
+
+</Step>
+<Step title="Varlıkları dışarı aktar">
+
+Bir CPI varlıkları kullanıcıya taşır. PDA, vault token account'u adına imzalar.
+
+</Step>
+</Steps>
+
+## Tasarım farkları [#design-differences]
+
+<Columns cols={2}>
+<Card title="ERC4626 vault'u">
+
+- Vault ve pay token'ı tek bir kontrattır.
+- Birçok vault, deposit ve redeem işlemlerine `nonReentrant` koruması ekler.
+- Kontrattaki view fonksiyonları önizleme döndürür.
+- Her vault yeni bir kontrat dağıtımıdır.
+
+</Card>
+<Card title="Solana vault'u">
+
+- Pay token'ı, vault'un PDA'sının kontrol ettiği ayrı bir mint'tir.
+- Runtime, Token Program'dan programınıza geri dönen reentrancy'yi engeller.
+- Her hesap baştan listelenir; böylece cüzdanlar işlemi simüle eder ve
+  bakiye değişikliklerini gösterir.
+- Tek bir program, yeni hesaplar olarak istediği sayıda vault oluşturabilir.
+
+</Card>
+</Columns>
+
+## Kontrol edilecek tuzaklar [#pitfalls]
+
+Vault hataları genellikle matematik veya hesap doğrulama hatalarıdır. Dağıtmadan
+önce her maddeyi kontrol edin.
+
+- Token'ları aktarmadan önce payları hesaplayın. Daha önce yüklediğiniz hesap verisi,
+  yeniden yüklemediğiniz sürece bir CPI'dan sonra güncellenmez.
+- Vault lehine yuvarlayın: deposit'te payları, redeem'de varlıkları aşağı yuvarlayın.
+  Tam çıktı varyantları ters yönde yuvarlar: withdraw'da paylar, mint'te varlıklar
+  yukarı yuvarlanır.
+- Örnekte olduğu gibi toplam varlıkları vault durumunda takip edin. Canlı token
+  bakiyesini okuyan bir vault, saldırganın boş bir vault'a token bağışlayarak pay
+  fiyatını şişirmesine izin verir.
+- Matematiği `u128` ile ve checked işlemlerle yapın, taşma veya sıfıra bölmede hata
+  döndürün ve sıfır pay mint edecek deposit'leri reddedin.
+- Vault token account'unun, pay mint'inin ve PDA seed'lerinin vault durumuyla
+  eşleştiğini doğrulayın. Geçirilecek hesapları çağıran kişi seçer.
+- Vault'un yetki PDA'sını vault durum hesabının adresinden türetin. Tüm vault'lar
+  tarafından paylaşılan tek bir PDA, hepsi üzerinde yetki sahibi olurdu.
+- Temel mint, transfer ücretli Token Extensions kullanıyorsa vault, gönderilen
+  miktardan daha azını alır. Transferden sonra vault token account'unu yeniden
+  yükleyin ve farkı hesaba katın.
+
+## Sonraki adımlar [#next-steps]
+
+<Columns cols={3}>
+<Card title="Solana'da ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Mint'leri, token account'ları ve delegate'leri gözden geçirin.
+
+</Card>
+<Card title="Token CPI'ları" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Kendi programınızdan transfer, mint ve burn işlemleri yapın.
+
+</Card>
+<Card title="Güvenlik kontrol listesi" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Dağıtmadan önce hesap ve CPI doğrulamasını kontrol edin.
+
+</Card>
+</Columns>

@@ -1,0 +1,247 @@
+---
+title: 验证工具
+sidebarTitle: "验证工具"
+description:
+  验证收到的稳定币付款,并将其与订单对账。
+---
+
+交易确认的那一刻,代币就会到达你的钱包,收款方无需执行任何操作。Solana 会以原子方式增加接收方 token account 的余额,同时减少发送方的余额。本指南将介绍一些实用工具,帮助你了解 token account 余额并监控收到的付款。
+
+## 查询代币余额
+
+使用 [`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance) RPC 方法查询你的稳定币余额:
+
+```typescript
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const USDC_MINT = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+async function getBalance(walletAddress: Address) {
+  // Derive the token account address
+  const [ata] = await findAssociatedTokenPda({
+    mint: USDC_MINT,
+    owner: walletAddress,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS
+  });
+
+  // Query balance via RPC
+  const { value } = await rpc.getTokenAccountBalance(ata).send();
+
+  return {
+    raw: BigInt(value.amount), // "1000000" -> 1000000n
+    formatted: value.uiAmountString, // "1.00"
+    decimals: value.decimals // 6
+  };
+}
+```
+
+## 监控收到的转账
+
+使用 `accountNotifications` RPC 方法订阅你的 token account,以获取实时付款通知:
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const rpcSubscriptions = createSolanaRpcSubscriptions(
+  "wss://api.mainnet.solana.com"
+);
+
+async function watchPayments(
+  tokenAccountAddress: Address,
+  onPayment: (amount: bigint) => void
+) {
+  const abortController = new AbortController();
+
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
+  const subscription = await rpcSubscriptions
+    .accountNotifications(tokenAccountAddress, {
+      commitment: "confirmed",
+      encoding: "base64"
+    })
+    .subscribe({ abortSignal: abortController.signal });
+
+  for await (const notification of subscription) {
+    const [data] = notification.value.data;
+    const dataBytes = getBase64Codec().encode(data);
+    const token = getTokenCodec().decode(dataBytes);
+    if (token.amount > previousBalance) {
+      const received = token.amount - previousBalance;
+      onPayment(received);
+    }
+    previousBalance = token.amount;
+  }
+  abortController.abort();
+}
+```
+
+请注意,这里我们使用的是 RPC 订阅,并通过 websocket 连接到 Solana 网络。
+
+每条通知都包含 token account 数据的 base64 编码字符串。由于我们知道所查看的账户是 token account,因此可以使用 `@solana-program/token` 包中的 `getTokenCodec` 方法来解码数据。
+
+该函数会在订阅之前先读取当前余额,因此每笔付款都是与上一次余额的差值,而不是账户的全部余额。余额变化只能告诉你资金已到账,但无法告诉你是谁发送的,也无法说明对应哪笔订单的付款;而且两笔先后紧邻到达的转账可能合并为一次变化。要将每笔付款与订单匹配,请读取其交易,如下文[解析交易历史](#parsing-transaction-history)所示。
+
+请注意,对于生产环境的应用,应考虑更健壮的流式传输方案。可选方案包括:
+
+- [Alchemy](https://docs.alchemy.com/reference/subscription-api)
+- [Triton](https://docs.triton.one/chains/solana/streaming)
+- [Helius](https://www.helius.dev/docs/data-streaming)
+- [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
+
+## 解析交易历史
+
+Solana 提供的 RPC 方法可用于获取账户的交易历史([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress))以及交易的详细信息([`getTransaction`](/developers/docs/rpc/http/gettransaction))。解析交易历史时,我们先获取 token account 的近期签名,再检索每笔交易的交易前/交易后代币余额。通过比较每笔交易前后我们 ATA 的余额,就能确定付款金额和方向(转入或转出)。
+
+```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
+async function getRecentPayments(
+  tokenAccountAddress: Address,
+  limit = 100
+): Promise<Payment[]> {
+  const signatures = await rpc
+    .getSignaturesForAddress(tokenAccountAddress, { limit })
+    .send();
+  const payments: Payment[] = [];
+
+  for (const sig of signatures) {
+    const tx = await rpc
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
+      .send();
+
+    if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
+
+    // Find our ATA's index in the transaction
+    const accountKeys = tx.transaction.message.accountKeys;
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
+    if (ataIndex === -1) continue;
+
+    // Compare pre/post balances for our ATA
+    const pre = tx.meta.preTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+    const post = tx.meta.postTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+
+    const preAmount = BigInt(pre?.uiTokenAmount.amount ?? "0");
+    const postAmount = BigInt(post?.uiTokenAmount.amount ?? "0");
+    const diff = postAmount - preAmount;
+
+    if (diff !== 0n) {
+      payments.push({
+        signature: sig.signature,
+        timestamp: tx.blockTime,
+        amount: diff > 0n ? diff : -diff,
+        type: diff > 0n ? "incoming" : "outgoing"
+      });
+    }
+  }
+
+  return payments;
+}
+```
+
+要识别交易对手方,可以扫描交易的代币余额,查找余额朝相反方向变化的另一个账户——如果你收到了资金,就查找余额减少了相同金额的账户。
+
+由于 SPL 代币转账不仅限于用户之间的付款,这种方法可能会得到一些并非付款的交易。一个不错的替代方案是使用备注(Memo)。
+
+### 交易前/交易后余额解析的局限性
+
+上述方法适用于简单的付款流程。但是,大规模处理付款的公司通常需要更细粒度、更实时的数据:
+
+- **逐指令拆分:** 单笔交易可能包含多次转账。交易前/交易后余额只显示净变化,而不显示每一次转账。
+- **多方交易:** 复杂交易(兑换、批量支付)涉及多个账户。余额差值无法揭示完整的资金流向。
+- **审计要求:** 财务合规通常需要重建精确的转账顺序,而不仅仅是最终余额。
+
+对于处理高交易量的生产系统,请考虑使用专门的[索引方案](/developers/docs/payments/accept-payments/indexing),它们可解析单条转账指令并提供交易级别的详细信息。
+
+## 使用 Memo 对账付款
+
+当发送方附带备注(发票 ID、订单号)时,你可以使用 `getTransaction` RPC 方法和 `jsonParsed` 编码,从交易的消息中提取这些备注。RPC 只会解析部分 Memo 程序版本的备注。对于其他版本(例如 `@solana-program/memo` 所使用的程序),指令只包含 `programId` 和 base58 编码的 `data`,因此需要按程序 ID 进行匹配,并自行解码数据:
+
+```typescript
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
+  const { instructions } = transaction.transaction.message;
+  let memos = "";
+  for (const instruction of instructions) {
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
+  }
+  return memos;
+}
+
+async function getTransactionMemo(
+  signature: Signature
+): Promise<string | null> {
+  const tx = await rpc
+    .getTransaction(signature, {
+      maxSupportedTransactionVersion: 1,
+      encoding: "jsonParsed"
+    })
+    .send();
+  if (!tx) return null;
+  return extractMemos(tx);
+}
+```
+
+## 防护措施
+
+以下是需要避免的几种失败情形。结账教程中的[从后端确认付款](/developers/docs/payments/checkout/backend)一步在同一个确认端点中实现了全部防护,其[上线步骤](/developers/docs/payments/checkout/go-live)则涵盖了真实客户会遇到的边缘情况。
+
+- **信任前端。** 结账页面显示“付款完成”——但交易真的上链了吗?务必通过查询 RPC 在服务端进行验证。前端确认可能被伪造。
+
+- **依据“processed”状态采取行动。** Solana 交易会经历三个阶段:processed → confirmed → finalized。处于“processed”状态的交易,如果其区块被跳过,仍可能被丢弃。仅当订单的付款达到 `finalized` 时才履行订单。在主网上这大约需要 150 毫秒,而 `confirmed` 报告的是同一个区块,因此检查 `confirmed` 的代码(如结账教程中那样)同样安全。参见[结算与最终性](/developers/docs/defi/finality)。
+
+- **忽略 mint。** 任何人都可以创建名为“USDC”的代币。请验证 token account 的 mint 与真实稳定币的 mint 地址及代币程序相匹配,而不仅仅是代币名称。
+
+- **重复履约。** webhook 触发,你发出了订单。网络出现波动,webhook 再次触发,结果你发了两次货。请存储已处理的交易签名,并在履行订单前先检查。
+
+- **仅按金额匹配。** 交易是公开的,因此任何看到向你的地址支付了正确金额的人,都可以将其认领为自己订单的付款。请通过唯一的[reference](/developers/docs/tools/solana-pay/specification/version1-1#reference)(作为只读账户添加到转账中的一个全新地址)将每笔付款与其订单匹配,而不是按金额匹配。

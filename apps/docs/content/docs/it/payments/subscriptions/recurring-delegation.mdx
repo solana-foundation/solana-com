@@ -1,0 +1,293 @@
+---
+title: Delega ricorrente
+sidebarTitle: "Delega ricorrente"
+description: Guida alla configurazione delle transazioni di delega ricorrente.
+---
+
+Una delega ricorrente consente a un utente di autorizzare un altro wallet o servizio a prelevare fino a un limite che si azzera a ogni periodo.
+
+Questa guida mantiene visibili tutti i passaggi. Prima si derivano gli account,
+si inizializza la Subscription Authority se necessario, si crea la delega
+ricorrente e poi si usa la PDA della delega per i trasferimenti.
+
+Per eseguire questi snippet su una rete locale, [configura prima un ambiente locale](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
+
+## Installazione
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```bash
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+    ```
+  </Tab>
+
+  <Tab title="Rust">
+    ```toml
+    [dependencies]
+    subscriptions = "0.5.0"
+    solana-instruction = "^3"
+    solana-address = { version = "^2", features = ["curve25519"] }
+    ```
+  </Tab>
+</Tabs>
+
+## Crea la delega
+
+La configurazione si compone di quattro parti:
+
+1. Crea un client con il firmatario dell'utente e il plugin delle sottoscrizioni.
+2. Deriva il token account dell'utente, la PDA della Subscription Authority e la PDA
+   della delega ricorrente.
+3. Inizializza la Subscription Authority se non esiste ancora.
+4. Crea la delega ricorrente con l'importo per periodo, la durata del periodo, l'ora
+   di inizio e la scadenza.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { address, createClient } from '@solana/kit';
+    import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
+    import { signer } from '@solana/kit-plugin-signer';
+    import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+    import {
+      fetchMaybeSubscriptionAuthority,
+      findRecurringDelegationPda,
+      findSubscriptionAuthorityPda,
+      subscriptionsProgram,
+    } from '@solana/subscriptions';
+
+    const client = createClient()
+      .use(signer(userSigner))
+      .use(solanaLocalRpc({ rpcUrl: 'http://127.0.0.1:8899' }))
+      .use(subscriptionsProgram());
+
+    const tokenMint = address('TOKEN_MINT_ADDRESS_HERE');
+    const delegatee = address('DELEGATEE_WALLET_ADDRESS_HERE');
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const nonce = 0n;
+    const amountPerPeriod = 1_000_000n;
+    const periodLengthS = 86_400n;
+    const startTs = 0n; // start when the transaction lands
+    const expiryTs = now + periodLengthS * 30n;
+
+    const [userAta] = await findAssociatedTokenPda({
+      mint: tokenMint,
+      owner: userSigner.address,
+      tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    });
+
+    const [subscriptionAuthorityPda] = await findSubscriptionAuthorityPda({
+      user: userSigner.address,
+      tokenMint,
+    });
+
+    const [delegationPda] = await findRecurringDelegationPda({
+      subscriptionAuthority: subscriptionAuthorityPda,
+      delegator: userSigner.address,
+      delegatee,
+      nonce,
+    });
+
+    const subscriptionAuthority = await fetchMaybeSubscriptionAuthority(
+      client.rpc,
+      subscriptionAuthorityPda,
+    );
+
+    if (!subscriptionAuthority.exists) {
+      await client.subscriptions.instructions
+        .initSubscriptionAuthority({
+          tokenMint,
+          tokenProgram: TOKEN_PROGRAM_ADDRESS,
+          userAta,
+        })
+        .sendTransaction();
+    }
+
+    await client.subscriptions.instructions
+      .createRecurringDelegation({
+        tokenMint,
+        delegatee,
+        nonce,
+        amountPerPeriod,
+        periodLengthS,
+        startTs,
+        expiryTs,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use solana_address::{address, Address};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
+
+    const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
+    const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+
+    let user: Address = address!("USER_WALLET_ADDRESS_HERE");
+    let user_ata: Address = address!("USER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let token_mint: Address = address!("TOKEN_MINT_ADDRESS_HERE");
+    let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
+    let nonce = 0u64;
+    let amount_per_period = 1_000_000u64;
+    let period_length_s = 86_400u64;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let start_ts = 0i64; // start when the transaction lands
+    let expiry_ts = now + 86_400 * 30;
+
+    let (subscription_authority, _) = Address::find_program_address(
+        &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let (delegation_pda, _) = Address::find_program_address(
+        &[
+            b"delegation",
+            subscription_authority.as_ref(),
+            user.as_ref(),
+            delegatee.as_ref(),
+            &nonce.to_le_bytes(),
+        ],
+        &SUBSCRIPTIONS_ID,
+    );
+
+    let init_ix = InitSubscriptionAuthorityBuilder::new()
+        .owner(user)
+        .subscription_authority(subscription_authority)
+        .token_mint(token_mint)
+        .user_ata(user_ata)
+        .system_program(SYSTEM_PROGRAM_ID)
+        .token_program(TOKEN_PROGRAM_ID)
+        .instruction();
+
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
+    let create_ix = CreateRecurringDelegationBuilder::new()
+        .delegator(user)
+        .subscription_authority(subscription_authority)
+        .delegation_account(delegation_pda)
+        .delegatee(delegatee)
+        .recurring_delegation(CreateRecurringDelegationData {
+            nonce,
+            amount_per_period,
+            period_length_s,
+            start_ts,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Trasferisci dalla delega
+
+Il delegatario firma ogni trasferimento. Il programma verifica il periodo corrente
+e rifiuta i trasferimenti che supererebbero l'importo residuo disponibile nel periodo.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
+
+    await client.subscriptions.instructions
+      .transferRecurring({
+        delegatee: delegateeSigner,
+        delegator: userSigner.address,
+        delegatorAta: userAta,
+        tokenMint,
+        delegationPda,
+        amount: 100_000n,
+        receiverAta,
+        tokenProgram: TOKEN_PROGRAM_ADDRESS,
+      })
+      .sendTransaction();
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::generated::{instructions::TransferRecurringBuilder, types::TransferData};
+
+    let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
+
+    let transfer_ix = TransferRecurringBuilder::new()
+        .delegation_pda(delegation_pda)
+        .subscription_authority(subscription_authority)
+        .delegator_ata(user_ata)
+        .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
+        .token_program(TOKEN_PROGRAM_ID)
+        .delegatee(delegatee)
+        .event_authority(event_authority)
+        .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Revoca la delega
+
+Il delegante può revocare la delega ricorrente in qualsiasi momento. La revoca chiude
+la PDA della delega e restituisce il relativo rent al firmatario.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    await client.subscriptions.instructions
+      .revokeDelegation({
+        authority: userSigner,
+        delegationAccount: delegationPda,
+      })
+      .sendTransaction();
+    ```
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use subscriptions::generated::instructions::*;
+
+    let revoke_ix = RevokeDelegationBuilder::new()
+        .authority(user)
+        .delegation_account(delegation_pda)
+        .instruction();
+    ```
+
+  </Tab>
+</Tabs>
+
+## Note
+
+- `amountPerPeriod` è espresso in unità di base. Per un token con 6 decimali, `1_000_000` equivale a
+  `1` token.
+- Il programma rifiuta i trasferimenti che superano l'importo residuo disponibile
+  nel periodo corrente.
+- Quando inizia il periodo successivo, l'importo prelevato viene azzerato.
+- `expiryTs` è un limite invalicabile: una volta superato, i trasferimenti falliscono e lo sponsor può
+  recuperare il rent. Non è previsto alcun periodo di tolleranza al momento della spesa.
+- Gli esempi usano `startTs = 0n` (`start_ts = 0` in Rust), quindi la delega
+  inizia quando la transazione viene registrata. Un `startTs` fisso nel passato fallisce con
+  `RecurringDelegationStartTimeInPast`. Su una Surfpool locale l'orologio del cluster può essere in ritardo rispetto al tuo orologio, quindi un
+  `startTs` pari a "adesso" potrebbe essere ancora nel futuro per il programma, e un trasferimento
+  subito dopo la creazione fallisce con `DelegationNotStarted` (errore 407). Puoi
+  mantenere `startTs` a `0`, oppure far avanzare prima l'orologio con il metodo RPC
+  `surfnet_timeTravel`, passando `absoluteTimestamp` impostato sull'ora corrente.
+- Imposta `startTs` a `0` per avviare la delega quando la transazione viene registrata
+  on-chain, anziché a un'ora fissa. In questo modo si amplia la finestra a disposizione per far
+  firmare l'utente e completare l'onboarding. In tal caso, `expiryTs` deve essere diverso da zero: una
+  delega con avvio alla registrazione non può essere impostata anche per non scadere mai.
+- L'utente firma le transazioni di configurazione e di revoca. Il delegatario firma i trasferimenti.

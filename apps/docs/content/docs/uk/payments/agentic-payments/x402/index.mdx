@@ -1,0 +1,378 @@
+---
+title: x402 на Solana
+sidebarTitle: "Як працює x402"
+description:
+  Створіть актуальний клієнт і сервер ресурсів x402 V2 для HTTP API із платним доступом, розрахунки за якими здійснюються токенами SPL у Solana.
+"og:title": Build x402 V2 Payments on Solana
+"twitter:title": Build x402 V2 Payments on Solana
+---
+
+[x402](https://www.x402.org/) — це відкритий платіжний протокол для інтернет-ресурсів. Сервер ресурсів повертає `402 Payment Required` з доступними варіантами оплати, а сумісний клієнт підписує один із них і повторює
+запит.
+
+Цей посібник використовує x402 V2. Інтеграції V1 використовували заголовки на кшталт `X-PAYMENT` і назви мереж на кшталт `solana-devnet`. Не використовуйте ці поля V1 у новій
+інтеграції.
+
+Посібник [Закрийте ендпоінт paywall-ом](/developers/docs/payments/paywall-api) навмисно є
+виключенням: він вручну будує потік V1 (`X-PAYMENT`) на
+`@solana/kit`, щоб ви могли побачити кожну перевірку, яку виконує сервер. Його
+[крок запуску в роботу](/developers/docs/payments/paywall-api/go-live) переводить цей сервер на SDK V2,
+описаний тут.
+
+Щоб спершу пройти повний потік, виконайте
+[Дозвольте агенту платити (x402)](/developers/docs/payments/pay-sh#let-an-agent-pay-x402)
+і здійсніть один платіж через локальний sandbox API.
+
+## Ролі в протоколі
+
+x402 розділяє HTTP-застосунок і інфраструктуру розрахунків:
+
+- **Клієнт** запитує ресурс, вибирає підтримувану платіжну вимогу,
+  підписує платіжний payload і повторює запит.
+- **Сервер ресурсів** описує ресурс і платежі, які він приймає. Він
+  виконує запит лише після успішної верифікації.
+- **Фасилітатор** за потреби верифікує платіжні payload-и та надсилає
+  транзакції. Сервер ресурсів також може виконувати роль фасилітатора самостійно.
+
+## Потік HTTP V2
+
+HTTP-транспорт передає об’єкти протоколу, закодовані в base64, у трьох заголовках:
+
+| Напрямок        | Заголовок              | Значення                                  |
+| ---------------- | ------------------- | -------------------------------------- |
+| Від сервера до клієнта | `PAYMENT-REQUIRED`  | Об’єкт `PaymentRequired`             |
+| Від клієнта до сервера | `PAYMENT-SIGNATURE` | Підписаний `PaymentPayload`              |
+| Від сервера до клієнта | `PAYMENT-RESPONSE`  | Результат верифікації та розрахунку |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Solana
+    Client->>API: GET /weather
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Note over Client,API: Client picks a requirement and checks its spend limits
+    Client->>API: GET /weather with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator-->>API: Valid payment authorization
+    API->>Facilitator: POST /settle
+    Facilitator->>Solana: Submit transaction
+    Solana-->>Facilitator: Confirmed transaction
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the weather and PAYMENT-RESPONSE
+    %% focal: GET /weather with PAYMENT-SIGNATURE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="10ff8f40eee2">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-light.svg" alt="x402 V2 Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2.svg" alt="x402 V2 Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm-light.svg" alt="x402 V2 Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm.svg" alt="x402 V2 Flow" />
+</div>
+
+<p className="sol-caption">Потік x402 V2</p>
+
+Об’єкти протоколу є транспортними даними. Не розбирайте й не формуйте закодовані
+заголовки конкатенацією рядків; використовуйте клієнтську або серверну бібліотеку x402.
+
+## Мережі та активи Solana
+
+x402 V2 ідентифікує мережі за допомогою
+ідентифікаторів [CAIP-2](https://chainagnostic.org/CAIPs/caip-2):
+
+| Мережа | Ідентифікатор                                |
+| ------- | ----------------------------------------- |
+| Mainnet | `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` |
+| Devnet  | `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` |
+
+Ці ідентифікатори CAIP-2 є ідентифікаторами протоколу, а не повним значенням, яке повертає
+метод RPC Solana `getGenesisHash`. RPC mainnet повертає
+`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`. Щоб перевірити, що RPC
+підключено до mainnet, порівняйте його відповідь із цим повним genesis-хешем, а потім
+налаштуйте x402 з ідентифікатором CAIP-2 для mainnet із наведеної вище таблиці.
+
+Вимоги Solana визначають мінт SPL або Token-2022 у `asset`, одержувача в `payTo` і суму в базових одиницях токена. Якщо ви приймаєте рядок ціни,
+например `"$0.01"`, серверна бібліотека зіставляє його з налаштованим за замовчуванням
+стейблкоїном.
+
+Основні схеми Solana:
+
+- **`exact`**: клієнт авторизує точну суму, зазначену у вимозі. Використовуйте її
+  для ресурсів із фіксованою ціною та викликів API з оплатою за запит.
+- **`upto`**: клієнт авторизує максимальну суму, а продавець списує фактичне
+  використання в межах цього ліміту. Використовуйте її лише тоді, коли клієнт, сервер і фасилітатор
+  підтримують реалізацію Solana `upto`.
+
+Підтримка схеми — це питання експлуатації, а не лише синтаксису. Перш ніж оголошувати
+пару `(scheme, network)`, переконайтеся, що ваш сервер ресурсів і фасилітатор можуть
+верифікувати та проводити розрахунок за цією парою в продакшені.
+
+## Створення сервера ресурсів на Express
+
+Створіть проєкт і встановіть пакети x402 V2. `"type": "module"` дозволяє
+скриптам на цій сторінці використовувати `await` верхнього рівня:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @x402/core @x402/express @x402/svm express
+npm install --save-dev @types/express tsx
+```
+
+Вкажіть одержувача Solana та URL фасилітатора x402, а потім захистіть один маршрут:
+
+```ts server.ts
+import express from "express";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { paymentMiddleware, x402ResourceServer } from "@x402/express";
+import { ExactSvmScheme } from "@x402/svm/exact/server";
+
+const network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+const payTo = process.env.SOLANA_PAY_TO;
+const facilitatorUrl = process.env.FACILITATOR_URL;
+
+if (!payTo || !facilitatorUrl) {
+  throw new Error("Set SOLANA_PAY_TO and FACILITATOR_URL");
+}
+
+const facilitator = new HTTPFacilitatorClient({ url: facilitatorUrl });
+const resourceServer = new x402ResourceServer(facilitator).register(
+  network,
+  new ExactSvmScheme()
+);
+
+const app = express();
+
+app.use(
+  paymentMiddleware(
+    {
+      "GET /weather": {
+        accepts: [
+          {
+            scheme: "exact",
+            price: "$0.001",
+            network,
+            payTo
+          }
+        ],
+        description: "Weather data",
+        mimeType: "application/json"
+      }
+    },
+    resourceServer
+  )
+);
+
+app.get("/weather", (_req, res) => {
+  res.json({ weather: "sunny", temperature: 21 });
+});
+
+app.listen(4021, () => {
+  console.log("x402 API listening on http://127.0.0.1:4021");
+});
+```
+
+Запустіть сервер із гаманцем одержувача та фасилітатором. У devnet ви
+можете скористатися публічним фасилітатором за адресою `https://x402.org/facilitator`. Він підтримує
+схему `exact` у Solana devnet і сплачує комісію мережі, коли проводить розрахунок за
+платіж:
+
+```bash
+SOLANA_PAY_TO=<YOUR_WALLET_ADDRESS> FACILITATOR_URL=https://x402.org/facilitator npx tsx server.ts
+```
+
+Звичайний запит тепер отримує платіжну вимогу V2:
+
+```bash
+curl -i http://127.0.0.1:4021/weather
+```
+
+Щоб клієнт міг виконати цей приклад, фасилітатор має вказати підтримку `exact` для налаштованої мережі Solana на
+своєму ендпоінті `/supported` (`curl https://x402.org/facilitator/supported`).
+
+Перш ніж оголошувати маршрут, створіть associated token account одержувача
+для прийнятного мінта. Створіть його ідемпотентно під час налаштування та визначте, який
+акаунт оплачуватиме його rent. Фасилітатор може спонсорувати комісії за транзакції розрахунку,
+але це не означає, що він створить акаунт одержувача або сплатить його
+rent.
+
+Цей скрипт створює акаунт devnet USDC для `SOLANA_PAY_TO` за допомогою
+ідемпотентної інструкції створення, тому повторний запуск нічого не змінює. keypair Solana
+CLI у `~/.config/solana/id.json` сплачує rent; поповніть його devnet
+SOL на [faucet.solana.com](https://faucet.solana.com):
+
+```bash
+npm install @solana/kit@^8 @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+```
+
+```ts create-recipient-account.ts
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import {
+  address,
+  createClient,
+  createKeyPairSignerFromBytes
+} from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenIdempotentInstructionAsync,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const payTo = address(process.env.SOLANA_PAY_TO!);
+const usdcMint = address("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(readFileSync(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+// Succeeds whether or not the account already exists
+await client.sendTransaction([
+  await getCreateAssociatedTokenIdempotentInstructionAsync({
+    payer,
+    owner: payTo,
+    mint: usdcMint
+  })
+]);
+
+const [recipientAccount] = await findAssociatedTokenPda({
+  owner: payTo,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+console.log("Recipient USDC account:", recipientAccount);
+```
+
+## Створення клієнта з підтримкою платежів
+
+Встановіть fetch-клієнт і залежності підписанта Solana. `@x402/svm` потребує
+`@solana/kit` версії 8 або новішої:
+
+```bash
+npm install @scure/base @solana/kit@^8 @x402/fetch @x402/svm
+```
+
+Клієнт підписує одноразовим devnet keypair, який він зчитує як секретний ключ у base58
+з `SOLANA_PRIVATE_KEY`. Створіть його за допомогою Solana CLI і закодуйте
+(виконайте це в папці проєкту, де встановлено `@scure/base`):
+
+```bash
+solana-keygen new --no-bip39-passphrase --outfile client.json
+export SOLANA_PRIVATE_KEY=$(node --input-type=module -e '
+import { base58 } from "@scure/base";
+import { readFileSync } from "node:fs";
+console.log(base58.encode(new Uint8Array(JSON.parse(readFileSync("client.json", "utf8")))));
+')
+```
+
+Надішліть devnet USDC на адресу клієнта (`solana-keygen pubkey client.json`)
+з [крана Circle](https://faucet.circle.com), вибравши Solana Devnet. Клієнту
+не потрібні SOL: комісію за транзакцію сплачує фасилітатор.
+
+Наведений нижче клієнт перед реєстрацією схеми Solana приймає лише вимоги devnet USDC на суму до `0.01` USDC
+(`10,000` базових одиниць):
+
+```ts client.ts
+import { base58 } from "@scure/base";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+import { x402Client, wrapFetchWithPayment } from "@x402/fetch";
+import { ExactSvmScheme } from "@x402/svm/exact/client";
+
+const secret = process.env.SOLANA_PRIVATE_KEY;
+
+if (!secret) {
+  throw new Error("Set SOLANA_PRIVATE_KEY for this development example");
+}
+
+const signer = await createKeyPairSignerFromBytes(base58.decode(secret));
+const client = new x402Client();
+
+client.registerPolicy((_version, requirements) =>
+  requirements.filter(
+    ({ network, asset, amount }) =>
+      network === "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" &&
+      asset === "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU" &&
+      BigInt(amount) <= 10_000n
+  )
+);
+client.register("solana:*", new ExactSvmScheme(signer));
+
+const fetchWithPayment = wrapFetchWithPayment(fetch, client);
+const response = await fetchWithPayment("http://127.0.0.1:4021/weather");
+
+if (!response.ok) {
+  throw new Error(`Request failed with ${response.status}`);
+}
+
+console.log(await response.json());
+console.log(response.headers.get("PAYMENT-RESPONSE"));
+```
+
+Із запущеним сервером оплатіть один запит:
+
+```bash
+npx tsx client.ts
+```
+
+<Danger>
+  **Використовуйте підписанта з обмеженнями в продакшені**
+
+  Ключ у змінних середовища прийнятний лише для одноразового облікового запису розробки.
+  Продакшен-агенти мають отримувати інтерфейс підписання з лімітами на окремий платіж і
+  сукупними лімітами, а не сирий матеріал приватного ключа.
+</Danger>
+
+## Вимоги до верифікації
+
+Для схеми Solana `exact` верифікація передбачає більше, ніж перевірку того, що
+транзакція має дійсний підпис. Верифікатор має перевіряти очікувану структуру
+інструкцій, суму, мінт, associated token account одержувача, повноваження
+на переказ, ліміти compute budget і обмеження для платника комісії.
+
+Також переконайтеся, що:
+
+- Payload відповідає вибраній вимозі та запитаному ресурсу.
+- Мережа й актив входять до списку дозволених у вашому сервісі.
+- Строк дії авторизації не минув, і її не було відтворено повторно.
+- Розрахунок досягає рівня підтвердження, потрібного до виконання запиту.
+- Повторний запит не може двічі провести розрахунок за ту саму покупку або двічі її виконати.
+
+Використовуйте еталонний SDK або сумісну реалізацію замість того, щоб писати
+частковий верифікатор транзакцій.
+
+## Наступні кроки
+
+<Columns cols={2}>
+  <Card title="Посібник: закрийте ендпоінт paywall-ом" href="/developers/docs/payments/paywall-api">
+    Крок за кроком створіть ендпоінт із платним доступом у локальній мережі, де видно кожну
+    перевірку платежу.
+  </Card>
+  <Card
+    title="Дозвольте агенту платити (x402)"
+    href="/developers/docs/payments/pay-sh#let-an-agent-pay-x402"
+  >
+    Виконайте один платіж x402 V2 через локальний sandbox API без переказу реальних
+    коштів.
+  </Card>
+  <Card title="Станьте фасилітатором x402" href="/developers/docs/tools/x402-facilitator" arrow>
+    Порівняйте керовану, самостійно розгорнуту та вбудовану верифікацію і розрахунок.
+  </Card>
+  <Card title="Використання x402 із Kora" href="/developers/docs/tools/kora/guides/x402" arrow>
+    Запустіть еталонного фасилітатора з політикою транзакцій Solana та спонсоруванням комісій,
+    які забезпечує Kora.
+  </Card>
+</Columns>
+
+## Довідники з протоколу
+
+- [Специфікація протоколу x402](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [HTTP-транспорт x402](https://github.com/x402-foundation/x402/blob/main/specs/transports-v2/http.md)
+- [Схема x402 exact для Solana](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_svm.md)

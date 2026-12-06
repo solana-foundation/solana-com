@@ -1,0 +1,252 @@
+---
+title: Клієнт Kit
+description:
+  Створіть клієнт Solana із плагінів Kit для RPC, підписання та надсилання транзакцій.
+---
+
+`@solana/kit` постачається з `createClient` — невеликим хостом, який ви розширюєте плагінами. Кожен
+плагін додає окрему можливість — RPC-з'єднання, підписувач, планування транзакцій —
+а скомпонований клієнт обслуговує і скрипти, і серверні маршрути, і UI.
+
+<Info>
+  Створюєте застосунок на React? [Посібник із React](/developers/docs/frontend/react-hooks) обгортає цей
+  самий клієнт за допомогою `@solana/react`, щоб компоненти читали стан гаманця та дані RPC
+  через хуки. Почніть звідти й повертайтеся сюди, коли знадобиться точніший контроль.
+</Info>
+
+## Встановлення
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system
+```
+
+Скористайтеся будь-яким менеджером пакетів. Kit має версію 7+, а пакети `@solana/kit-plugin-*` — 
+0.13+. `@solana-program/system` надає інструкцію переказу в розділі
+[Надсилання транзакції](#send-a-transaction).
+
+<Security title="Lock your dependency versions">
+  - Додайте lock-файл до коміту та встановлюйте залежності через `npm ci` або
+    `pnpm install --frozen-lockfile` у CI і під час деплою.
+  - Переглядайте зміни в lock-файлі в pull request'ах так само, як і будь-які інші зміни коду.
+  - Затримуйте нові релізи на кілька днів за допомогою налаштування віку релізу
+    у вашому менеджері пакетів, наприклад `minimumReleaseAge` у pnpm.
+  - Увімкніть Dependabot або сповіщення безпеки GitHub та оновлюйтеся, коли повідомлення
+    стосується пакета, який ви використовуєте.
+  - Копіюйте назви пакетів із цієї документації. Kit і його плагіни опубліковано
+    в `@solana`, а клієнти програм — у `@solana-program`.
+  - Дозволяйте скрипти встановлення залежностей лише для тих пакетів, яким вони потрібні.
+</Security>
+
+## Створення клієнта
+
+Компонуйте плагіни через `.use(...)`. Спочатку задайте підписувач, потім RPC-з'єднання.
+`solanaDevnetRpc()` додає `client.rpc`, підписки, планувальник/виконавець
+транзакцій і допоміжну функцію `client.sendTransaction` — тож застосунку рідко
+потрібно налаштовувати ці частини самостійно.
+
+```ts
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+const slot = await client.rpc.getSlot().send();
+console.log("current slot", slot);
+```
+
+Плагін `signer` задає і платника комісії, і ідентичність застосунку. RPC-набір
+вимагає, щоб платник уже був заданий, тому порядок має значення.
+
+### Варіанти підписувача
+
+`@solana/kit-plugin-signer` надає три ролі, щоб ви надавали клієнту лише те,
+що йому потрібно:
+
+- `signer(x)` — задає і `client.payer`, і `client.identity`.
+- `payer(x)` — лише платник комісії.
+- `identity(x)` — лише повноваження застосунку.
+
+Кожна роль має варіанти `*FromFile(path)` (Node), `generated*()`, `generated*WithSol(amount)`
+та `airdrop*()` для тестів і скриптів. Варіанти `*WithSol` та `airdrop*`
+викликають `client.airdrop`, тому використовуйте їх на локальному validator.
+
+## Надсилання транзакції
+
+Створіть інструкції за допомогою згенерованого клієнта програми, а потім передайте їх у
+`client.sendTransaction`. Планувальник визначає blockhash, оцінює обчислення,
+підписує платником клієнта та надсилає транзакцію.
+
+Платник із розділу [Створення клієнта](#create-a-client) — це новий keypair без SOL,
+тож він поки не може сплатити ні комісію, ні переказ. `client.airdrop` звертається до
+RPC-крана мережі, який публічний devnet більше не обслуговує, тому поповніть платника на
+локальному validator або завантажте keypair для devnet, який ви поповнили самостійно:
+
+<Tabs>
+<Tab title="Local validator">
+
+Запустіть локальний validator за допомогою `surfpool start` (встановіть
+[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)) або
+`solana-test-validator`. У цій версії `solanaDevnetRpc()` замінено на
+`solanaLocalRpc()`, а перед переказом платнику надсилається airdrop 1 SOL:
+
+```ts
+import { address, createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaLocalRpc());
+
+await client.airdrop(payer.address, lamports(1_000_000_000n)); // 1 SOL
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // replace with the recipient
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+</Tab>
+<Tab title="Devnet">
+
+Створіть файл keypair і виведіть його адресу:
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --outfile payer.json
+solana-keygen pubkey payer.json
+```
+
+Вставте адресу в [Solana Faucet](https://faucet.solana.com/), щоб отримати
+SOL для devnet. У цій версії файл завантажується через `signerFromFile` замість
+генерації нового підписувача:
+
+```ts
+import { address, createClient, lamports } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signerFromFile } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const client = await createClient()
+  .use(signerFromFile("payer.json"))
+  .use(solanaDevnetRpc());
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // замініть на адресу отримувача
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+Файл ключа містить приватний ключ. Не додавайте його до системи контролю версій.
+
+</Tab>
+</Tabs>
+
+`sendTransaction` повертає об'єкт результату; підпис транзакції міститься в
+`result.context.signature`. Він перевіряє, що план вміщується в одну транзакцію, і
+викидає помилку, якщо ні — використовуйте `sendTransactions`, коли пакет може охоплювати кілька
+транзакцій.
+
+## Вибір RPC-набору
+
+`@solana/kit-plugin-rpc` постачається з пресетами для кластерів:
+
+- `solanaDevnetRpc()` — типові налаштування devnet. Він додає `client.airdrop`, але
+  публічний RPC devnet більше не обслуговує airdrop; отримуйте SOL для devnet в
+  [Solana Faucet](https://faucet.solana.com/).
+- `solanaMainnetRpc({ rpcUrl: "https://..." })` — mainnet; `rpcUrl` є
+  обов'язковим, а airdrop спричиняє помилку під час компіляції.
+- `solanaLocalRpc()` — `http://127.0.0.1:8899` для локального validator, із
+  робочим `client.airdrop`.
+- `solanaRpc({ rpcUrl })` — будь-яка кінцева точка.
+
+Лише пресети devnet, testnet і локальний мають URL за замовчуванням; пресет
+mainnet викидає помилку, якщо викликати його без конфігурації.
+
+```ts
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpc({ rpcUrl: "https://your-rpc-provider.example" }));
+```
+
+<Security title="Keep RPC API keys out of the browser">
+  RPC URL, який ви передаєте в `solanaRpc` у браузерному коді, потрапляє у ваш JavaScript-бандл
+  разом з усіма API-ключами в ньому. У браузері використовуйте кінцеву точку, яку ваш
+  провайдер обмежує вашим доменом, і встановіть для неї ліміти використання, або надсилайте
+  запити через серверний маршрут, що обмежує частоту запитів кожного клієнта. Застосуйте таке саме
+  обмеження до `rpcSubscriptionsUrl`, який за замовчуванням дорівнює `rpcUrl` зі схемою `ws`
+  або `wss`. Див.
+  [Безпека RPC](/developers/docs/tools/security#rpc-security).
+</Security>
+
+### Деталізована компоновка
+
+Пресети об'єднують RPC-з'єднання, планувальник, виконавець і допоміжні функції надсилання, тож
+більшості застосунків окремі частини не потрібні. Переходьте до деталізованих плагінів лише
+щоб налаштувати одну з частин — наприклад, власний планувальник або інший канал
+підписки. Для цього також потрібен `@solana/kit-plugin-instruction-plan`, який
+пресети зазвичай включають за вас:
+
+```ts
+import {
+  solanaRpcConnection,
+  rpcAirdrop,
+  rpcTransactionPlanner,
+  rpcTransactionPlanExecutor
+} from "@solana/kit-plugin-rpc";
+import { planAndSendTransactions } from "@solana/kit-plugin-instruction-plan";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpcConnection({ rpcUrl: "https://api.devnet.solana.com" }))
+  .use(rpcAirdrop())
+  .use(rpcTransactionPlanner())
+  .use(rpcTransactionPlanExecutor())
+  .use(planAndSendTransactions());
+```
+
+## Додавання клієнтів програм
+
+Згенеровані пакети `@solana-program/*` надають плагіни клієнта, щоб виклики програм
+були доступні через клієнт. Встановіть потрібну програму та викличте `.use()` для її плагіна:
+
+```ts
+import { tokenProgram } from "@solana-program/token";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaDevnetRpc())
+  .use(tokenProgram()); // adds client.token
+```
+
+## Підписання без браузерного гаманця
+
+Працюєте без інтерфейсу в API-маршруті, воркері чи скрипті? Підписуйте за допомогою бекенд-сервісу
+управління ключами замість «сирого» keypair. Див.
+[Keychain](/developers/docs/tools/keychain) та
+[Підписання в продакшені](/developers/docs/core/transactions/signing-in-production).
+
+## Типові шаблони для Solana-розробників
+
+- **Спільне налаштування**: створіть клієнт один раз у базовому модулі та імпортуйте його у
+  скрипти, серверні маршрути й UI.
+- **Читання на сервері**: клієнт лише з `signer` + `solanaRpc` (без плагіна гаманця)
+  читає акаунти й симулює транзакції на сервері.
+- **Локальне тестування**: замініть RPC-набір на `.use(litesvm())` з
+  `@solana/kit-plugin-litesvm`, щоб працювати з validator у пам'яті (лише
+  Node).
+- **Тестованість**: скомпонований клієнт легко мокати — підміняйте відповіді RPC або
+  підписувачі без браузерного гаманця.

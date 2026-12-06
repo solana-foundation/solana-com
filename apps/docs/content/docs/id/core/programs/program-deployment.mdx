@@ -1,0 +1,107 @@
+---
+title: Deployment Program
+sidebarTitle: "Deployment program"
+description: Men-deploy, meng-upgrade, dan memverifikasi program Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/builtin-programs
+  - /developers/docs/core/transactions
+---
+
+<Info>
+  **Ringkasan**
+
+  Program yang di-deploy melalui loader-v3 dapat di-upgrade selama upgrade
+  authority ditetapkan. Mencabut authority membuat program menjadi immutable.
+  Mencakup mekanisme upgrade, instruksi deployment dan upgrade loader-v3,
+  verifikasi build, serta program loader yang tersedia.
+</Info>
+
+## Men-deploy program
+
+<Columns cols={2}>
+  <Card title="Native Rust" href="/developers/docs/programs/deploying">
+    Deploy menggunakan Solana CLI dengan `solana program deploy`.
+  </Card>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs/quickstart/local">
+    Deploy menggunakan framework Anchor dengan `anchor program deploy`.
+  </Card>
+</Columns>
+
+## Meng-upgrade program
+
+Untuk meng-upgrade program, sebuah akun harus memegang upgrade authority (biasanya
+akun yang awalnya [men-deploy program](/developers/docs/programs/deploying) tersebut).
+Selama deployment atau upgrade, bytecode baru diunggah ke akun buffer sementara,
+lalu ditulis ke program data account. Menetapkan upgrade authority menjadi
+`None` membuat program menjadi immutable dan mencegah pembaruan lebih lanjut
+secara permanen.
+
+### Mekanisme upgrade
+
+Ketika
+[`UpgradeableLoaderInstruction::Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)
+diproses, runtime akan:
+
+1. Memverifikasi bahwa Program account dapat ditulis (writable) dan dimiliki oleh loader-v3.
+2. Memverifikasi bahwa akun Buffer berisi state `Buffer` dengan authority yang
+   benar.
+3. Memverifikasi bahwa `upgrade_authority_address` pada ProgramData account cocok
+   dan bukan `None`.
+4. Memverifikasi bahwa program belum di-deploy pada slot saat ini
+   (`clock.slot != slot`).
+5. Memuat dan memverifikasi byte ELF baru dari buffer.
+6. Menyalin bytecode baru dari buffer ke ProgramData account dan mengisi sisa
+   byte dengan nol.
+7. Mendanai ProgramData account hingga memenuhi syarat rent-exemption.
+8. Menguras akun buffer (mengatur lamport menjadi 0) dan memangkas datanya.
+9. Versi baru mulai berlaku pada slot berikutnya (`deployment_slot + 1`).
+
+Program account itu sendiri (state-nya dan pointer `programdata_address`)
+tidak berubah selama upgrade. Hanya bytecode dan metadata slot pada
+ProgramData account yang diperbarui.
+
+## Referensi instruksi Loader-v3
+
+Loader-v3 (BPF Loader Upgradeable) adalah loader default saat ini untuk men-deploy
+program di Solana.
+
+| Instruksi                                                                                                  | Deskripsi                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`InitializeBuffer`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L454)      | Mengatur state akun buffer menjadi `Buffer` dengan authority yang ditentukan. Gagal jika sudah diinisialisasi.                                                                                                                                        |
+| [`Write`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L469)                 | Menulis byte pada offset yang ditentukan di akun buffer. Authority harus menandatangani.                                                                                                                                                               |
+| [`DeployWithMaxDataLen`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L498)  | Membuat program baru: menurunkan alamat ProgramData, membuat ProgramData account melalui CPI ke System Program, memverifikasi dan men-deploy ELF dari buffer, mengatur state Program account, dan menandainya sebagai executable.                   |
+| [`Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)               | Mengganti bytecode di ProgramData account milik program yang sudah ada dengan bytecode dari sebuah buffer.                                                                                                                                                            |
+| [`SetAuthority`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L835)          | Mengubah authority dari akun Buffer atau ProgramData account. Mengatur ke `None` pada ProgramData membuat program menjadi immutable. Authority Buffer tidak dapat diatur ke `None`.                                                                            |
+| [`SetAuthorityChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L892)   | Seperti `SetAuthority`, tetapi mengharuskan authority baru juga menandatangani transaksi.                                                                                                                                                            |
+| [`Close`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L960)                 | Menutup akun buffer, akun yang belum diinisialisasi, atau ProgramData account dengan mentransfer lamport-nya ke penerima. Menutup ProgramData juga menulis tombstone `Closed` ke cache program. Tidak dapat menutup program yang di-deploy pada slot saat ini. |
+| [`ExtendProgram`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1058)        | Memperluas alokasi ProgramData account dengan sejumlah byte tambahan. Tanpa izin khusus (permissionless): tidak ada authority yang menandatangani, dan payer menanggung rent tambahan. Sejak [SIMD-0431](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0431-minimum-extend-program-size.md), setiap pemanggilan harus menambah setidaknya 10.240 byte, kecuali jika memperluas akun hingga ukuran maksimum. `solana program extend` dan `solana program deploy` (saat upgrade membutuhkan ruang lebih) mengirim instruksi ini. |
+| [`ExtendProgramChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1071) | Seperti `ExtendProgram`, tetapi upgrade authority harus menandatangani. Dibatasi oleh feature gate: fitur ini tidak aktif di Mainnet dan Devnet, sehingga instruksi gagal dengan `InvalidInstructionData`.                                                            |
+
+## Memverifikasi program
+
+Solana mendukung [verifiable build](/developers/docs/programs/verified-builds), yang memungkinkan
+pengguna memastikan bahwa bytecode onchain suatu program sesuai dengan kode sumber publiknya.
+Framework Anchor menyediakan
+[dukungan bawaan](https://www.anchor-lang.com/docs/verifiable-builds) untuk
+verifiable build.
+
+Untuk memeriksa status verifikasi program yang telah di-deploy, cari program ID-nya
+di
+[Solana Explorer](https://explorer.solana.com/address/PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY),
+atau gunakan
+[Solana Verifiable Build CLI](https://github.com/solana-foundation/solana-verifiable-build)
+untuk memverifikasi program onchain secara mandiri.
+
+## Program loader
+
+| Loader                     | Alamat                                       | Dapat di-upgrade                         | Deskripsi                                           |
+| -------------------------- | --------------------------------------------- | ----------------------------------- | ----------------------------------------------------- |
+| **Native Loader**          | `NativeLoader1111111111111111111111111111111` | Hanya melalui upgrade perangkat lunak validator | Memiliki builtin (System, Vote, Compute Budget) dan loader lainnya |
+| **BPF Loader (v1)**        | `BPFLoader1111111111111111111111111111111111` | Tidak (manajemen loader dinonaktifkan)     | Program legacy                                       |
+| **BPF Loader (v2)**        | `BPFLoader2111111111111111111111111111111111` | Tidak (manajemen loader dinonaktifkan)     | Program legacy                                       |
+| **BPF Loader Upgradeable** | `BPFLoaderUpgradeab1e11111111111111111111111` | Ya, jika upgrade authority ditetapkan    | Memiliki semua program yang baru di-deploy                      |

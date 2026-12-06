@@ -1,0 +1,216 @@
+---
+title: Configuração
+description:
+  Configure uma Surfnet na inicialização — fallback de RPC remoto, modo de produção de blocos, temporização de slots, airdrops, feature gates e pagadores personalizados.
+---
+
+`Surfnet::start()` (Rust) e `Surfnet.start()` (JS) iniciam uma Surfnet offline
+com produção de blocos no modo de transação e um pagador pré-financiado com 10 SOL. Quando
+precisar de qualquer outra coisa — uma Surfnet com fork da mainnet, um relógio mais lento, um financiamento
+determinístico, um keypair de pagador específico — use o builder (Rust) ou
+`startWithConfig` (JS).
+
+## Padrões
+
+Se você chamar `start()` sem argumentos, obtém:
+
+| Configuração          | Valor                                                       |
+| ---------------- | ----------------------------------------------------------- |
+| Modo             | Offline (sem RPC upstream)                                   |
+| Produção de blocos | Transação (os blocos avançam a cada transação)                     |
+| Tempo de slot        | 1 ms                                                        |
+| Pagador            | Keypair aleatório financiado com 10 SOL (10.000.000.000 lamports) |
+| URL de RPC          | `http://127.0.0.1:<random>`                                 |
+| URL de WS           | `ws://127.0.0.1:<random>`                                   |
+| Configuração de features   | Conjunto de features padrão da mainnet                                 |
+
+## Configuração personalizada
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::{BlockProductionMode, Pubkey, Surfnet};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starts_with_custom_configuration() {
+    let alice = Pubkey::new_unique();
+
+    let surfnet = Surfnet::builder()
+        .remote_rpc_url("https://api.mainnet.solana.com")
+        .block_production_mode(BlockProductionMode::Transaction)
+        .slot_time_ms(10)
+        .airdrop_addresses(vec![alice])
+        .airdrop_sol(5_000_000_000)
+        .skip_blockhash_check(true)
+        .start()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        surfnet.rpc_client().get_balance(&alice).unwrap(),
+        5_000_000_000
+    );
+}
+```
+
+```ts TypeScript
+import { Surfnet } from "@solana/surfpool";
+
+const alice = Surfnet.newKeypair();
+
+const surfnet = Surfnet.startWithConfig({
+  remoteRpcUrl: "https://api.mainnet.solana.com",
+  blockProductionMode: "transaction",
+  slotTimeMs: 10,
+  airdropAddresses: [alice.publicKey],
+  airdropSol: 5_000_000_000
+});
+
+try {
+  console.log(surfnet.rpcUrl);
+} finally {
+  surfnet.stop();
+}
+```
+
+</CodeGroup>
+
+## Referência do builder
+
+O builder do Rust e o objeto de configuração do JS expõem as mesmas opções lógicas com
+nomenclatura camelCase / snake_case.
+
+| Opção            | Setter do Rust                                  | Campo do JS                                  | Tipo                                          | Padrão          |
+| ----------------- | -------------------------------------------- | ----------------------------------------- | --------------------------------------------- | ---------------- |
+| Modo offline      | `offline(bool)`                              | `offline?: boolean`                       | `bool`                                        | `true`           |
+| RPC upstream      | `remote_rpc_url(impl Into<String>)`          | `remoteRpcUrl?: string`                   | String de URL                                    | nenhum             |
+| Produção de blocos  | `block_production_mode(BlockProductionMode)` | `blockProductionMode?: string`            | enum / `"manual" \| "clock" \| "transaction"` | `Transaction`    |
+| Tempo de slot         | `slot_time_ms(u64)`                          | `slotTimeMs?: number`                     | milissegundos                                  | `1`              |
+| Endereços de airdrop | `airdrop_addresses(Vec<Pubkey>)`             | `airdropAddresses?: string[]`             | lista de pubkeys                               | vazia            |
+| Quantia do airdrop    | `airdrop_sol(u64)`                           | `airdropSol?: number`                     | lamports                                      | `10_000_000_000` |
+| Ignorar blockhash    | `skip_blockhash_check(bool)`                 | n/d                                       | `bool`                                        | `false`          |
+| Pagador personalizado      | `payer(Keypair)`                             | `payerSecretKey?: Uint8Array \| number[]` | Keypair / bytes                               | gerado        |
+| Ativar feature    | `enable_feature(Pubkey)`                     | `enableFeatures?: string[]`               | ID(s) de feature                                 | nenhum             |
+| Desativar feature   | `disable_feature(Pubkey)`                    | `disableFeatures?: string[]`              | ID(s) de feature                                 | nenhum             |
+| Todas as features      | n/d                                          | `allFeatures?: boolean`                   | `bool`                                        | `false`          |
+| Configuração de features    | `feature_config(SvmFeatureConfig)`           | n/d                                       | configuração completa                                   | padrão da mainnet  |
+
+### Fallback de RPC remoto
+
+Definir `remoteRpcUrl` (ou `remote_rpc_url` em Rust) tira a Surfnet do
+modo offline. As contas que não estão presentes localmente são buscadas sob demanda no
+RPC upstream, e é assim que os testes com fork da mainnet funcionam.
+
+<CodeGroup>
+
+```rust Rust
+let surfnet = Surfnet::builder()
+    .remote_rpc_url("https://api.mainnet.solana.com")
+    .start()
+    .await?;
+```
+
+```ts TypeScript
+const surfnet = Surfnet.startWithConfig({
+  remoteRpcUrl: "https://api.mainnet.solana.com"
+});
+```
+
+</CodeGroup>
+
+<Info>
+  **Use um RPC upstream de alta qualidade**
+
+  Use um endpoint pago (Helius, Triton, QuickNode) para testes que usam muitas
+  contas com fork. A `mainnet-beta` pública tem um limite de requisições muito restritivo e apresentará
+  falhas intermitentes com cargas de teste em paralelo.
+</Info>
+
+### Modo de produção de blocos
+
+| Modo                    | Quando os blocos avançam                                                                                                            |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `Transaction` (padrão) | Após cada transação. Ideal para testes que enviam e verificam imediatamente.                                                      |
+| `Clock`                 | Em um intervalo fixo definido por `slot_time_ms`. Ideal para testes que dependem da passagem de vários slots sem transações explícitas. |
+| `Manual`                | Somente quando um `SimnetCommand::AdvanceClock` é enviado. Ideal para testes sensíveis ao tempo, nos quais o próprio teste controla o relógio.              |
+
+### Pagador personalizado
+
+Por padrão, o pagador é um keypair recém-gerado. Forneça o seu próprio quando os testes
+precisarem de um endereço conhecido, por exemplo, para pré-construir instruções que referenciam a
+chave pública do pagador.
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::{Keypair, Signer, Surfnet};
+
+let payer = Keypair::new();
+let surfnet = Surfnet::builder().payer(payer.insecure_clone()).start().await?;
+
+assert_eq!(surfnet.payer().pubkey(), payer.pubkey());
+```
+
+```ts TypeScript
+import { Surfnet } from "@solana/surfpool";
+
+const kp = Surfnet.newKeypair();
+
+const surfnet = Surfnet.startWithConfig({
+  payerSecretKey: kp.secretKey
+});
+
+console.assert(surfnet.payer === kp.publicKey);
+```
+
+</CodeGroup>
+
+### Feature gates
+
+Alterne feature gates individuais da SVM por ID, ou ative todas as features conhecidas com
+`allFeatures: true` (somente JS — o builder do Rust aceita `feature_config` para o
+conjunto completo).
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::{Pubkey, Surfnet};
+
+let feature_id: Pubkey = "5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC"
+    .parse()
+    .unwrap();
+
+let surfnet = Surfnet::builder()
+    .enable_feature(feature_id)
+    .start()
+    .await?;
+```
+
+```ts TypeScript
+const surfnet = Surfnet.startWithConfig({
+  enableFeatures: ["5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC"],
+  disableFeatures: ["4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC"]
+});
+```
+
+</CodeGroup>
+
+### Ignorar verificação de blockhash
+
+`skip_blockhash_check(true)` (somente Rust) desativa a validação de blockhash em todas as
+transações. Útil para testes que assinam transações com bastante antecedência em relação ao
+envio ou que não se importam com a expiração.
+
+## Erros
+
+Um builder mal configurado falha em `start()`. O SDK do Rust retorna `SurfnetError`:
+
+| Variante                  | Quando                                                                 |
+| ------------------------ | -------------------------------------------------------------------- |
+| `PortAllocation(String)` | Não foi possível vincular a uma porta RPC ou WebSocket livre.                      |
+| `Startup(String)`        | O runtime falhou ao inicializar (configuração inválida, URL remota inválida etc.). |
+| `Runtime(String)`        | O runtime falhou durante a inicialização antes de ficar pronto.            |
+| `Aborted(String)`        | A inicialização foi cancelada (por exemplo, sinal de desligamento durante o boot).           |
+| `Cheatcode(String)`      | Uma chamada de cheatcode dentro do builder falhou.                          |
+
+O SDK do JS lança um `Error` cuja mensagem encapsula a mesma variante subjacente.

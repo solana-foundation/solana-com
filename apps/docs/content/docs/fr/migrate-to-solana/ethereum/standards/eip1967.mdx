@@ -1,0 +1,178 @@
+---
+title: "EIP-1967 sur Solana : mises à jour de programmes sans proxys"
+sidebarTitle: "EIP-1967 : proxys évolutifs"
+description: "Remplacez les proxys évolutifs par l'autorité de mise à jour de Solana : redéployez sur le même ID de programme, transférez ou révoquez l'autorité et migrez les données des comptes."
+type: guide
+---
+
+Les contrats Ethereum sont immuables : les systèmes évolutifs font donc passer les appels par un
+proxy, que l'EIP-1967 standardise. Les programmes Solana sont évolutifs au niveau du
+protocole : une autorité de mise à jour remplace le code sous le même ID de programme.
+
+## Ce que définit l'EIP-1967 [#what-eip1967-defines]
+
+Un contrat proxy conserve l'état et transmet chaque appel à un contrat
+d'implémentation avec `delegatecall`. L'EIP-1967 fixe les emplacements de stockage où le proxy
+conserve l'adresse de l'implémentation et l'adresse de l'admin, afin que les outils puissent les trouver
+et que ces emplacements n'entrent pas en collision avec les variables de l'implémentation.
+
+<Steps>
+<Step title="L'utilisateur appelle le proxy">
+
+L'adresse du proxy ne change jamais.
+
+</Step>
+<Step title="Le proxy délègue">
+
+`delegatecall` exécute le code de l'implémentation sur le stockage du proxy.
+
+</Step>
+<Step title="L'admin met à jour">
+
+L'admin fait pointer le proxy vers un nouveau contrat d'implémentation.
+
+</Step>
+<Step title="Le stockage doit correspondre">
+
+La nouvelle implémentation doit conserver la même disposition de stockage.
+
+</Step>
+</Steps>
+
+## Comment fonctionnent les mises à jour sur Solana [#upgrades-on-solana]
+
+L'adresse d'un programme Solana pointe vers un program data account qui stocke le code
+et l'[autorité de mise à jour](/developers/docs/core/programs/program-deployment).
+Une mise à jour écrit le nouveau code dans ce compte. Les appelants continuent d'utiliser le même
+ID de programme, et l'état n'est pas affecté, car il réside dans des comptes distincts.
+
+```mermaid
+flowchart TD
+    P["Program account<br/>The program ID that clients call"]
+    P -->|points to| P0["Program data account<br/>The executable code and the upgrade authority"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="653c65942071">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-sm-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071-sm.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+</div>
+
+<p className="sol-caption">Une mise à jour remplace le code dans le program data account. L'ID du programme et les comptes de données que le programme possède restent inchangés.</p>
+
+<Columns cols={2}>
+<Card title="Proxy EIP-1967">
+
+- Vous déployez un proxy et une implémentation.
+- `delegatecall` ajoute du gas à chaque appel.
+- Les collisions de stockage entre versions peuvent corrompre l'état.
+- L'admin est une adresse stockée dans un emplacement de stockage.
+
+</Card>
+<Card title="Programme Solana">
+
+- Vous déployez un seul programme. L'évolutivité est intégrée.
+- Les appels vont directement au programme.
+- L'état réside dans des comptes distincts, avec leurs propres dispositions.
+- L'autorité de mise à jour est un champ du program data account.
+
+</Card>
+</Columns>
+
+## Mettre à jour, transférer ou verrouiller un programme [#upgrade-a-program]
+
+L'autorité de mise à jour signe chacune de ces commandes. La suppression de l'autorité avec
+`--final` est irréversible.
+
+```bash Terminal
+# Deploy a new build to the same program ID
+solana program deploy ./target/deploy/my_program.so --program-id <PROGRAM_ID>
+
+# Hand the upgrade authority to another keypair
+solana program set-upgrade-authority <PROGRAM_ID> --new-upgrade-authority <NEW_AUTHORITY_KEYPAIR>
+
+# Make the program immutable
+solana program set-upgrade-authority <PROGRAM_ID> --final
+```
+
+<Warning>
+
+**Protégez l'autorité de mise à jour**
+
+Quiconque détient l'autorité de mise à jour peut remplacer le code du programme. Transférez-la à un
+multisig ou à un programme de gouvernance avant le lancement. Une telle adresse ne peut pas signer dans
+la CLI : transmettez-la donc avec `--skip-new-upgrade-authority-signer-check`. Ensuite,
+effectuez la mise à jour en écrivant le nouveau build dans un compte tampon et en approuvant la
+mise à jour via le multisig. Publiez un [build
+vérifié](/developers/docs/programs/verified-builds) afin que les utilisateurs puissent confirmer que le code
+déployé correspond à votre source.
+
+</Warning>
+
+## Migrer les données des comptes [#state-migrations]
+
+Une mise à jour modifie le code, mais les comptes existants conservent leur ancienne disposition. Planifiez
+la modification des données comme vous planifieriez un changement de disposition du stockage derrière un proxy.
+
+<Steps>
+<Step title="Versionnez vos comptes">
+
+Stockez un champ de version dans chaque type de compte afin que le programme puisse distinguer
+les dispositions.
+
+</Step>
+<Step title="Ajoutez les nouveaux champs à la fin">
+
+Ajoutez les champs à la fin d'une struct, et redimensionnez chaque compte existant avant que le
+nouveau code ne le lise, sauf si vous avez réservé du remplissage. Réordonner ou supprimer des champs
+rend impossible la désérialisation des comptes existants.
+
+</Step>
+<Step title="Redimensionnez les comptes existants">
+
+Agrandissez un compte avec une réallocation, une instruction qui modifie la taille de ses données,
+et financez le dépôt de rent supplémentaire. Un compte peut s'agrandir d'au plus 10 Kio par
+instruction.
+
+</Step>
+<Step title="Migrez progressivement ou par lots">
+
+Mettez à jour chaque compte la prochaine fois que son propriétaire l'utilise, ou exécutez un script qui appelle
+l'instruction de migration pour chaque compte.
+
+</Step>
+</Steps>
+
+## Comparaison côte à côte [#comparison]
+
+| Question | Proxy EIP-1967 | Solana |
+| --- | --- | --- |
+| Qu'est-ce qui reste constant ? | L'adresse du proxy | L'ID du programme |
+| Qui peut effectuer la mise à jour ? | L'admin du proxy | L'autorité de mise à jour |
+| Comment le rendre immuable ? | Renoncer à l'admin ou déployer sans proxy | Définir l'autorité de mise à jour sur aucune |
+| Où réside l'état ? | Dans le stockage du proxy | Dans des comptes de données que possède le programme |
+| Comment les utilisateurs vérifient-ils le code ? | Source vérifiée pour l'implémentation | Un build vérifié du programme |
+
+## Étapes suivantes [#next-steps]
+
+<Columns cols={3}>
+<Card title="Déploiement de programme" href="/developers/docs/core/programs/program-deployment" arrow>
+
+Découvrez comment le loader met à jour un programme.
+
+</Card>
+<Card title="Builds vérifiés" href="/developers/docs/programs/verified-builds" arrow>
+
+Publiez un build que d'autres peuvent reproduire.
+
+</Card>
+<Card title="Modèles Solidity" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#patterns">
+
+Faites correspondre d'autres modèles Solidity à Solana.
+
+</Card>
+</Columns>

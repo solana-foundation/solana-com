@@ -1,0 +1,457 @@
+---
+title: 批量支付
+sidebarTitle: "付款与资金发放"
+description: 了解如何在一笔交易中向多个收款方付款。
+---
+
+Solana 交易是一个容器，可包含一条或多条指令。每条指令代表一项操作，例如转移代币、创建账户或调用程序。网络会按顺序、以原子方式执行交易中的所有指令：要么每条指令都执行成功，要么整笔交易失败并回滚。
+
+这意味着您可以把多笔转账打包进同一笔交易。向三个收款方付款时，无需发送三笔独立交易，只需发送一笔包含三条转账指令的交易。这样更快（只需一次确认，而不是三次），也更便宜（只需支付一次基础费用，而不是三次）。下图以示意方式展示了如何将多笔付款（图中称为“drops”）批量打包进一笔交易，并通过发送多笔交易来处理更大的批次。
+
+<Frame caption="批量支付示意图">
+  ![批量支付示意图](/docs-assets/assets/docs/payments/qn-bulk-send.png)
+</Frame>
+
+_来源：[QuickNode - How to Send Bulk Transactions on Solana](https://www.quicknode.com/guides/solana-development/transactions/how-to-send-bulk-transactions-on-solana)_
+
+有关交易和指令的更多信息，请参阅[交易](/developers/docs/core/transactions)和[指令](/developers/docs/core/instructions)指南。
+
+下面的演练将展示如何把多条转账指令加载到一笔交易中，以实现批量支付。
+
+## 将多条指令批量打包进一笔交易
+
+一笔 Solana 交易可以包含向不同收款方的多笔转账。您只需签名一次，只需支付一次交易费用，所有转账会一并结算。如果任何一笔转账失败，整笔交易都会被拒绝。
+
+<Note>
+  有关核心支付概念，请参阅[Solana 上的支付如何运作](/developers/docs/payments/how-payments-work)。
+</Note>
+
+批量转账需要先分别构建每条指令，再将它们合并到一笔交易中。
+
+以下步骤展示了核心流程。完整的可运行代码请参阅[演示](#demo)。
+
+<Steps codePanel>
+  <Step title="派生 token account">
+    首先，为发送方和每个收款方派生 Associated Token Account (ATA) 地址。ATA 是基于钱包和 mint 确定性生成的地址。
+
+    ```ts title="Batch Payments"
+    const [senderAta] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [recipient1Ata] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient1.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [recipient2Ata] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient2.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+    ```
+  </Step>
+
+  <Step title="创建转账指令">
+    为每个收款方分别创建一条转账指令。每条指令需要指定：
+
+    - 源 token account 地址
+    - 目标 token account 地址
+    - 授权方（源 token account 所有者地址）
+    - 以基本单位表示的金额（需根据 mint 的小数位数进行换算）
+
+    ```ts title="Batch Payments" focus={19-30}
+    const [senderAta] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [recipient1Ata] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient1.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [recipient2Ata] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient2.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const transfer1Instruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipient1Ata,
+      authority: sender.address,
+      amount: 250_000n
+    });
+
+    const transfer2Instruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipient2Ata,
+      authority: sender.address,
+      amount: 250_000n
+    });
+    ```
+  </Step>
+
+  <Step title="作为单笔交易发送">
+    将所有转账指令添加到同一笔交易中。这样所有转账将以原子方式执行：要么全部转账成功，要么整笔交易失败。
+
+    ```ts title="Batch Payments" highlight={34-35} focus={33-36}
+    const [senderAta] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [recipient1Ata] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient1.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [recipient2Ata] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient2.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const transfer1Instruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipient1Ata,
+      authority: sender.address,
+      amount: 250_000n
+    });
+
+    const transfer2Instruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipient2Ata,
+      authority: sender.address,
+      amount: 250_000n
+    });
+
+    const result = await client.sendTransaction([
+      transfer1Instruction,
+      transfer2Instruction
+    ]);
+    ```
+  </Step>
+
+  <Step title="验证余额">
+    批量转账完成后，通过客户端的 RPC 连接获取每个 token account，以验证各方的代币余额。
+
+    ```ts title="Batch Payments" focus={38-44} expandable
+    const [senderAta] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [recipient1Ata] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient1.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const [recipient2Ata] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient2.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+    const transfer1Instruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipient1Ata,
+      authority: sender.address,
+      amount: 250_000n
+    });
+
+    const transfer2Instruction = getTransferInstruction({
+      source: senderAta,
+      destination: recipient2Ata,
+      authority: sender.address,
+      amount: 250_000n
+    });
+
+    const result = await client.sendTransaction([
+      transfer1Instruction,
+      transfer2Instruction
+    ]);
+
+    const senderBalance = await client.rpc.getTokenAccountBalance(senderAta).send();
+    const recipient1Balance = await client.rpc
+      .getTokenAccountBalance(recipient1Ata)
+      .send();
+    const recipient2Balance = await client.rpc
+      .getTokenAccountBalance(recipient2Ata)
+      .send();
+    ```
+  </Step>
+</Steps>
+
+### 演示
+
+要运行此演示，请创建一个项目并安装所需的包。`"type": "module"` 可让演示使用顶层 `await`：
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system @solana-program/token-2022
+npm install --save-dev tsx
+```
+
+在另一个终端中，使用 [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) 在 `127.0.0.1:8899` 上启动本地网络，并保持其运行：
+
+```bash
+surfpool start
+```
+
+将演示代码保存为 `demo.ts`，然后使用 `npx tsx demo.ts` 运行。
+
+```ts Demo highlight={32-36,38-42,44-48,60-65,67-72,76-77} expandable
+// Click ">" icon on left to expand demo imports
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import type { KeyPairSigner } from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeMintInstruction,
+  getMintSize,
+  TOKEN_2022_PROGRAM_ADDRESS,
+  findAssociatedTokenPda,
+  getMintToInstruction,
+  getTransferInstruction
+} from "@solana-program/token-2022";
+
+// Generate keypairs for sender and two recipients
+const sender = await generateKeyPairSigner();
+const recipient1 = await generateKeyPairSigner();
+const recipient2 = await generateKeyPairSigner();
+
+console.log("Sender Address:", sender.address);
+console.log("Recipient 1 Address:", recipient1.address);
+console.log("Recipient 2 Address:", recipient2.address);
+
+// Demo Setup: Create client, mint account, token accounts, and fund with initial tokens
+const { client, mint } = await demoSetup(sender, recipient1, recipient2);
+
+console.log("\nMint Address:", mint.address);
+
+// Derive the Associated Token Accounts addresses (ATAs) for sender and recipients
+const [senderAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: sender.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const [recipient1Ata] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipient1.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+const [recipient2Ata] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipient2.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+console.log("Sender Token Account:", senderAta.toString());
+console.log("Recipient 1 Token Account:", recipient1Ata.toString());
+console.log("Recipient 2 Token Account:", recipient2Ata.toString());
+
+// =============================================================================
+// Batch Token Payment Demo
+// =============================================================================
+
+// Create instructions to transfer tokens from sender to both recipients
+// Transferring 250,000 base units = 0.25 tokens (with 6 decimals) to each
+const transfer1Instruction = getTransferInstruction({
+  source: senderAta,
+  destination: recipient1Ata,
+  authority: sender.address,
+  amount: 250_000n // 0.25 tokens
+});
+
+const transfer2Instruction = getTransferInstruction({
+  source: senderAta,
+  destination: recipient2Ata,
+  authority: sender.address,
+  amount: 250_000n // 0.25 tokens
+});
+
+// Send both transfers in a single transaction using @solana/kit
+const result = await client.sendTransaction([
+  transfer1Instruction,
+  transfer2Instruction
+]);
+
+console.log("\n=== Batch Token Payment Complete ===");
+console.log("Transaction Signature:", result.context.signature);
+
+// Fetch final token account balances using the client's RPC connection
+const senderBalance = await client.rpc.getTokenAccountBalance(senderAta).send();
+const recipient1Balance = await client.rpc
+  .getTokenAccountBalance(recipient1Ata)
+  .send();
+const recipient2Balance = await client.rpc
+  .getTokenAccountBalance(recipient2Ata)
+  .send();
+
+console.log(
+  "\nSender Token Account Balance:",
+  senderBalance.value.uiAmountString
+);
+console.log(
+  "Recipient 1 Token Account Balance:",
+  recipient1Balance.value.uiAmountString
+);
+console.log(
+  "Recipient 2 Token Account Balance:",
+  recipient2Balance.value.uiAmountString
+);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up for a batch token transfer demo:
+ * - Creates a @solana/kit client with the sender as fee payer
+ * - Airdrops SOL to sender for transaction fees
+ * - Generates mint keypair and creates/initializes mint account
+ * - Creates associated token accounts for sender and both recipients
+ * - Mints initial tokens to sender
+ *
+ * @param sender - The sender's signer (fee payer and mint authority)
+ * @param recipient1 - The first recipient's signer
+ * @param recipient2 - The second recipient's signer
+ * @returns Returns client instance and mint signer
+ */
+async function demoSetup(
+  sender: KeyPairSigner,
+  recipient1: KeyPairSigner,
+  recipient2: KeyPairSigner
+) {
+  // Create @solana/kit client pointing to local validator
+  // The signer plugin sets the sender as the fee payer and must be applied before the RPC plugin
+  const client = createClient().use(signer(sender)).use(solanaLocalRpc());
+
+  // Fund sender with SOL for transaction fees
+  await client.airdrop(sender.address, lamports(1_000_000_000n));
+
+  // Generate keypair to use as address of mint
+  const mint = await generateKeyPairSigner();
+
+  // Get default mint account size (in bytes), no extensions enabled
+  const space = BigInt(getMintSize());
+
+  // Get minimum balance for rent exemption
+  const rent = await client.rpc.getMinimumBalanceForRentExemption(space).send();
+
+  // Instruction to create new account for mint (token program)
+  // Invokes the system program
+  const createAccountInstruction = getCreateAccountInstruction({
+    payer: sender,
+    newAccount: mint,
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Instruction to initialize mint account data
+  // Invokes the token 2022 program
+  const initializeMintInstruction = getInitializeMintInstruction({
+    mint: mint.address,
+    decimals: 6,
+    mintAuthority: sender.address
+  });
+
+  // Derive sender's associated token account address (ATA)
+  const [senderAta] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: sender.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Create instruction for sender's ATA
+  const createSenderAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sender,
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction for recipient 1's ATA
+  const createRecipient1AtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sender,
+      mint: mint.address,
+      owner: recipient1.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction for recipient 2's ATA
+  const createRecipient2AtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sender,
+      mint: mint.address,
+      owner: recipient2.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction to mint initial tokens to sender
+  const mintToInstruction = getMintToInstruction({
+    mint: mint.address,
+    token: senderAta,
+    mintAuthority: sender.address,
+    amount: 1_000_000n // Mint 1.00 tokens (1,000,000 base units with 6 decimals)
+  });
+
+  // Combine all setup instructions
+  const setupInstructions = [
+    createAccountInstruction, // Create mint account
+    initializeMintInstruction, // Initialize mint
+    createSenderAtaInstruction, // Create sender's ATA
+    createRecipient1AtaInstruction, // Create recipient 1's ATA
+    createRecipient2AtaInstruction, // Create recipient 2's ATA
+    mintToInstruction // Mint tokens to sender
+  ];
+
+  // Send all setup instructions in a single transaction using @solana/kit
+  await client.sendTransaction(setupInstructions);
+
+  return {
+    client,
+    mint
+  };
+}
+```
+
+## 通过交易规划实现扩展
+
+单笔交易有大小限制，大约为 1232 字节。对于大规模批量操作（例如为数百名员工发放工资、大规模空投），您会超出此限制，需要将工作拆分到多笔交易中。
+
+[v1 交易格式](/developers/docs/core/transactions/versioned-transactions#v1-format)将大小限制提高到 4096 字节，每笔交易可容纳的转账数量大约是原来的三倍。不过，超过该范围后仍然需要进行批量拆分，因为运行时每笔交易最多加载 64 个账户；待 [SIMD-0596](https://solana.com/upgrades/v1-account-limit) 激活后，v1 交易最多可加载 96 个账户。
+
+虽然您完全可以自行编写交易分配逻辑，但 [`@solana/instruction-plans`](https://www.solanakit.com/docs/concepts/instruction-plans) 包（Solana Kit 的一部分）可在两个层面处理此问题：
+
+**指令计划（Instruction plans）** 定义您的操作及其顺序约束：
+
+- **顺序（Sequential）**：必须按顺序执行的指令
+- **并行（Parallel）**：可按任意顺序执行的指令
+- **不可拆分（Non-divisible）**：必须保留在同一笔交易中的指令
+
+**交易计划（Transaction plans）** 由指令计划生成。规划器会在遵守您的顺序约束的前提下，智能地将指令打包成大小最优的交易。生成的交易计划随后可以：
+
+- **执行**：签名并发送到网络，其中并行交易会并发发送
+- **模拟**：在发送前针对网络进行试运行以便验证
+- **序列化**：编译为 base64，以供外部签名服务或多方协作流程使用
+
+这种两层方式让您可以从操作层面思考（例如“先转给 Alice，再转给 Bob”），而交易大小控制、指令打包和并行执行等底层机制则由该库负责处理。

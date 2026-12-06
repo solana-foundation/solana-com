@@ -1,0 +1,236 @@
+---
+title: Kit 클라이언트 통합
+description:
+  Kit의 플러그인 아키텍처와 createKitKoraClient를 사용해 수수료를 자동으로 처리하는 가스리스 트랜잭션을 구축하세요.
+date: 2026-03-09
+---
+
+_최종 업데이트: 2026-03-09_
+
+## 구축할 내용
+
+Kit 클라이언트(`createKitKoraClient`)는 Kora를 Solana 애플리케이션에
+통합하는 권장 방법입니다. Kora의 수수료 추상화를 Kit의 플러그인 아키텍처로
+감싸, 다음 작업을 자동으로 처리하는 클라이언트를 제공합니다:
+
+- 블록해시 관리
+- 수수료 추정 및 결제 인스트럭션 삽입
+- Kora를 통한 트랜잭션 서명
+- 트랜잭션 제출 및 확인
+- 컴퓨트 예산 최적화(시뮬레이션 기반 CU 추정)
+
+따라서 `tokenProgram()`과 같은 Kit 프로그램 플러그인을 그대로 사용하면서,
+가스 수수료와 관련된 모든 복잡한 처리는 Kora가 내부적으로 맡아 줍니다.
+
+## 사전 요구 사항
+
+- [Kora 빠른 시작 가이드](/developers/docs/tools/kora/getting-started/quick-start)를 완료했습니다 —
+  Kora 서버와 로컬 validator 실행
+- [Solana Kit](https://www.solanakit.com/)과 해당 플러그인 시스템에 대한
+  이해
+
+## 설치
+
+```bash
+npm install @solana/kora @solana/kit@^6.1 @solana-program/token@^0.12 \
+  @solana-program/compute-budget@^0.13 \
+  @solana/kit-plugin-instruction-plan@^0.6 @solana/kit-plugin-payer@^0.6 \
+  @solana/kit-plugin-rpc@^0.6
+```
+
+피어 의존성(`@solana/kit`, `@solana-program/token`,
+`@solana-program/compute-budget`, `@solana/kit-plugin-*`)을 아래 버전으로 고정하세요.
+`@solana/kora` 0.2.x는 6.x 계열의 Kit 6.1 이상이 필요합니다. **Kit 7 이상은
+지원되지 않습니다.** 이미 Kit 7 이상이 설치된 프로젝트는 `ERESOLVE` 충돌로
+설치에 실패하며, 피어 검사를 건너뛰는 설치(`--legacy-peer-deps` 또는 버전을
+고정하지 않은 pnpm)에서는 최신 Kit이 설치되어 `@solana/kora` 0.2.x가 이를
+불러오지 못합니다. 정확한 오류 내용은
+[설치](/developers/docs/tools/kora/getting-started/installation#peer-dependencies)를 참고하세요.
+
+## 클라이언트 생성
+
+`createKitKoraClient`는 여러 Kit 플러그인을 하나의 클라이언트로 구성하며,
+이 클라이언트는 `ClientWithPayer`, `ClientWithTransactionPlanning`,
+`ClientWithTransactionSending`을 충족합니다.
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080", // Kora RPC endpoint
+  rpcUrl: "http://127.0.0.1:8899", // Solana RPC for CU estimation
+  feeToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), // USDC mint
+  feePayerWallet: userSigner, // TransactionSigner for fee payment
+});
+```
+
+`feePayerWallet`은 반드시 `TransactionSigner`여야 합니다. 이 지갑이 Kora 운영자에게
+지급하는 SPL 토큰 수수료 결제를 승인합니다. SOL 네트워크 수수료는 Kora 운영자가
+처리합니다.
+
+### 구성 옵션
+
+| 옵션             | 필수 여부 | 설명                                                                                                |
+| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `endpoint`         | 예      | Kora RPC 엔드포인트 URL                                                                                      |
+| `rpcUrl`           | 예      | Solana RPC URL(Kora 엔드포인트 아님) — 컴퓨트 유닛 시뮬레이션과 프로그램 플러그인 호환성에 사용됩니다 |
+| `feeToken`         | 예      | 수수료 결제에 사용할 SPL 민트 주소(예: USDC)                                                              |
+| `feePayerWallet`   | 예      | SPL 수수료 결제를 승인하는 `TransactionSigner`                                                    |
+| `apiKey`           | 아니요       | Kora 인증용 API 키                                                                            |
+| `hmacSecret`       | 아니요       | 서명 기반 인증용 HMAC 시크릿                                                             |
+| `computeUnitLimit` | 아니요       | 고정 CU 한도. 생략하면 Kora가 트랜잭션을 시뮬레이션하여 최적의 CU를 추정합니다(권장)            |
+| `computeUnitPrice` | 아니요       | 마이크로 램포트 단위의 우선순위 수수료                                                                             |
+| `tokenProgramId`   | 아니요       | 기본값은 Token Program입니다. Token-2022 수수료 토큰을 사용하려면 `TOKEN_2022_PROGRAM_ADDRESS`로 설정하세요                   |
+
+## Kit 프로그램 플러그인과 함께 사용하기
+
+Kit 클라이언트는 Kit 프로그램 플러그인과 함께 조합하여 사용할 수 있습니다. 예를 들어
+`tokenProgram()`을 사용하는 경우:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import {
+  findAssociatedTokenPda,
+  tokenProgram,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+import { address } from "@solana/kit";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+const koraClient = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: usdcMint,
+  feePayerWallet: userSigner,
+});
+
+// Derive the sender's and recipient's associated token accounts
+const [senderAta] = await findAssociatedTokenPda({
+  owner: userSigner.address,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [recipientAta] = await findAssociatedTokenPda({
+  owner: recipientAddress,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+// Compose with the token program plugin
+const client = koraClient.use(tokenProgram());
+
+// Use token program methods — Kora handles all fee abstraction
+await client.token.instructions
+  .transferToATA({
+    source: senderAta,
+    destination: recipientAta, // the recipient's ATA, not their wallet address
+    recipient: recipientAddress, // wallet that owns the destination ATA
+    mint: usdcMint,
+    decimals: 6,
+    amount: 1_000_000n, // 1 USDC
+    authority: userSigner,
+  })
+  .sendTransaction();
+```
+
+`transferToATA`에는 출금 계정, 입금 계정, 수량, 권한 외에도 `mint`, `decimals`,
+`recipient`가 필요합니다. `destination`은 수신자의 지갑 주소가 아니라 수신자의
+associated token account여야 하며(없는 경우 멱등 방식으로 생성됩니다).
+
+내부적으로 Kit 클라이언트는 다음 작업을 수행합니다:
+
+1. Kora가 관리하는 블록해시와 컴퓨트 예산 인스트럭션으로 트랜잭션을
+   계획합니다
+2. 수수료를 추정하고 Kora 운영자에게 지급하는 SPL 결제 인스트럭션을
+   삽입(또는 업데이트)합니다
+3. 사용자의 지갑으로 트랜잭션에 부분 서명합니다
+4. 공동 서명 및 Solana 제출을 위해 트랜잭션을 Kora로 전송합니다
+
+## Kora RPC 메서드 사용하기
+
+Kit 클라이언트는 `.kora` 네임스페이스(`koraPlugin` 제공)를 통해 전체 Kora API도
+제공합니다:
+
+```typescript
+// Get server configuration
+const config = await client.kora.getConfig();
+
+// Get supported fee tokens
+const { tokens } = await client.kora.getSupportedTokens();
+
+// Estimate fees for an arbitrary transaction
+const estimate = await client.kora.estimateTransactionFee({
+  transaction: base64EncodedTx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+});
+```
+
+모든 `.kora` 메서드 응답은 원시 문자열 대신 Kit 타입 값(`Address`, `Blockhash`,
+`Signature`)을 사용합니다.
+
+## Token-2022 지원
+
+Token-2022 토큰으로 수수료를 지불하려면 Token-2022 프로그램 주소를
+`tokenProgramId` 옵션으로 전달하세요:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+// Token-2022 program address
+const TOKEN_2022_PROGRAM_ADDRESS = address(
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+);
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: address("your-token-2022-mint"),
+  feePayerWallet: userSigner,
+  tokenProgramId: TOKEN_2022_PROGRAM_ADDRESS,
+});
+```
+
+이 예제는 `@solana-program/token-2022`에서 `TOKEN_2022_PROGRAM_ADDRESS`를
+가져오는 대신 주소를 직접 정의합니다. Kit 6에서 작동하는 해당 패키지의 모든
+릴리스는 `@solana/sysvars` 5에 대한 피어 의존성을 선언하는데, 이는 Kit 6과
+충돌하기 때문입니다(`npm install`이 `ERESOLVE`로 실패합니다).
+
+## 컴퓨트 예산
+
+기본적으로 Kit 클라이언트는 Solana RPC에 대해 트랜잭션을 시뮬레이션하여 최적의
+컴퓨트 유닛 한도를 결정합니다. 이를 통해 CU가 더 정밀하게 할당되고 수수료가
+낮아집니다.
+
+고정 값으로 재정의하려면:
+
+```typescript
+import type { MicroLamports } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  // ...
+  computeUnitLimit: 200_000,
+  computeUnitPrice: 1_000_000n as MicroLamports, // priority fee in micro-lamports
+});
+```
+
+`computeUnitPrice`는 Kit의 브랜디드 `MicroLamports` 타입으로 지정되므로 일반
+`bigint`는 타입 검사에 실패합니다. `as MicroLamports`로 캐스팅하세요.
+
+## 클라이언트별 사용 시점
+
+| 클라이언트                | 사용 사례                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `createKitKoraClient` | **권장.** 자동 수수료 처리를 지원하는 완전한 Kit 통합. Kit 프로그램 플러그인을 사용하는 애플리케이션에 가장 적합합니다. |
+| `KoraClient`          | 트랜잭션 구성, 서명, 제출을 완전히 제어해야 할 때 사용하는 직접 RPC 접근 방식입니다.                |
+| `koraPlugin`          | 다른 플러그인으로 이미 구성한 기존 Kit 클라이언트에 Kora 메서드를 추가할 때 사용합니다.                           |
+
+## 다음 단계
+
+- [전체 트랜잭션 흐름](/developers/docs/tools/kora/guides/full-demo) — `KoraClient`를 직접 사용하는
+  하위 수준 안내
+- [API 레퍼런스](/developers/docs/tools/kora/json-rpc-api) — 사용 가능한 모든 RPC 메서드
+- [Kora 구성](/developers/docs/tools/kora/operators/configuration) — 서버 측
+  구성 옵션

@@ -1,0 +1,666 @@
+---
+title: Guia de integração de Transfer Hook
+sidebarTitle: "Guia de integração de transfer hook"
+description:
+  Saiba como integrar tokens que usam a extensão Transfer Hook em carteiras, custodiantes e dApps, incluindo a detecção da extensão, a resolução das contas extras exigidas por um hook e o tratamento de falhas de simulação e execução.
+type: conceptual
+prerequisites:
+  - /developers/docs/tokens/extensions
+related:
+  - /developers/docs/tokens/extensions/transfer-hook
+  - /developers/docs/tokens/extensions/permanent-delegate
+  - /developers/docs/tokens/extensions/transfer-fees
+  - /developers/docs/tokens/extensions/confidential-transfer/integration-guide
+---
+
+## Contexto
+
+A extensão Transfer Hook permite que um mint do Token-2022 exija uma Cross Program Invocation (CPI) para um programa personalizado em cada transferência de token. O mint armazena
+o endereço do programa hook, e qualquer carteira, dApp ou custodiante que envie
+esse token deve incluir as contas de que o programa hook precisa para que a CPI possa ser executada.
+
+Este guia é destinado a equipes que **integram** tokens que usam um transfer hook
+(carteiras, dApps, custodiantes, exchanges, exploradores), e não a equipes que **escrevem**
+um programa hook. Se você está criando um programa hook, comece pela
+[Interface de Transfer Hook](https://www.solana-program.com/docs/transfer-hook-interface)
+e pelo [guia da extensão Transfer Hook](/developers/docs/tokens/extensions/transfer-hook);
+este guia se concentra no que um cliente precisa fazer para enviar, receber e simular
+corretamente transferências de um token com hook habilitado.
+
+Ao contrário da maioria das outras extensões do Token-2022, um transfer hook não é opcional no
+nível da conta. Se um mint tem um transfer hook configurado, **toda transferência
+desse token exige as contas extras do hook**, quer o seu produto
+faça ou não algo com a lógica do hook. Um cliente que não resolve essas
+contas não consegue enviar o token de forma alguma; a instrução de transferência falha onchain,
+e não ignora o hook silenciosamente. As funções completas para incluir no seu fluxo de envio
+estão em
+[Enviando um token com transfer hook](#sending-a-transfer-hook-token) abaixo, para Kit,
+web3.js v3 e web3.js legado.
+
+### Recursos
+
+- [Referência da Interface de Transfer Hook](https://www.solana-program.com/docs/transfer-hook-interface)
+- [Código Rust da extensão](https://github.com/solana-program/token-2022/tree/main/program/src/extension/transfer_hook)
+- [Cliente JS `@solana-program/token-2022`](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  o cliente baseado em Kit, recomendado para novas integrações e o usado pelo código
+  do web3.js v3. Resolução nativa de transfer hook por meio de
+  `getTransferCheckedWithTransferHookInstructionAsync`, além dos auxiliares de nível mais baixo
+  `resolveExtraAccountMetasForExecute` / `findExtraAccountMetaListPda`.
+- [Cliente JS `@solana/spl-token`](https://github.com/solana-program/token-2022/tree/main/clients/js-legacy)
+  o cliente legado para `@solana/web3.js` v1. Cobre o mesmo escopo (detecção da extensão,
+  resolução de contas extras, o auxiliar de alto nível
+  `createTransferCheckedWithTransferHookInstruction`) para equipes que usam o
+  web3.js legado.
+- [Guia da extensão Transfer Hook](/developers/docs/tokens/extensions/transfer-hook)
+  (como escrever um programa hook, para contextualizar o que os emissores configuram)
+
+## Resumo
+
+- Um mint com transfer hook armazena o **endereço de um programa hook**. Toda transferência faz uma CPI
+  para esse programa, e a CPI precisa de contas extras além das contas padrão
+  de transferência.
+- As contas extras de que um hook precisa são listadas em uma conta onchain
+  **`ExtraAccountMetaList`**, uma PDA derivada do programa hook e
+  do mint. Os clientes leem essa conta para resolver quais contas anexar a uma
+  instrução de transferência.
+- **A resolução não é opcional.** Se as contas extras estiverem ausentes ou desatualizadas, a
+  instrução de transferência falha onchain. Não há alternativa que envie
+  o token silenciosamente sem o hook.
+- **Kit, web3.js v3 e web3.js legado conseguem enviar uma transferência com hook habilitado
+  de ponta a ponta** — veja as funções completas em
+  [Enviando um token com transfer hook](#sending-a-transfer-hook-token). Cada um resolve
+  a `ExtraAccountMetaList` de forma nativa: Kit e web3.js v3 por meio de
+  `getTransferCheckedWithTransferHookInstructionAsync` de `@solana-program/token-2022`,
+  e o web3.js legado por meio de `createTransferCheckedWithTransferHookInstruction` de
+  `@solana/spl-token`.
+- **Sempre simule antes de enviar.** Um programa hook pode fazer a transferência falhar por
+  qualquer motivo que defina (verificação de lista de permissões, estado pausado, delegação
+  ausente), e o conjunto de contas extras pode mudar se o emissor atualizar
+  o hook. A simulação revela ambos os problemas antes de o usuário assinar.
+- A execução do hook consome unidades de computação adicionais e, para hooks que exigem contas auxiliares
+  pré-financiadas ou pré-aprovadas (uma conta de taxa delegada, uma PDA de contador que o usuário
+  ainda não inicializou), pode exigir transações de configuração antes que a primeira
+  transferência seja bem-sucedida.
+
+## Termos
+
+- **Programa hook**: o programa ao qual um mint delega a lógica executada no momento da transferência, definido por meio
+  da extensão Transfer Hook no mint.
+- **`ExtraAccountMetaList`**: uma PDA, de propriedade do programa hook, que armazena a
+  lista de contas adicionais de que a instrução `Execute` do hook precisa. Derivada
+  das seeds `"extra-account-metas"` e do endereço do mint.
+- **`ExtraAccountMeta`**: uma entrada dessa lista. Pode referenciar um endereço
+  fixo, uma PDA derivada do programa hook, uma PDA derivada de outro programa ou uma PDA
+  gerada a partir de dados presentes em uma das contas da própria transferência.
+- **Extensão `TransferHookAccount`**: estado em uma token account que inclui um
+  sinalizador `transferring`, definido como `true` somente enquanto o token program está no meio de uma CPI
+  para o hook. Os programas hook o usam para rejeitar chamadas que não se originam de
+  uma transferência real.
+- **`Execute`**: a instrução para a qual o token program faz uma CPI em cada transferência.
+  Os clientes nunca a chamam diretamente; ela é invocada como parte de `TransferChecked`.
+
+## Enviando um token com transfer hook
+
+Toda transferência com hook habilitado precisa fazer quatro coisas: detectar que o mint tem um
+transfer hook, resolver as contas extras de que a CPI do hook precisa, simular e
+só então enviar. Cada função abaixo faz as quatro coisas e foi pensada para ser incluída
+onde quer que seu app atualmente construa uma transferência do Token-2022.
+
+### Kit
+
+O cliente `@solana-program/token-2022` resolve tudo de forma nativa por meio de
+`getTransferCheckedWithTransferHookInstructionAsync`: ele busca o mint,
+detecta se um transfer hook está configurado, resolve a
+`ExtraAccountMetaList` e anexa as contas extras do hook. Quando o mint não
+tem hook, ele retorna um `transferChecked` simples, de modo que a mesma chamada cobre ambos os casos
+sem precisar de ponte com o cliente legado.
+
+```ts send-transfer-hook-token-kit.ts
+import {
+  appendTransactionMessageInstructions,
+  assertIsTransactionWithBlockhashLifetime,
+  compileTransaction,
+  createTransactionMessage,
+  getBase64EncodedWireTransaction,
+  pipe,
+  sendAndConfirmTransactionFactory,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  signTransactionMessageWithSigners,
+  type Address,
+  type Rpc,
+  type RpcSubscriptions,
+  type SolanaRpcApi,
+  type SolanaRpcSubscriptionsApi,
+  type TransactionSigner
+} from "@solana/kit";
+import { getTransferCheckedWithTransferHookInstructionAsync } from "@solana-program/token-2022";
+
+/**
+ * Builds, simulates, and sends a Token-2022 transfer, resolving transfer
+ * hook extra accounts when the mint requires them. Drop this in wherever
+ * your app currently builds a Token-2022 transfer instruction with Kit.
+ */
+export async function sendTokenTransfer({
+  rpc,
+  rpcSubscriptions,
+  source,
+  mint,
+  destination,
+  owner,
+  feePayer,
+  amount,
+  decimals
+}: {
+  rpc: Rpc<SolanaRpcApi>;
+  rpcSubscriptions: RpcSubscriptions<SolanaRpcSubscriptionsApi>;
+  source: Address;
+  mint: Address;
+  destination: Address;
+  owner: TransactionSigner; // Authority over the source token account.
+  feePayer: TransactionSigner;
+  amount: bigint;
+  decimals: number;
+}) {
+  // 1. Build the transfer instruction. When the mint has a transfer hook this
+  // fetches it, resolves the ExtraAccountMetaList, and appends the accounts the
+  // hook's CPI needs; when it doesn't, you get a plain transferChecked. Because
+  // it re-fetches the mint on every call, don't cache the result across sends
+  // -- the hook program and its extra accounts can both change.
+  const instruction = await getTransferCheckedWithTransferHookInstructionAsync(
+    { rpc },
+    {
+      source,
+      mint,
+      destination,
+      authority: owner,
+      amount,
+      decimals
+    }
+  );
+
+  const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+  const message = pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(feePayer, tx),
+    (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
+    (tx) => appendTransactionMessageInstructions([instruction], tx)
+  );
+
+  // 2. Simulate before signing, so the user is never prompted to authorize a
+  // transfer the hook would reject. Compiling the message (rather than signing
+  // it) is enough to simulate, and sigVerify: false lets the network run it
+  // without signatures. This catches a hook rejecting the transfer (an
+  // allowlist check, a paused mint, ...) or a stale ExtraAccountMetaList before
+  // anyone signs or pays a fee.
+  const simulation = await rpc
+    .simulateTransaction(
+      getBase64EncodedWireTransaction(compileTransaction(message)),
+      { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true }
+    )
+    .send();
+  if (simulation.value.err) {
+    // The error can contain bigints, which JSON.stringify can't serialize.
+    const err = JSON.stringify(simulation.value.err, (_, value) =>
+      typeof value === "bigint" ? value.toString() : value
+    );
+    throw new Error(
+      `Transfer simulation failed: ${err}\n` + simulation.value.logs?.join("\n")
+    );
+  }
+
+  // 3. Sign only after a successful simulation, then send.
+  const signedMessage = await signTransactionMessageWithSigners(message);
+  assertIsTransactionWithBlockhashLifetime(signedMessage);
+  await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
+    signedMessage,
+    { commitment: "confirmed" }
+  );
+}
+```
+
+<Info>
+  `getTransferCheckedWithTransferHookInstructionAsync` encapsula os resolvers de nível mais baixo do Kit
+  (`resolveExtraAccountMetasForExecute`,
+  `findExtraAccountMetaListPda`) abordados em [Montando as contas
+  manualmente](#assembling-accounts-manually) abaixo. Use-os diretamente somente
+  quando estiver anexando contas de hook a uma instrução que você mesmo monta.
+</Info>
+
+### Web3.js
+
+Ambas as gerações do web3.js resolvem tudo de forma nativa. Na v3, continue usando
+`Connection` para construir e enviar, e passe um RPC do Kit (por padrão, um criado a partir de
+`connection.rpcEndpoint`) para `getTransferCheckedWithTransferHookInstructionAsync`
+de `@solana-program/token-2022`, que retorna uma
+instrução que uma `Transaction` da v3 aceita diretamente. No web3.js legado,
+`createTransferCheckedWithTransferHookInstruction` de `@solana/spl-token` cobre
+o mesmo escopo.
+
+<CodeGroup>
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  Transaction,
+  sendAndConfirmTransaction
+} from "@solana/web3.js";
+import { createSolanaRpc, type GetAccountInfoApi, type Rpc } from "@solana/kit";
+import { getTransferCheckedWithTransferHookInstructionAsync } from "@solana-program/token-2022";
+
+/**
+ * Builds, simulates, and sends a Token-2022 transfer, resolving transfer
+ * hook extra accounts when the mint requires them. Drop this in wherever
+ * your app currently builds a Token-2022 transfer instruction directly.
+ */
+export async function sendTokenTransfer({
+  connection,
+  rpc = createSolanaRpc(connection.rpcEndpoint),
+  payer,
+  source,
+  mint,
+  destination,
+  owner,
+  amount,
+  decimals
+}: {
+  connection: Connection;
+  // Kit RPC used to resolve the transfer hook's extra accounts. Defaults to one
+  // for `connection.rpcEndpoint`; pass your own if `connection` relies on custom
+  // headers, `fetch`, or `fetchMiddleware`, since those aren't carried over.
+  rpc?: Rpc<GetAccountInfoApi>;
+  payer: Keypair; // Fee payer; can be the same signer as `owner`.
+  source: PublicKey;
+  mint: PublicKey;
+  destination: PublicKey;
+  owner: Keypair; // Authority over the source token account.
+  amount: bigint;
+  decimals: number;
+}) {
+  // 1. Build the transfer instruction. When the mint has a transfer hook this
+  // fetches it, resolves the ExtraAccountMetaList, and appends the accounts the
+  // hook's CPI needs; when it doesn't, you get a plain transferChecked. Because
+  // it re-fetches the mint on every call, don't cache the result across sends
+  // -- the hook program and its extra accounts can both change.
+  const instruction = await getTransferCheckedWithTransferHookInstructionAsync(
+    { rpc },
+    {
+      source: source.toBase58(),
+      mint: mint.toBase58(),
+      destination: destination.toBase58(),
+      authority: owner,
+      amount,
+      decimals
+    }
+  );
+
+  const { blockhash, lastValidBlockHeight } =
+    await connection.getLatestBlockhash();
+  const transaction = new Transaction({
+    feePayer: payer.publicKey,
+    blockhash,
+    lastValidBlockHeight
+  }).add(instruction);
+
+  // 2. Simulate before signing, so the user is never prompted to authorize a
+  // transfer the hook would reject. Simulating without signers runs the
+  // transaction unsigned, which catches a hook rejecting the transfer (an
+  // allowlist check, a paused mint, ...) or a stale ExtraAccountMetaList before
+  // anyone signs or pays a fee.
+  const simulation = await connection.simulateTransaction(transaction);
+  if (simulation.value.err) {
+    // The error can contain bigints, which JSON.stringify can't serialize.
+    const err = JSON.stringify(simulation.value.err, (_, value) =>
+      typeof value === "bigint" ? value.toString() : value
+    );
+    throw new Error(
+      `Transfer simulation failed: ${err}\n` + simulation.value.logs?.join("\n")
+    );
+  }
+
+  // 3. Sign and send only after a successful simulation.
+  return sendAndConfirmTransaction(connection, transaction, [payer, owner]);
+}
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  Connection,
+  PublicKey,
+  type Signer,
+  Transaction,
+  sendAndConfirmTransaction
+} from "@solana/web3.js";
+import {
+  createTransferCheckedInstruction,
+  createTransferCheckedWithTransferHookInstruction,
+  getMint,
+  getTransferHook,
+  TOKEN_2022_PROGRAM_ID
+} from "@solana/spl-token";
+
+/**
+ * Builds, simulates, and sends a Token-2022 transfer, resolving transfer
+ * hook extra accounts when the mint requires them. Drop this in wherever
+ * your app currently builds a Token-2022 transfer instruction directly.
+ */
+export async function sendTokenTransfer({
+  connection,
+  payer,
+  source,
+  mint,
+  destination,
+  owner,
+  amount,
+  decimals
+}: {
+  connection: Connection;
+  payer: Signer; // Fee payer; can be the same signer as `owner`.
+  source: PublicKey;
+  mint: PublicKey;
+  destination: PublicKey;
+  owner: Signer; // Authority over the source token account.
+  amount: bigint;
+  decimals: number;
+}) {
+  // 1. Re-check for a transfer hook on every send. The hook program and its
+  // extra accounts can both change, so don't cache this across transfers.
+  const mintInfo = await getMint(
+    connection,
+    mint,
+    "confirmed",
+    TOKEN_2022_PROGRAM_ID
+  );
+  const transferHook = getTransferHook(mintInfo);
+
+  // 2. Build the transfer instruction. When a hook is configured, this also
+  // resolves the ExtraAccountMetaList and appends the accounts the hook's
+  // CPI needs -- there's no separate resolution step to call yourself.
+  const instruction = transferHook
+    ? await createTransferCheckedWithTransferHookInstruction(
+        connection,
+        source,
+        mint,
+        destination,
+        owner.publicKey,
+        amount,
+        decimals,
+        [], // Additional signers, only needed for a multisig authority.
+        "confirmed",
+        TOKEN_2022_PROGRAM_ID
+      )
+    : createTransferCheckedInstruction(
+        source,
+        mint,
+        destination,
+        owner.publicKey,
+        amount,
+        decimals,
+        [],
+        TOKEN_2022_PROGRAM_ID
+      );
+
+  const { blockhash, lastValidBlockHeight } =
+    await connection.getLatestBlockhash();
+  const transaction = new Transaction({
+    feePayer: payer.publicKey,
+    blockhash,
+    lastValidBlockHeight
+  }).add(instruction);
+
+  // 3. Simulate before signing, so the user is never prompted to authorize a
+  // transfer the hook would reject. Simulating without signers runs the
+  // transaction unsigned, which catches a hook rejecting the transfer (an
+  // allowlist check, a paused mint, ...) or a stale ExtraAccountMetaList before
+  // anyone signs or pays a fee.
+  const simulation = await connection.simulateTransaction(transaction);
+  if (simulation.value.err) {
+    throw new Error(
+      `Transfer simulation failed: ${JSON.stringify(simulation.value.err)}\n` +
+        simulation.value.logs?.join("\n")
+    );
+  }
+
+  // 4. Sign and send only after a successful simulation.
+  return sendAndConfirmTransaction(connection, transaction, [payer, owner]);
+}
+```
+
+</CodeGroup>
+
+## Detectando a extensão
+
+Todas as três funções acima buscam o mint novamente e verificam o hook a cada
+envio: o web3.js legado explicitamente via `getMint`, o Kit e o web3.js v3 dentro de
+`getTransferCheckedWithTransferHookInstructionAsync`, que busca o mint
+antes de resolver qualquer coisa.
+
+<Info>
+  O endereço do programa hook no mint pode ser atualizado pela autoridade de transfer
+  hook do mint (`UpdateTransferHook`), e as contas extras que ele exige podem
+  mudar de forma independente (`UpdateExtraAccountMetaList`). Não mantenha nenhum dos dois valores em cache
+  por mais tempo do que um único fluxo de transferência; busque novamente quando o usuário iniciar um novo
+  envio.
+</Info>
+
+A extensão complementar `TransferHookAccount` fica nas token accounts, não no
+mint. Em geral, os integradores não precisam lê-la diretamente. Ela existe para que o
+própria programa hook possa confirmar que uma chamada ocorreu dentro de uma transferência real, e não
+porque um cliente invocou `Execute` diretamente.
+
+## Resolvendo as contas extras
+
+Toda transferência com hook habilitado precisa das quatro contas padrão de transferência (origem,
+mint, destino, proprietário/autoridade) mais o que a conta `ExtraAccountMetaList`
+daquele mint especificar. A lista é uma PDA derivada do mint e
+do programa hook. Apps com web3.js v3 podem usar o código do Kit (converta uma `PublicKey`
+com `address(mint.toBase58())`):
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc, unwrapOption } from "@solana/kit";
+import {
+  fetchMint,
+  findExtraAccountMetaListPda,
+  isExtension
+} from "@solana-program/token-2022";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mintAddress = address("<MINT_ADDRESS>"); // A mint with a transfer hook
+
+// Read the hook program from the mint's TransferHook extension.
+const mint = await fetchMint(rpc, mintAddress);
+const transferHook = (unwrapOption(mint.data.extensions) ?? []).find(
+  (extension) => isExtension("TransferHook", extension)
+);
+if (!transferHook) throw new Error("The mint has no transfer hook");
+
+const [extraAccountMetaListPda] = await findExtraAccountMetaListPda(
+  { mint: mintAddress },
+  { programAddress: transferHook.programId }
+);
+console.log("ExtraAccountMetaList:", extraAccountMetaListPda);
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey } from "@solana/web3.js";
+import {
+  getExtraAccountMetaAddress,
+  getMint,
+  getTransferHook,
+  TOKEN_2022_PROGRAM_ID
+} from "@solana/spl-token";
+
+const connection = new Connection("https://api.devnet.solana.com", "confirmed");
+const mintAddress = new PublicKey("<MINT_ADDRESS>"); // A mint with a transfer hook
+
+// Read the hook program from the mint's TransferHook extension.
+const mint = await getMint(
+  connection,
+  mintAddress,
+  "confirmed",
+  TOKEN_2022_PROGRAM_ID
+);
+const transferHook = getTransferHook(mint);
+if (!transferHook) throw new Error("The mint has no transfer hook");
+
+const extraAccountMetaListPda = getExtraAccountMetaAddress(
+  mintAddress,
+  transferHook.programId
+);
+console.log("ExtraAccountMetaList:", extraAccountMetaListPda.toBase58());
+```
+
+</CodeGroup>
+
+Cada entrada dessa conta é resolvida em uma `AccountMeta` concreta de uma de quatro
+formas: um pubkey fixo, uma PDA derivada do programa hook, uma PDA derivada de outro programa
+citado antes na lista de contas, ou uma PDA gerada com bytes lidos de uma das
+contas da própria transferência (por exemplo, o proprietário da token account de origem).
+Resolver o caso baseado em dados exige buscar dados da conta via RPC, o que é
+o motivo de a resolução ser assíncrona e poder levar mais de uma ida e volta.
+
+### Montando as contas manualmente
+
+Se você está montando a instrução por conta própria, em vez de usar as funções
+acima, ambos os clientes expõem as peças de nível mais baixo com as quais essas funções
+são construídas.
+
+**Kit e web3.js v3 com `@solana-program/token-2022`**
+
+- `findExtraAccountMetaListPda({ mint }, { programAddress })`: deriva a PDA da
+  conta de validação `ExtraAccountMetaList`.
+- `getExtraAccountMetasDecoder().decode(accountData)`: converte os dados brutos da conta
+  de validação em uma lista de entradas `ExtraAccountMeta`.
+- `resolveExtraAccountMeta(meta, previousAddresses, instructionData, hookProgramAddress, rpc)`:
+  resolve uma entrada em uma `AccountMeta`, dados os endereços resolvidos até o momento
+  (entradas posteriores podem referenciar as anteriores).
+- `resolveExtraAccountMetasForExecute({ rpc, transferHookProgramAddress, source, mint, destination, owner, amount })`:
+  resolve todas as entradas e retorna os metas a anexar — as contas extras, o
+  programa hook e a conta de validação. As instruções do Kit são imutáveis, então
+  ele retorna os metas para você expandi-los na instrução, em vez de
+  modificá-la no local.
+
+<LegacyWeb3jsNotice />
+
+**Web3.js (legado) com `@solana/spl-token`**
+
+- `getExtraAccountMetas(account)`: decodifica os dados brutos da conta `ExtraAccountMetaList`
+  em uma lista de entradas `ExtraAccountMeta`.
+- `resolveExtraAccountMeta(connection, meta, previousMetas, instructionData, hookProgramId)`:
+  resolve uma entrada em uma `AccountMeta`, dadas as contas resolvidas até o momento
+  (entradas posteriores podem referenciar as anteriores).
+- `addExtraAccountMetasForExecute(connection, instruction, hookProgramId, source, mint, destination, owner, amount)`:
+  resolve e anexa todas as entradas a uma instrução existente em uma única chamada.
+
+## Simulando antes de enviar
+
+A etapa de simulação nas funções acima é importante porque duas coisas podem
+dar errado e só aparecem no momento da execução.
+
+- **O hook rejeita a transferência.** Um programa hook pode codificar condições
+  arbitrárias (uma lista de permissões, um mint pausado, um limite por transferência) e faz
+  a instrução inteira falhar, incluindo origem e destino, se a condição não for
+  atendida. Não existe sucesso parcial: uma chamada de hook rejeitada rejeita a
+  transferência.
+- **As contas extras estão desatualizadas.** Se o emissor alterou o programa hook ou
+  atualizou a `ExtraAccountMetaList` entre o momento em que seu cliente armazenou
+  algo em cache pela última vez e o momento em que o usuário envia, resolver com dados antigos produz
+  as contas erradas e a transferência falha com um erro de validação de conta, não com um
+  erro da lógica do hook.
+
+Simular primeiro e enviar somente após uma simulação bem-sucedida detecta
+ambos os casos antes que o usuário pague uma taxa por uma transação com falha. Isso também permite
+exibir ao usuário um erro claro (por que a transferência não pode ser concluída) em vez de uma falha
+bruta da transação.
+
+## Implicações de computação e configuração
+
+A CPI do programa hook é executada dentro do orçamento de computação da transferência. Um hook que faz
+um trabalho não trivial (ler várias contas, executar suas próprias verificações) adiciona um custo
+real de computação além da transferência base, portanto solicitar um limite de unidades de
+computação adequado nas transferências com hook habilitado reduz falhas evitáveis.
+
+Alguns hooks também exigem que contas existam antes que a primeira transferência seja bem-sucedida,
+não apenas que possam ser resolvidas: uma token account de taxa delegada que o remetente precisa financiar
+e aprovar (como em um hook de taxa em wSOL), ou uma entrada de contador ou lista de permissões que o
+programa do emissor espera que já esteja inicializada para aquele proprietário. Implementações de cliente
+que apenas resolvem contas e nunca informam ao usuário que "este token precisa de
+uma configuração única antes de poder ser enviado" verão envios falharem
+por motivos que nada têm a ver com saldo ou condições de rede.
+
+## As contas são somente leitura durante a CPI do hook
+
+Quando o token program faz uma CPI para um programa hook, ele passa todas as contas da
+transferência original, incluindo a própria conta do remetente, como **somente leitura**, e
+os privilégios de assinante do remetente não são repassados ao hook. Um programa hook
+não pode, portanto, mover tokens das contas do remetente com autoridade própria
+no meio da CPI. Um hook que precisa movimentar um pagamento paralelo, como uma taxa em outro token,
+faz isso por meio de um delegado que o remetente pré-aprovou antecipadamente, a
+mesma configuração única descrita acima.
+
+<Security title="Treat the hook as third-party code">
+
+O programa hook pertence ao emissor, não a você. Ele é executado em toda
+transferência, pode rejeitar qualquer transferência e, se a autoridade do hook do mint estiver definida,
+pode ser substituído por outro programa posteriormente. Para programas que mantêm
+tokens com hook habilitado:
+
+- Não crie saques ou liquidações que só funcionem se uma transferência tiver
+  sucesso garantido. Um hook pode bloqueá-los.
+- Resolva as contas extras a partir da `ExtraAccountMetaList` atual do mint
+  a cada transferência. Não use uma lista fixa no código.
+
+</Security>
+
+## Retrocompatibilidade
+
+Os transfer hooks se comportam de maneira diferente da maioria das outras extensões do Token-2022 quando se
+trata de clientes sem suporte:
+
+- Uma carteira ou dApp que não resolve as contas do transfer hook **não consegue enviar** um
+  token com hook habilitado. A transação falha no nível do token program, e não há
+  retorno silencioso a uma transferência simples.
+- Receber um token com hook habilitado não exige nenhum tratamento especial. O hook
+  só é acionado na instrução de transferência do remetente; uma carteira só precisa de suporte a transfer
+  hook quando seu usuário quiser enviar esse token adiante.
+- Como o programa hook pode ser atualizado pela autoridade de transfer hook do mint,
+  trate um mint com transfer hook como algo a ser verificado novamente a cada transferência, e não como um
+  fato que se descobre uma vez e se mantém em cache indefinidamente.
+
+## Prioridades de integração recomendadas
+
+### Carteiras e dApps
+
+| Requisito                            | Descrição                                                                                                   | Prioridade |
+| :------------------------------------- | :------------------------------------------------------------------------------------------------------------ | :------- |
+| Detectar a extensão                   | Verifique `getTransferHook` no mint antes de construir um fluxo de envio para qualquer ativo do Token-2022.                     | **P0**   |
+| Resolver as contas extras                 | Use o auxiliar de alto nível (ou as funções de resolução manual) em vez de fixar as contas no código.                 | **P0**   |
+| Simular antes de assinar                | Execute a transação construída em uma simulação e exiba as rejeições do hook como um erro claro, não como uma falha bruta. | **P0**   |
+| Informar a configuração necessária                 | Detecte e solicite qualquer configuração única de que um hook precise (aprovação de delegado, financiamento de conta auxiliar) antes do envio.  | **P1**   |
+| Dimensionar o orçamento de computação para a execução do hook | Não presuma que o limite de computação padrão cobre a lógica do hook; solicite um limite dimensionado para o custo observado.        | **P1**   |
+| Resolver novamente ao tentar de novo                    | Se uma transação construída anteriormente falhar, busque novamente a `ExtraAccountMetaList` em vez de reenviá-la como está.  | **P1**   |
+
+### Custodiantes e exchanges
+
+| Requisito                           | Descrição                                                                                                                                  | Prioridade |
+| :------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Tratar os fluxos de envio por mint          | Um mint com hook habilitado precisa de um fluxo de envio próprio e testado; não presuma que um fluxo genérico de transferência do Token-2022 o cobre.                               | **P0**   |
+| Simular antes de transmitir          | Especialmente importante para envios automatizados ou em lote, em que a rejeição de um hook deve interromper o lote, e não tentar novamente às cegas.                        | **P0**   |
+| Acompanhar mudanças no programa hook            | Monitore a atividade de `UpdateTransferHook` / `UpdateExtraAccountMetaList` nos mints sob sua custódia, pois ela altera o que uma transferência válida exige. | **P1**   |
+| Provisionar previamente as contas de configuração necessárias | Se um hook exigir um delegado ou uma conta auxiliar por depositante, provisione-os como parte da integração desse ativo, e não no momento do envio.                | **P1**   |
+
+### Exploradores e indexadores
+
+| Requisito                         | Descrição                                                                                               | Prioridade |
+| :---------------------------------- | :-------------------------------------------------------------------------------------------------------- | :------- |
+| Rotular mints com transfer hook           | Indique que um mint exige um transfer hook, e qual programa, de forma distinta de um mint simples do Token-2022. | **P0**   |
+| Mostrar a CPI, e não apenas a transferência | Uma transferência com hook habilitado inclui uma CPI para o programa hook; represente-a no detalhamento das instruções.  | **P1**   |
+| Acompanhar as atualizações do programa hook          | Mostre a atividade de `UpdateTransferHook` / `UpdateExtraAccountMetaList` de um mint como um tipo de evento distinto.    | **P2**   |

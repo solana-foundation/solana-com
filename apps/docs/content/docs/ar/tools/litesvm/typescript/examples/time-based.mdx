@@ -1,0 +1,204 @@
+---
+title: الاختبار المعتمد على الوقت
+description: اختبر المنطق المعتمد على الوقت عبر التحكم في ساعة LiteSVM
+---
+
+يوضح كيفية استخدام `warpToSlot` لاختبار منطق البرنامج المعتمد على الوقت.
+
+## التحكم الأساسي في الساعة
+
+```typescript
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { litesvm } from "@solana/kit-plugin-litesvm";
+import { signer } from "@solana/kit-plugin-signer";
+
+const mySigner = await generateKeyPairSigner();
+const client = createClient().use(signer(mySigner)).use(litesvm());
+
+// Check initial clock
+const initialClock = client.svm.getClock();
+console.log("Initial state:");
+console.log("  Slot:", initialClock.slot);
+console.log("  Epoch:", initialClock.epoch);
+console.log("  Unix timestamp:", initialClock.unixTimestamp);
+
+// Warp 1,000 slots forward
+client.svm.warpToSlot(initialClock.slot + 1000n);
+
+const afterWarp = client.svm.getClock();
+console.log("\nAfter warping 1,000 slots:");
+console.log("  Slot:", afterWarp.slot);
+console.log("  Epoch:", afterWarp.epoch);
+
+// Warp further
+client.svm.warpToSlot(initialClock.slot + 100_000n);
+
+const afterWarp2 = client.svm.getClock();
+console.log("\nAfter warping 100,000 slots:");
+console.log("  Slot:", afterWarp2.slot);
+console.log("  Epoch:", afterWarp2.epoch);
+```
+
+## اختبار المنطق المقيّد بالوقت
+
+مثال على نمط لاختبار الوظائف المقيّدة بالوقت:
+
+```typescript
+import {
+  createClient,
+  address,
+  generateKeyPairSigner,
+  lamports
+} from "@solana/kit";
+import { litesvm } from "@solana/kit-plugin-litesvm";
+import { signer } from "@solana/kit-plugin-signer";
+
+const mySigner = await generateKeyPairSigner();
+const client = createClient().use(signer(mySigner)).use(litesvm());
+
+client.svm.withSigverify(false).withBlockhashCheck(false);
+
+// Fund payer
+client.svm.airdrop(client.payer.address, lamports(10_000_000_000n));
+
+// Set up a time-locked vault account
+// Structure: [u8 discriminator, u64 unlock_slot, u64 amount]
+// LiteSVM starts at a recent mainnet slot, so set the unlock relative to it
+const unlockSlot = client.svm.getClock().slot + 10_000n;
+const lockedAmount = 5_000_000_000n;
+
+const vaultData = new Uint8Array(1 + 8 + 8);
+const view = new DataView(vaultData.buffer);
+vaultData[0] = 0x01; // discriminator
+view.setBigUint64(1, unlockSlot, true); // unlock_slot
+view.setBigUint64(9, lockedAmount, true); // amount
+
+const programId = (await generateKeyPairSigner()).address;
+const vaultAddress = (await generateKeyPairSigner()).address;
+const minBalance = client.svm.minimumBalanceForRentExemption(
+  BigInt(vaultData.length)
+);
+
+client.svm.setAccount({
+  address: vaultAddress,
+  data: vaultData,
+  executable: false,
+  lamports: lamports(minBalance + lockedAmount),
+  programAddress: programId,
+  space: BigInt(vaultData.length)
+});
+
+console.log("Vault created with unlock slot:", unlockSlot);
+console.log("Locked amount:", Number(lockedAmount) / 1e9, "SOL");
+
+// Test 1: Try to withdraw before unlock (should fail)
+console.log("\n--- Test 1: Before unlock ---");
+const currentClock = client.svm.getClock();
+console.log("Current slot:", currentClock.slot);
+
+// In a real test, you would:
+// 1. Build a withdraw instruction
+// 2. Send it and expect it to fail
+console.log("Withdrawal attempt: EXPECTED TO FAIL (too early)");
+
+// Test 2: Warp to after unlock slot
+console.log("\n--- Test 2: After unlock ---");
+client.svm.warpToSlot(unlockSlot + 100n);
+
+const newClock = client.svm.getClock();
+console.log("Current slot:", newClock.slot);
+
+// In a real test:
+// 1. Build a withdraw instruction
+// 2. Send it and expect it to succeed
+console.log("Withdrawal attempt: EXPECTED TO SUCCEED (after unlock)");
+
+// Verify vault state
+const updatedVault = client.svm.getAccount(vaultAddress);
+if (updatedVault.exists) {
+  console.log("\nVault balance:", updatedVault.lamports);
+}
+```
+
+## قراءة جدول epoch
+
+يمكنك قراءة جدول epoch لفهم العلاقة بين slot وepoch على
+الـ cluster:
+
+```typescript
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { litesvm } from "@solana/kit-plugin-litesvm";
+import { signer } from "@solana/kit-plugin-signer";
+
+const mySigner = await generateKeyPairSigner();
+const client = createClient().use(signer(mySigner)).use(litesvm());
+
+const epochSchedule = client.svm.getEpochSchedule();
+console.log("Slots per epoch:", epochSchedule.slotsPerEpoch);
+console.log("First normal epoch:", epochSchedule.firstNormalEpoch);
+console.log("First normal slot:", epochSchedule.firstNormalSlot);
+```
+
+<Warning>
+  يقوم `warpToSlot` بتقديم حقل `slot` في الساعة، لكنه **لا** يحدّث `epoch` أو `unixTimestamp`
+  تلقائيًا. استخدم `setClock` للتحكم الكامل في حقول الساعة.
+</Warning>
+
+## التحكم اليدوي في الساعة
+
+عندما يقرأ برنامجك `epoch` أو `unix_timestamp` من sysvar الخاص بـ Clock، استخدم
+`setClock` لضبط هذه الحقول مباشرةً:
+
+```typescript
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { litesvm } from "@solana/kit-plugin-litesvm";
+import { signer } from "@solana/kit-plugin-signer";
+
+const mySigner = await generateKeyPairSigner();
+const client = createClient().use(signer(mySigner)).use(litesvm());
+client.svm.withSysvars();
+
+// Get clock, mutate, write back
+const clock = client.svm.getClock();
+clock.slot = 50000n;
+clock.epoch = 5n;
+clock.unixTimestamp = 1700000000n;
+client.svm.setClock(clock);
+
+const after = client.svm.getClock();
+console.log("Slot:", after.slot); // 50000n
+console.log("Epoch:", after.epoch); // 5n
+console.log("Timestamp:", after.unixTimestamp); // 1700000000n
+```
+
+يحاكي هذا نمط `set_sysvar(&clock)` في Rust. استخدم `warpToSlot` للتقدم البسيط في
+الـ slot، واستخدم `setClock` عندما تحتاج إلى التحكم في epoch أو الطابع الزمني.
+
+## حالات الاستخدام
+
+التلاعب بالوقت مفيد لاختبار:
+
+| السيناريو                | الأسلوب                           |
+| ----------------------- | ---------------------------------- |
+| استحقاق الرموز تدريجيًا (Token vesting)           | تجاوز فترة cliff ومراحل الاستحقاق عبر Warp |
+| انتهاء المزادات         | تجاوز slot انتهاء المزاد عبر Warp         |
+| مكافآت الستاكينغ         | استخدم `setClock` لضبط epoch        |
+| السحوبات المقيّدة بالوقت | تجاوز slot فتح القفل عبر Warp              |
+| تحديد معدل الطلبات           | التنقل عبر Warp بين الفواصل الزمنية المسموح بها     |
+| الأوامر المنتهية الصلاحية         | تجاوز موعد انتهاء صلاحية الأمر عبر Warp         |
+
+<Info>
+  تذكّر أن `warpToSlot` يغيّر الـ slot فقط. قد لا يتحدّث unix timestamp بشكل متناسب،
+  وذلك بحسب تنفيذ SVM.
+</Info>
+
+## النقاط الرئيسية
+
+1. **الـ Sysvars جاهزة**: تتوفر Clock وبقية الـ sysvars على العميل الجديد. تعيدها
+   `withSysvars()` إلى قيمها الافتراضية، لذا لا تستدعها بعد
+   `setClock` أو `warpToSlot`
+2. **التقدم للأمام (Warp)**: استخدم `warpToSlot(slot)` لتقديم الـ slot
+3. **تحكم كامل**: استخدم `setClock` عندما تحتاج إلى ضبط `epoch` أو
+   `unixTimestamp` أو حقول الساعة الأخرى
+4. **قراءة الساعة**: استخدم `getClock()` لقراءة الـ slot الحالي وepoch والطابع الزمني
+5. **نمط الاختبار**: اختبر قبل حدود الوقت وبعدها

@@ -1,0 +1,305 @@
+---
+title: Men-deploy Program
+description: Pelajari cara men-deploy program ke instance pengujian LiteSVM
+---
+
+## Memulai
+
+```rust
+let mut svm = LiteSVM::new();
+```
+
+Ini membuat instance pengujian litesvm dasar, yang mengaktifkan fitur runtime
+yang saat ini aktif di mainnet-beta, sysvar default, program spl,
+sigverify, dan semua program bawaan seperti system program. Precompile
+(ed25519, secp256k1, secp256r1) disertakan saat fitur `precompiles` dari
+`litesvm` diaktifkan. Untuk menguji dengan set fitur lain, seperti
+`FeatureSet::all_enabled()`, bangun environment dari `LiteSVM::default()`
+seperti yang ditunjukkan di [Mulai Cepat](/developers/docs/tools/litesvm/testing-your-program).
+
+Untuk berinteraksi dengan program lain dalam pengujian Anda, Anda harus men-deploy program tersebut
+ke environment pengujian Anda.
+
+1. Build dan deploy program yang ingin Anda uji
+
+2. Temukan semua program yang dipanggil melalui CPI oleh program di atas, lalu deploy
+   program-program tersebut
+
+<Info>
+  **Contoh:** Jika program Anda menggunakan data feed dari Pyth, Anda perlu
+  men-deploy program Pyth ke instance pengujian Anda.
+</Info>
+
+## Deployment Program Dasar
+
+### Metode 1: Deploy dari Bytes
+
+Deploy program langsung dari array byte untuk eksekusi pengujian tercepat:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read the program's keypair to get correct ID
+let program_keypair = read_keypair_file("target/deploy/my_program-keypair.json")
+    .expect("Program keypair file not found");
+let program_id = program_keypair.pubkey();
+
+// Include bytes at compile time
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+// Deploy from bytes
+svm.add_program(program_id, program_bytes)
+    .expect("Failed to deploy program");
+
+// Verify deployment
+assert!(svm.get_account(&program_id).is_some(), "Program account not created");
+assert!(svm.get_account(&program_id).unwrap().executable, "Program not executable");
+```
+
+`include_bytes!` menyematkan biner langsung ke dalam executable pengujian saat
+kompilasi, sehingga menghilangkan I/O selama eksekusi pengujian.
+
+<Columns cols={2}>
+  <Card title="Kelebihan" icon="check">
+    - Lebih cepat saat runtime (tanpa pembacaan disk)
+    - Biner pengujian mandiri
+    - Tetap berfungsi meskipun file .so dihapus setelah kompilasi
+  </Card>
+
+  <Card title="Kekurangan" icon="x">
+    - Ukuran biner pengujian lebih besar
+    - Harus mengompilasi ulang pengujian saat .so berubah
+  </Card>
+</Columns>
+
+### Metode 2: Deploy dari File (.so)
+
+Muat program dari sistem file jika program sering berubah:
+
+```rust
+use litesvm::LiteSVM;
+use solana_sdk::signature::{read_keypair_file, Signer};
+
+let mut svm = LiteSVM::new();
+
+// Read keypair for correct program ID
+let program_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = program_keypair.pubkey();
+
+// Deploy from file
+svm.add_program_from_file(program_id, "target/deploy/program.so")
+    .expect("Failed to deploy program from file");
+
+// Always verify
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+<Columns cols={2}>
+  <Card title="Kelebihan" icon="check">
+    - Biner pengujian lebih kecil
+    - Dapat mengambil perubahan .so tanpa mengompilasi ulang pengujian
+    - Lebih fleksibel untuk pipeline CI/CD
+  </Card>
+
+  <Card title="Kekurangan" icon="x">
+    - Lebih lambat (I/O disk saat runtime)
+    - Memerlukan file .so tersedia saat pengujian dieksekusi
+    - Path file harus benar relatif terhadap direktori eksekusi pengujian
+  </Card>
+</Columns>
+
+## Mengambil Program dari Mainnet/Devnet
+
+Ketika Anda membutuhkan program yang kodenya tidak Anda miliki, gunakan Solana CLI untuk
+mendump program dari cluster aktif dan menggunakannya dalam pengujian:
+
+```bash
+# Dump a program from mainnet
+solana program dump gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s pyth.so --url mainnet-beta
+
+# Dump from devnet
+solana program dump YourProgramID program.so --url devnet
+```
+
+Lalu muat di pengujian Anda:
+
+```rust
+use solana_sdk::pubkey;
+
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+```
+
+## Praktik Terbaik
+
+### 1. Pilih Metode Deployment yang Tepat
+
+- **Gunakan `add_program()`** ketika:
+  - Program disematkan di biner pengujian Anda saat kompilasi
+  - Anda menginginkan eksekusi pengujian yang lebih cepat (tanpa I/O saat runtime)
+  - Pengujian mandiri
+
+- **Gunakan `add_program_from_file()`** ketika:
+  - Program dibangun secara terpisah (misalnya diambil dari devnet)
+  - Program sering berubah selama pengembangan (dapat menjalankan ulang pengujian tanpa
+    mengompilasi ulang)
+  - Anda memiliki environment CI/CD yang menjadikan file .so sebagai artefak
+
+### Memahami Program Keypair
+
+Saat Anda membangun program Solana:
+
+1. **Anchor** membuat `target/deploy/program-keypair.json`
+2. Build **Native** membuat file keypair di samping file `.so`
+3. **Alamat onchain** program adalah public key dari keypair ini, yang
+   juga dikenal sebagai program ID.
+4. Untuk **PDA**, `find_program_address()` memerlukan program ID sebagai seed
+5. Untuk **CPI**, program ID digunakan untuk memanggil program lain
+
+## Masalah Umum dan Solusinya
+
+### Kegagalan Deployment Senyap
+
+**Masalah**: Program tampak ter-deploy, tetapi transaksi gagal dengan
+"InvalidProgramForExecution".
+
+**Penyebab**: Program ID tidak cocok dengan keypair.
+
+**Solusi**:
+
+```rust
+// Always use the keypair-derived ID
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// Verify with detailed checks
+let account = svm.get_account(&program_id)
+    .expect("Program account doesn't exist");
+
+assert!(account.executable, "Program not executable");
+// LiteSVM deploys programs through the upgradeable loader
+// (add it with `cargo add --dev solana-sdk-ids`)
+assert_eq!(
+    account.owner,
+    solana_sdk_ids::bpf_loader_upgradeable::id(),
+    "Wrong owner"
+);
+assert!(!account.data.is_empty(), "Program data is empty");
+
+println!("✅ Program verified at {}", program_id);
+```
+
+### Error Program Tidak Ditemukan
+
+**Error**: `TransactionError::InvalidProgramForExecution`
+
+**Penyebab Umum**:
+
+1. Program belum di-deploy
+2. Program ID yang salah digunakan dalam instruksi
+3. Program ID tidak cocok dengan keypair
+
+**Langkah Debugging**:
+
+```rust
+// Step 1: Check if program exists
+if let Some(account) = svm.get_account(&program_id) {
+    println!("Program exists");
+    println!("  Executable: {}", account.executable);
+    println!("  Owner: {}", account.owner);
+    println!("  Data length: {}", account.data.len());
+} else {
+    println!("Program does not exist at {}", program_id);
+}
+
+// Step 2: Verify the ID matches keypair
+let expected_keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let expected_id = expected_keypair.pubkey();
+
+if program_id != expected_id {
+    println!("  ID mismatch!");
+    println!("  Used: {}", program_id);
+    println!("  Expected: {}", expected_id);
+}
+
+// Step 3: Check instruction program ID
+println!("Instruction program_id: {}", instruction.program_id);
+assert_eq!(instruction.program_id, program_id, "Instruction uses wrong program ID");
+```
+
+### CPI ke Program yang Belum Di-deploy
+
+**Masalah**: Program Anda melakukan panggilan CPI ke program yang belum di-deploy.
+
+**Solusi**: Deploy semua program dependensi:
+
+```rust
+use solana_sdk::pubkey;
+
+// Find all dependency programs and make sure they are deployed
+svm.add_program_from_file(
+    pubkey!("gSbePebfvPy7tRqimPoVecS2UsBvYv46ynrzWocc92s"),
+    "pyth.so"
+).unwrap();
+
+```
+
+Jika Anda perlu mengambil program dari cluster, tinjau
+[bagian ini](#pulling-programs-from-mainnet/devnet).
+
+### Lamports Tidak Cukup untuk Deployment
+
+**Catatan**: LiteSVM secara otomatis menangani saldo bebas sewa (rent-exempt) untuk program.
+
+```rust
+// No need to manually fund - LiteSVM handles this
+svm.add_program(program_id, &program_bytes).unwrap();
+
+// But you can check the rent if needed
+let program_len = program_bytes.len();
+let required_lamports = svm.minimum_balance_for_rent_exemption(program_len);
+println!("Program requires {} lamports for rent exemption", required_lamports);
+```
+
+## Daftar Periksa Verifikasi Deployment
+
+<Steps>
+<Step title="Baca keypair program">
+```rust
+let keypair = read_keypair_file("target/deploy/program-keypair.json").unwrap();
+let program_id = keypair.pubkey();
+```
+
+</Step>
+
+<Step title="Deploy dengan ID yang cocok">
+```rust
+svm.add_program(program_id, &program_bytes).unwrap();
+```
+
+</Step>
+
+<Step title="Verifikasi deployment">
+```rust
+assert!(svm.get_account(&program_id).unwrap().executable);
+```
+
+</Step>
+
+<Step>
+Deploy semua program yang dipanggil oleh program Anda melalui CPI ke instance pengujian litesvm
+
+</Step>
+</Steps>
+
+## Langkah Selanjutnya
+
+Di bagian berikutnya, kita akan mempelajari cara mengeksekusi instruksi program dan menangani
+pola transaksi yang kompleks.

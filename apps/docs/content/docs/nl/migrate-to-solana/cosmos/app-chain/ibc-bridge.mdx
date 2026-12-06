@@ -1,0 +1,297 @@
+---
+title: "Een draaiende app chain overbruggen via IBC"
+sidebarTitle: "IBC-bridge"
+description: "Laat een Cosmos SDK-chain gewoon doordraaien en bridge het token naar Solana met een Tendermint light client-programma, een escrowmodule en mints die met proofs worden gecontroleerd. Behandelt architectuur, operators, autoriteiten, limieten en het referentieontwerp van Akash."
+type: guide
+---
+
+Gebruik deze gids als de Cosmos-chain blijft draaien en je het token ervan op
+Solana wilt hebben. Hij behandelt de [programma's](/developers/docs/core/programs), de Cosmos-module,
+de operators en de autoriteiten die een light client-bridge nodig heeft, met
+het gepubliceerde ontwerp van Akash als referentie.
+
+**Houd de chain. Bewijs elke mint.** Tokens worden op Cosmos vergrendeld en op
+Solana alleen geminted op basis van een proof die de Solana-programma's zelf
+verifiëren, via een light client van jouw chain.
+
+<Columns cols={3}>
+<Card title="Geverifieerd, niet geattesteerd">
+
+Een light client-programma controleert de validatorhandtekeningen op Cosmos-headers,
+en het tokenprogramma controleert een storage proof van elke storting.
+
+</Card>
+<Card title="De supply blijft op Cosmos">
+
+Elk token op Solana wordt gedekt door escrow op Cosmos. Monitor die invariant
+continu.
+
+</Card>
+<Card title="Een doorlopende operatie">
+
+Relayers, reporters, pause guardians en upgrade-autoriteiten hebben eigenaren nodig zolang
+de bridge draait.
+
+</Card>
+</Columns>
+
+## Wanneer bridgen in plaats van stoppen [#when-to-use]
+
+Kies voor bridgen als de Cosmos-chain blijft draaien maar je het token op Solana wilt:
+voor Solana-liquiditeit, wallets en applicaties, terwijl validators, governance en
+het overige product blijven waar ze zijn.
+
+In dit ontwerp blijft de canonieke supply op Cosmos. Elk token op Solana wordt
+gedekt door een token dat in escrow op Cosmos is vergrendeld, en de Solana-kant mint pas
+nadat die vergrendeling onchain is geverifieerd, via een light client van de Cosmos-chain.
+Er is geen multisig of orakel dat stortingen attesteert.
+
+Als je van plan bent de chain uit te faseren, gebruik dan [stoppen en
+claimen](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim)
+of bridge eerst en voer later een laatste claim uit. Het
+[overzicht](/developers/docs/migrate-to-solana/cosmos/app-chain) vergelijkt de
+routes.
+
+Deze gids volgt het ontwerp dat
+[Akash](https://github.com/akash-network/node/tree/main/contracts/solana)
+heeft gepubliceerd voor het bridgen van AKT, het meest complete open-sourcevoorbeeld. Het
+was nog niet live op mainnet toen deze gids werd geschreven.
+
+## Architectuur [#architecture]
+
+Drie Solana-programma's en één Cosmos-module doen het werk, verbonden door offchain
+relayers die iedereen kan draaien. Een overdracht doorloopt zes stappen:
+
+| Stap | Waar | Wat er gebeurt |
+| --- | --- | --- |
+| 1 | Cosmos | De houder stuurt een stortingsbericht met een Solana-ontvanger en een bedrag. |
+| 2 | Cosmos | De escrowmodule vergrendelt de tokens en slaat een overdrachtsrecord op in de state van de chain. |
+| 3 | Relayer naar Solana | De relayer dient nieuwere Cosmos-headers in. Het light client-programma verifieert de validatorhandtekeningen en slaat de consensus root op. |
+| 4 | Relayer naar Solana | De relayer uploadt een membership proof voor het overdrachtsrecord naar een proofbuffer-account. |
+| 5 | Relayer naar Solana | De relayer roept mint aan. Het tokenprogramma controleert de proof tegen de opgeslagen root. Als de ontvanger ongeldig is, wordt een permanente ongeldigverklaring vastgelegd; anders controleert het de mintlimieten en mint het SPL-tokens. |
+| 6 | Reporters naar Cosmos | Reporters lezen de gefinaliseerde uitkomst op Solana en rapporteren die terug. De escrowmodule rondt de overdracht af of betaalt terug. |
+
+- **De escrowmodule op Cosmos** vergrendelt stortingen en houdt van elke
+  overdracht een record bij, gekoppeld aan een unieke ID, in de state van de chain.
+- **Het light client-programma op Solana** volgt de Cosmos-chain. Het accepteert een
+  nieuwe header alleen als die is ondertekend door voldoende leden van de validatorset die het al
+  vertrouwt, en slaat daarna de state root van dat blok op.
+- **Het tokenprogramma op Solana** is eigenaar van de mint. Het mint alleen wanneer het een
+  storage proof krijgt dat het overdrachtsrecord bestaat onder een root die de light client
+  heeft geverifieerd.
+- **Een access manager** bepaalt wie header-updates mag indienen bij de light
+  client.
+
+Relayers verplaatsen headers en proofs, maar kunnen geen van beide vervalsen, dus een
+kwaadwillende relayer kan overdrachten vertragen maar geen tokens aanmaken.
+
+## De Solana-programma's [#solana-programs]
+
+### Light client
+
+Je hoeft de light client niet zelf te schrijven. Het IBC contracts-project publiceert
+Solana-programma's, waaronder een ICS-07 Tendermint light client en een access
+manager, in
+[ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana).
+Akash deployt een fork van deze programma's, vastgepind op een specifieke commit.
+
+Storage proofs zijn groter dan een Solana-transactie toestaat, dus uploadt de relayer
+ze in delen naar een proofbuffer-account voordat mint wordt aangeroepen. De kosten van
+headerverificatie nemen toe met de grootte van de validatorset, dus meet ze
+aan de hand van het werkelijke aantal validators van jouw chain voordat je de relayerfees bepaalt.
+
+### Tokenprogramma
+
+Het tokenprogramma bezit de mint authority als PDA, zodat geen enkele sleutel buiten de
+controles van het programma kan minten. De mint-instructie ziet er zo uit:
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **Eén statusaccount per overdracht** voorkomt replays. Minten en ongeldigverklaren maken hetzelfde
+  account aan, dus zodra een van beide slaagt, kan de ander dat niet meer.
+- **Ongeldige ontvangers leiden tot een ongeldigverklaring** in plaats van een fout. Een permanente
+  ongeldigverklaring is een aantoonbare uitkomst die de Cosmos-kant kan gebruiken om de storting terug te betalen.
+- **Mintlimieten** per overdracht en per dag beperken de schade van een bug of een
+  gecompromitteerde verifier.
+- **Alleen top-level aanroepen.** Akash accepteert mint-aanroepen alleen als top-level
+  instructies, voorafgegaan door niets anders dan compute budget-instructies, wat
+  beperkt wat een aanvaller kan samenstellen.
+- **Geen freeze authority.** Akash maakt de mint aan met het klassieke Token
+  Program, zes decimalen, nul initiële supply en Metaplex-metadata.
+
+## De Cosmos-escrowmodule [#cosmos-module]
+
+De Cosmos-kant heeft een module nodig die meer doet dan tokens vergrendelen. In de
+`x/sink`-module van Akash doorloopt elke overdracht expliciete statussen:
+
+| Status | Betekenis |
+| --- | --- |
+| In afwachting | Vergrendeld op Cosmos, nog niet geminted of ongeldig verklaard op Solana |
+| Geminted | Geminted op Solana; de escrow blijft het dekken |
+| Ongeldig verklaard | Aantoonbaar ongeldig verklaard op Solana; komt in aanmerking voor terugbetaling |
+| Terugbetaling in afwachting | Terugbetaling aangevraagd en wacht op het verstrijken van een challenge-venster |
+| Terugbetaald | Teruggestort aan de storter op Cosmos |
+
+Het escrowsaldo van de module moet altijd gelijk zijn aan de som van de bedragen in afwachting,
+geminted, ongeldig verklaard en terugbetaling in afwachting, en de escrow achter de mints moet gelijk zijn aan de
+supply op Solana. Monitor beide invarianten continu.
+
+Cosmos kan in dit ontwerp de Solana-state niet direct verifiëren. In plaats daarvan leest een groep
+onafhankelijke reporters gefinaliseerde Solana-uitkomsten en rapporteert die terug, en
+de module handelt pas na een quorum van meer dan twee derde van hen, na een
+challenge-venster. Governance kan overdrachten ook bevestigen of ongeldig verklaren. Dit is de
+vertrouwensaanname die je aan houders moet uitleggen: terugbetalingen zijn afhankelijk van reporters en
+governance, terwijl mints alleen afhankelijk zijn van onchain verificatie.
+
+Andere details die Akash in de module afhandelt: het escrowadres is geblokkeerd voor het
+ontvangen van gewone bank-overdrachten, een stortingsbericht moet het enige bericht in
+zijn transactie zijn, en stortingen, terugbetalingen en accounts hebben elk hun eigen rate limits.
+
+## Offchain operators [#operators]
+
+- **Relayers** houden Cosmos in de gaten voor stortingen, houden de light client actueel, uploaden
+  proofs en roepen mint aan. Aanroepen voor minten en ongeldigverklaren zijn permissionless. Header-updates
+  vereisen een relayerrol van de access manager, tenzij je relayen voor
+  iedereen openstelt.
+- **Reporters** draaien elk hun eigen Cosmos- en Solana-nodes, zodat één slechte RPC-
+  provider het quorum niet kan misleiden. Ze ondertekenen rapporten op Cosmos en beheren geen
+  Solana-sleutels. Akash plant zeven reporters met een quorum van vijf.
+
+### Wat er gebeurt als ze stoppen
+
+Relayers beïnvloeden de liveness, niet de veiligheid. Als niemand de light client bijwerkt
+gedurende langer dan de trusting period, verloopt de client, stoppen mints en vereist herstel
+een gecontroleerde re-pin naar een nieuwe client. Pauzeer stortingen op Cosmos voordat dat
+gebeurt, zodat houders geen tokens vergrendelen die niet kunnen worden geminted. Reporters die
+stilvallen leiden nooit uit zichzelf tot een terugbetaling of veto.
+
+Zorg dat de fee payers van relayers genoeg saldo hebben voor enkele dagen aan header-updates, proofbuffers
+en token account rent, en stel waarschuwingen in voor een laag saldo.
+
+## Autoriteiten en limieten [#authorities]
+
+Wie het tokenprogramma, de light client of de access manager kan upgraden,
+kan onbeperkt minten door het programma of de verifier die het vertrouwt te vervangen.
+Behandel alle drie de upgrade-autoriteiten als één beveiligingsniveau.
+
+| Bevoegdheid | Aanbevolen houder |
+| --- | --- |
+| Upgrade-autoriteit voor alle drie de programma's en de admin-instructies van het tokenprogramma | Een multisig met een timelock, zoals [Squads](https://squads.xyz), met leden op hardware wallets |
+| Pause guardian op Solana | Een standby-sleutel die alleen het minten kan pauzeren; alleen de multisig kan het hervatten |
+| Pause guardian op Cosmos | Een sleutel of groep die door governance is ingesteld en stortingen of terugbetalingen kan uitschakelen; alleen governance schakelt ze weer in |
+| Relayerrol | Eén hot key per relayer, waarmee headers kunnen worden bijgewerkt maar niet vervalst |
+| Parameters van de escrowmodule | Cosmos-governance |
+
+Begin met lage mintlimieten per overdracht en per dag, en verhoog ze pas nadat de
+bridge onder reële belasting heeft gedraaid. Akash stelt hogere limieten in voor één geplande startoverdracht
+en verlaagt ze daarna weer.
+
+## Ontwerplimieten [#design-limits]
+
+- **Eén richting.** Het ontwerp van Akash mint op Solana maar heeft geen burn-and-release-
+  route terug naar Cosmos; de enige terugweg is een terugbetaling van een storting die
+  nooit is geminted. Een terugweg vereist dat Cosmos de Solana-state verifieert, via een
+  Solana light client op Cosmos of een andere attestatie die je bereid bent te vertrouwen.
+- **Supply op twee chains.** Marktdatasites, explorers en exchanges moeten
+  weten dat de Solana-supply wordt gedekt door de Cosmos-escrow en geen extra
+  uitgifte is. Publiceer het mint-adres en het escrowadres samen.
+- **Keuze van tokenprogramma.** Het programma van Akash ondersteunt alleen het klassieke Token Program.
+  Als je Token Extensions nodig hebt, ontwerp dan het mintpad en de limieten daarvoor
+  van meet af aan.
+- **Doorlopende operaties.** Anders dan een claimprogramma is de bridge nooit klaar.
+  Plan bezetting in voor relayers, reporters, monitoring en incidentrespons zolang
+  de bridge draait.
+
+## Casestudy: Akash [#case-study-akash]
+
+Akash, een Cosmos SDK-chain voor gedecentraliseerde compute, publiceerde zijn AKT-bridge in
+[akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana),
+naast de `x/sink`-module in dezelfde repository. Die bevat het AKT-
+programma, de build van de light client en access manager, een TypeScript-relayer en
+-reporter met release builds, deployment-runbooks en een auditscope.
+
+De eigen documentatie stelt dat het nog niet op mainnet heeft gedraaid en dat audits van
+de programma's, de module en de services nog vereist zijn vóór de lancering.
+Lees het als een referentieontwerp en controleer de repository op de actuele status.
+
+### Ontwerpkeuzes die het overnemen waard zijn
+
+- **Proofs geverifieerd in het tokenprogramma.** Het AKT-programma controleert de storage
+  proof zelf tegen de opgeslagen root van de light client, in plaats van een
+  apart attestatieprogramma te vertrouwen.
+- **Minten en ongeldigverklaren delen één statusaccount,** waardoor elke overdracht
+  precies één keer wordt afgehandeld.
+- **Pauzeren staat los van hervatten.** Standby-sleutels kunnen minten of stortingen
+  direct stoppen, maar alleen de multisig of governance kan ze weer inschakelen.
+- **Vastgelegde invarianten.** Het deployment-runbook benoemt de supply-vergelijkingen die
+  operators moeten monitoren, zodat een afwijking een alert is en geen forensisch onderzoek.
+
+## Lanceringschecklist [#launch-checklist]
+
+- Laat het tokenprogramma, de light client-build die je deployt, de Cosmos-module
+  en de relayer- en reporterservices auditen.
+- Maak verifieerbare builds en leg programmahashes, commits en IDL's
+  samen vast.
+- Verplaats alle drie de upgrade-autoriteiten naar de multisig met timelock en verifieer ze
+  onchain.
+- Initialiseer de light client vanaf een checkpoint dat je onafhankelijk verifieert.
+- Stel lage mintlimieten in, wijs pause guardians aan op beide chains en oefen een pauze
+  en hervatting.
+- Draai minstens twee relayers en de volledige set reporters op onafhankelijke
+  infrastructuur.
+- Monitor de escrow- en supply-invarianten, de actualiteit van de light client en de saldi van fee
+  payers, met alerts.
+- Publiceer het mint-adres, het escrowadres en de tokenmetadata aan wallets,
+  explorers, exchanges en marktdatasites vóór de eerste storting.
+- Oefen de volledige flow op devnet of testnet met een kopie van jouw chain,
+  inclusief een ongeldigverklaring en een terugbetaling.

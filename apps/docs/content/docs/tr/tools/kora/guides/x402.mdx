@@ -1,0 +1,234 @@
+---
+title: Kora ile x402 Entegrasyonu
+description:
+  Kora'yı, bir x402 V2 facilitator'ın arkasında politika denetimli Solana imzalayıcısı ve ücret ödeyicisi olarak kullanın.
+---
+
+Kora, bir [x402 V2 facilitator](/developers/docs/tools/x402-facilitator)'ın arkasında Solana imzalama, işlem politikası ve ücret sponsorluğu
+catmanını sağlayabilir. Facilitator, x402 HTTP API'sini uygular; Kora ise kabul ettiği
+ödeme işlemlerini doğrular, imzalar ve gönderir.
+
+Bu kılavuz, referans Kora facilitator'ı Solana Devnet üzerinde başlatır. Bu, entegrasyonu test etmek için
+kullanılan bir geliştirme ortamıdır; üretim dağıtımı değildir.
+
+## Mimari
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">Kora ile x402</p>
+
+Dört uygulama rolü birbirinden ayrı kalır:
+
+- **İstemci**, bir ödeme gereksinimi seçer ve ödeme yetkilendirmesini
+  imzalar.
+- **Kaynak sunucusu**, bir rotanın fiyatını belirler ve rotayı yalnızca doğrulama ve
+  uzlaştırma başarılı olduktan sonra yerine getirir.
+- **Facilitator**, x402'nin `/supported`, `/verify` ve `/settle`
+  uç noktalarını sunar.
+- **Kora**, yalnızca politikasının izin verdiği işlemleri imzalar ve bu işlemlerin
+  Solana ağ ücretlerini sponsorlayabilir.
+
+Kora, x402 protokolünün yerini almaz. Bu facilitator uygulamasının kullandığı
+imzalama ve politika sınırıdır.
+
+## Referans facilitator'ı başlatın
+
+Git, pnpm ile Node.js (demo betikleri pnpm'i çağırır) ve `kora` CLI'ına
+([kurulum](/developers/docs/tools/kora/getting-started/installation)) ihtiyacınız var. En son kararlı Kora sürümünü klonlayın ve x402 demosuna girin:
+
+```bash
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
+cp .env.example .env
+pnpm run install:all
+pnpm run setup
+```
+
+`pnpm run setup`, Kora imzalayıcısı için bir keypair (`KORA_SIGNER_ADDRESS` ve
+`KORA_SIGNER_PRIVATE_KEY`) ile ödeyici için bir keypair (`PAYER_ADDRESS` ve
+`PAYER_PRIVATE_KEY`) oluşturur ve bunları `.env` dosyasına ekler. Demonun `kora/signers.toml`
+dosyası imzalayıcı gizli anahtarını `KORA_PRIVATE_KEY` değişkeninden okur; bu nedenle bu değişkeni `.env` dosyasına
+`KORA_SIGNER_PRIVATE_KEY` ile aynı değerle ekleyin:
+
+```bash
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
+```
+
+İşlem ücretlerini sponsorlayabilmesi için Kora imzalayıcı adresine
+[Solana Faucet](https://faucet.solana.com) üzerinden Devnet SOL yükleyin.
+
+<Danger>
+  **Tek kullanımlık bir Devnet imzalayıcısı kullanın**
+
+Demo, Kora imzalayıcısını bir ortam değişkeninden yükler. Bu demoya üretim imzalama
+anahtarı koymayın ve `.env` dosyasını commit etmeyin.
+
+</Danger>
+
+Kora'yı ve facilitator'ı ayrı terminallerde başlatın:
+
+```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
+pnpm run start:kora
+
+# Terminal 2: the x402 facilitator on port 3000
+pnpm run start:facilitator
+```
+
+> **Not:** x402 demosunda `v2.0.5` sürümünde `docker-compose.yml` yoktur.
+> Tek komutluk `docker compose up --build` akışı yalnızca `main` dalında ve
+> `v2.2.0-beta.8` ön sürüm etiketinde bulunur.
+
+Her iki sunucu da çalışırken, başka bir terminalden facilitator'ın duyurduğu yetenekleri inceleyin:
+
+```bash
+curl http://127.0.0.1:3000/supported
+```
+
+Yanıt, x402 sürüm `2`'yi, `exact` şemasını ve
+Devnet CAIP-2 ağ tanımlayıcısını duyurmalıdır:
+
+```json
+{
+  "kinds": [
+    {
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
+      }
+    }
+  ]
+}
+```
+
+Kora `8080` portunu, facilitator ise `3000` portunu tüm ağ
+arayüzlerinde dinler; bu sayfadaki komutlar bunlara `127.0.0.1` üzerinden erişir. Kora
+imzalayıcısı ücretleri gerçek Devnet SOL ile öder; bu nedenle demo çalışırken her iki portu da diğer
+makinelerden gelen erişime karşı güvenlik duvarıyla koruyun. Her işlemi `Ctrl+C` ile durdurun.
+
+## Bir kaynak sunucusu bağlayın
+
+x402 kaynak sunucusunu, yerel facilitator'ı ve alıcı olarak Kora
+imzalayıcısının genel adresini kullanacak şekilde yapılandırın:
+
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
+```
+
+Ardından bir Express rotasına x402
+V2 ara yazılımı eklemek için [Solana'da x402](/developers/docs/payments/agentic-payments/x402) sayfasını izleyin. Ödemesiz bir istek
+`PAYMENT-REQUIRED` alır, yeniden deneme `PAYMENT-SIGNATURE` taşır ve başarılı bir
+yanıt `PAYMENT-RESPONSE` taşır.
+
+`X-PAYMENT`, `X-PAYMENT-RESPONSE` veya `solana-devnet` ağ adını kullanan örnekleri
+kopyalamayın. Bu alanlar x402 V1'e aittir.
+
+Kora deposu ayrıca aynı `examples/x402/demo` dizininde korumalı bir API ve ödeme destekli bir istemci içerir.
+Tüm yerel akışı denemeniz gerektiğinde bu uygulamaları kullanın.
+
+## Kora politikasını yapılandırın
+
+Referans `kora/kora.toml` bilinçli olarak dar tutulmuştur. Doğrulama politikası
+şunları denetler:
+
+- imzalayıcının hangi Solana programlarına izin verdiği;
+- hangi SPL token mint'lerinin kullanılabileceği;
+- sponsorlanan azami lamport ve imza sayısı;
+- hangi ücret ödeyici işlemlerinin yasak olduğu; ve
+- hangi Token-2022 uzantılarının reddedildiği.
+
+> **Uyarı:** `v2.0.5` sürümünde demonun `kora/kora.toml` dosyası engellenen
+> Token-2022 uzantılarını `[validation.token2022]` altında listeler. Kora 2.0.5 yalnızca
+> `[validation.token_2022]` bölümünü okur ve diğer adı sessizce yok sayar; bu nedenle demo
+> hiçbir uzantıyı engellemez. Buna güvenmeden önce bölümü `[validation.token_2022]` olarak
+> yeniden adlandırın ve `getConfig`
+> yanıtındaki `validation_config.token_2022` değerini kontrol edin. Bkz.
+> [Token-2022 Uzantı Engelleme](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking).
+
+Demo, yalnızca facilitator'ın ihtiyaç duyduğu Kora RPC yöntemlerini etkinleştirir:
+`signTransaction`, `signAndSendTransaction`, `getBlockhash`, `getPayerSigner`
+ve `getConfig`.
+
+Politikayı, ücret ödeyici anahtarının güvenlik sınırı olarak değerlendirin. Bir
+üretim hizmeti için:
+
+1. İzin listesine yalnızca x402 şemanızın ürettiği programları, token mint'lerini ve işlem biçimlerini
+   ekleyin.
+2. Kora imzalayıcısından değer çıkarabilecek transferleri, yetki değişikliklerini, hesap kapatmayı ve diğer talimatları
+   engelleyin.
+3. Ele geçirilmiş bir facilitator kimlik bilgisinden doğacak kaybı sınırlayan
+   işlem ve kullanım limitleri belirleyin.
+4. Ortam değişkeninde tutulan özel anahtar yerine yönetilen bir imzalayıcı arka ucu kullanın.
+
+## Facilitator-Kora bağlantısını güvenceye alın
+
+Demo, Kora API anahtarı kimlik doğrulamasını etkinleştirir. Facilitator, `KORA_API_KEY`
+değerini gönderir; bu değer `kora.toml` içindeki `[kora.auth].api_key` ile eşleşmelidir.
+
+Üretim için ayrıca şunları yapın:
+
+- Kora'yı özel bir ağda tutun ve TLS'i güvenilir bir sınırda sonlandırın;
+- API kimlik bilgilerini bir gizli anahtar yöneticisinde saklayın ve düzenli olarak yenileyin;
+- kurcalama ve yeniden oynatma koruması için Kora'nın HMAC istek kimlik doğrulamasını değerlendirin;
+- muhasebe modeliniz gerektiriyorsa ücret ödeyici ve ödeme alıcı anahtarlarını
+  ayırın; ve
+- politika retleri, uzlaştırma hataları, ücret tüketimi ve imzalayıcı
+  bakiyesi için uyarı kurun.
+
+## Ödeme uzlaştırmasını sağlamlaştırın
+
+Kora, Solana işlemini doğrular; ancak x402 protokolünün doğruluğundan hâlâ facilitator ve kaynak sunucusu
+sorumludur. Bir kaynağı sunmadan önce şunları zorunlu kılın:
+
+- seçilen x402 sürümü, şema, ağ, varlık, tutar ve alıcı;
+- yetkilendirme süresi ve kesin Solana talimat düzeni;
+- atomik yeniden oynatma koruması ve idempotent uzlaştırma;
+- ürünün gerektirdiği taahhüt düzeyinde onay; ve
+- satın alma, uzlaştırma sonucu ve teslimat arasında kalıcı bir eşleme.
+
+Kora bir işlemi imzalamak üzere kabul etti diye ücretli içeriği döndürmeyin.
+Yalnızca facilitator başarılı bir uzlaştırma sonucu döndürdükten sonra teslim edin.
+
+## İlgili kaynaklar
+
+- [Kora deposu ve x402 demosu](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Kora operatör yapılandırması](/developers/docs/tools/kora/operators/configuration)
+- [Kora imzalayıcı arka uçları](/developers/docs/tools/kora/operators/signers)
+- [Kora güvenlik denetimleri](/developers/docs/tools/kora/security-audits)
+- [x402 V2 spesifikasyonu](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [Agentic ödemelere genel bakış](/developers/docs/payments/agentic-payments)

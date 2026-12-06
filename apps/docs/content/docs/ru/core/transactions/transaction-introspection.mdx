@@ -1,0 +1,217 @@
+---
+title: Интроспекция транзакций
+sidebarTitle: "Интроспекция транзакций"
+description:
+  "Декодирование и анализ подтверждённой транзакции Solana с помощью @solana/transaction-introspection: разрешение индексов аккаунтов и адресов из lookup-таблиц, обход внешних и внутренних (CPI) инструкций и их разбор с помощью клиентов программ."
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions/transaction-structure
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/rpc/http/gettransaction
+---
+
+<Info>
+  **Кратко**
+
+  `@solana/transaction-introspection` превращает ответ RPC-метода `getTransaction` в
+  список инструкций с реальными адресами. Пакет разрешает индексы аккаунтов
+  (включая адреса из lookup-таблиц), декодирует внутренние CPI-инструкции и обходит
+  всё дерево инструкций в том порядке, в котором его показывает обозреватель блоков.
+</Info>
+
+<Info>
+  Хотите узнать, как программа анализирует соседние инструкции _в блокчейне_ во время выполнения?
+  Для этого используется sysvar Instructions — см. [Интроспекция
+  инструкций](/developers/docs/core/instructions/instruction-introspection). Эта страница
+  посвящена декодированию транзакции _вне блокчейна_ на основе ответа RPC.
+</Info>
+
+Ответ [`getTransaction`](/developers/docs/rpc/http/gettransaction) не содержит готового
+списка инструкций. Аккаунты хранятся в виде числовых индексов,
+[версионированные транзакции](/developers/docs/core/transactions/versioned-transactions) делят
+эти аккаунты на статические ключи и адреса, загруженные из
+[таблиц поиска адресов (Address Lookup Tables)](/developers/docs/core/transactions/versioned-transactions), а
+внутренние инструкции, возникающие при cross-program invocation (CPI), приходят в виде закодированных блобов
+в метаданных транзакции.
+
+`@solana/transaction-introspection` выполняет это разрешение за вас. Пакет декодирует
+wire-транзакцию, сопоставляет каждый индекс аккаунта с его `Address`, нормализует
+внутренние инструкции и возвращает инструкции в том же порядке (сначала внешние, затем внутренние),
+в котором их показывает обозреватель блоков. Возвращаемые инструкции напрямую подходят для
+хелперов `parseXInstruction` клиентов, сгенерированных Codama
+(например, `@solana-program/*`).
+
+```shell Terminal
+npm install @solana/transaction-introspection @solana/kit @solana/instructions @solana-program/token
+```
+
+## Декодирование ответа
+
+Получите транзакцию в wire-формате кодировки и передайте ответ в
+`decodeTransactionFromRpcResponse`.
+
+```ts title="Decode a transaction"
+import { createSolanaRpc, signature } from "@solana/kit";
+import { decodeTransactionFromRpcResponse } from "@solana/transaction-introspection";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const txid =
+  "4UFK4rGHADtybYjMhpk7y5Dq3V95SjM1tvD2WkBGjZUtPKxgmj6yxiHDy1V969NusK1XXpYP7H6HhdjWAn5hDxMf";
+
+const rpcTx = await rpc
+  .getTransaction(signature(txid), {
+    commitment: "confirmed",
+    encoding: "base64",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+if (!rpcTx) throw new Error(`Transaction ${txid} not found`);
+
+const { compiledMessage, loadedAddresses } =
+  decodeTransactionFromRpcResponse(rpcTx);
+```
+
+В остальных примерах используются `rpcTx`, `compiledMessage` и `loadedAddresses`
+из этого шага.
+
+<Info>
+  **Подготовка к транзакциям v1**
+
+  [Формат v1](/developers/docs/core/transactions/versioned-transactions#v1-format) уже
+  активен, поэтому передавайте `maxSupportedTransactionVersion: 1`, иначе запрос
+  транзакций v1 завершится ошибкой. `decodeTransactionFromRpcResponse` одинаково обрабатывает `legacy`, `0` и
+  `1` (начиная с `@solana/kit` 7.0). Учтите, что сообщение v1 хранит
+  ограничения ресурсов в объекте `transactionConfig`, а не в инструкциях ComputeBudget,
+  поэтому код, который определяет лимиты вычислений или приоритетные комиссии
+  путём сканирования декодированных инструкций, для v1 ничего не найдёт.
+</Info>
+
+<Warning>
+  Запрашивайте транзакцию в кодировке `base64`, `base58` или `json`.
+  `decodeTransactionFromRpcResponse` отклоняет ответы `jsonParsed`: эта
+  кодировка заставляет RPC-узел разбирать инструкции на стороне сервера, поэтому
+  на клиенте декодировать уже нечего.
+</Warning>
+
+## Обход инструкций
+
+`walkInstructions` возвращает все инструкции — внешние и внутренние — в виде массива
+в том порядке, в котором их показывает обозреватель блоков: за каждой внешней инструкцией сразу следуют
+внутренние инструкции, созданные её CPI. Каждая инструкция содержит поле `trace`,
+описывающее её место в иерархии вызовов.
+
+```ts title="Walk every instruction"
+import { walkInstructions } from "@solana/transaction-introspection";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  const location =
+    ix.trace.kind === "outer"
+      ? `outer[${ix.trace.index}]`
+      : `inner[${ix.trace.outerIndex}/${ix.trace.innerIndex}]`;
+  console.log(location, ix.programAddress, ix.accounts?.length ?? 0);
+}
+```
+
+`trace` — это размеченное объединение: `{ kind: "outer", index }` для инструкции
+верхнего уровня или `{ kind: "inner", outerIndex, innerIndex, stackHeight? }` для
+CPI-инструкции, вложенной во внешнюю.
+
+`meta` необязателен: передавайте `rpcTx.meta` напрямую, даже если он может быть `null`. Без
+meta `walkInstructions` возвращает только внешние инструкции.
+
+## Разбор с помощью клиента программы
+
+Каждая инструкция из `walkInstructions` — это `ResolvedInstruction`, поэтому она напрямую работает
+с предикатами из `@solana/instructions` и хелперами
+`identifyXInstruction` / `parseXInstruction`, сгенерированными клиентами
+`@solana-program/*`, без какого-либо преобразования.
+
+Этот пример проверяет все инструкции `SyncNative` программы Token Program в
+транзакции, независимо от того, выполнялись они на верхнем уровне или внутри CPI.
+
+```ts title="Find and parse SyncNative instructions"
+import {
+  isInstructionForProgram,
+  isInstructionWithAccounts,
+  isInstructionWithData
+} from "@solana/instructions";
+import { walkInstructions } from "@solana/transaction-introspection";
+import {
+  identifyTokenInstruction,
+  parseSyncNativeInstruction,
+  TOKEN_PROGRAM_ADDRESS,
+  TokenInstruction
+} from "@solana-program/token";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  if (!isInstructionForProgram(ix, TOKEN_PROGRAM_ADDRESS)) continue;
+  if (!isInstructionWithData(ix) || !isInstructionWithAccounts(ix)) continue;
+  if (identifyTokenInstruction(ix) !== TokenInstruction.SyncNative) continue;
+
+  const parsed = parseSyncNativeInstruction(ix);
+  console.log(ix.trace, parsed);
+}
+```
+
+## Низкоуровневые хелперы
+
+`walkInstructions` покрывает большинство задач, но пакет также предоставляет компоненты,
+на которых он построен:
+
+- `getInstructionsFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  возвращает только внешние инструкции с разрешёнными аккаунтами и декодированными данными.
+- `getInnerInstructionsFromMeta(meta, accountMetas)` декодирует внутренние CPI-инструкции
+  из метаданных транзакции.
+- `getAccountMetasFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  возвращает полный список аккаунтов в порядке транзакции — входные данные, которые предыдущему
+  хелперу нужны для разрешения индексов аккаунтов во внутренних инструкциях.
+
+```ts title="Resolve outer and inner instructions separately"
+import {
+  getAccountMetasFromCompiledTransactionMessage,
+  getInnerInstructionsFromMeta,
+  getInstructionsFromCompiledTransactionMessage
+} from "@solana/transaction-introspection";
+
+const outer = getInstructionsFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+const accountMetas = getAccountMetasFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+if (!rpcTx.meta) throw new Error("Transaction metadata missing");
+const inner = getInnerInstructionsFromMeta(rpcTx.meta, accountMetas);
+```
+
+<Info>
+  **Используете Rust?**
+
+  Аналога этого пакета для Rust нет. Чтобы получить разобранные инструкции в
+  Rust, запросите `UiTransactionEncoding::JsonParsed` у
+  [`getTransaction`](/developers/docs/rpc/http/gettransaction), и RPC-узел сам разрешит
+  аккаунты и внутренние инструкции.
+</Info>
+
+## См. также
+
+- [Структура транзакции](/developers/docs/core/transactions/transaction-structure) — устройство
+  ответа, который декодирует этот пакет
+- [Версионированные транзакции](/developers/docs/core/transactions/versioned-transactions) — как
+  таблицы поиска адресов делят аккаунты на статические и загружаемые группы
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction) — RPC-метод, который
+  возвращает транзакцию

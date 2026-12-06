@@ -1,0 +1,165 @@
+---
+title: "ERC1155 в Solana: коллекции из нескольких токенов"
+sidebarTitle: "ERC1155: коллекции мультитокенов"
+description: "Сопоставьте ID токенов, балансы и пакетные переводы ERC1155 с mint, token account и транзакциями из нескольких инструкций."
+type: guide
+---
+
+ERC1155 позволяет одному контракту управлять множеством типов токенов, как взаимозаменяемых,
+так и невзаимозаменяемых, и переводить сразу несколько из них за один вызов. В Solana каждый тип токена — это mint
+в рамках Token Program, а одна транзакция может переводить любое их количество.
+
+## Что определяет ERC1155 [#what-erc1155-defines]
+
+Контракт ERC1155 хранит балансы по ID токена и владельцу. Один ID может быть
+валютой с большим объёмом выпуска, а другой — уникальным предметом.
+`safeBatchTransferFrom` перемещает сразу несколько ID, что экономит газ по сравнению
+с отдельным вызовом ERC20 или ERC721 на каждый токен.
+
+<Columns cols={2}>
+<Card title="ERC1155: один контракт, много ID токенов">
+
+- Балансы хранятся во вложенном маппинге по ID и владельцу.
+- ID соответствует взаимозаменяемому или уникальному токену в зависимости от его объёма выпуска.
+- Пакетные функции перемещают несколько ID за один вызов.
+
+</Card>
+<Card title="Solana: одна программа, один mint на каждый ID">
+
+- Каждый тип токена — это mint в рамках Token Program.
+- Объём выпуска и количество десятичных знаков mint определяют, является ли он взаимозаменяемым.
+- Одна транзакция содержит инструкцию перевода для каждого mint.
+
+</Card>
+</Columns>
+
+## ID токенов превращаются в mint [#token-ids-as-mints]
+
+Создайте один mint для каждого ID токена ERC1155. Все mint используют одну и ту же Token
+Program, поэтому добавление нового типа токена — это просто транзакция, развёртывание не требуется. Если вы
+ещё не читали [руководство
+по ERC20](/developers/docs/migrate-to-solana/ethereum/standards/erc20), в нём объясняются
+mint и token account.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Shared by every token type"]
+    P -->|owns| P0["Mint: gold<br/>Supply 1,000,000, fungible"]
+    P -->|owns| P1["Mint: potion<br/>Supply 500, 0 decimals"]
+    P -->|owns| P2["Mint: sword<br/>Supply 1, unique"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="67e6100a05df">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm.svg" alt="Three ERC1155 token IDs as three mints." />
+</div>
+
+<p className="sol-caption">Три ID токенов ERC1155 в виде трёх mint.</p>
+
+| Тип токена ERC1155 | mint в Solana |
+| --- | --- |
+| Взаимозаменяемый ID, например валюта | mint с десятичными знаками и большим объёмом выпуска |
+| Полувзаимозаменяемый ID, например предмет, который можно складывать в стопку | mint с 0 десятичных знаков и объёмом выпуска больше 1 |
+| Невзаимозаменяемый ID | mint с 0 десятичных знаков и объёмом выпуска 1 либо актив Metaplex Core |
+
+## Функции ERC1155 в Solana [#function-map]
+
+Замените аргумент ID токена адресом mint.
+
+| ERC1155 | Solana | Как это соответствует |
+| --- | --- | --- |
+| `balanceOf(owner, id)` | Количество токенов в token account | Прочитайте associated token account владельца для этого mint. |
+| `balanceOfBatch()` | Несколько чтений аккаунтов | Получите несколько token account одним RPC-вызовом с помощью `getMultipleAccounts`. |
+| `safeTransferFrom()` | `TransferChecked` | Перевод между token account двух владельцев для данного mint. В Solana нет callback-вызова получателя, поэтому проверяйте адрес получателя самостоятельно. |
+| `safeBatchTransferFrom()` | Несколько инструкций | Добавьте по одной инструкции перевода на каждый mint в одну и ту же транзакцию. |
+| `setApprovalForAll()` | Аналога нет | Делегата нужно назначать для каждого token account. Не существует оператора, который охватывал бы все токены кошелька. |
+| `uri(id)` | Метаданные `uri` | У каждого mint есть собственные метаданные с названием, символом и URI. |
+
+## Пакетные переводы [#batch-transfers]
+
+Пакетный перевод — это список инструкций перевода в одной транзакции. Они выполняются
+по порядку и атомарно: если одна из них завершается ошибкой, ни одна не применяется.
+
+```ts
+const instructions = [
+  // Token ID 1: a stackable item with 0 decimals
+  getTransferCheckedInstruction({
+    source: potionSource,
+    mint: potionMint,
+    destination: potionDestination,
+    authority: sender,
+    amount: 50n,
+    decimals: 0,
+  }),
+  // Token ID 2: a unique item
+  getTransferCheckedInstruction({
+    source: swordSource,
+    mint: swordMint,
+    destination: swordDestination,
+    authority: sender,
+    amount: 1n,
+    decimals: 0,
+  }),
+];
+```
+
+<Note>
+
+**Следите за размером транзакции**
+
+Каждый перевод добавляет в транзакцию аккаунт-источник, аккаунт назначения и mint.
+Транзакция legacy или v0 вмещает 1 232 байта, а транзакция v1 —
+4 096 байт. Очень большой пакет разделите на несколько транзакций. В транзакции v0
+также можно использовать address lookup table — таблицу, которая хранит адреса
+ончейн, чтобы транзакция ссылалась на них по индексу.
+
+</Note>
+
+## Коллекции и метаданные [#collections-and-metadata]
+
+Адрес контракта ERC1155 объединяет его ID токенов. В Solana mint
+независимы, поэтому их связывают с помощью метаданных:
+
+<Columns cols={3}>
+<Card title="Метаданные Metaplex" href="/developers/docs/tokens/metaplex" arrow>
+
+Создайте для каждого mint аккаунт метаданных, ссылающийся на один и тот же NFT коллекции,
+и пусть authority коллекции верифицирует каждый из них.
+
+</Card>
+<Card title="Расширение метаданных" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+Храните название, символ и URI в mint Token Extensions.
+
+</Card>
+<Card title="Группы токенов" href="/developers/docs/tokens/extensions/group-member" arrow>
+
+Сделайте один mint группой, а остальные mint зарегистрируйте как её участников.
+
+</Card>
+</Columns>
+
+## Дальнейшие шаги [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 в Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Изучите mint account, token account и переводы.
+
+</Card>
+<Card title="ERC721 в Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Сравните стандарты NFT, доступные в Solana.
+
+</Card>
+<Card title="Перевод токенов" href="/developers/docs/tokens/basics/transfer-tokens" arrow>
+
+Посмотрите полный код, который подписывает и отправляет перевод.
+
+</Card>
+</Columns>

@@ -1,0 +1,174 @@
+---
+title: "ERC6551 di Solana: Token Bound Accounts"
+sidebarTitle: "ERC6551: Token bound accounts"
+description: "Berikan NFT dompetnya sendiri di Solana dengan PDA yang diturunkan dari alamat mint NFT dan program yang mengotorisasi pemegang saat ini."
+type: guide
+---
+
+ERC6551 memberi setiap NFT sebuah akun smart contract yang dikendalikan oleh pemilik NFT.
+Di Solana, Anda bisa mendapatkan hasil yang sama dengan PDA yang diturunkan dari alamat mint
+NFT dan program yang memungkinkan pemegang saat ini bertindak atas namanya.
+
+## Apa yang didefinisikan ERC6551 [#what-erc6551-defines]
+
+ERC6551 menambahkan kontrak registry yang men-deploy kontrak akun untuk token ERC721
+mana pun. Alamat akun bersifat deterministik, dan kodenya memungkinkan siapa pun yang memiliki
+NFT menjalankan panggilan darinya. Aset yang disimpan akun berpindah bersama NFT saat
+NFT tersebut dijual.
+
+<Steps>
+<Step title="Registry membuat akun">
+
+Alamat dihitung dari implementasi, chain ID, kontrak NFT,
+token ID, dan salt.
+
+</Step>
+<Step title="Akun menyimpan aset">
+
+Akun dapat menerima token dan NFT lainnya.
+
+</Step>
+<Step title="Pemilik mengeksekusi">
+
+Akun memeriksa `ownerOf(tokenId)` dan meneruskan panggilan.
+
+</Step>
+<Step title="NFT dijual">
+
+Pemilik baru mengendalikan akun dan semua isinya.
+
+</Step>
+</Steps>
+
+## Satu PDA untuk setiap NFT [#pda-per-nft]
+
+[PDA](/developers/docs/core/pda) adalah alamat yang diturunkan dari ID program dan
+seed. Gunakan alamat mint NFT sebagai seed, dan setiap NFT mendapatkan satu alamat
+deterministik. Tidak perlu transaksi registry: Anda dapat menurunkan alamat dan langsung
+mengirim SOL ke sana. Token account yang dimiliki PDA tetap harus dibuat
+dan didanai.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">Satu program memberi setiap NFT sebuah dompet.</p>
+
+| ERC6551 | Solana |
+| --- | --- |
+| Kontrak registry | Penurunan PDA, tanpa transaksi |
+| Kontrak implementasi akun | Program dompet Anda, di-deploy sekali |
+| Pemeriksaan `ownerOf(tokenId)` | Pemeriksaan bahwa token account milik penanda tangan menyimpan NFT |
+| `execute()` | Instruksi yang menandatangani atas nama PDA dalam CPI |
+
+## Otorisasi pemegang saat ini [#authorize-the-holder]
+
+Program harus membuktikan bahwa penanda tangan memegang NFT sebelum bertindak atas nama PDA.
+Dengan Anchor, account constraint mengekspresikan pemeriksaan tersebut: mint adalah NFT dengan
+supply 1 dan 0 desimal, token account milik penanda tangan, token account tersebut untuk
+mint ini, dan menyimpan satu unit itu.
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+Setelah pemeriksaan lolos, instruksi memanggil program lain dengan
+`CpiContext::new_with_signer` dan seed PDA. Misalnya, instruksi dapat mentransfer
+token keluar dari token account yang dimiliki PDA. Lihat [CPI
+token](/developers/docs/tokens/advanced/cpi) untuk proses transfernya.
+
+## Perbandingan berdampingan [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- Sebuah registry men-deploy satu kontrak akun per NFT.
+- Akun dapat memanggil kontrak apa pun dengan calldata arbitrer.
+- Berfungsi dengan koleksi ERC721 yang sudah ada tanpa perubahan.
+
+</Card>
+<Card title="Solana">
+
+- Satu program melayani setiap NFT, dan menurunkan PDA tidak memerlukan transaksi.
+- Program menentukan tindakan apa saja yang dapat dilakukan PDA, karena setiap CPI mengharuskan
+  akunnya dicantumkan.
+- Berfungsi dengan NFT apa pun yang memiliki alamat mint, tanpa mengubah NFT tersebut.
+
+</Card>
+</Columns>
+
+## Jebakan yang perlu diperiksa [#pitfalls]
+
+Tinjau hal-hal berikut sebelum Anda men-deploy program dompet.
+
+- Pastikan mint adalah NFT: supply 1, 0 desimal, dan tidak ada mint
+  authority yang dapat menerbitkan lebih banyak. Untuk NFT Metaplex, master edition memegang
+  otoritas tersebut. Jika tidak, lebih dari satu pemegang dapat lolos pemeriksaan untuk dompet
+  yang sama.
+- Periksa jumlah, mint, dan pemilik token account NFT. Token
+  account dengan saldo nol tetap ada setelah NFT dijual.
+- Tetapkan prefiks seed di dalam program agar pemanggil tidak dapat menurunkan PDA untuk
+  tujuan yang berbeda.
+- Batasi program mana saja yang dapat dipanggil PDA, atau validasi setiap ID program target. Instruksi
+  execute yang terbuka memungkinkan PDA dompet menandatangani untuk program apa pun yang diteruskan
+  pemanggil, termasuk program berbahaya yang disediakan oleh front end.
+- Peringatkan pembeli bahwa isi dompet berpindah bersama NFT. Penjual dapat mengosongkan
+  dompet tepat sebelum penjualan, jadi pastikan transaksi pembeli memeriksa
+  isinya.
+- Untuk Metaplex Core atau NFT terkompresi, verifikasi kepemilikan melalui akun
+  atau proof dari standar tersebut, karena NFT itu tidak memiliki token account.
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Address" href="/developers/docs/core/pda" arrow>
+
+Pelajari bagaimana seed dan bump menurunkan sebuah alamat.
+
+</Card>
+<Card title="ERC721 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Bandingkan standar NFT yang tersedia di Solana.
+
+</Card>
+<Card title="ERC4337 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Bangun smart wallet dengan pola PDA yang sama.
+
+</Card>
+</Columns>

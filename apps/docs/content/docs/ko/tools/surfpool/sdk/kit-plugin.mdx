@@ -1,0 +1,369 @@
+---
+title: Kit 플러그인
+description:
+  Solana Kit 클라이언트 뒤에서 내장형 Surfnet을 실행합니다. 플러그인 하나로 사전 충전된 payer, 전체 RPC 스택, 타입이 지정된 치트코드를 사용할 수 있습니다.
+---
+
+`@solana/surfpool/kit`은 테스트 프로세스 내부에서 Solana와 호환되는 로컬 네트워크인 Surfnet을 실행하고,
+이미 해당 Surfnet에 연결된 [Solana Kit](https://www.solanakit.com/) 클라이언트를 반환합니다. `.use(surfpool())` 한 번으로
+일반적으로 사용하는 RPC 플러그인(`solanaLocalRpc()`, `litesvm()`)을 대체하고,
+사전 충전된 payer와 Surfpool의 치트코드가 추가됩니다.
+
+```ts
+import { createClient } from "@solana/kit";
+import { surfpool } from "@solana/surfpool/kit";
+
+const client = await createClient().use(surfpool());
+
+const slot = await client.rpc.getSlot().send();
+await client.cheatcodes.timeTravel({ absoluteSlot: 1_000_000n }).send();
+```
+
+포트를 고를 필요도, payer를 생성하고 충전할 필요도, 별도의 `surfpool start`
+프로세스를 관리할 필요도 없습니다. SDK가 처음이신가요? 먼저
+[개요](/developers/docs/tools/surfpool/sdk/overview)를 확인하세요.
+
+## 어떤 진입점을 사용해야 할까요
+
+| 진입점                       | 사용하는 경우                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `surfpool()`                      | **테스트의 기본값입니다.** Kit 클라이언트가 이미 연결된, 테스트 파일별로 격리된 Surfnet입니다.             |
+| `surfpool({ rpcUrl })`            | 오래 실행되는 `surfpool start` 인스턴스를 여러 프로세스에서 공유하거나, 사용 중인 플랫폼에 네이티브 바이너리가 없는 경우에 사용합니다. |
+| `surfnetCheatcodes()`             | 이미 클라이언트가 있고 치트코드만 추가하려는 경우에 사용합니다.                                                 |
+| `@solana/surfpool`의 `Surfnet` | Kit를 사용하지 않는 경우입니다. [JS 레퍼런스](/developers/docs/tools/surfpool/sdk/js-reference)를 참고하세요.                    |
+
+## 사전 요구 사항
+
+- **Node.js 20.18 이상**: `@solana/kit` 8이 요구하는 최소 버전입니다. `@solana/surfpool`
+  자체는 18 이상에서 실행되지만 Kit 패키지는 그렇지 않습니다. `@solana/surfpool` 1.7.0은
+  `@solana/kit` `^8` 피어 의존성을 선언합니다.
+- **[지원되는 플랫폼](/developers/docs/tools/surfpool/sdk/installation)**(macOS,
+  Linux x86-64): 네이티브 바이너리를 로드하는 내장 모드에 필요합니다. 그 외의 환경에서는
+  연결 모드를 사용하세요.
+- **Kit의 플러그인 조합 방식에 대한 이해**: 클라이언트는 `.use()` 호출을 연결하여 구성하며,
+  각 플러그인은 클라이언트에 속성을 추가합니다.
+
+## 설치
+
+```bash
+npm install --save-dev @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana/surfpool @solana-program/system @solana-program/token
+```
+
+Kit 패키지는 `@solana/surfpool`의 선택적 피어 의존성으로 선언되어 있습니다. `Surfnet` 클래스만 직접 사용한다면
+설치하지 않아도 되지만, `@solana/surfpool/kit`을 가져오려면 `@solana/kit`과
+`@solana/kit-plugin-rpc`가 필요합니다. `@solana-program/system`과 `@solana-program/token`은
+아래 예제에서 사용하는 프로그램 클라이언트입니다. 플랫폼 지원 매트릭스와 문제 해결 방법은
+[설치](/developers/docs/tools/surfpool/sdk/installation)를 참고하세요.
+
+## 내장 모드
+
+`rpcUrl` 없이 `surfpool()`을 호출하면 동적 포트에서 인프로세스 Surfnet을 부팅하고 Kit 클라이언트 전체를 해당 Surfnet에 연결합니다.
+이 플러그인은 비동기이므로 `.use()` 체인에 `await`를 사용하세요.
+
+```ts
+import { createClient } from "@solana/kit";
+import { surfpool } from "@solana/surfpool/kit";
+
+const client = await createClient().use(surfpool());
+```
+
+<Info>
+  **병렬 테스트 파일**
+
+  `surfpool()`을 호출할 때마다 고유한 동적 포트가 바인딩되므로, 각 테스트 파일이
+  격리된 Surfnet을 따로 부팅해도 테스트 스위트는 계속 병렬로 실행됩니다.
+</Info>
+
+### 전체 테스트 예제
+
+Surfnet을 부팅하고, 사전 충전된 payer가 비용을 지불하는 전송을 보낸 다음 결과를 검증합니다.
+여기서는 `node:test`를 사용하며, Vitest와 Jest에서도 각자의 `after` / `afterAll` 훅으로 동일하게 동작합니다.
+
+```ts transfer.test.ts
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { surfpool } from "@solana/surfpool/kit";
+
+const client = await createClient().use(surfpool());
+
+after(() => {
+  client.surfnet.stop();
+});
+
+test("transfers SOL on an embedded Surfnet", async () => {
+  const recipient = await generateKeyPairSigner();
+  const amount = lamports(5_000_000n);
+
+  await client.sendTransaction(
+    getTransferSolInstruction({
+      amount,
+      destination: recipient.address,
+      source: client.payer
+    })
+  );
+
+  const { value: balance } = await client.rpc
+    .getBalance(recipient.address)
+    .send();
+  assert.equal(balance, amount);
+});
+```
+
+### 수명 주기
+
+위 예제처럼 정리 단계에서 `client.surfnet.stop()`을 호출하여 Surfnet의 포트와
+서버를 해제하세요. `stop()`은 멱등적이며 동기식으로, 런타임이 실제로 종료된 후에 반환됩니다.
+중지는 최종적이며, 다른 클라이언트를 생성하면 새 인스턴스가 부팅됩니다.
+
+<Warning>
+  **정리는 자동으로 이루어지지 않습니다**
+
+  테스트 파일에서 흔히 쓰는 방식처럼 모듈 스코프에 보관된 클라이언트는 폐기되지 않으므로,
+  Surfnet을 대신 중지해 주는 주체가 없습니다. 정리 훅이 없으면 종료 시 OS가 소켓을 정리하는 과정에서
+  프로세스가 멈추거나 `connection reset` 경고가 기록될 수 있습니다.
+</Warning>
+
+### 플러그인이 설치하는 항목
+
+| 클라이언트 항목                                        | 출처                                                   | 설명                                                                |
+| ---------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| `client.payer`                                       | `@solana/kit-plugin-signer`                                  | Surfnet의 사전 충전된 payer 계정을 위한 `KeyPairSigner`                  |
+| `client.rpc` / `client.rpcSubscriptions`             | `@solana/kit-plugin-rpc`                                     | Surfnet에 연결된 표준 Solana RPC 및 구독 클라이언트 |
+| `client.airdrop`                                     | `@solana/kit-plugin-rpc`                                     | Surfnet에 대한 `requestAirdrop`                                      |
+| `client.getMinimumBalance`                           | `@solana/kit-plugin-rpc`                                     | 렌트 면제 조회                                                    |
+| `client.transactionPlanner` / `...PlanExecutor`      | `@solana/kit-plugin-rpc`                                     | 트랜잭션 계획 수립 및 실행                                        |
+| `client.sendTransaction` / `client.sendTransactions` | `@solana/kit-plugin-rpc` (`kit-plugin-instruction-plan` 경유) | 인스트럭션의 계획 수립과 전송을 한 번의 호출로 처리                                    |
+| `client.rpcUrl` / `client.wsUrl`                     | `@solana/surfpool/kit`                                       | Surfnet의 HTTP 및 WebSocket URL                                     |
+| `client.surfnet`                                     | `@solana/surfpool/kit`                                       | 네이티브 `Surfnet` 핸들(`fundSol`, `deploy`, `drainEvents` 등)       |
+| `client.cheatcodes`                                  | `@solana/surfpool/kit`                                       | 모든 `surfnet_*` 치트코드를 포괄하는 타입 지정 RPC                          |
+
+이 플러그인은 `identity`를 설치하지 않습니다. 테스트에 `client.payer`와 별개의 권한 계정이 필요하다면
+`.use(identity(...))`로 추가하세요.
+
+## 치트코드
+
+치트코드는 일반적인 트랜잭션 흐름을 우회하는 상태 변경 기능입니다. 블록해시를 소비하거나 수수료를 지불하지 않고
+즉시 실행되므로 테스트 설정에 적합합니다. `client.cheatcodes`는 이 모든 치트코드를 타입이 지정된 RPC로 제공합니다.
+
+메서드 이름에서는 `surfnet_` 접두사가 빠집니다. 예를 들어 `surfnet_pauseClock`은
+`client.cheatcodes.pauseClock()`이며, 응답은 `{ context, value }` 래퍼가 이미 벗겨진 상태로 반환됩니다.
+
+```ts
+import { address, generateKeyPairSigner } from "@solana/kit";
+
+// Deterministic clock.
+const paused = await client.cheatcodes.pauseClock().send();
+await client.cheatcodes
+  .timeTravel({ absoluteSlot: paused.absoluteSlot + 1_000n })
+  .send();
+await client.cheatcodes.resumeClock().send();
+
+// Arbitrary account state. `data` is hex-encoded.
+const account = (await generateKeyPairSigner()).address;
+const owner = (await generateKeyPairSigner()).address;
+await client.cheatcodes
+  .setAccount(account, { data: "aabbcc", lamports: 777_777, owner })
+  .send();
+
+// Token balances, without minting through the token program. The mint must
+// already exist — create it, or clone it from mainnet with cloneProgramAccount.
+const mint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+await client.cheatcodes
+  .setTokenAccount(owner, mint, { amount: 1_000_000n })
+  .send();
+```
+
+`streamAccount`, `cloneProgramAccount`,
+`profileTransaction`, `registerIdl`, `resetNetwork`를 포함한 전체 메서드 목록은
+[치트코드](/developers/docs/tools/surfpool/sdk/cheatcodes)와
+[RPC 레퍼런스](/developers/docs/tools/surfpool/rpc/cheatcodes)에 문서화되어 있습니다.
+
+### 코덱으로 구조화된 계정 작성하기
+
+`setAccount`는 원시 바이트를 16진수로 받으며, Kit의 프로그램 클라이언트가 제공하는 계정 인코더와 잘 어울립니다.
+트랜잭션을 보내 상태를 쌓는 대신, 원하는 계정을 인코딩하여 직접 기록하세요. 아래는 공급량이 이미 설정된
+완전히 초기화된 SPL 민트를 만드는 예제입니다.
+
+```ts
+import {
+  fetchMint,
+  getMintEncoder,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+import {
+  generateKeyPairSigner,
+  getBase16Decoder,
+  none,
+  some
+} from "@solana/kit";
+
+const mint = (await generateKeyPairSigner()).address;
+
+const data = getMintEncoder().encode({
+  decimals: 6,
+  freezeAuthority: none(),
+  isInitialized: true,
+  mintAuthority: some(client.payer.address),
+  supply: 1_000_000_000n
+});
+
+// Rent-exempt minimum for an 82-byte mint on this Surfnet.
+const rent = await client.rpc
+  .getMinimumBalanceForRentExemption(BigInt(data.length))
+  .send();
+
+await client.cheatcodes
+  .setAccount(mint, {
+    // getBase16Decoder() turns the encoded bytes into the hex `data` expects.
+    data: getBase16Decoder().decode(data),
+    lamports: rent,
+    owner: TOKEN_PROGRAM_ADDRESS
+  })
+  .send();
+
+// Reads back as a normal mint through the program client.
+const account = await fetchMint(client.rpc, mint);
+account.data.decimals; // 6
+account.data.supply; // 1_000_000_000n
+```
+
+Codama로 생성된 모든 클라이언트에서 같은 패턴을 사용할 수 있습니다. 계정의 인코더로 인코딩하고,
+16진수로 변환한 다음 `setAccount`에 전달하세요. 위의 `setTokenAccount`와 함께 사용하면
+트랜잭션 없이 민트와 충전된 보유자 계정을 구성할 수 있습니다.
+
+<Info>
+  **치트코드 응답은 bigint를 사용합니다**
+
+  치트코드 트랜스포트는 모든 JSON 정수를 `bigint`로 파싱하므로 `rentEpoch` 같은 `u64`
+  값도 2^53을 넘어서 안전하게 유지됩니다. 요청 페이로드는 `number
+  | bigint`를 허용합니다.
+</Info>
+
+### 플러그인 없이 치트코드 사용하기
+
+전체 플러그인이 필요하지 않은 경우를 위해 두 개의 더 작은 진입점이 있습니다. 둘 다 동기식이며
+트랜스포트만 연결하므로 `await`가 필요하지 않습니다.
+
+```ts
+import { createClient } from "@solana/kit";
+import {
+  createSurfnetCheatcodesRpc,
+  surfnetCheatcodes
+} from "@solana/surfpool/kit";
+
+// Standalone RPC, no Kit client involved.
+const cheatcodes = createSurfnetCheatcodesRpc("http://127.0.0.1:8899");
+await cheatcodes.pauseClock().send();
+
+// Add `client.cheatcodes` to a client you already composed.
+const client = createClient().use(surfnetCheatcodes());
+```
+
+`surfnetCheatcodes()`는 `url`이 주어지면 그 값에서, 그렇지 않으면 기존 `client.rpcUrl`에서
+(따라서 해당 값을 가진 모든 클라이언트와 조합할 수 있습니다), 마지막으로 `DEFAULT_SURFNET_ENDPOINT`
+(`http://127.0.0.1:8899`)에서 엔드포인트를 결정합니다. 둘 다 원격 Surfpool에 인증할 때 사용하는
+`headers` 옵션을 받습니다.
+
+## 구성
+
+Surfnet 시작 옵션은 `surfnet` 키 아래에 지정하며 `Surfnet.startWithConfig()`로 전달됩니다.
+나머지 옵션은 모두 로컬 Solana RPC 플러그인으로 전달됩니다.
+
+```ts
+const client = await createClient().use(
+  surfpool({
+    surfnet: { offline: true }, // Surfnet startup config
+    skipPreflight: true // forwarded to solanaLocalRpc()
+  })
+);
+```
+
+`surfnet`을 완전히 생략하면 플러그인이 기본값으로 `Surfnet.start()`를 호출합니다. 원격 RPC 폴백, 블록 생성 모드,
+slot 타이밍, 기능 게이트, 커스텀 payer 등 전체 시작 옵션은
+[구성](/developers/docs/tools/surfpool/sdk/configuration)을 참고하세요.
+
+## 프로그램 플러그인과 조합하기
+
+`surfpool()`은 `solanaLocalRpc()`와 동일한 계약을 충족하므로, Kit 프로그램 플러그인을 그 위에 쌓을 수 있으며
+해당 인스트럭션은 내장된 Surfnet에서 실행됩니다. 최종 결과만 await하면 됩니다. 비동기 클라이언트에서 `use()`를 호출하면
+또 다른 비동기 클라이언트가 반환되므로 동기 플러그인과 비동기 플러그인을 자유롭게 연결할 수 있습니다.
+
+```ts
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { tokenProgram } from "@solana-program/token";
+import { surfpool } from "@solana/surfpool/kit";
+
+const client = await createClient().use(surfpool()).use(tokenProgram());
+
+const newMint = await generateKeyPairSigner();
+await client.token.instructions
+  .createMint({ decimals: 6, mintAuthority: client.payer.address, newMint })
+  .sendTransaction();
+
+await client.token.instructions
+  .mintToATA({
+    amount: 1_000_000n,
+    decimals: 6,
+    mint: newMint.address,
+    mintAuthority: client.payer,
+    owner: client.payer.address
+  })
+  .sendTransaction();
+```
+
+## 연결 모드
+
+`rpcUrl`을 전달하면 플러그인이 연결 모드로 전환됩니다. Surfpool을 새로 부팅하는 대신,
+[`surfpool start`](/developers/docs/tools/surfpool/toolchain/cli)로 시작한 이미 실행 중인 Surfpool에 연결합니다.
+네이티브 모듈을 로드하지 않으므로 사전 빌드된 바이너리가 없는 플랫폼에서도 이 모드를 사용할 수 있습니다.
+또한 동기식이므로 await가 필요하지 않습니다.
+
+```ts
+import { createKeyPairSignerFromBytes, createClient } from "@solana/kit";
+import { payer } from "@solana/kit-plugin-signer";
+import { surfpool } from "@solana/surfpool/kit";
+import { readFile } from "node:fs/promises";
+
+// Any funded signer works; this loads the local CLI keypair.
+const keypairPath = `${process.env.HOME}/.config/solana/id.json`;
+const myPayer = await createKeyPairSignerFromBytes(
+  new Uint8Array(JSON.parse(await readFile(keypairPath, "utf8")))
+);
+
+const client = createClient()
+  .use(payer(myPayer))
+  .use(surfpool({ rpcUrl: "http://127.0.0.1:8899" }));
+```
+
+내장 모드와의 세 가지 차이점은 다음과 같습니다.
+
+- **클라이언트에 `payer`가 이미 있어야 합니다.** 연결 모드는 실행 중인 인스턴스의 payer 비밀 키에 접근할 수 없으므로
+  payer를 설치하지 않습니다. 제공하는 서명자는 `client.cheatcodes.setAccount(...)` 또는
+  실행 중인 인스턴스 자체의 faucet으로 충전하세요.
+- **`client.surfnet` 핸들이 없습니다.** 인프로세스 헬퍼를 사용할 수 없으므로
+  상태 조작에는 `client.cheatcodes`를 사용하세요.
+- **`surfnet` 시작 구성은 거부됩니다.** 인스턴스가 이미 실행 중이므로
+  타입상 `rpcUrl`과 `surfnet`은 함께 사용할 수 없습니다.
+
+<Warning>
+  **WebSocket 포트**
+
+  Surfpool은 HTTP 포트와 별개로 자체 포트(기본값 `8900`, `--ws-port`)에서 구독을 제공합니다.
+  `rpcUrl`에 포트가 명시되어 있으면 플러그인은 같은 호스트의 `8900` 포트를 구독 URL로 사용합니다.
+  포트가 없는 경우(예: 프록시 뒤에 있는 경우)에는 프로토콜만 `ws`/`wss`로 바뀝니다.
+  두 규칙 모두 맞지 않으면 `rpcSubscriptionsUrl`을 직접 설정하세요.
+</Warning>
+
+## 다음 단계
+
+- [프로그램](/developers/docs/tools/surfpool/sdk/programs) — 테스트 전에 Surfnet에
+  프로그램 배포하기
+- [치트코드](/developers/docs/tools/surfpool/sdk/cheatcodes) — 상태 변경 기능 전체
+- [구성](/developers/docs/tools/surfpool/sdk/configuration) — 메인넷 포킹,
+  블록 생성, 기능 게이트
+- [설치](/developers/docs/tools/surfpool/sdk/installation) — 플랫폼 지원 및
+  문제 해결
+- [JS 레퍼런스](/developers/docs/tools/surfpool/sdk/js-reference) — `client.surfnet`의 기반이 되는
+  `Surfnet` 클래스

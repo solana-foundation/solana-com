@@ -1,0 +1,174 @@
+---
+title: "ERC6551 على سولانا: الحسابات المرتبطة بالرمز المميز"
+sidebarTitle: "ERC6551: الحسابات المرتبطة بالرمز المميز"
+description: "امنح كل NFT محفظته الخاصة على سولانا عبر PDA مشتق من عنوان mint الخاص بالـ NFT وبرنامج يخوّل الحامل الحالي."
+type: guide
+---
+
+يمنح معيار ERC6551 كل NFT حسابًا ذكيًا يتحكم فيه مالك الـ NFT.
+وعلى سولانا، تحصل على النتيجة نفسها عبر PDA مشتق من عنوان mint الخاص بالـ NFT
+وبرنامج يتيح للحامل الحالي التصرف نيابةً عنه.
+
+## ما الذي يحدده ERC6551 [#what-erc6551-defines]
+
+يضيف ERC6551 عقد سجل (registry) ينشر عقد حساب لأي رمز ERC721.
+عنوان الحساب حتمي، ويتيح كوده لمن يملك الـ NFT
+تنفيذ استدعاءات منه. وتنتقل الأصول التي يحتفظ بها الحساب مع الـ NFT
+عند بيعه.
+
+<Steps>
+<Step title="السجل ينشئ حسابًا">
+
+يُحتسب العنوان من التنفيذ (implementation) ومعرّف السلسلة وعقد الـ NFT
+ومعرّف الرمز (token ID) وقيمة salt.
+
+</Step>
+<Step title="الحساب يحتفظ بالأصول">
+
+يمكنه استقبال الرموز المميزة وعناصر NFT أخرى.
+
+</Step>
+<Step title="المالك ينفّذ">
+
+يتحقق الحساب من `ownerOf(tokenId)` ثم يمرّر الاستدعاء.
+
+</Step>
+<Step title="بيع الـ NFT">
+
+يتحكم المالك الجديد بالحساب وبكل ما فيه.
+
+</Step>
+</Steps>
+
+## PDA لكل NFT [#pda-per-nft]
+
+الـ [PDA](/developers/docs/core/pda) هو عنوان مشتق من معرّف برنامج و
+seeds. استخدم عنوان mint الخاص بالـ NFT كـ seed، وسيحصل كل NFT على عنوان
+حتمي واحد. لا حاجة إلى معاملة تسجيل: يمكنك اشتقاق العنوان وإرسال
+SOL إليه فورًا. أما token accounts التي يملكها الـ PDA فما زال يجب إنشاؤها
+وتمويلها.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">برنامج واحد يمنح كل NFT محفظة.</p>
+
+| ERC6551 | سولانا |
+| --- | --- |
+| عقد السجل (Registry) | اشتقاق PDA، دون معاملة |
+| عقد تنفيذ الحساب | برنامج المحفظة الخاص بك، يُنشر مرة واحدة |
+| التحقق عبر `ownerOf(tokenId)` | تحقق من أن token account الخاص بالموقّع يحتوي على الـ NFT |
+| `execute()` | تعليمة توقّع نيابةً عن الـ PDA ضمن CPI |
+
+## تخويل الحامل الحالي [#authorize-the-holder]
+
+يجب أن يثبت البرنامج أن الموقّع يحمل الـ NFT قبل أن يتصرف نيابةً عن الـ PDA.
+مع Anchor، تعبّر قيود الحسابات عن هذه الفحوص: الـ mint هو NFT
+بإمدادٍ قدره 1 وبدون خانات عشرية (0 decimals)، وtoken account يعود إلى الموقّع، وهو خاص
+بهذا الـ mint، ويحتوي على الوحدة الوحيدة.
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+بعد اجتياز الفحوص، تستدعي التعليمة برنامجًا آخر عبر
+`CpiContext::new_with_signer` مع seeds الخاصة بالـ PDA. فمثلًا، يمكنها تحويل
+الرموز من token account يملكه الـ PDA. راجع [استدعاءات CPI الخاصة
+بالرموز](/developers/docs/tokens/advanced/cpi) لمعرفة تفاصيل التحويل نفسه.
+
+## مقارنة جنبًا إلى جنب [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- يقوم سجل بنشر عقد حساب واحد لكل NFT.
+- يمكن للحساب استدعاء أي عقد باستخدام calldata اعتباطية.
+- يعمل مع مجموعات ERC721 الحالية دون أي تغييرات.
+
+</Card>
+<Card title="سولانا">
+
+- برنامج واحد يخدم كل NFT، واشتقاق PDA لا يحتاج إلى معاملة.
+- يحدد البرنامج الإجراءات التي يمكن للـ PDA تنفيذها، لأن كل CPI يتطلب سرد
+  الحسابات الخاصة به.
+- يعمل مع أي NFT له عنوان mint، دون تغيير الـ NFT.
+
+</Card>
+</Columns>
+
+## مزالق يجب التحقق منها [#pitfalls]
+
+راجع هذه النقاط قبل نشر برنامج المحفظة.
+
+- تحقق من أن الـ mint هو NFT: إمداد قدره 1، وبدون خانات عشرية (0 decimals)، ودون mint
+  authority قادرة على إصدار المزيد. في حالة Metaplex NFTs، تحتفظ master edition
+  بهذه الصلاحية. وإلا فقد يجتاز أكثر من حامل الفحص نفسه للمحفظة
+  ذاتها.
+- تحقق من الكمية والـ mint والمالك في token account الخاص بالـ NFT. يبقى token
+  account برصيد صفري موجودًا بعد بيع الـ NFT.
+- ثبّت بادئة seed في البرنامج حتى لا يتمكن المستدعي من اشتقاق PDA لغرض
+  مختلف.
+- قيّد البرامج التي يمكن للـ PDA استدعاؤها، أو تحقق من معرّف كل برنامج مستهدف. فتعليمة
+  execute المفتوحة تتيح لـ PDA المحفظة التوقيع لأي برنامج يمرّره
+  المستدعي، بما في ذلك برنامج خبيث تقدمه واجهة أمامية.
+- حذّر المشترين من أن محتويات المحفظة تنتقل مع الـ NFT. فقد يفرّغ البائع
+  المحفظة قبل البيع مباشرةً، لذا اجعل معاملة المشتري تتحقق
+  من المحتويات.
+- بالنسبة إلى Metaplex Core أو الـ NFT المضغوطة، تحقق من الملكية عبر حساب
+  ذلك المعيار أو إثباته، إذ لا يوجد لها token account.
+
+## الخطوات التالية [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Addresses" href="/developers/docs/core/pda" arrow>
+
+تعرّف على كيفية اشتقاق عنوان باستخدام seeds وbumps.
+
+</Card>
+<Card title="ERC721 على سولانا" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+قارن بين معايير NFT المتاحة على سولانا.
+
+</Card>
+<Card title="ERC4337 على سولانا" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+أنشئ محفظة ذكية باستخدام نمط PDA نفسه.
+
+</Card>
+</Columns>

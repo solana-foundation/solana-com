@@ -1,0 +1,199 @@
+---
+title: البدء السريع
+description:
+  تعلّم كيفية استخدام حزمة litesvm-loader لاختبار نشر البرامج القابلة للترقية
+---
+
+[عرض `litesvm-loader` على crates.io](https://crates.io/crates/litesvm-loader)
+
+## التثبيت
+
+تأكد من توفر جميع الاعتماديات المطلوبة:
+
+```bash
+cargo add --dev litesvm litesvm-loader solana-keypair@3 solana-signer@3
+```
+
+إذا كان اختبارك يستدعي البرنامج المنشور مباشرةً، فأضف أيضًا حزم التعليمات
+والمعاملات الخاصة بـ سولانا التي يستخدمها اختبارك:
+
+```bash
+cargo add --dev solana-instruction@3 solana-message@4 solana-transaction@4
+```
+
+## ما هي litesvm-loader؟
+
+توفّر حزمة `litesvm-loader` دوال مساعدة لنشر البرامج عبر محمّل BPF القابل للترقية
+داخل LiteSVM. استخدمها عندما يحتاج اختبارك إلى program accounts مملوكة للمحمّل،
+أو program data accounts، أو سلوك سلطة الترقية، بدلًا من إدراج البرنامج
+مباشرةً باستخدام `svm.add_program(...)`.
+
+<Steps>
+<Step title="النشر القابل للترقية">
+- ينشئ حساب المخزن المؤقت (buffer) الخاص بالمحمّل
+- يكتب بايتات البرنامج على دفعات
+- ينشر حساب البرنامج النهائي باستخدام محمّل BPF القابل للترقية
+- يستخدم keypair البرنامج المقدَّم كمعرّف للبرنامج
+</Step>
+
+<Step title="إدارة سلطة الترقية">
+- يغيّر سلطة الترقية لبرنامج منشور بالفعل
+- يدعم تعيين سلطة جديدة
+- يدعم تمرير `None` لجعل البرنامج غير قابل للتعديل
+</Step>
+
+<Step title="حالة المحمّل الحقيقية">
+- يحاكي نموذج حسابات المحمّل نفسه الذي يراه برنامجك على السلسلة
+- يتيح للاختبارات فحص program accounts وprogram data accounts
+- يساعد على اكتشاف الأخطاء التي يخفيها الإدراج المباشر للبرنامج
+</Step>
+</Steps>
+
+<Info>
+  في معظم الاختبارات، لا تزال `svm.add_program(program_id, program_bytes)` هي
+  أسرع وأبسط طريقة لتحميل برنامج. استخدم `litesvm-loader` عندما يكون تخطيط
+  حسابات المحمّل أو سلطة الترقية جزءًا مما تحتاج إلى اختباره.
+</Info>
+
+## مثال سريع
+
+إليك مثالًا كاملًا ينشر برنامجًا عبر المحمّل القابل للترقية
+ثم يغيّر سلطته:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_loader::{deploy_upgradeable_program, set_upgrade_authority};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+#[test]
+fn test_upgradeable_deployment() {
+    let mut svm = LiteSVM::new();
+
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    // Use the keypair that should own the program ID.
+    // For Anchor programs, this is usually target/deploy/<program>-keypair.json.
+    let program = Keypair::new();
+    let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+    deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+
+    let program_account = svm.get_account(&program.pubkey()).unwrap();
+    assert!(program_account.executable);
+
+    let new_authority = Keypair::new();
+    set_upgrade_authority(
+        &mut svm,
+        &payer,
+        &program.pubkey(),
+        &payer,
+        Some(&new_authority.pubkey()),
+    )
+    .unwrap();
+}
+```
+
+## اختيار keypair البرنامج
+
+تستخدم `deploy_upgradeable_program` المعامل `program_kp` كعنوان للبرنامج.
+إذا كان برنامجك يعلن عن معرّف ثابت، فحمّل keypair النشر المُنشأ
+بدلًا من إنشاء keypair عشوائي:
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+## استدعاء البرنامج المنشور
+
+بعد النشر، استدعِ البرنامج بالطريقة نفسها التي تستدعي بها أي برنامج
+محمَّل في LiteSVM. أنشئ تعليمة لبرنامجك، ووقّع المعاملة،
+ثم أرسلها عبر نفس نسخة `LiteSVM`:
+
+```rust
+use solana_instruction::Instruction;
+use solana_message::Message;
+use solana_transaction::Transaction;
+
+let instruction = Instruction::new_with_bytes(
+    program.pubkey(),
+    &[],  // instruction data for your program
+    vec![], // account metas for your program
+);
+
+let message = Message::new(&[instruction], Some(&payer.pubkey()));
+let tx = Transaction::new(&[&payer], message, svm.latest_blockhash());
+
+svm.send_transaction(tx).unwrap();
+```
+
+## المكوّنات الأساسية
+
+### deploy_upgradeable_program
+
+| المعامل        | الوصف                                                   |
+| --------------- | ------------------------------------------------------------- |
+| `svm`           | نسخة `LiteSVM` القابلة للتعديل التي تستقبل البرنامج المنشور |
+| `payer_kp`      | دافع الرسوم وسلطة الترقية الأولية                       |
+| `program_kp`    | keypair يصبح مفتاحه العام معرّف البرنامج               |
+| `program_bytes` | بايتات برنامج SBF المُصرَّفة، وتأتي عادةً من `target/deploy/*.so` |
+
+تنشئ `deploy_upgradeable_program` مخزنًا مؤقتًا للمحمّل، وتكتب بايتات البرنامج
+على دفعات من 512 بايت، ثم تنشر البرنامج مع مساحة كافية للترقيات المستقبلية.
+
+### set_upgrade_authority
+
+| المعامل                    | الوصف                                                    |
+| --------------------------- | -------------------------------------------------------------- |
+| `svm`                       | نسخة `LiteSVM` القابلة للتعديل التي تحتوي على البرنامج المنشور     |
+| `from_keypair`              | دافع الرسوم وسلطة التوقيع للمعاملة            |
+| `program_address`           | معرّف البرنامج الذي يجب تغيير سلطته                       |
+| `current_authority_keypair` | keypair سلطة الترقية الحالية                              |
+| `new_authority_address`     | عنوان السلطة الجديدة، أو `None` لجعل البرنامج غير قابل للتعديل |
+
+<Warning>
+  في التنفيذ الحالي للدالة المساعدة، تُوقَّع المعاملة المُنشأة بواسطة
+  `from_keypair`. مرّر السلطة الحالية بصفتها `from_keypair`، أو اجعل
+  دافع الرسوم والسلطة الحالية هما نفسهما عند تغيير سلطة الترقية.
+</Warning>
+
+## سير العمل الشائع
+
+### النشر باستخدام معرّف البرنامج المعلن
+
+```rust
+use solana_keypair::read_keypair_file;
+
+let program = read_keypair_file("target/deploy/my_program-keypair.json").unwrap();
+let program_bytes = include_bytes!("../target/deploy/my_program.so");
+
+deploy_upgradeable_program(&mut svm, &payer, &program, program_bytes).unwrap();
+```
+
+### جعل البرنامج غير قابل للتعديل
+
+```rust
+set_upgrade_authority(
+    &mut svm,
+    &payer,
+    &program.pubkey(),
+    &payer,
+    None,
+)
+.unwrap();
+```
+
+## استكشاف الأخطاء وإصلاحها
+
+### الأخطاء الشائعة
+
+| الخطأ                                                                 | السبب                                                                          | الحل                                                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `ProgramAccountNotFound` أو فشل التعليمات عند استخدام معرّف خاطئ | استخدم النشر `Keypair` عشوائيًا بينما يتوقع البرنامج معرّفًا معلنًا | اقرأ الملف `target/deploy/<program>-keypair.json` ومرّر هذا keypair إلى `deploy_upgradeable_program`     |
+| `InsufficientFunds`                                                   | لا يملك الدافع lamports كافية لحسابات المخزن المؤقت للمحمّل وحسابات البرنامج | أضف المزيد من lamports عبر airdrop قبل النشر                                                               |
+| Panic: ‏`Transaction::sign failed with error NotEnoughSigners` عند تغيير السلطة | `from_keypair` ليس السلطة الحالية؛ إذ توقّع الدالة المساعدة باستخدام `from_keypair` فقط ولا يمكنها إرجاع خطأ | مرّر السلطة الحالية بصفتها `from_keypair`، أو اجعل دافع الرسوم والسلطة الحالية هما نفس keypair |
+| نشر البرنامج أبطأ من المتوقع                            | يكتب النشر عبر المحمّل البايتات من خلال تعليمات المحمّل الحقيقية                | استخدم `svm.add_program(...)` عندما لا تحتاج إلى حالة المحمّل أو سلوك سلطة الترقية            |

@@ -1,0 +1,262 @@
+---
+title: "ERC4626 στο Solana: Tokenized Vaults"
+sidebarTitle: "ERC4626: Tokenized vaults"
+description: "Δημιουργήστε ένα vault τύπου ERC4626 στο Solana με ένα πρόγραμμα, ένα token account που ανήκει σε PDA και ένα mint μεριδίων. Καλύπτει την αντιστοίχιση συναρτήσεων, τον υπολογισμό μεριδίων και τις παγίδες."
+type: guide
+---
+
+Το ERC4626 τυποποιεί τα vaults: καταθέτετε ένα περιουσιακό στοιχείο, λαμβάνετε μερίδια και εξαργυρώνετε τα μερίδια
+για αντίστοιχο ποσό του περιουσιακού στοιχείου. Το Solana δεν διαθέτει πρότυπο για vaults. Χτίζετε
+το ίδιο μοντέλο από ένα πρόγραμμα, ένα token account που ελέγχει το πρόγραμμα και ένα
+mint μεριδίων. Αυτός ο οδηγός παρουσιάζει τα επιμέρους στοιχεία και τους υπολογισμούς.
+
+## Τι ορίζει το ERC4626 [#what-erc4626-defines]
+
+Ένα vault ERC4626 είναι ένα συμβόλαιο ERC20 που κατέχει ένα υποκείμενο token.
+Οι καταθέτες λαμβάνουν tokens μεριδίων και ο λόγος των συνολικών περιουσιακών στοιχείων προς τα συνολικά μερίδια
+καθορίζει την τιμή ενός μεριδίου. Το πρότυπο καθορίζει τη διεπαφή, ώστε οι aggregators και
+οι διεπαφές χρήστη (front ends) να ενσωματώνουν οποιοδήποτε vault με τον ίδιο τρόπο, ανεξάρτητα από τη στρατηγική που εκτελείται από πίσω.
+
+Ο κύκλος ζωής έχει τέσσερα σημεία εισόδου: οι `deposit` και `mint` μεταφέρουν περιουσιακά στοιχεία μέσα, ενώ οι
+`withdraw` και `redeem` τα μεταφέρουν έξω. Οι συναρτήσεις προβολής, όπως οι `convertToShares`
+και `previewDeposit`, επιτρέπουν στους clients να υπολογίζουν τα ποσά πριν στείλουν μια συναλλαγή.
+
+## Οι λογαριασμοί πίσω από ένα vault στο Solana [#vault-accounts]
+
+Ένα συμβόλαιο ERC4626 είναι ταυτόχρονα το vault, ο θεματοφύλακας και το token μεριδίων. Στο
+Solana, πρόκειται για ξεχωριστούς λογαριασμούς που ελέγχει ένα πρόγραμμα μέσω ενός
+[PDA](/developers/docs/core/pda):
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Ένα πρόγραμμα vault μπορεί να εξυπηρετεί πολλά vaults. Κάθε vault είναι ένα σύνολο λογαριασμών.</p>
+
+| Στοιχείο | Λογαριασμός | Σκοπός |
+| --- | --- | --- |
+| Υποκείμενο περιουσιακό στοιχείο | Ένα υπάρχον mint | Το token που δέχεται το vault, όπως το USDC |
+| Μερίδια | Ένα νέο mint με το PDA ως mint authority | Καταγράφει την αναλογική ιδιοκτησία του vault |
+| Φύλαξη | Ένα token account που ανήκει στο PDA | Κατέχει τα περιουσιακά στοιχεία που έχουν κατατεθεί |
+| Κατάσταση του vault | Ένας μικρός λογαριασμός δεδομένων | Αποθηκεύει το mint μεριδίων, τα συνολικά περιουσιακά στοιχεία, το PDA bump και τις ρυθμίσεις |
+| Αρχή (authority) | Ένα PDA που προκύπτει από τη διεύθυνση της κατάστασης του vault | Υπογράφει τις μεταφορές εκτός vault και τη δημιουργία (mint) μεριδίων |
+
+## Συναρτήσεις ERC4626 στο Solana [#function-map]
+
+Οι συναρτήσεις που αλλάζουν την κατάσταση γίνονται εντολές (instructions) του προγράμματός σας. Οι συναρτήσεις προβολής
+γίνονται αναγνώσεις λογαριασμών στον client.
+
+| ERC4626 | Solana | Πώς αντιστοιχίζεται |
+| --- | --- | --- |
+| `asset()` | Η διεύθυνση του υποκείμενου mint | Διαβάστε την από το token account του vault ή από την κατάσταση του vault. |
+| `totalAssets()` | Πεδίο της κατάστασης του vault | Διαβάστε το σύνολο που καταγράφει το πρόγραμμα στην κατάσταση του vault. Το πραγματικό υπόλοιπο tokens μπορεί να αλλάξει από οποιονδήποτε στείλει tokens στο vault. |
+| `totalSupply()` | Προσφορά του mint μεριδίων | Διαβάστε το `supply` από το mint μεριδίων. |
+| `deposit()`, `mint()` | Μια εντολή κατάθεσης | Μεταφέρετε περιουσιακά στοιχεία στο vault και δημιουργήστε (mint) μερίδια για τον καταθέτη. Μια παραλλαγή `mint` με ακριβή μερίδια στρογγυλοποιεί προς τα πάνω τα περιουσιακά στοιχεία. |
+| `withdraw()`, `redeem()` | Μια εντολή εξαργύρωσης | Καίτε (burn) τα μερίδια του κατόχου και μεταφέρετε τα περιουσιακά στοιχεία προς τα έξω, με υπογραφή από το PDA. Μια παραλλαγή `withdraw` με ακριβή περιουσιακά στοιχεία στρογγυλοποιεί προς τα πάνω τα μερίδια. |
+| `convertTo*`, `preview*` | Υπολογισμοί ή προσομοίωση στην πλευρά του client | Υπολογίστε από τα δύο υπόλοιπα ή προσομοιώστε τη συναλλαγή για να δείτε τις ακριβείς αλλαγές υπολοίπων πριν την υπογραφή. |
+| Μεταφορές tokens μεριδίων | Μεταφορές μέσω του Token Program | Τα μερίδια είναι ένα κανονικό token. Τα πορτοφόλια και άλλα προγράμματα τα χειρίζονται όπως οποιοδήποτε mint. |
+| Εξαργύρωση για λογαριασμό άλλου κατόχου | Ένας delegate στον λογαριασμό μεριδίων | Ο κάτοχος των μεριδίων εγκρίνει έναν delegate, ο οποίος στη συνέχεια υπογράφει την εξαργύρωση. |
+
+## Κατάθεση και εξαργύρωση [#deposit-and-redeem]
+
+Μια κατάθεση είναι μία εντολή που πραγματοποιεί δύο Cross Program Invocation (CPI) προς
+το Token Program. Ο πρώτος καταθέτης λαμβάνει μερίδια ένα προς ένα. Οι επόμενοι
+καταθέτες λαμβάνουν `assets × share supply ÷ total assets`. Το παράδειγμα υπολογίζει
+βάσει του συνόλου που παρακολουθεί το vault στην κατάστασή του, οπότε tokens που στέλνονται απευθείας
+στο vault δεν μπορούν να αλλάξουν την τιμή του μεριδίου.
+
+<Steps>
+<Step title="Ο χρήστης καλεί την deposit">
+
+Η συναλλαγή αναφέρει τα token accounts του χρήστη, το token account του vault, το
+mint μεριδίων και την κατάσταση του vault.
+
+</Step>
+<Step title="Υπολογισμός μεριδίων">
+
+Το πρόγραμμα διαβάζει την προσφορά μεριδίων και τα καταγεγραμμένα συνολικά περιουσιακά στοιχεία και στη συνέχεια υπολογίζει
+τα μερίδια που θα δημιουργηθούν (mint).
+
+</Step>
+<Step title="Μεταφορά περιουσιακών στοιχείων προς τα μέσα">
+
+Ένα CPI μεταφέρει τα περιουσιακά στοιχεία από τον χρήστη στο vault. Η υπογραφή του χρήστη
+το εξουσιοδοτεί.
+
+</Step>
+<Step title="Δημιουργία μεριδίων (mint)">
+
+Ένα CPI δημιουργεί (mint) μερίδια για τον χρήστη. Το PDA υπογράφει ως mint authority και το πρόγραμμα
+προσθέτει την κατάθεση στο καταγεγραμμένο σύνολο.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Η εξαργύρωση εκτελείται προς την αντίθετη κατεύθυνση. Ο κάτοχος λαμβάνει `shares × total
+assets ÷ share supply`.
+
+<Steps>
+<Step title="Ο χρήστης καλεί την redeem">
+
+Η συναλλαγή αναφέρει τους ίδιους λογαριασμούς με μια κατάθεση.
+
+</Step>
+<Step title="Υπολογισμός περιουσιακών στοιχείων">
+
+Το πρόγραμμα υπολογίζει τα περιουσιακά στοιχεία που οφείλονται για τα μερίδια.
+
+</Step>
+<Step title="Καύση μεριδίων (burn)">
+
+Ένα CPI καίει (burn) τα μερίδια από τον λογαριασμό μεριδίων του χρήστη.
+
+</Step>
+<Step title="Μεταφορά περιουσιακών στοιχείων προς τα έξω">
+
+Ένα CPI μεταφέρει τα περιουσιακά στοιχεία στον χρήστη. Το PDA υπογράφει για το token account του vault.
+
+</Step>
+</Steps>
+
+## Διαφορές σχεδιασμού [#design-differences]
+
+<Columns cols={2}>
+<Card title="Vault ERC4626">
+
+- Ένα συμβόλαιο είναι το vault και το token μεριδίων.
+- Πολλά vaults προσθέτουν προστασία `nonReentrant` στις deposit και redeem.
+- Οι συναρτήσεις προβολής του συμβολαίου επιστρέφουν προεπισκοπήσεις.
+- Κάθε vault είναι μια νέα ανάπτυξη συμβολαίου.
+
+</Card>
+<Card title="Vault Solana">
+
+- Το token μεριδίων είναι ένα ξεχωριστό mint που ελέγχει το PDA του vault.
+- Το runtime μπλοκάρει την επανείσοδο (reentrancy) από το Token Program πίσω στο πρόγραμμά σας.
+- Κάθε λογαριασμός δηλώνεται εκ των προτέρων, ώστε τα πορτοφόλια να προσομοιώνουν τη συναλλαγή και να εμφανίζουν
+  τις αλλαγές υπολοίπων.
+- Ένα πρόγραμμα μπορεί να δημιουργήσει οποιονδήποτε αριθμό vaults ως νέους λογαριασμούς.
+
+</Card>
+</Columns>
+
+## Παγίδες που πρέπει να ελέγξετε [#pitfalls]
+
+Τα σφάλματα στα vaults είναι συνήθως σφάλματα μαθηματικών ή επικύρωσης λογαριασμών. Ελέγξτε κάθε σημείο πριν
+κάνετε ανάπτυξη.
+
+- Υπολογίστε τα μερίδια πριν μεταφέρετε tokens. Τα δεδομένα λογαριασμού που φορτώσατε νωρίτερα
+  δεν ενημερώνονται μετά από ένα CPI, εκτός αν τα φορτώσετε ξανά.
+- Στρογγυλοποιήστε προς όφελος του vault: στρογγυλοποιήστε τα μερίδια προς τα κάτω στην κατάθεση και τα περιουσιακά στοιχεία προς τα κάτω στην
+  εξαργύρωση. Οι παραλλαγές ακριβούς εξόδου στρογγυλοποιούν αντίστροφα, με τα μερίδια προς τα πάνω στην withdraw
+  και τα περιουσιακά στοιχεία προς τα πάνω στην mint.
+- Παρακολουθήστε τα συνολικά περιουσιακά στοιχεία στην κατάσταση του vault, όπως κάνει το παράδειγμα. Ένα vault που διαβάζει
+  το πραγματικό υπόλοιπο tokens επιτρέπει σε έναν επιτιθέμενο να δωρίσει tokens σε ένα κενό vault και
+  να διογκώσει την τιμή του μεριδίου.
+- Κάντε τους υπολογισμούς σε `u128` με ελεγχόμενες πράξεις, επιστρέψτε σφάλμα σε υπερχείλιση ή
+  διαίρεση με το μηδέν και απορρίψτε καταθέσεις που θα δημιουργούσαν μηδενικά μερίδια.
+- Επικυρώστε ότι το token account του vault, το mint μεριδίων και τα seeds του PDA ταιριάζουν με
+  την κατάσταση του vault. Οι καλούντες επιλέγουν τους λογαριασμούς που περνούν.
+- Παράγετε το PDA authority του vault από τη διεύθυνση της κατάστασης του vault. Ένα ενιαίο PDA
+  που μοιράζονται όλα τα vaults θα είχε εξουσία πάνω σε όλα.
+- Αν το υποκείμενο mint χρησιμοποιεί Token Extensions με προμήθειες μεταφοράς, το vault
+  λαμβάνει λιγότερα από το ποσό που στάλθηκε. Φορτώστε ξανά το token account του vault μετά τη
+  μεταφορά και πιστώστε τη διαφορά.
+
+## Επόμενα βήματα [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 στο Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Ανασκοπήστε τα mints, τα token accounts και τους delegates.
+
+</Card>
+<Card title="Token CPIs" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Μεταφορά, mint και burn από το δικό σας πρόγραμμα.
+
+</Card>
+<Card title="Λίστα ελέγχου ασφάλειας" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Ελέγξτε την επικύρωση λογαριασμών και CPI πριν κάνετε ανάπτυξη.
+
+</Card>
+</Columns>

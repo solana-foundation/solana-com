@@ -1,0 +1,134 @@
+---
+title: Rewards-ohjelma
+description:
+  Jaa SPL Token- ja Token-2022-tokeneita vesting-aikataulujen mukaisesti käyttäen vastaanottajakohtaisia tilejä tai merkle-juurta, valinnaisella peruutuksella ja takaisinperinnällä.
+"og:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+"twitter:title": Solana Rewards Program for Token Vesting and Merkle Distributions
+---
+
+Rewards-ohjelma jakaa tokeneita ohjelman omistamasta holvista (vault)
+vastaanottajajoukolle, kullekin oman vesting-aikataulunsa mukaisesti. Valtuutettu rahoittaa
+holvin ja määrittää, kuka saa mitä. Vastaanottajat lunastavat vestatut tokenit ajan myötä,
+ja valtuutettu voi peruuttaa vastaanottajia tai periä jäljelle jääneet tokenit takaisin, kun jako
+sen sallii. Ohjelma on rakennettu Pinocchiolla, sitä ylläpitää Solana
+Foundation, ja se toimii sekä SPL Token- että Token-2022-mintien kanssa, lukuun ottamatta
+Token-2022-minttejä, joissa on transfer hook -laajennus.
+
+Ohjelman tunniste (Program ID; mainnet ja devnet):
+
+```text
+REWArDioXgQJ2fZKkfu9LCLjQfRwYWVVfsvcsR5hoXi
+```
+
+<Info>
+  OtterSec on auditoinut ohjelman. Auditoidun commitin löydät tiedostosta
+  [AUDIT_STATUS.md](https://github.com/solana-foundation/rewards/blob/main/audits/AUDIT_STATUS.md).
+</Info>
+
+## Valitse jakotyyppi
+
+Ohjelma tukee kahta jakotyyppiä. Molemmat käyttävät samoja vesting-aikatauluja
+ja peruutustiloja.
+
+|                  | Direct                                       | Merkle                                                                   |
+| ---------------- | -------------------------------------------- | ------------------------------------------------------------------------ |
+| **Toimintatapa** | Luo onchain-tilin jokaiselle vastaanottajalle     | Tallentaa yhden merkle-juuren onchainiin; vastaanottajat lunastavat todisteen (proof) avulla  |
+| **Alkukustannus** | Maksaja kattaa rent-maksun jokaisesta vastaanottajatilistä | Vastaanottajakohtaisia tilejä ei luoda ennen kuin joku lunastaa                           |
+| **Skaalautuvuus**        | Käytännöllinen noin muutamaan tuhanteen vastaanottajaan asti  | Skaalautuu miljooniin vastaanottajiin; tallennustila kasvaa vain vastaanottajien lunastaessa |
+| **Muokattavuus**   | Vastaanottajia voi lisätä luomisen jälkeen       | Vastaanottajajoukko lukitaan luomisen yhteydessä                                       |
+| **Käyttötarkoitus**   | Pienet jaot, jotka muuttuvat ajan myötä    | Suuret, kiinteät jaot, kuten airdropit                              |
+
+## Vesting-aikataulut
+
+Jokaiseen allokaatioon liittyy yksi neljästä aikataulusta. Aikaleimat ovat Unix-sekunteja.
+
+| Aikataulu      | Toiminta                                                                                                               |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `Immediate`   | Kaikki tokenit ovat lunastettavissa heti                                                                                    |
+| `Linear`      | Tokenit vapautuvat suhteellisesti ajankohtien `startTs` ja `endTs` välillä                                                             |
+| `Cliff`       | Mitään ei vapaudu ennen ajankohtaa `cliffTs`, minkä jälkeen kaikki vapautuu kerralla                                                       |
+| `CliffLinear` | Lineaarinen vesting ajankohdasta `startTs` ajankohtaan `endTs`, eikä mitään ole lunastettavissa ennen ajankohtaa `cliffTs`; aiemmin kertynyt osuus vapautuu cliffin kohdalla |
+
+## Tilit
+
+| Tili              | PDA seeds                                        | Sisältää                                       |
+| -------------------- | ------------------------------------------------ | -------------------------------------------- |
+| `DirectDistribution` | `["direct_distribution", mint, authority, seed]` | Valtuutetun, mintin ja allokaatioiden kokonaismäärät       |
+| `DirectRecipient`    | `["direct_recipient", distribution, recipient]`  | Yhden vastaanottajan allokaatio ja vesting       |
+| `MerkleDistribution` | `["merkle_distribution", mint, authority, seed]` | Valtuutettu, mint, kokonaismäärät ja merkle-juuri |
+| `MerkleClaim`        | `["merkle_claim", distribution, claimant]`       | Yhden lunastajan tähän mennessä lunastama määrä        |
+| `Revocation`         | `["revocation", distribution, user]`             | Merkki, joka estää peruutetun merkle-lunastajan lunastukset |
+
+`seed` on luonnin yhteydessä annetun ylimääräisen allekirjoittajan osoite, jonka ansiosta yksi
+valtuutettu voi ylläpitää useita jakoja samalle mintille. Jokaisen jaon
+vault on kyseisen mintin jaon PDA:n associated token account.
+
+## Instruktiot
+
+### Direct-jako
+
+1. Valtuutettu kutsuu instruktiota `CreateDirectDistribution` luodakseen jaon PDA:n
+   ja sen holvin (vault).
+2. Valtuutettu kutsuu instruktiota `AddDirectRecipient` kerran jokaista vastaanottajaa kohden määrän
+   ja vesting-aikataulun kera. Jokainen kutsu siirtää kyseisen määrän valtuutetun
+   token accountista holviin.
+3. Vastaanottajat kutsuvat instruktiota `ClaimDirect` nostaakseen vestatut tokenit. Anna `amount: 0`
+   lunastaaksesi kaiken, mikä on tällä hetkellä vestattu.
+4. Kun vastaanottaja on lunastanut kaiken tai jako on suljettu,
+   `CloseDirectRecipient` sulkee vastaanottajan tilin ja palauttaa rent-maksun
+   sen maksaneelle tilille.
+5. Valtuutettu kutsuu instruktiota `CloseDirectDistribution` perääkseen holvin jäljellä olevan
+   saldon ja rent-maksun. Jos `clawbackTs` on asetettu, sulkeminen on sallittua vasta kyseisen
+   ajankohdan jälkeen.
+
+### Merkle-jako
+
+1. Valtuutettu rakentaa merkle-puun offchain. Jokainen lehti sitoutuu lunastajaan,
+   tämän kokonaismäärään ja vesting-aikatauluun.
+2. Valtuutettu kutsuu instruktiota `CreateMerkleDistribution` antaen juuren, lunastettavan
+   kokonaismäärän ja ajankohdan `clawbackTs`, ja rahoittaa holvin samassa
+   instruktiossa.
+3. Lunastajat kutsuvat instruktiota `ClaimMerkle` lehtidatansa ja todisteensa (proof) kanssa. Ensimmäinen lunastus
+   luo lunastajan `MerkleClaim`-tilin. Anna `amount: 0` lunastaaksesi
+   kaiken, mikä on tällä hetkellä vestattu.
+4. Ajankohdan `clawbackTs` jälkeen valtuutettu kutsuu instruktiota `CloseMerkleDistribution` periäkseen
+   holvin jäljellä olevan saldon ja rent-maksun.
+5. Kun jako on suljettu, lunastajat kutsuvat instruktiota `CloseMerkleClaim` saadakseen
+   lunastustilinsä rent-maksun takaisin.
+
+Ohjelma hashaa lehdet Keccak-256:lla muodossa
+`keccak256(0x00 || keccak256(claimant || totalAmount || schedule))`, jossa
+`totalAmount` on little-endian-muotoinen `u64` ja `schedule` käyttää samaa koodausta kuin
+instruktion `VestingSchedule`-argumentti. Todistesolmut hashataan järjestettyinä
+pareina, pienempi hash ensin.
+
+### Peruutus
+
+Peruutus on valinnainen. Luonnin yhteydessä asetettu `revocable`-bittimaski määrittää, mitä
+tiloja valtuutettu saa käyttää: bitti 0 ottaa käyttöön tilan `NonVested`, bitti 1 tilan `Full`,
+ja `0` poistaa peruutuksen käytöstä.
+
+| Tila        | Instruktio                                    | Tulos                                                                           |
+| ----------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
+| `NonVested` | `RevokeDirectRecipient` tai `RevokeMerkleClaim` | Vestatut, lunastamattomat tokenit menevät käyttäjälle; vestaamattomat tokenit palautuvat valtuutetulle |
+| `Full`      | `RevokeDirectRecipient` tai `RevokeMerkleClaim` | Kaikki lunastamattomat tokenit, sekä vestatut että vestaamattomat, palautuvat valtuutetulle               |
+
+Merkle-lunastajan peruuttaminen luo `Revocation`-merkin, joka estää tulevat
+lunastukset, vaikka lunastaja ei olisi koskaan lunastanut mitään. Direct-vastaanottajan peruuttaminen sulkee
+hänen `DirectRecipient`-tilinsä ja palauttaa sen rent-maksun.
+
+## Clientit
+
+Repository sisältää [`@solana/kit`](/developers/docs/clients/official/javascript)- ja
+Rust-clientit, jotka on generoitu ohjelman IDL:stä Codamalla hakemistossa
+[`clients/`](https://github.com/solana-foundation/rewards/tree/main/clients).
+Clientia ei ole vielä julkaistu npm:ään. Rakenna se lähdekoodista komennolla
+`just generate-clients`.
+
+## Resurssit
+
+- [Lähdekoodi](https://github.com/solana-foundation/rewards)
+- [OtterSecin auditointiraportti](https://github.com/solana-foundation/rewards/blob/main/audits/2026-ottersec-solana-foundation-rewards-audit.pdf)
+- [Ilmoita ongelmasta](https://github.com/solana-foundation/rewards/issues/new)
+- [Solana StackExchange](https://solana.stackexchange.com/), tunniste
+  `rewards-program`

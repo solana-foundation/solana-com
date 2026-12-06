@@ -1,0 +1,212 @@
+---
+title: Runtime-events
+description:
+  Observeer transacties, slot-ticks, account-streaming en runtimefouten vanuit een test. Rust biedt een channel; JS biedt een drain-methode.
+---
+
+De Surfnet-runtime zendt een stroom van gestructureerde events uit voor
+transactieverwerking, slot-ticks, account-streaming, time travel en fouten. De SDK
+stelt deze stroom beschikbaar, zodat tests kunnen asserten op runtime-gedrag zonder
+logs te parsen.
+
+## Rust: channel-receiver
+
+`Surfnet::events()` geeft een referentie terug naar de
+`crossbeam_channel::Receiver<SimnetEvent>` waarnaar de runtime publiceert. Leeg
+hem met `try_iter()` (niet-blokkerend) of lees losse events met `recv()` /
+`recv_timeout()`.
+
+```rust
+use surfpool_sdk::{SimnetEvent, Surfnet};
+
+let surfnet = Surfnet::start().await?;
+
+// Drain whatever has accumulated so far.
+for event in surfnet.events().try_iter() {
+    match event {
+        SimnetEvent::TransactionProcessed(_ts, metadata, error) => {
+            println!("tx {} -> {:?}", metadata.signature, metadata.logs);
+            if let Some(err) = error {
+                eprintln!("  failed: {err:?}");
+            }
+        }
+        SimnetEvent::ErrorLog(_ts, message) => {
+            eprintln!("runtime error: {message}");
+        }
+        other => {
+            println!("event: {other:?}");
+        }
+    }
+}
+```
+
+<Warning>
+  **Receiver wordt gedeeld**
+
+  Als je een achtergrondtaak start om events te verwerken, roep dan niet ook `try_iter`
+  aan vanuit de hoofdthread. Events worden dan onvoorspelbaar verdeeld tussen de twee
+  consumers.
+</Warning>
+
+## JS: drain-methode
+
+De JS-bindings bufferen events intern en stellen ze beschikbaar via `drainEvents`.
+Elke aanroep geeft terug wat er sinds de vorige aanroep is verzameld en leegt
+vervolgens de buffer.
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  // ... do test setup that triggers events ...
+
+  const events = surfnet.drainEvents();
+  for (const event of events) {
+    switch (event.kind) {
+      case "transactionProcessed":
+        console.log("tx", event.transactionSignature, event.logs);
+        break;
+      case "errorLog":
+        console.error("runtime error:", event.message);
+        break;
+      default:
+        console.log(event.kind, event.message ?? "");
+    }
+  }
+} finally {
+  surfnet.stop();
+}
+```
+
+<Warning>
+  **Onbegrensde buffer**
+
+  Als je `drainEvents` nooit aanroept, blijft de buffer groeien zolang de
+  instantie bestaat. Dat is prima voor korte tests, maar roep de methode periodiek aan bij
+  langlopende fixtures, zodat het geheugengebruik niet explosief toeneemt.
+</Warning>
+
+## SimnetEventValue-structuur (JS)
+
+Het JS-eventtype is een plat object met een `kind`-discriminator en optionele
+velden. Niet elk veld is ingesteld bij elke variant — destructureer op basis van `kind`.
+
+```ts
+interface SimnetEventValue {
+  kind: string; // discriminator, e.g. "transactionProcessed"
+  message?: string; // human-readable message
+  timestamp?: string; // ISO timestamp
+
+  // startup
+  initialTransactionCount?: number;
+  clock?: ClockValue;
+
+  // slot / clock
+  epochInfo?: EpochInfoValue;
+  clockCommand?: string;
+  slotIntervalMs?: number;
+
+  // accounts
+  accountPubkey?: string;
+
+  // transactions
+  transactionSignature?: string;
+  logs?: string[];
+  computeUnitsConsumed?: number;
+  fee?: number;
+
+  // errors
+  errorMessage?: string;
+
+  // misc
+  tag?: string;
+  profileKey?: string;
+  profileSlot?: number;
+  runbookId?: string;
+  runbookErrors?: string[];
+}
+```
+
+## Eventsoorten
+
+Kind-strings aan de JS-kant zijn camelCase; de bijbehorende Rust-variant gebruikt
+PascalCase. Match op exact deze strings — ze zijn hoofdlettergevoelig en stabiel
+tussen versies.
+
+| JS `kind`                                       | Rust-variant                                                 | Wordt uitgezonden wanneer                                                                                                                                   |
+| ----------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ready`                                         | `SimnetEvent::Ready`                                         | De runtime is klaar met opstarten; bevat `initialTransactionCount`.                                                                               |
+| `connected`                                     | `SimnetEvent::Connected`                                     | Verbonden met de upstream remote RPC; bevat `message` (de URL).                                                                             |
+| `aborted`                                       | `SimnetEvent::Aborted`                                       | Het opstarten is afgebroken; bevat `message` (de reden).                                                                                           |
+| `shutdown`                                      | `SimnetEvent::Shutdown`                                      | Een gecontroleerde shutdown begint.                                                                                                                    |
+| `systemClockUpdated`                            | `SimnetEvent::SystemClockUpdated`                            | De systeemklok is vooruitgegaan; bevat `clock`.                                                                                                    |
+| `clockUpdate`                                   | `SimnetEvent::ClockUpdate`                                   | Een klokcommando is uitgevoerd (pauzeren/hervatten/interval bijwerken); bevat `clockCommand` en optioneel `slotIntervalMs`.                                    |
+| `epochInfoUpdate`                               | `SimnetEvent::EpochInfoUpdate`                               | Er is een nieuwe snapshot van epoch-info beschikbaar; bevat `epochInfo`.                                                                                   |
+| `blockHashExpired`                              | `SimnetEvent::BlockHashExpired`                              | Een blockhash die in gebruik was, is verlopen.                                                                                                       |
+| `transactionReceived`                           | `SimnetEvent::TransactionReceived`                           | Een transactie is in de wachtrij geplaatst; bevat `timestamp`, `transactionSignature`.                                                                         |
+| `transactionProcessed`                          | `SimnetEvent::TransactionProcessed`                          | Een transactie is uitgevoerd; bevat `timestamp`, `transactionSignature`, `logs`, `computeUnitsConsumed`, `fee` en bij een fout `errorMessage`. |
+| `accountUpdate`                                 | `SimnetEvent::AccountUpdate`                                 | Een account is gewijzigd — dekt gestreamde accounts en door cheatcodes aangestuurde mutaties; bevat `timestamp` en `accountPubkey`.                         |
+| `infoLog` / `warnLog` / `errorLog` / `debugLog` | `SimnetEvent::InfoLog` / `WarnLog` / `ErrorLog` / `DebugLog` | De runtime heeft een logregel uitgezonden; bevat `timestamp` en `message`.                                                                             |
+| `pluginLoaded`                                  | `SimnetEvent::PluginLoaded`                                  | Een Geyser-plugin is geladen; bevat `message` (de pluginnaam).                                                                                   |
+| `taggedProfile`                                 | `SimnetEvent::TaggedProfile`                                 | Een profilerresultaat is getagd; bevat `tag`, `profileKey`, `profileSlot`, `logs`, `computeUnitsConsumed`.                                      |
+| `runbookStarted` / `runbookCompleted`           | `SimnetEvent::RunbookStarted` / `RunbookCompleted`           | Een runbook is gestart of voltooid; bevat `runbookId` en (bij voltooiing) optioneel `runbookErrors`.                                               |
+
+## Assertiepatronen
+
+### Controleren of een transactie is verwerkt
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  const sig = await sendTransaction(surfnet.rpcUrl /* ... */);
+  // ... wait for confirmation via RPC ...
+
+  const landed = surfnet
+    .drainEvents()
+    .some(
+      (e) => e.kind === "transactionProcessed" && e.transactionSignature === sig
+    );
+
+  console.assert(landed, "expected transaction to land");
+} finally {
+  surfnet.stop();
+}
+```
+
+### Controleren dat er geen runtimefouten zijn opgetreden
+
+```rust
+use surfpool_sdk::{SimnetEvent, Surfnet};
+
+let mut surfnet = Surfnet::start().await?;
+
+// ... run the test ...
+
+let errors: Vec<_> = surfnet
+    .events()
+    .try_iter()
+    .filter(|e| matches!(e, SimnetEvent::ErrorLog(_, _)))
+    .collect();
+
+assert!(errors.is_empty(), "runtime errors: {errors:?}");
+
+surfnet.stop()?;
+```
+
+## Waarom events beter zijn dan logparsing
+
+<Info>
+**Geef de voorkeur aan de eventstroom boven stdout**
+
+De runtime print gestructureerde events via `tracing`. Het kan verleidelijk zijn om die uit stdout op te vangen en te parsen. Doe dat niet. De gestructureerde eventstroom:
+
+- **Is bestand tegen wijzigingen in het logniveau** — events worden uitgezonden ongeacht `RUST_LOG`.
+- **Levert getypeerde payloads** — geen stringparsing en geen formatafwijkingen
+  tussen versies.
+- **Heeft stabiele kinds** — logregels zijn voor mensen opgemaakt en veranderen vrijelijk;
+  eventkinds maken deel uit van het SDK-contract.
+
+</Info>
