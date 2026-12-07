@@ -1,4 +1,6 @@
-import { AlertShield } from "@boxicons/react/AlertShield";
+"use client";
+
+import * as Tabs from "@radix-ui/react-tabs";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import {
   QUANTUM_AUDIENCE_GUIDANCE,
@@ -11,10 +13,9 @@ import {
   SectionHeader,
   SmartLink,
   SourceLinks,
-  StatusChip,
-  cardClass,
+  Status,
+  fieldLabelClass,
   focusRingClass,
-  labelClass,
   sectionClass,
 } from "./quantum-shared";
 
@@ -26,27 +27,27 @@ const byAudience = Object.fromEntries(
   guidanceList.map((guidance) => [guidance.audience, guidance]),
 ) as Record<Guidance["audience"], Guidance>;
 
-/** Exchanges and custodians share a card but keep separate records. */
-const GROUPS: { id: string; title: string; members: Guidance[] }[] = [
-  { id: "holders", title: "Asset holders", members: [byAudience.holders] },
+/** Exchanges and custodians share a tab but keep separate records. */
+const ROLES: { id: string; label: string; members: Guidance[] }[] = [
+  { id: "holders", label: "Holders", members: [byAudience.holders] },
   {
     id: "developers",
-    title: "Wallets and app developers",
+    label: "Wallets and apps",
     members: [byAudience.developers],
   },
   {
     id: "exchanges-custodians",
-    title: "Exchanges and custodians",
+    label: "Exchanges and custodians",
     members: [byAudience.exchanges, byAudience.custodians],
   },
-  { id: "validators", title: "Validators", members: [byAudience.validators] },
+  { id: "validators", label: "Validators", members: [byAudience.validators] },
 ];
 
 export function ReadinessUpdatesLink({ className }: { className?: string }) {
   return (
     <a
       href={QUANTUM_UPDATE_CHANNELS.news}
-      className={`inline-flex items-center gap-2 rounded-full border border-nd-border-prominent px-4 py-2 text-sm font-medium text-white transition-colors hover:border-nd-border-hovered hover:bg-white/5 ${focusRingClass} ${className ?? ""}`}
+      className={`inline-flex items-center gap-2 text-sm font-medium text-white underline decoration-nd-border-hovered underline-offset-4 transition-colors hover:text-nd-highlight-lavendar hover:decoration-nd-highlight-lavendar ${focusRingClass} ${className ?? ""}`}
     >
       Get readiness updates
       <ArrowRight className="size-4" aria-hidden="true" />
@@ -68,55 +69,46 @@ function Instructions({ guidance }: { guidance: Guidance }) {
     );
   }
   return (
-    <div className="flex flex-col items-start gap-2">
-      <StatusChip tone="unknown">Not published</StatusChip>
-      <p>{instructions.note}</p>
-    </div>
+    <p className="text-nd-mid-em-text">
+      <Status tone="unknown">{instructions.note}</Status>
+    </p>
   );
 }
 
-function GuidanceFields({
-  guidance,
-  showHeading,
-}: {
-  guidance: Guidance;
-  showHeading: boolean;
-}) {
+function GuidanceColumns({ guidance }: { guidance: Guidance }) {
   return (
-    <div className="flex flex-col gap-4">
-      {showHeading && (
-        <h4 className="nd-heading-xs text-white">{guidance.title}</h4>
-      )}
-      <dl className="flex flex-col gap-4 text-sm leading-relaxed text-nd-high-em-text">
-        <div className="flex flex-col gap-1.5">
-          <dt className={labelClass}>Action today</dt>
-          <dd className="font-medium">{guidance.actionToday.text}</dd>
+    <div className="flex flex-col gap-6">
+      <dl className="grid gap-8 md:grid-cols-3 md:gap-10">
+        <div className="flex flex-col gap-2">
+          <dt className={fieldLabelClass}>Action today</dt>
+          <dd className="nd-body-l font-medium text-white">
+            {guidance.actionToday.text}
+          </dd>
         </div>
-        <div className="flex flex-col gap-1.5">
-          <dt className={labelClass}>What to prepare for</dt>
-          <dd className="text-nd-mid-em-text">{guidance.prepareFor.text}</dd>
+        <div className="flex flex-col gap-2">
+          <dt className={fieldLabelClass}>What to prepare for</dt>
+          <dd className="leading-relaxed text-nd-high-em-text">
+            {guidance.prepareFor.text}
+          </dd>
         </div>
-        <div className="flex flex-col gap-1.5">
-          <dt className={labelClass}>Official instructions</dt>
-          <dd className="text-nd-mid-em-text">
+        <div className="flex flex-col gap-2">
+          <dt className={fieldLabelClass}>Official instructions</dt>
+          <dd className="leading-relaxed">
             <Instructions guidance={guidance} />
           </dd>
         </div>
-        {guidance.resources && (
-          <div className="flex flex-col gap-1.5">
-            <dt className={labelClass}>Resources</dt>
-            <dd>
-              <ul className="flex flex-col gap-1">
-                {guidance.resources.map((resource) => (
-                  <li key={resource.url}>
-                    <SmartLink href={resource.url}>{resource.label}</SmartLink>
-                  </li>
-                ))}
-              </ul>
-            </dd>
-          </div>
-        )}
       </dl>
+      {guidance.resources && (
+        <p className="text-sm text-nd-mid-em-text">
+          Useful now:{" "}
+          {guidance.resources.map((resource, index) => (
+            <span key={resource.url}>
+              {index > 0 && ", "}
+              <SmartLink href={resource.url}>{resource.label}</SmartLink>
+            </span>
+          ))}
+        </p>
+      )}
       <SourceLinks
         ids={[
           ...new Set([
@@ -130,95 +122,64 @@ function GuidanceFields({
 }
 
 export function QuantumToday() {
-  const holders = byAudience.holders;
   return (
-    <section id="today" aria-labelledby="today-title" className={sectionClass}>
+    <section
+      id="today"
+      aria-labelledby="today-title"
+      className={`${sectionClass} border-y border-nd-border-light bg-white/[0.02]`}
+    >
       <Container className="flex flex-col gap-10">
-        <SectionHeader
-          id="today-title"
-          eyebrow="Current guidance"
-          title="What should I do today?"
-        />
+        <SectionHeader id="today-title" title="What should I do today?">
+          <p>Choose your role to see what applies to you now.</p>
+        </SectionHeader>
 
-        <div
-          className={`${cardClass} flex flex-col gap-4 border-nd-highlight-green/40 p-6 md:flex-row md:items-center md:justify-between md:p-8`}
-        >
-          <div className="flex flex-col gap-2">
-            <p className={labelClass}>Asset holders, today</p>
-            <p className="nd-heading-s text-white">
-              {holders.actionToday.text}
-            </p>
-            <SourceLinks ids={holders.actionToday.sourceIds} />
-          </div>
-          <ReadinessUpdatesLink className="shrink-0 self-start md:self-center" />
-        </div>
-
-        <nav aria-label="Guidance by role">
-          <ul className="flex flex-wrap gap-2">
-            {GROUPS.map((group) => (
-              <li key={group.id}>
-                <a
-                  href={`#today-${group.id}`}
-                  className={`inline-flex rounded-full border border-nd-border-light px-3 py-1.5 text-sm text-nd-mid-em-text transition-colors hover:border-nd-border-hovered hover:text-white ${focusRingClass}`}
-                >
-                  {group.title}
-                </a>
-              </li>
-            ))}
-          </ul>
-        </nav>
-
-        <div className="grid gap-4 md:grid-cols-2">
-          {GROUPS.map((group) => (
-            <article
-              key={group.id}
-              id={`today-${group.id}`}
-              aria-labelledby={`today-${group.id}-title`}
-              className={`${cardClass} flex scroll-mt-24 flex-col gap-6 p-6 md:p-8`}
-            >
-              <h3
-                id={`today-${group.id}-title`}
-                className="nd-heading-s text-white"
+        <Tabs.Root defaultValue="holders" className="flex flex-col gap-10">
+          <Tabs.List
+            aria-label="Your role"
+            className="-mx-5 flex gap-1 overflow-x-auto px-5 md:mx-0 md:flex-wrap md:px-0"
+          >
+            {ROLES.map((role) => (
+              <Tabs.Trigger
+                key={role.id}
+                value={role.id}
+                className={`shrink-0 rounded-full border border-transparent px-4 py-2 text-sm text-nd-mid-em-text transition-colors hover:text-white data-[state=active]:border-nd-border-hovered data-[state=active]:bg-white/5 data-[state=active]:text-white ${focusRingClass}`}
               >
-                {group.title}
-              </h3>
-              {group.members.map((guidance, index) => (
-                <div
-                  key={guidance.audience}
-                  className={
-                    index > 0 ? "border-t border-nd-border-light pt-6" : ""
-                  }
-                >
-                  <GuidanceFields
-                    guidance={guidance}
-                    showHeading={group.members.length > 1}
-                  />
+                {role.label}
+              </Tabs.Trigger>
+            ))}
+          </Tabs.List>
+
+          {ROLES.map((role) => (
+            <Tabs.Content
+              key={role.id}
+              value={role.id}
+              forceMount
+              className={`flex flex-col gap-10 data-[state=inactive]:hidden ${focusRingClass}`}
+            >
+              {role.members.map((guidance) => (
+                <div key={guidance.audience} className="flex flex-col gap-6">
+                  {role.members.length > 1 && (
+                    <h3 className="nd-heading-xs text-white">
+                      {guidance.title}
+                    </h3>
+                  )}
+                  <GuidanceColumns guidance={guidance} />
                 </div>
               ))}
-            </article>
+            </Tabs.Content>
           ))}
-        </div>
+        </Tabs.Root>
 
-        <aside
-          aria-labelledby="scam-warning-title"
-          className={`${cardClass} flex gap-4 border-nd-highlight-gold/40 p-6`}
-        >
-          <AlertShield
-            className="mt-0.5 size-6 shrink-0 text-nd-highlight-gold"
-            aria-hidden="true"
-          />
-          <div className="flex flex-col gap-1">
-            <h3 id="scam-warning-title" className="font-medium text-white">
-              Never share your seed phrase or private key
-            </h3>
-            <p className="text-sm leading-relaxed text-nd-mid-em-text">
-              No one needs your seed phrase to “quantum-proof” a wallet.
-              Registration will happen inside your wallet app, and no one from
-              Solana will ask for your keys. This page never connects to a
-              wallet.
-            </p>
-          </div>
-        </aside>
+        <div className="flex flex-col gap-4 border-t border-nd-border-light pt-6 md:flex-row md:items-center md:justify-between">
+          <p className="max-w-[640px] text-sm leading-relaxed text-nd-mid-em-text">
+            <strong className="font-medium text-white">
+              Never share your seed phrase or private key.
+            </strong>{" "}
+            Registration will happen inside your wallet, and no one from Solana
+            will ask for your keys. This page never connects to a wallet.
+          </p>
+          <ReadinessUpdatesLink className="shrink-0" />
+        </div>
       </Container>
     </section>
   );

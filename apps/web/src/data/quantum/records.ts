@@ -563,8 +563,7 @@ export const QUANTUM_DIRECTORY = [
 
 /* ── Audience guidance ─────────────────────────────────────────────────── */
 
-const NO_INSTRUCTIONS =
-  "Not published yet. No date has been confirmed. This page will link them once they are.";
+const NOT_PUBLISHED = "not published, and no date has been confirmed.";
 
 export const QUANTUM_AUDIENCE_GUIDANCE = [
   {
@@ -580,7 +579,7 @@ export const QUANTUM_AUDIENCE_GUIDANCE = [
     },
     instructions: {
       status: "unpublished",
-      note: `Wallet instructions: ${NO_INSTRUCTIONS}`,
+      note: `Wallet instructions are ${NOT_PUBLISHED}`,
       sourceIds: ["foundationPostQuantum"],
     },
     milestoneIds: ["asset-security-mainnet", "pq-key-registry"],
@@ -598,7 +597,7 @@ export const QUANTUM_AUDIENCE_GUIDANCE = [
     },
     instructions: {
       status: "unpublished",
-      note: `Registry integration docs and a public test cluster: ${NO_INSTRUCTIONS}`,
+      note: `Registry integration docs and a public test cluster are ${NOT_PUBLISHED}`,
       sourceIds: ["anzaPostQuantumPath"],
     },
     resources: [
@@ -630,7 +629,7 @@ export const QUANTUM_AUDIENCE_GUIDANCE = [
     },
     instructions: {
       status: "unpublished",
-      note: `Migration guidance for managed accounts: ${NO_INSTRUCTIONS}`,
+      note: `Migration guidance for managed accounts is ${NOT_PUBLISHED}`,
     },
     milestoneIds: ["pq-key-registry", "ecosystem-adoption"],
   },
@@ -647,7 +646,7 @@ export const QUANTUM_AUDIENCE_GUIDANCE = [
     },
     instructions: {
       status: "unpublished",
-      note: `Migration guidance for managed accounts: ${NO_INSTRUCTIONS}`,
+      note: `Migration guidance for managed accounts is ${NOT_PUBLISHED}`,
     },
     milestoneIds: ["pq-key-registry", "ecosystem-adoption"],
   },
@@ -664,7 +663,7 @@ export const QUANTUM_AUDIENCE_GUIDANCE = [
     },
     instructions: {
       status: "unpublished",
-      note: `Testing and upgrade instructions: ${NO_INSTRUCTIONS}`,
+      note: `Testing and upgrade instructions are ${NOT_PUBLISHED}`,
     },
     resources: [
       {

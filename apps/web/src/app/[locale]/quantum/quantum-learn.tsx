@@ -16,13 +16,13 @@ import {
 } from "@/data/quantum";
 import { Container } from "@/component-library/container";
 import {
+  Disclosure,
   SectionHeader,
   SmartLink,
   SourceLinks,
-  StatusChip,
-  cardClass,
+  Status,
+  focusRingClass,
   formatDate,
-  labelClass,
   sectionClass,
 } from "./quantum-shared";
 import { ReadinessUpdatesLink } from "./quantum-today";
@@ -33,65 +33,88 @@ const KIND_LABELS: Record<UpdateKind, string> = {
   ecosystem: "Ecosystem",
 };
 
+const LATEST_COUNT = 5;
+
+function UpdateRow({ update }: { update: UpdateItem<QuantumSourceId> }) {
+  const source = QUANTUM_SOURCES[update.sourceId];
+  const href = update.url ?? source.url;
+  return (
+    <li className="grid gap-1 border-t border-nd-border-light py-5 md:grid-cols-[160px_1fr] md:gap-8">
+      <time dateTime={update.date} className="text-sm text-nd-mid-em-text">
+        {formatDate(update.date)}
+      </time>
+      <div className="flex flex-col items-start gap-1">
+        {update.correction && (
+          <span className="text-sm text-nd-highlight-gold">
+            <Status tone="attention">Correction</Status>
+          </span>
+        )}
+        <SmartLink href={href}>{update.title}</SmartLink>
+        <span className="text-sm text-nd-mid-em-text">
+          {KIND_LABELS[update.kind]}
+          {href !== source.url && (
+            <>
+              {", dated by "}
+              <SmartLink href={source.url}>{source.publisher}</SmartLink>
+            </>
+          )}
+        </span>
+      </div>
+    </li>
+  );
+}
+
 export function QuantumUpdates() {
   const updates: UpdateItem<QuantumSourceId>[] = [...QUANTUM_UPDATES].sort(
     (a, b) => b.date.localeCompare(a.date),
   );
+  const latest = updates.slice(0, LATEST_COUNT);
+  const earlier = updates.slice(LATEST_COUNT);
   return (
     <section
       id="updates"
       aria-labelledby="updates-title"
-      className={sectionClass}
+      className={`${sectionClass} border-t border-nd-border-light`}
     >
-      <Container className="flex flex-col gap-10">
-        <SectionHeader id="updates-title" eyebrow="Updates" title="Latest work">
-          <p>
-            Follow official announcements on{" "}
-            <SmartLink href={QUANTUM_UPDATE_CHANNELS.news}>
-              Solana News
-            </SmartLink>{" "}
-            or sign up for the{" "}
-            <SmartLink href={QUANTUM_UPDATE_CHANNELS.newsletter}>
-              Solana newsletter
-            </SmartLink>
-            . Registration and migration instructions will be linked here once
-            published.
-          </p>
-        </SectionHeader>
-        <ReadinessUpdatesLink className="self-start" />
-        <ol className="flex flex-col">
-          {updates.map((update) => {
-            const source = QUANTUM_SOURCES[update.sourceId];
-            const href = update.url ?? source.url;
-            return (
-              <li
+      <Container className="grid gap-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-16">
+        <div className="flex flex-col gap-6">
+          <SectionHeader id="updates-title" title="Latest work">
+            <p>
+              Official announcements appear on{" "}
+              <SmartLink href={QUANTUM_UPDATE_CHANNELS.news}>
+                Solana News
+              </SmartLink>{" "}
+              and in the{" "}
+              <SmartLink href={QUANTUM_UPDATE_CHANNELS.newsletter}>
+                Solana newsletter
+              </SmartLink>
+              . Instructions will be linked on this page once published.
+            </p>
+          </SectionHeader>
+          <ReadinessUpdatesLink className="self-start" />
+        </div>
+        <div className="flex flex-col gap-4">
+          <ol>
+            {latest.map((update) => (
+              <UpdateRow
                 key={`${update.date}-${update.title}`}
-                className="grid gap-1 border-t border-nd-border-light py-4 md:grid-cols-[140px_1fr] md:gap-6"
-              >
-                <time dateTime={update.date} className={labelClass}>
-                  {formatDate(update.date)}
-                </time>
-                <div className="flex flex-col items-start gap-1">
-                  {update.correction && (
-                    <StatusChip tone="attention">Correction</StatusChip>
-                  )}
-                  <SmartLink href={href}>{update.title}</SmartLink>
-                  <span className="text-sm text-nd-mid-em-text">
-                    {KIND_LABELS[update.kind]}
-                    {href !== source.url && (
-                      <>
-                        {" · Date from "}
-                        <SmartLink href={source.url}>
-                          {source.publisher}
-                        </SmartLink>
-                      </>
-                    )}
-                  </span>
-                </div>
-              </li>
-            );
-          })}
-        </ol>
+                update={update}
+              />
+            ))}
+          </ol>
+          {earlier.length > 0 && (
+            <Disclosure summary={`Show ${earlier.length} earlier updates`}>
+              <ol>
+                {earlier.map((update) => (
+                  <UpdateRow
+                    key={`${update.date}-${update.title}`}
+                    update={update}
+                  />
+                ))}
+              </ol>
+            </Disclosure>
+          )}
+        </div>
       </Container>
     </section>
   );
@@ -99,32 +122,35 @@ export function QuantumUpdates() {
 
 export function QuantumLearn() {
   return (
-    <section id="faq" aria-labelledby="faq-title" className={sectionClass}>
-      <Container className="grid gap-12 xl:grid-cols-[1.4fr_1fr]">
+    <section
+      id="faq"
+      aria-labelledby="faq-title"
+      className={`${sectionClass} border-t border-nd-border-light`}
+    >
+      <Container className="grid gap-12 lg:grid-cols-[minmax(0,8fr)_minmax(0,4fr)] lg:gap-16">
         <div className="flex flex-col gap-8">
-          <SectionHeader id="faq-title" eyebrow="FAQ" title="Questions" />
-          <Accordion
-            type="multiple"
-            className="border-t border-nd-border-light"
-          >
+          <SectionHeader id="faq-title" title="Questions" />
+          <Accordion type="multiple">
             {QUANTUM_FAQ.map((item) => (
               <AccordionItem
                 key={item.id}
                 value={item.id}
-                className="border-nd-border-light"
+                className="border-b-0 border-t border-nd-border-light"
               >
-                <AccordionTrigger className="py-5 text-base text-white hover:no-underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">
+                <AccordionTrigger
+                  className={`py-5 text-base font-medium text-white hover:no-underline ${focusRingClass}`}
+                >
                   {item.question}
                 </AccordionTrigger>
-                <AccordionContent className="flex flex-col gap-3 text-base leading-relaxed text-nd-mid-em-text">
-                  {"underDevelopment" in item && item.underDevelopment && (
-                    <span>
-                      <StatusChip tone="unknown">
-                        Guidance under development
-                      </StatusChip>
-                    </span>
-                  )}
+                <AccordionContent className="flex max-w-[680px] flex-col gap-3 text-base leading-relaxed text-nd-mid-em-text">
                   <p>{item.answer}</p>
+                  {"underDevelopment" in item && item.underDevelopment && (
+                    <p className="text-sm text-white">
+                      <Status tone="unknown">
+                        Guidance is still under development
+                      </Status>
+                    </p>
+                  )}
                   <SourceLinks ids={item.sourceIds} />
                 </AccordionContent>
               </AccordionItem>
@@ -135,21 +161,22 @@ export function QuantumLearn() {
         <aside
           id="resources"
           aria-labelledby="resources-title"
-          className={`${cardClass} flex scroll-mt-24 flex-col gap-4 self-start p-6 md:p-8`}
+          className="flex scroll-mt-24 flex-col gap-6 lg:pt-2"
         >
-          <h2 id="resources-title" className="nd-heading-s text-white">
-            Technical resources
+          <h2 id="resources-title" className="nd-heading-xs text-white">
+            Technical reading
           </h2>
-          <ul className="flex flex-col gap-3">
+          <ul className="flex flex-col">
             {QUANTUM_TECHNICAL_RESOURCES.map((id) => {
               const source = QUANTUM_SOURCES[id];
               return (
-                <li key={id} className="flex flex-col">
+                <li
+                  key={id}
+                  className="flex flex-col gap-0.5 border-t border-nd-border-light py-3"
+                >
                   <SmartLink href={source.url}>{source.title}</SmartLink>
                   <span className="text-sm text-nd-mid-em-text">
                     {source.publisher}
-                    {"published" in source &&
-                      ` · ${formatDate(source.published)}`}
                   </span>
                 </li>
               );

@@ -20,13 +20,13 @@ import {
   type QuantumSourceId,
 } from "@/data/quantum";
 import {
+  Disclosure,
   SmartLink,
   SourceLinks,
-  StatusChip,
-  cardClass,
+  Status,
+  fieldLabelClass,
   focusRingClass,
   formatDate,
-  labelClass,
 } from "./quantum-shared";
 
 type Entry = DirectoryEntry<QuantumSourceId>;
@@ -36,7 +36,22 @@ const entries: readonly Entry[] = QUANTUM_DIRECTORY;
 
 const CATEGORIES = Object.keys(CATEGORY_LABELS) as DirectoryCategory[];
 
-function CapabilityCard({
+function Detail({
+  label,
+  children,
+}: {
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-1">
+      <dt className={fieldLabelClass}>{label}</dt>
+      <dd className="text-sm leading-relaxed text-white">{children}</dd>
+    </div>
+  );
+}
+
+function CapabilityRow({
   capability,
   now,
 }: {
@@ -47,7 +62,7 @@ function CapabilityCard({
   const freshness = getFreshness(capability, QUANTUM_REVIEW_POLICY, now);
   const verification = capability.independentVerification;
   return (
-    <li className="flex flex-col gap-4 border-t border-nd-border-light pt-4">
+    <li className="flex flex-col gap-3 border-t border-nd-border-light py-5">
       <div className="flex flex-col gap-1">
         <h4 className="font-medium text-white">{capability.name}</h4>
         <p className="text-sm leading-relaxed text-nd-mid-em-text">
@@ -55,94 +70,79 @@ function CapabilityCard({
         </p>
       </div>
 
-      <ul className="flex flex-wrap gap-2" aria-label="Status">
+      <ul
+        aria-label="Status"
+        className="flex flex-wrap gap-x-5 gap-y-1.5 text-sm text-white"
+      >
         <li>
           {labels.verification === "independentlyVerified" ? (
-            <StatusChip tone="confirmed">
-              Independently verified deployment
-            </StatusChip>
+            <Status tone="confirmed">Independently verified deployment</Status>
           ) : (
-            <StatusChip tone="unknown">Team-reported</StatusChip>
+            <Status tone="unknown">Team-reported</Status>
           )}
         </li>
         {labels.testedSuccessfully && (
           <li>
-            <StatusChip tone="pending">Tested successfully</StatusChip>
+            <Status tone="pending">Tested successfully</Status>
           </li>
         )}
         <li>
           {labels.availableToUsers ? (
-            <StatusChip tone="confirmed">Available to users</StatusChip>
+            <Status tone="confirmed">Available to users</Status>
           ) : (
-            <StatusChip tone="unknown">Availability not established</StatusChip>
+            <Status tone="unknown">Availability not established</Status>
           )}
         </li>
-        {freshness.needsReverification && (
-          <li>
-            <StatusChip tone="attention">
-              Re-verification due. Last verified{" "}
-              {formatDate(freshness.lastVerified)}
-            </StatusChip>
-          </li>
-        )}
+        <li className="text-nd-mid-em-text">
+          {ENVIRONMENT_LABELS[capability.environment]}
+        </li>
       </ul>
 
-      <dl className="grid gap-3 text-sm sm:grid-cols-2">
-        <div className="flex flex-col gap-1">
-          <dt className={labelClass}>Implementation</dt>
-          <dd>{IMPLEMENTATION_LABELS[capability.implementation]}</dd>
-        </div>
-        <div className="flex flex-col gap-1">
-          <dt className={labelClass}>Environment</dt>
-          <dd>
-            {ENVIRONMENT_LABELS[capability.environment]}
-            {capability.environmentNote && (
-              <span className="block text-nd-mid-em-text">
-                {capability.environmentNote}
-              </span>
-            )}
-          </dd>
-        </div>
-        <div className="flex flex-col gap-1">
-          <dt className={labelClass}>Current stage</dt>
-          <dd>
-            {capability.stage.status === "confirmed"
-              ? STAGE_LABELS[capability.stage.value]
-              : "Unconfirmed"}
-          </dd>
-        </div>
-        <div className="flex flex-col gap-1">
-          <dt className={labelClass}>What it protects</dt>
-          <dd className="text-nd-mid-em-text">{capability.protects}</dd>
-        </div>
-        <div className="flex flex-col gap-1 sm:col-span-2">
-          <dt className={labelClass}>Reported status</dt>
-          <dd className="text-nd-mid-em-text">
-            {capability.reportedBy.statement}
-            <SourceLinks ids={[capability.reportedBy.sourceId]} />
-          </dd>
-        </div>
-        {verification && (
-          <div className="flex flex-col gap-1 sm:col-span-2">
-            <dt className={labelClass}>Verification</dt>
-            <dd className="text-nd-mid-em-text">
+      {freshness.needsReverification && (
+        <p className="text-sm text-nd-highlight-gold">
+          <Status tone="attention">
+            Re-verification due. Last verified{" "}
+            {formatDate(freshness.lastVerified)}
+          </Status>
+        </p>
+      )}
+      {freshness.conflict && (
+        <p className="text-sm text-nd-highlight-gold">
+          Sources disagree, under review: {freshness.conflict.note}
+        </p>
+      )}
+
+      <Disclosure summary="Evidence and details">
+        <dl className="flex flex-col gap-4 border-l border-nd-border-prominent pl-5">
+          <Detail label="What it protects">{capability.protects}</Detail>
+          <Detail label="Implementation">
+            {IMPLEMENTATION_LABELS[capability.implementation]}
+            {capability.stage.status === "confirmed" &&
+              `, current stage: ${STAGE_LABELS[capability.stage.value]}`}
+          </Detail>
+          {capability.environmentNote && (
+            <Detail label="Environment">{capability.environmentNote}</Detail>
+          )}
+          <Detail label="Reported status">
+            <span className="flex flex-col gap-1">
+              <span>{capability.reportedBy.statement}</span>
+              <SourceLinks ids={[capability.reportedBy.sourceId]} />
+            </span>
+          </Detail>
+          {verification && (
+            <Detail label="Verification">
               {verification.verifier}, {formatDate(verification.date)}:{" "}
               <SmartLink href={verification.url}>
                 {verification.check}
               </SmartLink>
-            </dd>
-          </div>
-        )}
-        <div className="flex flex-col gap-1 sm:col-span-2">
-          <dt className={labelClass}>Evidence</dt>
-          <dd>
+            </Detail>
+          )}
+          <Detail label="Evidence">
             <ul className="flex flex-col gap-2">
               {capability.evidence.map((item) => (
                 <li key={item.url} className="flex flex-col">
                   <span>
-                    <span className="text-nd-mid-em-text">
-                      {EVIDENCE_TYPE_LABELS[item.type]}:{" "}
-                    </span>
+                    {EVIDENCE_TYPE_LABELS[item.type]}:{" "}
                     <SmartLink href={item.url}>{item.label}</SmartLink>
                   </span>
                   {item.limitations && (
@@ -153,18 +153,12 @@ function CapabilityCard({
                 </li>
               ))}
             </ul>
-          </dd>
-        </div>
-      </dl>
-
-      {freshness.conflict && (
-        <p className="text-sm text-nd-highlight-gold">
-          Sources disagree, under review: {freshness.conflict.note}
-        </p>
-      )}
-      <p className="text-xs text-nd-mid-em-text">
-        Last verified {formatDate(capability.lastVerified)}
-      </p>
+          </Detail>
+          <Detail label="Last verified">
+            {formatDate(capability.lastVerified)}
+          </Detail>
+        </dl>
+      </Disclosure>
     </li>
   );
 }
@@ -196,60 +190,61 @@ export function QuantumDirectory({
   );
 
   return (
-    <div className="flex flex-col gap-8">
+    <div className="flex flex-col gap-10">
       {featured.length > 0 && (
-        <div className={`${cardClass} flex flex-col gap-3 p-6`}>
+        <div className="flex flex-col gap-3">
           <h3 className="nd-heading-xs text-white">Shipped on mainnet</h3>
           <ul className="flex flex-col gap-1 text-sm">
             {featured.map(({ entry, capability }) => (
               <li key={capability.id}>
-                {entry.name}: {capability.name}
+                <Status tone="confirmed">
+                  {entry.name}: {capability.name}
+                </Status>
               </li>
             ))}
           </ul>
         </div>
       )}
 
-      <div className="flex flex-col gap-4 md:flex-row md:items-end">
-        <div className="flex flex-1 flex-col gap-2">
-          <label htmlFor={searchId} className={labelClass}>
-            Search teams and products
-          </label>
-          <div className="relative">
-            <Search
-              className="pointer-events-none absolute left-4 top-1/2 size-4 -translate-y-1/2 text-nd-mid-em-text"
-              aria-hidden="true"
-            />
-            <input
-              id={searchId}
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="e.g. Squads, Falcon, vault"
-              className={`h-12 w-full rounded-full border border-nd-border-prominent bg-transparent pl-11 pr-4 text-white placeholder:text-nd-mid-em-text ${focusRingClass}`}
-            />
-          </div>
+      <div className="flex flex-col gap-4">
+        <label htmlFor={searchId} className="sr-only">
+          Search teams and products
+        </label>
+        <div className="relative max-w-[560px]">
+          <Search
+            className="pointer-events-none absolute left-4 top-1/2 size-4 -translate-y-1/2 text-nd-mid-em-text"
+            aria-hidden="true"
+          />
+          <input
+            id={searchId}
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search teams and products"
+            className={`h-12 w-full rounded-full border border-nd-border-prominent bg-transparent pl-11 pr-4 text-white placeholder:text-nd-mid-em-text ${focusRingClass}`}
+          />
         </div>
-        <fieldset className="flex flex-col gap-2">
-          <legend className={`${labelClass} mb-2`}>Category</legend>
-          <div className="flex flex-wrap gap-2">
-            {(["all", ...CATEGORIES] as const).map((item) => (
-              <button
-                key={item}
-                type="button"
-                aria-pressed={category === item}
-                onClick={() => setCategory(item)}
-                className={`rounded-full border px-3 py-1.5 text-sm transition-colors ${focusRingClass} ${
-                  category === item
-                    ? "border-white bg-white text-black"
-                    : "border-nd-border-light text-nd-mid-em-text hover:border-nd-border-hovered hover:text-white"
-                }`}
-              >
-                {item === "all" ? "All" : CATEGORY_LABELS[item]}
-              </button>
-            ))}
-          </div>
-        </fieldset>
+        <div
+          role="group"
+          aria-label="Filter by category"
+          className="flex flex-wrap gap-1"
+        >
+          {(["all", ...CATEGORIES] as const).map((item) => (
+            <button
+              key={item}
+              type="button"
+              aria-pressed={category === item}
+              onClick={() => setCategory(item)}
+              className={`rounded-full border px-3 py-1.5 text-sm transition-colors ${focusRingClass} ${
+                category === item
+                  ? "border-nd-border-hovered bg-white/5 text-white"
+                  : "border-transparent text-nd-mid-em-text hover:text-white"
+              }`}
+            >
+              {item === "all" ? "All" : CATEGORY_LABELS[item]}
+            </button>
+          ))}
+        </div>
       </div>
 
       <p className="sr-only" role="status" aria-live="polite">
@@ -259,7 +254,7 @@ export function QuantumDirectory({
       </p>
 
       {results.length === 0 ? (
-        <div className={`${cardClass} flex flex-col gap-2 p-6`}>
+        <div className="flex max-w-[640px] flex-col gap-2 border-t border-nd-border-light pt-6">
           <p className="font-medium text-white">No matching entries</p>
           <p className="text-sm leading-relaxed text-nd-mid-em-text">
             This directory lists only teams with published evidence. A team that
@@ -268,14 +263,14 @@ export function QuantumDirectory({
           </p>
         </div>
       ) : (
-        <ul className="grid gap-4 xl:grid-cols-2">
+        <ul className="flex flex-col gap-12">
           {results.map((entry) => (
             <li key={entry.id}>
               <article
                 aria-labelledby={`directory-${entry.id}`}
-                className={`${cardClass} flex h-full flex-col gap-4 p-6 md:p-8`}
+                className="grid gap-4 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12"
               >
-                <header className="flex items-center gap-4">
+                <header className="flex items-center gap-4 self-start lg:pt-5">
                   {logos[entry.id] ? (
                     <img
                       src={logos[entry.id]}
@@ -302,9 +297,9 @@ export function QuantumDirectory({
                     </p>
                   </div>
                 </header>
-                <ul className="flex flex-col gap-4">
+                <ul>
                   {entry.capabilities.map((capability) => (
-                    <CapabilityCard
+                    <CapabilityRow
                       key={capability.id}
                       capability={capability}
                       now={now}
@@ -318,10 +313,12 @@ export function QuantumDirectory({
       )}
 
       {emptyCategories.length > 0 && (
-        <p className="text-sm text-nd-mid-em-text">
-          No evidence recorded yet for:{" "}
-          {emptyCategories.map((item) => CATEGORY_LABELS[item]).join(", ")}.
-          That means unknown, not unsupported.
+        <p className="max-w-[720px] text-sm text-nd-mid-em-text">
+          No evidence recorded yet for{" "}
+          {emptyCategories
+            .map((item) => CATEGORY_LABELS[item].toLowerCase())
+            .join(", ")}
+          . That means unknown, not unsupported.
         </p>
       )}
     </div>

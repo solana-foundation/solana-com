@@ -20,7 +20,7 @@ describe("/quantum", () => {
       name: "What should I do today?",
     });
     const milestones = screen.getByRole("heading", {
-      name: "Milestones and what each one protects",
+      name: "The roadmap",
     });
     expect(
       today.compareDocumentPosition(milestones) &
@@ -30,7 +30,7 @@ describe("/quantum", () => {
 
   it("gives holders the three action fields without the roadmap", () => {
     renderAt("2026-12-07");
-    const holders = screen.getByRole("article", { name: "Asset holders" });
+    const holders = screen.getByRole("tabpanel", { name: "Holders" });
     expect(within(holders).getByText("Action today")).toBeInTheDocument();
     expect(
       within(holders).getByText("What to prepare for"),
@@ -38,7 +38,22 @@ describe("/quantum", () => {
     expect(
       within(holders).getByText("Official instructions"),
     ).toBeInTheDocument();
-    expect(within(holders).getByText("Not published")).toBeInTheDocument();
+    expect(
+      within(holders).getByText(/Wallet instructions are not published/),
+    ).toBeInTheDocument();
+  });
+
+  it("switches guidance by role", () => {
+    renderAt("2026-12-07");
+    const validators = screen.getByRole("tab", { name: "Validators" });
+    fireEvent.mouseDown(validators);
+    fireEvent.click(validators);
+    const panel = screen.getByRole("tabpanel", { name: "Validators" });
+    expect(
+      within(panel).getByText(
+        /Testing and upgrade instructions are not published/,
+      ),
+    ).toBeInTheDocument();
   });
 
   it("links readiness updates from the action and updates sections", () => {
@@ -81,22 +96,25 @@ describe("/quantum", () => {
 
   it("keeps a passed target unverified and never shows success", () => {
     renderAt("2027-04-02");
-    // The target card comes first; the dashboard card repeats the title.
-    const [target] = screen.getAllByRole("article", {
-      name: "Post-quantum asset security on mainnet",
-    });
-    expect(within(target).getByText(/Target date passed/)).toBeInTheDocument();
-    expect(within(target).queryByText(/Active on mainnet/)).toBeNull();
+    const roadmap = screen.getByRole("list", { name: "Roadmap" });
+    expect(within(roadmap).getByText(/Target date passed/)).toBeInTheDocument();
+    expect(within(roadmap).queryByText(/Active on mainnet/)).toBeNull();
+    // "Today" moves after the passed target.
+    const items = within(roadmap).getAllByRole("listitem");
+    const todayIndex = items.findIndex((item) =>
+      item.hasAttribute("aria-current"),
+    );
+    const targetIndex = items.findIndex((item) =>
+      item.textContent?.includes("Target: March 31, 2027"),
+    );
+    expect(todayIndex).toBeGreaterThan(targetIndex);
   });
 
-  it("shows a not-yet-active target before the date", () => {
+  it("shows targets as not yet active before the date", () => {
     renderAt("2027-03-31");
-    // The target card comes first; the dashboard card repeats the title.
-    const [target] = screen.getAllByRole("article", {
-      name: "Post-quantum asset security on mainnet",
-    });
+    const roadmap = screen.getByRole("list", { name: "Roadmap" });
     expect(
-      within(target).getByText("Not yet active on mainnet"),
-    ).toBeInTheDocument();
+      within(roadmap).getAllByText("Not yet active on mainnet"),
+    ).toHaveLength(2);
   });
 });
