@@ -1,7 +1,9 @@
 import {
   chartDefinitions,
+  normalizeProviderName,
   type ChartDefinition,
   type DashboardTab,
+  type DefaultOffProviders,
   type ProviderName,
   type RpcLatencyInfra,
   type RpcLatencyMethod,
@@ -16,11 +18,12 @@ export function applyQueryUpdates(
   params: URLSearchParams,
   updates: QueryUpdates,
   availableProviders: readonly ProviderName[],
+  defaultProviders: readonly ProviderName[] = availableProviders,
 ) {
   if (updates.tab) {
     const currentTab = parseTab(params.get("tab"));
 
-    if (getProviderScope(currentTab) !== getProviderScope(updates.tab)) {
+    if (currentTab !== updates.tab) {
       params.delete("providers");
     }
 
@@ -48,7 +51,12 @@ export function applyQueryUpdates(
   }
 
   if (updates.providers) {
-    updateProvidersParam(params, updates.providers, availableProviders);
+    updateProvidersParam(
+      params,
+      updates.providers,
+      availableProviders,
+      defaultProviders,
+    );
   }
 
   if (updates.region) {
@@ -156,6 +164,29 @@ export function getDashboardDataUrl({
   });
 
   return `/api/rpc/data?${params.toString()}`;
+}
+
+/**
+ * Maps data-api's `defaultOff` (warehouse tab names like "DeFi", raw provider
+ * names) onto dashboard tabs and display provider names. Tabs the dashboard
+ * doesn't have are dropped rather than falling back to Overview.
+ */
+export function mapDefaultOff(
+  defaultOff: Record<string, readonly string[]>,
+): DefaultOffProviders {
+  const mapped: DefaultOffProviders = {};
+
+  for (const [warehouseTab, providers] of Object.entries(defaultOff)) {
+    const tab = warehouseTab.toLowerCase();
+
+    if (parseTab(tab) !== tab) {
+      continue;
+    }
+
+    mapped[tab as DashboardTab] = providers.map(normalizeProviderName);
+  }
+
+  return mapped;
 }
 
 export function parseTab(value: string | null): DashboardTab {
