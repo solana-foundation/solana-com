@@ -54,6 +54,7 @@ export const hongKong2027 = {
   homePath: "/accelerate/hong-kong",
   translations: "accelerate.hongKong2027",
   lumaId: "evt-MHCefm6LjyZvvEe",
+  lumaUrl: "https://luma.com/acc-hk",
   // Shows the "Apply to Attend" buttons, which open the Luma event
   // (luma.com/acc-hk) in a modal. Set to false to hide them.
   registrationOpen: true,

@@ -8,6 +8,7 @@ import {
   GettingThere,
   FooterCTA,
   HashScroll,
+  PartnerStrap,
 } from "@/components";
 import { VideoCarousel, StayUpdated } from "@/components/homepage";
 import { config } from "@/config";
@@ -58,7 +59,8 @@ export default async function HongKongPage({ params }: PageProps) {
     locale,
     namespace: "accelerate.metadata",
   });
-  const { navKey, translations, lumaId, registrationOpen } = hongKong2027;
+  const { navKey, translations, lumaId, lumaUrl, registrationOpen } =
+    hongKong2027;
 
   return (
     <>
@@ -79,6 +81,13 @@ export default async function HongKongPage({ params }: PageProps) {
         showCta={registrationOpen}
         lumaId={lumaId}
         currentEvent={navKey}
+      />
+      <PartnerStrap
+        translationPrefix={`${translations}.partner`}
+        logoImage="/images/consensus-hong-kong-logo.svg"
+        logoWidth={935}
+        logoHeight={281}
+        href={lumaUrl}
       />
       <EventDetails
         translationPrefix={`${translations}.eventDetails`}

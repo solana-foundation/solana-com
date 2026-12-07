@@ -9,5 +9,6 @@ export { FAQ } from "./FAQ";
 export { GettingThere } from "./GettingThere";
 export { FooterCTA } from "./FooterCTA";
 export { HashScroll } from "./HashScroll";
+export { PartnerStrap } from "./PartnerStrap";
 export { VelocityMarquee } from "./VelocityMarquee";
 export { Tickets } from "./Tickets";
