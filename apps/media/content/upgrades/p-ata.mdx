@@ -1,0 +1,333 @@
+---
+title: Optimized Associated Token Account Program
+description: >-
+  SIMD-0567 replaces the Associated Token Account program with p-ATA, a
+  Pinocchio-based reimplementation at the same address. ATA calls use 81% fewer
+  compute units on average, an expected 10–11% cut in cluster-wide CU usage,
+  with no changes for wallets or programs.
+subtitle: ATA instructions use 81% fewer compute units, at the same address with the same instructions
+publishedAt: 2026-12-07T00:00:00.000Z
+status: published
+author: solana-foundation
+stage: in_development
+release: solana-2-0
+metrics:
+  - value: 81%
+    label: Average CU reduction across ATA calls, weighted by use
+  - value: 10–11%
+    label: Expected cut in cluster-wide CU usage
+  - value: "22,940 → 4,171"
+    label: CUs to create a new SPL Token account with CreateIdempotent
+additionalResources:
+  - label: SIMD-0567 — p-ATA, CU-Optimized ATA Program
+    url: https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0567-cu-optimized-ata-program.md
+  - label: p-ATA source code
+    url: https://github.com/solana-program/associated-token-account/tree/main/pinocchio
+  - label: Optimized Token Program (p-token)
+    url: /upgrades/p-token
+categories:
+  - category: upgrades
+tags:
+  - tag: announcements
+---
+
+# Optimized Associated Token Account Program
+
+December 2026 • Solana Foundation
+
+The Associated Token Account (ATA) program,
+`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`, derives the default token
+account address for every wallet and mint, and creates that account when it
+does not exist yet. In a 30,000-block mainnet sample, it appeared in 11.85% of
+all transactions and used 13.28% of all compute units (CUs). Creating a new SPL
+Token account through its most common instruction, `CreateIdempotent`, costs
+22,940 CUs today.
+
+[SIMD-0567](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0567-cu-optimized-ata-program.md)
+replaces that program with p-ATA, a reimplementation at the same address built
+on [Pinocchio](https://github.com/anza-xyz/pinocchio), the approach the
+[Optimized Token Program](/upgrades/p-token) already took. The same
+`CreateIdempotent` call drops to 4,171 CUs. Weighted by how often each
+instruction runs, ATA calls get 81% cheaper, which is expected to cut total CU
+usage across the network by 10–11%. This means more room in every block
+without anyone changing their code.
+
+If your application or program only creates and uses associated token accounts,
+there is nothing to migrate: the address, instructions, accounts, and error
+codes stay the same. Indexers that read the ATA program's log lines or inner
+instructions need to update, because p-ATA writes no logs and creates accounts
+through different calls.
+
+|                                  |                                                                                      |
+| -------------------------------- | ------------------------------------------------------------------------------------ |
+| Protocol Version                 | Solana 2.0, supported by Agave v4.5 and Firedancer v26.11                            |
+| Expected Mainnet Activation Date | To be determined                                                                     |
+| Devnet Activation                | To be determined                                                                     |
+| Breaking Change?                 | No for wallets, clients, and programs. Yes for parsers of ATA logs and inner calls   |
+| Indexing Changes Required?       | Yes, for ATA log lines, inner instructions, and the new `CreateWithArgs` instruction |
+| Feature Gate                     | `pata6uFabFDejC1U7rpmFj9s1FhmiPyWk6D51U1ksx3`                                        |
+
+Current feature gate activation status:
+
+<FeatureActivationStatus featureAddress="pata6uFabFDejC1U7rpmFj9s1FhmiPyWk6D51U1ksx3" />
+
+## Does This Affect Me?
+
+<AudienceGroup>
+<Audience title="For Users" summary="No action needed.">
+
+Wallets and applications keep working as before. Creating a token account
+uses fewer CUs, which leaves more room in each block for other transactions.
+
+</Audience>
+
+<Audience title="For Developers" summary="No action needed. ATA calls use far fewer CUs. If you hard-code compute unit limits, lower them after activation, not before.">
+
+p-ATA keeps the current program's address, instruction discriminators, account
+lists, signer requirements, address derivation, and error codes. Clients that
+build ATA instructions and programs that call ATA through CPI keep working
+unchanged.
+
+| If you                                                                         | Breaking? | What you have to do                                                                                                        |
+| ------------------------------------------------------------------------------ | --------- | -------------------------------------------------------------------------------------------------------------------------- |
+| **Call** `Create`, `CreateIdempotent`, or `RecoverNested` from a client or CPI | **No**    | Nothing to do.                                                                                                             |
+| **Hard-code a compute unit limit** sized for ATA calls                         | **No**    | Lower it after activation. Legacy and v0 transactions pay priority fees on the full limit. [Details](#compute-unit-limits) |
+| **Want the lowest CU cost** for ATA calls                                      | **No**    | Optionally adopt `CreateWithArgs` after activation. [Details](#new-instruction-createwithargs)                             |
+
+</Audience>
+
+<Audience title="For Validator Operators" summary="No configuration changes. Run a client release that supports Solana 2.0.">
+
+The program swap happens inside the runtime when the feature gate activates,
+so there is nothing to configure. The gate is implemented in Agave v4.5 and
+Firedancer v26.11.
+
+</Audience>
+
+<Audience title="For Indexers and RPC Providers" summary="Yes, if you parse ATA log lines or inner instructions. p-ATA writes no logs and creates accounts through different calls.">
+
+Both changes fail silently. A parser that matches ATA log lines or a fixed
+sequence of inner instructions does not error after activation; it stops
+recognizing ATA activity.
+
+| If you                                                          | Breaking? | What you have to do                                                                                                            |
+| --------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Match ATA log lines** such as `Program log: CreateIdempotent` | **Yes**   | Decode the ATA instruction data instead. [Details](#log-output)                                                                |
+| **Reconstruct account creation** from ATA inner instructions    | **Yes**   | Handle `CreateAccountAllowPrefund` and token program `batch` calls. [Details](#inner-instructions)                             |
+| **Decode ATA instruction data**                                 | **Yes**   | Add `CreateWithArgs` (discriminator `3`) and the optional `RecoverNested` accounts. [Details](#new-instruction-createwithargs) |
+| **Read token balances or token account state**                  | **No**    | Nothing to do.                                                                                                                 |
+
+</Audience>
+</AudienceGroup>
+
+## Technical Details
+
+### Compute Unit Comparison
+
+The SIMD authors measured each case against the current program. Share of use
+comes from the same 30,000-block mainnet sample.
+
+| Case                                       | Share of use | Current ATA | p-ATA | Reduction |
+| ------------------------------------------ | -----------: | ----------: | ----: | --------: |
+| `CreateIdempotent`, new SPL Token account  |       39.86% |      22,940 | 4,171 |    -81.8% |
+| `CreateIdempotent`, existing SPL Token     |       30.32% |       3,710 |   530 |    -85.7% |
+| `CreateIdempotent`, existing Token-2022    |       18.60% |       8,210 | 1,616 |    -80.3% |
+| `Create`, SPL Token                        |        5.65% |      18,433 | 3,085 |    -83.3% |
+| `CreateIdempotent`, new Token-2022 account |        3.65% |      15,474 | 5,496 |    -64.5% |
+| `Create`, Token-2022                       |        1.91% |      13,967 | 5,132 |    -63.3% |
+| `RecoverNested`, SPL Token in SPL Token    |        0.00% |      26,806 | 5,152 |    -80.8% |
+
+These numbers are expectations, not constants. The
+[benchmarks in the p-ATA repository](https://github.com/solana-program/associated-token-account/blob/main/pinocchio/program/benches/compute_units.md)
+already differ from them by a few dozen CUs per case, so measure your own
+transactions rather than hard-coding any figure from this table.
+
+### How p-ATA Cuts Compute Units
+
+Most of the savings come from doing less work, not from doing the same work
+faster:
+
+- **No copying.** Pinocchio reads account and instruction data in place instead
+  of deserializing it into new structures, and p-ATA allocates no heap memory.
+- **Fewer cross-program calls.** SPL Token accounts are always 165 bytes, so
+  p-ATA skips the `GetAccountDataSize` call to the token program. For
+  Token-2022, it calculates the size from the mint's data and calls
+  `GetAccountDataSize` only when it cannot.
+- **One call to create the account.** p-ATA uses the system program's
+  `CreateAccountAllowPrefund` from
+  [SIMD-0312](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0312-create-account-allow-prefund.md),
+  which also handles an address that already holds lamports. The current
+  program needs `Transfer`, `Allocate`, and `Assign` for that case.
+- **Batched token calls.** For Token-2022, p-ATA sends `InitializeImmutableOwner`
+  and `InitializeAccount3` in a single `batch` call instead of two.
+
+### Compute Unit Limits
+
+If you set your compute unit limit from simulation, there is nothing to do: the
+next simulation after activation returns the lower number.
+
+If you hard-code a limit sized for the current program, your transactions keep
+succeeding after activation. Legacy and v0 transactions also keep paying for
+CUs they no longer use: their priority fee is the compute unit price multiplied
+by the requested limit, not by the CUs consumed. Lower the limit after the
+feature activates. A [v1 transaction](/upgrades/larger-transaction-sizes) sets
+its priority fee as a total in lamports, so its limit does not change what it
+pays.
+
+Do not lower it before then. Until activation, the current program still costs
+22,940 CUs to create a new SPL Token account, and a transaction with a limit
+sized for p-ATA fails with `ComputationalBudgetExceeded`.
+
+### New Instruction: `CreateWithArgs`
+
+p-ATA adds one instruction. It does the same job as `Create` or
+`CreateIdempotent`, but lets you hand the program values it would otherwise
+work out itself. Every hint is optional. A hint of `0` means "not provided",
+and the program computes that value the way it does today.
+
+The instruction data is seven bytes:
+
+| Byte   | Field               | What to pass                                                                                                               |
+| ------ | ------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `0`    | discriminator       | `3`                                                                                                                        |
+| `1`    | mode                | `0` to behave like `Create`, `1` to behave like `CreateIdempotent`                                                         |
+| `2`    | bump hint           | The ATA address's canonical bump seed, the `u8` you get back when you derive the address, such as `255` or `254`. Else `0` |
+| `3..7` | account length hint | The size in bytes of the token account to create, as a little-endian `u32`. Used only for Token-2022. Else `0`             |
+
+The accounts are the same six as `Create` and `CreateIdempotent`. The rent
+sysvar, `SysvarRent111111111111111111111111111111111`, is the third hint: pass
+it as an optional seventh, read-only account, not in the instruction data.
+
+| Index | Account                                       |
+| ----- | --------------------------------------------- |
+| 0     | Funding account (writable, signer)            |
+| 1     | Associated token account to create (writable) |
+| 2     | Wallet that owns the new account              |
+| 3     | Token mint                                    |
+| 4     | System program                                |
+| 5     | SPL Token or Token-2022 program               |
+| 6     | Rent sysvar (optional)                        |
+
+**Bump hint.** If you derive the ATA address in your client, you already have
+the bump: deriving a program address returns it alongside the address. In Kit:
+
+```ts
+import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from "@solana-program/token";
+
+const [ata, bump] = await findAssociatedTokenPda({
+  owner: wallet,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+```
+
+Pass that canonical bump. p-ATA checks it rather than correcting it: a wrong or
+non-canonical bump fails with `InvalidSeeds`.
+
+**Account length hint.** SPL Token accounts are always 165 bytes, so p-ATA
+ignores this field for SPL Token. A Token-2022 account's size depends on the
+extensions its mint requires, plus the `ImmutableOwner` extension every ATA
+gets. For a mint with no extensions, that is 170 bytes: the 165-byte base
+account plus 5 bytes for `ImmutableOwner`. Without the hint, p-ATA reads the
+size from the mint. The hint pays off most for mints with extensions, where it
+alone saves 717 CUs. A size that is too small fails when Token-2022 initializes
+the account.
+
+Why a new instruction instead of extra fields on `Create`? The current program
+silently ignores extra trailing accounts, and some callers send them. When
+p-token launched with stricter parsing, callers passing extra accounts broke.
+Reading hints from `Create` or `CreateIdempotent` would reinterpret data those
+callers already send. p-ATA's `Create` and `CreateIdempotent` keep ignoring
+trailing accounts.
+
+The hints do not always help. With all three supplied, `CreateWithArgs` saves
+1,229 CUs on an idempotent call for an existing Token-2022 account, but costs
+up to 188 CUs more in some Token-2022 creation cases. Passing the rent sysvar to
+Token-2022 costs more than it saves until Token-2022 reads accounts without
+copying them. The SIMD's guidance:
+
+- With no hints to pass, use `Create` or `CreateIdempotent`.
+- When you know the bump, pass it. It saves 121 to 1,239 CUs in every case.
+- For SPL Token, set the length hint to `0`, and include the rent sysvar
+  account only when the token account is likely to be new.
+- For Token-2022, pass the length hint when you know it, and leave out the rent
+  sysvar account.
+
+The [SIMD's caller guidance table](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0567-cu-optimized-ata-program.md#caller-guidance)
+lists the cost of each combination.
+
+Two gaps remain. The ATA program's published IDL and the `@solana-program/token`
+Kit client do not include `CreateWithArgs` yet; until they do, keep using
+`CreateIdempotent`, which already gets most of the reduction. And the current
+program rejects discriminator `3` with `InvalidInstructionData`, so sending
+`CreateWithArgs` before activation fails.
+
+### `RecoverNested` Extensions
+
+`RecoverNested` moves tokens out of an ATA that is itself owned by another ATA,
+then closes it. p-ATA keeps its discriminator (`2`) and account layout, and
+adds three cases the current program does not support:
+
+- The nested mint can use a different token program from the owner mint.
+- The wallet can be a token multisig.
+- The nested mint can have a transfer hook.
+
+The new accounts are optional and come after the existing ones: the nested
+mint's token program at index 7, then any multisig signers. A caller using the
+current layout gets the same behavior as today.
+
+### Log Output
+
+The current program writes log lines that many parsers use to identify ATA
+activity. p-ATA writes none of them:
+
+| Log line written by the current program                                 | When                     |
+| ----------------------------------------------------------------------- | ------------------------ |
+| `Program log: Create`                                                   | Every `Create`           |
+| `Program log: CreateIdempotent`                                         | Every `CreateIdempotent` |
+| `Program log: RecoverNested`                                            | Every `RecoverNested`    |
+| `Program log: Initialize the associated token account`                  | Before initializing      |
+| `Program log: Error: Associated address does not match seed derivation` | On an address mismatch   |
+
+The runtime's own `Program ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL invoke`
+and `success` lines still appear, and failed instructions still return the same
+error codes. Identify the instruction from its data instead: an empty payload
+or `0` is `Create`, `1` is `CreateIdempotent`, `2` is `RecoverNested`, and `3`
+is `CreateWithArgs`.
+
+### Inner Instructions
+
+p-ATA reaches the same end state as the current program through a different
+set of cross-program calls:
+
+| Step                 | Current program                                                                                                     | p-ATA                                                                                                                                                 |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Size the account     | `GetAccountDataSize` on the token program                                                                           | SPL Token: no call. Token-2022: calculated from the mint, with `GetAccountDataSize` only as a fallback                                                |
+| Create the account   | System `CreateAccount`, or `Transfer` (if needed), `Allocate`, and `Assign` when the address already holds lamports | System `CreateAccountAllowPrefund` in both cases                                                                                                      |
+| Initialize           | `InitializeImmutableOwner`, then `InitializeAccount3`, as two calls                                                 | SPL Token: `InitializeAccount3` alone, or `InitializeAccount` when `CreateWithArgs` passes the rent sysvar. Token-2022: one `batch` call holding both |
+| Recover a nested ATA | `TransferChecked`, then `CloseAccount`, as two calls                                                                | One `batch` call holding both                                                                                                                         |
+
+The `batch` instruction is the one p-token introduced, and Token-2022 has
+supported it since its
+[program v11.0.0 release](https://github.com/solana-program/token-2022/releases/tag/program%40v11.0.0).
+A parser that looks for a system `CreateAccount` under an ATA instruction to
+detect new token accounts will miss every one created by p-ATA. Decode `batch`
+to see the instructions it carries, or detect new token accounts from the
+resulting account state.
+
+### Rollout Status
+
+As of December 2026:
+
+- SIMD-0567 is merged into the SIMD repository.
+- The feature gate is implemented in Agave v4.5 and Firedancer v26.11, the
+  releases that ship p-ATA as part of Solana 2.0.
+- The gate is not active on mainnet, devnet, or testnet. Its activation date
+  has not been set.
+- The ATA program cannot be invoked in the slot where the gate activates.
+  Transactions that call it in that one slot fail and succeed on retry.
+- p-ATA builds on two features already active on mainnet:
+  [SIMD-0312](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0312-create-account-allow-prefund.md),
+  which adds `CreateAccountAllowPrefund`, and
+  [SIMD-0449](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0449-direct-account-pointers-in-program-input.md),
+  which lets programs read accounts through direct pointers.
