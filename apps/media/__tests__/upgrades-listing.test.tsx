@@ -36,6 +36,7 @@ function upgrade(
     metrics: [],
     release: null,
     order: null,
+    phases: [],
   };
 }
 
@@ -106,6 +107,47 @@ describe("upgrade listing", () => {
     expect(markup.indexOf("Agave 4.1")).toBeGreaterThan(betaIndex);
     expect(markup).toContain("1 release");
     expect(markup).toContain('<h4 class="m-0');
+  });
+
+  it("leads with the soonest versions and lists completed ones newest first", () => {
+    const live = [upgrade("feat-live", "live")];
+    const markup = render([
+      { ...protocol, key: "done-old", name: "Done Old", upgrades: live },
+      { ...protocol, key: "done-new", name: "Done New", upgrades: live },
+      {
+        ...protocol,
+        key: "next",
+        name: "Next Version",
+        upgrades: [upgrade("feat-next", "pending_activation")],
+      },
+      {
+        ...protocol,
+        key: "later",
+        name: "Later Version",
+        status: "planned",
+        upgrades: [upgrade("feat-later", "in_development")],
+      },
+      {
+        ...protocol,
+        key: "unscheduled",
+        name: "Unscheduled",
+        kind: null,
+        status: null,
+        clients: [],
+        upgrades: [upgrade("feat-someday", "planned")],
+      },
+    ]);
+
+    const order = [
+      "Next Version",
+      "Later Version",
+      "Unscheduled",
+      "Completed",
+      "Done New",
+      "Done Old",
+    ].map((text) => markup.indexOf(text));
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
   it("hides the stage filter when every upgrade is in the same stage", () => {

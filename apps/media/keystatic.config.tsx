@@ -52,6 +52,14 @@ const defaultAuthorRelationship = () => {
   };
 };
 
+const upgradeStageOptions = [
+  { label: "Planned", value: "planned" },
+  { label: "In Development", value: "in_development" },
+  { label: "Pending Feature Activation", value: "pending_activation" },
+  { label: "Partially Activated", value: "partially_active" },
+  { label: "Live on Mainnet", value: "live" },
+] as const;
+
 // Background options for section blocks (exported for use in components)
 export const backgroundOptions = [
   { label: "Default", value: "bg-default" },
@@ -203,16 +211,7 @@ export default config({
           label: "Stage",
           description:
             "Standardized rollout stage shown as the upgrade's badge.",
-          options: [
-            { label: "Planned", value: "planned" },
-            { label: "In Development", value: "in_development" },
-            {
-              label: "Pending Feature Activation",
-              value: "pending_activation",
-            },
-            { label: "Partially Activated", value: "partially_active" },
-            { label: "Live on Mainnet", value: "live" },
-          ],
+          options: upgradeStageOptions,
           defaultValue: "in_development",
         }),
         metrics: fields.array(
@@ -268,6 +267,31 @@ export default config({
           description:
             "Manual sort position within this upgrade's release. Lower numbers appear first; leave blank to sort by publish date.",
         }),
+        phases: fields.array(
+          fields.object({
+            release: fields.relationship({
+              label: "Protocol Version",
+              collection: "releases",
+              validation: { isRequired: true },
+            }),
+            stage: fields.select({
+              label: "Stage",
+              options: upgradeStageOptions,
+              defaultValue: "in_development",
+            }),
+            subtitle: fields.text({
+              label: "Subtitle",
+              description:
+                "What this phase delivers, shown in its row. Leave blank to use the upgrade's subtitle.",
+            }),
+          }),
+          {
+            label: "Rollout Phases",
+            description:
+              "For an upgrade that rolls out across protocol versions. Each phase is its own row on /upgrades, under its version, linking to this article. When set, the phases replace the single row placed by Protocol Version and Stage.",
+            itemLabel: (props) => props.fields.release.value || "Phase",
+          },
+        ),
         categories: fields.array(
           fields.object({
             category: fields.relationship({

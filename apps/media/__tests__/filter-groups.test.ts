@@ -19,6 +19,7 @@ function upgrade(overrides: Partial<UpgradeListItem>): UpgradeListItem {
     metrics: [],
     release: null,
     order: null,
+    phases: [],
     ...overrides,
   };
 }
