@@ -110,7 +110,12 @@ export default async function HomePage({ params }: PageProps) {
       <HeroWaveWrapper>
         <HomepageHero />
       </HeroWaveWrapper>
-      <VelocityMarquee text={tHome("marquee")} />
+      <VelocityMarquee
+        items={tHome("marquee")
+          .split("/")
+          .map((item) => item.trim())
+          .filter(Boolean)}
+      />
       <EventLineup edition="upcoming" />
       <StayUpdated />
       <EventLineup edition="past" />

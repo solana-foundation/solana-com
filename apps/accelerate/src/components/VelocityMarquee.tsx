@@ -13,18 +13,20 @@ import {
 } from "motion/react";
 
 /** Copies of the phrase per half; two halves make the loop seamless. */
-const COPIES = 4;
+const COPIES = 6;
 
 /**
- * A band of outlined type that drifts on its own and is pushed along, and
- * leaned over, by scroll speed. The phrase is read once by assistive
- * technology; the repeats are decorative. Holds still under reduced motion.
+ * A ticker of the event's facts, split by green slashes, that drifts on its
+ * own and is pushed along, and leaned over, by scroll speed. It fades out at
+ * both edges. The phrase is read once by assistive technology; the repeats
+ * are decorative. Holds still under reduced motion.
  */
 export function VelocityMarquee({
-  text,
+  items,
   className = "",
 }: {
-  text: string;
+  /** The facts to repeat, in order, such as the event name, date, and city. */
+  items: string[];
   className?: string;
 }) {
   const reducedMotion = useReducedMotion();
@@ -55,23 +57,27 @@ export function VelocityMarquee({
 
   return (
     <div
-      className={`relative overflow-hidden bg-black py-5 md:py-7 ${className}`}
+      className={`relative overflow-hidden bg-black py-4 md:py-5 ${className}`}
     >
-      <p className="sr-only">{text}</p>
-      <motion.div
-        aria-hidden="true"
-        className="flex w-max whitespace-nowrap"
-        style={{ x, skewX: reducedMotion ? 0 : skew }}
-      >
-        {phrases.map((index) => (
-          <span
-            key={index}
-            className="px-4 text-[30px] font-light uppercase leading-none tracking-[1.5px] text-transparent [-webkit-text-stroke:1px_rgba(255,255,255,0.55)] md:px-8 md:text-[44px] lg:text-[60px]"
-          >
-            {text}
-          </span>
-        ))}
-      </motion.div>
+      <p className="sr-only">{items.join(" / ")}</p>
+      <div className="[mask-image:linear-gradient(to_right,transparent,black_12%,black_88%,transparent)]">
+        <motion.div
+          aria-hidden="true"
+          className="flex w-max whitespace-nowrap text-sm uppercase leading-none tracking-[0.15em] text-accelerate-gray-light md:text-lg lg:text-xl"
+          style={{ x, skewX: reducedMotion ? 0 : skew }}
+        >
+          {phrases.map((index) => (
+            <span key={index} className="flex">
+              {items.map((item) => (
+                <span key={item} className="flex">
+                  <span>{item}</span>
+                  <span className="px-4 text-accelerate-green md:px-6">/</span>
+                </span>
+              ))}
+            </span>
+          ))}
+        </motion.div>
+      </div>
     </div>
   );
 }

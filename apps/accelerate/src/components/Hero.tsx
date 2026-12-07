@@ -255,7 +255,7 @@ export function Hero({
         </div>
       </section>
       <VelocityMarquee
-        text={`${t("hero.title")} / ${t("hero.dateLocation")} /`}
+        items={[t("hero.title"), ...t("hero.dateLocation").split(" / ")]}
       />
     </>
   );
