@@ -139,6 +139,7 @@ import { solayer } from "./records/solayer";
 import { solblaze } from "./records/solblaze";
 import { solflare } from "./records/solflare";
 import { solpay } from "./records/solpay";
+import { spectrumNodes } from "./records/spectrum-nodes";
 import { spi } from "./records/spi";
 import { squads } from "./records/squads";
 import { stablecard } from "./records/stablecard";
@@ -313,6 +314,7 @@ export const companies = [
   solblaze,
   solflare,
   solpay,
+  spectrumNodes,
   spi,
   squads,
   stablecard,
