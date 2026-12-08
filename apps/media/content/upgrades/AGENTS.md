@@ -54,7 +54,9 @@ voice, required structure, Keystatic frontmatter, and sourcing expectations for
   reader has to run it, and then give the exact release: "Agave v4.4.1 or
   Firedancer v26.10.8 or later." See [Protocol Versions](#protocol-versions).
 - Backtick anything a reader would type or grep: field names, error codes, RPC
-  methods, CLI commands, feature-gate addresses.
+  methods, CLI commands, feature-gate addresses. Headings are the exception:
+  keep them plain text ("Nested ATA Recovery", not "`RecoverNested` Extensions")
+  and name the identifier in the first sentence below.
 - SIMDs as `SIMD-0296` — four digits, hyphenated.
 
 ## Required Structure
@@ -81,7 +83,10 @@ affected audience's panel and fuller detail under `## Technical Details`.
    <FeatureActivationStatus featureAddress="<gate address>" />
    ```
 
-   Repeat the component once per gate for an upgrade with several.
+   Repeat the component once per gate for an upgrade with several. The component
+   reads live cluster state, so do not restate per-cluster activation status in
+   prose ("As of December, the gate is not active on mainnet"); it goes stale
+   within days.
 
 5. **`## Does This Affect Me?`**: an `<AudienceGroup>` with one `<Audience>`
    panel per role, in this order: `For Users`, `For Developers`,

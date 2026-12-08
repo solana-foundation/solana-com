@@ -60,6 +60,18 @@ export const upgradeDiagramOptions = [
     description: "Where the authorized instructions run in each implementation",
   },
   {
+    label: "RPC 2.0: data flow",
+    value: "rpc-data-flow",
+    description:
+      "How chain data reaches Cloudbreak and Superbank in an operator deployment",
+  },
+  {
+    label: "RPC 2.0: request routing",
+    value: "rpc-request-routing",
+    description:
+      "Which service answers each JSON-RPC method before and after Agave v5.0",
+  },
+  {
     label: "loaded account bytes running total",
     value: "tx-account-bytes",
     description:
