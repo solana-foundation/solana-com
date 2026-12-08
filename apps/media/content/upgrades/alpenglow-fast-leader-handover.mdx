@@ -1,0 +1,141 @@
+---
+title: Alpenglow Fast Leader Handover
+description: >-
+  Fast leader handover lets an Alpenglow leader start its block before its
+  parent is certified. When the network skips that parent, the leader switches
+  to a new one, so one slot can carry two banks. Indexers and Geyser consumers
+  must buffer per (slot, bank_id).
+subtitle: Leaders start building early, so one slot can carry more than one bank
+publishedAt: 2026-12-08T00:00:00.000Z
+status: published
+author: solana-foundation
+stage: in_development
+release: solana-2-0
+metrics:
+  - value: "<1%"
+    label: Slots Anza expects to carry a second bank
+  - value: (slot, bank_id)
+    label: The key every streaming pipeline needs
+additionalResources:
+  - label: Alpenglow guide
+    url: /upgrades/alpenglow
+  - label: SIMD-0326 forum discussion
+    url: https://forum.solana.com/t/simd-0326-proposal-for-the-new-alpenglow-consensus-protocol/4236
+categories:
+  - category: upgrades
+tags:
+  - tag: announcements
+---
+
+# Alpenglow Fast Leader Handover
+
+December 2026 • Solana Foundation
+
+Under [Alpenglow](/upgrades/alpenglow), a leader waits for its parent block to
+be certified before it builds. A slot gets a second candidate block only when
+a leader signs two different blocks for the same slot. On mainnet that has so
+far happened only by accident, when an operator ran a primary and a hot spare
+at the same time.
+Fast leader handover lets a leader start on the parent it expects to be
+notarized. If the network votes to skip that parent, the leader switches to a
+new one for the rest of its window.
+
+This means some slots carry two banks: one for the abandoned parent and one for
+the new parent. Most readers need do nothing. If you stream block data through
+Geyser or gRPC, finish the bank-aware migration from the
+[Alpenglow guide](/upgrades/alpenglow#breaking-change-one-slot-can-contain-more-than-one-bank)
+before Solana 2.0 activates this feature.
+
+|                                  |                                                                                                                                    |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Protocol Version                 | Solana 2.0, supported by Agave v4.5 and Firedancer v27.01                                                                          |
+| Mainnet Adoption                 | ~[December 7, 2026](https://github.com/anza-xyz/agave/wiki/v4.5-Release-Schedule)                                                  |
+| Expected Mainnet Activation Date | Not before [December 14, 2026](https://github.com/anza-xyz/agave/wiki/v4.5-Release-Schedule)                                       |
+| Devnet Activation                | Not yet scheduled                                                                                                                  |
+| Breaking Change?                 | Yes, for streaming pipelines that key blocks on slot alone                                                                         |
+| Indexing Changes Required?       | Yes. Buffer per `(slot, bank_id)` and keep only the bank that reaches `Confirmed`                                                  |
+| Feature Gate                     | [`FLh2kvwNhDNN6kkQrwdDQ4p5FrgdqxnwykgMUryABRwT`](https://explorer.solana.com/address/FLh2kvwNhDNN6kkQrwdDQ4p5FrgdqxnwykgMUryABRwT) |
+| Proposal                         | [SIMD-0326](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0326-alpenglow.md)               |
+
+Current feature gate activation status:
+
+<FeatureActivationStatus featureAddress="FLh2kvwNhDNN6kkQrwdDQ4p5FrgdqxnwykgMUryABRwT" />
+
+## Does This Affect Me?
+
+<AudienceGroup>
+<Audience title="For Users" summary="No action needed.">
+
+Nothing changes about how you sign, send, or approve transactions.
+
+</Audience>
+
+<Audience title="For Developers" summary="No action needed unless you stream block data. JSON-RPC and WebSocket are unchanged.">
+
+Fast leader handover does not change the SVM, transaction formats, fees, or
+JSON-RPC and WebSocket responses. If your application only sends transactions
+and reads account state, there is nothing to migrate.
+
+</Audience>
+
+<Audience title="For Validator Operators" summary="Run Agave v4.5 or Firedancer v27.01 or later before Solana 2.0 activates.">
+
+Fast leader handover ships behind a feature gate in Solana 2.0. There is
+nothing to configure.
+
+</Audience>
+
+<Audience title="For Indexers and RPC Providers" summary="Yes, if you stream through Geyser or gRPC. Buffer per (slot, bank_id) before this feature activates. Yellowstone users can upgrade instead.">
+
+Agave 4.3 already adds `bank_id` to every Geyser and gRPC event. Fast leader
+handover turns a second bank per slot from an accident into a regular, if rare,
+event.
+
+| If you                                        | Breaking? | What you have to do                                                                                                                                                                                                                                 |
+| --------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Subscribe** to whole blocks via Yellowstone | No        | Upgrade to [`v16.0.0-rc10+solana.4.3.0`](https://github.com/rpcpool/yellowstone-grpc/releases/tag/v16.0.0-rc10%2Bsolana.4.3.0) or later. It buffers for you. [Details](/upgrades/alpenglow#breaking-change-one-slot-can-contain-more-than-one-bank) |
+| **Stream** transactions, accounts, or entries | **Yes**   | Key buffers on `(slot, bank_id)`, not `slot`. Keep the bank that reaches `Confirmed` and drop the rest. [Details](/upgrades/alpenglow#breaking-change-one-slot-can-contain-more-than-one-bank)                                                      |
+| **Maintain** a Geyser plugin                  | **Yes**   | Use the bank-aware callbacks and handle `notify_entry_update_parent` and `notify_deshred_update_parent`. [Details](/upgrades/alpenglow#breaking-change-geyser-callbacks-become-bank-aware)                                                          |
+| **Merge** feeds from more than one provider   | **Yes**   | Buffer per connection and reconcile on the blockhash, never on `bank_id`. [Details](/upgrades/alpenglow#breaking-change-merging-streams-from-multiple-providers)                                                                                    |
+| **Read** blocks through JSON-RPC or WebSocket | No        | Nothing to do.                                                                                                                                                                                                                                      |
+
+If your pipeline groups events by slot only, it merges both banks into one
+block without raising an error. At `processed`
+you can see events from the abandoned bank before the UpdateParent marker
+arrives. That bank never reaches `Confirmed`.
+
+Don't try to decide which bank wins. Consensus decides that, and `bank_id`
+values carry no order, so the only thing you can learn from comparing two of
+them is whether they are the same bank.
+
+For working code, see Yellowstone's
+[`block_reconstruction_v2.rs`](https://github.com/rpcpool/yellowstone-grpc/blob/v16.0.0-rc10%2Bsolana.4.3.0/yellowstone-grpc-geyser/src/block_reconstruction_v2.rs)
+and [yellowstone-block-machine](https://github.com/rpcpool/yellowstone-block-machine/tree/4.3-transition).
+Yellowstone's plugin does not implement the two UpdateParent callbacks. It
+relies on per-`bank_id` buffering and seals only the confirmed bank.
+
+</Audience>
+</AudienceGroup>
+
+## Technical Details
+
+### How the Handover Works
+
+Without fast leader handover, a leader waits for its parent to be certified.
+With it, the leader starts on the parent it expects to be notarized. If the
+network votes to skip that parent instead, the leader emits an UpdateParent
+marker
+([SIMD-0337](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0337-parent-ready-update-marker.md))
+and restarts on the new parent for the time remaining in its window.
+
+The whitepaper describes this as the same block continuing under a new parent.
+Inside the validator it produces a new bank, and to Geyser a new bank is a new
+block. That is why the change reaches indexers. See
+[Slots, Blocks, and Banks](/upgrades/alpenglow#slots-blocks-and-banks) for the
+full picture.
+
+The under 1% figure is an expectation, not a constant. It depends on how often
+the network skips a parent, and that changes with network conditions. Do not
+build a pipeline that only works when the case is rare. Anza added `bank_id` in
+Agave 4.3, a full protocol version early, so you can adopt it while a buffering
+bug still has little impact.

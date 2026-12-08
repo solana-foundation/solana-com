@@ -128,14 +128,32 @@ upgrades need action and link to those articles.
 Two columns, with an empty header row. Which rows to include depends on whether
 the upgrade has shipped:
 
-| Row                                | Notes                                                                           |
-| ---------------------------------- | ------------------------------------------------------------------------------- |
-| `Protocol Version`                 | Once assigned: `Solana 1.0, supported by Agave v4.4.1 and Firedancer v26.10.8`. |
-| `Expected Mainnet Activation Date` | Before activation. Becomes `Mainnet Activation` once the upgrade is live.       |
-| `Devnet Activation`                | Devnet, or devnet and testnet together.                                         |
-| `Breaking Change?`                 | `Yes` or `No`, plus a short qualifier.                                          |
-| `Indexing Changes Required?`       | `Yes` or `No`, plus what has to change.                                         |
-| `Feature Gate`                     | The gate address, for upgrades that ship behind one.                            |
+| Row                                | Notes                                                                                                                       |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `Protocol Version`                 | Once assigned: `Solana 1.0, supported by Agave v4.4.1 and Firedancer v26.10.8`.                                             |
+| `Mainnet Adoption`                 | Before activation: `~<date>` when the client release is recommended for general adoption. Removed once the upgrade is live. |
+| `Expected Mainnet Activation Date` | Before activation. Becomes `Mainnet Activation` once the upgrade is live.                                                   |
+| `Devnet Activation`                | Devnet, or devnet and testnet together.                                                                                     |
+| `Breaking Change?`                 | `Yes` or `No`, plus a short qualifier.                                                                                      |
+| `Indexing Changes Required?`       | `Yes` or `No`, plus what has to change.                                                                                     |
+| `Feature Gate`                     | The gate address, for upgrades that ship behind one.                                                                        |
+
+Take both mainnet dates from the Anza release schedule for the release the
+feature first ships in, such as the
+[v4.5 Release Schedule](https://github.com/anza-xyz/agave/wiki/v4.5-Release-Schedule),
+and link each date to that schedule:
+
+- `Mainnet Adoption`: the "Recommend vX for general adoption" milestone, when
+  the implementation should be ready. The date is approximate, so prefix it with
+  a tilde: `~[December 7, 2026](<schedule>)`.
+- `Expected Mainnet Activation Date`: the mainnet "Begin vX feature activation"
+  (or "Resume feature activation") milestone, written as
+  `Not before [December 14, 2026](<schedule>)`. The gate may activate on any
+  epoch from that date on.
+
+Once the gate activates on mainnet, replace both rows with a single
+`Mainnet Activation` row giving the real epoch, date, and approximate UTC time
+(see [Keeping an Article Current](#keeping-an-article-current)).
 
 ## MDX Skeleton
 
@@ -294,15 +312,23 @@ phases:
   - release: agave-4-2
     stage: live
     subtitle: Steps 1–2 cut rent 27%, from 6,960 to 5,080 lamports per byte
+    metric:
+      value: 27%
+      label: Rent reduction from steps 1–2
   - release: solana-2-0
     stage: pending_activation
     subtitle:
       Steps 3–5 cut rent to 696 lamports per byte, 90% below the original
+    metric:
+      value: 90%
+      label: Rent reduction once steps 3–5 land
 ```
 
 When `phases` is set, it replaces the single row that `release` and `stage`
 would place. Keep `stage` for the article as a whole: it is the badge on the
-article page, and `metrics` show only there, not on phase rows. A version
+article page, and the article's `metrics` show only there, because they describe
+the whole rollout. Give each phase its own `metric` for the number in its row,
+true for that phase alone; leave it out and the row shows none. A version
 collapses as done once its own phase is `live`, while the later phases stay
 listed as in flight under their versions.
 

@@ -20,6 +20,14 @@ function rpcUrl(cluster: Cluster): string {
   return process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com";
 }
 
+function explorerUrl(cluster: Cluster, featureAddress: Address): string {
+  const url = `https://explorer.solana.com/address/${featureAddress}`;
+  if (cluster === "Testnet") return `${url}?cluster=testnet`;
+  if (cluster === "Devnet") return `${url}?cluster=devnet`;
+
+  return url;
+}
+
 const getCachedFeatureActivationStatus = unstable_cache(
   async (
     cluster: Cluster,
@@ -64,7 +72,16 @@ async function FeatureActivationStatusRow({
   return (
     <tr className="border-b border-white/10">
       <td className="px-6 py-4 text-base text-gray-300">{cluster}</td>
-      <td className="px-6 py-4 text-base text-gray-300">{statusLabel()}</td>
+      <td className="px-6 py-4 text-base text-gray-300">
+        <a
+          href={explorerUrl(cluster, featureAddress)}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline decoration-white/30 underline-offset-4 hover:text-white hover:decoration-white"
+        >
+          {statusLabel()}
+        </a>
+      </td>
     </tr>
   );
 }
