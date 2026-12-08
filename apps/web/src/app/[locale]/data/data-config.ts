@@ -63,7 +63,6 @@ export const rpcRegionOptions = [
 
 export const rpcInfraOptions = [
   { label: "TSW", sourceValue: "tsw", value: "tsw" },
-  { label: "LAT", sourceValue: "latitude", value: "lat" },
   { label: "AWS", sourceValue: "aws", value: "aws" },
   { label: "GCP", sourceValue: "gcp", value: "gcp" },
 ] as const;
@@ -140,15 +139,6 @@ const rpcRegionSourceValuesByInfra: Record<
     tyo: ["tyo2"],
     sgp: ["sgp2"],
   },
-  lat: {
-    nyc: ["nyc"],
-    lax: ["lax"],
-    lon: ["lon"],
-    fra: ["fra"],
-    ams: ["ams"],
-    tyo: ["tyo"],
-    sgp: ["sgp"],
-  },
   aws: {
     iad: ["us-east-1"],
     sfo: ["us-west-1"],
@@ -180,7 +170,6 @@ function getConfiguredRpcRegions(infra: RpcLatencyInfra) {
 export const fallbackRpcRegionsByInfra: RpcLatencyFiltersResponse["regionsByInfra"] =
   {
     tsw: getConfiguredRpcRegions("tsw"),
-    lat: getConfiguredRpcRegions("lat"),
     aws: getConfiguredRpcRegions("aws"),
     gcp: getConfiguredRpcRegions("gcp"),
   };
@@ -221,7 +210,6 @@ export function getRpcRegionsByInfra(
 
   return {
     tsw: getRegions("tsw"),
-    lat: getRegions("lat"),
     aws: getRegions("aws"),
     gcp: getRegions("gcp"),
   };
@@ -247,7 +235,6 @@ function buildRpcRegionParamAliases() {
 
 const rpcRegionParamAliases = buildRpcRegionParamAliases();
 const rpcInfraParamAliases: Partial<Record<string, RpcLatencyInfra>> = {
-  latitude: "lat",
   terraswitch: "tsw",
 };
 
