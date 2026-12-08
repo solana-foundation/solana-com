@@ -90,20 +90,20 @@ until the provider or the app fixes it.
 
 </Audience>
 
-<Audience title="For Developers" summary="No code changes if your RPC provider serves RPC 2.0. Check with your provider before it upgrades to Agave v5.0, and request confirmed, not processed.">
+<Audience title="For Developers" summary="No code changes for most apps that use an RPC provider. Request confirmed rather than processed, and plan for local tests on solana-test-validator.">
 
-| If you                                                                                                                | Breaking? | What you have to do                                                                                                                                                                  |
-| --------------------------------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Read** accounts or token balances (`getAccountInfo`, `getMultipleAccounts`, `getBalance`, `getTokenAccountBalance`) | **Yes**   | Ask your provider how it will serve them. On a partial Cloudbreak index, an account outside it reads as `null`. [Details](#breaking-change-account-methods-move-to-cloudbreak)       |
-| **Scan** accounts (`getProgramAccounts`, `getTokenAccountsByOwner`, `getTokenAccountsByDelegate`)                     | **Yes**   | Ask which programs your provider indexes, and request `confirmed`. Anchor's `AnchorProvider` defaults to `processed`. [Details](#breaking-change-account-methods-move-to-cloudbreak) |
-| **Send** transactions and wait for confirmation (`getLatestBlockhash`, `getSignatureStatuses`)                        | **Yes**   | Ask whether your provider runs Superbank's head cache. Without it, confirmation waits time out. [Details](#breaking-change-history-methods-move-to-superbank)                        |
-| **Read** blocks, transactions, or signatures (`getTransaction`, `getBlock`, `getSignaturesForAddress`)                | **Yes**   | Ask your provider how it will serve them. [Details](#breaking-change-history-methods-move-to-superbank)                                                                              |
-| **Test** against `solana-test-validator`                                                                              | **Yes**   | It is built from Agave and drops the moved methods. [Details](#testing-locally)                                                                                                      |
-| **Simulate** or submit transactions (`simulateTransaction`, `sendTransaction`)                                        | **No**    | Nothing to do. Both stay in Agave.                                                                                                                                                   |
+Your RPC provider decides which service answers each method, behind the
+endpoint URL you already use. The methods you call, and the code that calls
+them, stay the same.
 
-If a read that used to work starts returning `-32601 Method not found`, the
-endpoint is sending it to a node that no longer serves it. Point that method at
-an endpoint that serves RPC 2.0.
+| If you                                                                            | Breaking?       | What you have to do                                                                                                                                 |
+| --------------------------------------------------------------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Read** accounts, token balances, or transaction history through an RPC provider | **No**          | Nothing to change. Ask your provider when it will serve these methods from RPC 2.0. [Details](#breaking-change-reads-move-behind-your-rpc-endpoint) |
+| **Request** `processed` commitment, as Anchor's `AnchorProvider` does by default  | **Yes**         | Request `confirmed`. [Details](#breaking-change-reads-move-behind-your-rpc-endpoint)                                                                |
+| **Test** against `solana-test-validator`                                          | **Yes**         | It is built from Agave and drops the moved methods. [Details](#testing-locally)                                                                     |
+| **Run** your own Agave RPC node                                                   | **Yes**         | Deploy Cloudbreak and Superbank before you upgrade, as in the RPC providers panel below. [Details](#where-each-method-goes)                         |
+| **Use** the public `api.*.solana.com` endpoints                                   | **Not decided** | Their plan has not been announced. [Details](#what-is-not-decided-yet)                                                                              |
+| **Simulate** or submit transactions (`simulateTransaction`, `sendTransaction`)    | **No**          | Nothing to do. Both stay in Agave.                                                                                                                  |
 
 </Audience>
 
@@ -204,6 +204,9 @@ curl -s https://your-rpc-endpoint \
 
 ## Breaking Changes in Detail
 
+App developers who use an RPC provider need only the first panel. The rest is
+for teams that run their own RPC nodes.
+
 **Every removal fails loudly.** A method Agave v5.0 no longer serves is not
 registered, so a call returns the standard JSON-RPC error
 `-32601 Method not found`. The risk is in the replacement: a few RPC 2.0
@@ -211,7 +214,37 @@ behaviors return a plausible answer that differs from Agave's, without an
 error. Each one is called out below.
 
 <AudienceGroup>
-<Audience title="For Developers and RPC Operators: Account Methods" summary="Fourteen account methods move to Cloudbreak. A partial index makes real accounts read as missing, with no error.">
+<Audience title="For App Developers" summary="Most apps need no code changes. Request confirmed rather than processed, and know the symptoms of an endpoint that has not finished migrating.">
+
+### Breaking Change: Reads Move Behind Your RPC Endpoint
+
+An RPC provider routes each method to Cloudbreak, Superbank, or Agave behind the
+endpoint URL you already use. Method names and parameters do not change. Kit and
+web3.js confirm transactions over WebSocket subscriptions, which stay in Agave.
+
+Two things to change now:
+
+- **Request `confirmed`, not `processed`.** RPC 2.0 rejects `processed` for
+  most reads by default. Kit already requests `confirmed`. Anchor's
+  `AnchorProvider.env()` and `AnchorProvider.local()` open a `processed`
+  connection, so create your own `Connection` at `confirmed` and pass it to
+  `AnchorProvider`.
+- **Plan for local tests.** `solana-test-validator` drops the moved methods from
+  Agave v5.0 ([details](#testing-locally)).
+
+If something breaks, it looks like one of these:
+
+| You see                                                                       | Likely cause                                                      | What to do                                                                |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `-32601 Method not found` on a read                                           | The request reached an Agave v5.0 node, which no longer serves it | Ask your provider, or send that method to an endpoint that serves RPC 2.0 |
+| `-32602` on `getProgramAccounts`, `getLatestBlockhash`, or another read       | The request used `processed`                                      | Request `confirmed`                                                       |
+| `-32010` on `getProgramAccounts`                                              | The provider does not index that program                          | Ask your provider to index it                                             |
+| An account you know exists returns `null`, or a balance of `0`, with no error | The provider indexes only some programs                           | Ask your provider to serve point reads from a full index                  |
+| Polling `getSignatureStatuses` returns `null` for a transaction that landed   | The provider does not serve recent signature statuses             | Confirm over a WebSocket subscription, or ask your provider               |
+
+</Audience>
+
+<Audience title="For RPC Operators: Account Methods" summary="Fourteen account methods move to Cloudbreak. A partial index makes real accounts read as missing, with no error.">
 
 ### Breaking Change: Account Methods Move to Cloudbreak
 
@@ -258,8 +291,9 @@ Three Cloudbreak behaviors do not fail loudly:
   `getBalance`, `getTokenAccountBalance`, `getTokenSupply`, and `getSlot`, and
   only with the `[processed-accounts]` module. For every other method,
   including the account scans, the default rejects `processed` with `-32602`.
-  Anchor's `AnchorProvider` defaults to `processed`, so set
-  `commitment: "confirmed"` in its options. If the operator sets
+  Anchor clients send `processed` by default
+  ([details](#breaking-change-reads-move-behind-your-rpc-endpoint)). If the
+  operator sets
   `processed-commitment = "use-confirmed"`, Cloudbreak serves confirmed state
   instead, with no error.
 - **A node without a snapshot reports healthy on partial data.** Seed from a
@@ -267,7 +301,7 @@ Three Cloudbreak behaviors do not fail loudly:
 
 </Audience>
 
-<Audience title="For Developers and RPC Operators: History Methods" summary="Fifteen history methods move to Superbank, including getLatestBlockhash and getSignatureStatuses. Both need the head cache to behave like Agave.">
+<Audience title="For RPC Operators: History Methods" summary="Fifteen history methods move to Superbank, including getLatestBlockhash and getSignatureStatuses. Both need the head cache to behave like Agave.">
 
 ### Breaking Change: History Methods Move to Superbank
 
