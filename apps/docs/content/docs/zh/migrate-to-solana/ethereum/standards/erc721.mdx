@@ -1,0 +1,192 @@
+---
+title: "Solana 上的 ERC721：无需合约的 NFT"
+sidebarTitle: "ERC721：非同质化代币"
+description: "将 ERC721 映射到 Solana NFT：用 mint 地址取代 token ID、Metaplex 元数据、NFT 标准、转账，以及 @solana/kit 示例。"
+type: guide
+---
+
+ERC721 集合是一个记录每个 token ID 归属的合约。而 Solana NFT 是由一组独立账户构成的，由其自身地址标识，并不存在集合合约。本指南将每个 ERC721 概念映射到对应的 Solana 概念。
+
+## NFT 在 Solana 上如何运作 [#how-nfts-work]
+
+在最初的 Solana NFT 模型中，NFT 就是供应量为 1 的代币。[Token Program](/developers/docs/tokens) 拥有 mint 以及持有者的 token account，另有一个元数据账户用于存放名称、符号和 URI。这里不存在 token ID：每个 NFT 都有自己的 mint 地址。
+
+如果你还没有阅读 [ERC20 指南](/developers/docs/migrate-to-solana/ethereum/standards/erc20)，请先从那里开始。其中介绍了 mint account 和 token account，NFT 会复用它们。
+
+| 组成部分 | ERC721 | Solana |
+| --- | --- | --- |
+| 标识符 | 合约地址加 `tokenId` | NFT 的 mint 地址 |
+| 所有权 | 合约中的所有者映射 | 持有该唯一一个单位的 token account 的所有者 |
+| 元数据 | 合约上的 `tokenURI()` | 包含名称、符号和 URI 的元数据账户 |
+| 集合 | 合约 | 一个集合 NFT，每个条目都引用它，并由集合的权限方进行验证 |
+| 供应量上限 | 合约逻辑 | 供应量为 1，小数位数为 0。master edition 账户持有铸造权限，因此无法再铸造更多。 |
+| 版税 | ERC2981，市场可选择是否遵循 | 元数据中的卖方费用。部分标准会限制只能向支付该费用的程序转账。 |
+
+## 选择 NFT 标准 [#standards]
+
+ERC721 只是一种接口。Solana 有多种 NFT 标准，它们在钱包支持度、成本和功能之间各有取舍：
+
+<Columns cols={2}>
+<Card title="Metaplex Token Metadata" href="/developers/docs/tokens/metaplex" arrow>
+
+供应量为 1 的 Token Program mint，外加元数据账户和 edition 账户。钱包和市场对其支持广泛。
+
+</Card>
+<Card title="Metaplex Core" href="https://www.metaplex.com/docs/smart-contracts/core">
+
+每个 NFT 对应一个账户，并通过插件支持版税、冻结和属性。由于创建的账户更少，铸造成本更低。
+
+</Card>
+<Card title="压缩 NFT" href="https://www.metaplex.com/docs/smart-contracts/bubblegum-v2">
+
+链上只存储每个 NFT 的哈希，保存在由 Metaplex Bubblegum 管理的 Merkle 树账户中。NFT 数据由索引器提供。适用于条目数量极其庞大的集合。
+
+</Card>
+<Card title="Token Extensions" href="/developers/docs/tokens/extensions/dynamic-metadata-nft" arrow>
+
+一种 Token Extensions mint，将元数据直接存储在 mint 上，无需单独的元数据程序。
+
+</Card>
+</Columns>
+
+本指南其余部分使用 Metaplex Token Metadata，它最接近 ERC721 开发者对 mint 和转账的理解方式。Core 和压缩 NFT 在执行相同操作时使用各自的指令。
+
+## Solana 上的 ERC721 函数 [#function-map]
+
+使用 Token Metadata 时，ERC721 函数对应于账户读取和 Token Program 指令。
+
+| ERC721 | Solana | 映射方式 |
+| --- | --- | --- |
+| `name()`、`symbol()` | 元数据字段 | 从 NFT 的元数据账户中读取 `name` 和 `symbol`。 |
+| `tokenURI()` | 元数据 `uri` | 从元数据账户中读取 `uri`。它指向包含图片和属性的链下 JSON。 |
+| `ownerOf()` | token account 所有者 | 找到持有该 NFT 唯一一个单位的 token account，并读取其所有者。 |
+| `balanceOf()` | 索引器查询 | 通过支持数字资产标准（DAS）API 的 RPC 提供商列出某个钱包的 NFT。 |
+| `transferFrom()` | `TransferChecked` | 将 1 个单位（小数位数为 0）转入接收方的 token account。 |
+| `safeTransferFrom()` | 无对应项 | Solana 没有接收方回调。转账的目标是一个必须已存在的 token account，但不会检查其所有者是否能够移动该 NFT，因此请自行验证接收方地址。 |
+| `approve()` | 委托方（delegate） | 在该 NFT 的 token account 上批准一个委托方。 |
+| `setApprovalForAll()` | 无对应项 | 委托以 token account 为单位。没有任何操作员可以移动某个钱包持有的全部 NFT。 |
+
+## 铸造 NFT [#mint-an-nft]
+
+铸造 ERC721 代币需要调用集合合约上的函数。而使用 Token Metadata 铸造，则会在一笔交易中创建 NFT 的各个账户。SDK 会为你构建这些指令，以下步骤展示了它们的具体作用：
+
+<Steps>
+<Step title="创建 mint">
+
+创建一个小数位数为 0 的 mint account。它的地址即为该 NFT 的标识。
+
+</Step>
+<Step title="铸造一个单位">
+
+向第一个持有者的 token account 精确铸造 1 个代币。
+
+</Step>
+<Step title="附加元数据">
+
+创建元数据账户，包含名称、符号，以及指向链下 JSON 的 URI。设置集合，即集合 NFT 的 mint 地址。随后由集合的权限方验证该条目，应用只信任已验证的集合引用。
+
+</Step>
+<Step title="创建 master edition">
+
+master edition 账户接管铸造权限，从而使供应量保持为 1。
+
+</Step>
+</Steps>
+
+## 读取 NFT 数据 [#read-nft-data]
+
+获取元数据账户即可得到名称、符号和 URI。要查找所有者，请找到持有该 NFT 的 token account 并读取其 `owner` 字段。该查询会调用 `getTokenLargestAccounts`，公共 RPC 端点会以速率限制错误拒绝此调用，因此示例使用的是 RPC 提供商的 URL：
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchToken } from "@solana-program/token";
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+const rpc = createSolanaRpc("<RPC_PROVIDER_URL>");
+const mint = address("<NFT_MINT_ADDRESS>");
+
+// name(), symbol(), and tokenURI()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol, metadata.data.uri);
+
+// ownerOf(): the owner of the token account that holds the single unit
+const { value } = await rpc.getTokenLargestAccounts(mint).send();
+const [largest] = value;
+if (largest?.amount !== "1") throw new Error("No token account holds this NFT");
+const tokenAccount = await fetchToken(rpc, largest.address);
+console.log(tokenAccount.data.owner);
+```
+
+<Note>
+
+**使用索引器进行所有者和集合查询**
+
+诸如谁拥有某个 NFT、某个钱包持有哪些 NFT、哪些 NFT 属于某个集合等问题，会涉及大量账户。RPC 提供商通过[数字资产标准 API](https://www.metaplex.com/docs/dev-tools/das-api)来回答这些问题，该 API 同样涵盖 Core 和压缩 NFT。
+
+</Note>
+
+## 转账与授权 [#transfer]
+
+转移 NFT 与转移同质化代币的[代币转账](/developers/docs/migrate-to-solana/ethereum/standards/erc20#transfer)相同，只是数量为 1、小数位数为 0。如果接收方的 associated token account 不存在，请在同一笔交易中创建它。
+
+```ts
+getTransferCheckedInstruction({
+  source, // the current holder's token account
+  mint,
+  destination, // the recipient's token account
+  authority: holder,
+  amount: 1n,
+  decimals: 0,
+});
+```
+
+<Warning>
+
+**部分 NFT 不使用普通的代币转账**
+
+[可编程 NFT](https://www.metaplex.com/docs/smart-contracts/token-metadata/pnfts)需要通过 Token Metadata 程序进行转账，以便应用版税规则。Core 和压缩 NFT 有各自的转账指令。构建交易之前，请先确认所用的标准。
+
+</Warning>
+
+以太坊上的市场会请求 `setApprovalForAll`。Solana 上的市场则以单个 NFT 为单位：持有者在该 NFT 的 token account 上，将市场程序的一个 PDA 批准为[委托方](/developers/docs/tokens/basics/approve-delegate)，或者将 NFT 转入由该程序控制的托管账户。
+
+## 利弊权衡 [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC721：每个集合一个合约">
+
+- 每个集合都可以自定义铸造和转账逻辑。
+- token ID 存在于同一个合约内，因此该合约的事件和可选的枚举函数可覆盖整个集合。
+- 每个集合都是一次独立部署，需要单独审查。
+- 版税取决于各个市场是否遵循 ERC2981。
+
+</Card>
+<Card title="Solana NFT：共享程序，每个 NFT 一个地址">
+
+- 铸造是针对已审计程序发起的一笔交易。
+- 每个 NFT 都是一组独立的账户，因此集合查询需要索引器。
+- 存在多种标准，钱包和市场必须支持你所选择的标准。
+- 可编程 NFT 和 Core 插件可以限制只能向支付版税的程序转账。
+
+</Card>
+</Columns>
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="Solana 上的 ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+了解 mint account、token account 和转账。
+
+</Card>
+<Card title="Metaplex 元数据" href="/developers/docs/tokens/metaplex" arrow>
+
+创建并更新代币的元数据账户。
+
+</Card>
+<Card title="完整指南" href="/developers/docs/migrate-to-solana/ethereum/complete-guide">
+
+回顾账户、程序和 PDA。
+
+</Card>
+</Columns>

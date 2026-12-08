@@ -1,0 +1,971 @@
+---
+title: "Hướng dẫn toàn diện về phát triển Solana dành cho nhà phát triển Ethereum"
+sidebarTitle: "Hướng dẫn toàn diện"
+description: "Đối chiếu tài khoản, hợp đồng, giao dịch, phí và công cụ của Ethereum với Solana, chuyển một hợp đồng Solidity sang Anchor, và so sánh cơ chế đồng thuận của hai mạng."
+type: guide
+---
+
+Các chương trình Solana không lưu trạng thái, một giao dịch có thể gọi nhiều chương trình, và áp lực phí
+chỉ diễn ra cục bộ ở những tài khoản mà giao dịch ghi vào. Hướng dẫn này đối chiếu
+tài khoản, hợp đồng, giao dịch, phí và công cụ của Ethereum với các thành phần tương đương
+trên Solana, chuyển một hợp đồng Solidity từng bước, và so sánh cách hai mạng
+đạt được đồng thuận.
+
+## Tổng quan nhanh [#at-a-glance]
+
+Hãy dùng bảng này để tra cứu khi đọc. Mỗi hàng liên kết một khái niệm của Ethereum với
+phần giải thích khái niệm tương ứng trên Solana.
+
+| Khái niệm | Ethereum | Solana |
+| --- | --- | --- |
+| [Đồng thuận](#consensus) | Gasper: Casper-FFG kết hợp LMD-GHOST | Alpenglow: bỏ phiếu Votor và finality |
+| [Finality](#consensus) | Khoảng 13 phút (hai epoch) | Khoảng 150 mili giây |
+| [Trạng thái](#accounts) | Lưu trữ bên trong từng tài khoản hợp đồng | Các tài khoản dữ liệu do chương trình sở hữu |
+| [Tài khoản người dùng](#accounts) | Tài khoản do bên ngoài sở hữu (EOA) | Tài khoản do System Program sở hữu và được điều khiển bằng một keypair |
+| [Hợp đồng thông minh](#programs) | Tài khoản hợp đồng chứa mã và dữ liệu lưu trữ | Program: một tài khoản có thể thực thi và không tự lưu trạng thái |
+| [Trừu tượng hóa tài khoản](#accounts) | ERC4337 và EIP-7702 | Người trả phí, nhiều người ký và PDA ngay trong giao thức nền tảng |
+| [Phần mềm validator](#clients-and-nodes) | Một execution client cộng với một consensus client | Một validator client |
+
+## Mô hình tư duy: chương trình và tài khoản [#mental-model]
+
+Mô hình tài khoản là thay đổi lớn nhất khi bạn chuyển từ Ethereum sang. Một hợp đồng
+Solidity giữ cả mã lẫn dữ liệu lưu trữ tại một địa chỉ. Một chương trình Solana là
+phi trạng thái: bản thân nó không lưu gì, và mỗi instruction truyền vào các
+tài khoản mà nó đọc và ghi.
+
+Solana dùng thiết kế này để chạy các giao dịch song song. Mỗi giao dịch
+khai báo trước các tài khoản của mình, nên runtime có thể thực thi đồng thời, trên các lõi riêng biệt,
+những giao dịch không ghi vào cùng một tài khoản.
+
+```mermaid
+flowchart TD
+    C["Counter contract<br/>One address holds everything."]
+    C -->|holds| C0["Code<br/>increment()"]
+    C -->|holds| C1["Storage<br/>count"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2afeb6ff4fa7">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm.svg" alt="On Ethereum, one contract address holds the code and the count." />
+</div>
+
+<p className="sol-caption">Trên Ethereum, một địa chỉ hợp đồng chứa cả mã lẫn giá trị đếm.</p>
+
+```mermaid
+flowchart TD
+    P["Counter program<br/>increment instruction, no state"]
+    P -->|owns| P0["Counter account<br/>count: 3"]
+    P -->|owns| P1["Counter account<br/>count: 12"]
+    P -->|owns| P2["Counter account<br/>count: 40"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="4c02a197edd1">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+</div>
+
+<p className="sol-caption">Trên Solana, một chương trình counter phục vụ số lượng tài khoản counter bất kỳ.</p>
+
+Trong mã, hợp đồng Solidity khai báo `count` là một biến trạng thái. Chương trình Anchor
+khai báo một kiểu tài khoản `Counter` và liệt kê tài khoản đó trong context
+`Increment`. Bên gọi chọn tài khoản counter nào sẽ được truyền vào.
+
+```solidity Solidity
+contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+### Một chương trình, nhiều tài khoản
+
+Chương trình phi trạng thái có thể tái sử dụng. Trên Ethereum, mỗi token ERC20 mới là một lần
+triển khai hợp đồng mới. Trên Solana, một token mới là một **mint account** mới thuộc
+Token Program vốn đã được triển khai. Mint account ghi lại tổng cung, số
+chữ số thập phân, và ai được phép mint hoặc đóng băng.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once"]
+    P -->|owns| P0["Mint account<br/>Token A: supply, decimals, authorities"]
+    P -->|owns| P1["Mint account<br/>Token B: supply, decimals, authorities"]
+    P -->|owns| P2["Token accounts<br/>Each holder's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="3a0cc634824c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+</div>
+
+<p className="sol-caption">Tạo một token chỉ cần gửi một giao dịch tới Token Program. Bạn không phải viết Rust và không phải triển khai hợp đồng nào.</p>
+
+```bash Terminal
+spl-token create-token
+```
+
+## Tài khoản [#accounts]
+
+Ethereum có hai loại tài khoản, và tài khoản hợp đồng tự giữ dữ liệu lưu trữ của mình. Trên Solana, mọi phần trạng thái đều là một tài khoản với cùng năm
+trường. Phần này so sánh hai mô hình theo từng trường.
+
+### Tài khoản Ethereum
+
+Cả hai loại tài khoản Ethereum đều có địa chỉ và có thể giữ ETH. Chúng khác nhau ở
+thứ điều khiển chúng:
+
+<Columns cols={2}>
+<Card title="Tài khoản do bên ngoài sở hữu: được điều khiển bằng khóa riêng tư">
+
+- Ký và khởi tạo giao dịch.
+- Giữ số dư và nonce.
+- Không có mã, trừ khi ủy quyền cho một hợp đồng bằng EIP-7702.
+
+</Card>
+<Card title="Tài khoản hợp đồng: được điều khiển bằng mã của nó">
+
+- Chạy khi một giao dịch hoặc hợp đồng khác gọi đến.
+- Giữ mã và dữ liệu lưu trữ.
+- Không có khóa riêng tư, nên không thể khởi tạo giao dịch.
+
+</Card>
+</Columns>
+
+| Trường | Mô tả |
+| --- | --- |
+| `nonce` | Số giao dịch mà tài khoản đã gửi. Với hợp đồng, là số hợp đồng mà nó đã tạo. |
+| `balance` | Lượng ETH mà tài khoản nắm giữ, tính bằng wei. |
+| `codeHash` | Hash của mã EVM của tài khoản. EOA không có ủy quyền sẽ mang hash của mã rỗng. |
+| `storageRoot` | Hash gốc của cây Merkle Patricia chứa dữ liệu lưu trữ của hợp đồng. |
+
+### Tài khoản Solana
+
+Trên Solana, ví, chương trình, số dư token và trạng thái ứng dụng đều là
+[tài khoản](/developers/docs/core/accounts). Một tài khoản hoạt động như một tệp: nó có
+một địa chỉ, chứa các byte, và mang siêu dữ liệu cho runtime biết ai được phép
+thay đổi nó. Mọi tài khoản đều có cùng năm trường:
+
+| Trường | Mô tả |
+| --- | --- |
+| `lamports` | Số dư tính bằng lamport, đơn vị nhỏ nhất của SOL. Tương đương với `balance`. |
+| `data` | Mảng byte mà tài khoản lưu trữ. Với một chương trình, đây là mã thực thi hoặc con trỏ tới mã đó. |
+| `owner` | Chương trình sở hữu tài khoản. Chỉ chủ sở hữu mới có thể thay đổi `data` hoặc trừ lamport. |
+| `executable` | Cho biết tài khoản có phải là một chương trình hay không. |
+| `rent_epoch` | Trường cũ. Việc thu rent đã bị tắt, nên trường này không còn thay đổi. |
+
+Ba quy tắc xuất phát từ các trường này:
+
+- **Chương trình sở hữu dữ liệu.** Một chương trình lưu trạng thái trong các tài khoản mà nó sở hữu, và
+  runtime từ chối mọi thao tác ghi từ chương trình khác. Một ví là tài khoản do
+  System Program sở hữu.
+- **Chương trình có thể kiểm soát địa chỉ.** [Program Derived Address
+  (PDA)](/developers/docs/core/pda) được suy ra từ một program ID và một tập
+  seed, và không có khóa riêng tư. Chỉ chương trình đã suy ra nó mới có thể ký
+  thay cho nó. PDA thay thế mapping của Solidity: suy ra một địa chỉ cho mỗi khóa
+  và lưu giá trị vào tài khoản đó.
+- **Lưu trữ cần có khoản đặt cọc.** Mỗi tài khoản giữ một số dư lamport tối thiểu
+  tỷ lệ với kích thước dữ liệu, gọi là [rent](/developers/docs/core/rent). Rent
+  là khoản đặt cọc có thể hoàn lại, không phải phí định kỳ: bạn trả khi tạo
+  tài khoản và nhận lại khi đóng tài khoản.
+
+### Từng trường một
+
+Hầu hết các trường của tài khoản Ethereum đều có trường tương ứng trên Solana. Có hai trường không ánh xạ
+một-một: nonce và storage root.
+
+| Ethereum | Solana | Ghi chú |
+| --- | --- | --- |
+| `balance` | `lamports` | Cả hai đều giữ số dư token gốc. |
+| `nonce` | Không có tương đương | Giao dịch Solana hết hạn theo recent blockhash, không theo nonce của tài khoản. |
+| `codeHash` | `executable` và `data` | Một program account được đánh dấu là executable và lưu mã. |
+| `storageRoot` | `data` trong các tài khoản riêng | Trạng thái nằm trong các tài khoản dữ liệu mà chương trình sở hữu. |
+| Không có tương đương | `owner` | Mỗi tài khoản Solana nêu rõ chương trình kiểm soát nó. |
+
+### Trừu tượng hóa tài khoản
+
+Trên Ethereum, chỉ EOA mới có thể khởi tạo giao dịch và trả gas, nên việc tài trợ
+phí, gộp giao dịch và quy tắc ký tùy chỉnh cần thêm cơ chế phụ trợ. ERC4337 bổ sung
+cơ chế đó thông qua một hợp đồng EntryPoint riêng, các bundler và paymaster,
+và đã hoạt động trên Ethereum mainnet vào tháng 3 năm 2023. EIP-7702, một phần của bản nâng cấp Pectra
+tháng 5 năm 2025, cho phép EOA ủy quyền cho mã hợp đồng.
+
+Định dạng giao dịch của Solana đã bao gồm việc tài trợ phí và gộp giao dịch mà không cần
+tiêu chuẩn riêng. Các quy tắc ký tùy chỉnh vẫn cần một chương trình ví, chương trình này ký
+thông qua một PDA:
+
+<Columns cols={3}>
+<Card title="Ví nào cũng có thể trả phí" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Người trả phí là một trong các bên ký giao dịch và phải là tài khoản do
+System Program sở hữu. Người này không nhất thiết là người dùng, nên các giao dịch
+được tài trợ phí không cần hợp đồng paymaster.
+
+</Card>
+<Card title="Nhiều instruction và nhiều bên ký" href="/developers/docs/core/transactions" arrow>
+
+Một giao dịch có thể mang nhiều instruction và nhiều chữ ký, nên
+việc gộp giao dịch và ký nhiều bên không cần bundler.
+
+</Card>
+<Card title="Chương trình ký thay cho PDA" href="/developers/docs/core/pda" arrow>
+
+Một chương trình ký thay cho các PDA của mình bằng `invoke_signed`, nhờ đó nó có thể giữ token và
+áp dụng các quy tắc ủy quyền tùy chỉnh.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Vẫn còn một giới hạn**
+
+Một chương trình không thể khởi tạo giao dịch. Một bên ký bên ngoài gửi và trả phí cho
+mọi giao dịch: người dùng, relayer hoặc dịch vụ backend.
+
+</Note>
+
+## Chương trình [#programs]
+
+[Chương trình](/developers/docs/core/programs) là tài khoản chứa mã thực thi.
+Mỗi instruction nêu rõ các tài khoản mà nó đọc và ghi, và runtime
+truyền các tài khoản đó cho chương trình:
+
+<Steps>
+<Step title="Instruction đến nơi">
+
+Nó nêu một program ID, một danh sách tài khoản và một mảng byte instruction data.
+
+</Step>
+<Step title="Runtime tải tài khoản">
+
+Runtime kiểm tra chữ ký và tải mọi tài khoản mà instruction liệt kê.
+
+</Step>
+<Step title="Chương trình thực thi">
+
+Một entrypoint nhận program ID, các tài khoản và instruction data.
+
+</Step>
+<Step title="Thay đổi được ghi nhận">
+
+Runtime chỉ giữ lại các thay đổi của tài khoản nếu các quy tắc về chủ sở hữu được tuân thủ và mọi
+instruction đều thành công.
+
+</Step>
+</Steps>
+
+- Một chương trình là tài khoản có `executable` được đặt thành true. Một chương trình loader sở hữu
+  nó.
+- Chương trình được biên dịch sang sBPF, định dạng bytecode của Solana. Hầu hết được viết bằng Rust,
+  và bất kỳ ngôn ngữ nào có backend LLVM nhắm tới sBPF đều dùng được.
+- Vì trạng thái nằm trong các tài khoản, một chương trình đã triển khai có thể phục vụ số lượng
+  người dùng và tài sản bất kỳ mà không cần triển khai lại.
+
+### Các chương trình gốc và Solana Program Library
+
+Solana đi kèm các chương trình mà hầu hết ứng dụng đều gọi thay vì viết lại.
+Các chương trình gốc cung cấp những chức năng cốt lõi: System Program tạo tài khoản và
+chuyển SOL. Solana Program Library (SPL) bao gồm token và các
+chức năng liên quan: Token Program mint và chuyển token, còn Associated
+Token Account Program tạo token account của mỗi ví tại một địa chỉ được suy ra.
+
+### Viết chương trình
+
+Hầu hết các nhóm viết chương trình bằng Rust với [Anchor](https://www.anchor-lang.com/), một
+framework tạo ra mã xác thực tài khoản và mã tuần tự hóa.
+
+Một chương trình Rust viết không dùng framework thường được chia thành các tệp sau:
+
+| Tệp | Mục đích |
+| --- | --- |
+| `lib.rs` | Đăng ký các module |
+| `entrypoint.rs` | Điểm vào của chương trình |
+| `instruction.rs` | API của chương trình và (giải) tuần tự hóa instruction data |
+| `processor.rs` | Logic của chương trình |
+| `state.rs` | Các kiểu tài khoản và (giải) tuần tự hóa trạng thái |
+| `error.rs` | Các lỗi riêng của chương trình |
+
+### Triển khai và nâng cấp
+
+Hãy phát triển và kiểm thử trên validator cục bộ hoặc Devnet, rồi triển khai lên Mainnet.
+Client truy cập từng cluster qua RPC endpoint của nó. Các endpoint công khai
+dùng chung và bị giới hạn tốc độ, nên hãy dùng nhà cung cấp RPC trong môi trường production:
+
+| Cluster | RPC endpoint |
+| --- | --- |
+| Mainnet | `https://api.mainnet.solana.com` |
+| Testnet | `https://api.testnet.solana.com` |
+| Devnet | `https://api.devnet.solana.com` |
+| Localhost | `http://localhost:8899` |
+
+```bash Terminal
+solana program deploy <PROGRAM_FILEPATH>
+```
+
+Triển khai sẽ tải chương trình đã biên dịch lên và tạo một program account. Địa chỉ
+của tài khoản đó là program ID mà mọi instruction đều tham chiếu tới.
+
+Chương trình mặc định có thể nâng cấp. Upgrade authority của chương trình có thể thay thế
+mã trong khi program ID vẫn giữ nguyên, nên bạn không cần hợp đồng proxy. Để
+biến chương trình thành bất biến, hãy gỡ bỏ upgrade authority:
+
+```bash Terminal
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+## Giao dịch và instruction [#transactions]
+
+[Instruction](/developers/docs/core/instructions) là một lệnh gọi tới một chương trình,
+tương đương với một lệnh gọi hàm trên hợp đồng Ethereum. Một
+[giao dịch](/developers/docs/core/transactions) gộp một hoặc nhiều
+instruction cùng các chữ ký cho phép chúng.
+
+```mermaid
+flowchart LR
+    SIG["Signatures<br/>One per required signer. The first signer pays the fee."]
+    MSG["Message<br/>Everything the signers sign."]
+    MSG --> M0["Account addresses<br/>Every account the instructions read or write."]
+    MSG --> M1["Recent blockhash<br/>Expires the transaction after 150 blocks, about 30 seconds."]
+    MSG --> I0["Instruction 1: transfer tokens<br/>Program: Token Program<br/>Accounts: Source, destination, owner<br/>Data: Amount"]
+    MSG --> I1["Instruction 2: call your program<br/>Program: Your program ID<br/>Accounts: Accounts your program needs<br/>Data: Arguments"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9e5d95b775fd">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+</div>
+
+<p className="sol-caption">Một giao dịch chạy các instruction theo thứ tự. Nếu một instruction thất bại, toàn bộ giao dịch thất bại.</p>
+
+<Columns cols={2}>
+<Card title="Giao dịch Ethereum">
+
+- Gọi một hợp đồng. Muốn gộp giao dịch cần hợp đồng multicall.
+- Có một người gửi. Mỗi hợp đồng thấy bên gọi trực tiếp của nó là `msg.sender`.
+- Được sắp xếp theo nonce tài khoản của người gửi.
+- Không phải khai báo trước quyền truy cập trạng thái.
+
+</Card>
+<Card title="Giao dịch Solana">
+
+- Mang nhiều instruction, mỗi instruction tới một chương trình bất kỳ, và thực thi chúng
+  một cách nguyên tử.
+- Có thể có nhiều bên ký, và người trả phí không nhất thiết là người dùng.
+- Dùng recent blockhash và hết hạn sau 150 block, khoảng 30 giây.
+- Liệt kê mọi tài khoản mà nó đọc hoặc ghi trước khi thực thi.
+
+</Card>
+</Columns>
+
+### Từ ví đến finality
+
+Solana không có mempool công khai. Một node RPC chuyển tiếp giao dịch thẳng tới
+leader hiện tại và các leader kế tiếp theo lịch. Nếu giao dịch không được
+đưa vào trước khi blockhash hết hạn, client sẽ ký một giao dịch mới với
+blockhash mới.
+
+<Steps>
+<Step title="Tạo và ký">
+
+Ứng dụng của bạn tạo giao dịch và ví ký giao dịch đó.
+
+</Step>
+<Step title="Gửi qua RPC">
+
+Node RPC chuyển tiếp giao dịch tới các leader hiện tại và sắp tới.
+
+</Step>
+<Step title="Thực thi">
+
+Leader chạy các instruction và thêm giao dịch vào một block.
+
+</Step>
+<Step title="Chốt cuối cùng">
+
+Các validator bỏ phiếu, và block đạt finality khoảng 150 mili giây sau khi được
+tạo ra.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Chọn mức commitment**
+
+Các lệnh đọc và xác nhận qua RPC chấp nhận mức
+[`commitment`](/developers/docs/core/transactions/confirmation), thay thế
+việc đếm số lần xác nhận block trên Ethereum. `processed` là block
+mới nhất của node và vẫn có thể bị bỏ qua. `finalized` là block có
+chứng chỉ finalization. `confirmed` trả về cùng block với `finalized` và
+được giữ lại để tương thích. Hãy dùng `finalized` trước khi giao hàng, giải ngân,
+hoặc ghi các bản ghi thanh toán.
+
+</Note>
+
+### Gọi các chương trình khác
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) là việc một chương trình
+gọi một instruction của chương trình khác, giống cách một hợp đồng Solidity gọi hợp đồng
+khác. Có ba quy tắc khác với EVM:
+
+- Giao dịch phải liệt kê mọi tài khoản mà toàn bộ chuỗi lệnh gọi chạm tới trước khi
+  bắt đầu thực thi.
+- Bên được gọi chỉ nhận các đặc quyền signer và writable mà bên gọi có,
+  và dùng chung compute budget với bên gọi.
+- Dùng `invoke` khi các bên ký ban đầu đã bao phủ lệnh gọi. Dùng `invoke_signed`
+  khi chương trình của bạn ký thay cho một trong các PDA của nó.
+
+## Phí và thị trường phí cục bộ [#fees]
+
+Một giao dịch Solana trả tối đa ba loại chi phí. Số tiền tính bằng lamport: 1
+SOL bằng 1.000.000.000 lamport. Compute unit đóng vai trò như gas.
+
+<Columns cols={3}>
+<Card title="Phí cơ bản">
+
+**5.000 lamport.** Tính theo mỗi chữ ký. Một nửa bị đốt và một nửa chuyển cho
+validator.
+
+</Card>
+<Card title="Phí ưu tiên">
+
+**Tùy chọn.** Giới hạn compute unit nhân với giá compute unit bạn đặt,
+tính bằng micro-lamport trên mỗi compute unit. Toàn bộ khoản này thuộc về validator
+tạo ra block.
+
+</Card>
+<Card title="Rent">
+
+**Khoản đặt cọc có thể hoàn lại.** Được tính theo số byte mà tài khoản lưu trữ. Bạn nhận lại
+khi đóng tài khoản.
+
+</Card>
+</Columns>
+
+### Thị trường phí cục bộ
+
+Vì mỗi giao dịch khai báo các tài khoản mà nó ghi, Solana định giá
+sự tranh chấp theo từng tài khoản. Một đợt mint NFT được ưa chuộng sẽ đẩy phí ưu tiên lên cho các giao dịch
+ghi vào các tài khoản của đợt mint đó. Một giao dịch chuyển USDC chạm tới các tài khoản khác trong
+cùng block vẫn trả mức phí thông thường. Trên Ethereum, một hợp đồng đông đúc có thể
+đẩy phí cơ bản lên cho mọi giao dịch trong block.
+
+Xem [phí](/developers/docs/core/fees) để biết cách đặt giới hạn và giá compute unit.
+
+## Các giới hạn cần lưu ý khi thiết kế [#limits]
+
+Solana giới hạn những gì một giao dịch và một block có thể làm. Hãy kiểm tra thiết kế đã chuyển đổi
+với các con số này trước khi viết mã. Các giới hạn của block được kiểm soát bằng feature gate,
+nên hãy xác nhận giá trị hiện tại trong tài liệu tham khảo
+[compute budget](/developers/docs/core/fees/compute-budget).
+
+<Columns cols={3}>
+<Card title="Kích thước giao dịch">
+
+**1.232 byte.** 4.096 byte với định dạng giao dịch v1.
+
+</Card>
+<Card title="Compute trên mỗi giao dịch">
+
+**1,4 triệu compute unit.** Mặc định là 200.000 cho mỗi instruction cho đến khi bạn yêu cầu
+thêm.
+
+</Card>
+<Card title="Compute trên mỗi block">
+
+**50 triệu compute unit.** Dùng chung cho mọi giao dịch trong block. Giới hạn này
+thay đổi theo thời lượng slot.
+
+</Card>
+<Card title="Compute trên mỗi tài khoản">
+
+**20 triệu compute unit.** Trên mỗi block, cho các giao dịch ghi vào cùng một tài khoản.
+Giới hạn này thay đổi theo thời lượng slot.
+
+</Card>
+<Card title="Độ sâu ngăn xếp instruction">
+
+**5.** Instruction cấp cao nhất cộng với bốn CPI lồng nhau. SIMD-0268 nâng
+giới hạn lên 9 khi được kích hoạt.
+
+</Card>
+<Card title="Thời hạn của blockhash">
+
+**150 block.** Khoảng 30 giây. Sau đó, giao dịch không thể
+được đưa vào nữa.
+
+</Card>
+</Columns>
+
+### Reentrancy
+
+Runtime chặn đường reentrancy phổ biến `A -> B -> A` bằng lỗi
+`ReentrancyNotAllowed`, nên bạn không cần guard `nonReentrant` cho trường hợp này.
+Một chương trình vẫn có thể tự gọi chính nó trực tiếp, trong phạm vi giới hạn độ sâu ngăn xếp và compute.
+Rủi ro chuyển sang chỗ khác: bên gọi chọn các tài khoản và instruction
+data mà họ truyền cho chương trình của bạn, vì vậy hãy xác thực mọi tài khoản và mọi đích CPI.
+Xem danh sách đầy đủ về [các giới hạn của
+chương trình](/developers/docs/programs/limitations).
+
+## Ngôn ngữ và công cụ [#tooling]
+
+Hầu hết công cụ EVM đều có công cụ tương ứng trực tiếp trên Solana.
+
+| Công cụ EVM | Tương đương trên Solana | Dùng để |
+| --- | --- | --- |
+| Hardhat node, Anvil | [Solana Test Validator](https://docs.anza.xyz/cli/examples/test-validator), [Surfpool](https://github.com/txtx/surfpool) | Một mạng cục bộ. Surfpool có thể fork trạng thái mainnet. |
+| Foundry tests | [LiteSVM](https://github.com/LiteSVM/litesvm), [Mollusk](https://github.com/anza-xyz/mollusk) | Kiểm thử chương trình nhanh ngay trong tiến trình. |
+| Ethers, viem | [@solana/kit](https://github.com/anza-xyz/kit) | Tạo, ký và gửi giao dịch từ JavaScript. |
+| Remix | [Solana Playground](https://playground.solana.com) | Viết và triển khai chương trình ngay trong trình duyệt. |
+| ABI | Anchor IDL | Mô tả JSON về các instruction và tài khoản của một chương trình, dùng để tạo client. |
+| Etherscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/), [Orb](https://orbmarkets.io/) | Kiểm tra giao dịch, tài khoản và chương trình. |
+| scaffold-eth | [create-solana-dapp](https://github.com/solana-foundation/create-solana-dapp) | Dựng khung cho một ứng dụng full-stack. |
+
+### Ngôn ngữ lập trình
+
+Hầu hết chương trình Solana được viết bằng Rust, thường dùng [framework
+Anchor](https://www.anchor-lang.com/), framework này xử lý việc xác thực tài khoản và
+tuần tự hóa.
+
+Ở phía client, có SDK cho hầu hết các ngôn ngữ:
+
+| Ngôn ngữ | SDK |
+| --- | --- |
+| JavaScript và TypeScript | [@solana/kit](https://github.com/anza-xyz/kit) (cũ: [@solana/web3.js](https://github.com/solana-foundation/solana-web3.js)) |
+| Rust | [solana_sdk](https://docs.rs/solana-sdk/latest/solana_sdk/) |
+| Python | [solana-py](https://github.com/michaelhly/solana-py) |
+| Go | [solana-go](https://github.com/solana-foundation/solana-go) |
+| Java | [solanaj](https://github.com/skynetcap/solanaj) |
+| C# | [Solnet](https://github.com/bmresearch/Solnet) |
+| C++ | [solcpp](https://github.com/mschneider/solcpp) |
+
+### Đọc mã nguồn chương trình
+
+Trên Ethereum, bạn đọc mã nguồn của một hợp đồng trên Etherscan sau khi bên triển khai
+xác minh nó. Cơ chế tương đương trên Solana là [bản build đã
+xác minh](/developers/docs/programs/verified-builds). Tác giả build
+chương trình theo cách tất định và ghi lại repository cùng commit onchain.
+[Dịch vụ xác minh của OtterSec](https://github.com/otter-sec/solana-verified-programs-api) tái tạo
+bản build từ repository đó, và các trình khám phá hiển thị kết quả trên trang
+của chương trình. Một chương trình không có bản build đã xác minh chỉ hiển thị bytecode. Hãy coi nó như một
+hợp đồng chưa được xác minh.
+
+## Các pattern Solidity trên Solana [#patterns]
+
+Hầu hết các idiom của Solidity đều có tương đương trên Solana, dù hiếm khi chuyển đổi
+từng dòng một. Hãy dùng bảng ánh xạ này khi bạn đọc một hợp đồng mà bạn định port.
+
+| Solidity | Solana | Cách ánh xạ |
+| --- | --- | --- |
+| `mapping` | Program Derived Address | Derive một địa chỉ tài khoản cho mỗi key từ các seed, và lưu value trong tài khoản đó. |
+| `msg.sender` | Tài khoản `Signer` | Một giao dịch có thể có nhiều signer, và người trả phí có thể là người khác. Hãy liệt kê từng signer bắt buộc dưới dạng một tài khoản và kiểm tra nó. |
+| `constructor` | Một instruction khởi tạo | Tạo và điền dữ liệu cho các tài khoản của chương trình trong một instruction riêng, và chặn nó chạy hai lần. |
+| `onlyOwner` | Kiểm tra signer và địa chỉ | Lưu địa chỉ của authority trong một tài khoản hoặc một hằng số, và yêu cầu địa chỉ đó phải ký. |
+| Hàm `view` | Đọc tài khoản phía client | Dữ liệu tài khoản là công khai. Hãy lấy và giải mã nó qua RPC mà không cần gọi chương trình. |
+| Nâng cấp proxy | Upgrade authority | Các chương trình có thể nâng cấp theo mặc định. Hãy triển khai lại lên cùng program ID, hoặc gỡ bỏ authority để chương trình trở thành bất biến. |
+| `nonReentrant` | Xác thực tài khoản và CPI | Runtime chặn reentrancy gián tiếp. Hãy xác minh chủ sở hữu tài khoản, các seed của PDA và các program ID mà bạn gọi. |
+| Một hợp đồng ERC20 | Một mint account | Tạo một mint theo Token Program thay vì triển khai mã token. |
+
+### Mapping trở thành PDA
+
+Một [Program Derived Address (PDA)](/developers/docs/core/pda) cung cấp cho bạn phép
+tra cứu key-value mà `mapping` mang lại. Các seed đóng vai trò là key, và
+tài khoản tại địa chỉ được derive sẽ giữ value. Trong ví dụ này, chuỗi
+`balance` và khóa công khai của signer derive ra một tài khoản số dư cho mỗi người dùng:
+
+```solidity Solidity
+mapping(address => uint256) public balances;
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+## Port một hợp đồng Solidity [#port-a-contract]
+
+Phần hướng dẫn này port một hợp đồng bỏ phiếu nhỏ. Phiên bản Solidity lưu
+số phiếu của mỗi ứng viên trong một mapping, thiết lập danh sách ứng viên trong
+constructor, và cung cấp một hàm để bỏ phiếu:
+
+```solidity
+contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}
+```
+
+<Steps>
+<Step title="Ánh xạ các hàm sang instruction">
+
+Constructor trở thành `init_candidate`, và `voteForCandidate` trở thành
+`vote_for_candidate`. Mỗi instruction nhận một context liệt kê các tài khoản của nó.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Định nghĩa tài khoản lưu trữ phiếu bầu">
+
+Thay mapping `votesReceived` bằng một kiểu tài khoản `Candidate`. `InitSpace`
+tính toán số byte mà tài khoản cần.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}
+```
+
+</Step>
+<Step title="Derive một tài khoản cho mỗi ứng viên">
+
+Dùng tên ứng viên làm seed của PDA. `init` tạo tài khoản, `payer`
+chi trả khoản đặt cọc rent của nó, và `space` thêm 8 byte cho discriminator, thẻ
+mà Anchor ghi vào đầu mỗi tài khoản để nhận diện kiểu của nó. Một seed chứa tối đa
+32 byte, vì vậy hãy băm các tên dài hơn. Context `VoteCandidate`, không được hiển thị,
+dùng cùng các seed với `mut` thay cho `init`.
+
+```rust
+#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Giới hạn ai có thể thêm ứng viên">
+
+Constructor của Solidity chạy một lần, cho bên triển khai. Bất kỳ ai cũng có thể gọi một
+instruction của Solana, vì vậy `init_candidate` kiểm tra signer có phải là owner hay không. Phép kiểm tra này
+thay thế cho cả constructor và `onlyOwner`. `OnlyOwnerError` là một enum
+lỗi tùy chỉnh, không được hiển thị.
+
+```rust
+const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}
+```
+
+</Step>
+<Step title="Triển khai và bỏ phiếu">
+
+Tạo một dự án bằng `anchor init`, thêm mã chương trình, và đặt hằng số `OWNER`
+thành địa chỉ của ví chạy các bài test của bạn. Chạy `anchor build`,
+sau đó `anchor test` để triển khai lên một validator cục bộ và gọi `init_candidate` và
+`vote_for_candidate` từ một bài test. [Xây dựng chương trình đầu tiên của bạn](/developers/docs/programs/build-first-program)
+hướng dẫn chi tiết quy trình
+này.
+
+</Step>
+<Step title="Đọc kết quả">
+
+Lấy các tài khoản `Candidate` từ client. Trong một bài test Anchor,
+`program.account.candidate.all()` trả về từng ứng viên cùng số phiếu của họ.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Điều gì đã xảy ra với các hàm view?**
+
+`validCandidate` không còn cần thiết nữa: `vote_for_candidate` sẽ thất bại khi
+tài khoản ứng viên không tồn tại. Getter `votesReceived` chuyển sang
+client, nơi đọc trực tiếp tài khoản `Candidate`.
+
+</Note>
+
+## Danh sách kiểm tra bảo mật [#security]
+
+Reentrancy là một hạng mục tiêu chuẩn trong đánh giá bảo mật EVM. Trên Solana, các
+hạng mục chính là xác thực tài khoản và CPI, vì bên gọi kiểm soát các tài khoản và
+instruction data mà họ truyền vào. Hãy kiểm tra từng hạng mục trước khi bạn triển khai một chương trình
+đã được migrate.
+
+- Xác thực chủ sở hữu, địa chỉ hoặc seed của PDA, discriminator và độ dài dữ liệu
+  của mọi tài khoản, cũng như mối quan hệ của nó với các tài khoản khác trong instruction.
+- Yêu cầu mỗi authority là một signer tường minh hoặc một PDA đã được xác thực. Không có
+  `msg.sender` ngầm định.
+- Từ chối các tài khoản mutable trùng lặp khi instruction mong đợi các tài khoản số dư,
+  vault hoặc cấu hình riêng biệt.
+- Ghim các đích CPI vào các program ID dự kiến để bên gọi không thể thay thế một
+  chương trình hoặc một tài khoản.
+- Bảo vệ quá trình khởi tạo không bị chạy hai lần, đặc biệt với các helper như
+  `init_if_needed`.
+- Đóng tài khoản bằng cách rút cạn lamport của chúng và đánh dấu trạng thái là đã đóng, để
+  chúng không thể được hồi sinh trong cùng một giao dịch.
+- Dùng checked math, và xác nhận rằng decimals của token, địa chỉ mint và
+  chương trình token khớp với các giả định Solidity của bạn.
+- Kiểm thử việc thay thế tài khoản, giả mạo signer, program ID CPI tùy ý,
+  các tài khoản có thể ghi trùng lặp, khởi tạo lại, đóng tài khoản, và đọc dữ liệu
+  cũ sau một CPI.
+
+## Đồng thuận và tính cuối cùng [#consensus]
+
+Ethereum và Solana đều dùng Proof of Stake (PoS): các validator stake token để
+nhận quyền tạo block và bỏ phiếu cho chúng. Hai chuỗi khác nhau ở cách
+các validator đạt được đồng thuận và ở thời gian để một block trở nên cuối cùng.
+
+<Columns cols={2}>
+<Card title="Tính cuối cùng của Ethereum">
+
+**~13 phút.** Hai epoch attestation theo Gasper.
+
+</Card>
+<Card title="Tính cuối cùng của Solana">
+
+**~150 mili giây.** Một hoặc hai vòng bỏ phiếu Votor theo Alpenglow.
+
+</Card>
+</Columns>
+
+### Ethereum: Gasper
+
+Ethereum ra mắt với Proof of Work và chuyển sang Proof of Stake cùng với Merge vào
+tháng 9 năm 2022. Thuật toán đồng thuận của nó, Gasper, kết hợp hai phần:
+
+- **LMD-GHOST** là quy tắc chọn fork. Khi nhiều block cạnh tranh, các validator
+  công bố attestation, và chuỗi đi theo nhánh có nhiều stake nhất
+  ủng hộ, tính attestation mới nhất của mỗi validator.
+- **Casper-FFG** là cơ chế finality. Nó đánh dấu các block checkpoint là đã được justify
+  rồi finalize khi hai phần ba stake đã attest qua hai epoch.
+
+### Solana: Alpenglow
+
+Alpenglow là giao thức đồng thuận của Solana. Thành phần bỏ phiếu của nó, **Votor**,
+finalize một block trong một hoặc hai vòng bỏ phiếu:
+
+<Steps>
+<Step title="Leader tạo một block">
+
+Validator được lên lịch cho slot xây dựng một block và phát nó bằng
+Turbine.
+
+</Step>
+<Step title="Các validator bỏ phiếu">
+
+Các validator gửi phiếu trực tiếp cho nhau. Các phiếu không phải là giao dịch bên trong
+các block.
+
+</Step>
+<Step title="Các phiếu tạo thành một certificate">
+
+Các phiếu được tổng hợp thành một certificate có trọng số stake: 80% stake trong một vòng, hoặc
+60% stake trong mỗi vòng của hai vòng.
+
+</Step>
+<Step title="Block là cuối cùng">
+
+Một block có finalization certificate là cuối cùng. Đảo ngược nó sẽ cần
+hơn 20% stake hành động chống lại giao thức.
+
+</Step>
+</Steps>
+
+Alpenglow đã thay thế Tower BFT trên Mainnet vào tháng 10 năm 2026. Tower BFT là một biến thể
+của Practical Byzantine Fault Tolerance (PBFT) dùng Proof of History (PoH)
+làm đồng hồ chung và ghi các phiếu bầu dưới dạng giao dịch onchain. Votor đã thay thế
+tầng bỏ phiếu đó, và Proof of History không còn là một phần trong cách các validator
+đạt được đồng thuận.
+
+Alpenglow có thành phần thứ hai, **Rotor**, vẫn đang trong kế hoạch và chưa hoạt động.
+Solana vẫn lan truyền các block bằng Turbine, giao thức broadcast dạng cây của nó.
+Rotor sẽ thay thế nó bằng một tầng relay duy nhất, giúp cắt giảm số bước nhảy mạng
+giữa leader và các validator khác.
+
+<Note>
+
+**Điều gì thay đổi với ứng dụng của bạn**
+
+Việc ký, gửi và đọc giao dịch hoạt động như cũ, và tính cuối cùng
+đến sớm hơn. Xem [các mức commitment](#transactions) để biết nên chờ
+mức nào.
+
+</Note>
+
+| Vai trò | Ethereum | Solana |
+| --- | --- | --- |
+| Chống Sybil | Proof of Stake (Proof of Work trước năm 2022) | Proof of Stake |
+| Tính cuối cùng | Checkpoint Casper-FFG | Certificate của Votor |
+| Bỏ phiếu và chọn fork | Attestation LMD-GHOST | Phiếu bầu Votor (Tower BFT với PoH trước Alpenglow) |
+| Lan truyền block | Gossip | Turbine (Rotor đang được lên kế hoạch) |
+
+## Client và node [#clients-and-nodes]
+
+Cả hai mạng đều có nhiều hơn một validator client, giúp hạn chế thiệt hại mà một lỗi
+trong một bản triển khai có thể gây ra. Chúng khác nhau ở cách phần mềm được chia nhỏ.
+
+<Columns cols={2}>
+<Card title="Ethereum: Hai client cho mỗi validator">
+
+- Một execution client nhận giao dịch, chạy chúng trong EVM, và giữ
+  state.
+- Một consensus client chạy Proof of Stake và đồng thuận về các block mà execution
+  client đã xác thực.
+
+</Card>
+<Card title="Solana: Một client cho mỗi validator">
+
+- Một validator client duy nhất thực thi giao dịch, tạo block, và bỏ phiếu.
+
+</Card>
+</Columns>
+
+### Validator client
+
+Tỷ lệ validator Ethereum chạy từng client được theo dõi tại
+[clientdiversity.org](https://clientdiversity.org/#distribution).
+
+| Mạng và vai trò | Client |
+| --- | --- |
+| Execution của Ethereum | Geth (Go), Nethermind (C#), Besu (Java), Erigon (Go), Reth (Rust) |
+| Consensus của Ethereum | Lighthouse (Rust), Prysm (Go), Teku (Java), Nimbus (Nim), Lodestar (TypeScript) |
+| Validator của Solana | Agave (Rust), Jito-Solana (Rust, một fork của Agave), Firedancer (C), Sig (Zig) |
+
+### Các loại node
+
+Ethereum phân loại node theo lượng lịch sử mà chúng lưu trữ: full, archive, và
+light. Solana phân loại chúng theo việc chúng có bỏ phiếu hay không. Khối lượng giao dịch của nó khiến
+việc mọi node lưu giữ toàn bộ sổ cái là không thực tế, vì vậy lịch sử được cung cấp từ
+các kho lưu trữ bên ngoài.
+
+| Vai trò | Ethereum | Solana |
+| --- | --- | --- |
+| Bỏ phiếu trong đồng thuận | Validator chạy một full node | Validator bỏ phiếu |
+| Phục vụ các lần đọc của ứng dụng và gửi giao dịch | Full node hoặc archive node đứng sau một endpoint RPC | Node RPC: xác minh mọi block và không bỏ phiếu |
+| Lưu giữ toàn bộ lịch sử | Archive node | Các kho lưu trữ bên ngoài như các data warehouse dựa trên Bigtable hoặc Old Faithful |
+| Chỉ xác minh block header | Light node | Không có giải pháp tương đương được triển khai rộng rãi |
+
+Các ứng dụng trên cả hai chuỗi thường đọc và ghi thông qua một nhà cung cấp RPC. Một số
+nhà cung cấp phục vụ cả Ethereum và Solana. Xem [danh sách các nhà cung cấp
+RPC của Solana](https://solana.com/rpc).
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="Các tiêu chuẩn ERC" href="/developers/docs/migrate-to-solana/ethereum/standards">
+
+Tìm tiêu chuẩn tương đương trên Solana cho tiêu chuẩn bạn đang port.
+
+</Card>
+<Card title="ERC20 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Tạo và chuyển token bằng Token Program.
+
+</Card>
+<Card title="Bắt đầu nhanh" href="/developers/docs/quickstart" arrow>
+
+Gửi những giao dịch đầu tiên của bạn trên Solana.
+
+</Card>
+</Columns>

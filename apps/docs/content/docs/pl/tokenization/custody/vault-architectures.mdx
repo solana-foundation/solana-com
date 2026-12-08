@@ -1,0 +1,144 @@
+---
+title: Architektury skarbców
+sidebarTitle: "Architektury skarbców"
+description:
+  Jak skarbiec zarządzającego aktywami przechowuje token z ograniczonym dostępem, czym różnią się projekty synchroniczne od modelu zlecenie–rozliczenie i dlaczego fundusze wyceniane w okresowym momencie wyceny wymagają modelu zlecenie–rozliczenie.
+type: conceptual
+prerequisites:
+  - /developers/docs/tokenization/custody/custody-integration
+related:
+  - /developers/docs/tokenization/nav-strikes
+  - /developers/docs/defi/dvp-program
+  - /developers/docs/tokenization/design/choosing-controls
+  - /developers/docs/tokenization/tutorials/vault
+"og:title": Vault Architectures for Tokenized Funds on Solana
+"twitter:title": Vault Architectures for Tokenized Funds on Solana
+---
+
+<Info>
+Skarbiec (vault) to program, który przechowuje aktywa i wystawia roszczenia wobec nich.
+Kluczowe pytanie projektowe brzmi: czy wpłata lub wypłata może zakończyć się
+w tej samej transakcji. Jeśli cena aktywa jest ustalana okresowo, a nie w sposób
+ciągły, nie może, a wtedy potrzebny jest model zlecenie–rozliczenie
+(asynchroniczny).
+</Info>
+
+## Model synchroniczny czy asynchroniczny
+
+**Skarbiec synchroniczny** rozlicza wpłatę lub wypłatę w jednej transakcji.
+Wpłacający przesyła aktywa i od razu otrzymuje udziały, wycenione na podstawie
+stanu, który program może odczytać w tym momencie.
+
+Takie rozwiązanie sprawdza się, gdy cena jest znana onchain w chwili transakcji,
+jak w skarbcu opartym na płynnych aktywach onchain z niezawodnym oraclem. Nie
+sprawdza się, gdy administrator ustala cenę offchain, okresowo.
+
+**Skarbiec asynchroniczny** dzieli operację na dwa etapy. Uczestnik składa
+_zlecenie_, a później, w momencie wyceny, operator _rozlicza_ je po ustalonej
+cenie. Między tymi etapami uczestnik posiada roszczenie, a nie udziały.
+
+Odpowiada to obecnej praktyce obrotu jednostkami funduszy: subskrypcje i umorzenia
+są przyjmowane do określonego terminu granicznego, wyceniane w kolejnym momencie
+wyceny i rozliczane później. Zobacz
+[Ustalanie NAV](/developers/docs/tokenization/nav-strikes), gdzie znajdziesz
+kompletną implementację tego wzorca dla funduszy rynku pieniężnego, w tym wzorzec
+delegowanych uprawnień oraz przepływy subskrypcji i umorzeń.
+
+## Cykl życia zlecenia w modelu zlecenie–rozliczenie
+
+Cztery etapy, z których każdy wiąże się z decyzją.
+
+| Etap       | Co się dzieje                                                                                                              | Do rozstrzygnięcia                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| **Zlecenie** | Uczestnik zobowiązuje aktywa (lub udziały w przypadku umorzenia) i otrzymuje roszczenie, które zostanie rozliczone w następnym momencie wyceny | Środki w depozycie (escrow) czy tylko zastawione; escrow zmniejsza liczbę możliwych błędów przy rozliczeniu               |
+| **Termin graniczny** | Zlecenia złożone po określonym momencie przechodzą na kolejną wycenę                                                            | Jak jest egzekwowany; termin graniczny offchain nie zatrzymuje zleceń onchain             |
+| **Ustalenie ceny**  | Wycena jest określana i publikowana                                                                                 | Kto ją publikuje i na jakich zasadach; wyznacza ona cenę rozliczenia każdego zlecenia |
+| **Rozliczenie**  | Zlecenia są realizowane po ustalonej cenie; udziały są emitowane lub niszczone (burn), a aktywa przechodzą na nowe konta                                         | Odrzucić i zwrócić, wstrzymać do wyjaśnienia czy rozliczyć do stanu z ograniczeniami                   |
+
+Zlecenie może się nie powieść z powodu braku płynności na umorzenia albo
+dlatego, że uczestnik został usunięty z listy dozwolonych przed rozliczeniem.
+Zdefiniuj zachowanie tak, aby niepowodzenie nie zablokowało aktywów.
+
+## Implementacja referencyjna
+
+Solana Foundation publikuje
+[Vault Standard Suite](https://github.com/solana-foundation/vault) – program
+open source napisany w Anchor, który implementuje opisany powyżej model
+zlecenie–rozliczenie. Uprawniony podmiot skarbca rozlicza zlecenia z kolejki po
+opublikowaniu wyceny; udziały i aktywa nie są przenoszone atomowo w chwili
+cłożenia zlecenia.
+
+Moduły rozszerzeń są opcjonalne: kolejki subskrypcji i umorzeń, przepływy z
+możliwością wstrzymania, opłaty oraz minimalne wielkości subskrypcji i umorzeń.
+Emitent dostarcza mint udziałów, zamiast tworzyć go w programie, a program
+jest zaprojektowany do współpracy z Token-2022 i listami kontroli dostępu
+sRFC-37, dzięki czemu może przechowywać token z ograniczonym dostępem.
+
+Program odrzuca mint aktywa, którego opłata transferowa jest niezerowa w bieżącym
+epoch; sprawdza to przy tworzeniu skarbca i przy wpłacie, ale nie odrzuca
+stałego delegata, uprawnienia do zamknięcia mintu ani uprawnienia do
+zamrażania, które włączają
+[samouczki dotyczące emisji](/developers/docs/tokenization/tutorials/issuing).
+Zweryfikuj je pod kątem założeń skarbca.
+
+<Warning>
+**Implementacja referencyjna**
+
+Według stanu na październik 2026 r. repozytorium opisuje program jako
+implementację referencyjną, niezaudytowaną pod kątem użycia w mainnecie i
+wdrożoną wyłącznie w devnecie. Publikuje przegląd oraz plik ze statusem audytu,
+obejmujący zakres i przejrzany commit. Traktuj go jako wzorzec do zapoznania się
+i dostosowania, a przed wdrożeniem czegokolwiek, co z niego wynika, przeprowadź
+niezależny przegląd.
+</Warning>
+
+## Współdziałanie z mechanizmami kontroli tokena
+
+Skarbiec przechowujący token z ograniczonym dostępem podlega tej kontroli jak każdy inny posiadacz:
+
+- **Przy kontroli dostępu opartej na liście dozwolonych adres właściciela skarbca musi się na niej znajdować.**
+  To adres, który przechowuje token; kontrola dostępu nie zwalnia programów.
+  Dodaj adres właściciela skarbca do listy dozwolonych w ramach wdrożenia.
+- **Zamrożenie domyślne dotyczy także skarbca.** Jego konto jest tworzone jako
+  zamrożone i musi zostać odmrożone zgodnie z kontrolą dostępu, zanim będzie
+  mogło cokolwiek otrzymać.
+- **Wstrzymanie zatrzymuje skarbiec.** Jeśli wstrzymasz token, zlecenia w toku
+  nie mogą zostać rozliczone.
+- **Stały delegat może przenieść aktywa z konta skarbca.** Księgowość
+  skarbca musi to uwzględniać.
+- **Tokeny udziałów również mogą mieć ograniczony dostęp.** Jeśli udziały funduszu
+  same są tokenem z ograniczeniami, konto udziałów uczestnika wymaga takiego samego
+  traktowania jak konto aktywów skarbca, a do zakończenia subskrypcji muszą
+  zostać spełnione obie kontrole dostępu. Zobacz
+  [wybór mechanizmów kontroli tokena](/developers/docs/tokenization/design/choosing-controls).
+
+## Rozliczenie względem gotówki
+
+Subskrypcja to wymiana gotówki na udziały, a umorzenie to proces odwrotny, więc oba
+rozliczają się w trybie dostawy za płatność (DvP), który jest atomowy, gdy obie
+strony przenoszone są w jednej transakcji; zobacz
+[wybór strony gotówkowej](/developers/docs/defi/cash-leg).
+
+W skarbcu opartym na modelu zlecenie–rozliczenie zlecenie i rozliczenie to osobne
+transakcje, więc atomowość dotyczy wyłącznie strony rozliczenia. Między
+zleceniem a rozliczeniem aktywa zobowiązane przez uczestnika i zobowiązanie
+funduszu do rozliczenia stanowią otwartą pozycję.
+
+## Otwarte kwestie operacyjne
+
+- Jaka jest procedura odzyskiwania, jeśli rozliczenie nie powiedzie się w trakcie przetwarzania partii?
+- Jak pozycja skarbca uzgadnia się z rejestrem prowadzonym oficjalnie? Zobacz
+  [obowiązki agenta transferowego](/developers/docs/tokenization/custody/transfer-agent-responsibilities).
+
+## Powiązane
+
+- [Przygotowanie skarbca na token z ograniczonym dostępem](/developers/docs/tokenization/tutorials/vault):
+  dodanie kont skarbca do listy dozwolonych i ich weryfikacja
+- [Vault Standard Suite](https://github.com/solana-foundation/vault): otwartoźródłowy
+  program skarbca w modelu zlecenie–rozliczenie od Foundation; tylko devnet, bez
+  audytu pod kątem mainnetu
+- [Ustalanie NAV](/developers/docs/tokenization/nav-strikes): pełna
+  implementacja wzorca zlecenie–rozliczenie dla funduszu wycenianego
+  okresowo
+- [Program DvP](/developers/docs/defi/dvp-program): rozliczanie obu stron przez
+  escrow należący do programu

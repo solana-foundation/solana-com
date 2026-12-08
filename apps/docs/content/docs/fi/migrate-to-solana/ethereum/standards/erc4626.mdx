@@ -1,0 +1,262 @@
+---
+title: "ERC4626 Solanassa: tokenisoidut vaultit"
+sidebarTitle: "ERC4626: tokenisoidut vaultit"
+description: "Rakenna ERC4626-tyylinen vault Solanaan ohjelmalla, PDA:n omistamalla token account -tilillä ja osuus-mintillä. Sisältää funktiokartan, osuuslaskennan ja sudenkuopat."
+type: guide
+---
+
+ERC4626 standardoi vaultit: talletat omaisuuserän, saat osuuksia ja lunastat osuudet
+vastaavaa määrää omaisuuserää vastaan. Solanassa ei ole vault-standardia. Saman
+mallin rakennat ohjelmasta, ohjelman hallitsemasta token account -tilistä ja
+osuus-mintistä. Tämä opas esittelee osat ja laskennan.
+
+## Mitä ERC4626 määrittelee [#what-erc4626-defines]
+
+ERC4626-vault on ERC20-kontrakti, joka pitää hallussaan yhtä pohjana olevaa tokenia.
+Tallettajat saavat osuustokeneita, ja kokonaisvarojen ja osuuksien kokonaismäärän
+suhde määrää osuuden hinnan. Standardi kiinnittää rajapinnan, joten aggregaattorit ja
+käyttöliittymät integroivat minkä tahansa vaultin samalla tavalla riippumatta siitä,
+mikä strategia sen taustalla pyörii.
+
+Elinkaarella on neljä sisääntulopistettä: `deposit` ja `mint` siirtävät varoja sisään,
+ja `withdraw` ja `redeem` siirtävät niitä ulos. Näyttöfunktiot, kuten `convertToShares`
+ja `previewDeposit`, antavat asiakkaiden laskea määrät ennen transaktion lähettämistä.
+
+## Solana-vaultin taustalla olevat tilit [#vault-accounts]
+
+ERC4626-kontrakti on yhtä aikaa vault, säilyttäjä ja osuustoken. Solanassa nämä ovat
+erillisiä tilejä, joita yksi ohjelma hallitsee [PDA](/developers/docs/core/pda):n kautta:
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Yksi vault-ohjelma voi palvella monia vaulteja. Jokainen vault on joukko tilejä.</p>
+
+| Osa | Tili | Tarkoitus |
+| --- | --- | --- |
+| Pohjana oleva omaisuuserä | Olemassa oleva mint | Token, jonka vault hyväksyy, esimerkiksi USDC |
+| Osuudet | Uusi mint, jonka mint-valtuutena on PDA | Seuraa suhteellista omistusta vaultissa |
+| Säilytys | PDA:n omistama token account -tili | Pitää hallussaan talletetut varat |
+| Vaultin tila | Pieni datatili | Tallentaa osuus-mintin, kokonaisvarat, PDA:n bumpin ja asetukset |
+| Valtuutus | Vaultin tilan osoitteesta johdettu PDA | Allekirjoittaa siirrot vaultista ja osuuksien minttauksen |
+
+## ERC4626-funktiot Solanassa [#function-map]
+
+Tilaa muuttavat funktiot muuttuvat ohjelmasi instruktioiksi. Näyttöfunktiot
+muuttuvat tililukemiksi asiakaspuolella.
+
+| ERC4626 | Solana | Vastaavuus |
+| --- | --- | --- |
+| `asset()` | Pohjana olevan mintin osoite | Lue se vaultin token account -tililtä tai vaultin tilasta. |
+| `totalAssets()` | Vaultin tilan kenttä | Lue kokonaismäärä, jota ohjelma seuraa vaultin tilassa. Kuka tahansa voi muuttaa todellista token-saldoa lähettämällä tokeneita vaultiin. |
+| `totalSupply()` | Osuus-mintin supply | Lue `supply` osuus-mintistä. |
+| `deposit()`, `mint()` | Talletusinstruktio | Siirrä varat vaultiin ja minttaa osuudet tallettajalle. Tarkkoja osuuksia käyttävä `mint`-variantti pyöristää varat ylöspäin. |
+| `withdraw()`, `redeem()` | Lunastusinstruktio | Polta haltijan osuudet ja siirrä varat ulos PDA:n allekirjoittamana. Tarkkoja varoja käyttävä `withdraw`-variantti pyöristää osuudet ylöspäin. |
+| `convertTo*`, `preview*` | Asiakaspuolen laskenta tai simulointi | Laske kahdesta saldosta tai simuloi transaktio nähdäksesi tarkat saldomuutokset ennen allekirjoitusta. |
+| Osuustokenien siirrot | Token Program -siirrot | Osuudet ovat tavallinen token. Lompakot ja muut ohjelmat käsittelevät niitä kuten mitä tahansa mintiä. |
+| Lunastus toisen omistajan puolesta | Delegate osuustilillä | Osuuksien haltija hyväksyy delegaten, joka sitten allekirjoittaa lunastuksen. |
+
+## Talletus ja lunastus [#deposit-and-redeem]
+
+Talletus on yksi instruktio, joka tekee kaksi Cross Program Invocation -kutsua (CPI)
+Token Program -ohjelmaan. Ensimmäinen tallettaja saa osuuksia suhteessa yksi yhteen.
+Myöhemmät tallettajat saavat `assets × share supply ÷ total assets`. Esimerkki laskee
+vaultin tilassaan seuraamasta kokonaismäärästä, joten suoraan vaultiin lähetetyt
+tokenit eivät voi muuttaa osuuden hintaa.
+
+<Steps>
+<Step title="Käyttäjä kutsuu depositia">
+
+Transaktio listaa käyttäjän token account -tilit, vaultin token account -tilin,
+osuus-mintin ja vaultin tilan.
+
+</Step>
+<Step title="Laske osuudet">
+
+Ohjelma lukee osuuksien kokonaismäärän ja seuratut kokonaisvarat ja laskee sitten
+mintattavat osuudet.
+
+</Step>
+<Step title="Siirrä varat sisään">
+
+CPI siirtää varat käyttäjältä vaultiin. Käyttäjän allekirjoitus
+valtuuttaa sen.
+
+</Step>
+<Step title="Minttaa osuudet">
+
+CPI minttaa osuudet käyttäjälle. PDA allekirjoittaa mint-valtuutena, ja ohjelma
+lisää talletuksen seurattuun kokonaismäärään.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Lunastus kulkee vastakkaiseen suuntaan. Haltija saa `shares × total
+assets ÷ share supply`.
+
+<Steps>
+<Step title="Käyttäjä kutsuu redeemiä">
+
+Transaktio listaa samat tilit kuin talletus.
+
+</Step>
+<Step title="Laske varat">
+
+Ohjelma laskee osuuksia vastaavat maksettavat varat.
+
+</Step>
+<Step title="Polta osuudet">
+
+CPI polttaa osuudet käyttäjän osuustililtä.
+
+</Step>
+<Step title="Siirrä varat ulos">
+
+CPI siirtää varat käyttäjälle. PDA allekirjoittaa vaultin token account -tilin puolesta.
+
+</Step>
+</Steps>
+
+## Suunnittelun erot [#design-differences]
+
+<Columns cols={2}>
+<Card title="ERC4626-vault">
+
+- Yksi kontrakti on sekä vault että osuustoken.
+- Monet vaultit lisäävät depositiin ja redeemiin `nonReentrant`-suojan.
+- Kontraktin näyttöfunktiot palauttavat esikatseluja.
+- Jokainen vault on uusi kontraktin käyttöönotto.
+
+</Card>
+<Card title="Solana-vault">
+
+- Osuustoken on erillinen mint, jota vaultin PDA hallitsee.
+- Ajoympäristö estää reentrancyn Token Program -ohjelmasta takaisin ohjelmaasi.
+- Kaikki tilit listataan etukäteen, joten lompakot simuloivat transaktion ja näyttävät
+  saldomuutokset.
+- Yksi ohjelma voi luoda minkä tahansa määrän vaulteja uusina tileinä.
+
+</Card>
+</Columns>
+
+## Tarkistettavat sudenkuopat [#pitfalls]
+
+Vault-bugit ovat yleensä laskenta- tai tilivalidointivirheitä. Tarkista jokainen kohta
+ennen käyttöönottoa.
+
+- Laske osuudet ennen kuin siirrät tokeneita. Aiemmin ladattu tilin data
+  ei päivity CPI:n jälkeen, ellet lataa sitä uudelleen.
+- Pyöristä vaultin eduksi: pyöristä osuudet alaspäin talletuksessa ja varat alaspäin
+  lunastuksessa. Tarkkaa ulostuloa käyttävät variantit pyöristävät toiseen suuntaan:
+  osuudet ylöspäin withdrawssa ja varat ylöspäin mintissä.
+- Seuraa kokonaisvaroja vaultin tilassa, kuten esimerkki tekee. Vault, joka lukee
+  todellisen token-saldonsa, antaa hyökkääjän lahjoittaa tokeneita tyhjään vaultiin ja
+  paisuttaa osuuden hintaa.
+- Tee laskenta `u128`-tyypillä tarkistetuin operaatioin, palauta virhe ylivuodosta tai
+  nollalla jaosta ja hylkää talletukset, jotka mintaisivat nolla osuutta.
+- Varmista, että vaultin token account -tili, osuus-mint ja PDA:n seedit vastaavat
+  vaultin tilaa. Kutsujat valitsevat itse välittämänsä tilit.
+- Johda vaultin valtuutus-PDA vaultin tilan osoitteesta. Yksi kaikkien vaultien
+  jakama PDA hallitsisi niitä kaikkia.
+- Jos pohjana oleva mint käyttää Token Extensions -ominaisuuksia siirtomaksuilla, vault
+  vastaanottaa vähemmän kuin lähetetty määrä. Lataa vaultin token account -tili
+  uudelleen siirron jälkeen ja hyvitä erotus.
+
+## Seuraavat askeleet [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 Solanassa" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Kertaa mintit, token account -tilit ja delegatet.
+
+</Card>
+<Card title="Token-CPI:t" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Siirrä, minttaa ja polta omasta ohjelmastasi.
+
+</Card>
+<Card title="Tietoturvatarkistuslista" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Tarkista tilien ja CPI:iden validointi ennen käyttöönottoa.
+
+</Card>
+</Columns>

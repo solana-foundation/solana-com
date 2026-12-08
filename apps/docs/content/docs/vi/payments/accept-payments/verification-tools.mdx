@@ -1,22 +1,28 @@
 ---
 title: Công cụ xác minh
+sidebarTitle: "Công cụ xác minh"
 description:
-  Xác minh các khoản thanh toán stablecoin đến và đối chiếu chúng với đơn hàng của bạn.
+  Xác minh các khoản thanh toán stablecoin đến và đối soát chúng với đơn hàng của bạn.
 ---
 
-Token được chuyển vào ví của bạn ngay khi giao dịch được xác nhận. Người nhận
-không cần thực hiện bất kỳ hành động nào. Solana tự động tăng số dư token
-account của người nhận và giảm số dư của người gửi. Trong hướng dẫn này, chúng
-tôi giới thiệu một số công cụ hữu ích để hiểu số dư token account của bạn và
-theo dõi các khoản thanh toán đến.
+Token sẽ vào ví của bạn ngay khi giao dịch được xác nhận. Người nhận không cần
+thực hiện thêm thao tác nào. Solana tự động và nguyên tử (atomic) tăng số dư
+token account của người nhận và giảm số dư của người gửi. Trong hướng dẫn này,
+chúng tôi giới thiệu một số công cụ hữu ích để nắm rõ số dư token account của
+bạn và theo dõi các khoản thanh toán đến.
 
 ## Truy vấn số dư token
 
 Kiểm tra số dư stablecoin của bạn bằng phương thức RPC
-[`getTokenAccountBalance`](/docs/rpc/http/gettokenaccountbalance):
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance):
 
 ```typescript
-import { createSolanaRpc, address, type Address } from "@solana/kit";
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
 import {
   findAssociatedTokenPda,
   TOKEN_PROGRAM_ADDRESS
@@ -44,12 +50,21 @@ async function getBalance(walletAddress: Address) {
 }
 ```
 
-## Theo dõi chuyển khoản đến
+## Theo dõi các giao dịch chuyển đến
 
-Đăng ký token account của bạn để nhận thông báo thanh toán theo thời gian thực
-bằng phương thức RPC `accountNotifications`:
+Đăng ký theo dõi token account của bạn để nhận thông báo thanh toán theo thời
+gian thực bằng phương thức RPC `accountNotifications`:
 
 ```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
 const rpcSubscriptions = createSolanaRpcSubscriptions(
   "wss://api.mainnet.solana.com"
 );
@@ -60,14 +75,19 @@ async function watchPayments(
 ) {
   const abortController = new AbortController();
 
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
   const subscription = await rpcSubscriptions
     .accountNotifications(tokenAccountAddress, {
       commitment: "confirmed",
       encoding: "base64"
     })
     .subscribe({ abortSignal: abortController.signal });
-
-  let previousBalance = 0n;
 
   for await (const notification of subscription) {
     const [data] = notification.value.data;
@@ -83,32 +103,49 @@ async function watchPayments(
 }
 ```
 
-Lưu ý rằng chúng ta đang sử dụng RPC Subscriptions và kết nối websocket tới mạng
-Solana.
+Lưu ý rằng ở đây chúng ta đang sử dụng RPC Subscriptions và kết nối websocket
+tới mạng Solana.
 
-Mỗi thông báo chứa một chuỗi mã hóa base64 của dữ liệu token account. Vì chúng
-ta biết tài khoản đang xem là token account, chúng ta có thể giải mã dữ liệu
-bằng phương thức `getTokenCodec` từ gói `@solana-program/token`.
+Mỗi thông báo chứa một chuỗi mã hóa base64 của dữ liệu token account. Vì chúng ta
+biết tài khoản đang xem là một token account, nên có thể giải mã dữ liệu bằng
+phương thức `getTokenCodec` từ gói `@solana-program/token`.
 
-Lưu ý rằng đối với các ứng dụng production, bạn nên cân nhắc một giải pháp
-streaming mạnh mẽ hơn. Một số lựa chọn bao gồm:
+Hàm này đọc số dư hiện tại trước khi đăng ký theo dõi, nên mỗi khoản thanh toán
+là phần chênh lệch so với số dư trước đó, chứ không phải toàn bộ số dư của tài
+khoản. Một thay đổi số dư cho bạn biết rằng đã có tiền chuyển đến, nhưng không
+cho biết ai đã gửi hay khoản đó thanh toán cho đơn hàng nào, và hai giao dịch
+chuyển đến sát nhau có thể chỉ hiển thị thành một thay đổi. Để khớp từng khoản
+thanh toán với một đơn hàng, hãy đọc giao dịch của nó, như trong phần
+[Phân tích lịch sử giao dịch](#parsing-transaction-history) bên dưới.
+
+Lưu ý rằng với các ứng dụng production, bạn nên cân nhắc một giải pháp streaming
+mạnh mẽ hơn. Một số lựa chọn gồm:
 
 - [Alchemy](https://docs.alchemy.com/reference/subscription-api)
 - [Triton](https://docs.triton.one/chains/solana/streaming)
 - [Helius](https://www.helius.dev/docs/data-streaming)
 - [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
 
 ## Phân tích lịch sử giao dịch
 
-Solana có các phương thức RPC cho phép bạn lấy lịch sử giao dịch của tài khoản
-([`getSignaturesForAddress`](/docs/rpc/http/getsignaturesforaddress)) và lấy chi
-tiết của giao dịch ([`getTransaction`](/docs/rpc/http/gettransaction)). Để phân
-tích lịch sử giao dịch, chúng ta lấy các chữ ký gần đây cho token account của
-mình, sau đó truy xuất số dư token trước/sau của mỗi giao dịch. Bằng cách so
-sánh số dư ATA của chúng ta trước và sau mỗi giao dịch, chúng ta có thể xác định
-số tiền thanh toán và hướng (đến hoặc đi).
+Solana có các phương thức RPC cho phép bạn lấy lịch sử giao dịch của một tài khoản
+([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)) và lấy
+chi tiết của một giao dịch
+([`getTransaction`](/developers/docs/rpc/http/gettransaction)). Để phân tích lịch sử
+giao dịch, chúng ta lấy các chữ ký gần đây của token account, sau đó truy xuất số
+dư token trước/sau của từng giao dịch. Bằng cách so sánh số dư của ATA trước và
+sau mỗi giao dịch, chúng ta có thể xác định số tiền và chiều của khoản thanh toán
+(đến hay đi).
 
 ```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
 async function getRecentPayments(
   tokenAccountAddress: Address,
   limit = 100
@@ -116,18 +153,21 @@ async function getRecentPayments(
   const signatures = await rpc
     .getSignaturesForAddress(tokenAccountAddress, { limit })
     .send();
-  const payments: ParsedPayment[] = [];
+  const payments: Payment[] = [];
 
   for (const sig of signatures) {
     const tx = await rpc
-      .getTransaction(sig.signature, { maxSupportedTransactionVersion: 1 })
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
       .send();
 
     if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
 
     // Find our ATA's index in the transaction
     const accountKeys = tx.transaction.message.accountKeys;
-    const ataIndex = accountKeys.findIndex((key) => key === ata);
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
     if (ataIndex === -1) continue;
 
     // Compare pre/post balances for our ATA
@@ -156,46 +196,64 @@ async function getRecentPayments(
 }
 ```
 
-Để xác định bên giao dịch, bạn có thể quét số dư token của giao dịch để tìm tài
-khoản khác có số dư thay đổi theo hướng ngược lại—nếu bạn nhận được tiền, hãy
-tìm tài khoản có số dư giảm đi cùng một số tiền.
+Để xác định bên đối ứng, bạn có thể quét số dư token của giao dịch để tìm một tài
+khoản khác có số dư thay đổi theo chiều ngược lại — nếu bạn nhận tiền, hãy tìm
+tài khoản có số dư giảm đúng bằng số tiền đó.
 
-Vì các giao dịch chuyển token SPL có thể tồn tại ngoài việc thanh toán giữa
-người dùng, cách tiếp cận này có thể tạo ra một số giao dịch không phải là thanh
-toán. Một giải pháp thay thế tốt ở đây là sử dụng Memos.
+Vì các giao dịch chuyển SPL token có thể không chỉ là thanh toán giữa người dùng
+với nhau, cách tiếp cận này có thể trả về một số giao dịch không phải là thanh
+toán. Một giải pháp thay thế tốt ở đây là sử dụng Memo.
 
-### Hạn chế của phân tích số dư trước/sau
+### Hạn chế của việc phân tích số dư trước/sau
 
-Cách tiếp cận trên hoạt động tốt cho các luồng thanh toán đơn giản. Tuy nhiên,
-các công ty xử lý thanh toán ở quy mô lớn thường cần dữ liệu chi tiết và thời
-gian thực hơn:
+Cách tiếp cận trên hoạt động tốt với các luồng thanh toán đơn giản. Tuy nhiên, các
+công ty xử lý thanh toán ở quy mô lớn thường cần dữ liệu chi tiết hơn và theo thời
+gian thực:
 
-- **Phân tích theo từng lệnh:** Một giao dịch có thể chứa nhiều lần chuyển tiền.
-  Số dư trước/sau chỉ hiển thị thay đổi ròng, không phải các lần chuyển riêng
+- **Phân tích theo từng instruction:** Một giao dịch có thể chứa nhiều lệnh chuyển.
+  Số dư trước/sau chỉ cho thấy thay đổi ròng, chứ không phải từng lệnh chuyển riêng
   lẻ.
-- **Giao dịch nhiều bên:** Các giao dịch phức tạp (hoán đổi, thanh toán hàng
-  loạt) liên quan đến nhiều tài khoản. Chênh lệch số dư không tiết lộ luồng tiền
-  hoàn chỉnh.
-- **Yêu cầu kiểm toán:** Tuân thủ tài chính thường yêu cầu tái tạo chuỗi chuyển
-  tiền chính xác, không chỉ số dư cuối cùng.
+- **Giao dịch nhiều bên:** Các giao dịch phức tạp (swap, thanh toán hàng loạt) liên
+  quan đến nhiều tài khoản. Chênh lệch số dư không cho thấy toàn bộ dòng tiền.
+- **Yêu cầu kiểm toán:** Việc tuân thủ tài chính thường đòi hỏi phải dựng lại chính
+  xác trình tự các lệnh chuyển, chứ không chỉ số dư cuối cùng.
 
-Đối với các hệ thống sản xuất xử lý khối lượng lớn, hãy xem xét các
-[giải pháp lập chỉ mục](/docs/payments/accept-payments/indexing) chuyên dụng
-phân tích các lệnh chuyển riêng lẻ và cung cấp chi tiết cấp giao dịch.
+Đối với các hệ thống production xử lý khối lượng lớn, hãy cân nhắc các
+[giải pháp lập chỉ mục](/developers/docs/payments/accept-payments/indexing) chuyên dụng có khả năng phân tích từng instruction
+chuyển và cung cấp chi tiết ở cấp độ giao dịch.
 
-## Đối chiếu thanh toán với Memos
+## Đối soát thanh toán bằng Memo
 
-Khi người gửi bao gồm memos (ID hóa đơn, số đơn hàng), bạn có thể trích xuất
-chúng từ thông điệp của giao dịch bằng phương thức RPC `getTransaction` và mã
-hóa `jsonParsed`:
+Khi người gửi đính kèm memo (mã hóa đơn, số đơn hàng), bạn có thể trích xuất chúng
+từ message của giao dịch bằng phương thức RPC `getTransaction` và encoding
+`jsonParsed`. RPC chỉ phân tích memo từ một số phiên bản của chương trình Memo.
+Với các phiên bản khác, chẳng hạn chương trình mà `@solana-program/memo` sử dụng,
+instruction chỉ mang `programId` và `data` dạng base58, vì vậy hãy đối chiếu theo
+program id và tự giải mã dữ liệu:
 
 ```typescript
-function extractMemos(transaction): string | null {
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
   const { instructions } = transaction.transaction.message;
   let memos = "";
   for (const instruction of instructions) {
-    if (instruction.program !== "spl-memo") continue;
-    memos += instruction.parsed + "; ";
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
   }
   return memos;
 }
@@ -214,23 +272,36 @@ async function getTransactionMemo(
 }
 ```
 
-## Bảo vệ
+## Các biện pháp bảo vệ
 
-Một số chế độ lỗi cần tránh:
+Một số lỗi cần tránh. Bước
+[Xác nhận thanh toán từ backend của bạn](/developers/docs/payments/checkout/backend) trong hướng dẫn thanh toán
+(checkout) triển khai tất cả các biện pháp này trong một endpoint xác nhận duy
+nhất, và [bước go-live](/developers/docs/payments/checkout/go-live) của hướng dẫn đó đề cập đến các trường hợp đặc
+biệt mà khách hàng thực tế gặp phải.
 
-- **Tin tưởng frontend.** Trang thanh toán hiển thị "thanh toán hoàn tất"—nhưng
-  giao dịch có thực sự được ghi nhận không? Luôn xác minh phía máy chủ bằng cách
-  truy vấn RPC. Xác nhận frontend có thể bị giả mạo.
+- **Tin tưởng frontend.** Trang thanh toán hiển thị "thanh toán hoàn tất" — nhưng
+  giao dịch có thật sự được ghi nhận chưa? Hãy luôn xác minh phía máy chủ bằng cách
+  truy vấn RPC. Xác nhận từ frontend có thể bị giả mạo.
 
-- **Hành động dựa trên trạng thái "processed".** Các giao dịch Solana trải qua
-  ba giai đoạn: processed → confirmed → finalized. Một giao dịch "processed" vẫn
-  có thể bị loại bỏ trong quá trình fork. Đợi "confirmed" (1-2 giây) trước khi
-  giao hàng, hoặc "finalized" (~13 giây) cho các giao dịch giá trị cao.
+- **Xử lý dựa trên trạng thái "processed".** Giao dịch Solana trải qua ba giai đoạn:
+  processed → confirmed → finalized. Một giao dịch "processed" vẫn có thể bị loại
+  bỏ nếu block của nó bị bỏ qua. Chỉ thực hiện đơn hàng khi khoản thanh toán đã
+  `finalized`. Trên mainnet, việc này mất khoảng 150 mili giây, và `confirmed`
+  báo cáo cùng một block, nên mã kiểm tra `confirmed` (như hướng dẫn thanh toán
+  đang làm) cũng an toàn tương đương. Xem
+  [thanh toán và tính hoàn tất (settlement và finality)](/developers/docs/defi/finality).
 
-- **Bỏ qua mint.** Bất kỳ ai cũng có thể tạo một token có tên "USDC". Hãy xác
-  thực rằng mint của token account khớp với địa chỉ mint stablecoin thực và
-  token program, không chỉ tên token.
+- **Bỏ qua mint.** Bất kỳ ai cũng có thể tạo một token tên "USDC". Hãy xác thực rằng
+  mint của token account khớp với địa chỉ mint stablecoin thật và token program
+  thật, chứ không chỉ dựa vào tên token.
 
-- **Thực hiện hai lần.** Webhook của bạn kích hoạt, bạn giao hàng. Mạng bị gián
-  đoạn, webhook kích hoạt lại. Bây giờ bạn đã giao hai lần. Hãy lưu trữ các chữ
-  ký giao dịch đã xử lý và kiểm tra trước khi thực hiện.
+- **Thực hiện đơn hàng hai lần.** Webhook của bạn được kích hoạt, bạn giao đơn hàng.
+  Mạng gặp trục trặc, webhook kích hoạt lần nữa. Giờ bạn đã giao hàng hai lần. Hãy
+  lưu các chữ ký giao dịch đã xử lý và kiểm tra trước khi thực hiện đơn hàng.
+
+- **Chỉ đối chiếu theo số tiền.** Giao dịch là công khai, nên bất kỳ ai thấy một
+  khoản thanh toán đúng số tiền đến địa chỉ của bạn đều có thể nhận nó cho đơn hàng
+  của mình. Hãy khớp từng khoản thanh toán với đơn hàng bằng một
+  [reference](/developers/docs/tools/solana-pay/specification/version1-1#reference) duy nhất (một địa chỉ mới được thêm vào giao dịch chuyển dưới
+  dạng tài khoản chỉ đọc), chứ không phải theo số tiền.

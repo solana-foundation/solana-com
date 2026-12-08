@@ -17,20 +17,22 @@ solana-com/
 │   ├── accelerate/   # Event microsite - port 3004
 │   └── breakpoint/   # Event microsite - port 3005
 ├── packages/
+│   ├── airtable/            # Shared server-side Airtable pacing and backoff
 │   ├── config-oxlint/       # Shared oxlint configs
 │   ├── config-typescript/   # Shared TypeScript configs
 │   ├── docs-examples/       # Tested cookbook source snippets
-│   ├── ecosystem-data/      # Shared company and wallet registry
+│   ├── ecosystem-data/      # Shared company, wallet, and RPC registry
 │   ├── fab-menu/            # Reusable Solana property menu
 │   ├── i18n/                # Shared i18n utilities (next-intl)
+│   ├── security-headers/    # Baseline HTTP headers for all apps
 │   ├── sentry/              # Shared Sentry helpers
 │   ├── sitemap/             # Shared sitemap generation helpers
 │   ├── ui/                  # Shared UI components (Radix-based)
 │   └── ui-chrome/           # Header, Footer, Theme components
 ```
 
-The main web app (`apps/web`) uses **Next.js App Router** with all pages under
-`src/app/[locale]/`.
+The main web app (`apps/web`) uses **Next.js App Router**, with localized pages
+under `src/app/[locale]/` and API routes under `src/app/api/`.
 
 ## Workspace Guide
 
@@ -42,14 +44,17 @@ The main web app (`apps/web`) uses **Next.js App Router** with all pages under
 | `apps/templates`  | `solana-templates`      | `3001` | Templates showcase, proxied behind `solana.com` |
 | `apps/accelerate` | `solana-com-accelerate` | `3004` | Event app with `/accelerate` rewrites           |
 | `apps/breakpoint` | `solana-com-breakpoint` | `3005` | Event app with `/breakpoint` rewrites           |
+| `apps/builder`    | `solana-com-builder`    | `3007` | BLDR event app with `/builder` rewrites         |
 
 Shared packages worth checking early:
 
 - `packages/airtable` for event-app Airtable pacing and 429 backoff
+- `packages/security-headers` for the HTTP header baseline in every app's
+  `next.config.ts`
 - `packages/ui-chrome` for shared header/footer and cross-app link behavior
 - `packages/i18n` for locale config and message loading
-- `packages/ecosystem-data` for canonical company data, wallet records, and
-  logos
+- `packages/ecosystem-data` for canonical company data, wallet records, RPC
+  providers, and logos
 
 ## Setup
 
@@ -81,6 +86,7 @@ use the pnpm version declared by the repository.
    pnpm dev --filter solana-templates          # Templates
    pnpm dev --filter solana-com-accelerate     # Accelerate
    pnpm dev --filter solana-com-breakpoint     # Breakpoint
+   pnpm dev --filter solana-com-builder        # BLDR (Builder)
 
    # Or from app directory
    cd apps/web && pnpm dev
@@ -119,6 +125,8 @@ node skills/refresh-agent-context/scripts/workspace_inventory.mjs
 - Several apps use `assetPrefix` plus rewrites because they are deployed
   separately behind `solana.com`
 - Shared env pass-through is also declared in `turbo.json`
+- `/keystatic` stays on the Media host and is deliberately not proxied onto
+  `solana.com`
 
 ## Contributing
 
@@ -132,6 +140,7 @@ The solana.com website is managed and maintained by the Solana Foundation. See
 - [`apps/templates/AGENTS.md`](./apps/templates/AGENTS.md) — Templates
 - [`apps/accelerate/AGENTS.md`](./apps/accelerate/AGENTS.md) — Accelerate
 - [`apps/breakpoint/AGENTS.md`](./apps/breakpoint/AGENTS.md) — Breakpoint
+- [`apps/builder/AGENTS.md`](./apps/builder/AGENTS.md) — BLDR (Builder)
 
 ## Using Just
 

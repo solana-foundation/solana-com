@@ -1,37 +1,33 @@
 ---
 title: Wiederkehrende Delegation
-description: Anleitung zur Einrichtung wiederkehrender Delegationstransaktionen.
+sidebarTitle: "Wiederkehrende Delegation"
+description: Anleitung zum Einrichten wiederkehrender Delegationstransaktionen.
 ---
 
-Eine wiederkehrende Delegation ermöglicht es einem Benutzer, einer anderen
-Wallet oder einem Dienst die Genehmigung zu erteilen, bis zu einem Limit
-abzuheben, das sich in jeder Periode zurücksetzt.
+Mit einer wiederkehrenden Delegation kann ein Nutzer eine andere Wallet oder einen Dienst autorisieren, bis zu einem Limit abzubuchen, das sich in jedem Zeitraum zurücksetzt.
 
-Diese Anleitung hält die beweglichen Teile sichtbar. Sie leiten zuerst die
-Konten ab, initialisieren bei Bedarf die Subscription Authority, erstellen die
-wiederkehrende Delegation und verwenden dann diese Delegations-PDA für
-Überweisungen.
+Diese Anleitung hält die einzelnen Bestandteile sichtbar. Zuerst leitest du die Konten ab, initialisierst bei Bedarf die Subscription Authority, erstellst die wiederkehrende
+Delegation und verwendest dann die Delegations-PDA für Transfers.
+
+Um diese Snippets in einem lokalen Netzwerk auszuführen, musst du zuerst
+[eine lokale Umgebung einrichten](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
 
 ## Installation
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
@@ -39,18 +35,15 @@ wiederkehrende Delegation und verwenden dann diese Delegations-PDA für
 
 Die Einrichtung besteht aus vier Teilen:
 
-1. Erstellen Sie einen Client mit dem Benutzer-Signer und dem
-   Subscriptions-Plugin.
-2. Leiten Sie das Token-Konto des Benutzers, die Subscription Authority PDA und
-   die wiederkehrende Delegations-PDA ab.
-3. Initialisieren Sie die Subscription Authority, falls diese noch nicht
-   existiert.
-4. Erstellen Sie die wiederkehrende Delegation mit dem Periodenbetrag, der
-   Periodenlänge, der Startzeit und dem Ablaufdatum.
+1. Erstelle einen Client mit dem Signer des Nutzers und dem Subscriptions-Plugin.
+2. Leite das token account des Nutzers, die Subscription-Authority-PDA und die PDA der wiederkehrenden
+   Delegation ab.
+3. Initialisiere die Subscription Authority, falls sie noch nicht existiert.
+4. Erstelle die wiederkehrende Delegation mit Betrag pro Zeitraum, Zeitraumlänge, Startzeit
+   und Ablaufzeit.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -74,7 +67,7 @@ Die Einrichtung besteht aus vier Teilen:
     const nonce = 0n;
     const amountPerPeriod = 1_000_000n;
     const periodLengthS = 86_400n;
-    const startTs = now;
+    const startTs = 0n; // start when the transaction lands
     const expiryTs = now + periodLengthS * 30n;
 
     const [userAta] = await findAssociatedTokenPda({
@@ -125,11 +118,15 @@ Die Einrichtung besteht aus vier Teilen:
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -141,8 +138,9 @@ Die Einrichtung besteht aus vier Teilen:
     let nonce = 0u64;
     let amount_per_period = 1_000_000u64;
     let period_length_s = 86_400u64;
-    let start_ts = 1_731_657_600i64;
-    let expiry_ts = start_ts + 86_400 * 30;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let start_ts = 0i64; // start when the transaction lands
+    let expiry_ts = now + 86_400 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -169,6 +167,10 @@ Die Einrichtung besteht aus vier Teilen:
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateRecurringDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
@@ -180,6 +182,7 @@ Die Einrichtung besteht aus vier Teilen:
             period_length_s,
             start_ts,
             expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
         })
         .instruction();
     ```
@@ -187,15 +190,13 @@ Die Einrichtung besteht aus vier Teilen:
   </Tab>
 </Tabs>
 
-## Überweisung von der Delegation
+## Transfer aus der Delegation
 
-Der Delegierte signiert jede Überweisung. Das Programm überprüft die aktuelle
-Periode und lehnt Überweisungen ab, die das verbleibende Limit der Periode
-überschreiten würden.
+Der Delegatee signiert jeden Transfer. Das Programm prüft den aktuellen Zeitraum und
+lehnt Transfers ab, die das verbleibende Kontingent des Zeitraums überschreiten würden.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -215,20 +216,23 @@ Periode und lehnt Überweisungen ab, die das verbleibende Limit der Periode
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferRecurringBuilder};
+    use subscriptions::generated::{instructions::TransferRecurringBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferRecurringBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -238,13 +242,11 @@ Periode und lehnt Überweisungen ab, die das verbleibende Limit der Periode
 
 ## Delegation widerrufen
 
-Der Delegierende kann die wiederkehrende Delegation jederzeit widerrufen. Durch
-den Widerruf wird das Delegations-PDA geschlossen und dessen rent an den Signer
-zurückgegeben.
+Der Delegator kann die wiederkehrende Delegation jederzeit widerrufen. Beim Widerruf wird
+die Delegations-PDA geschlossen und ihre rent an den Signer zurückgegeben.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -253,11 +255,9 @@ zurückgegeben.
       })
       .sendTransaction();
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -272,18 +272,22 @@ zurückgegeben.
 
 ## Hinweise
 
-- `amountPerPeriod` ist in Basiseinheiten angegeben. Bei einem Token mit 6
-  Dezimalstellen bedeutet `1_000_000` `1` Token.
-- Das Programm lehnt Transfers ab, die das verbleibende Limit der aktuellen
-  Periode überschreiten.
-- Sobald die nächste Periode beginnt, wird der abgerufene Betrag zurückgesetzt.
-- `expiryTs` ist eine harte Grenze: Sobald sie überschritten wird, schlagen
-  Transfers fehl und der Sponsor kann rent zurückfordern. Es gibt keine
-  Nachfrist für Ausgaben.
-- Setze `startTs` auf `0`, um die Delegation zu starten, sobald die Transaktion
-  auf der Chain landet, anstatt zu einem festen Zeitpunkt. Dies erweitert das
-  Zeitfenster, um den Nutzer zum Signieren und Onboarding zu bewegen. In diesem
-  Fall muss `expiryTs` ungleich null sein – eine Delegation mit Start beim
-  Landing kann nicht gleichzeitig auf unbegrenzte Gültigkeit gesetzt werden.
-- Der Nutzer signiert Setup- und Widerrufstransaktionen. Der Delegierte signiert
-  Transfers.
+- `amountPerPeriod` wird in Basiseinheiten angegeben. Bei einem Token mit 6 Dezimalstellen entspricht `1_000_000`
+  `1` Token.
+- Das Programm lehnt Transfers ab, die das verbleibende Kontingent des aktuellen
+  Zeitraums überschreiten.
+- Sobald der nächste Zeitraum beginnt, wird der abgebuchte Betrag zurückgesetzt.
+- `expiryTs` ist eine harte Grenze: Sobald dieser Zeitpunkt überschritten ist, schlagen Transfers fehl und der Sponsor kann
+  die rent zurückholen. Es gibt keine Kulanzfrist bei der Ausgabe.
+- Die Beispiele verwenden `startTs = 0n` (`start_ts = 0` in Rust), sodass die Delegation
+  beginnt, sobald die Transaktion bestätigt wird. Ein fester `startTs` in der Vergangenheit schlägt mit
+  `RecurringDelegationStartTimeInPast` fehl. Bei einem lokalen Surfpool kann die Cluster-Uhr gegenüber deiner Systemzeit nachgehen, sodass ein
+  `startTs` von „jetzt“ für das Programm noch in der Zukunft liegen kann und ein Transfer
+  direkt nach der Erstellung mit `DelegationNotStarted` (Fehler 407) fehlschlägt. Lass entweder
+  `startTs` bei `0` oder stelle zuerst die Uhr mit der RPC-Methode `surfnet_timeTravel`
+  vor und übergib `absoluteTimestamp` mit der aktuellen Zeit.
+- Setze `startTs` auf `0`, damit die Delegation beginnt, sobald die Transaktion on-chain bestätigt wird,
+  statt zu einem festen Zeitpunkt. Das vergrößert das Zeitfenster, in dem der Nutzer
+  signieren und das Onboarding abschließen kann. In diesem Fall muss `expiryTs` ungleich null sein – eine
+  Delegation, die bei Bestätigung startet, kann nicht gleichzeitig unbegrenzt gültig sein.
+- Der Nutzer signiert die Setup- und Widerrufstransaktionen. Der Delegatee signiert die Transfers.

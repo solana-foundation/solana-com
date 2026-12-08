@@ -1,19 +1,124 @@
 ---
 title: Cross-Program Invocation
-description: Diğer programları çağıran programları nasıl test edersiniz
+description: Diğer programları çağıran programlar nasıl test edilir
 ---
+
+## Test Edilen Programlar
+
+Aşağıdaki test iki programı yükler: bir mesajı loglayan bir callee (çağrılan) program ve program ID'sini bir hesap olarak aldığı callee'yi
+çağıran bir caller (çağıran) program. İkisini de tek bir Cargo workspace içine koyun;
+böylece `cargo build-sbf`, `caller.so` ve `callee.so` dosyalarını ortak
+`target/deploy/` klasörüne yazar:
+
+```
+cpi-example/
+├── Cargo.toml
+├── callee/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── caller/
+    ├── Cargo.toml
+    ├── src/lib.rs
+    └── tests/cpi_test.rs
+```
+
+Workspace `Cargo.toml` dosyası `resolver = "2"` ayarını içerir. Bu ayar olmadan Cargo,
+test bağımlılıklarının özelliklerini (features) program derlemesine uygular ve
+LiteSVM bir dev-dependency olduğunda `cargo build-sbf` başarısız olur:
+
+```toml Cargo.toml
+[workspace]
+members = ["callee", "caller"]
+resolver = "2"
+```
+
+Her iki programın `Cargo.toml` dosyası, paket adı dışında aynıdır:
+
+```toml caller/Cargo.toml
+[package]
+name = "caller"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.2.0"
+```
+
+```rust callee/src/lib.rs
+use solana_program::{
+    account_info::AccountInfo, entrypoint, entrypoint::ProgramResult, msg, pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    _accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    msg!("Callee invoked");
+    Ok(())
+}
+```
+
+```rust caller/src/lib.rs
+use solana_program::{
+    account_info::{next_account_info, AccountInfo},
+    entrypoint,
+    entrypoint::ProgramResult,
+    instruction::Instruction,
+    msg,
+    program::invoke,
+    pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let accounts_iter = &mut accounts.iter();
+    let _payer = next_account_info(accounts_iter)?;
+    let callee_program = next_account_info(accounts_iter)?;
+
+    msg!("Caller invoking callee");
+    // Invoke the callee program, whose ID arrives as the second account
+    invoke(
+        &Instruction::new_with_bytes(*callee_program.key, &[], vec![]),
+        &[callee_program.clone()],
+    )?;
+    Ok(())
+}
+```
+
+Test bağımlılıklarını caller programına ekleyin, ardından her iki programı da
+workspace kök dizininden derleyin. Bağımlılıkları ilk derlemeden önce eklemek,
+Cargo'nun program ve test bağımlılıklarını birlikte çözümlemesini sağlar:
+
+```bash
+cd caller
+cargo add --dev litesvm solana-sdk@4
+cargo add --dev solana-system-interface --features bincode
+cd ..
+cargo build-sbf
+```
 
 ## Tam Test
 
-```rust title="tests/cpi_test.rs"
+```rust caller/tests/cpi_test.rs
 use litesvm::LiteSVM;
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
     signature::{Keypair, Signer},
     transaction::Transaction,
-    system_program,
 };
+use solana_system_interface::program as system_program;
 
 #[test]
 fn test_cross_program_invocation() {
@@ -25,12 +130,12 @@ fn test_cross_program_invocation() {
 
     svm.add_program(
         caller_program,
-        include_bytes!("../target/deploy/caller.so")
+        include_bytes!("../../target/deploy/caller.so")
     ).unwrap();
 
     svm.add_program(
         callee_program,
-        include_bytes!("../target/deploy/callee.so")
+        include_bytes!("../../target/deploy/callee.so")
     ).unwrap();
 
     // Setup accounts
@@ -45,7 +150,7 @@ fn test_cross_program_invocation() {
             AccountMeta::new_readonly(callee_program, false),
             AccountMeta::new_readonly(system_program::id(), false),
         ],
-        data: vec![1], // Instruction to trigger CPI
+        data: vec![], // The caller ignores instruction data
     };
 
     let tx = Transaction::new_signed_with_payer(
@@ -75,22 +180,21 @@ fn test_cross_program_invocation() {
 }
 ```
 
-## Temel Noktalar
+## Önemli Noktalar
 
 1. **Birden Fazla Program**: CPI zincirinde yer alan tüm programları dağıtın
-2. **Program ID'leri**: Çağrılan programın ID'sini talimattaki bir hesap olarak
-   iletin
-3. **System Program**: CPI işlemleri için genellikle gereklidir (transferler,
-   hesap oluşturma vb.)
-4. **Log Doğrulama**: Çağrı zincirindeki tüm programların çalıştığını doğrulamak
-   için logları kontrol edin
+2. **Program ID'leri**: Callee program ID'sini talimatta bir hesap olarak iletin
+3. **System Program**: CPI işlemleri için sıklıkla gerekir (transferler, hesap
+   oluşturma vb.)
+4. **Log Doğrulama**: Çağrı zincirindeki tüm programların çalıştığını doğrulamak için
+   logları kontrol edin
 
 Daha ayrıntılı dağıtım bilgisi için
-[bu bölümü](/docs/tools/litesvm/testing-your-program/deploy) okuyun.
+[bu bölümü](/developers/docs/tools/litesvm/testing-your-program/deploy) okuyun.
 
 ## CPI Loglarını Anlama
 
-Bir Cross Program Invocation gerçekleştiğinde, şuna benzer loglar görürsünüz:
+Bir CPI gerçekleştiğinde şuna benzer loglar görürsünüz:
 
 ```
 Program A invoke [1]

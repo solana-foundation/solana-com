@@ -1,0 +1,168 @@
+---
+title: "EIP-712 sur Solana : signer et vérifier des messages"
+sidebarTitle: "EIP-712 : signature de données typées"
+description: "Remplacez EIP-712 (données typées) et ERC1271 par la signature de messages offchain de Solana, la vérification Ed25519 et la signature de PDA."
+type: guide
+---
+
+EIP-712 définit comment les wallets Ethereum signent des données structurées afin que les utilisateurs puissent lire
+ce qu'ils approuvent et que les contrats puissent le vérifier. Les wallets Solana signent les messages avec
+la clé Ed25519 du compte, et les programmes vérifient ces signatures grâce à une
+instruction de vérification de signature.
+
+## Ce que définit EIP-712 [#what-eip712-defines]
+
+EIP-712 hache une structure typée avec un séparateur de domaine qui désigne
+l'application, l'ID de chaîne et le contrat vérificateur. Les wallets affichent les champs, et un
+contrat retrouve le signataire avec `ecrecover`. Ce mécanisme sous-tend les permits, les carnets
+d'ordres et les flux sans frais de gas. ERC1271 étend la vérification aux wallets de contrat
+via `isValidSignature`.
+
+## Signature de messages sur Solana [#signing-on-solana]
+
+Les wallets Solana [signent des messages](/developers/docs/frontend/messages-and-auth) de
+deux façons. Utilisez les messages offchain lorsque le wallet les prend en charge, et repliez-vous sur
+les messages bruts dans le cas contraire.
+
+<Columns cols={2}>
+<Card title="Messages offchain : solana:signOffchainMessage">
+
+- Encapsule votre texte dans un format standard.
+- Ne peut pas être confondu avec une transaction.
+- Nomme les comptes qui doivent signer. C'est le format que les wallets matériels peuvent signer,
+  bien que la prise en charge dépende de l'appareil.
+
+</Card>
+<Card title="Messages bruts : solana:signMessage">
+
+- Signe exactement les octets transmis par votre application.
+- Pris en charge par la plupart des wallets logiciels.
+- Rien dans les octets n'indique qu'il s'agit d'un message.
+
+</Card>
+</Columns>
+
+| Élément | EIP-712 | Solana |
+| --- | --- | --- |
+| Schéma de signature | secp256k1 | Ed25519 |
+| Format du message | Structures typées hachées avec un séparateur de domaine | Une enveloppe de message offchain autour de votre texte |
+| Liaison au domaine | ID de chaîne et contrat vérificateur dans le domaine | Champs que vous incluez dans le message, comme votre domaine et l'ID du programme |
+| Vérification onchain | `ecrecover` dans le contrat | Une instruction de vérification Ed25519 que votre programme inspecte |
+| Wallets de contrat | ERC1271 `isValidSignature` | Les PDA signent onchain via des CPI |
+
+## Vérifier une signature sur votre serveur [#verify-offchain]
+
+Pour la connexion et les autres actions offchain, votre backend vérifie la signature. Aucune
+transaction ni aucuns frais ne sont impliqués.
+
+<Steps>
+<Step title="Le serveur émet un challenge">
+
+Il inclut votre domaine, un nonce et une date d'expiration.
+
+</Step>
+<Step title="Le wallet signe">
+
+L'utilisateur approuve le message dans son wallet.
+
+</Step>
+<Step title="Le serveur vérifie">
+
+Il vérifie la signature Ed25519 par rapport à l'adresse de l'utilisateur.
+
+</Step>
+<Step title="Le serveur consomme le nonce">
+
+Il rejette toute seconde utilisation du même message.
+
+</Step>
+</Steps>
+
+## Vérifier une signature dans un programme [#verify-onchain]
+
+Vérifier une signature Ed25519 à l'intérieur d'un programme consomme trop de calcul, et le
+programme de vérification ne peut pas être appelé via une CPI. À la place, la transaction
+inclut une instruction destinée au programme de vérification de signature Ed25519, et votre
+programme utilise l'[introspection
+d'instructions](/developers/docs/core/instructions/instruction-introspection) pour
+confirmer que l'instruction a vérifié le signataire et le message attendus. Avec un
+message offchain, les octets signés incluent le domaine de signature, la version et
+la liste des signataires avant votre texte ; transmettez donc le message signé complet à
+l'instruction de vérification et analysez-le dans votre programme.
+
+<Steps>
+<Step title="L'utilisateur signe un message">
+
+Par exemple, un ordre avec un prix et une date d'expiration.
+
+</Step>
+<Step title="Le relayeur construit une transaction">
+
+Il ajoute l'instruction de vérification, puis l'instruction de votre programme.
+
+</Step>
+<Step title="Le runtime vérifie">
+
+La transaction échoue si la signature est invalide.
+
+</Step>
+<Step title="Le programme inspecte">
+
+Il lit l'instruction de vérification et compare le signataire et les octets
+signés avec les valeurs attendues.
+
+</Step>
+</Steps>
+
+<Warning>
+
+**Vérifiez le contenu de l'instruction de vérification**
+
+Une instruction de vérification peut pointer vers des données d'une autre instruction ; sa
+simple présence ne prouve donc rien. Confirmez son ID de programme, qu'elle contient exactement le
+nombre de signatures attendu, et que l'index d'instruction de chaque offset pointe
+vers l'instruction de vérification elle-même. Comparez ensuite la clé publique et
+les octets du message à ces offsets avec les valeurs attendues. Ne chargez les instructions
+qu'à partir de la véritable adresse du sysvar Instructions.
+
+</Warning>
+
+## Concevoir le message [#message-design]
+
+Le séparateur de domaine d'EIP-712 empêche qu'une signature soit rejouée sur une autre
+application ou chaîne. Sur Solana, intégrez ces mêmes protections dans le message lui-même.
+
+- Incluez le domaine de votre application et l'ID du programme qui consommera la signature.
+- Incluez le cluster, afin qu'une signature Devnet ne puisse pas être utilisée sur Mainnet.
+- Incluez un nonce que votre programme ou votre serveur marque comme utilisé.
+- Incluez une date d'expiration et rejetez les messages après cette date.
+- Rédigez le message de sorte qu'une personne puisse lire ce qu'elle approuve.
+
+## Signatures issues de programmes [#contract-signatures]
+
+ERC1271 existe parce qu'un wallet de contrat n'a pas de clé privée. Un programme Solana
+n'en a pas non plus, et il n'a pas besoin de signature offchain : il autorise
+les actions onchain en signant pour ses [PDA](/developers/docs/core/pda) dans une
+cross-program invocation. Si un multisig ou un smart wallet doit approuver un message
+offchain, faites signer ses membres et vérifiez leurs signatures par rapport aux
+propriétaires enregistrés du wallet.
+
+## Prochaines étapes [#next-steps]
+
+<Columns cols={3}>
+<Card title="Messages et authentification" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+Signez et vérifiez des messages avec du code testé.
+
+</Card>
+<Card title="EIP-2612 sur Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/eip2612">
+
+Remplacez les signatures de permit par une seule transaction.
+
+</Card>
+<Card title="ERC4337 sur Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Créez un smart wallet avec des PDA.
+
+</Card>
+</Columns>

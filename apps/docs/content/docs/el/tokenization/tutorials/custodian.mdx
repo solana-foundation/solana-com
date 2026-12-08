@@ -1,0 +1,252 @@
+---
+title: Κατοχή ενός token με ελεγχόμενη πρόσβαση ως θεματοφύλακας
+sidebarTitle: "Κατοχή ως θεματοφύλακας"
+description:
+  "Αναλάβετε τον ρόλο του θεματοφύλακα για ένα token με ελεγχόμενη πρόσβαση: υπολογίστε τη διεύθυνση φύλαξης, εγγράψτε την στη λίστα επιτρεπόμενων, λάβετε το περιουσιακό στοιχείο, παρατηρήστε ένα πάγωμα και εκτελέστε συμφωνία υπολοίπων σε δηλωμένο επίπεδο commitment."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/custody-integration
+  - /developers/docs/tokenization/tutorials/issuing/operate-the-token
+  - /developers/docs/defi/exchange
+"og:title": Custodian Integration Tutorial for Gated Tokens on Solana
+"twitter:title": Custodian Integration Tutorial for Gated Tokens on Solana
+---
+
+import DeriveAta from "/snippets/examples/paths/assets/gated-token/derive-ata.mdx";
+import DisplayThawed from "/snippets/examples/paths/assets/gated-token/display-thawed.mdx";
+import ReadThawed from "/snippets/examples/paths/assets/gated-token/read-thawed.mdx";
+import DisplayFrozen from "/snippets/examples/paths/assets/gated-token/display-frozen.mdx";
+import ReadFrozen from "/snippets/examples/paths/assets/gated-token/read-frozen.mdx";
+import FinalizedConfig from "/snippets/examples/paths/assets/gated-token/finalized-config.mdx";
+import DisplayFinalized from "/snippets/examples/paths/assets/gated-token/display-finalized.mdx";
+import ReadFinalized from "/snippets/examples/paths/assets/gated-token/read-finalized.mdx";
+import SolanaAccount from "/snippets/examples/paths/assets/gated-token/solana-account.mdx";
+import PositionListing from "/snippets/examples/paths/assets/gated-token/position-listing.mdx";
+
+Το [σεμινάριο έκδοσης](/developers/docs/tokenization/tutorials/issuing) δημιουργεί
+ένα token με ελεγχόμενη πρόσβαση από την πλευρά του εκδότη. Αυτό το σεμινάριο υιοθετεί την πλευρά του θεματοφύλακα, όπου
+ένα σύστημα φύλαξης κατέχει το περιουσιακό στοιχείο για λογαριασμό ενός πελάτη και πρέπει να χειριστεί όσα κάνει ο εκδότης
+με τους μηχανισμούς ελέγχου του. Συνεχίζει με το mint από το
+[Περιορισμός των κατόχων](/developers/docs/tokenization/tutorials/issuing/gate-the-holders),
+οπότε τα `$MINT` και `$LIST` θα πρέπει να έχουν ήδη οριστεί με export, στο ίδιο δίκτυο.
+
+<Info>
+**Βήματα πλευράς θεματοφύλακα και πλευράς εκδότη**
+
+Τα βήματα της πλευράς του θεματοφύλακα διαβάζουν τον λογαριασμό φύλαξης με το `spl-token`, το οποίο
+αποτελεί μέρος της εγκατάστασης του Solana CLI. Για να τον διαβάσετε και μέσω κώδικα, χρησιμοποιήστε τα scripts
+`derive-ata` και `read-account` στο έργο Kit, Web3.js v3 ή Rust
+του σεμιναρίου έκδοσης. Οι εντολές `spl-token` χρησιμοποιούν το `$RPC_URL` όταν είναι
+ορισμένο και διαφορετικά το devnet. Τα βήματα της πλευράς του εκδότη εκτελούν τα scripts του σεμιναρίου έκδοσης
+και επισημαίνονται εκεί όπου εμφανίζονται: σε μια πραγματική ενσωμάτωση τα εκτελεί άλλο μέρος.
+</Info>
+
+<Steps titleSize="h2">
+
+<Step title="Δημιουργήστε τη διεύθυνση φύλαξης">
+
+Ένας θεματοφύλακας κατέχει το περιουσιακό στοιχείο σε μια διεύθυνση που ελέγχει. Εδώ ένα αρχείο κλειδιού
+υποκαθιστά ό,τι παράγει το backend διαχείρισης κλειδιών σας· δείτε
+το [επιλογή backend](/developers/docs/tools/keychain/choosing-a-backend) για
+το πώς είναι αυτό στην παραγωγή. Ο θεματοφύλακας δεν υπογράφει τίποτα σε αυτό το σεμινάριο, επομένως
+δεν χρειάζεται SOL.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-custodian.json
+export CUSTODIAN=$(solana-keygen pubkey ~/.config/solana/demo-custodian.json)
+```
+
+</Step>
+
+<Step title="Υπολογίστε τη διεύθυνση του token account πριν υπάρξει">
+
+Το περιουσιακό στοιχείο δεν βρίσκεται στη διεύθυνση του πορτοφολιού σας. Βρίσκεται σε ένα associated token
+account που προκύπτει από το πορτοφόλι αυτό και το mint. Εμπλέκονται δύο διευθύνσεις:
+
+- Το **πορτοφόλι** είναι αυτό που εγγράφει στη λίστα επιτρεπόμενων ο εκδότης. Αυτή είναι η απόφαση
+  ένταξης.
+- Το **associated token account** κρατά το υπόλοιπο, είναι αυτό που παγώνει
+  ο εκδότης και είναι αυτό που διαβάζει η συμφωνία υπολοίπων σας.
+
+Η διεύθυνση του associated token είναι ντετερμινιστική, οπότε μπορείτε να την υπολογίσετε πριν
+υπάρξει ο λογαριασμός και να ρυθμίσετε την παρακολούθηση και τη συμφωνία υπολοίπων πριν από την πρώτη
+μεταφορά. Αποθηκεύστε το script ως `derive-ata.ts` (σε Rust, `src/bin/derive-ata.rs`)
+και εκτελέστε το με το `$CUSTODIAN`.
+
+<DeriveAta />
+
+Εξαγάγετε με export το `Associated token address` που εμφανίζεται ως `CUSTODY_ATA`· οι αναγνώσεις
+παρακάτω το χρησιμοποιούν:
+
+```bash Terminal
+export CUSTODY_ATA=<the associated token address>
+```
+
+Αν η πλατφόρμα σας εναλλάσσει πορτοφόλια ανά πελάτη ή ανά κατάθεση, κάθε πορτοφόλι πρέπει να εγγραφεί στη λίστα επιτρεπόμενων πριν
+μπορέσει να λάβει (δείτε
+το [ενσωμάτωση φύλαξης](/developers/docs/tokenization/custody/custody-integration)).
+
+</Step>
+
+<Step title="Εγγράψτε τη διεύθυνση στη λίστα επιτρεπόμενων">
+
+Πλευρά εκδότη. Παρέχετε τη διεύθυνση του πορτοφολιού, όχι του token account, και ο
+εκδότης καταγράφει την απόφαση ένταξης με το `allowlist-add`:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Λάβετε το περιουσιακό στοιχείο">
+
+Πάλι πλευρά εκδότη: ένα mint 500 μονάδων προς τη διεύθυνση φύλαξης. Το token account
+δημιουργείται και ξεπαγώνει στην ίδια συναλλαγή, επειδή το πορτοφόλι βρίσκεται στη λίστα.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx mint.ts $CUSTODIAN 500
+```
+
+```bash Rust
+cargo run --release --bin mint -- $CUSTODIAN 500
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Επιβεβαιώστε τι κατέχετε">
+
+Πίσω στην πλευρά του θεματοφύλακα. Διαβάστε απευθείας το token account με το `spl-token`:
+
+<DisplayThawed />
+
+Για να το διαβάσετε μέσω κώδικα, χρησιμοποιήστε το script `read-account` από το
+[λειτουργία του token](/developers/docs/tokenization/tutorials/issuing/operate-the-token#offboard-a-holder),
+εκτελεσμένο με το `$CUSTODY_ATA`:
+
+<ReadThawed />
+
+Διαβάστε δύο πεδία. Το **Balance** είναι η θέση. Το `spl-token` εφαρμόζει τα έξι δεκαδικά
+ψηφία του mint και εμφανίζει `Balance: 500`· τα scripts εκτυπώνουν το ακατέργαστο ποσό σε βασικές
+μονάδες, `500000000`. Το **State** είναι το πεδίο που πρέπει να χειρίζεται ένα σύστημα φύλαξης:
+το `Initialized` σημαίνει ότι ο λογαριασμός είναι ξεπαγωμένος και χρησιμοποιήσιμος, ενώ το `Frozen` σημαίνει ότι
+δεν είναι. Αν ένα σύστημα φύλαξης δεν εμφανίζει αυτό το πεδίο, μια αποτυχημένη ανάληψη δεν μπορεί
+να εξηγηθεί από την κατάσταση του λογαριασμού.
+
+Το αποτέλεσμα του `spl-token display` προειδοποιεί επίσης ότι το mint έχει έναν μόνιμο
+εντολοδόχο (permanent delegate), ο οποίος μπορεί να μετακινήσει το υπόλοιπο από τον λογαριασμό οποιαδήποτε στιγμή. Ο
+θεματοφύλακας χρειάζεται να του το γνωστοποιεί ο εκδότης, καθώς και μια κατηγορία για τέτοιες κινήσεις
+στη συμφωνία υπολοίπων του.
+
+</Step>
+
+<Step title="Παρατηρήστε ένα πάγωμα">
+
+Ο εκδότης μπορεί να παγώσει έναν λογαριασμό που κατέχετε χωρίς τη δική σας εμπλοκή, επομένως
+η ανίχνευση πρέπει να προκύπτει από την παρακολούθηση του λογαριασμού και όχι από μια αποτυχημένη
+ανάληψη. Πλευρά εκδότη:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx freeze.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin freeze -- $CUSTODIAN
+```
+</CodeGroup>
+
+Τώρα διαβάστε ξανά τον λογαριασμό:
+
+<DisplayFrozen />
+
+Μέσω κώδικα, εκτελέστε ξανά το `read-account` με το `$CUSTODY_ATA`:
+
+<ReadFrozen />
+
+Το **State** είναι πλέον `Frozen`. Το υπόλοιπο δεν έχει αλλάξει: τα περιουσιακά στοιχεία βρίσκονται
+ακόμη εκεί αλλά δεν μπορούν να μετακινηθούν. Δηλώστε μια παγωμένη θέση ως μη διαθέσιμη, όχι ως μηδενική.
+
+Ζητήστε από τον εκδότη να την επαναφέρει πριν συνεχίσετε:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx thaw.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin thaw -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Εκτελέστε συμφωνία υπολοίπων σε δηλωμένο επίπεδο commitment">
+
+Η συμφωνία υπολοίπων με ένα κύριο μητρώο απαιτεί ένα καθορισμένο χρονικό σημείο, όχι
+«τώρα». Το `spl-token` δεν έχει σημαία `--commitment`: διαβάζει με το commitment που έχει οριστεί
+στις ρυθμίσεις του Solana CLI, δηλαδή `confirmed` από προεπιλογή. Για ανάγνωση με `finalized`, κρατήστε
+ξεχωριστό αρχείο ρυθμίσεων και περάστε το με `-C`.
+
+Το αρχείο ρυθμίσεων αντικαθιστά τις ρυθμίσεις σας αντί να προστίθεται σε αυτές, επομένως πρέπει
+να ορίζει το cluster καθώς και το commitment. Χωρίς το `json_rpc_url`, η ανάγνωση
+πηγαίνει στο mainnet, όπου το `$CUSTODY_ATA` δεν υπάρχει. Η παρακάτω εντολή
+γράφει σε αυτό το `$RPC_URL` όταν είναι ορισμένο και διαφορετικά το devnet.
+
+<FinalizedConfig />
+
+Στη συνέχεια διαβάστε τον λογαριασμό με αυτές τις ρυθμίσεις:
+
+<DisplayFinalized />
+
+Τα scripts δέχονται το επίπεδο commitment ως δεύτερο όρισμα, οπότε μέσω κώδικα
+εκτελέστε το `read-account` με `$CUSTODY_ATA finalized`:
+
+<ReadFinalized />
+
+Για μια εργασία συμφωνίας υπολοίπων χρησιμοποιήστε ξεχωριστό αρχείο ρυθμίσεων, όχι `solana config set --commitment finalized`,
+ώστε οι άλλες εντολές να διατηρούν το δικό τους commitment.
+
+Το `solana account` επιστρέφει τον ακατέργαστο λογαριασμό: τα lamports, το πρόγραμμα-ιδιοκτήτη και
+τα bytes δεδομένων του, κωδικοποιημένα σε base64, με το υπόλοιπο μέσα στα δεδομένα:
+
+<SolanaAccount />
+
+Για μια λίστα θέσεων σε όλα τα περιουσιακά στοιχεία ενός πελάτη:
+
+<PositionListing />
+
+Χρησιμοποιήστε `finalized` για οτιδήποτε τροφοδοτεί ένα κύριο μητρώο· δείτε
+το [διακανονισμός και οριστικότητα](/developers/docs/defi/finality) για να καταλάβετε γιατί τα άλλα
+επίπεδα δεν είναι κατάλληλα εκεί.
+
+</Step>
+
+</Steps>
+
+## Απαιτήσεις ενσωμάτωσης στην παραγωγή
+
+Όλα τα παραπάνω είναι μια ανάγνωση ή μία μεμονωμένη συναλλαγή. Μια ενσωμάτωση στην παραγωγή
+χρειάζεται επίσης συνεχή ανίχνευση: εγγραφείτε στους λογαριασμούς που κατέχετε και στο
+mint, όπου καταγράφεται μια παύση, ώστε ένα πάγωμα, μια παύση ή μια μεταφορά από μόνιμο εντολοδόχο
+να εγείρει ειδοποίηση πριν αποτύχει μια εντολή πελάτη εξαιτίας της.
+Το [Ενσωμάτωση φύλαξης](/developers/docs/tokenization/custody/custody-integration)
+περιγράφει τι πρέπει να υποστηρίζουν τα συστήματα ενός θεματοφύλακα.
+
+## Επόμενα βήματα
+
+- [Προετοιμάστε ένα vault για ένα token με ελεγχόμενη πρόσβαση](/developers/docs/tokenization/tutorials/vault):
+  η πλευρά του διαχειριστή περιουσίας για το ίδιο token
+- [Ενσωμάτωση φύλαξης](/developers/docs/tokenization/custody/custody-integration):
+  τι πρέπει να υποστηρίζει ένας θεματοφύλακας για να κατέχει ένα περιουσιακό στοιχείο με ελεγχόμενη πρόσβαση

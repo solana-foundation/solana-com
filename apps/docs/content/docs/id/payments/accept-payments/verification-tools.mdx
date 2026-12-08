@@ -1,22 +1,28 @@
 ---
-title: Alat verifikasi
+title: Alat Verifikasi
+sidebarTitle: "Alat verifikasi"
 description:
-  Verifikasi pembayaran stablecoin yang masuk dan rekonsiliasi dengan pesanan Anda.
+  Verifikasi pembayaran stablecoin yang masuk dan rekonsiliasikan dengan pesanan Anda.
 ---
 
-Token masuk ke dompet Anda saat transaksi dikonfirmasi. Tidak ada tindakan yang
-diperlukan oleh penerima. Solana secara atomik menambah saldo akun token
-penerima dan mengurangi saldo pengirim. Dalam panduan ini, kami membahas
-beberapa alat yang berguna untuk memahami saldo akun token Anda dan memantau
-pembayaran yang masuk.
+Token masuk ke wallet Anda begitu transaksi dikonfirmasi. Penerima tidak perlu
+melakukan tindakan apa pun. Solana secara atomik menambah saldo token
+account penerima dan mengurangi saldo pengirim. Dalam panduan ini, kami membahas
+beberapa alat yang berguna untuk memahami saldo token account Anda dan memantau
+pembayaran masuk.
 
-## Query saldo token
+## Kueri Saldo Token
 
 Periksa saldo stablecoin Anda menggunakan metode RPC
-[`getTokenAccountBalance`](/docs/rpc/http/gettokenaccountbalance):
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance):
 
 ```typescript
-import { createSolanaRpc, address, type Address } from "@solana/kit";
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
 import {
   findAssociatedTokenPda,
   TOKEN_PROGRAM_ADDRESS
@@ -44,12 +50,21 @@ async function getBalance(walletAddress: Address) {
 }
 ```
 
-## Pantau transfer yang masuk
+## Pantau Transfer Masuk
 
-Berlangganan akun token Anda untuk notifikasi pembayaran real-time menggunakan
+Berlangganan ke token account Anda untuk menerima notifikasi pembayaran secara real-time menggunakan
 metode RPC `accountNotifications`:
 
 ```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
 const rpcSubscriptions = createSolanaRpcSubscriptions(
   "wss://api.mainnet.solana.com"
 );
@@ -60,14 +75,19 @@ async function watchPayments(
 ) {
   const abortController = new AbortController();
 
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
   const subscription = await rpcSubscriptions
     .accountNotifications(tokenAccountAddress, {
       commitment: "confirmed",
       encoding: "base64"
     })
     .subscribe({ abortSignal: abortController.signal });
-
-  let previousBalance = 0n;
 
   for await (const notification of subscription) {
     const [data] = notification.value.data;
@@ -83,33 +103,49 @@ async function watchPayments(
 }
 ```
 
-Perhatikan di sini bahwa kami menggunakan RPC Subscriptions dan koneksi
-websocket ke jaringan Solana.
+Perhatikan bahwa di sini kita menggunakan RPC Subscriptions dan koneksi websocket ke
+jaringan Solana.
 
-Setiap notifikasi berisi string yang dikodekan base64 dari data akun token.
-Karena kami tahu akun yang kami lihat adalah akun token, kami dapat mendekode
-data menggunakan metode `getTokenCodec` dari paket `@solana-program/token`.
+Setiap notifikasi berisi string berenkode base64 dari data token account.
+Karena kita tahu akun yang kita pantau adalah token account, kita dapat mendekode
+data tersebut menggunakan metode `getTokenCodec` dari paket
+`@solana-program/token`.
 
-Perhatikan bahwa untuk aplikasi produksi, Anda harus mempertimbangkan solusi
-streaming yang lebih robust. Beberapa opsi meliputi:
+Fungsi ini membaca saldo saat ini sebelum berlangganan, sehingga setiap pembayaran
+adalah selisih dari saldo sebelumnya, bukan keseluruhan saldo akun.
+Perubahan saldo hanya memberi tahu bahwa dana telah masuk, bukan siapa pengirimnya atau pesanan mana
+yang dibayar, dan dua transfer yang masuk berdekatan dapat tiba sebagai satu
+perubahan. Untuk mencocokkan setiap pembayaran dengan pesanan, baca transaksinya, seperti pada
+[Mengurai Riwayat Transaksi](#parsing-transaction-history) di bawah.
+
+Perhatikan bahwa untuk aplikasi produksi, Anda sebaiknya mempertimbangkan solusi
+streaming yang lebih andal. Beberapa opsinya meliputi:
 
 - [Alchemy](https://docs.alchemy.com/reference/subscription-api)
 - [Triton](https://docs.triton.one/chains/solana/streaming)
 - [Helius](https://www.helius.dev/docs/data-streaming)
 - [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
 
-## Parsing riwayat transaksi
+## Mengurai Riwayat Transaksi
 
-Solana memiliki metode RPC yang memungkinkan Anda mengambil riwayat transaksi
-akun ([`getSignaturesForAddress`](/docs/rpc/http/getsignaturesforaddress)) dan
-mendapatkan detail transaksi
-([`getTransaction`](/docs/rpc/http/gettransaction)). Untuk mem-parsing riwayat
-transaksi, kami mengambil signature terbaru untuk akun token kami, kemudian
-mengambil saldo token sebelum/sesudah setiap transaksi. Dengan membandingkan
-saldo ATA kami sebelum dan sesudah setiap transaksi, kami dapat menentukan
-jumlah pembayaran dan arah (masuk vs keluar).
+Solana memiliki metode RPC yang memungkinkan Anda mengambil riwayat transaksi suatu akun
+([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)) dan mendapatkan
+rincian suatu transaksi
+([`getTransaction`](/developers/docs/rpc/http/gettransaction)). Untuk mengurai riwayat
+transaksi, kita mengambil signature terbaru untuk token account kita, lalu mengambil
+saldo token pre/post dari setiap transaksi. Dengan membandingkan saldo ATA kita sebelum dan
+sesudah setiap transaksi, kita dapat menentukan jumlah dan arah pembayaran
+(masuk vs keluar).
 
 ```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
 async function getRecentPayments(
   tokenAccountAddress: Address,
   limit = 100
@@ -117,18 +153,21 @@ async function getRecentPayments(
   const signatures = await rpc
     .getSignaturesForAddress(tokenAccountAddress, { limit })
     .send();
-  const payments: ParsedPayment[] = [];
+  const payments: Payment[] = [];
 
   for (const sig of signatures) {
     const tx = await rpc
-      .getTransaction(sig.signature, { maxSupportedTransactionVersion: 1 })
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
       .send();
 
     if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
 
     // Find our ATA's index in the transaction
     const accountKeys = tx.transaction.message.accountKeys;
-    const ataIndex = accountKeys.findIndex((key) => key === ata);
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
     if (ataIndex === -1) continue;
 
     // Compare pre/post balances for our ATA
@@ -157,46 +196,64 @@ async function getRecentPayments(
 }
 ```
 
-Untuk mengidentifikasi pihak lawan, Anda dapat memindai saldo token transaksi
-untuk akun lain yang saldonya berubah ke arah berlawanan—jika Anda menerima
+Untuk mengidentifikasi pihak lawan, Anda dapat memindai saldo token transaksi untuk mencari
+akun lain yang saldonya berubah ke arah berlawanan—jika Anda menerima
 dana, cari akun yang saldonya berkurang dengan jumlah yang sama.
 
-Karena transfer token SPL dapat terjadi di luar pembayaran antar pengguna,
-pendekatan ini mungkin menghasilkan beberapa transaksi yang bukan pembayaran.
-Alternatif yang baik di sini adalah menggunakan Memo.
+Karena transfer token SPL tidak terbatas pada pembayaran antar pengguna, pendekatan
+ini mungkin menghasilkan beberapa transaksi yang bukan pembayaran. Alternatif yang baik
+adalah menggunakan Memo.
 
-### Keterbatasan parsing saldo sebelum/sesudah
+### Keterbatasan Penguraian Saldo Pre/Post
 
-Pendekatan di atas bekerja dengan baik untuk alur pembayaran sederhana. Namun,
-perusahaan yang memproses pembayaran dalam skala besar sering memerlukan data
-yang lebih terperinci dan real-time:
+Pendekatan di atas bekerja dengan baik untuk alur pembayaran sederhana. Namun, perusahaan
+yang memproses pembayaran dalam skala besar sering membutuhkan data yang lebih terperinci dan real-time:
 
-- **Rincian per instruksi:** Satu transaksi dapat berisi beberapa transfer.
-  Saldo sebelum/sesudah hanya menunjukkan perubahan bersih, bukan transfer
+- **Rincian per instruksi:** Satu transaksi dapat berisi beberapa
+  transfer. Saldo pre/post hanya menunjukkan perubahan bersih, bukan transfer
   individual.
-- **Transaksi multi-pihak:** Transaksi kompleks (swap, pembayaran batch)
-  melibatkan beberapa akun. Perbedaan saldo tidak mengungkapkan aliran dana yang
-  lengkap.
-- **Persyaratan audit:** Kepatuhan keuangan sering memerlukan rekonstruksi
+- **Transaksi multipihak:** Transaksi kompleks (swap, pembayaran massal)
+  melibatkan banyak akun. Selisih saldo tidak menunjukkan alur lengkap
+  dana.
+- **Persyaratan audit:** Kepatuhan finansial sering kali mengharuskan rekonstruksi
   urutan transfer yang tepat, bukan hanya saldo akhir.
 
-Untuk sistem produksi yang menangani volume tinggi, pertimbangkan
-[solusi pengindeksan](/docs/payments/accept-payments/indexing) khusus yang
-mengurai instruksi transfer individual dan menyediakan detail tingkat transaksi.
+Untuk sistem produksi dengan volume tinggi, pertimbangkan
+[solusi indexing](/developers/docs/payments/accept-payments/indexing) khusus yang mengurai
+instruksi transfer individual dan menyediakan detail tingkat transaksi.
 
-## Rekonsiliasi pembayaran dengan Memo
+## Rekonsiliasi Pembayaran dengan Memo
 
-Ketika pengirim menyertakan memo (ID faktur, nomor pesanan), Anda dapat
-mengekstraknya dari pesan transaksi menggunakan metode RPC `getTransaction` dan
-encoding `jsonParsed`:
+Ketika pengirim menyertakan memo (ID faktur, nomor pesanan), Anda dapat mengekstraknya
+dari pesan transaksi menggunakan metode RPC `getTransaction` dan
+encoding `jsonParsed`. RPC hanya mengurai memo dari beberapa versi program Memo.
+Untuk versi lainnya, seperti program yang digunakan `@solana-program/memo`, instruksinya
+hanya membawa `programId` dan `data` base58, jadi cocokkan berdasarkan id program
+lalu dekode datanya sendiri:
 
 ```typescript
-function extractMemos(transaction): string | null {
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
   const { instructions } = transaction.transaction.message;
   let memos = "";
   for (const instruction of instructions) {
-    if (instruction.program !== "spl-memo") continue;
-    memos += instruction.parsed + "; ";
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
   }
   return memos;
 }
@@ -217,22 +274,35 @@ async function getTransactionMemo(
 
 ## Perlindungan
 
-Beberapa mode kegagalan yang harus dihindari:
+Beberapa mode kegagalan yang perlu dihindari. Langkah
+[Konfirmasi pembayaran dari backend Anda](/developers/docs/payments/checkout/backend) pada tutorial checkout
+mengimplementasikan semuanya dalam satu endpoint konfirmasi, dan
+[langkah go-live](/developers/docs/payments/checkout/go-live) membahas kasus-kasus tepi yang
+dihadapi pelanggan sungguhan.
 
-- **Mempercayai frontend.** Halaman checkout mengatakan "pembayaran
-  selesai"—tetapi apakah transaksi benar-benar berhasil? Selalu verifikasi di
-  sisi server dengan melakukan query RPC. Konfirmasi frontend dapat dipalsukan.
+- **Memercayai frontend.** Halaman checkout menampilkan "pembayaran selesai"—tetapi apakah
+  transaksinya benar-benar masuk? Selalu verifikasi di sisi server dengan mengkueri RPC.
+  Konfirmasi dari frontend dapat dipalsukan.
 
-- **Bertindak berdasarkan status "processed".** Transaksi Solana melalui tiga
-  tahap: processed → confirmed → finalized. Transaksi "processed" masih dapat
-  dibatalkan selama fork. Tunggu status "confirmed" (1-2 detik) sebelum mengirim
-  pesanan, atau "finalized" (~13 detik) untuk transaksi bernilai tinggi.
+- **Bertindak berdasarkan status "processed".** Transaksi Solana melalui tiga tahap:
+  processed → confirmed → finalized. Transaksi "processed" masih dapat
+  dibatalkan jika block-nya dilewati. Penuhi pesanan hanya setelah pembayarannya
+  `finalized`. Di mainnet, proses itu memakan waktu sekitar 150 milidetik, dan `confirmed`
+  melaporkan block yang sama, sehingga kode yang memeriksa `confirmed` (seperti pada tutorial
+  checkout) sama amannya. Lihat
+  [settlement dan finality](/developers/docs/defi/finality).
 
-- **Mengabaikan mint.** Siapa pun dapat membuat token bernama "USDC". Validasi
-  bahwa mint dari token account sesuai dengan alamat mint stablecoin yang
-  sebenarnya dan program token, bukan hanya nama tokennya.
+- **Mengabaikan mint.** Siapa pun dapat membuat token bernama "USDC". Pastikan bahwa
+  mint dari token account cocok dengan alamat mint stablecoin yang asli dan program
+  token-nya, bukan hanya nama token.
 
-- **Pemenuhan ganda.** Webhook Anda aktif, Anda mengirim pesanan. Gangguan
-  jaringan, webhook aktif lagi. Sekarang Anda telah mengirim dua kali. Simpan
-  tanda tangan transaksi yang telah diproses dan periksa sebelum memenuhi
-  pesanan.
+- **Pemenuhan ganda.** Webhook Anda terpicu, Anda mengirim pesanan. Terjadi gangguan
+  jaringan, webhook terpicu lagi. Kini Anda telah mengirim dua kali. Simpan
+  signature transaksi yang sudah diproses dan periksa sebelum memenuhi pesanan.
+
+- **Mencocokkan hanya berdasarkan jumlah.** Transaksi bersifat publik, sehingga siapa pun yang melihat
+  pembayaran dengan jumlah yang tepat ke alamat Anda dapat mengklaimnya untuk pesanan
+  mereka sendiri. Cocokkan setiap pembayaran dengan pesanannya melalui
+  [reference](/developers/docs/tools/solana-pay/specification/version1-1#reference) unik (alamat
+  baru yang ditambahkan ke transfer sebagai akun read-only), bukan berdasarkan
+  jumlah.

@@ -1,6 +1,6 @@
 ---
-title: 시간 및 시스템 변수
-description: 시간 및 시스템 변수를 조작하는 메서드
+title: 시간 및 Sysvars
+description: 시간과 시스템 변수를 조작하는 메서드
 ---
 
 ## 시간 조작
@@ -11,7 +11,9 @@ description: 시간 및 시스템 변수를 조작하는 메서드
 pub fn warp_to_slot(&mut self, slot: u64)
 ```
 
-특정 slot으로 이동합니다. 앞으로의 시간 이동만 지원됩니다.
+특정 slot으로 이동합니다. 이 메서드는 `Clock.slot`만 업데이트하며, epoch와
+`unix_timestamp`는 변경되지 않습니다. 앞으로 워프하는 것이 의도된 사용 방식이지만,
+뒤로 워프하는 것도 거부되지는 않습니다.
 
 ```rust
 // Get current slot
@@ -26,7 +28,7 @@ let new_clock: Clock = svm.get_sysvar();
 assert_eq!(new_clock.slot, current_slot + 100);
 ```
 
-### 수동 클록 조작
+### 수동 Clock 조작
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -43,20 +45,22 @@ clock.unix_timestamp = 1735689600;
 svm.set_sysvar(&clock);
 ```
 
-<Callout type="info">
-  대부분의 시간 조작에는 `warp_to_slot()`을(를) 사용하세요. 수동 클록 수정은
-  여러 필드를 정밀하게 제어해야 할 때만 사용하세요.
-</Callout>
+<Info>
+  대부분의 시간 조작에는 `warp_to_slot()`을 사용하세요. 여러 필드를 정밀하게 제어해야 할 때만
+  Clock을 수동으로 수정하세요.
+</Info>
 
-## 시스템 변수
+## Sysvars
 
 ### get_sysvar
 
 ```rust
-pub fn get_sysvar<T: Sysvar>(&self) -> T
+pub fn get_sysvar<T>(&self) -> T
+where
+    T: Sysvar + SysvarId + DeserializeOwned<Dst = T>,
 ```
 
-시스템 변수 값을 읽습니다.
+sysvar 값을 읽습니다.
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -71,26 +75,26 @@ let epoch_schedule: EpochSchedule = svm.get_sysvar();
 ### set_sysvar
 
 ```rust
-pub fn set_sysvar<T: Sysvar>(&mut self, sysvar: &T)
+pub fn set_sysvar<T>(&mut self, sysvar: &T)
+where
+    T: Sysvar + SysvarId + Serialize<Src = T>,
 ```
 
-시스템 변수 값을 씁니다.
+sysvar 값을 기록합니다.
 
 ```rust
 use solana_sdk::rent::Rent;
 
-let rent = Rent {
-    lamports_per_byte_year: 3480,
-    exemption_threshold: 2.0,
-    burn_percent: 50,
-};
+// Read the current rent, change a field, and write it back
+let mut rent: Rent = svm.get_sysvar();
+rent.lamports_per_byte = 3480;
 
 svm.set_sysvar(&rent);
 ```
 
-## 주요 시스템 변수
+## 자주 사용하는 Sysvars
 
-### 클록
+### Clock
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -110,7 +114,7 @@ let rent: Rent = svm.get_sysvar();
 let min_balance = rent.minimum_balance(data_len);
 ```
 
-### Epoch 일정
+### Epoch Schedule
 
 ```rust
 use solana_sdk::epoch_schedule::EpochSchedule;
@@ -119,10 +123,11 @@ let schedule: EpochSchedule = svm.get_sysvar();
 println!("Slots per epoch: {}", schedule.slots_per_epoch);
 ```
 
-### 스테이크 히스토리
+### Stake History
 
 ```rust
-use solana_sdk::stake_history::{StakeHistory, StakeHistoryEntry};
+// cargo add --dev solana-sysvar@4.2
+use solana_sysvar::stake_history::{StakeHistory, StakeHistoryEntry};
 
 let mut stake_history = StakeHistory::default();
 stake_history.add(
@@ -139,7 +144,7 @@ svm.set_sysvar(&stake_history);
 
 ## 시간 기반 테스트 패턴
 
-### Slot 기반 기능 테스트
+### slot 기반 기능 테스트
 
 ```rust
 let mut svm = LiteSVM::new();
@@ -169,16 +174,20 @@ let clock: Clock = svm.get_sysvar();
 let current_time = clock.unix_timestamp;
 
 // Warp forward 1 hour (3600 seconds)
-// Slots roughly correspond to ~0.4 seconds on Solana
-let target_slot = clock.slot + (3600.0 / 0.4) as u64;
-svm.warp_to_slot(target_slot);
+// Mainnet slots target 200ms (0.2 seconds)
+let target_slot = clock.slot + (3600.0 / 0.2) as u64;
+// `warp_to_slot` only moves the slot, so set the timestamp yourself
+let mut warped: Clock = svm.get_sysvar();
+warped.slot = target_slot;
+warped.unix_timestamp = current_time + 3600;
+svm.set_sysvar(&warped);
 
 // Verify timestamp increased
 let new_clock: Clock = svm.get_sysvar();
 assert!(new_clock.unix_timestamp >= current_time + 3600);
 ```
 
-### 베스팅 일정 테스트
+### 베스팅 스케줄 테스트
 
 ```rust
 // Setup vesting with 100 slot period
@@ -197,19 +206,22 @@ let result = claim_vested_tokens(&mut svm);
 assert!(result.is_ok());
 ```
 
-## 일반적인 사용 사례
+## 주요 사용 사례
 
-- 베스팅 일정
+- 베스팅 스케줄
 - 시간 잠금 출금
 - 스테이크/언스테이크 쿨다운 기간
 - 경매 종료 시간
-- 임대 기간
-- 에포크 기반 보상
+- 대여 기간
+- epoch 기반 보상
 
-## 중요 사항
+## 중요 참고 사항
 
-1. **앞으로만 진행** - 시간을 앞으로만 이동할 수 있으며, 뒤로는 불가능합니다
-2. **Slot과 시간** - Slot은 Solana 메인넷에서 대략 ~0.4초에 해당합니다
-3. **Clock sysvar** - `warp_to_slot()` 사용 시 항상 업데이트됩니다
+1. **앞으로만 이동** - 관례상 앞으로만 워프하세요. LiteSVM은 뒤로 워프하는 것을
+   거부하지 않지만, 시간에 의존하는 프로그램이 예기치 않게 동작할 수 있습니다
+2. **slot과 시간** - Mainnet의 slot 목표 시간은 200ms(0.2초)이며, 실제 관측되는
+   slot은 이보다 약간 더 깁니다. LiteSVM은 slot을 실제 시간(wall-clock time)과 연동하지 않습니다
+3. **Clock sysvar** - `warp_to_slot()`은 `slot` 필드만 업데이트합니다. 프로그램이
+   `unix_timestamp`와 `epoch`를 읽는 경우, `set_sysvar`로 직접 설정하세요
 4. **자동 업데이트 없음** - 실제 validator와 달리, 트랜잭션 사이에 시간이
    자동으로 진행되지 않습니다

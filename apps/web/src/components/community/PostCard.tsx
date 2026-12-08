@@ -15,7 +15,7 @@ const PostCard = ({ post }: { post: PostItem }) => {
   return (
     <article className="font-brand flex flex-col justify-between h-full">
       <div>
-        <div className="ratio ratio-16x9 hover:scale-[1.02] hover:transition-transform hover:duration-100 hover:ease-[ease] hover:delay-0">
+        <div className="ratio ratio-16x9 hover:scale-[1.02] hover:transition-transform hover:duration-100 hover:[transition-timing-function:ease] hover:delay-0">
           <Link to={url}>
             <Image
               className="post-card-image m-0 w-auto h-full bg-[var(--color-secondary)] bg-no-repeat bg-center bg-cover [&::before]:bg-black [&::before]:rounded-xl [&::after]:bg-black [&::after]:rounded-xl"

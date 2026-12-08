@@ -1,0 +1,174 @@
+---
+title: "ERC6551 на Solana: акаунти, прив’язані до токенів"
+sidebarTitle: "ERC6551: акаунти, прив’язані до токенів"
+description: "Надайте NFT власний гаманець на Solana за допомогою PDA, похідного від mint-адреси NFT, і програми, яка авторизує поточного власника."
+type: guide
+---
+
+ERC6551 надає кожному NFT акаунт смартконтракту, яким керує власник NFT.
+У Solana той самий результат дає PDA, похідний від mint-адреси NFT, і програма,
+яка дозволяє поточному власнику діяти від його імені.
+
+## Що визначає ERC6551 [#what-erc6551-defines]
+
+ERC6551 додає контракт-реєстр, який розгортає контракт акаунта для будь-якого токена
+ERC721. Адреса акаунта детермінована, а його код дозволяє тому, хто володіє
+NFT, виконувати з нього виклики. Активи, що зберігаються на акаунті, переходять разом з NFT,
+коли його продають.
+
+<Steps>
+<Step title="Реєстр створює акаунт">
+
+Адреса обчислюється на основі реалізації, ID мережі, контракту NFT,
+ID токена та salt.
+
+</Step>
+<Step title="Акаунт зберігає активи">
+
+Він може отримувати токени та інші NFT.
+
+</Step>
+<Step title="Власник виконує дії">
+
+Акаунт перевіряє `ownerOf(tokenId)` і пересилає виклик далі.
+
+</Step>
+<Step title="NFT продається">
+
+Новий власник керує акаунтом і всім, що на ньому є.
+
+</Step>
+</Steps>
+
+## PDA для кожного NFT [#pda-per-nft]
+
+[PDA](/developers/docs/core/pda) — це адреса, похідна від ID програми та
+seeds. Використайте mint-адресу NFT як seed, і кожен NFT отримає одну детерміновану
+адресу. Транзакція реєстру не потрібна: ви можете вивести адресу та одразу
+надіслати на неї SOL. token account, якими володіє PDA, усе одно потрібно створити
+та поповнити.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">Одна програма дає гаманець кожному NFT.</p>
+
+| ERC6551 | Solana |
+| --- | --- |
+| Контракт-реєстр | Виведення PDA без транзакції |
+| Контракт реалізації акаунта | Ваша програма-гаманець, розгорнута один раз |
+| Перевірка `ownerOf(tokenId)` | Перевірка того, що token account підписанта містить NFT |
+| `execute()` | Інструкція, яка підписує за PDA у CPI |
+
+## Авторизуйте поточного власника [#authorize-the-holder]
+
+Програма має довести, що підписант володіє NFT, перш ніж діяти від імені PDA.
+В Anchor ці перевірки виражаються обмеженнями акаунтів: mint є NFT із
+supply 1 і 0 decimals, token account належить підписанту, він стосується
+цього mint і містить єдину одиницю.
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+Після успішних перевірок інструкція викликає іншу програму через
+`CpiContext::new_with_signer` і seeds PDA. Наприклад, вона може переказати
+токени з token account, яким володіє PDA. Сам переказ описано в [CPI для
+токенів](/developers/docs/tokens/advanced/cpi).
+
+## Порівняння [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- Реєстр розгортає один контракт акаунта на кожен NFT.
+- Акаунт може викликати будь-який контракт з довільними calldata.
+- Працює з наявними колекціями ERC721 без змін.
+
+</Card>
+<Card title="Solana">
+
+- Одна програма обслуговує кожен NFT, а виведення PDA не потребує транзакції.
+- Програма визначає, які дії може виконувати PDA, оскільки для кожного CPI потрібно
+  вказати акаунти.
+- Працює з будь-яким NFT, що має mint-адресу, без змін у самому NFT.
+
+</Card>
+</Columns>
+
+## На що звернути увагу [#pitfalls]
+
+Перегляньте це, перш ніж розгортати програму-гаманець.
+
+- Переконайтеся, що mint є NFT: supply 1, 0 decimals і немає mint
+  authority, який міг би випустити більше. Для NFT Metaplex цей authority
+  належить master edition. Інакше кілька власників зможуть пройти перевірку для того самого
+  гаманця.
+- Перевірте кількість, mint і власника token account з NFT. token account
+  із нульовим балансом існує і після продажу NFT.
+- Зафіксуйте префікс seed у програмі, щоб викликач не міг вивести PDA для
+  іншої мети.
+- Обмежте, які програми може викликати PDA, або перевіряйте ID кожної цільової програми. Відкрита
+  інструкція execute дозволяє PDA гаманця підписувати для будь-якої програми, яку
+  передасть викликач, зокрема шкідливої, наданої фронтендом.
+- Попереджайте покупців, що вміст гаманця переходить разом з NFT. Продавець може
+  спорожнити гаманець безпосередньо перед продажем, тому нехай транзакція покупця
+  перевіряє вміст.
+- Для Metaplex Core або стиснутих NFT перевіряйте право власності через акаунт
+  або доказ цього стандарту, оскільки token account у них немає.
+
+## Наступні кроки [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Addresses" href="/developers/docs/core/pda" arrow>
+
+Дізнайтеся, як seeds і bump виводять адресу.
+
+</Card>
+<Card title="ERC721 на Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Порівняйте стандарти NFT, доступні на Solana.
+
+</Card>
+<Card title="ERC4337 на Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Створіть смартгаманець за тим самим патерном PDA.
+
+</Card>
+</Columns>

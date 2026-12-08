@@ -1,251 +1,242 @@
 ---
-title: Διαδικασία επεξεργασίας συναλλαγών
+title: Pipeline συναλλαγών
+sidebarTitle: "Pipeline συναλλαγών"
 description:
-  Πώς επεξεργάζονται οι συναλλαγές Solana από την υποβολή έως την καταχώριση, συμπεριλαμβανομένης της πλήρους διαδικασίας επικύρωσης 8 σταδίων, της ανάγνωσης λεπτομερειών συναλλαγών από το δίκτυο και των συνηθισμένων σφαλμάτων επικύρωσης.
-url: /docs/core/transactions/transaction-pipeline
+  Πώς επεξεργάζονται οι συναλλαγές Solana από την υποβολή έως το commit, συμπεριλαμβανομένου του πλήρους pipeline επικύρωσης 8 σταδίων, της ανάγνωσης λεπτομερειών συναλλαγής από το δίκτυο και των συνηθισμένων σφαλμάτων επικύρωσης.
 type: reference
 prerequisites:
-  - /docs/core/transactions
-  - /docs/core/transactions/transaction-structure
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
 related:
-  - /docs/core/transactions/durable-nonces
-  - /docs/core/fees/fee-structure
-  - /docs/core/accounts/account-runtime
-  - /docs/core/programs/program-execution
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
 ---
 
-<Callout type="info" title="Περίληψη">
-  Οι συναλλαγές περνούν από 8 στάδια: λήψη, επαλήθευση υπογραφής, εξυγίανση,
-  έλεγχοι προϋπολογισμού/ηλικίας, επικύρωση πληρωτή προμήθειας, φόρτωση
-  λογαριασμού, εκτέλεση εντολής και καταχώριση.
-</Callout>
+<Info>
+  **Σύνοψη**
 
-## Διαδικασία επεξεργασίας συναλλαγών
+  Οι συναλλαγές περνούν από 8 στάδια: λήψη, sigverify, sanitize, έλεγχοι
+  budget/age, επικύρωση fee payer, φόρτωση λογαριασμών, εκτέλεση εντολών και
+  commit.
+</Info>
 
-Όταν μια συναλλαγή φτάνει σε έναν validator, περνά από μια σειρά σταδίων
-επικύρωσης και εκτέλεσης. Το παρακάτω περιγράφει την πλήρη διαδικασία από τη
-λήψη έως την καταχώριση, με αναφορές σε αρχεία πηγαίου κώδικα στον
-[agave](https://github.com/anza-xyz/agave/tree/v3.1.8) validator client.
+## Pipeline επεξεργασίας συναλλαγών
+
+Όταν μια συναλλαγή φτάνει σε ένα validator, περνά από μια σειρά σταδίων
+επικύρωσης και εκτέλεσης. Ακολουθεί η περιγραφή του πλήρους pipeline από τη
+λήψη έως το commit, με αναφορές σε αρχεία πηγαίου κώδικα του πελάτη validator
+[agave](https://github.com/anza-xyz/agave/tree/v3.1.8).
 
 ### 1. Λήψη και αποσειριοποίηση
 
-Ο validator λαμβάνει bytes συναλλαγής μέσω UDP/QUIC. Τα ακατέργαστα bytes πρέπει
-να χωρούν σε ένα μόνο πακέτο (_rs`PACKET_DATA_SIZE`_ = 1.232 bytes). Τα bytes
-αποσειριοποιούνται σε μια _rs`VersionedTransaction`_, η οποία περιέχει τον
-πίνακα υπογραφών και ένα _rs`VersionedMessage`_ (είτε legacy είτε v0).
+Το validator λαμβάνει τα byte της συναλλαγής μέσω UDP/QUIC. Τα ακατέργαστα byte
+πρέπει να χωράνε σε ένα μόνο πακέτο (`PACKET_DATA_SIZE` = 1.232 byte). Τα byte
+αποσειριοποιούνται σε ένα `VersionedTransaction`, το οποίο περιέχει τον πίνακα
+υπογραφών και ένα `VersionedMessage` (είτε legacy είτε v0).
 
-Η [μορφή v1](/docs/core/transactions/versioned-transactions#v1-format) αυξάνει
-το όριο στα 4.096 bytes. Το QUIC δεν περιορίζει το μέγεθος των ροών, οπότε μια συναλλαγή v1
-που υπερβαίνει το MTU διαχωρίζεται σε πολλαπλά πλαίσια QUIC κατά την εισαγωγή,
-αντί να απορρίπτεται.
+Η [μορφή v1](/developers/docs/core/transactions/versioned-transactions#v1-format) αυξάνει το
+όριο στα 4.096 byte. Το QUIC δεν περιορίζει το μέγεθος του stream, οπότε μια
+συναλλαγή v1 που υπερβαίνει το MTU διαχωρίζεται σε πολλαπλά QUIC frames κατά την
+εισαγωγή αντί να απορρίπτεται.
 
-### 2. Επαλήθευση υπογραφής (sigverify)
+### 2. Επαλήθευση υπογραφών (sigverify)
 
 Οι υπογραφές επαληθεύονται στο
 [στάδιο sigverify](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)
-πριν η συναλλαγή εισέλθει στο στάδιο banking. Για κάθε υπογραφή στο ευρετήριο
-`i`, ο επαληθευτής ελέγχει Ed25519(`signatures[i]`, `account_keys[i]`,
-`message_bytes`). Αν κάποια υπογραφή είναι άκυρη, το πακέτο απορρίπτεται.
+πριν η συναλλαγή εισέλθει στο στάδιο banking. Για κάθε υπογραφή με δείκτη
+`i`, ο επαληθευτής ελέγχει το Ed25519(`signatures[i]`, `account_keys[i]`,
+`message_bytes`). Αν κάποια υπογραφή δεν είναι έγκυρη, το πακέτο απορρίπτεται.
 
-Η επαλήθευση είναι παραλληλοποιημένη: ο validator χωρίζει τις παρτίδες πακέτων
-σε τμήματα των
-[`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
+Η επαλήθευση παραλληλοποιείται: το validator χωρίζει τις παρτίδες πακέτων σε
+τμήματα των [`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
 (128) και τα επεξεργάζεται παράλληλα.
 
-### 3. Εξυγίανση
+### 3. Sanitize
 
-Η αποσειριοποιημένη συναλλαγή εξυγιαίνεται για να παραχθεί μια
-_rs`SanitizedTransaction`_ (ή
+Η αποσειριοποιημένη συναλλαγή υποβάλλεται σε sanitization ώστε να παραχθεί ένα
+`SanitizedTransaction` (ή
 [`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31)).
-Η εξυγίανση επικυρώνει δομικά αναλλοίωτα:
+Η διαδικασία επικυρώνει δομικές αναλλοίωτες:
 
-- Ο αριθμός των υπογραφών ταιριάζει με το `num_required_signatures` στην
-  κεφαλίδα
-- Όλα τα `program_id_index` και `account_indices` των εντολών βρίσκονται εντός
-  ορίων
-- Ο πληρωτής προμήθειας (ευρετήριο λογαριασμού 0) είναι εγγράψιμος υπογράφων
+- Το πλήθος των υπογραφών ταιριάζει με το `num_required_signatures` στην κεφαλίδα
+- Όλα τα `program_id_index` και `account_indices` των εντολών βρίσκονται εντός ορίων
+- Ο fee payer (δείκτης λογαριασμού 0) είναι υπογράφων με δικαίωμα εγγραφής
 
-Το περιτύλιγμα _rs`RuntimeTransaction`_ αποθηκεύει προϋπολογισμένα μεταδεδομένα
-από το
+Το wrapper `RuntimeTransaction` αποθηκεύει σε cache προϋπολογισμένα μεταδεδομένα από το
 [`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44):
-το hash του μηνύματος, τη σημαία συναλλαγής ψήφου, τους αριθμούς υπογραφών
-προμεταγλώττισης (Ed25519/secp256k1/secp256r1), τις λεπτομέρειες εντολής
-προϋπολογισμού υπολογισμού και το συνολικό μήκος δεδομένων εντολής.
+το hash του μηνύματος, τη σημαία συναλλαγής ψήφου, το πλήθος υπογραφών precompile
+(Ed25519/secp256k1/secp256r1), λεπτομέρειες των εντολών compute budget και το
+συνολικό μήκος των instruction data.
 
-### 4. Έλεγχος προϋπολογισμού υπολογισμού, ηλικίας και κρυφής μνήμης κατάστασης
+### 4. Έλεγχος compute budget, ηλικίας και status cache
 
 Η μέθοδος
 [`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69)
-εκτελεί διάφορους ελέγχους ανά συναλλαγή:
+εκτελεί διάφορους ελέγχους για κάθε συναλλαγή:
 
-**Προϋπολογισμός υπολογισμού**: Οι οδηγίες προϋπολογισμού υπολογισμού της
-συναλλαγής αναλύονται και επικυρώνονται πρώτα. Οι λεπτομέρειες χρέωσης
-υπολογίζονται από τα όρια προϋπολογισμού και τη χρέωση προτεραιότητας. Εάν ο
-προϋπολογισμός υπολογισμού είναι μη έγκυρος ή αντικρουόμενος, η συναλλαγή
-αποτυγχάνει με σφάλματα ανάλυσης προϋπολογισμού υπολογισμού όπως
-_rs`DuplicateInstruction`_, `InstructionError(..., InvalidInstructionData)` ή
-_rs`InvalidLoadedAccountsDataSizeLimit`_.
+**Compute budget**: Οι εντολές compute budget της συναλλαγής αναλύονται και
+επικυρώνονται πρώτες. Οι λεπτομέρειες των χρεώσεων υπολογίζονται από τα όρια του
+budget και την προμήθεια προτεραιοποίησης. Αν το compute budget δεν είναι έγκυρο
+ή περιέχει συγκρούσεις, η συναλλαγή αποτυγχάνει με σφάλματα ανάλυσης
+compute-budget όπως `DuplicateInstruction`,
+`InstructionError(..., InvalidInstructionData)` ή
+`InvalidLoadedAccountsDataSizeLimit`.
 
-Για [συναλλαγές v1](/docs/core/transactions/versioned-transactions#v1-format)
-δεν υπάρχουν οδηγίες υπολογισμού προϋπολογισμού προς ανάλυση: τα όρια και η προτεραιότητα αμοιβής
-προέρχονται από τη διαμόρφωση μηνύματος, και οποιεσδήποτε οδηγίες ComputeBudget στο μήνυμα
-αγνοούνται για τη διαμόρφωση. Τα πεδία διαμόρφωσης που παραμένουν αρρύθμιστα ορίζονται εξ ορισμού σε μηδέν, κάτι που
-εμφανίζεται αργότερα στη [φόρτωση λογαριασμού](#6-load-accounts).
+Για [συναλλαγές v1](/developers/docs/core/transactions/versioned-transactions#v1-format)
+δεν υπάρχουν εντολές compute budget προς ανάλυση: τα όρια και η προμήθεια
+προτεραιότητας προέρχονται από το config του μηνύματος, και οποιεσδήποτε εντολές
+ComputeBudget στο μήνυμα αγνοούνται για τη ρύθμιση. Τα πεδία του config που
+μένουν ακαθόριστα παίρνουν προεπιλογή μηδέν, κάτι που εμφανίζεται αργότερα στη
+[φόρτωση λογαριασμών](#6-load-accounts).
 
 **Ηλικία blockhash**: Το `recent_blockhash` της συναλλαγής αναζητείται στο
 [`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33).
-Εάν το hash βρεθεί και η ηλικία του είναι εντός _rs`MAX_PROCESSING_AGE`_ (150
-slots), η συναλλαγή προχωρά. Εάν δεν βρεθεί, ο validator ελέγχει για έγκυρο
-[durable nonce](/docs/core/transactions/durable-nonces).
+Αν το hash βρεθεί και η ηλικία του είναι εντός του `MAX_PROCESSING_AGE` (150 slots),
+η συναλλαγή προχωρά. Αν δεν βρεθεί, το validator ελέγχει για έγκυρο
+[durable nonce](/developers/docs/core/transactions/durable-nonces).
 
-**Κρυφή μνήμη κατάστασης**: Το hash μηνύματος της συναλλαγής ελέγχεται έναντι
-μιας κρυφής μνήμης κατάστασης. Εάν βρεθεί, η συναλλαγή απορρίπτεται με
-_rs`AlreadyProcessed`_.
+**Status cache**: Το hash του μηνύματος της συναλλαγής ελέγχεται έναντι ενός
+status cache. Αν βρεθεί, η συναλλαγή απορρίπτεται με `AlreadyProcessed`.
 
-### 5. Επικύρωση nonce και πληρωτή χρέωσης
+### 5. Επικύρωση nonce και fee payer
 
 Η μέθοδος
 [`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620)
 στο SVM χειρίζεται δύο επικυρώσεις:
 
-**Επικύρωση nonce** (εάν ισχύει): Για συναλλαγές nonce, ο validator φορτώνει τον
-λογαριασμό nonce και επαληθεύει:
+**Επικύρωση nonce** (αν ισχύει): Για συναλλαγές nonce, το validator
+φορτώνει τον λογαριασμό nonce και επαληθεύει ότι:
 
 - Ο λογαριασμός ανήκει στο System Program
-- Αναλύεται ως _rs`State::Initialized`_
-- Το αποθηκευμένο durable nonce ταιριάζει με το `recent_blockhash` της
-  συναλλαγής
+- Αναλύεται ως `State::Initialized`
+- Το αποθηκευμένο durable nonce ταιριάζει με το `recent_blockhash` της συναλλαγής
 - Το nonce μπορεί να προχωρήσει (το τρέχον durable nonce διαφέρει από το επόμενο
   durable nonce, δηλαδή το nonce δεν έχει ήδη χρησιμοποιηθεί στο τρέχον block)
-- Η εξουσιοδότηση nonce έχει υπογράψει τη συναλλαγή
+- Η αρχή του nonce (nonce authority) έχει υπογράψει τη συναλλαγή
 
-Εάν είναι έγκυρο, το nonce προχωρά στην επόμενη τιμή durable nonce. Δείτε
+Αν είναι έγκυρο, το nonce προχωρά στην επόμενη τιμή durable nonce. Βλ.
 [`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729).
 
-**Επικύρωση πληρωτή χρέωσης**: Ο λογαριασμός πληρωτή χρέωσης (πάντα δείκτης 0)
-φορτώνεται και ελέγχεται από τη
+**Επικύρωση fee payer**: Ο λογαριασμός fee payer (πάντα ο δείκτης 0) φορτώνεται και
+ελέγχεται από το
 [`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417):
 
-- Ο λογαριασμός πρέπει να υπάρχει (lamports > 0), διαφορετικά
-  _rs`AccountNotFound`_
+- Ο λογαριασμός πρέπει να υπάρχει (lamports > 0), διαφορετικά `AccountNotFound`
 - Ο λογαριασμός πρέπει να είναι system account ή nonce account, διαφορετικά
-  _rs`InvalidAccountForFee`_
-- Τα lamports πρέπει να καλύπτουν το `min_balance + total_fee`, όπου το
-  `min_balance` είναι 0 για system accounts ή
-  `rent.minimum_balance(NonceState::size())` για nonce accounts· διαφορετικά
-  _rs`InsufficientFundsForFee`_
-- Μετά την αφαίρεση της χρέωσης, ο λογαριασμός πρέπει να παραμείνει απαλλαγμένος
-  από ενοίκιο (δεν μπορεί να μεταβεί από απαλλαγμένος από ενοίκιο σε πληρωτής
-  ενοικίου)
+  `InvalidAccountForFee`
+- Τα lamports πρέπει να καλύπτουν `min_balance + total_fee`, όπου το `min_balance` είναι 0 για
+  system accounts ή `rent.minimum_balance(NonceState::size())` για nonce
+  accounts· διαφορετικά `InsufficientFundsForFee`
+- Μετά την αφαίρεση της προμήθειας, ο λογαριασμός δεν μπορεί να περάσει από rent-exempt σε
+  rent-paying: πρέπει να παραμείνει rent-exempt ή να αδειάσει στα 0 lamports· διαφορετικά
+  `InsufficientFundsForRent`
 
-Η χρέωση αφαιρείται από τον πληρωτή χρέωσης σε αυτό το στάδιο. Ένα στιγμιότυπο
-του πληρωτή χρέωσης μετά την αφαίρεση της χρέωσης (και του προηγμένου nonce, εάν
-υπάρχει) αποθηκεύεται ως _rs`RollbackAccounts`_, που είναι οι λογαριασμοί που
-καταχωρούνται ακόμα και αν η εκτέλεση αποτύχει.
+Η προμήθεια αφαιρείται από τον fee payer σε αυτό το στάδιο. Ένα στιγμιότυπο του
+fee payer μετά την αφαίρεση της προμήθειας (και του προχωρημένου nonce, αν ισχύει) αποθηκεύεται ως
+`RollbackAccounts`, δηλαδή οι λογαριασμοί που γίνονται commit ακόμη και αν η
+εκτέλεση αποτύχει.
 
 ### 6. Φόρτωση λογαριασμών
 
-Η
-[`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)
+Το [`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)
 φορτώνει όλους τους λογαριασμούς στους οποίους αναφέρεται η συναλλαγή. Ο
 [`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)
-τυλίγει το εξωτερικό αποθετήριο λογαριασμών και διατηρεί μια τοπική cache για
-την ομάδα, ώστε οι λογαριασμοί που τροποποιήθηκαν από προηγούμενες συναλλαγές
-στην ίδια ομάδα να είναι ορατοί στις επόμενες.
+περιβάλλει το εξωτερικό account store και διατηρεί μια cache τοπική στην παρτίδα, ώστε
+οι λογαριασμοί που τροποποιήθηκαν από προηγούμενες συναλλαγές της ίδιας παρτίδας να είναι ορατοί στις
+επόμενες.
 
-Για κάθε λογαριασμό που δεν είναι πληρωτής χρέωσης, ο φορτωτής:
+Για κάθε λογαριασμό που δεν είναι fee payer, ο loader:
 
-1. Ανακτά τον λογαριασμό από την cache ή το accounts-db
-2. Ενημερώνει την κατάσταση απαλλαγής από ενοίκιο εάν χρειάζεται
+1. Φέρνει τον λογαριασμό από την cache ή την accounts-db
+2. Ενημερώνει την κατάσταση rent-exempt αν χρειάζεται
 3. Συσσωρεύει το μέγεθος δεδομένων του λογαριασμού προς το
    [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
-   (προεπιλογή 64 MiB). Κάθε λογαριασμός επιβαρύνεται με ένα βασικό overhead
+   (προεπιλογή 64 MiB). Κάθε λογαριασμός επιβαρύνεται με βασικό overhead
    [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
-   (64 bytes) συν το μήκος των δεδομένων του
+   (64 byte) συν το μήκος των δεδομένων του
 
-Για κάθε πρόγραμμα που καλείται από τις οδηγίες της συναλλαγής, ο φορτωτής
-επαληθεύει ότι ο λογαριασμός του προγράμματος υπάρχει και ανήκει σε έγκυρο
-φορτωτή (`NativeLoader` ή έναν από τους _rs`PROGRAM_OWNERS`_). Μη έγκυρα
-προγράμματα αποτυγχάνουν με _rs`ProgramAccountNotFound`_ ή
-_rs`InvalidProgramForExecution`_.
+Για κάθε πρόγραμμα που καλείται από τις εντολές της συναλλαγής, ο loader επαληθεύει
+ότι το program account υπάρχει και ανήκει σε έγκυρο loader (`NativeLoader`
+ή ένα από τα `PROGRAM_OWNERS`). Μη έγκυρα προγράμματα αποτυγχάνουν με
+`ProgramAccountNotFound` ή `InvalidProgramForExecution`.
 
-Τα προγράμματα LoaderV3 (αναβαθμίσιμα) φορτώνουν σιωπηρά τον συσχετισμένο
-λογαριασμό programdata, ο οποίος επίσης μετράει στο όριο μεγέθους φορτωμένων
-δεδομένων.
+Τα προγράμματα LoaderV3 (αναβαθμίσιμα) φορτώνουν σιωπηρά το σχετικό programdata
+account τους, το οποίο προσμετράται επίσης στο όριο μεγέθους φορτωμένων δεδομένων.
 
-<Callout type="warn" title="Οι συναλλαγές v1 ορίζουν αυτό το όριο σε μηδέν εξ ορισμού">
-  Η προεπιλογή των 64 MiB ισχύει για παλαιού τύπου και v0 συναλλαγές. Στη [μορφή
-  v1](/docs/core/transactions/versioned-transactions#v1-format) το όριο
-  μεγέθους δεδομένων φορτωμένων λογαριασμών διαβάζεται από τη διαμόρφωση μηνύματος, και ένα πεδίο που
-  παραμένει αρρύθμιστο ορίζεται εξ ορισμού σε **0 bytes** και όχι σε μια γενναιόδωρη προεπιλογή. Μια συναλλαγή v1
-  με κενή διαμόρφωση αποτυγχάνει επομένως σε αυτό το στάδιο με
-  _rs`MaxLoadedAccountsDataSizeExceeded`_ — ο ζητούμενος προϋπολογισμός είναι πολύ μικρός
-  για τον πρώτο λογαριασμό που φορτώνεται, οπότε η αποτυχία εμφανίζεται πριν εκτελεστεί οποιαδήποτε οδηγία,
-  με σφάλμα που δεν αναφέρει ούτε το v1 ούτε τη διαμόρφωση. Πάντα ορίζετε ρητά το όριο μονάδων υπολογισμού και το όριο μεγέθους δεδομένων φορτωμένων λογαριασμών κατά τη δημιουργία συναλλαγών v1.
-</Callout>
+<Warning>
+  **Οι συναλλαγές v1 έχουν προεπιλεγμένο όριο μηδέν**
 
-Εάν η φόρτωση λογαριασμού αποτύχει αλλά ο πληρωτής χρέωσης επικυρώθηκε επιτυχώς,
-η συναλλαγή γίνεται αποτέλεσμα
+  Η προεπιλογή των 64 MiB ισχύει για συναλλαγές legacy και v0. Στη [μορφή
+  v1](/developers/docs/core/transactions/versioned-transactions#v1-format) το όριο μεγέθους δεδομένων φορτωμένων
+  λογαριασμών διαβάζεται από το config του μηνύματος και ένα πεδίο που μένει
+  ακαθόριστο παίρνει προεπιλογή **0 byte** αντί για γενναιόδωρη προεπιλογή. Μια συναλλαγή
+  v1 με κενό config αποτυγχάνει επομένως σε αυτό το στάδιο με
+`MaxLoadedAccountsDataSizeExceeded` — ο ζητούμενος προϋπολογισμός είναι πολύ μικρός
+  για τον πρώτο λογαριασμό που φορτώνεται, οπότε η αποτυχία συμβαίνει πριν εκτελεστεί οποιαδήποτε εντολή,
+  με ένα σφάλμα που δεν αναφέρει ούτε το v1 ούτε το config. Ορίζετε πάντα ρητά το
+  όριο compute unit και το όριο μεγέθους δεδομένων φορτωμένων λογαριασμών όταν
+  δημιουργείτε συναλλαγές v1.
+</Warning>
+
+Αν η φόρτωση λογαριασμών αποτύχει αλλά ο fee payer έχει επικυρωθεί επιτυχώς, η
+συναλλαγή γίνεται αποτέλεσμα
 [`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152):
-η χρέωση εξακολουθεί να εισπράττεται αλλά δεν εκτελούνται οδηγίες.
+η προμήθεια εισπράττεται κανονικά, αλλά δεν εκτελείται καμία εντολή.
 
-### 7. Εκτέλεση οδηγιών
+### 7. Εκτέλεση εντολών
 
-Η
-[`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)
-δημιουργεί ένα _rs`TransactionContext`_ με όλους τους φορτωμένους λογαριασμούς
-και καλεί την
+Το [`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)
+δημιουργεί ένα `TransactionContext` με όλους τους φορτωμένους λογαριασμούς και καλεί το
 [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs).
-Οι οδηγίες εκτελούνται διαδοχικά με τη σειρά που εμφανίζονται στο μήνυμα. Κάθε
-κλήση οδηγίας δημιουργεί ένα _rs`InvokeContext`_ και καλεί το πρόγραμμα-στόχο.
+Οι εντολές εκτελούνται διαδοχικά με τη σειρά που εμφανίζονται στο μήνυμα. Κάθε
+κλήση εντολής δημιουργεί ένα `InvokeContext` και καλεί το πρόγραμμα-στόχο.
 
-#### Λεπτομέρειες επεξεργασίας οδηγιών
+#### Λεπτομέρειες επεξεργασίας εντολών
 
 Η συνάρτηση
 [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
-του runtime επαναλαμβάνει κάθε οδηγία και καλεί το πρόγραμμα-στόχο:
+του runtime διατρέχει κάθε εντολή και καλεί το πρόγραμμα-στόχο:
 
 1. Για κάθε εντολή, το runtime καλεί το
    [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436),
    το οποίο δημιουργεί το
    [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519).
-   Αυτό το context περιέχει αναφορές στους λογαριασμούς της εντολής (επιλυμένους
-   από τους μεταγλωττισμένους δείκτες), τα δεδομένα της εντολής και τον δείκτη
-   του program account.
+   Αυτό το context περιέχει αναφορές στους λογαριασμούς της εντολής (που επιλύονται από
+   τους μεταγλωττισμένους δείκτες), τα instruction data και τον δείκτη του program account.
 2. Το runtime ελέγχει αν το πρόγραμμα είναι
-   [precompile](/docs/core/programs/precompiles) (Ed25519, Secp256k1,
-   Secp256r1). Τα precompiles επαληθεύονται απευθείας χωρίς να καλείται το BPF
-   VM.
+   [precompile](/developers/docs/core/programs/precompiles) (Ed25519, Secp256k1,
+   Secp256r1). Τα precompiles επαληθεύονται απευθείας χωρίς κλήση του BPF VM.
 3. Για όλα τα άλλα προγράμματα, το runtime καλεί το
    [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477),
-   το οποίο φορτώνει το πρόγραμμα από την cache και το εκτελεί στο BPF virtual
-   machine.
+   το οποίο φορτώνει το πρόγραμμα από την cache και το εκτελεί στην εικονική
+   μηχανή BPF.
 4. Μετά την ολοκλήρωση της εντολής, το runtime
    [επαληθεύει](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)
-   ότι το συνολικό υπόλοιπο lamport σε όλους τους λογαριασμούς εντολών δεν έχει
-   αλλάξει (έλεγχος _rs`UnbalancedInstruction`_).
-5. Αν οποιαδήποτε εντολή αποτύχει, ολόκληρη η συναλλαγή ακυρώνεται. Καμία
-   ενδιάμεση αλλαγή κατάστασης δεν καταχωρείται.
+   ότι το συνολικό υπόλοιπο lamports σε όλους τους λογαριασμούς της εντολής δεν έχει
+   αλλάξει (έλεγχος `UnbalancedInstruction`).
+5. Αν οποιαδήποτε εντολή αποτύχει, ολόκληρη η συναλλαγή αναιρείται (rollback). Καμία
+   ενδιάμεση αλλαγή κατάστασης δεν γίνεται commit.
 
-Κάθε εντολή αυξάνει το instruction trace. Το trace περιλαμβάνει τόσο εντολές
-ανώτατου επιπέδου όσο και οποιαδήποτε [CPIs](/docs/core/cpi) καλούν. Το συνολικό
-μήκος του trace (εντολές ανώτατου επιπέδου συν όλα τα ένθετα CPIs) δεν μπορεί να
-υπερβαίνει το 64 (_rs`MAX_INSTRUCTION_TRACE_LENGTH`_). Η υπέρβαση αυτού του
-ορίου επιστρέφει _rs`InstructionError::MaxInstructionTraceLengthExceeded`_.
+Κάθε εντολή αυξάνει το instruction trace. Το trace περιλαμβάνει τόσο τις
+εντολές ανώτατου επιπέδου όσο και τυχόν [CPIs](/developers/docs/core/cpi) που αυτές καλούν. Το συνολικό
+μήκος του trace (εντολές ανώτατου επιπέδου συν όλα τα εμφωλευμένα CPIs) δεν μπορεί να υπερβαίνει το 64
+(`MAX_INSTRUCTION_TRACE_LENGTH`). Η υπέρβαση αυτού του ορίου επιστρέφει
+`InstructionError::MaxInstructionTraceLengthExceeded`.
 
 Μετά την εκτέλεση, το runtime επαληθεύει ότι:
 
 - Το άθροισμα των lamports σε όλους τους λογαριασμούς δεν έχει αλλάξει
-- Κανένας λογαριασμός δεν μετέβη από rent-exempt σε rent-paying
+- Κανένας λογαριασμός δεν πέρασε από rent-exempt σε rent-paying
 
 ### 8. Commit ή rollback
 
-Αν η εκτέλεση πετύχει, οι τροποποιημένες καταστάσεις λογαριασμών από το
-`TransactionContext` γράφονται πίσω στην batch-local cache του
-_rs`AccountLoader`_. Αν η εκτέλεση αποτύχει, μόνο τα _rs`RollbackAccounts`_ (fee
-payer με αφαιρεμένη χρέωση και προωθημένο nonce) γράφονται πίσω. Η χρέωση
-εξακολουθεί να εισπράττεται, αλλά όλες οι άλλες αλλαγές λογαριασμών
-απορρίπτονται.
+Αν η εκτέλεση πετύχει, οι τροποποιημένες καταστάσεις λογαριασμών από το `TransactionContext`
+γράφονται πίσω στην cache τοπική στην παρτίδα του `AccountLoader`. Αν η εκτέλεση
+αποτύχει, γράφονται πίσω μόνο τα `RollbackAccounts` (fee payer με αφαιρεμένη την προμήθεια και προχωρημένο
+nonce). Η προμήθεια εισπράττεται κανονικά, αλλά όλες οι υπόλοιπες αλλαγές
+λογαριασμών απορρίπτονται.
 
 ### Σύνοψη pipeline
 
@@ -268,48 +259,48 @@ Receive packet (UDP/QUIC)
 
 ## Αναφορά σφαλμάτων συναλλαγών
 
-Ο παρακάτω πίνακας παραθέτει όλες τις παραλλαγές
+Ο παρακάτω πίνακας απαριθμεί όλες τις παραλλαγές του
 [`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15)
-και σε ποιο στάδιο του pipeline εμφανίζονται:
+και το στάδιο του pipeline στο οποίο εμφανίζονται:
 
 | Σφάλμα                                                                                                                                   | Στάδιο                  | Αιτία                                                                                                                                     |
 | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | Προγραμματισμός             | Ο λογαριασμός είναι ήδη κλειδωμένος από άλλη συναλλαγή στην ίδια ομάδα                                                                        |
-| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | Προγραμματισμός             | Ένα pubkey εμφανίζεται δύο φορές στο `account_keys` της συναλλαγής                                                                                |
-| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | Επικύρωση πληρωτή προμήθειας   | Ο λογαριασμός πληρωτή προμήθειας δεν υπάρχει                                                                                                          |
-| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | Φόρτωση λογαριασμού        | Ένα πρόγραμμα που καλέστηκε δεν υπάρχει                                                                                                         |
-| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Επικύρωση πληρωτή προμήθειας   | Ο πληρωτής προμήθειας δεν μπορεί να καλύψει την προμήθεια + το ελάχιστο rent-exempt                                                                                          |
-| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Επικύρωση πληρωτή προμήθειας   | Ο πληρωτής προμήθειας δεν είναι λογαριασμός συστήματος ή nonce                                                                                                |
-| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Προσωρινή μνήμη κατάστασης           | Η συναλλαγή είχε ήδη επεξεργαστεί                                                                                                         |
+| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | Χρονοπρογραμματισμός             | Ο λογαριασμός είναι ήδη κλειδωμένος από άλλη συναλλαγή στην ίδια παρτίδα                                                                        |
+| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | Χρονοπρογραμματισμός             | Ένα pubkey εμφανίζεται δύο φορές στα `account_keys` της συναλλαγής                                                                                |
+| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | Επικύρωση fee payer   | Ο λογαριασμός fee payer δεν υπάρχει                                                                                                          |
+| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | Φόρτωση λογαριασμών        | Ένα καλούμενο πρόγραμμα δεν υπάρχει                                                                                                         |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Επικύρωση fee payer   | Ο fee payer δεν μπορεί να καλύψει την προμήθεια (για λογαριασμό nonce, την προμήθεια συν το ελάχιστο rent-exempt)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Επικύρωση fee payer   | Ο fee payer δεν είναι system account ή nonce account                                                                                                |
+| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Status cache           | Η συναλλαγή έχει ήδη επεξεργαστεί                                                                                                         |
 | [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | Έλεγχος ηλικίας              | Το blockhash δεν βρίσκεται στην ουρά και δεν είναι έγκυρο nonce                                                                                              |
-| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Εκτέλεση              | Προέκυψε σφάλμα κατά την επεξεργασία μιας εντολής (περιλαμβάνει δείκτη εντολής και συγκεκριμένο `InstructionError`)                            |
-| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | Φόρτωση λογαριασμού        | Η αλυσίδα κλήσεων του φορτωτή είναι πολύ βαθιά                                                                                                             |
-| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Εξυγίανση               | Η συναλλαγή απαιτεί προμήθεια αλλά δεν έχει υπογραφή                                                                                   |
-| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Εξυγίανση               | Η συναλλαγή περιέχει μη έγκυρη αναφορά λογαριασμού                                                                                         |
-| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Επαλήθευση υπογραφής              | Η υπογραφή Ed25519 δεν επαληθεύεται (το πακέτο απορρίπτεται)                                                                                   |
-| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | Φόρτωση λογαριασμού        | Το πρόγραμμα δεν ανήκει σε έγκυρο φορτωτή                                                                                                    |
-| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Εξυγίανση               | Η συναλλαγή απέτυχε να εξυγιάνει σωστά τις μετατοπίσεις λογαριασμών                                                                                 |
-| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | Προγραμματισμός             | Οι συναλλαγές είναι προσωρινά απενεργοποιημένες λόγω συντήρησης του cluster                                                                            |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Εκτέλεση              | Παρουσιάστηκε σφάλμα κατά την επεξεργασία μιας εντολής (περιλαμβάνει τον δείκτη της εντολής και το συγκεκριμένο `InstructionError`)                            |
+| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | Φόρτωση λογαριασμών        | Η αλυσίδα κλήσεων του loader είναι υπερβολικά βαθιά                                                                                                             |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Sanitize               | Η συναλλαγή απαιτεί προμήθεια αλλά δεν περιέχει υπογραφή                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Sanitize               | Η συναλλαγή περιέχει μη έγκυρη αναφορά λογαριασμού                                                                                         |
+| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Η υπογραφή Ed25519 δεν επαληθεύεται (το πακέτο απορρίπτεται)                                                                                   |
+| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | Φόρτωση λογαριασμών        | Το πρόγραμμα δεν ανήκει σε έγκυρο loader                                                                                                    |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Sanitize               | Η συναλλαγή απέτυχε να κάνει σωστά sanitize τα offsets των λογαριασμών                                                                                 |
+| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | Χρονοπρογραμματισμός             | Οι συναλλαγές είναι προς το παρόν απενεργοποιημένες λόγω συντήρησης του cluster                                                                            |
 | [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | Εκτέλεση              | Η επεξεργασία της συναλλαγής άφησε έναν λογαριασμό με εκκρεμή δανεισμένη αναφορά                                                             |
-| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Προγραμματισμός             | Η συναλλαγή θα υπερέβαινε το μέγιστο όριο κόστους μπλοκ                                                                                             |
-| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | Εξυγίανση               | Η έκδοση της συναλλαγής δεν υποστηρίζεται                                                                                                        |
-| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Φόρτωση λογαριασμού        | Η συναλλαγή φορτώνει εγγράψιμο λογαριασμό που δεν μπορεί να γραφτεί                                                                               |
-| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Προγραμματισμός             | Η συναλλαγή θα υπερέβαινε το μέγιστο όριο κόστους λογαριασμού εντός του μπλοκ                                                                          |
-| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | Προγραμματισμός             | Η συναλλαγή θα υπερέβαινε το όριο δεδομένων λογαριασμού εντός του μπλοκ                                                                              |
-| [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | Προγραμματισμός             | Η συναλλαγή κλείδωσε πάρα πολλούς λογαριασμούς                                                                                                      |
-| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Φόρτωση λογαριασμού        | Ο λογαριασμός πίνακα αναζήτησης διευθύνσεων δεν υπάρχει                                                                                               |
-| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Φόρτωση λογαριασμού        | Ο πίνακας αναζήτησης διευθύνσεων ανήκει στο λάθος πρόγραμμα                                                                                        |
-| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Φόρτωση λογαριασμού        | Ο πίνακας αναζήτησης διευθύνσεων περιέχει μη έγκυρα δεδομένα                                                                                                |
-| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Φόρτωση λογαριασμού        | Η αναζήτηση πίνακα διευθύνσεων χρησιμοποιεί μη έγκυρο δείκτη                                                                                                |
-| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Έλεγχος μετά την εκτέλεση   | Ο λογαριασμός μετέβη από rent-exempt σε rent-paying                                                                                      |
-| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Προγραμματισμός             | Η συναλλαγή θα υπερέβαινε το μέγιστο όριο κόστους ψήφου                                                                                              |
-| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | Προγραμματισμός             | Η συναλλαγή θα υπερέβαινε το συνολικό όριο δεδομένων λογαριασμού                                                                                         |
-| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | Ανάλυση προϋπολογισμού υπολογισμού | Διπλότυπη παραλλαγή εντολής προϋπολογισμού υπολογισμού στην ίδια συναλλαγή                                                                      |
-| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Έλεγχος μετά την εκτέλεση   | Ο λογαριασμός δεν έχει αρκετά lamports για να καλύψει το rent για το μέγεθος δεδομένων του                                                                     |
-| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Φόρτωση λογαριασμού        | Τα συνολικά φορτωμένα δεδομένα υπερβαίνουν το όριο μεγέθους δεδομένων φορτωμένων λογαριασμών της συναλλαγής (64 MiB εξ ορισμού· 0 σε v1 εκτός αν οριστεί στη διαμόρφωση μηνύματος) |
-| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | Ανάλυση προϋπολογισμού υπολογισμού | Το `SetLoadedAccountsDataSizeLimit` ορίστηκε σε 0                                                                                                 |
-| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | Εξυγίανση               | Η συναλλαγή διέφερε πριν/μετά την ενεργοποίηση χαρακτηριστικού και χρειάζεται επανεξυγίανση                                                             |
-| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Φόρτωση λογαριασμού        | Η εκτέλεση προγράμματος είναι προσωρινά περιορισμένη στον αναφερόμενο λογαριασμό                                                                     |
-| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Έλεγχος μετά την εκτέλεση   | Το συνολικό υπόλοιπο lamport πριν τη συναλλαγή δεν ισούται με το υπόλοιπο μετά                                                             |
-| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | Φόρτωση λογαριασμού        | Η προσωρινή μνήμη προγράμματος έφτασε το μέγιστο όριο                                                                                                               |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Χρονοπρογραμματισμός             | Η συναλλαγή θα υπερέβαινε το μέγιστο όριο κόστους block                                                                                             |
+| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | Sanitize               | Η έκδοση της συναλλαγής δεν υποστηρίζεται                                                                                                        |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Φόρτωση λογαριασμών        | Η συναλλαγή φορτώνει έναν λογαριασμό με δικαίωμα εγγραφής στον οποίο δεν μπορεί να γίνει εγγραφή                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Χρονοπρογραμματισμός             | Η συναλλαγή θα υπερέβαινε το μέγιστο όριο κόστους λογαριασμού εντός του block                                                                          |
+| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | Χρονοπρογραμματισμός             | Η συναλλαγή θα υπερέβαινε το όριο δεδομένων λογαριασμών εντός του block                                                                              |
+| [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | Χρονοπρογραμματισμός             | Η συναλλαγή κλείδωσε υπερβολικά πολλούς λογαριασμούς                                                                                                      |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Φόρτωση λογαριασμών        | Ο λογαριασμός address lookup table δεν υπάρχει                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Φόρτωση λογαριασμών        | Το address lookup table ανήκει σε λάθος πρόγραμμα                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Φόρτωση λογαριασμών        | Το address lookup table περιέχει μη έγκυρα δεδομένα                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Φόρτωση λογαριασμών        | Η αναζήτηση στο address table χρησιμοποιεί μη έγκυρο δείκτη                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Έλεγχος μετά την εκτέλεση   | Ο λογαριασμός πέρασε από rent-exempt σε rent-paying                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Χρονοπρογραμματισμός             | Η συναλλαγή θα υπερέβαινε το μέγιστο όριο κόστους ψήφων                                                                                              |
+| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | Χρονοπρογραμματισμός             | Η συναλλαγή θα υπερέβαινε το συνολικό όριο δεδομένων λογαριασμών                                                                                         |
+| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | Ανάλυση compute budget | Διπλότυπη παραλλαγή εντολής compute budget στην ίδια συναλλαγή                                                                      |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Έλεγχος μετά την εκτέλεση   | Ένας λογαριασμός θα εισερχόταν στην κατάσταση rent-paying (πάνω από 0 αλλά κάτω από το rent-exempt ελάχιστό του) από 0 lamports ή από rent-exempt, όπως ένας νέος λογαριασμός που χρηματοδοτείται με πολύ λίγα lamports. Ελέγχεται επίσης για τον fee payer όταν αφαιρείται η προμήθεια |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Φόρτωση λογαριασμών        | Τα συνολικά φορτωμένα δεδομένα υπερβαίνουν το όριο μεγέθους δεδομένων φορτωμένων λογαριασμών της συναλλαγής (64 MiB από προεπιλογή· 0 στο v1 εκτός αν οριστεί στο config του μηνύματος) |
+| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | Ανάλυση compute budget | Το `SetLoadedAccountsDataSizeLimit` ορίστηκε σε 0                                                                                                 |
+| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | Sanitize               | Η συναλλαγή διέφερε πριν/μετά την ενεργοποίηση του feature και χρειάζεται εκ νέου sanitization                                                             |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Φόρτωση λογαριασμών        | Η εκτέλεση προγράμματος περιορίζεται προσωρινά στον λογαριασμό που αναφέρεται                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Έλεγχος μετά την εκτέλεση   | Το συνολικό υπόλοιπο lamports πριν από τη συναλλαγή δεν ισούται με το υπόλοιπο μετά                                                             |
+| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | Φόρτωση λογαριασμών        | Το program cache έφτασε το μέγιστο όριο                                                                                                               |
 | [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | Commit                 | Το commit ακυρώθηκε εσωτερικά                                                                                                               |

@@ -1,238 +1,226 @@
 ---
-title: Quy trình xử lý giao dịch
+title: Pipeline xử lý giao dịch
+sidebarTitle: "Pipeline xử lý giao dịch"
 description:
-  Cách các giao dịch Solana được xử lý từ khi gửi đến khi commit, bao gồm quy trình xác thực 8 giai đoạn đầy đủ, đọc chi tiết giao dịch từ mạng lưới và các lỗi xác thực phổ biến.
-url: /docs/core/transactions/transaction-pipeline
+  Cách các giao dịch Solana được xử lý từ lúc gửi đến lúc commit, bao gồm pipeline xác thực 8 giai đoạn đầy đủ, cách đọc chi tiết giao dịch từ mạng và các lỗi xác thực thường gặp.
 type: reference
 prerequisites:
-  - /docs/core/transactions
-  - /docs/core/transactions/transaction-structure
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
 related:
-  - /docs/core/transactions/durable-nonces
-  - /docs/core/fees/fee-structure
-  - /docs/core/accounts/account-runtime
-  - /docs/core/programs/program-execution
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
 ---
 
-<Callout type="info" title="Tóm tắt">
-  Các giao dịch trải qua 8 giai đoạn: nhận, xác minh chữ ký, kiểm tra tính hợp
-  lệ, kiểm tra ngân sách/thời gian, xác thực người trả phí, tải tài khoản, thực
-  thi lệnh và commit.
-</Callout>
+<Info>
+  **Tóm tắt**
 
-## Quy trình xử lý giao dịch
+  Giao dịch đi qua 8 giai đoạn: nhận, sigverify, sanitize, kiểm tra budget/age,
+  xác thực người trả phí, tải tài khoản, thực thi instruction và commit.
+</Info>
 
-Khi một giao dịch đến validator, nó sẽ trải qua một loạt các giai đoạn xác thực
-và thực thi. Phần sau mô tả quy trình đầy đủ từ việc nhận đến commit, với các
-tham chiếu tệp nguồn vào [agave](https://github.com/anza-xyz/agave/tree/v3.1.8)
-validator client.
+## Pipeline xử lý giao dịch
 
-### 1. Nhận và giải mã
+Khi một giao dịch đến validator, nó đi qua một loạt giai đoạn xác thực và thực thi. Phần dưới đây mô tả toàn bộ pipeline từ lúc nhận đến lúc commit, kèm tham chiếu tệp nguồn trong client validator
+[agave](https://github.com/anza-xyz/agave/tree/v3.1.8).
 
-Validator nhận các byte giao dịch qua UDP/QUIC. Các byte thô phải vừa trong một
-gói tin duy nhất (_rs`PACKET_DATA_SIZE`_ = 1.232 byte). Các byte được giải mã
-thành một _rs`VersionedTransaction`_, chứa mảng chữ ký và một
-_rs`VersionedMessage`_ (legacy hoặc v0).
+### 1. Nhận và giải tuần tự hóa
 
-[Định dạng v1](/docs/core/transactions/versioned-transactions#v1-format) nâng
-giới hạn lên 4.096 byte. QUIC không giới hạn kích thước luồng, vì vậy một giao dịch v1
-vượt quá MTU sẽ được chia thành nhiều khung QUIC khi nạp vào
-thay vì bị từ chối.
+Validator nhận các byte giao dịch qua UDP/QUIC. Các byte thô phải nằm vừa trong một gói tin duy nhất (`PACKET_DATA_SIZE` = 1.232 byte). Các byte này được giải tuần tự hóa thành một `VersionedTransaction`, bao gồm mảng chữ ký và một `VersionedMessage` (legacy hoặc v0).
+
+[Định dạng v1](/developers/docs/core/transactions/versioned-transactions#v1-format) nâng giới hạn lên 4.096 byte. QUIC không giới hạn kích thước stream, nên một giao dịch v1 vượt quá MTU sẽ được chia thành nhiều khung QUIC khi tiếp nhận thay vì bị từ chối.
 
 ### 2. Xác minh chữ ký (sigverify)
 
-Các chữ ký được xác minh trong
+Chữ ký được xác minh ở
 [giai đoạn sigverify](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)
-trước khi giao dịch vào giai đoạn banking. Với mỗi chữ ký tại chỉ số `i`, trình
-xác minh kiểm tra Ed25519(`signatures[i]`, `account_keys[i]`, `message_bytes`).
-Nếu bất kỳ chữ ký nào không hợp lệ, gói tin sẽ bị loại bỏ.
+trước khi giao dịch đi vào giai đoạn banking. Với mỗi chữ ký ở chỉ mục
+`i`, trình xác minh kiểm tra Ed25519(`signatures[i]`, `account_keys[i]`,
+`message_bytes`). Nếu bất kỳ chữ ký nào không hợp lệ, gói tin sẽ bị loại bỏ.
 
-Việc xác minh được song song hóa: validator chia các batch gói tin thành các
-chunk
+Việc xác minh được song song hóa: validator chia các lô gói tin thành các khối có kích thước
 [`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
-(128) và xử lý chúng song song.
+(128) và xử lý song song.
 
-### 3. Kiểm tra tính hợp lệ
+### 3. Sanitize
 
-Giao dịch đã giải mã được kiểm tra để tạo ra một _rs`SanitizedTransaction`_
-(hoặc
+Giao dịch đã giải tuần tự hóa được sanitize để tạo ra một
+`SanitizedTransaction` (hoặc
 [`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31)).
-Việc kiểm tra xác thực các bất biến cấu trúc:
+Sanitize kiểm tra các bất biến về cấu trúc:
 
 - Số lượng chữ ký khớp với `num_required_signatures` trong header
-- Tất cả `program_id_index` và `account_indices` của lệnh đều nằm trong giới hạn
-- Người trả phí (chỉ số tài khoản 0) là một signer có thể ghi
+- Tất cả `program_id_index` và `account_indices` của instruction nằm trong phạm vi hợp lệ
+- Người trả phí (chỉ mục tài khoản 0) là một signer có quyền ghi
 
-Wrapper _rs`RuntimeTransaction`_ lưu trữ metadata được tính toán trước từ
+Wrapper `RuntimeTransaction` lưu đệm siêu dữ liệu đã tính trước từ
 [`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44):
-message hash, cờ giao dịch vote, số lượng chữ ký precompile
-(Ed25519/secp256k1/secp256r1), chi tiết lệnh compute budget và tổng độ dài dữ
-liệu lệnh.
+hash của message, cờ giao dịch vote, số lượng chữ ký precompile
+(Ed25519/secp256k1/secp256r1), chi tiết instruction compute budget và tổng
+độ dài instruction data.
 
-### 4. Kiểm tra ngân sách tính toán, tuổi và bộ nhớ đệm trạng thái
+### 4. Kiểm tra compute budget, tuổi và status cache
 
 Phương thức
 [`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69)
-thực hiện một số kiểm tra cho mỗi giao dịch:
+thực hiện nhiều kiểm tra cho mỗi giao dịch:
 
-**Ngân sách tính toán**: Các chỉ thị ngân sách tính toán của giao dịch được phân
-tích và xác thực trước. Chi tiết phí được tính toán từ giới hạn ngân sách và phí
-ưu tiên. Nếu ngân sách tính toán không hợp lệ hoặc xung đột, giao dịch sẽ thất
-bại với các lỗi phân tích ngân sách tính toán như _rs`DuplicateInstruction`_,
-`InstructionError(..., InvalidInstructionData)`, hoặc
-_rs`InvalidLoadedAccountsDataSizeLimit`_.
+**Compute budget**: Các instruction compute budget của giao dịch được phân tích và xác thực trước tiên. Chi tiết phí được tính từ các giới hạn budget và phí ưu tiên. Nếu compute budget không hợp lệ hoặc xung đột, giao dịch sẽ thất bại với các lỗi phân tích compute budget như
+`DuplicateInstruction`, `InstructionError(..., InvalidInstructionData)` hoặc
+`InvalidLoadedAccountsDataSizeLimit`.
 
-Đối với [giao dịch v1](/docs/core/transactions/versioned-transactions#v1-format),
-không có lệnh compute budget nào cần phân tích cú pháp: giới hạn và phí ưu tiên
-đến từ cấu hình thông điệp, và mọi lệnh ComputeBudget trong thông điệp
-đều bị bỏ qua khi cấu hình. Các trường cấu hình không được đặt sẽ mặc định là không, điều này
-sẽ xuất hiện sau tại [bước tải tài khoản](#6-load-accounts).
+Với [giao dịch v1](/developers/docs/core/transactions/versioned-transactions#v1-format)
+không có instruction compute budget nào để phân tích: các giới hạn và phí ưu tiên
+lấy từ cấu hình của message, và mọi instruction ComputeBudget trong message
+đều bị bỏ qua khi cấu hình. Các trường cấu hình để trống mặc định bằng 0, và điều này
+sẽ lộ ra ở bước [tải tài khoản](#6-load-accounts) phía sau.
 
-**Tuổi blockhash**: `recent_blockhash` của giao dịch được tra cứu trong
+**Tuổi của blockhash**: `recent_blockhash` của giao dịch được tra cứu trong
 [`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33).
-Nếu tìm thấy hash và tuổi của nó nằm trong _rs`MAX_PROCESSING_AGE`_ (150 slot),
-giao dịch sẽ tiếp tục. Nếu không tìm thấy, validator sẽ kiểm tra
-[durable nonce](/docs/core/transactions/durable-nonces) hợp lệ.
+Nếu tìm thấy hash và tuổi của nó nằm trong `MAX_PROCESSING_AGE` (150 slot),
+giao dịch được tiếp tục. Nếu không tìm thấy, validator sẽ kiểm tra xem có
+[durable nonce](/developers/docs/core/transactions/durable-nonces) hợp lệ hay không.
 
-**Bộ nhớ đệm trạng thái**: Hash thông điệp của giao dịch được kiểm tra với bộ
-nhớ đệm trạng thái. Nếu tìm thấy, giao dịch sẽ bị từ chối với
-_rs`AlreadyProcessed`_.
+**Status cache**: Hash message của giao dịch được kiểm tra với status
+cache. Nếu tìm thấy, giao dịch bị từ chối với lỗi `AlreadyProcessed`.
 
 ### 5. Xác thực nonce và người trả phí
 
 Phương thức
 [`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620)
-trong SVM xử lý hai xác thực:
+trong SVM xử lý hai bước xác thực:
 
-**Xác thực nonce** (nếu có): Đối với các giao dịch nonce, validator tải tài
-khoản nonce và xác minh:
+**Xác thực nonce** (nếu áp dụng): Với các giao dịch nonce, validator
+tải tài khoản nonce và xác minh:
 
 - Tài khoản thuộc sở hữu của System Program
-- Nó được phân tích là _rs`State::Initialized`_
-- Durable nonce được lưu trữ khớp với `recent_blockhash` của giao dịch
-- Nonce có thể được nâng cấp (durable nonce hiện tại khác với durable nonce tiếp
-  theo, tức là nonce chưa được sử dụng trong block hiện tại)
-- Quyền nonce đã ký giao dịch
+- Nó được phân tích thành `State::Initialized`
+- Durable nonce đã lưu khớp với `recent_blockhash` của giao dịch
+- Nonce có thể được tiến lên (durable nonce hiện tại khác với durable nonce
+  kế tiếp, tức là nonce chưa được sử dụng trong block hiện tại)
+- Nonce authority đã ký giao dịch
 
-Nếu hợp lệ, nonce được nâng cấp lên giá trị durable nonce tiếp theo. Xem
+Nếu hợp lệ, nonce được tiến lên giá trị durable nonce kế tiếp. Xem
 [`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729).
 
-**Xác thực người trả phí**: Tài khoản người trả phí (luôn là chỉ số 0) được tải
-và kiểm tra bởi
+**Xác thực người trả phí**: Tài khoản người trả phí (luôn ở chỉ mục 0) được tải và
+kiểm tra bởi
 [`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417):
 
-- Tài khoản phải tồn tại (lamports > 0), nếu không sẽ báo _rs`AccountNotFound`_
-- Tài khoản phải là tài khoản hệ thống hoặc tài khoản nonce, nếu không sẽ báo
-  _rs`InvalidAccountForFee`_
-- Lamports phải đủ để chi trả `min_balance + total_fee`, trong đó `min_balance`
-  là 0 đối với tài khoản hệ thống hoặc
-  `rent.minimum_balance(NonceState::size())` đối với tài khoản nonce; nếu không
-  sẽ báo _rs`InsufficientFundsForFee`_
-- Sau khi khấu trừ phí, tài khoản phải vẫn được miễn phí thuê (không thể chuyển
-  từ miễn phí thuê sang phải trả phí thuê)
+- Tài khoản phải tồn tại (lamport > 0), nếu không sẽ báo `AccountNotFound`
+- Tài khoản phải là tài khoản system hoặc tài khoản nonce, nếu không sẽ báo
+  `InvalidAccountForFee`
+- Số lamport phải đủ trang trải `min_balance + total_fee`, trong đó `min_balance` bằng 0 với
+  tài khoản system hoặc `rent.minimum_balance(NonceState::size())` với tài khoản
+  nonce; nếu không sẽ báo `InsufficientFundsForFee`
+- Sau khi trừ phí, tài khoản không được chuyển từ rent-exempt sang
+  rent-paying: nó phải giữ trạng thái rent-exempt hoặc bị rút về 0 lamport; nếu không sẽ báo
+  `InsufficientFundsForRent`
 
-Phí được khấu trừ từ người trả phí ở giai đoạn này. Một bản chụp nhanh của người
-trả phí đã trừ phí (và nonce nâng cao, nếu có) được lưu dưới dạng
-_rs`RollbackAccounts`_, đây là các tài khoản được cam kết ngay cả khi việc thực
-thi thất bại.
+Phí được trừ từ người trả phí ở giai đoạn này. Một bản chụp của
+người trả phí đã trừ phí (và nonce đã tiến lên, nếu có) được lưu thành
+`RollbackAccounts`, là các tài khoản được commit ngay cả khi
+việc thực thi thất bại.
 
 ### 6. Tải tài khoản
 
 [`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)
-tải tất cả các tài khoản được tham chiếu bởi giao dịch.
+tải tất cả tài khoản được giao dịch tham chiếu. 
 [`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)
-bao bọc kho lưu trữ tài khoản bên ngoài và duy trì bộ nhớ đệm cục bộ theo lô để
-các tài khoản được sửa đổi bởi các giao dịch trước đó trong cùng một lô có thể
-hiển thị cho các giao dịch sau đó.
+bọc kho tài khoản bên ngoài và duy trì một bộ đệm cục bộ theo lô, để các
+tài khoản bị các giao dịch trước đó trong cùng lô sửa đổi sẽ hiển thị với các
+giao dịch sau.
 
-Đối với mỗi tài khoản không phải người trả phí, trình tải:
+Với mỗi tài khoản không phải người trả phí, loader:
 
-1. Lấy tài khoản từ bộ nhớ đệm hoặc accounts-db
-2. Cập nhật trạng thái miễn phí thuê nếu cần
-3. Tích lũy kích thước dữ liệu của tài khoản vào
+1. Lấy tài khoản từ bộ đệm hoặc accounts-db
+2. Cập nhật trạng thái rent-exempt nếu cần
+3. Cộng dồn kích thước dữ liệu của tài khoản vào
    [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
-   (mặc định 64 MiB). Mỗi tài khoản phát sinh chi phí cơ bản là
+   (mặc định 64 MiB). Mỗi tài khoản phát sinh một chi phí cơ bản là
    [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
    (64 byte) cộng với độ dài dữ liệu của nó
 
-Đối với mỗi chương trình được gọi bởi các lệnh của giao dịch, trình tải xác minh
-rằng tài khoản chương trình tồn tại và thuộc sở hữu của một trình tải hợp lệ
-(`NativeLoader` hoặc một trong các _rs`PROGRAM_OWNERS`_). Các chương trình không
-hợp lệ sẽ thất bại với _rs`ProgramAccountNotFound`_ hoặc
-_rs`InvalidProgramForExecution`_.
+Với mỗi chương trình được các instruction của giao dịch gọi, loader xác minh
+rằng program account tồn tại và thuộc sở hữu của một loader hợp lệ (`NativeLoader`
+hoặc một trong các `PROGRAM_OWNERS`). Các chương trình không hợp lệ sẽ thất bại với
+`ProgramAccountNotFound` hoặc `InvalidProgramForExecution`.
 
-Các chương trình LoaderV3 (có thể nâng cấp) ngầm định tải tài khoản programdata
-liên quan của chúng, cũng được tính vào giới hạn kích thước dữ liệu đã tải.
+Các chương trình LoaderV3 (có thể nâng cấp) ngầm tải programdata account liên kết của chúng, và tài khoản này cũng được tính vào giới hạn kích thước dữ liệu đã tải.
 
-<Callout type="warn" title="Giao dịch v1 mặc định giới hạn này là không">
-  Giá trị mặc định 64 MiB áp dụng cho các giao dịch legacy và v0. Trong [định dạng
-  v1](/docs/core/transactions/versioned-transactions#v1-format), giới hạn kích thước dữ liệu tài khoản đã tải được đọc từ cấu hình thông điệp, và một trường
-  không được đặt sẽ mặc định là **0 byte** thay vì một giá trị mặc định lớn hơn. Do đó, một giao dịch v1
-  với cấu hình trống sẽ thất bại ở giai đoạn này với lỗi
-  _rs`MaxLoadedAccountsDataSizeExceeded`_ — ngân sách yêu cầu quá nhỏ
-  cho tài khoản đầu tiên được tải, nên lỗi xảy ra trước khi bất kỳ lệnh nào
-  chạy, với thông báo lỗi không đề cập đến v1 hay cấu hình. Luôn đặt giới hạn đơn vị tính toán và giới hạn kích thước dữ liệu tài khoản đã tải một cách tường minh khi
+<Warning>
+  **Giao dịch v1 mặc định giới hạn này bằng 0**
+
+  Mức mặc định 64 MiB áp dụng cho giao dịch legacy và v0. Trong [định dạng
+  v1](/developers/docs/core/transactions/versioned-transactions#v1-format), giới hạn kích thước dữ liệu tài khoản đã tải được đọc từ cấu hình của message, và một trường
+  để trống sẽ mặc định bằng **0 byte** thay vì một mức mặc định rộng rãi. Do đó, một giao dịch
+  v1 có cấu hình rỗng sẽ thất bại ở giai đoạn này với
+`MaxLoadedAccountsDataSizeExceeded` — budget được yêu cầu quá nhỏ
+  so với tài khoản đầu tiên được tải, nên lỗi xảy ra trước khi bất kỳ instruction nào
+  chạy, với một thông báo lỗi không đề cập đến v1 lẫn cấu hình. Hãy luôn đặt
+  rõ ràng giới hạn compute unit và giới hạn kích thước dữ liệu tài khoản đã tải khi
   xây dựng giao dịch v1.
-</Callout>
+</Warning>
 
 Nếu việc tải tài khoản thất bại nhưng người trả phí đã được xác thực thành công,
-giao dịch sẽ trở thành kết quả
+giao dịch trở thành kết quả
 [`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152):
-phí vẫn được thu nhưng không có lệnh nào được thực thi.
+phí vẫn được thu nhưng không có instruction nào được thực thi.
 
-### 7. Thực thi lệnh
+### 7. Thực thi instruction
 
 [`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)
-tạo một _rs`TransactionContext`_ với tất cả các tài khoản đã tải và gọi
+tạo một `TransactionContext` với tất cả tài khoản đã tải và gọi
 [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs).
-Các lệnh được thực thi tuần tự theo thứ tự chúng xuất hiện trong thông điệp. Mỗi
-lần gọi lệnh tạo một _rs`InvokeContext`_ và gọi chương trình mục tiêu.
+Các instruction được thực thi tuần tự theo thứ tự xuất hiện trong message. Mỗi
+lần gọi instruction tạo một `InvokeContext` và gọi chương trình
+đích.
 
-#### Chi tiết xử lý lệnh
+#### Chi tiết xử lý instruction
 
 Hàm
 [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
-của runtime lặp qua từng lệnh và gọi chương trình mục tiêu:
+của runtime lặp qua từng instruction và gọi chương trình đích:
 
-1. Đối với mỗi instruction, runtime gọi
+1. Với mỗi instruction, runtime gọi
    [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436),
-   hàm này xây dựng
+   hàm này dựng
    [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519).
-   Context này chứa các tham chiếu đến các account của instruction (được phân
-   giải từ các chỉ mục đã biên dịch), instruction data và chỉ mục program
-   account.
-2. Runtime kiểm tra xem program có phải là
-   [precompile](/docs/core/programs/precompiles) (Ed25519, Secp256k1, Secp256r1)
-   hay không. Các precompile được xác minh trực tiếp mà không cần gọi BPF VM.
-3. Đối với tất cả các program khác, runtime gọi
+   Context này chứa các tham chiếu đến tài khoản của instruction (được phân giải từ
+   các chỉ mục đã biên dịch), instruction data và chỉ mục program account.
+2. Runtime kiểm tra xem chương trình có phải là
+   [precompile](/developers/docs/core/programs/precompiles) (Ed25519, Secp256k1,
+   Secp256r1) hay không. Các precompile được xác minh trực tiếp mà không gọi BPF VM.
+3. Với tất cả chương trình khác, runtime gọi
    [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477),
-   hàm này tải program từ cache và thực thi nó trong máy ảo BPF.
-4. Sau khi instruction hoàn thành, runtime
+   hàm này tải chương trình từ bộ đệm và thực thi nó trong máy ảo
+   BPF.
+4. Sau khi instruction hoàn tất, runtime
    [xác minh](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)
-   rằng tổng số dư lamport trên tất cả các instruction account không thay đổi
-   (kiểm tra _rs`UnbalancedInstruction`_).
-5. Nếu bất kỳ instruction nào thất bại, toàn bộ transaction sẽ được rollback.
-   Không có thay đổi trạng thái trung gian nào được commit.
+   rằng tổng số dư lamport trên tất cả tài khoản của instruction không
+   thay đổi (kiểm tra `UnbalancedInstruction`).
+5. Nếu bất kỳ instruction nào thất bại, toàn bộ giao dịch sẽ được rollback. Không có
+   thay đổi trạng thái trung gian nào được commit.
 
-Mỗi instruction tăng instruction trace. Trace bao gồm cả các instruction cấp cao
-nhất và bất kỳ [CPI](/docs/core/cpi) nào mà chúng gọi. Tổng độ dài trace (các
-instruction cấp cao nhất cộng với tất cả các CPI lồng nhau) không được vượt quá
-64 (_rs`MAX_INSTRUCTION_TRACE_LENGTH`_). Vượt quá giới hạn này sẽ trả về
-_rs`InstructionError::MaxInstructionTraceLengthExceeded`_.
+Mỗi instruction làm tăng instruction trace. Trace bao gồm cả các instruction cấp cao nhất và mọi [CPI](/developers/docs/core/cpi) mà chúng gọi. Tổng
+độ dài trace (instruction cấp cao nhất cộng tất cả CPI lồng nhau) không được vượt quá 64
+(`MAX_INSTRUCTION_TRACE_LENGTH`). Vượt quá giới hạn này sẽ trả về
+`InstructionError::MaxInstructionTraceLengthExceeded`.
 
 Sau khi thực thi, runtime xác minh rằng:
 
-- Tổng số lamport trên tất cả các account không thay đổi
-- Không có account nào chuyển từ trạng thái miễn phí rent sang trạng thái phải
-  trả rent
+- Tổng số lamport trên tất cả tài khoản không thay đổi
+- Không có tài khoản nào chuyển từ rent-exempt sang rent-paying
 
 ### 8. Commit hoặc rollback
 
-Nếu thực thi thành công, các trạng thái account đã sửa đổi từ
-`TransactionContext` được ghi lại vào cache cục bộ theo batch của
-_rs`AccountLoader`_. Nếu thực thi thất bại, chỉ có _rs`RollbackAccounts`_ (fee
-payer với phí đã khấu trừ và nonce đã tăng) được ghi lại. Phí vẫn được thu,
-nhưng tất cả các thay đổi account khác đều bị loại bỏ.
+Nếu việc thực thi thành công, trạng thái tài khoản đã sửa đổi từ `TransactionContext`
+được ghi ngược lại vào bộ đệm cục bộ theo lô của `AccountLoader`. Nếu việc thực thi
+thất bại, chỉ `RollbackAccounts` (người trả phí đã trừ phí và nonce
+đã tiến lên) được ghi lại. Phí vẫn được thu, nhưng mọi thay đổi
+khác của tài khoản đều bị loại bỏ.
 
 ### Tóm tắt pipeline
 
@@ -253,50 +241,50 @@ Receive packet (UDP/QUIC)
   --> Commit account changes (or rollback on failure)
 ```
 
-## Tham chiếu lỗi transaction
+## Tham chiếu lỗi giao dịch
 
-Bảng sau liệt kê tất cả các biến thể
+Bảng sau liệt kê tất cả các biến thể của
 [`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15)
 và giai đoạn pipeline mà chúng xảy ra:
 
 | Lỗi                                                                                                                                   | Giai đoạn                  | Nguyên nhân                                                                                                                                     |
 | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | Lập lịch             | Tài khoản đã bị khóa bởi giao dịch khác trong cùng một lô                                                                        |
+| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | Lập lịch             | Tài khoản đã bị khóa bởi một giao dịch khác trong cùng lô                                                                        |
 | [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | Lập lịch             | Một pubkey xuất hiện hai lần trong `account_keys` của giao dịch                                                                                |
 | [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | Xác thực người trả phí   | Tài khoản người trả phí không tồn tại                                                                                                          |
-| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | Tải tài khoản        | Chương trình được gọi không tồn tại                                                                                                         |
-| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Xác thực người trả phí   | Người trả phí không đủ để chi trả phí + mức tối thiểu miễn rent                                                                                          |
-| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Xác thực người trả phí   | Người trả phí không phải là tài khoản hệ thống hoặc tài khoản nonce                                                                                                |
-| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Bộ nhớ đệm trạng thái           | Giao dịch đã được xử lý trước đó                                                                                                         |
+| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | Tải tài khoản        | Một chương trình được gọi không tồn tại                                                                                                         |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Xác thực người trả phí   | Người trả phí không đủ trang trải phí (với tài khoản nonce, là phí cộng với mức tối thiểu rent-exempt của nó)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Xác thực người trả phí   | Người trả phí không phải là tài khoản system hoặc tài khoản nonce                                                                                                |
+| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Status cache           | Giao dịch đã được xử lý                                                                                                         |
 | [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | Kiểm tra tuổi              | Blockhash không có trong hàng đợi và không phải là nonce hợp lệ                                                                                              |
-| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Thực thi              | Đã xảy ra lỗi khi xử lý một lệnh (bao gồm chỉ số lệnh và `InstructionError` cụ thể)                            |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Thực thi              | Đã xảy ra lỗi khi xử lý một instruction (bao gồm chỉ mục instruction và `InstructionError` cụ thể)                            |
 | [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | Tải tài khoản        | Chuỗi gọi loader quá sâu                                                                                                             |
-| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Sanitize               | Giao dịch yêu cầu phí nhưng không có chữ ký                                                                                   |
-| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Sanitize               | Giao dịch chứa tham chiếu tài khoản không hợp lệ                                                                                         |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Sanitize               | Giao dịch yêu cầu phí nhưng không có chữ ký nào                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Sanitize               | Giao dịch chứa một tham chiếu tài khoản không hợp lệ                                                                                         |
 | [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Chữ ký Ed25519 không xác minh được (gói tin bị loại bỏ)                                                                                   |
-| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | Tải tài khoản        | Chương trình không thuộc sở hữu của loader hợp lệ                                                                                                    |
-| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Sanitize               | Giao dịch không sanitize được offset tài khoản một cách chính xác                                                                                 |
-| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | Lập lịch             | Giao dịch hiện đang bị vô hiệu hóa do bảo trì cластер                                                                            |
-| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | Thực thi              | Xử lý giao dịch để lại tài khoản với tham chiếu mượn chưa giải quyết                                                             |
-| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Lập lịch             | Giao dịch sẽ vượt quá giới hạn chi phí khối tối đa                                                                                             |
+| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | Tải tài khoản        | Chương trình không thuộc sở hữu của một loader hợp lệ                                                                                                    |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Sanitize               | Giao dịch không sanitize đúng các offset của tài khoản                                                                                 |
+| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | Lập lịch             | Giao dịch hiện đang bị vô hiệu hóa do cluster đang bảo trì                                                                            |
+| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | Thực thi              | Quá trình xử lý giao dịch để lại một tài khoản với tham chiếu mượn chưa được trả                                                             |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Lập lịch             | Giao dịch sẽ vượt quá giới hạn chi phí tối đa của block                                                                                             |
 | [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | Sanitize               | Phiên bản giao dịch không được hỗ trợ                                                                                                        |
-| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Tải tài khoản        | Giao dịch tải tài khoản có thể ghi nhưng không thể ghi được                                                                               |
-| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Lập lịch             | Giao dịch sẽ vượt quá giới hạn chi phí tài khoản tối đa trong khối                                                                          |
-| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | Lập lịch             | Giao dịch sẽ vượt quá giới hạn dữ liệu tài khoản trong khối                                                                              |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Tải tài khoản        | Giao dịch tải một tài khoản có quyền ghi nhưng không thể ghi                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Lập lịch             | Giao dịch sẽ vượt quá giới hạn chi phí tài khoản tối đa trong block                                                                          |
+| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | Lập lịch             | Giao dịch sẽ vượt quá giới hạn dữ liệu tài khoản trong block                                                                              |
 | [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | Lập lịch             | Giao dịch khóa quá nhiều tài khoản                                                                                                      |
-| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Tải tài khoản        | Tài khoản bảng tra cứu địa chỉ không tồn tại                                                                                               |
-| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Tải tài khoản        | Bảng tra cứu địa chỉ thuộc sở hữu của chương trình sai                                                                                        |
-| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Tải tài khoản        | Bảng tra cứu địa chỉ chứa dữ liệu không hợp lệ                                                                                                |
-| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Tải tài khoản        | Tra cứu bảng địa chỉ sử dụng chỉ số không hợp lệ                                                                                                |
-| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Kiểm tra sau thực thi   | Tài khoản chuyển từ miễn rent sang phải trả rent                                                                                      |
-| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Lập lịch             | Giao dịch sẽ vượt quá giới hạn chi phí bỏ phiếu tối đa                                                                                              |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Tải tài khoản        | Tài khoản address lookup table không tồn tại                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Tải tài khoản        | Address lookup table thuộc sở hữu của chương trình sai                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Tải tài khoản        | Address lookup table chứa dữ liệu không hợp lệ                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Tải tài khoản        | Việc tra cứu address table sử dụng một chỉ mục không hợp lệ                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Kiểm tra sau thực thi   | Tài khoản chuyển từ rent-exempt sang rent-paying                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Lập lịch             | Giao dịch sẽ vượt quá giới hạn chi phí vote tối đa                                                                                              |
 | [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | Lập lịch             | Giao dịch sẽ vượt quá tổng giới hạn dữ liệu tài khoản                                                                                         |
-| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | Phân tích ngân sách tính toán | Biến thể lệnh ngân sách tính toán trùng lặp trong cùng một giao dịch                                                                      |
-| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Kiểm tra sau thực thi   | Tài khoản không có đủ lamport để chi trả rent cho kích thước dữ liệu của nó                                                                     |
-| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Tải tài khoản        | Tổng dữ liệu đã tải vượt quá giới hạn kích thước dữ liệu tài khoản đã tải của giao dịch (mặc định 64 MiB; 0 trong v1 trừ khi được đặt trong cấu hình thông điệp) |
-| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | Phân tích ngân sách tính toán | `SetLoadedAccountsDataSizeLimit` được đặt thành 0                                                                                                 |
+| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | Phân tích compute budget | Biến thể instruction compute budget bị trùng lặp trong cùng một giao dịch                                                                      |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Kiểm tra sau thực thi   | Một tài khoản sẽ chuyển sang trạng thái rent-paying (lớn hơn 0 nhưng thấp hơn mức tối thiểu rent-exempt) từ 0 lamport hoặc từ rent-exempt, chẳng hạn một tài khoản mới được nạp quá ít lamport. Cũng được kiểm tra với người trả phí khi trừ phí |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Tải tài khoản        | Tổng dữ liệu đã tải vượt quá giới hạn kích thước dữ liệu tài khoản đã tải của giao dịch (mặc định 64 MiB; bằng 0 trong v1 trừ khi được đặt trong cấu hình message) |
+| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | Phân tích compute budget | `SetLoadedAccountsDataSizeLimit` được đặt bằng 0                                                                                                 |
 | [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | Sanitize               | Giao dịch khác nhau trước/sau khi kích hoạt tính năng và cần sanitize lại                                                             |
-| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Tải tài khoản        | Thực thi chương trình tạm thời bị hạn chế trên tài khoản được tham chiếu                                                                     |
-| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Kiểm tra sau thực thi   | Tổng số dư lamport trước giao dịch không bằng số dư sau                                                             |
-| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | Tải tài khoản        | Bộ nhớ đệm chương trình đạt giới hạn tối đa                                                                                                               |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Tải tài khoản        | Việc thực thi chương trình tạm thời bị hạn chế trên tài khoản được tham chiếu                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Kiểm tra sau thực thi   | Tổng số dư lamport trước giao dịch không bằng số dư sau giao dịch                                                             |
+| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | Tải tài khoản        | Program cache đạt giới hạn tối đa                                                                                                               |
 | [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | Commit                 | Commit bị hủy nội bộ                                                                                                               |

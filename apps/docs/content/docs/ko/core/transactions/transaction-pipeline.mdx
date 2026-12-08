@@ -1,226 +1,132 @@
 ---
 title: 트랜잭션 파이프라인
+sidebarTitle: "트랜잭션 파이프라인"
 description:
-  제출부터 커밋까지 Solana 트랜잭션이 처리되는 방법, 전체 8단계 검증 파이프라인, 네트워크에서 트랜잭션 세부 정보 읽기, 일반적인 검증 오류를 포함합니다.
-url: /docs/core/transactions/transaction-pipeline
+  Solana 트랜잭션이 제출부터 커밋까지 어떻게 처리되는지, 8단계 전체 검증 파이프라인, 네트워크에서 트랜잭션 세부 정보를 읽는 방법, 그리고 일반적인 검증 오류를 설명합니다.
 type: reference
 prerequisites:
-  - /docs/core/transactions
-  - /docs/core/transactions/transaction-structure
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
 related:
-  - /docs/core/transactions/durable-nonces
-  - /docs/core/fees/fee-structure
-  - /docs/core/accounts/account-runtime
-  - /docs/core/programs/program-execution
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
 ---
 
-<Callout type="info" title="요약">
-  트랜잭션은 8단계를 거칩니다: 수신, 서명 검증, 정제, 예산/기간 확인, 수수료
-  지불자 검증, 계정 로딩, 명령 실행, 커밋.
-</Callout>
+<Info>
+  **요약**
+
+  트랜잭션은 수신, sigverify, 새니타이즈, 예산/수명 확인, 수수료 지불자 검증, 계정 로드, 인스트럭션 실행, 커밋의 8단계를 거칩니다.
+</Info>
 
 ## 트랜잭션 처리 파이프라인
 
-트랜잭션이 validator에 도착하면 일련의 검증 및 실행 단계를 거칩니다. 다음은
-수신부터 커밋까지의 전체 파이프라인을 설명하며,
-[agave](https://github.com/anza-xyz/agave/tree/v3.1.8) validator 클라이언트의
-소스 파일 참조를 포함합니다.
+트랜잭션이 validator에 도착하면 일련의 검증 및 실행 단계를 거칩니다. 다음은 수신부터 커밋까지의 전체 파이프라인이며, [agave](https://github.com/anza-xyz/agave/tree/v3.1.8) validator 클라이언트의 소스 파일 참조를 함께 제공합니다.
 
 ### 1. 수신 및 역직렬화
 
-Validator는 UDP/QUIC를 통해 트랜잭션 바이트를 수신합니다. 원시 바이트는 단일
-패킷(_rs`PACKET_DATA_SIZE`_ = 1,232바이트) 내에 맞아야 합니다. 바이트는 서명
-배열과 _rs`VersionedMessage`_ (레거시 또는 v0)를 포함하는
-_rs`VersionedTransaction`_ 로 역직렬화됩니다.
+validator는 UDP/QUIC를 통해 트랜잭션 바이트를 수신합니다. 원시 바이트는 하나의 패킷(`PACKET_DATA_SIZE` = 1,232바이트)에 들어가야 합니다. 이 바이트는 서명 배열과 `VersionedMessage`(레거시 또는 v0)를 포함하는 `VersionedTransaction`으로 역직렬화됩니다.
 
-[v1 형식](/docs/core/transactions/versioned-transactions#v1-format)은
-한도를 4,096바이트로 높입니다. QUIC는 스트림 크기를 제한하지 않으므로, MTU를 초과하는 v1 트랜잭션은
-거부되는 대신 수집 시 여러 QUIC 프레임으로
-분할됩니다.
+[v1 형식](/developers/docs/core/transactions/versioned-transactions#v1-format)은 이 제한을 4,096바이트로 늘립니다. QUIC는 스트림 크기를 제한하지 않으므로, MTU를 초과하는 v1 트랜잭션은 거부되지 않고 수신 시 여러 QUIC 프레임으로 분할됩니다.
 
 ### 2. 서명 검증(sigverify)
 
-서명은 트랜잭션이 뱅킹 단계에 진입하기 전에
-[sigverify 단계](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)에서
-검증됩니다. 인덱스 `i`의 각 서명에 대해 검증자는 Ed25519(`signatures[i]`,
-`account_keys[i]`, `message_bytes`)를 확인합니다. 서명이 유효하지 않으면 패킷이
-폐기됩니다.
+서명은 트랜잭션이 뱅킹 단계에 들어가기 전에 [sigverify 단계](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)에서 검증됩니다. 인덱스 `i`의 각 서명에 대해 검증기는 Ed25519(`signatures[i]`, `account_keys[i]`, `message_bytes`)를 확인합니다. 서명이 하나라도 유효하지 않으면 패킷은 폐기됩니다.
 
-검증은 병렬화됩니다: validator는 패킷 배치를
-[`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)(128)
-청크로 분할하여 병렬로 처리합니다.
+검증은 병렬로 수행됩니다. validator는 패킷 배치를 [`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)(128) 단위의 청크로 나누어 병렬로 처리합니다.
 
-### 3. 정제
+### 3. 새니타이즈
 
-역직렬화된 트랜잭션은 정제되어 _rs`SanitizedTransaction`_ (또는
-[`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31))를
-생성합니다. 정제는 구조적 불변성을 검증합니다:
+역직렬화된 트랜잭션은 새니타이즈를 거쳐 `SanitizedTransaction`(또는 [`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31))으로 만들어집니다. 새니타이즈는 다음과 같은 구조적 불변 조건을 검증합니다.
 
-- 서명 수가 헤더의 `num_required_signatures`와 일치
-- 모든 명령 `program_id_index` 및 `account_indices`가 범위 내에 있음
+- 서명 수가 헤더의 `num_required_signatures`와 일치함
+- 모든 인스트럭션의 `program_id_index`와 `account_indices`가 범위 내에 있음
 - 수수료 지불자(계정 인덱스 0)가 쓰기 가능한 서명자임
 
-_rs`RuntimeTransaction`_ 래퍼는
-[`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44)에서
-사전 계산된 메타데이터를 캐시합니다: 메시지 해시, 투표 트랜잭션 플래그, 사전
-컴파일 서명 수(Ed25519/secp256k1/secp256r1), 컴퓨트 예산 명령 세부 정보, 총 명령
-데이터 길이.
+`RuntimeTransaction` 래퍼는 [`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44)에서 미리 계산된 메타데이터를 캐시합니다. 여기에는 메시지 해시, 투표 트랜잭션 플래그, 프리컴파일 서명 수(Ed25519/secp256k1/secp256r1), 컴퓨트 예산 인스트럭션 세부 정보, 전체 instruction data 길이가 포함됩니다.
 
-### 4. 컴퓨트 예산, 기간 및 상태 캐시 확인
+### 4. 컴퓨트 예산, 수명, 상태 캐시 확인
 
-[`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69)
-메서드는 트랜잭션당 여러 검사를 수행합니다:
+[`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69) 메서드는 트랜잭션마다 여러 가지 확인을 수행합니다.
 
-**컴퓨트 예산**: 트랜잭션의 컴퓨트 예산 명령어가 먼저 파싱되고 검증됩니다.
-수수료 세부 정보는 예산 한도와 우선순위 수수료로부터 계산됩니다. 컴퓨트 예산이
-유효하지 않거나 충돌하는 경우, 트랜잭션은 _rs`DuplicateInstruction`_,
-`InstructionError(..., InvalidInstructionData)` 또는
-_rs`InvalidLoadedAccountsDataSizeLimit`_ 와 같은 컴퓨트 예산 파싱 오류와 함께
-실패합니다.
+**컴퓨트 예산**: 트랜잭션의 컴퓨트 예산 인스트럭션이 가장 먼저 파싱되고 검증됩니다. 수수료 세부 정보는 예산 한도와 우선순위 수수료로부터 계산됩니다. 컴퓨트 예산이 유효하지 않거나 충돌하면 트랜잭션은 `DuplicateInstruction`, `InstructionError(..., InvalidInstructionData)`, `InvalidLoadedAccountsDataSizeLimit` 같은 컴퓨트 예산 파싱 오류로 실패합니다.
 
-[v1 트랜잭션](/docs/core/transactions/versioned-transactions#v1-format)의 경우
-파싱할 컴퓨팅 예산 명령어가 없습니다. 한도와 우선순위 수수료는
-메시지 설정에서 가져오며, 메시지 내의 ComputeBudget 명령어는
-설정 목적으로는 무시됩니다. 설정되지 않은 설정 필드는 기본값으로 0이 되며, 이는
-이후 [계정 로딩](#6-load-accounts) 단계에서 문제가 됩니다.
+[v1 트랜잭션](/developers/docs/core/transactions/versioned-transactions#v1-format)에는 파싱할 컴퓨트 예산 인스트럭션이 없습니다. 한도와 우선순위 수수료는 메시지 config에서 가져오며, 메시지에 포함된 ComputeBudget 인스트럭션은 설정에 사용되지 않고 무시됩니다. 설정하지 않은 config 필드는 기본값 0이 되며, 이는 이후 [계정 로드](#6-load-accounts) 단계에서 문제로 나타납니다.
 
-**블록해시 기간**: 트랜잭션의 `recent_blockhash`는
-[`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33)에서
-조회됩니다. 해시가 발견되고 그 기간이 _rs`MAX_PROCESSING_AGE`_ (150 슬롯) 이내인
-경우, 트랜잭션이 진행됩니다. 발견되지 않으면, validator는 유효한
-[durable nonce](/docs/core/transactions/durable-nonces)를 확인합니다.
+**블록해시 수명**: 트랜잭션의 `recent_blockhash`를 [`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33)에서 조회합니다. 해시가 발견되고 그 수명이 `MAX_PROCESSING_AGE`(150 slot) 이내이면 트랜잭션이 계속 진행됩니다. 발견되지 않으면 validator는 유효한 [durable nonce](/developers/docs/core/transactions/durable-nonces)가 있는지 확인합니다.
 
-**상태 캐시**: 트랜잭션의 메시지 해시가 상태 캐시와 대조됩니다. 발견되면,
-트랜잭션은 _rs`AlreadyProcessed`_ 와 함께 거부됩니다.
+**상태 캐시**: 트랜잭션의 메시지 해시를 상태 캐시와 대조합니다. 이미 존재하면 트랜잭션은 `AlreadyProcessed`로 거부됩니다.
 
 ### 5. nonce 및 수수료 지불자 검증
 
-SVM의
-[`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620)
-메서드는 두 가지 검증을 처리합니다:
+SVM의 [`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620) 메서드는 두 가지 검증을 처리합니다.
 
-**Nonce 검증**(해당하는 경우): nonce 트랜잭션의 경우, validator는 nonce 계정을
-로드하고 다음을 확인합니다:
+**nonce 검증**(해당하는 경우): nonce 트랜잭션의 경우 validator는 nonce 계정을 로드하고 다음을 확인합니다.
 
-- 계정이 System Program 소유인지
-- _rs`State::Initialized`_ 로 파싱되는지
-- 저장된 durable nonce가 트랜잭션의 `recent_blockhash`와 일치하는지
-- nonce가 진행될 수 있는지(현재 durable nonce가 다음 durable nonce와 다른지, 즉
-  nonce가 현재 블록에서 이미 사용되지 않았는지)
-- nonce 권한이 트랜잭션에 서명했는지
+- 해당 계정이 System Program 소유임
+- `State::Initialized`로 파싱됨
+- 저장된 durable nonce가 트랜잭션의 `recent_blockhash`와 일치함
+- nonce를 진행할 수 있음(현재 durable nonce가 다음 durable nonce와 다름, 즉 해당 nonce가 현재 블록에서 아직 사용되지 않음)
+- nonce authority가 트랜잭션에 서명함
 
-유효한 경우, nonce는 다음 durable nonce 값으로 진행됩니다.
-[`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)를
-참조하세요.
+유효하면 nonce는 다음 durable nonce 값으로 진행됩니다. [`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)를 참조하세요.
 
-**수수료 지불자 검증**: 수수료 지불자 계정(항상 인덱스 0)이 로드되고
-[`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)에
-의해 확인됩니다:
+**수수료 지불자 검증**: 수수료 지불자 계정(항상 인덱스 0)은 로드된 후 [`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)에서 다음과 같이 확인됩니다.
 
-- 계정이 존재해야 함(lamports > 0), 그렇지 않으면 _rs`AccountNotFound`_
-- 계정이 시스템 계정 또는 nonce 계정이어야 함, 그렇지 않으면
-  _rs`InvalidAccountForFee`_
-- Lamports가 `min_balance + total_fee`를 충당해야 함, 여기서 `min_balance`는
-  시스템 계정의 경우 0이거나 nonce 계정의 경우
-  `rent.minimum_balance(NonceState::size())`임; 그렇지 않으면
-  _rs`InsufficientFundsForFee`_
-- 수수료 차감 후, 계정은 렌트 면제 상태를 유지해야 함(렌트 면제에서 렌트 지불로
-  전환할 수 없음)
+- 계정이 존재해야 하며(lamports > 0), 그렇지 않으면 `AccountNotFound`
+- 계정은 시스템 계정 또는 nonce 계정이어야 하며, 그렇지 않으면 `InvalidAccountForFee`
+- lamports가 `min_balance + total_fee`를 충당해야 하며, 여기서 `min_balance`는 시스템 계정의 경우 0, nonce 계정의 경우 `rent.minimum_balance(NonceState::size())`입니다. 그렇지 않으면 `InsufficientFundsForFee`
+- 수수료 차감 후 계정이 rent-exempt 상태에서 rent-paying 상태로 전환될 수 없습니다. rent-exempt 상태를 유지하거나 0 lamports로 비워져야 하며, 그렇지 않으면 `InsufficientFundsForRent`
 
-이 단계에서 수수료 지불자로부터 수수료가 차감됩니다. 수수료가 차감된 수수료
-지불자(및 해당되는 경우 고급 nonce)의 스냅샷이 _rs`RollbackAccounts`_ 로
-저장되며, 이는 실행이 실패하더라도 커밋되는 계정입니다.
+수수료는 이 단계에서 수수료 지불자로부터 차감됩니다. 수수료가 차감된 수수료 지불자(및 해당하는 경우 진행된 nonce)의 스냅샷은 `RollbackAccounts`로 저장되며, 이는 실행이 실패하더라도 커밋되는 계정입니다.
 
 ### 6. 계정 로드
 
-[`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)는
-트랜잭션에서 참조하는 모든 계정을 로드합니다.
-[`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)는
-외부 계정 저장소를 래핑하고 배치 로컬 캐시를 유지하여 동일한 배치의 이전
-트랜잭션에서 수정된 계정이 이후 트랜잭션에서 보이도록 합니다.
+[`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)은 트랜잭션이 참조하는 모든 계정을 로드합니다. [`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)는 외부 계정 저장소를 감싸고 배치 로컬 캐시를 유지하므로, 같은 배치에서 앞선 트랜잭션이 수정한 계정이 뒤따르는 트랜잭션에 보입니다.
 
-각 비수수료 지불자 계정에 대해 로더는 다음을 수행합니다.
+수수료 지불자가 아닌 각 계정에 대해 로더는 다음을 수행합니다.
 
-1. 캐시 또는 accounts-db에서 계정을 가져옵니다
-2. 필요한 경우 임대료 면제 상태를 업데이트합니다
-3. 계정의 데이터 크기를
-   [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)(기본값
-   64 MiB)에 누적합니다. 각 계정은
-   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)(64바이트)의
-   기본 오버헤드와 데이터 길이를 발생시킵니다
+1. 캐시 또는 accounts-db에서 계정을 가져옴
+2. 필요한 경우 rent-exempt 상태를 업데이트함
+3. 계정의 데이터 크기를 [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)(기본값 64 MiB)에 누적함. 각 계정에는 [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)(64바이트)의 기본 오버헤드에 데이터 길이가 더해짐
 
-트랜잭션의 명령어에 의해 호출되는 각 프로그램에 대해 로더는 program account가
-존재하고 유효한 로더(`NativeLoader` 또는 _rs`PROGRAM_OWNERS`_ 중 하나)가
-소유하고 있는지 확인합니다. 유효하지 않은 프로그램은
-_rs`ProgramAccountNotFound`_ 또는 _rs`InvalidProgramForExecution`_ 로
-실패합니다.
+트랜잭션의 인스트럭션이 호출하는 각 프로그램에 대해 로더는 해당 program account가 존재하고 유효한 로더(`NativeLoader` 또는 `PROGRAM_OWNERS` 중 하나)의 소유인지 확인합니다. 유효하지 않은 프로그램은 `ProgramAccountNotFound` 또는 `InvalidProgramForExecution`으로 실패합니다.
 
-LoaderV3(업그레이드 가능) 프로그램은 연결된 programdata 계정을 암시적으로
-로드하며, 이 역시 로드된 데이터 크기 제한에 포함됩니다.
+LoaderV3(업그레이드 가능) 프로그램은 연결된 programdata account를 암묵적으로 로드하며, 이 계정도 로드된 데이터 크기 한도에 포함됩니다.
 
-<Callout type="warn" title="v1 트랜잭션은 이 한도를 기본값 0으로 설정합니다">
-  64MiB 기본값은 레거시 및 v0 트랜잭션에 적용됩니다. [v1
-  형식](/docs/core/transactions/versioned-transactions#v1-format)에서
-  로드된 계정 데이터 크기 한도는 메시지 설정에서 읽히며, 설정되지 않은 필드는
-  넉넉한 기본값 대신 **0바이트**로 기본 설정됩니다. 따라서 빈 설정의 v1
-  트랜잭션은 이 단계에서
-  _rs`MaxLoadedAccountsDataSizeExceeded`_ 오류와 함께 실패합니다. 요청된 예산이 첫 번째로 로드되는 계정에도 부족하기 때문에, v1이나 설정에 대한 언급 없이 오류가 발생하며 어떠한 명령어도 실행되기 전에 실패합니다. v1 트랜잭션을 빌드할 때는 항상 컴퓨팅 유닛 한도와 로드된 계정 데이터 크기 한도를 명시적으로 설정하십시오.
-</Callout>
+<Warning>
+  **v1 트랜잭션은 이 한도의 기본값이 0입니다**
 
-계정 로드가 실패했지만 수수료 지불자가 성공적으로 검증된 경우, 트랜잭션은
-[`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152)
-결과가 됩니다. 수수료는 여전히 징수되지만 명령어는 실행되지 않습니다.
+  64 MiB 기본값은 레거시 및 v0 트랜잭션에 적용됩니다. [v1 형식](/developers/docs/core/transactions/versioned-transactions#v1-format)에서는 로드된 계정 데이터 크기 한도를 메시지 config에서 읽으며, 설정하지 않은 필드는 넉넉한 기본값이 아니라 **0바이트**가 됩니다. 따라서 config가 비어 있는 v1 트랜잭션은 이 단계에서 `MaxLoadedAccountsDataSizeExceeded`로 실패합니다. 요청된 예산이 처음 로드되는 계정에도 부족하기 때문에 어떤 인스트럭션도 실행되기 전에 실패하며, 오류 메시지에는 v1이나 config에 대한 언급이 없습니다. v1 트랜잭션을 구성할 때는 항상 컴퓨트 유닛 한도와 로드된 계정 데이터 크기 한도를 명시적으로 설정하세요.
+</Warning>
 
-### 7. 명령어 실행
+계정 로드가 실패했지만 수수료 지불자가 성공적으로 검증된 경우, 트랜잭션은 [`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152) 결과가 됩니다. 수수료는 그대로 징수되지만 인스트럭션은 실행되지 않습니다.
 
-[`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)는
-로드된 모든 계정으로 _rs`TransactionContext`_ 를 생성하고
-[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs)를
-호출합니다. 명령어는 메시지에 나타나는 순서대로 순차적으로 실행됩니다. 각 명령어
-호출은 _rs`InvokeContext`_ 를 생성하고 대상 프로그램을 호출합니다.
+### 7. 인스트럭션 실행
 
-#### 명령어 처리 세부사항
+[`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)은 로드된 모든 계정으로 `TransactionContext`를 생성하고 [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs)를 호출합니다. 인스트럭션은 메시지에 나타나는 순서대로 순차적으로 실행됩니다. 각 인스트럭션 호출은 `InvokeContext`를 생성하고 대상 프로그램을 호출합니다.
 
-런타임의
-[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
-함수는 각 명령어를 반복하고 대상 프로그램을 호출합니다.
+#### 인스트럭션 처리 세부 정보
 
-1. 각 instruction에 대해 런타임은
-   [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)를
-   호출하여
-   [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519)를
-   구성합니다. 이 컨텍스트에는 instruction의 계정(컴파일된 인덱스에서 해석됨),
-   instruction data 및 program account 인덱스에 대한 참조가 포함됩니다.
-2. 런타임은 프로그램이 [precompile](/docs/core/programs/precompiles)(Ed25519,
-   Secp256k1, Secp256r1)인지 확인합니다. Precompile은 BPF VM을 호출하지 않고
-   직접 검증됩니다.
-3. 다른 모든 프로그램의 경우 런타임은
-   [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477)를
-   호출하여 캐시에서 프로그램을 로드하고 BPF 가상 머신에서 실행합니다.
-4. Instruction이 완료된 후 런타임은 모든 instruction 계정의 총 lamport 잔액이
-   변경되지 않았는지
-   [검증](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)합니다
-   (_rs`UnbalancedInstruction`_ 확인).
-5. Instruction이 실패하면 전체 트랜잭션이 롤백됩니다. 중간 상태 변경은 커밋되지
-   않습니다.
+런타임의 [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15) 함수는 각 인스트럭션을 순회하며 대상 프로그램을 호출합니다.
 
-각 instruction은 instruction 추적을 증가시킵니다. 추적에는 최상위 instruction과
-호출하는 모든 [CPI](/docs/core/cpi)가 포함됩니다. 총 추적 길이(최상위
-instruction과 모든 중첩된 CPI)는 64를 초과할 수 없습니다
-(_rs`MAX_INSTRUCTION_TRACE_LENGTH`_). 이 제한을 초과하면
-_rs`InstructionError::MaxInstructionTraceLengthExceeded`_ 가 반환됩니다.
+1. 각 인스트럭션마다 런타임은 [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)을 호출하여 [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519)를 구성합니다. 이 컨텍스트에는 (컴파일된 인덱스로부터 확인된) 인스트럭션의 계정, instruction data, program account 인덱스에 대한 참조가 들어 있습니다.
+2. 런타임은 해당 프로그램이 [프리컴파일](/developers/docs/core/programs/precompiles)(Ed25519, Secp256k1, Secp256r1)인지 확인합니다. 프리컴파일은 BPF VM을 호출하지 않고 직접 검증됩니다.
+3. 그 외의 모든 프로그램에 대해서는 런타임이 [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477)을 호출하며, 이 함수는 캐시에서 프로그램을 로드하여 BPF 가상 머신에서 실행합니다.
+4. 인스트럭션이 완료되면 런타임은 모든 인스트럭션 계정의 lamport 잔액 총합이 변하지 않았는지 [검증](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)합니다(`UnbalancedInstruction` 검사).
+5. 인스트럭션 중 하나라도 실패하면 전체 트랜잭션이 롤백됩니다. 중간 상태 변경은 커밋되지 않습니다.
 
-실행 후 런타임은 다음을 검증합니다:
+각 인스트럭션은 인스트럭션 트레이스를 증가시킵니다. 트레이스에는 최상위 인스트럭션과 이들이 호출하는 모든 [CPI](/developers/docs/core/cpi)가 포함됩니다. 전체 트레이스 길이(최상위 인스트럭션과 모든 중첩 CPI의 합)는 64(`MAX_INSTRUCTION_TRACE_LENGTH`)를 초과할 수 없습니다. 이 한도를 초과하면 `InstructionError::MaxInstructionTraceLengthExceeded`가 반환됩니다.
 
-- 모든 계정의 lamport 합계가 변경되지 않았는지 확인
-- 렌트 면제 상태에서 렌트 지불 상태로 전환된 계정이 없는지 확인
+실행 후 런타임은 다음을 검증합니다.
+
+- 모든 계정의 lamports 합계가 변하지 않았음
+- 어떤 계정도 rent-exempt 상태에서 rent-paying 상태로 전환되지 않았음
 
 ### 8. 커밋 또는 롤백
 
-실행이 성공하면 `TransactionContext`의 수정된 계정 상태가 _rs`AccountLoader`_ 의
-배치 로컬 캐시에 기록됩니다. 실행이 실패하면 _rs`RollbackAccounts`_ (수수료가
-차감되고 nonce가 진행된 수수료 지불자)만 기록됩니다. 수수료는 여전히 징수되지만
-다른 모든 계정 변경 사항은 폐기됩니다.
+실행이 성공하면 `TransactionContext`의 수정된 계정 상태가 `AccountLoader`의 배치 로컬 캐시에 다시 기록됩니다. 실행이 실패하면 `RollbackAccounts`(수수료가 차감된 수수료 지불자와 진행된 nonce)만 다시 기록됩니다. 수수료는 그대로 징수되지만 다른 모든 계정 변경 사항은 폐기됩니다.
 
 ### 파이프라인 요약
 
@@ -243,48 +149,46 @@ Receive packet (UDP/QUIC)
 
 ## 트랜잭션 오류 참조
 
-다음 표는 모든
-[`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15)
-변형과 발생하는 파이프라인 단계를 나열합니다:
+다음 표는 모든 [`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15) 변형과 각각이 발생하는 파이프라인 단계를 나열합니다.
 
 | 오류                                                                                                                                   | 단계                  | 원인                                                                                                                                     |
 | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | 스케줄링             | 계정이 동일한 배치의 다른 트랜잭션에 의해 이미 잠겨 있음                                                                        |
-| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | 스케줄링             | pubkey가 트랜잭션의 `account_keys`에 두 번 나타남                                                                                |
+| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | 스케줄링             | 계정이 같은 배치의 다른 트랜잭션에 의해 이미 잠겨 있음                                                                        |
+| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | 스케줄링             | 트랜잭션의 `account_keys`에 pubkey가 두 번 나타남                                                                                |
 | [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | 수수료 지불자 검증   | 수수료 지불자 계정이 존재하지 않음                                                                                                          |
-| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | 계정 로딩        | 호출된 프로그램이 존재하지 않음                                                                                                         |
-| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | 수수료 지불자 검증   | 수수료 지불자가 수수료 + 렌트 면제 최소값을 충당할 수 없음                                                                                          |
-| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | 수수료 지불자 검증   | 수수료 지불자가 시스템 또는 nonce 계정이 아님                                                                                                |
+| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | 계정 로드        | 호출된 프로그램이 존재하지 않음                                                                                                         |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | 수수료 지불자 검증   | 수수료 지불자가 수수료를 감당할 수 없음(nonce 계정의 경우 수수료에 rent-exempt 최소 금액을 더한 값)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | 수수료 지불자 검증   | 수수료 지불자가 시스템 계정 또는 nonce 계정이 아님                                                                                                |
 | [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | 상태 캐시           | 트랜잭션이 이미 처리됨                                                                                                         |
-| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | 기간 확인              | 블록해시가 큐에 없고 유효한 nonce가 아님                                                                                              |
-| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | 실행              | 명령어 처리 중 오류 발생(명령어 인덱스 및 특정 `InstructionError` 포함)                            |
-| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | 계정 로딩        | 로더 호출 체인이 너무 깊음                                                                                                             |
-| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | 검증               | 트랜잭션에 수수료가 필요하지만 서명이 없음                                                                                   |
-| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | 검증               | 트랜잭션에 잘못된 계정 참조가 포함됨                                                                                         |
-| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | 서명 검증              | Ed25519 서명이 검증되지 않음(패킷이 폐기됨)                                                                                   |
-| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | 계정 로딩        | 프로그램이 유효한 로더의 소유가 아님                                                                                                    |
-| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | 검증               | 트랜잭션이 계정 오프셋을 올바르게 검증하지 못함                                                                                 |
-| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | 스케줄링             | 클러스터 유지보수로 인해 트랜잭션이 현재 비활성화됨                                                                            |
-| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | 실행              | 트랜잭션 처리가 미해결 차용 참조가 있는 계정을 남김                                                             |
-| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | 스케줄링             | 트랜잭션이 최대 블록 비용 제한을 초과함                                                                                             |
-| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | 검증               | 트랜잭션 버전이 지원되지 않음                                                                                                        |
-| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | 계정 로딩        | 트랜잭션이 쓸 수 없는 쓰기 가능 계정을 로드함                                                                               |
-| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | 스케줄링             | 트랜잭션이 블록 내 최대 계정 비용 제한을 초과함                                                                          |
-| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | 스케줄링             | 트랜잭션이 블록 내 계정 데이터 제한을 초과함                                                                              |
+| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | 수명 확인              | 블록해시가 큐에 없고 유효한 nonce도 아님                                                                                              |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | 실행              | 인스트럭션 처리 중 오류가 발생함(인스트럭션 인덱스와 구체적인 `InstructionError` 포함)                            |
+| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | 계정 로드        | 로더 호출 체인이 너무 깊음                                                                                                             |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | 새니타이즈               | 트랜잭션에 수수료가 필요하지만 서명이 없음                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | 새니타이즈               | 트랜잭션에 유효하지 않은 계정 참조가 포함됨                                                                                         |
+| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Ed25519 서명이 검증되지 않음(패킷 폐기)                                                                                   |
+| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | 계정 로드        | 프로그램이 유효한 로더의 소유가 아님                                                                                                    |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | 새니타이즈               | 트랜잭션이 계정 오프셋을 올바르게 새니타이즈하지 못함                                                                                 |
+| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | 스케줄링             | 클러스터 유지보수로 인해 현재 트랜잭션이 비활성화됨                                                                            |
+| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | 실행              | 트랜잭션 처리 후 계정에 미반환 대여 참조가 남음                                                             |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | 스케줄링             | 트랜잭션이 블록 최대 비용 한도를 초과하게 됨                                                                                             |
+| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | 새니타이즈               | 트랜잭션 버전이 지원되지 않음                                                                                                        |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | 계정 로드        | 트랜잭션이 쓸 수 없는 쓰기 가능 계정을 로드함                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | 스케줄링             | 트랜잭션이 블록 내 계정 최대 비용 한도를 초과하게 됨                                                                          |
+| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | 스케줄링             | 트랜잭션이 블록 내 계정 데이터 한도를 초과하게 됨                                                                              |
 | [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | 스케줄링             | 트랜잭션이 너무 많은 계정을 잠금                                                                                                      |
-| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | 계정 로딩        | 주소 조회 테이블 계정이 존재하지 않음                                                                                               |
-| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | 계정 로딩        | 주소 조회 테이블이 잘못된 프로그램의 소유임                                                                                        |
-| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | 계정 로딩        | 주소 조회 테이블에 잘못된 데이터가 포함됨                                                                                                |
-| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | 계정 로딩        | 주소 테이블 조회가 잘못된 인덱스를 사용함                                                                                                |
-| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | 실행 후 확인   | 계정이 렌트 면제에서 렌트 지불로 전환됨                                                                                      |
-| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | 스케줄링             | 트랜잭션이 최대 투표 비용 제한을 초과함                                                                                              |
-| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | 스케줄링             | 트랜잭션이 총 계정 데이터 제한을 초과함                                                                                         |
-| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | 컴퓨트 예산 파싱 | 동일한 트랜잭션에 중복된 컴퓨트 예산 명령어 변형                                                                      |
-| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | 실행 후 확인   | 계정에 데이터 크기에 대한 렌트를 충당할 충분한 lamport가 없음                                                                     |
-| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | 계정 로딩        | 총 로드된 데이터가 트랜잭션의 로드된 계정 데이터 크기 한도를 초과함 (기본값 64MiB; v1에서는 메시지 설정에 지정하지 않는 한 0) |
-| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | 컴퓨트 예산 파싱 | `SetLoadedAccountsDataSizeLimit`가 0으로 설정됨                                                                                                 |
-| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | 검증               | 트랜잭션이 기능 활성화 전후에 달라져 재검증이 필요함                                                             |
-| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | 계정 로딩        | 참조된 계정에서 프로그램 실행이 일시적으로 제한됨                                                                     |
-| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | 실행 후 확인   | 트랜잭션 전 총 lamport 잔액이 트랜잭션 후 잔액과 같지 않음                                                             |
-| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | 계정 로딩        | 프로그램 캐시가 최대 제한에 도달함                                                                                                               |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | 계정 로드        | 주소 조회 테이블 계정이 존재하지 않음                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | 계정 로드        | 주소 조회 테이블이 잘못된 프로그램의 소유임                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | 계정 로드        | 주소 조회 테이블에 유효하지 않은 데이터가 포함됨                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | 계정 로드        | 주소 테이블 조회가 유효하지 않은 인덱스를 사용함                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | 실행 후 검사   | 계정이 rent-exempt 상태에서 rent-paying 상태로 전환됨                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | 스케줄링             | 트랜잭션이 투표 최대 비용 한도를 초과하게 됨                                                                                              |
+| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | 스케줄링             | 트랜잭션이 전체 계정 데이터 한도를 초과하게 됨                                                                                         |
+| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | 컴퓨트 예산 파싱 | 같은 트랜잭션에 컴퓨트 예산 인스트럭션 변형이 중복됨                                                                      |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | 실행 후 검사   | 계정이 0 lamports 또는 rent-exempt 상태에서 rent-paying 상태(0 초과이지만 rent-exempt 최소 금액 미만)가 됨. 예: lamports가 너무 적게 입금된 새 계정. 수수료 차감 시 수수료 지불자에 대해서도 검사됨 |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | 계정 로드        | 로드된 전체 데이터가 트랜잭션의 로드된 계정 데이터 크기 한도를 초과함(기본값 64 MiB, v1에서는 메시지 config에 설정하지 않으면 0) |
+| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | 컴퓨트 예산 파싱 | `SetLoadedAccountsDataSizeLimit`이 0으로 설정됨                                                                                                 |
+| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | 새니타이즈               | 기능 활성화 전후로 트랜잭션이 달라져 재새니타이즈가 필요함                                                             |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | 계정 로드        | 참조된 계정에서 프로그램 실행이 일시적으로 제한됨                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | 실행 후 검사   | 트랜잭션 이전의 lamport 잔액 총합이 이후의 잔액과 같지 않음                                                             |
+| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | 계정 로드        | 프로그램 캐시 히트 최대 한도 도달                                                                                                               |
 | [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | 커밋                 | 커밋이 내부적으로 취소됨                                                                                                               |

@@ -46,6 +46,10 @@ type TimeSeriesChartProps = {
   showEndLabels?: boolean;
   timeGranularity?: TimeGranularity;
   valueLabel: string;
+  /** Override the x-axis tick label. Receives the Date used for the tick position. */
+  xTickFormat?: (value: Date) => string;
+  /** Override the tooltip header date label. Receives the Date used for the hovered position. */
+  tooltipDateFormat?: (value: Date) => string;
 };
 
 type TooltipValue = {
@@ -87,6 +91,8 @@ export function TimeSeriesChart({
   scaleType = "linear",
   showEndLabels = false,
   timeGranularity = "day",
+  xTickFormat,
+  tooltipDateFormat,
 }: TimeSeriesChartProps) {
   const locale = useLocale();
   const t = useTranslations("dataDashboard");
@@ -128,6 +134,8 @@ export function TimeSeriesChart({
                 timeGranularity={timeGranularity}
                 valueLabel={valueLabel}
                 width={width}
+                xTickFormat={xTickFormat}
+                tooltipDateFormat={tooltipDateFormat}
               />
             )}
           </ParentSize>
@@ -240,6 +248,8 @@ function ChartSvg({
   timeGranularity,
   valueLabel,
   width,
+  xTickFormat,
+  tooltipDateFormat,
 }: {
   ariaLabel?: string;
   height: number;
@@ -252,6 +262,8 @@ function ChartSvg({
   timeGranularity: TimeGranularity;
   valueLabel: string;
   width: number;
+  xTickFormat?: (value: Date) => string;
+  tooltipDateFormat?: (value: Date) => string;
 }) {
   const t = useTranslations("dataDashboard");
   const {
@@ -359,7 +371,14 @@ function ChartSvg({
             numTicks={Math.max(2, Math.floor(innerWidth / 140))}
             scale={xScale}
             tickFormat={(value) =>
-              formatDateTick(value as Date, locale, timeGranularity, xDomain)
+              xTickFormat
+                ? xTickFormat(value as Date)
+                : formatDateTick(
+                    value as Date,
+                    locale,
+                    timeGranularity,
+                    xDomain,
+                  )
             }
             tickLabelProps={() => ({
               fill: "var(--chart-muted)",
@@ -542,7 +561,9 @@ function ChartSvg({
           top={tooltipTop}
         >
           <div className="font-brand-mono text-[11px] font-bold uppercase tracking-normal text-nd-mid-em-text">
-            {formatTooltipDate(tooltipData.date, locale, timeGranularity, t)}
+            {tooltipDateFormat
+              ? tooltipDateFormat(tooltipData.date)
+              : formatTooltipDate(tooltipData.date, locale, timeGranularity, t)}
           </div>
           <div className="mt-2 grid gap-1.5">
             {tooltipData.values.map((item) => (
@@ -1135,6 +1156,14 @@ function formatWholePercentNumber(value: number, locale: string) {
 }
 
 function formatCompactNumber(value: number, locale: string) {
+  // Sub-cent values (e.g. median fees in USD) would round to 0 with fixed
+  // fraction digits, so show them with significant digits instead.
+  if (value !== 0 && Math.abs(value) < 0.01) {
+    return new Intl.NumberFormat(locale, {
+      maximumSignificantDigits: 3,
+    }).format(value);
+  }
+
   return new Intl.NumberFormat(locale, {
     maximumFractionDigits: value >= 10 ? 1 : 2,
     notation: "compact",

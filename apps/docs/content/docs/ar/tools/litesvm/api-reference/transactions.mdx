@@ -1,6 +1,6 @@
 ---
 title: المعاملات
-description: طرق معالجة المعاملات
+description: طرق للتعامل مع المعاملات
 ---
 
 ## send_transaction
@@ -40,9 +40,9 @@ pub fn simulate_transaction(&self, tx: impl Into<VersionedTransaction>) -> Resul
 
 محاكاة المعاملة دون تعديل الحالة.
 
-يُرجع `SimulatedTransactionInfo` الذي يحتوي على:
+تُرجع `SimulatedTransactionInfo` التي تحتوي على:
 
-- `meta`: بيانات المعاملة الوصفية (السجلات، وحدات الحوسبة، التوقيع، إلخ.)
+- `meta`: البيانات الوصفية للمعاملة (السجلات، ووحدات الحوسبة، والتوقيع، وغيرها)
 - `post_accounts`: حالات الحسابات بعد المحاكاة
 
 ```rust
@@ -61,6 +61,7 @@ if let Ok(sim_info) = result {
     println!("Compute units: {}", sim_info.meta.compute_units_consumed);
 
     // Can inspect post_accounts to see what would change
+    // (needs `use solana_sdk::account::ReadableAccount;` for `.lamports()`)
     for (pubkey, account) in sim_info.post_accounts {
         println!("Account {} would have {} lamports", pubkey, account.lamports());
     }
@@ -74,9 +75,9 @@ if let Ok(sim_info) = result {
 
 استخدم `simulate_transaction()` من أجل:
 
-- اختبار صحة المعاملة دون تعديل الحالة
+- اختبار صلاحية المعاملة دون تعديل الحالة
 - التحقق من استهلاك وحدات الحوسبة
-- مراجعة سجلات المعاملة دون الالتزام
+- التحقق من سجلات المعاملة دون تثبيتها
 - اختبار مسارات معالجة الأخطاء
 
 ```rust
@@ -98,22 +99,45 @@ match result {
 }
 ```
 
-## اختبار حالات الأخطاء
+## اختبار حالات الخطأ
+
+هنا يتم دفع رسوم `invalid_tx` من حساب لا يستطيع تغطية الرسوم. فالدافع
+الذي يملك 1,000 lamports فقط يفشل بالخطأ `InsufficientFundsForFee`؛ أما الدافع الذي
+لا وجود له أصلًا فيفشل في مرحلة أبكر بالخطأ `AccountNotFound`.
 
 ```rust
+use solana_sdk::{account::Account, transaction::TransactionError};
+
+// A payer with too few lamports to pay the fee
+let poor_payer = Keypair::new();
+svm.set_account(poor_payer.pubkey(), Account {
+    lamports: 1_000,
+    data: vec![],
+    owner: Pubkey::default(),
+    executable: false,
+    rent_epoch: 0,
+}).unwrap();
+
+let invalid_tx = Transaction::new_signed_with_payer(
+    &[instruction],
+    Some(&poor_payer.pubkey()),
+    &[&poor_payer],
+    svm.latest_blockhash(),
+);
+
 // Simulate expected failure
 let result = svm.simulate_transaction(invalid_tx);
 assert!(result.is_err());
 
 match result.unwrap_err().err {
-    TransactionError::InsufficientFundsForFee => {
+    TransactionError::InsufficientFundsForFee | TransactionError::AccountNotFound => {
         println!("Expected error occurred");
     }
     _ => panic!("Unexpected error"),
 }
 ```
 
-## الحالة تبقى دون تغيير
+## تبقى الحالة دون تغيير
 
 ```rust
 let balance_before = svm.get_balance(&pubkey).unwrap_or(0);
@@ -127,10 +151,10 @@ for _ in 0..10 {
 assert_eq!(svm.get_balance(&pubkey).unwrap_or(0), balance_before);
 ```
 
-## بيانات المعاملة الوصفية
+## البيانات الوصفية للمعاملة
 
-يُرجع `send_transaction()` قيمة `TransactionMetadata` مباشرةً، بينما يُرجع
-`simulate_transaction()` قيمة `SimulatedTransactionInfo` التي تحتوي على
+تُرجع `send_transaction()` القيمة `TransactionMetadata` مباشرةً، بينما
+تُرجع `simulate_transaction()` القيمة `SimulatedTransactionInfo` التي تحتوي على
 `meta: TransactionMetadata`:
 
 ```rust
@@ -141,6 +165,7 @@ pub struct TransactionMetadata {
     pub compute_units_consumed: u64,
     pub return_data: TransactionReturnData,
     pub fee: u64,
+    pub loaded_accounts_data_size: u32,
 }
 ```
 
@@ -161,8 +186,8 @@ for log in &result.logs {
 println!("CU consumed: {}", result.compute_units_consumed);
 
 // Return data
-if let Some(data) = result.return_data.data {
-    println!("Program returned: {:?}", data);
+if !result.return_data.data.is_empty() {
+    println!("Program returned: {:?}", result.return_data.data);
 }
 
 // Inner instructions (CPIs)
@@ -183,10 +208,13 @@ pub fn get_transaction(&self, signature: &Signature) -> Option<&TransactionResul
 حيث
 `TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`.
 
-استعلام عن معاملة من السجل. يتطلب تعيين `with_transaction_history()`.
+الاستعلام عن معاملة من السجل. تحتفظ `LiteSVM::new()` بآخر 32
+معاملة افتراضيًا؛ استدعِ `with_transaction_history(n)` للاحتفاظ بعدد أكبر.
+عند استخدام `with_transaction_history(0)` يتم تعطيل السجل، وتُرجع `get_transaction`
+دائمًا `None`.
 
 ```rust
-let mut svm = LiteSVM::default()
+let mut svm = LiteSVM::new()
     .with_transaction_history(100);
 
 let result = svm.send_transaction(tx).unwrap();
@@ -207,7 +235,7 @@ if let Some(tx_result) = svm.get_transaction(&signature) {
 pub fn latest_blockhash(&self) -> Hash
 ```
 
-الحصول على blockhash الحالي للمعاملات.
+الحصول على الـ blockhash الحالي للمعاملات.
 
 ```rust
 let blockhash = svm.latest_blockhash();
@@ -226,7 +254,7 @@ let tx = Transaction::new_signed_with_payer(
 pub fn expire_blockhash(&mut self)
 ```
 
-إجبار blockhash الحالي على الانتهاء.
+فرض انتهاء صلاحية الـ blockhash الحالي.
 
 ```rust
 let old_hash = svm.latest_blockhash();
@@ -238,7 +266,7 @@ assert_ne!(old_hash, new_hash);
 // Transactions with old_hash will now fail
 ```
 
-## الأنماط الشائعة
+## أنماط شائعة
 
 ### التحقق قبل التنفيذ
 
@@ -252,7 +280,7 @@ if svm.simulate_transaction(tx.clone()).is_ok() {
 }
 ```
 
-### تتبع وحدات الحوسبة
+### تتبّع وحدات الحوسبة
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -265,7 +293,7 @@ assert!(
 );
 ```
 
-### فحص سجلات المعاملات
+### فحص سجلات المعاملة
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();

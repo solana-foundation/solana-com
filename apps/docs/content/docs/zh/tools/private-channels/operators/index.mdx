@@ -1,81 +1,133 @@
 ---
-title: 运营商
-description: 使用 Docker Compose 部署和运营 Private Channels 实例
+title: 运营方
+description: 使用 Docker Compose 部署并运营 Private Channels 实例
+anchorAliases:
+  set-up-the-admin-ui: set-up-instance-management-tooling
 ---
 
-## 什么是 Private Channels 运营商？
+## 什么是 Private Channels 运营方?
 
-运营商是一个受信任的、经过链上授权的实体，负责桥接 Solana 主网与私有通道网络。运营商由实例管理员通过 `AddOperator` 进行配置，该操作会创建一个链上 `Operator` PDA；没有此配置，任何参与方都无法调用 `ReleaseFunds`。实际上，运营商是一个组织或团队，负责运行以下服务：监听存款、在通道侧铸造代币、检测提款，并将资金结算回主网。运行一个实例可为您的用户提供不在 Solana 主网上显示的私密大额转账、超越原生 Solana TPS 的即时零费用吞吐量，以及通过 RBAC 实现的受控访问。
+运营方（operator）是受信任、经链上授权的实体，在 Solana
+主网与私有通道网络之间架起桥梁。运营方由实例管理员通过 `AddOperator` 配置，该指令会创建链上 `Operator` PDA；
+没有它，任何一方都无法调用 `ReleaseFunds`。实际中，运营方是运行相关服务的
+组织或团队，这些服务负责监听存款、铸造通道侧代币、检测提款，并将资金结算回主网。
+运行实例可以为您的用户提供不会出现在 Solana 主网上的私密大额转账、超越 Solana 原生 TPS 的即时零手续费吞吐量，
+以及基于 RBAC 的访问控制。
 
-<Callout type="info">
-  如果您是开发者，需要对接已有的 Private Channels 实例而非自行部署，请从
-  [快速入门](/docs/tools/private-channels/quickstart/installation)开始。
-</Callout>
+<Info>
+  如果您是要对接现有 Private Channels
+  实例的开发者，而不是自行部署实例，请改为从
+  [快速入门](/developers/docs/tools/private-channels/quickstart/installation)开始。
+</Info>
 
 ## 开始之前
 
+<Info>
+  本指南针对 solana-private-channels 的提交 `c9e2240`，即部署在 devnet 上、地址为
+  `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU` 的 escrow 程序的源码。上游
+  `main` 分支已有变动：将 `ESCROW_INSTANCE_ID` 重命名为 `COMMON_ESCROW_INSTANCE_ID`，需要
+  permanent-delegate 密钥和更多密钥信息，为 `allow_mint` 增加了参数，并用链上提款位图取代了稀疏默克尔树（Sparse Merkle Tree）。devnet
+  上的程序仍运行 `c9e2240` 的代码，因此请基于 `c9e2240`
+  检出版本来操作本指南。
+</Info>
+
 ### 前提条件
 
-在主机上固定以下版本以匹配 Docker 镜像：
+请在主机上固定以下版本，以与 Docker 镜像保持一致：
 
-- Docker Engine 26+（macOS Apple Silicon：在「设置」->「虚拟机选项」中启用「Docker VMM」）
-- Node.js **24.7.0** 和 pnpm **10.15.1**
+- Docker Engine 26+（macOS Apple Silicon：在“设置 ->
+  虚拟机选项”中启用 "Docker VMM"）
+- Node.js **24** 和 pnpm **10.15.1**，即仓库中
+  Dockerfile 和 `versions.env` 所使用的版本
 - Solana CLI **3.1.13**（Agave）
 - Rust **1.91.0**
-- 用于 Devnet 的 Yellowstone gRPC 端点（可从 Helius、Triton、QuickNode 获取）
+- 一个用于 Devnet 的 Yellowstone gRPC 端点（可从 Helius、Triton、
+  QuickNode 获取）
 
 有关网络要求和默认端口分配，请参阅仓库中的
-[`docs/TECHNICAL_REQUIREMENTS.md`](https://github.com/solana-foundation/solana-private-channels/blob/main/docs/TECHNICAL_REQUIREMENTS.md)。
+[`docs/TECHNICAL_REQUIREMENTS.md`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/TECHNICAL_REQUIREMENTS.md)。
 
-安装固定版本的 Solana 工具链并预热 SBF 缓存：
+检出本指南所针对的提交版本的仓库，然后安装固定版本的
+Solana 工具链并预热 SBF 缓存：
 
 ```bash
+git clone https://github.com/solana-foundation/solana-private-channels.git
+cd solana-private-channels
+git checkout c9e2240
 make install-toolchain
 ```
 
 ### 服务
 
-运行一个 Private Channels 实例意味着承担五项持续性职责，每项职责由 Docker Compose 栈中的专用容器负责处理：
+运行 Private Channels 实例意味着承担五项持续性职责，
+每项职责都由 Docker Compose 堆栈中的专用容器负责：
 
-1. **索引主网存款** - `indexer-solana` 通过 Yellowstone gRPC 监听 Solana 主网上的 `Deposit` 事件；`operator-solana` 拾取已确认的存款，并在通道网络上铸造等值代币余额
-2. **索引通道提款** - `indexer-private-channel` 每秒轮询通道，检测 `WithdrawFunds` 销毁事件，并将待处理的提款记录写入数据库
-3. **在主网释放资金** - `operator-private-channel` 拾取待处理记录，并携带有效的 SMT 排除证明调用 Escrow Program 上的 `ReleaseFunds`
-4. **管理 SMT 根** - `operator-private-channel` 在树 epoch 轮换时自动调用 `ResetSmtRoot`；链上的 `verify_smt_exclusion_proof` 检查是防止未授权提款的最后一道防线
-5. **运行网关和认证服务** - 网关是所有客户端流量的唯一公共端点；认证服务（可选）在设置 `JWT_SECRET` 时强制执行 JWT/RBAC
+1. **索引主网存款** - `indexer-solana` 通过 Yellowstone gRPC 监听 Solana 主网上的
+   `Deposit` 事件；`operator-solana` 获取已确认的
+   存款，并在通道网络上铸造等额的代币余额
+2. **索引通道提款** - `indexer-private-channel` 每秒轮询
+   通道中的 `WithdrawFunds` 销毁事件，并将待处理的
+   提款记录写入数据库
+3. **在主网释放资金** - `operator-private-channel` 获取待处理
+   记录，并在 Escrow 程序上调用 `ReleaseFunds`，同时提供针对该提款 nonce 的
+   [稀疏默克尔树](/developers/docs/tools/private-channels/concepts/smt)
+   排除证明
+4. **轮换稀疏默克尔树** - 当一棵树的 65,536 个 nonce 用尽时，
+   `operator-private-channel` 会调用 `ResetSmtRoot` 启动新树；
+   链上的证明校验确保每个 nonce 最多被释放一次，是防范重放提款的最后
+   一道防线
+5. **运行网关和认证服务** - 网关是所有客户端流量的唯一公共
+   端点；认证服务（可选）在设置了 `JWT_SECRET` 时强制执行
+   JWT/RBAC
 
 有关完整的服务清单和端口分配，请参阅
-[配置参考](/docs/tools/private-channels/operators/configuration)。
+[配置参考](/developers/docs/tools/private-channels/operators/configuration)。
 
-> **安全说明：** 写节点和读节点端口仅绑定到回环地址
-> （`127.0.0.1`），但其他几项服务（网关、认证、运营商指标、Grafana、Prometheus、cAdvisor）默认发布到所有网络接口。有关完整的端口表，请参阅
-> [配置参考](/docs/tools/private-channels/operators/configuration#service-port-reference)，
-> 并在任何面向公众的部署之前配置防火墙规则。RBAC 仅覆盖网关自身的 JSON-RPC 方法，不涵盖这些其他服务。
+> **安全提示：** 写入节点和读取节点的端口仅绑定到回环地址
+> (`127.0.0.1`)，但其他若干服务（网关、认证、运营方
+> 指标、Grafana、Prometheus、cAdvisor）默认会发布到所有网络
+> 接口。请参阅
+> [配置参考](/developers/docs/tools/private-channels/operators/configuration#service-port-reference)
+> 获取完整的端口表，并在任何面向公网的部署之前为这些端口配置防火墙。RBAC 仅覆盖网关自身的 JSON-RPC 方法，不涵盖这些
+> 其他服务。
 
 ### 访问控制：开放模式与 RBAC
 
-默认情况下，网关接受所有连接，无需任何令牌。要启用基于 JWT 的 RBAC，请设置 `JWT_SECRET` 并使用 `--profile auth` 启动服务栈。完整的配置参考（包括如何配置 `operator` 角色和注册用户钱包）请参阅 **[认证与角色](/docs/tools/private-channels/concepts/auth)**。
+默认情况下，网关接受所有连接，无需令牌。要启用
+基于 JWT 的 RBAC，请设置 `JWT_SECRET` 并使用 `--profile auth` 启动堆栈。完整的配置参考请参阅
+**[认证与角色](/developers/docs/tools/private-channels/concepts/auth)**，其中包括如何配置 `operator` 角色以及
+注册用户钱包。
 
-如果要启用认证，请在启动服务栈之前将以下内容添加到您的环境变量中：
+如果启用认证，请在启动堆栈之前将以下内容添加到您的环境中：
 
 ```bash
 JWT_SECRET=<openssl rand -hex 32>   # must match on gateway and auth service
 AUTH_PORT=8903
 ```
 
-## 环境配置
+## 环境设置
 
-`.env.devnet` 已在仓库中被追踪，并填入了 Devnet 专用的默认值；请直接编辑该文件，而不要从 `.env.example` 重新生成，否则会覆盖这些默认值。
+`.env.devnet` 已在仓库中被跟踪，并已填入 devnet 专用的默认值；
+请直接编辑该文件，而不要从 `.env.example` 重新生成，
+否则会覆盖这些默认值。
 
-在执行以下部署步骤时，逐步填入剩余的值；其中部分值仅在部署过程中才能获取。密钥存放在已被 gitignore 的 `.env` 文件中；非密钥变量存放在 `.env.devnet` 中。
+在完成下面的部署步骤时填写其余的值；其中有些
+只有在部署过程中才能获得。密钥信息放入被 git 忽略的 `.env` 文件；
+非机密变量放入 `.env.devnet`。
 
-**密钥 - 请立即设置：**
+**密钥信息 - 请立即设置：**
 
 ```bash
 POSTGRES_PASSWORD=<openssl rand -hex 32>
 POSTGRES_REPLICATION_PASSWORD=<openssl rand -hex 32>
+GF_ADMIN_PASSWORD=<openssl rand -hex 16>
 ```
 
-**部署过程中获取的变量：**
+如果没有这两个 PostgreSQL 密码，`make docker-devnet-up` 将拒绝启动。
+`GF_ADMIN_PASSWORD` 不会被检查，但 `.env.devnet` 将其设置为 `admin`，因此
+请在此处覆盖它。
+
+**部署过程中获得的变量：**
 
 ```bash
 ESCROW_INSTANCE_ID=<instance address - from Step 3>
@@ -85,88 +137,119 @@ DEVNET_YELLOWSTONE_ENDPOINT=<your Yellowstone gRPC endpoint>
 INDEXER_YELLOWSTONE_TOKEN=<your Yellowstone auth token>
 ```
 
-<Callout type="warning">
-  `ADMIN_PRIVATE_KEY` 是链下服务自身所需的费用支付签名者，与第 3 步中的链上实例管理员无关。本指南将第 4 步生成的**运营商** keypair 填入 `ADMIN_PRIVATE_KEY`，并将可选的 `OPERATOR_PRIVATE_KEY` 留空，因此运营商签名者将回退使用相同的密钥。请勿将第 3 步中协议级别的实例管理员 keypair 填入上述任何一个变量。
-</Callout>
+<Warning>
+  `ADMIN_PRIVATE_KEY` 是链下服务自己所需的手续费支付签名者，
+  与第 3 步中的链上实例管理员无关。本指南会将下面第 4 步中生成的
+  **运营方** keypair 放入 `ADMIN_PRIVATE_KEY`，
+  并保持可选的 `OPERATOR_PRIVATE_KEY` 不设置，这样运营方签名者会
+  回退使用同一个密钥。切勿将第 3 步中的协议级实例管理员 keypair
+  放入这两个变量中的任何一个。
+</Warning>
 
-有关完整的环境变量参考，请参阅
-**[配置](/docs/tools/private-channels/operators/configuration)**。
+完整的环境变量参考请参阅
+**[配置](/developers/docs/tools/private-channels/operators/configuration)**。
 
 ## 部署
 
-<Steps>
+<Steps titleSize="h3">
 
-<Step>
-
-### 构建镜像
+<Step title="构建镜像">
 
 ```bash
 make docker-devnet-build
 ```
 
-此命令将所有 Rust 服务编译到一个共享的 Docker 镜像中。首次构建需要 30 分钟到一小时。
+这会将所有 Rust 服务编译到一个共享的 Docker 镜像中。首次构建
+需要 30 分钟到一小时。
 
 </Step>
 
-<Step>
+<Step title="设置实例管理工具">
 
-### 配置 Admin UI
-
-Admin UI 是一个基于浏览器的工具，用于创建和配置 Escrow 实例：它是一个开发和管理工具，而非面向用户的产品，也不是必须的运行时组件。其所有操作（`CreateInstance`、`AllowMint`、`AddOperator`）也可通过仓库中的 CLI 脚本执行。
+您可以使用位于
+[`scripts/devnet`](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/scripts/devnet) 的 CLI 二进制文件，在仓库根目录下运行，来创建并配置 escrow 实例（`CreateInstance`、`AllowMint`、
+`AddOperator`）。它们从 keypair 文件中读取签名者，因此
+请先创建这些文件：
 
 ```bash
-cd admin-ui
-pnpm install
-echo "PRIVATE_CHANNEL_RPC_URL=http://localhost:8899" > .env
-pnpm dev   # opens at http://localhost:5173
+mkdir -p keypairs
+# Escrow admin (Instance.admin): signs create_instance, allow_mint, add_operator
+solana-keygen new -o ./keypairs/escrow-admin.json -s --no-bip39-passphrase
+# User: holds the whitelisted token, signs deposit and withdraw
+solana-keygen new -o ./keypairs/user.json -s --no-bip39-passphrase
+```
+
+这些二进制文件针对由 Codama 生成的 escrow 和 withdraw 客户端进行编译，
+而这些客户端并未提交到仓库中。请在首次执行 `cargo run` 之前，安装程序依赖并生成
+客户端：
+
+```bash
+make install
+make generate-clients
+```
+
+这些脚本根据您检出的程序源码构建指令，
+因此它们调用的 escrow 程序必须与之匹配。在 `c9e2240` 时，该程序与
+devnet 部署的源码仅有 `declare_id!` 一行不同（改为指向
+`9tgHa1`），因此已部署的程序与此提交保持一致。要
+确认它自 2026 年 6 月 23 日以来未被重新部署：
+
+```bash
+solana program show 9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU --url devnet   # note "Last Deployed In Slot"
+solana block-time <LAST_DEPLOYED_SLOT> --url devnet
+```
+
+如果程序是从更新的提交重新部署的，或者您修改了程序
+源码，脚本与程序就会不一致，`create_instance` 可能会失败
+（例如出现 `NotEnoughAccountKeys`）。请按照
+[devnet 快速入门的第 0 步](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/DEVNET_QUICKSTART.md#step-0-check-the-on-chain-programs-are-current-upgrade-if-stale)中的说明，从您的
+检出版本重新部署程序。
+
+</Step>
+
+<Step title="创建 escrow 实例">
+
+确保 escrow 管理员 keypair 持有用于支付手续费的 Devnet SOL（如有需要，请使用
+[Solana Faucet](https://faucet.solana.com/)），然后在 `scripts/devnet` 中运行 CLI 脚本，
+该脚本会创建实例并打印其地址
+（`escrow_instance_id`）。将该地址设置为 `.env.devnet` 中的
+`ESCROW_INSTANCE_ID`。
+
+```bash
+cargo run --bin create_instance -- \
+  https://api.devnet.solana.com \
+  ./keypairs/escrow-admin.json
 ```
 
 </Step>
 
-<Step>
-
-### 创建 Escrow 实例
-
-1. 将您的浏览器钱包切换到 **Devnet**，并确保您有用于支付费用的 Devnet SOL
-2. 在 Admin UI 中，点击 **Create New Instance** 并批准交易
-3. 复制 **Instance Address** 并将其设置为 `.env.devnet` 中的 `ESCROW_INSTANCE_ID`
-
-或者，使用 CLI 脚本：
-
-```bash
-cargo run --bin create_instance -- https://api.devnet.solana.com ./keypairs/admin.json
-```
-
-</Step>
-
-<Step>
-
-### 生成运营商 keypair
+<Step title="生成运营方 keypair">
 
 ```bash
 solana-keygen new -o operator-keypair.json -s --no-bip39-passphrase
 solana-keygen pubkey operator-keypair.json
 ```
 
-将 keypair 内容设置为环境变量中的 `ADMIN_PRIVATE_KEY`。公钥不是环境变量；您将在下方「配置实例」步骤中直接以运营商 pubkey 的形式传入。
+将该 keypair 的内容设置为您环境中的 `ADMIN_PRIVATE_KEY`。公钥
+不是环境变量；您将在下面的“配置实例”步骤中，将其直接作为运营方
+pubkey 传入。
 
 </Step>
 
-<Step>
+<Step title="完成环境变量设置">
 
-### 完善环境变量
-
-在 `.env.devnet` 中更新 `ESCROW_INSTANCE_ID`、`DEVNET_RPC_URL`、`DEVNET_YELLOWSTONE_ENDPOINT` 和 `INDEXER_YELLOWSTONE_TOKEN`。将密钥（`POSTGRES_PASSWORD`、`POSTGRES_REPLICATION_PASSWORD`、`ADMIN_PRIVATE_KEY`）存放在已被 gitignore 的 `.env` 文件中。
+在 `.env.devnet` 中更新 `ESCROW_INSTANCE_ID`、`DEVNET_RPC_URL`、
+`DEVNET_YELLOWSTONE_ENDPOINT` 和 `INDEXER_YELLOWSTONE_TOKEN`。将密钥信息
+（`POSTGRES_PASSWORD`、`POSTGRES_REPLICATION_PASSWORD`、`GF_ADMIN_PASSWORD`、
+`ADMIN_PRIVATE_KEY`）放入被 git 忽略的 `.env` 文件中。
 
 如果您决定启用 RBAC
-（[访问控制：开放模式与 RBAC](#access-control-open-vs-rbac)），请同时在此添加
+（[访问控制：开放模式与 RBAC](#access-control-open-vs-rbac)），请现在也添加
 `JWT_SECRET` 和 `AUTH_PORT`。
 
 </Step>
 
-<Step>
-
-### 启动所有服务
+<Step title="启动所有服务">
 
 不启用认证：
 
@@ -180,47 +263,78 @@ make docker-devnet-up
 docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
 ```
 
-一旦传入任意 `--env-file` 标志，Compose 将禁用其自动加载 `.env` 的功能，因此末尾的 `--env-file .env` 是必需的。若缺少它，`POSTGRES_PASSWORD`、`ADMIN_PRIVATE_KEY` 和 `JWT_SECRET`（即您存放在 `.env` 中的值）将解析为空，导致服务栈无法正常启动。
+一旦传入任何 `--env-file` 标志，Compose 就会禁用其自动加载 `.env` 的功能，
+因此末尾的 `--env-file .env` 是必需的。如果没有它，
+`POSTGRES_PASSWORD`、`ADMIN_PRIVATE_KEY` 和 `JWT_SECRET`（您已放入上面的
+`.env` 中）将解析为空，堆栈将无法正确启动。
 
-> 请在配置实例之前先启动服务。Indexer 实时流式处理事件，因此先启动服务栈可确保 `AllowMint` 和您的首笔存款按顺序被索引，无需回填。
+> 请在配置实例之前启动服务。索引器实时流式获取事件，
+> 因此先启动堆栈可确保 `AllowMint` 和您的第一笔
+> 存款能按顺序被索引，而无需回填。
 
 </Step>
 
-<Step>
+<Step title="配置实例">
 
-### 配置实例
+堆栈运行后，使用
+`scripts/devnet` 中的 cargo 二进制文件将代币 mint 加入白名单并添加您的运营方。
 
-服务栈运行后，通过 Admin UI 将代币 Mint 加入白名单并添加您的运营商：
+1. **Allow Mint**：将您想要支持的代币 mint 加入白名单（例如
+   Devnet USDC，`4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`）：
 
-1. **Allow Mint**：Admin Functions -> Mint Management -> 输入 Mint 地址 -> Allow Mint
-2. **Add Operator**：Admin Functions -> Operator Management -> 输入运营商 pubkey -> Add Operator
+   ```bash
+   cargo run --bin allow_mint -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <MINT_ADDRESS>
+   ```
 
-或通过 CLI：
+2. **Add Operator**：注册“生成运营方
+   keypair”步骤中得到的运营方公钥：
 
-```bash
-cargo run --bin add_operator -- \
-  https://api.devnet.solana.com \
-  ./keypairs/admin.json \
-  <INSTANCE_ID> \
-  <OPERATOR_PUBKEY>
-```
+   ```bash
+   cargo run --bin add_operator -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <OPERATOR_PUBKEY>
+   ```
 
 </Step>
 
 </Steps>
 
-<Callout type="warning">
+<Warning>
 
-本指南面向 Solana Devnet。若使用主网，请注意：
+本指南针对 Solana devnet。若要用于主网：
 
-- 程序 ID 通过 `declare_id!()` 编译嵌入：请确认您使用的是仓库中正确的主网 ID
-- Yellowstone gRPC 端点需要主网套餐；Devnet 端点不会流式传输主网事件
-- 运营商钱包每次调用 `ReleaseFunds` 都需支付 SOL 费用，请根据预期的提款量规划 SOL 余额
-- 在任何面向公众的部署之前，请更改所有默认凭据（Grafana、PostgreSQL）
+- 程序 ID 通过 `declare_id!()` 编译进程序：请确认您使用的是仓库中
+  正确的主网 ID
+- Yellowstone gRPC 端点需要主网套餐；devnet 端点无法
+  流式传输主网事件
+- 运营方钱包为每次 `ReleaseFunds` 调用支付 SOL 手续费，因此请根据预期的提款量
+  准备足够的 SOL 余额
+- 在任何面向公网的部署之前，请更改所有默认凭据（Grafana、PostgreSQL）
 
-</Callout>
+</Warning>
 
-## 运营
+## 运维
+
+### 实例管理
+
+escrow 管理员 keypair 在设置完成后负责管理实例。在 `c9e2240` 时，
+`scripts/devnet` 只有上述设置命令，外加用于测试的 `deposit` 和
+`withdraw` 命令。封禁 mint、撤销运营方以及转让
+管理员角色都没有对应的 CLI 脚本；请使用生成的
+[escrow 程序客户端](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/private-channel-escrow-program/clients)发送
+[BlockMint](/developers/docs/tools/private-channels/instructions/block-mint)、
+[RemoveOperator](/developers/docs/tools/private-channels/instructions/remove-operator)
+和 [SetNewAdmin](/developers/docs/tools/private-channels/instructions/set-new-admin)
+指令。
+`BlockMint` 会关闭该 mint 的 `AllowedMint` 账户。该 mint 的新存款
+会失败，读取同一账户的 `ReleaseFunds` 也会失败：
+在您再次为其运行 `allow_mint` 之前，该 mint 的提款无法结算。
 
 ### 常用命令
 
@@ -240,69 +354,80 @@ make docker-devnet-clean
 
 ### 可观测性
 
-该服务栈包含 Prometheus、Grafana 和 cAdvisor，用于指标监控和容器监控。Grafana 可通过端口 `37429` 访问。
+该堆栈包含用于指标和容器监控的 Prometheus、Grafana 和 cAdvisor。
+Grafana 位于端口 `37429`，并发布在所有网络接口上。
 
-<Callout type="warning">
-  Grafana 的默认密码为 `admin`。在将端口 37429 暴露给 localhost 以外的任何网络之前，请务必更改此密码。
-</Callout>
+<Warning>
+  `.env.devnet` 将 Grafana 管理员密码（`GF_ADMIN_PASSWORD`）设置为
+  `admin`。请在启动堆栈之前在 `.env` 中覆盖它，并通过防火墙阻止 localhost 之外的网络访问
+  端口 37429。
+</Warning>
 
-## 故障排除
+## 故障排查
 
 ### 存款后通道余额未更新
 
-1. 在主网浏览器上确认主网存款交易已成功上链
+1. 在主网浏览器上确认主网存款交易已上链
 2. 确认 `indexer-solana` 正在运行：
    `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana`
 3. 确认 `operator-solana` 正在运行：
    `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-solana`
-4. 检查您的 Yellowstone gRPC 端点是否可访问，以及令牌是否有效
+4. 检查您的 Yellowstone gRPC 端点是否可访问且令牌有效
    （`DEVNET_YELLOWSTONE_ENDPOINT`、`INDEXER_YELLOWSTONE_TOKEN`）
-5. 在链上确认后，等待最多 30 秒，因为 indexer 在记账前会应用最终性安全延迟
+5. 链上确认后请最多等待 30 秒，因为索引器在入账前
+   会应用最终性安全延迟
 
-### 提款未结算至主网
+### 提款未结算到主网
 
 1. 确认 `indexer-private-channel` 正在运行：
    `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-private-channel`
 2. 确认 `operator-private-channel` 正在运行：
    `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-private-channel`
-3. 确认 `ADMIN_PRIVATE_KEY` 中的运营商 keypair 与通过 `AddOperator` 在链上注册的密钥一致
-4. 如果日志显示「SMT root mismatch」，服务将主动关闭而非提交无效证明。请停止服务栈，从一致的状态恢复后重新启动
+3. 确认 `ADMIN_PRIVATE_KEY` 中的运营方 keypair 与链上通过 `AddOperator`
+   注册的密钥一致
+4. 如果 `operator-private-channel` 在启动时退出，且日志中出现 `SMT root mismatch`，
+   则说明根据数据库重建的 SMT 根与链上的
+   `withdrawal_transactions_root` 不一致。请在重启之前，按照仓库中的
+   [提款流程中止应急手册](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/runbooks/withdrawal_pipeline_halt_runbook.md)
+   进行处理
 
 ### JWT 认证失败（所有请求均返回 401）
 
-1. 确认网关容器和认证服务容器上的 `JWT_SECRET` 完全一致
-2. 确认服务栈是以 `--profile auth` 启动的
+1. 确认网关和认证服务容器上的 `JWT_SECRET` 完全一致
+2. 确认堆栈是使用 `--profile auth` 启动的
 3. 令牌在 24 小时后过期；请重新认证以获取新令牌
 
 ### 首次构建耗时过长
 
-这是正常现象。首次执行 `make docker-devnet-build` 需要编译所有 Rust 服务，在普通硬件上可能需要 30 至 60 分钟。后续构建将使用 Docker 层缓存，速度会显著加快。
+这是正常现象。首次运行 `make docker-devnet-build` 会编译所有 Rust 服务，
+在一般硬件上可能需要 30-60 分钟。后续构建会使用 Docker 层
+缓存，速度会显著加快。
 
 ## 后续步骤
 
-<Cards>
+<Columns cols={2}>
   <Card
     title="快速入门"
-    href="/docs/tools/private-channels/quickstart/installation"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
   >
-    测试您的部署：在 Devnet 上进行存款、转账和提款。
+    测试您的部署：在 devnet 上进行存款、转账和提款。
   </Card>
   <Card
     title="配置"
-    href="/docs/tools/private-channels/operators/configuration"
+    href="/developers/docs/tools/private-channels/operators/configuration"
   >
     所有服务的完整环境变量参考。
   </Card>
   <Card
     title="认证与角色"
-    href="/docs/tools/private-channels/concepts/auth"
+    href="/developers/docs/tools/private-channels/concepts/auth"
   >
-    配置 JWT 身份验证并为操作员角色用户进行配置。
+    配置 JWT 认证并为用户分配运营方角色。
   </Card>
   <Card
-    title="说明"
-    href="/docs/tools/private-channels/instructions/create-instance"
+    title="指令"
+    href="/developers/docs/tools/private-channels/instructions/create-instance"
   >
     所有链上指令的完整参考。
   </Card>
-</Cards>
+</Columns>

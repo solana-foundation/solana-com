@@ -18,6 +18,7 @@ function upgrade(overrides: Partial<UpgradeListItem>): UpgradeListItem {
     metrics: [],
     release: null,
     order: null,
+    phases: [],
     ...overrides,
   };
 }
@@ -26,15 +27,17 @@ function release(overrides: Partial<ReleaseInput>): ReleaseInput {
   return {
     slug: "example-release",
     name: "Example Release",
+    kind: "protocol",
     status: "planned",
     expectedDate: null,
     overview: null,
+    clients: [],
     ...overrides,
   };
 }
 
 describe("groupUpgradesByRelease", () => {
-  it("orders planned releases latest-first, then shipped most-recent-first, then unscheduled last", () => {
+  it("orders releases soonest first, whatever their status, then unscheduled last", () => {
     const releases: ReleaseInput[] = [
       release({
         slug: "shipped-old",
@@ -72,12 +75,63 @@ describe("groupUpgradesByRelease", () => {
     const groups = groupUpgradesByRelease(upgrades, releases);
 
     expect(groups.map((group) => group.key)).toEqual([
-      "planned-far",
-      "planned-near",
-      "shipped-new",
       "shipped-old",
+      "shipped-new",
+      "planned-near",
+      "planned-far",
       "unscheduled",
     ]);
+  });
+
+  it("lists an upgrade once per phase, each with the phase's release, stage, and subtitle", () => {
+    const releases: ReleaseInput[] = [
+      release({ slug: "old", status: "shipped", expectedDate: "2026-06-01" }),
+      release({ slug: "next", status: "planned", expectedDate: "2026-12-01" }),
+    ];
+    const phased = upgrade({
+      slug: "phased",
+      subtitle: "The whole rollout",
+      metrics: [{ value: "90%", label: "Whole rollout" }],
+      release: "old",
+      stage: "partially_active",
+      phases: [
+        { release: "old", stage: "live", subtitle: "Steps 1-2" },
+        { release: "next", stage: "in_development", subtitle: "" },
+      ],
+    });
+
+    const groups = groupUpgradesByRelease([phased], releases);
+
+    expect(groups.find((g) => g.key === "old")?.upgrades).toMatchObject([
+      { slug: "phased", stage: "live", subtitle: "Steps 1-2", metrics: [] },
+    ]);
+    expect(groups.find((g) => g.key === "next")?.upgrades).toMatchObject([
+      {
+        slug: "phased",
+        stage: "in_development",
+        subtitle: "The whole rollout",
+      },
+    ]);
+  });
+
+  it("lets a release whose phase is live collapse even while a later phase is in flight", () => {
+    const releases: ReleaseInput[] = [
+      release({ slug: "old", status: "shipped", expectedDate: "2026-06-01" }),
+      release({ slug: "next", status: "planned", expectedDate: "2026-12-01" }),
+    ];
+    const phased = upgrade({
+      slug: "phased",
+      release: "old",
+      stage: "partially_active",
+      phases: [
+        { release: "old", stage: "live", subtitle: "" },
+        { release: "next", stage: "in_development", subtitle: "" },
+      ],
+    });
+
+    const groups = groupUpgradesByRelease([phased], releases);
+
+    expect(isReleaseFullyLive(groups.find((g) => g.key === "old")!)).toBe(true);
   });
 
   it("sorts within a group by order ascending, falling back to publishedAt descending", () => {
@@ -269,9 +323,11 @@ describe("isReleaseFullyLive", () => {
     return {
       key: "r",
       name: "Release",
+      kind: "protocol",
       status: "shipped",
       expectedDate: null,
       overview: null,
+      clients: [],
       upgrades: [],
       ...overrides,
     };
@@ -326,5 +382,73 @@ describe("isReleaseFullyLive", () => {
 
   it("is false for an empty group", () => {
     expect(isReleaseFullyLive(group({}))).toBe(false);
+  });
+});
+
+describe("protocol version clients", () => {
+  it("carries a release's supported clients and kind onto its group", () => {
+    const clients = [
+      { name: "Agave", version: "v4.4", url: null },
+      { name: "Firedancer", version: "", url: null },
+    ];
+    const groups = groupUpgradesByRelease(
+      [upgrade({ slug: "a", release: "solana-1-0" })],
+      [release({ slug: "solana-1-0", name: "Solana 1.0", clients })],
+    );
+
+    expect(groups[0]).toMatchObject({
+      key: "solana-1-0",
+      kind: "protocol",
+      clients,
+    });
+  });
+
+  it("gives the unscheduled group no kind and no clients", () => {
+    const groups = groupUpgradesByRelease([upgrade({ slug: "a" })], []);
+
+    expect(groups[0]).toMatchObject({
+      key: "unscheduled",
+      kind: null,
+      clients: [],
+    });
+  });
+});
+
+describe("protocol associations without overview articles", () => {
+  it("preserves client-only metadata and moves upgrades when content associations change", () => {
+    const releases = [
+      release({
+        slug: "first",
+        clients: [{ name: "Client A", version: "1", url: null }],
+      }),
+      release({
+        slug: "next",
+        clients: [{ name: "Client A", version: "", url: null }],
+      }),
+    ];
+    const before = groupUpgradesByRelease(
+      [upgrade({ release: "first" })],
+      releases,
+    );
+    expect(
+      before.find((group) => group.key === "first")?.upgrades,
+    ).toHaveLength(1);
+    expect(before.find((group) => group.key === "next")).toMatchObject({
+      overview: null,
+      upgrades: [],
+      clients: [{ name: "Client A", version: "", url: null }],
+    });
+
+    const after = groupUpgradesByRelease(
+      [upgrade({ release: "next" })],
+      releases,
+    );
+    expect(after.find((group) => group.key === "first")?.upgrades).toEqual([]);
+    expect(after.find((group) => group.key === "next")?.upgrades).toHaveLength(
+      1,
+    );
+    expect(
+      after.find((group) => group.key === "next")?.clients[0]?.version,
+    ).toBe("");
   });
 });

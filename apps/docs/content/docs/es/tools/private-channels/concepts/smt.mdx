@@ -1,30 +1,33 @@
 ---
-title: Sparse Merkle Tree
+title: Árbol de Merkle disperso
 description:
-  Cómo Private Channels utiliza un Sparse Merkle Tree para prevenir el doble gasto en los retiros
+  Cómo Private Channels utiliza un árbol de Merkle disperso para evitar el doble gasto en los retiros
 ---
 
-<Callout type="info">
+<Info>
   Los usuarios y desarrolladores no interactúan directamente con el SMT; las pruebas de exclusión
-  se calculan y envían automáticamente a través del servicio `operator-private-channel`.
-  Esta página es material de referencia para operadores y cualquier persona que desarrolle
+  las calcula y envía automáticamente el servicio `operator-private-channel`.
+  Esta página es material de referencia para operadores y para cualquier persona que desarrolle
   herramientas para operadores.
-</Callout>
+</Info>
 
-<Callout type="info">
-  El programa de custodia está migrando de este diseño de Sparse Merkle Tree a un
-  mapa de bits de nonce en cadena (rastreado en upstream). Esta página es precisa respecto al
-  programa de custodia actual y será revisada una vez que ese cambio entre en vigor.
-</Callout>
+<Info>
+  Esta página documenta el diseño del árbol de Merkle disperso en el commit `c9e2240` de solana-private-channels,
+  el código fuente del programa desplegado en devnet (consulta
+  [Instalación](/developers/docs/tools/private-channels/quickstart/installation)).
+  Desde el commit `46a8e24` (2026-09-09), la rama `main` del repositorio original usa en su lugar un mapa de bits
+  de retiros on-chain, y los clientes generados desde `main` no incluyen
+  los parámetros del SMT ni `ResetSmtRoot`.
+</Info>
 
 ## Propósito
 
-Private Channels utiliza un Sparse Merkle Tree (SMT) para garantizar que cada
+Private Channels utiliza un árbol de Merkle disperso (SMT) para garantizar que cada
 nonce de retiro solo pueda liquidarse una vez. Cuando un operador llama a
-`ReleaseFunds`, debe proporcionar dos pruebas: una prueba de exclusión que confirme que el nonce
-NO existe aún en la raíz actual, y una prueba de inclusión que confirme que el
-nonce SÍ existe en la nueva raíz proporcionada por el llamante. Solo tras superar ambas verificaciones
-el programa almacena la nueva raíz, haciendo que cualquier intento futuro de reutilizar el
+`ReleaseFunds`, debe proporcionar dos pruebas: una prueba de exclusión de que el nonce
+NO existe aún en la raíz actual, y una prueba de inclusión de que el nonce
+SÍ existe en la nueva raíz proporcionada por quien realiza la llamada. Solo después de que ambas verificaciones
+se superen, el programa almacena la nueva raíz, de modo que cualquier intento futuro de reutilizar el
 nonce sea demostrablemente inválido.
 
 ## Parámetros del árbol
@@ -49,23 +52,23 @@ nonce sea demostrablemente inválido.
    (nonces recorded as leaf positions using their value modulo 65536)
 ```
 
-## Estructura de hojas
+## Estructura de las hojas
 
-Cada retiro ocupa exactamente una hoja. La posición de la hoja se determina por:
+Cada retiro ocupa exactamente una hoja. La posición de la hoja se determina de la siguiente manera:
 
 ```
 leaf_position = transaction_nonce % 65536
 ```
 
 Una hoja se considera no vacía cuando su valor es igual a `NON_EMPTY_LEAF_HASH`
-(es decir, `SHA256([1u8; 32])`). Una hoja vacía contiene todos ceros.
+(es decir, `SHA256([1u8; 32])`). Una hoja vacía está formada solo por ceros.
 
-## Nonce y posición de hoja
+## Nonce y posición de la hoja
 
 El `transaction_nonce` en `ReleaseFunds` es un `u64`. Su posición en el árbol
-es `nonce % 65536`. Su epoch esperado es `nonce / 65536`. El programa en cadena
-valida que este epoch calculado sea igual a `Instance.current_tree_index`; una
-discrepancia lanza `InvalidTransactionNonceForCurrentTreeIndex`.
+es `nonce % 65536`. Su época esperada es `nonce / 65536`. El programa on-chain
+valida que esta época calculada sea igual a `Instance.current_tree_index`; una
+discrepancia genera `InvalidTransactionNonceForCurrentTreeIndex`.
 
 ## Rotación del árbol
 
@@ -80,34 +83,35 @@ Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
 ```
 
 El SMT tiene una capacidad fija de 65,536 hojas. El servicio del operador detecta cuándo
-se necesita una rotación verificando si `nonce % 65536 == 0` (para `nonce > 0`);
-ese límite señala el inicio de un nuevo epoch. En ese momento,
+es necesaria una rotación comprobando si `nonce % 65536 == 0` (para `nonce > 0`);
+este límite señala el inicio de una nueva época. En ese momento,
 `operator-private-channel` llama a `ResetSmtRoot` antes de enviar el siguiente
 `ReleaseFunds`:
 
 - `Instance.current_tree_index` se incrementa
 - La raíz de retiros se restablece al árbol vacío
-- Los nonces del epoch del árbol anterior quedan invalidados
+- Los nonces de la época anterior del árbol quedan invalidados
 
 El servicio del operador también verifica que su raíz SMT local coincida con
-`Instance.withdrawal_transactions_root` en cadena antes de cada llamada a `ReleaseFunds`;
-una discrepancia activa un cierre de seguridad en lugar de enviar una prueba potencialmente inválida.
+`Instance.withdrawal_transactions_root` on-chain antes de cada llamada a
+`ReleaseFunds`; una discrepancia provoca un apagado de seguridad en lugar del envío de una
+prueba potencialmente inválida.
 
-La rotación del árbol se rastrea mediante `Instance.current_tree_index: u64`, almacenado en cadena.
+La rotación del árbol se rastrea mediante `Instance.current_tree_index: u64`, almacenado on-chain.
 
 ## Verificación en ReleaseFunds
 
 El argumento `sibling_proofs` en `ReleaseFunds` es exactamente `[u8; 512]`: 16
-hashes de nodos hermanos × 32 bytes cada uno, correspondiendo a la altura del árbol de 16.
+hashes hermanos × 32 bytes cada uno, lo que coincide con la altura del árbol de 16.
 
-El proceso de verificación en cadena ejecuta dos comprobaciones independientes en secuencia:
+El proceso de verificación on-chain ejecuta dos comprobaciones independientes en secuencia:
 
-1. `verify_smt_exclusion_proof` prueba que la hoja del nonce está actualmente vacía respecto a
+1. `verify_smt_exclusion_proof` demuestra que la hoja del nonce está actualmente vacía respecto a
    la `Instance.withdrawal_transactions_root` actual
-2. `verify_smt_inclusion_proof` prueba que la hoja del nonce está presente en el
-   argumento `new_withdrawal_root` proporcionado por el llamante
-3. Solo si ambas comprobaciones superan, el programa almacena `new_withdrawal_root` como la
+2. `verify_smt_inclusion_proof` demuestra que la hoja del nonce está presente en el
+   argumento `new_withdrawal_root` proporcionado por quien realiza la llamada
+3. Solo si ambas comprobaciones se superan, el programa almacena `new_withdrawal_root` como la
    nueva `Instance.withdrawal_transactions_root` y libera los tokens
 
-Si cualquiera de las comprobaciones falla, se lanza `InvalidSmtProof`. La actualización de la raíz en el paso 3 es
+Si cualquiera de las comprobaciones falla, se genera `InvalidSmtProof`. La actualización de la raíz del paso 3 es
 atómica con cada llamada a `ReleaseFunds`.

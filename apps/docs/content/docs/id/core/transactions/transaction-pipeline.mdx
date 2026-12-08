@@ -1,232 +1,238 @@
 ---
-title: Pipeline transaksi
+title: Pipeline Transaksi
+sidebarTitle: "Pipeline transaksi"
 description:
-  Bagaimana transaksi Solana diproses dari pengiriman hingga commit, termasuk pipeline validasi 8 tahap lengkap, membaca detail transaksi dari jaringan, dan kesalahan validasi umum.
-url: /docs/core/transactions/transaction-pipeline
+  Bagaimana transaksi Solana diproses dari pengiriman hingga commit, termasuk pipeline validasi 8 tahap secara lengkap, cara membaca detail transaksi dari jaringan, dan kesalahan validasi yang umum.
 type: reference
 prerequisites:
-  - /docs/core/transactions
-  - /docs/core/transactions/transaction-structure
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
 related:
-  - /docs/core/transactions/durable-nonces
-  - /docs/core/fees/fee-structure
-  - /docs/core/accounts/account-runtime
-  - /docs/core/programs/program-execution
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
 ---
 
-<Callout type="info" title="Ringkasan">
-  Transaksi melewati 8 tahap: receive, sigverify, sanitize, pemeriksaan
-  budget/age, validasi fee payer, pemuatan akun, eksekusi instruksi, dan commit.
-</Callout>
+<Info>
+  **Ringkasan**
+
+  Transaksi melewati 8 tahap: penerimaan, sigverify, sanitize, pemeriksaan
+  budget/usia, validasi fee payer, pemuatan akun, eksekusi instruksi, dan
+  commit.
+</Info>
 
 ## Pipeline pemrosesan transaksi
 
-Ketika transaksi tiba di validator, transaksi melewati serangkaian tahap
-validasi dan eksekusi. Berikut ini menjelaskan pipeline lengkap dari penerimaan
-hingga commit, dengan referensi file sumber ke klien validator
+Ketika transaksi tiba di validator, transaksi tersebut melewati serangkaian
+tahap validasi dan eksekusi. Berikut ini menjelaskan pipeline lengkap dari
+penerimaan hingga commit, beserta referensi file sumber pada klien validator
 [agave](https://github.com/anza-xyz/agave/tree/v3.1.8).
 
-### 1. Receive dan deserialize
+### 1. Menerima dan deserialisasi
 
-Validator menerima byte transaksi melalui UDP/QUIC. Byte mentah harus sesuai
-dalam satu paket (_rs`PACKET_DATA_SIZE`_ = 1.232 byte). Byte tersebut
-dideserialisasi menjadi _rs`VersionedTransaction`_, yang berisi array signature
-dan _rs`VersionedMessage`_ (baik legacy atau v0).
+Validator menerima byte transaksi melalui UDP/QUIC. Byte mentah harus muat
+dalam satu paket (`PACKET_DATA_SIZE` = 1.232 byte). Byte tersebut
+dideserialisasi menjadi `VersionedTransaction`, yang berisi array tanda tangan
+dan `VersionedMessage` (legacy atau v0).
 
-[Format v1](/docs/core/transactions/versioned-transactions#v1-format) yang akan datang meningkatkan batas hingga 4.096 byte. QUIC tidak membatasi ukuran stream, sehingga transaksi v1
-yang melebihi MTU akan dibagi ke beberapa frame QUIC saat
-pengambilan data, alih-alih ditolak.
+[Format v1](/developers/docs/core/transactions/versioned-transactions#v1-format) menaikkan
+batasnya menjadi 4.096 byte. QUIC tidak membatasi ukuran stream, sehingga
+transaksi v1 yang melebihi MTU dipecah menjadi beberapa frame QUIC saat
+ingestion, bukan ditolak.
 
-### 2. Verifikasi signature (sigverify)
+### 2. Verifikasi tanda tangan (sigverify)
 
-Signature diverifikasi di
+Tanda tangan diverifikasi pada
 [tahap sigverify](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)
-sebelum transaksi memasuki tahap banking. Untuk setiap signature pada indeks
+sebelum transaksi masuk ke tahap banking. Untuk setiap tanda tangan pada indeks
 `i`, verifier memeriksa Ed25519(`signatures[i]`, `account_keys[i]`,
-`message_bytes`). Jika ada signature yang tidak valid, paket akan dibuang.
+`message_bytes`). Jika ada tanda tangan yang tidak valid, paket dibuang.
 
-Verifikasi diparalelkan: validator membagi batch paket menjadi chunk sebesar
-[`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
+Verifikasi dijalankan secara paralel: validator membagi batch paket menjadi
+potongan berukuran [`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
 (128) dan memprosesnya secara paralel.
 
 ### 3. Sanitize
 
-Transaksi yang dideserialisasi disanitasi untuk menghasilkan
-_rs`SanitizedTransaction`_ (atau
+Transaksi yang telah dideserialisasi di-sanitize untuk menghasilkan
+`SanitizedTransaction` (atau
 [`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31)).
 Sanitasi memvalidasi invarian struktural:
 
-- Jumlah signature sesuai dengan `num_required_signatures` di header
-- Semua `program_id_index` dan `account_indices` instruksi berada dalam batas
-- Fee payer (indeks akun 0) adalah signer yang dapat ditulis
+- Jumlah tanda tangan sesuai dengan `num_required_signatures` di header
+- Semua `program_id_index` dan `account_indices` instruksi berada dalam batas yang valid
+- Fee payer (indeks akun 0) adalah signer yang dapat ditulis (writable)
 
-Wrapper _rs`RuntimeTransaction`_ menyimpan cache metadata yang telah dihitung
-sebelumnya dari
+Wrapper `RuntimeTransaction` menyimpan metadata yang telah dihitung sebelumnya dari
 [`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44):
-hash message, flag transaksi vote, jumlah signature precompile
+hash pesan, flag transaksi vote, jumlah tanda tangan precompile
 (Ed25519/secp256k1/secp256r1), detail instruksi compute budget, dan total
-panjang data instruksi.
+panjang instruction data.
 
-### 4. Periksa anggaran komputasi, usia, dan cache status
+### 4. Memeriksa compute budget, usia, dan status cache
 
 Metode
 [`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69)
-melakukan beberapa pemeriksaan per transaksi:
+melakukan beberapa pemeriksaan untuk setiap transaksi:
 
-**Anggaran komputasi**: Instruksi anggaran komputasi transaksi diurai dan
-divalidasi terlebih dahulu. Detail biaya dihitung dari batas anggaran dan biaya
-prioritas. Jika anggaran komputasi tidak valid atau bertentangan, transaksi
-gagal dengan error parsing anggaran komputasi seperti
-_rs`DuplicateInstruction`_, `InstructionError(..., InvalidInstructionData)`,
-atau _rs`InvalidLoadedAccountsDataSizeLimit`_.
+**Compute budget**: Instruksi compute budget milik transaksi diparse dan
+divalidasi lebih dulu. Detail biaya dihitung dari batas budget dan
+prioritization fee. Jika compute budget tidak valid atau saling bertentangan,
+transaksi gagal dengan kesalahan parsing compute budget seperti
+`DuplicateInstruction`, `InstructionError(..., InvalidInstructionData)`, atau
+`InvalidLoadedAccountsDataSizeLimit`.
 
-Untuk [transaksi v1](/docs/core/transactions/versioned-transactions#v1-format)
-tidak ada instruksi anggaran komputasi yang perlu diurai: batas dan biaya prioritas
-berasal dari konfigurasi pesan, dan instruksi ComputeBudget apa pun dalam pesan
-diabaikan untuk konfigurasi. Kolom konfigurasi yang tidak diatur akan bernilai nol secara default, yang
-muncul kemudian pada [pemuatan akun](#6-load-accounts).
+Untuk [transaksi v1](/developers/docs/core/transactions/versioned-transactions#v1-format)
+tidak ada instruksi compute budget yang perlu diparse: batas dan priority fee
+berasal dari konfigurasi pesan, dan setiap instruksi ComputeBudget dalam pesan
+diabaikan untuk konfigurasi. Field konfigurasi yang tidak diatur secara default
+bernilai nol, yang akan muncul kemudian pada [pemuatan akun](#6-load-accounts).
 
-**Usia blockhash**: `recent_blockhash` transaksi dicari di
+**Usia blockhash**: `recent_blockhash` milik transaksi dicari di
 [`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33).
-Jika hash ditemukan dan usianya dalam _rs`MAX_PROCESSING_AGE`_ (150 slot),
-transaksi dilanjutkan. Jika tidak ditemukan, validator memeriksa
-[durable nonce](/docs/core/transactions/durable-nonces) yang valid.
+Jika hash ditemukan dan usianya masih dalam `MAX_PROCESSING_AGE` (150 slot),
+transaksi dilanjutkan. Jika tidak ditemukan, validator memeriksa apakah ada
+[durable nonce](/developers/docs/core/transactions/durable-nonces) yang valid.
 
-**Cache status**: Hash pesan transaksi diperiksa terhadap cache status. Jika
-ditemukan, transaksi ditolak dengan _rs`AlreadyProcessed`_.
+**Status cache**: Hash pesan transaksi diperiksa terhadap status
+cache. Jika ditemukan, transaksi ditolak dengan `AlreadyProcessed`.
 
-### 5. Validasi nonce dan pembayar biaya
+### 5. Memvalidasi nonce dan fee payer
 
 Metode
 [`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620)
 di SVM menangani dua validasi:
 
-**Validasi nonce** (jika berlaku): Untuk transaksi nonce, validator memuat akun
-nonce dan memverifikasi:
+**Validasi nonce** (jika berlaku): Untuk transaksi nonce, validator
+memuat akun nonce dan memverifikasi bahwa:
 
 - Akun dimiliki oleh System Program
-- Dapat diurai sebagai _rs`State::Initialized`_
+- Akun diparse sebagai `State::Initialized`
 - Durable nonce yang tersimpan cocok dengan `recent_blockhash` transaksi
 - Nonce dapat dimajukan (durable nonce saat ini berbeda dari durable nonce
-  berikutnya, yaitu nonce belum digunakan dalam blok saat ini)
+  berikutnya, yaitu nonce belum digunakan pada blok saat ini)
 - Otoritas nonce telah menandatangani transaksi
 
 Jika valid, nonce dimajukan ke nilai durable nonce berikutnya. Lihat
 [`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729).
 
-**Validasi pembayar biaya**: Akun pembayar biaya (selalu indeks 0) dimuat dan
+**Validasi fee payer**: Akun fee payer (selalu indeks 0) dimuat dan
 diperiksa oleh
 [`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417):
 
-- Akun harus ada (lamports > 0), jika tidak _rs`AccountNotFound`_
-- Akun harus berupa akun sistem atau akun nonce, jika tidak
-  _rs`InvalidAccountForFee`_
-- Lamports harus mencakup `min_balance + total_fee`, di mana `min_balance`
-  adalah 0 untuk akun sistem atau `rent.minimum_balance(NonceState::size())`
-  untuk akun nonce; jika tidak _rs`InsufficientFundsForFee`_
-- Setelah pengurangan biaya, akun harus tetap bebas sewa (tidak dapat
-  bertransisi dari bebas sewa menjadi membayar sewa)
+- Akun harus ada (lamport > 0), jika tidak maka `AccountNotFound`
+- Akun harus berupa akun sistem atau akun nonce, jika tidak maka
+  `InvalidAccountForFee`
+- Lamport harus mencukupi `min_balance + total_fee`, dengan `min_balance` bernilai 0 untuk
+  akun sistem atau `rent.minimum_balance(NonceState::size())` untuk akun
+  nonce; jika tidak maka `InsufficientFundsForFee`
+- Setelah pemotongan biaya, akun tidak boleh berpindah dari bebas sewa (rent-exempt)
+  ke berbayar sewa (rent-paying): akun harus tetap rent-exempt atau dikosongkan hingga 0 lamport; jika tidak
+  maka `InsufficientFundsForRent`
 
-Biaya dipotong dari pembayar biaya pada tahap ini. Snapshot dari pembayar biaya
-yang telah dipotong (dan nonce lanjutan, jika berlaku) disimpan sebagai
-_rs`RollbackAccounts`_, yang merupakan akun yang di-commit bahkan jika eksekusi
-gagal.
+Biaya dipotong dari fee payer pada tahap ini. Snapshot fee payer yang telah
+dikurangi biaya (dan nonce yang telah dimajukan, jika berlaku) disimpan sebagai
+`RollbackAccounts`, yaitu akun-akun yang tetap di-commit meskipun
+eksekusi gagal.
 
-### 6. Muat akun
+### 6. Memuat akun
 
 [`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)
-memuat semua akun yang direferensikan oleh transaksi.
-[`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)
-membungkus penyimpanan akun eksternal dan memelihara cache lokal batch sehingga
-akun yang dimodifikasi oleh transaksi sebelumnya dalam batch yang sama terlihat
-oleh transaksi berikutnya.
+memuat semua akun yang dirujuk oleh transaksi. [`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)
+membungkus penyimpanan akun eksternal dan mempertahankan cache lokal batch agar
+akun yang dimodifikasi oleh transaksi sebelumnya dalam batch yang sama terlihat oleh
+transaksi berikutnya.
 
-Untuk setiap akun non-pembayar biaya, loader:
+Untuk setiap akun selain fee payer, loader:
 
 1. Mengambil akun dari cache atau accounts-db
-2. Memperbarui status bebas sewa jika diperlukan
+2. Memperbarui status rent-exempt jika diperlukan
 3. Mengakumulasi ukuran data akun terhadap
    [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
-   (default 64 MiB). Setiap akun dikenakan overhead dasar sebesar
+   (default 64 MiB). Setiap akun dikenai overhead dasar sebesar
    [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
    (64 byte) ditambah panjang datanya
 
-Untuk setiap program yang dipanggil oleh instruksi transaksi, loader
-memverifikasi bahwa program account ada dan dimiliki oleh loader yang valid
-(`NativeLoader` atau salah satu dari _rs`PROGRAM_OWNERS`_). Program yang tidak
-valid gagal dengan _rs`ProgramAccountNotFound`_ atau
-_rs`InvalidProgramForExecution`_.
+Untuk setiap program yang dipanggil oleh instruksi transaksi, loader memverifikasi
+bahwa program account tersebut ada dan dimiliki oleh loader yang valid (`NativeLoader`
+atau salah satu dari `PROGRAM_OWNERS`). Program yang tidak valid gagal dengan
+`ProgramAccountNotFound` atau `InvalidProgramForExecution`.
 
 Program LoaderV3 (upgradeable) secara implisit memuat programdata account
-terkait, yang juga dihitung terhadap batas ukuran data yang dimuat.
+yang terkait, yang juga dihitung dalam batas ukuran data yang dimuat.
 
-<Callout type="warn" title="Transaksi v1 menetapkan batas ini ke nol secara default">
-  Default 64 MiB berlaku untuk transaksi legacy dan v0. Dalam [format
-  v1](/docs/core/transactions/versioned-transactions#v1-format), batas ukuran data akun yang dimuat dibaca dari konfigurasi pesan, dan kolom
-  yang tidak diatur akan bernilai **0 byte** secara default, bukan nilai default yang besar. Oleh karena itu, transaksi v1
-  dengan konfigurasi kosong akan gagal pada tahap ini dengan
-  _rs`MaxLoadedAccountsDataSizeExceeded`_ — anggaran yang diminta terlalu kecil
+<Warning>
+  **Transaksi v1 secara default menetapkan batas ini ke nol**
+
+  Default 64 MiB berlaku untuk transaksi legacy dan v0. Pada [format
+  v1](/developers/docs/core/transactions/versioned-transactions#v1-format), batas ukuran data akun yang dimuat dibaca dari konfigurasi pesan, dan field yang tidak
+  diatur secara default bernilai **0 byte**, bukan nilai default yang longgar. Transaksi
+  v1 dengan konfigurasi kosong karenanya gagal pada tahap ini dengan
+`MaxLoadedAccountsDataSizeExceeded` — budget yang diminta terlalu kecil
   untuk akun pertama yang dimuat, sehingga kegagalan terjadi sebelum instruksi apa pun
-  berjalan, dengan kesalahan yang tidak menyebutkan v1 maupun konfigurasi. Selalu tetapkan batas unit komputasi dan batas ukuran data akun yang dimuat secara eksplisit saat
+  dijalankan, dengan pesan kesalahan yang tidak menyebut v1 maupun konfigurasi. Selalu atur
+  batas compute unit dan batas ukuran data akun yang dimuat secara eksplisit saat
   membangun transaksi v1.
-</Callout>
+</Warning>
 
-Jika pemuatan akun gagal tetapi pembayar biaya berhasil divalidasi, transaksi
-menjadi hasil
+Jika pemuatan akun gagal tetapi fee payer berhasil divalidasi,
+transaksi menjadi hasil
 [`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152):
-biaya tetap dikumpulkan tetapi tidak ada instruksi yang dieksekusi.
+biaya tetap dipungut tetapi tidak ada instruksi yang dieksekusi.
 
-### 7. Eksekusi instruksi
+### 7. Mengeksekusi instruksi
 
 [`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)
-membuat _rs`TransactionContext`_ dengan semua akun yang dimuat dan memanggil
+membuat `TransactionContext` dengan semua akun yang dimuat dan memanggil
 [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs).
-Instruksi dieksekusi secara berurutan sesuai urutan kemunculannya dalam pesan.
-Setiap pemanggilan instruksi membuat _rs`InvokeContext`_ dan memanggil program
-target.
+Instruksi dieksekusi secara berurutan sesuai urutan kemunculannya dalam pesan. Setiap
+pemanggilan instruksi membuat `InvokeContext` dan memanggil program
+tujuan.
 
 #### Detail pemrosesan instruksi
 
 Fungsi
 [`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
-runtime melakukan iterasi melalui setiap instruksi dan memanggil program target:
+pada runtime mengiterasi setiap instruksi dan memanggil program tujuan:
 
 1. Untuk setiap instruksi, runtime memanggil
    [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436),
    yang membangun
    [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519).
-   Konteks ini berisi referensi ke akun instruksi (diselesaikan dari indeks yang
-   dikompilasi), instruction data, dan indeks program account.
+   Konteks ini berisi referensi ke akun-akun instruksi (diselesaikan dari
+   indeks terkompilasi), instruction data, dan indeks program account.
 2. Runtime memeriksa apakah program tersebut adalah
-   [precompile](/docs/core/programs/precompiles) (Ed25519, Secp256k1,
+   [precompile](/developers/docs/core/programs/precompiles) (Ed25519, Secp256k1,
    Secp256r1). Precompile diverifikasi secara langsung tanpa memanggil BPF VM.
 3. Untuk semua program lainnya, runtime memanggil
    [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477),
-   yang memuat program dari cache dan mengeksekusinya di mesin virtual BPF.
+   yang memuat program dari cache dan mengeksekusinya di mesin virtual
+   BPF.
 4. Setelah instruksi selesai, runtime
    [memverifikasi](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)
-   bahwa total saldo lamport di semua akun instruksi tidak berubah (pemeriksaan
-   _rs`UnbalancedInstruction`_).
-5. Jika ada instruksi yang gagal, seluruh transaksi akan di-rollback. Tidak ada
-   perubahan state perantara yang di-commit.
+   bahwa total saldo lamport di seluruh akun instruksi tidak
+   berubah (pemeriksaan `UnbalancedInstruction`).
+5. Jika ada instruksi yang gagal, seluruh transaksi di-rollback. Tidak ada
+   perubahan status perantara yang di-commit.
 
-Setiap instruksi menambah instruction trace. Trace mencakup instruksi tingkat
-atas dan semua [CPI](/docs/core/cpi) yang dipanggilnya. Total panjang trace
-(instruksi tingkat atas ditambah semua CPI bersarang) tidak boleh melebihi 64
-(_rs`MAX_INSTRUCTION_TRACE_LENGTH`_). Melebihi batas ini akan mengembalikan
-_rs`InstructionError::MaxInstructionTraceLengthExceeded`_.
+Setiap instruksi menambah instruction trace. Trace mencakup instruksi
+tingkat atas dan semua [CPI](/developers/docs/core/cpi) yang dipanggilnya. Total
+panjang trace (instruksi tingkat atas ditambah semua CPI bersarang) tidak boleh melebihi 64
+(`MAX_INSTRUCTION_TRACE_LENGTH`). Melebihi batas ini mengembalikan
+`InstructionError::MaxInstructionTraceLengthExceeded`.
 
 Setelah eksekusi, runtime memverifikasi bahwa:
 
 - Jumlah lamport di semua akun tidak berubah
-- Tidak ada akun yang bertransisi dari rent-exempt ke rent-paying
+- Tidak ada akun yang berpindah dari rent-exempt ke rent-paying
 
 ### 8. Commit atau rollback
 
-Jika eksekusi berhasil, state akun yang dimodifikasi dari `TransactionContext`
-ditulis kembali ke cache lokal batch _rs`AccountLoader`_. Jika eksekusi gagal,
-hanya _rs`RollbackAccounts`_ (fee payer dengan biaya yang dikurangi dan nonce
-yang dimajukan) yang ditulis kembali. Biaya tetap dikumpulkan, tetapi semua
+Jika eksekusi berhasil, status akun yang dimodifikasi dari `TransactionContext`
+ditulis kembali ke cache lokal batch milik `AccountLoader`. Jika eksekusi
+gagal, hanya `RollbackAccounts` (fee payer dengan biaya yang telah dipotong dan
+nonce yang telah dimajukan) yang ditulis kembali. Biaya tetap dipungut, tetapi semua
 perubahan akun lainnya dibuang.
 
 ### Ringkasan pipeline
@@ -248,50 +254,50 @@ Receive packet (UDP/QUIC)
   --> Commit account changes (or rollback on failure)
 ```
 
-## Referensi error transaksi
+## Referensi kesalahan transaksi
 
 Tabel berikut mencantumkan semua varian
 [`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15)
-dan pada tahap pipeline mana mereka terjadi:
+dan pada tahap pipeline mana varian tersebut terjadi:
 
-| Error                                                                                                                                   | Tahap                  | Penyebab                                                                                                                                     |
+| Kesalahan                                                                                                                                   | Tahap                  | Penyebab                                                                                                                                     |
 | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | Penjadwalan             | Akun sudah dikunci oleh transaksi lain dalam batch yang sama                                                                        |
 | [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | Penjadwalan             | Sebuah pubkey muncul dua kali dalam `account_keys` transaksi                                                                                |
-| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | Validasi pembayar biaya   | Akun pembayar biaya tidak ada                                                                                                          |
+| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | Validasi fee payer   | Akun fee payer tidak ada                                                                                                          |
 | [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | Pemuatan akun        | Program yang dipanggil tidak ada                                                                                                         |
-| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Validasi pembayar biaya   | Pembayar biaya tidak dapat menutupi biaya + minimum bebas rent                                                                                          |
-| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Validasi pembayar biaya   | Pembayar biaya bukan akun sistem atau nonce                                                                                                |
-| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Cache status           | Transaksi sudah diproses sebelumnya                                                                                                         |
-| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | Pemeriksaan usia              | Blockhash tidak ada dalam antrian dan bukan nonce yang valid                                                                                              |
-| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Eksekusi              | Terjadi error saat memproses instruksi (termasuk indeks instruksi dan `InstructionError` spesifik)                            |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Validasi fee payer   | Fee payer tidak mampu membayar biaya (untuk akun nonce, biaya ditambah minimum rent-exempt-nya)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Validasi fee payer   | Fee payer bukan akun sistem atau akun nonce                                                                                                |
+| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Status cache           | Transaksi sudah diproses                                                                                                         |
+| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | Pemeriksaan usia              | Blockhash tidak ada dalam antrean dan bukan nonce yang valid                                                                                              |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Eksekusi              | Terjadi kesalahan saat memproses instruksi (mencakup indeks instruksi dan `InstructionError` spesifik)                            |
 | [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | Pemuatan akun        | Rantai pemanggilan loader terlalu dalam                                                                                                             |
-| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Sanitasi               | Transaksi memerlukan biaya tetapi tidak memiliki tanda tangan                                                                                   |
-| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Sanitasi               | Transaksi berisi referensi akun yang tidak valid                                                                                         |
-| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Tanda tangan Ed25519 tidak terverifikasi (paket dibuang)                                                                                   |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Sanitize               | Transaksi memerlukan biaya tetapi tidak memiliki tanda tangan                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Sanitize               | Transaksi berisi referensi akun yang tidak valid                                                                                         |
+| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Tanda tangan Ed25519 tidak lolos verifikasi (paket dibuang)                                                                                   |
 | [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | Pemuatan akun        | Program tidak dimiliki oleh loader yang valid                                                                                                    |
-| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Sanitasi               | Transaksi gagal melakukan sanitasi offset akun dengan benar                                                                                 |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Sanitize               | Transaksi gagal men-sanitize offset akun dengan benar                                                                                 |
 | [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | Penjadwalan             | Transaksi saat ini dinonaktifkan karena pemeliharaan cluster                                                                            |
-| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | Eksekusi              | Pemrosesan transaksi meninggalkan akun dengan referensi pinjaman yang belum selesai                                                             |
-| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Penjadwalan             | Transaksi akan melebihi batas biaya blok maksimum                                                                                             |
-| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | Sanitasi               | Versi transaksi tidak didukung                                                                                                        |
-| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Pemuatan akun        | Transaksi memuat akun yang dapat ditulis tetapi tidak dapat ditulis                                                                               |
-| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Penjadwalan             | Transaksi akan melebihi batas biaya akun maksimum dalam blok                                                                          |
+| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | Eksekusi              | Pemrosesan transaksi meninggalkan akun dengan referensi pinjaman yang masih tertunda                                                             |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Penjadwalan             | Transaksi akan melebihi batas maksimum biaya blok                                                                                             |
+| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | Sanitize               | Versi transaksi tidak didukung                                                                                                        |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Pemuatan akun        | Transaksi memuat akun writable yang tidak dapat ditulis                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Penjadwalan             | Transaksi akan melebihi batas maksimum biaya akun dalam blok                                                                          |
 | [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | Penjadwalan             | Transaksi akan melebihi batas data akun dalam blok                                                                              |
 | [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | Penjadwalan             | Transaksi mengunci terlalu banyak akun                                                                                                      |
-| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Pemuatan akun        | Akun tabel pencarian alamat tidak ada                                                                                               |
-| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Pemuatan akun        | Tabel pencarian alamat dimiliki oleh program yang salah                                                                                        |
-| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Pemuatan akun        | Tabel pencarian alamat berisi data yang tidak valid                                                                                                |
-| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Pemuatan akun        | Pencarian tabel alamat menggunakan indeks yang tidak valid                                                                                                |
-| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Pemeriksaan pasca-eksekusi   | Akun bertransisi dari bebas rent ke membayar rent                                                                                      |
-| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Penjadwalan             | Transaksi akan melebihi batas biaya vote maksimum                                                                                              |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Pemuatan akun        | Akun address lookup table tidak ada                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Pemuatan akun        | Address lookup table dimiliki oleh program yang salah                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Pemuatan akun        | Address lookup table berisi data yang tidak valid                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Pemuatan akun        | Address table lookup menggunakan indeks yang tidak valid                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Pemeriksaan pasca-eksekusi   | Akun berpindah dari rent-exempt ke rent-paying                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Penjadwalan             | Transaksi akan melebihi batas maksimum biaya vote                                                                                              |
 | [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | Penjadwalan             | Transaksi akan melebihi batas total data akun                                                                                         |
 | [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | Parsing compute budget | Varian instruksi compute budget duplikat dalam transaksi yang sama                                                                      |
-| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Pemeriksaan pasca-eksekusi   | Akun tidak memiliki cukup lamport untuk menutupi rent untuk ukuran datanya                                                                     |
-| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Pemuatan akun        | Total data yang dimuat melebihi batas ukuran data akun yang dimuat dalam transaksi (64 MiB secara default; 0 di v1 kecuali diatur dalam konfigurasi pesan) |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Pemeriksaan pasca-eksekusi   | Sebuah akun akan memasuki status rent-paying (di atas 0 tetapi di bawah minimum rent-exempt-nya) dari 0 lamport atau dari rent-exempt, misalnya akun baru yang didanai dengan lamport yang terlalu sedikit. Juga diperiksa untuk fee payer saat biaya dipotong |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Pemuatan akun        | Total data yang dimuat melebihi batas ukuran data akun yang dimuat milik transaksi (64 MiB secara default; 0 pada v1 kecuali diatur dalam konfigurasi pesan) |
 | [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | Parsing compute budget | `SetLoadedAccountsDataSizeLimit` diatur ke 0                                                                                                 |
-| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | Sanitasi               | Transaksi berbeda sebelum/sesudah aktivasi fitur dan memerlukan sanitasi ulang                                                             |
-| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Pemuatan akun        | Eksekusi program dibatasi sementara pada akun yang direferensikan                                                                     |
-| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Pemeriksaan pasca-eksekusi   | Total saldo lamport sebelum transaksi tidak sama dengan saldo setelahnya                                                             |
+| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | Sanitize               | Transaksi berbeda sebelum/sesudah aktivasi fitur dan perlu di-sanitize ulang                                                             |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Pemuatan akun        | Eksekusi program dibatasi sementara pada akun yang dirujuk                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Pemeriksaan pasca-eksekusi   | Total saldo lamport sebelum transaksi tidak sama dengan saldo sesudahnya                                                             |
 | [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | Pemuatan akun        | Cache program mencapai batas maksimum                                                                                                               |
 | [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | Commit                 | Commit dibatalkan secara internal                                                                                                               |

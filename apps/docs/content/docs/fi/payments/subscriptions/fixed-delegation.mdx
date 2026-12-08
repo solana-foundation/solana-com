@@ -1,51 +1,56 @@
 ---
 title: Kiinteä delegointi
-description: Opas kiinteän delegoinnin transaktioiden määrittämiseen.
+sidebarTitle: "Kiinteä delegointi"
+description: Opas kiinteän delegoinnin tapahtumien määrittämiseen.
 ---
 
-Kiinteä delegointi antaa käyttäjän hyväksyä toisen lompakon tai palvelun
-nostamaan enintään kiinteän token-määrän. Jokainen onnistunut siirto vähentää
-jäljellä olevaa rajaa. Käytä `expiryTs = 0` ilman vanhenemisaikaa.
+Kiinteä delegointi antaa käyttäjän valtuuttaa toisen lompakon tai palvelun nostamaan
+enintään kiinteän token-määrän. Jokainen onnistunut siirto pienentää jäljellä olevaa
+käyttöoikeutta. Käytä arvoa `expiryTs = 0`, jos vanhenemista ei haluta.
 
-Tämä opas pitää kulun näkyvänä. Jokainen koodinpätkä käyttää SDK-funktioita
-suoraan, joten näet, mikä tili johdetaan, mikä käsky lähetetään ja mikä
+Tämä opas pitää kulun näkyvillä. Jokainen koodinpätkä käyttää SDK:n funktioita
+suoraan, jotta näet, mikä tili johdetaan, mikä ohje lähetetään ja mikä
 allekirjoittaja maksaa tai valtuuttaa kunkin vaiheen.
+
+Jos haluat ajaa nämä koodinpätkät paikallisessa verkossa, [määritä ensin paikallinen ympäristö](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
 
 ## Asennus
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
+<Note>
+  `@solana/subscriptions` 0.5.0 määrittää peer-riippuvuuden pakettiin `@solana/kit` 7, joten
+  asennuskomennot kiinnittävät yhteensopivat `@solana/kit`-, plugin- ja token program -versiot.
+  Jos asennat kustakin uusimman version, mukaan tulee `@solana/kit` 8 ja asennus epäonnistuu
+  npm:ssä virheeseen `ERESOLVE`.
+</Note>
+
 ## Luo delegointi
 
-Asetuksilla on neljä osaa:
+Määritys koostuu neljästä osasta:
 
-1. Luo asiakas käyttäjän allekirjoittajalla ja tilausten lisäosalla.
-2. Johda käyttäjän token-tili ja Subscription Authority PDA.
+1. Luo client käyttäjän allekirjoittajalla ja subscriptions-pluginilla.
+2. Johda käyttäjän token account ja Subscription Authority PDA.
 3. Alusta Subscription Authority, jos sitä ei ole vielä olemassa.
 4. Luo kiinteä delegointi ja johda sen PDA myöhempiä siirtoja varten.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -115,11 +120,15 @@ Asetuksilla on neljä osaa:
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -130,7 +139,9 @@ Asetuksilla on neljä osaa:
     let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
     let nonce = 0u64;
     let amount = 1_000_000u64;
-    let expiry_ts = 1_734_249_600i64;
+    // Expire 30 days from now. A past expiry fails with FixedDelegationExpiryInPast.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let expiry_ts = now + 60 * 60 * 24 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -157,26 +168,34 @@ Asetuksilla on neljä osaa:
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateFixedDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
         .delegation_account(delegation_pda)
         .delegatee(delegatee)
-        .fixed_delegation(CreateFixedDelegationData { nonce, amount, expiry_ts })
+        .fixed_delegation(CreateFixedDelegationData {
+            nonce,
+            amount,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
         .instruction();
     ```
 
   </Tab>
 </Tabs>
 
-## Siirrä delegoinnista
+## Siirto delegoinnista
 
-Valtuutettu allekirjoittaa siirron. SDK tarvitsee saman delegoinnin PDA:n,
-käyttäjän token-tilin ja vastaanottajan token-tilin.
+Valtuutettu allekirjoittaa siirron. SDK tarvitsee saman delegointi-PDA:n,
+käyttäjän token account -tilin ja vastaanottajan token account -tilin.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -196,20 +215,23 @@ käyttäjän token-tilin ja vastaanottajan token-tilin.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferFixedBuilder};
+    use subscriptions::generated::{instructions::TransferFixedBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferFixedBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -217,14 +239,13 @@ käyttäjän token-tilin ja vastaanottajan token-tilin.
   </Tab>
 </Tabs>
 
-## Delegoinnin peruuttaminen
+## Peruuta delegointi
 
-Delegoija voi peruuttaa delegoinnin milloin tahansa. Peruuttaminen sulkee
-delegointi-PDA:n ja palauttaa sen vuokran allekirjoittajalle.
+Valtuuttaja voi peruuttaa delegoinnin milloin tahansa. Peruuttaminen sulkee
+delegointi-PDA:n ja palauttaa sen rent-summan allekirjoittajalle.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -236,8 +257,7 @@ delegointi-PDA:n ja palauttaa sen vuokran allekirjoittajalle.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -250,14 +270,12 @@ delegointi-PDA:n ja palauttaa sen vuokran allekirjoittajalle.
   </Tab>
 </Tabs>
 
-## Huomautukset
+## Huomioita
 
-- Käyttäjän token account on oltava olemassa ennen alustusta.
-- Määrät ovat perusyksiköissä. 6 desimaalin tokenille `1_000_000` tarkoittaa `1`
-  tokenia.
-- Suorita `initSubscriptionAuthority` vain silloin, kun Subscription Authority
-  -tiliä ei vielä ole olemassa.
-- `expiryTs` on ehdoton raja: kun se ylittyy, siirrot epäonnistuvat ja sponsori
-  voi periä rent takaisin. Kulutusaikaan ei sovelleta siirtymäaikaa.
-- Käyttäjä allekirjoittaa asennus- ja peruutustransaktiot. Valtuutettu
-  allekirjoittaa siirrot.
+- Käyttäjän token account -tilin on oltava olemassa ennen alustusta.
+- Määrät ilmoitetaan perusyksiköissä. Tokenille, jolla on 6 desimaalia, `1_000_000` tarkoittaa `1` tokenia.
+- Suorita `initSubscriptionAuthority` vain, jos Subscription Authority -tiliä
+  ei vielä ole olemassa.
+- `expiryTs` on ehdoton raja: kun se ylittyy, siirrot epäonnistuvat ja sponsori voi
+  lunastaa takaisin rent-summan. Käyttöhetkellä ei ole lisäaikaa.
+- Käyttäjä allekirjoittaa määritys- ja peruutustapahtumat. Valtuutettu allekirjoittaa siirrot.

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ACCELERATE_APP_URL,
   BREAKPOINT_APP_URL,
+  BUILDER_APP_URL,
   DOCS_APP_URL,
   MEDIA_APP_URL,
   templatesAppUrl,
@@ -57,6 +58,10 @@ describe("Cross-app rewrites", () => {
     );
     expectBeforeFileRewrite("/docs/:path*", `${DOCS_APP_URL}/docs/:path*`);
     expectBeforeFileRewrite(
+      "/api/ask/:path*",
+      `${DOCS_APP_URL}/api/ask/:path*`,
+    );
+    expectBeforeFileRewrite(
       "/developers/cookbook/:path*",
       `${DOCS_APP_URL}/developers/cookbook/:path*`,
     );
@@ -72,10 +77,47 @@ describe("Cross-app rewrites", () => {
       "/breakpoint/:path*",
       `${BREAKPOINT_APP_URL}/breakpoint/:path*`,
     );
+    expectBeforeFileRewrite(
+      "/builder/:path*",
+      `${BUILDER_APP_URL}/builder/:path*`,
+    );
 
     expect(beforeFiles.some(({ source }) => source.startsWith("/learn"))).toBe(
       false,
     );
+  });
+
+  it("proxies every docs-app path to the same path on the docs app", () => {
+    for (const source of [
+      "/docs-assets/:path+",
+      "/opengraph/:path+",
+      "/llms.txt",
+      "/llms-full.txt",
+      "/api/demo/:path+",
+      "/api/devnet-airdrop",
+      "/api/slot-time/tip",
+      "/api/docs-search",
+      ...["", "/:locale"].flatMap((prefix) =>
+        [
+          "/docs",
+          "/docs/:path*.md",
+          "/docs/:path*",
+          "/developers",
+          "/developers/:path*.md",
+          "/developers/docs",
+          "/developers/docs/:path*",
+          "/developers/cookbook",
+          "/developers/cookbook/:path*",
+          "/developers/guides",
+          "/developers/guides/:path*",
+          "/developers/bootcamp",
+          "/developers/bootcamp/:path*",
+        ].map((path) => `${prefix}${path}`),
+      ),
+      "/docs.md",
+    ]) {
+      expectBeforeFileRewrite(source, `${DOCS_APP_URL}${source}`);
+    }
   });
 
   it("keeps templates rewrites before generic developer docs rewrites", () => {
@@ -103,6 +145,10 @@ describe("Cross-app rewrites", () => {
     expectBeforeFileRewrite(
       "/breakpoint-assets/:path+",
       `${BREAKPOINT_APP_URL}/breakpoint-assets/:path+`,
+    );
+    expectBeforeFileRewrite(
+      "/builder-assets/:path+",
+      `${BUILDER_APP_URL}/builder-assets/:path+`,
     );
     expectBeforeFileRewrite(
       "/media-assets/:path+",

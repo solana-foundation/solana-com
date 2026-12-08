@@ -1,0 +1,231 @@
+---
+title: "ERC721 di Solana: NFT Tanpa Kontrak"
+sidebarTitle: "ERC721: Token non-fungible"
+description: "Petakan ERC721 ke NFT Solana: alamat mint sebagai pengganti ID token, metadata Metaplex, standar NFT, transfer, dan contoh @solana/kit."
+type: guide
+---
+
+Koleksi ERC721 adalah kontrak yang melacak siapa pemilik setiap ID token. NFT
+Solana adalah kumpulan akun tersendiri yang diidentifikasi oleh alamatnya sendiri, dan tidak ada
+kontrak koleksi. Panduan ini memetakan setiap konsep ERC721 ke padanannya di Solana.
+
+## Cara kerja NFT di Solana [#how-nfts-work]
+
+Dalam model NFT Solana yang asli, NFT adalah token dengan suplai satu. [Token Program](/developers/docs/tokens) memiliki mint dan
+token account milik pemegang, lalu sebuah akun metadata menambahkan nama, simbol, dan URI. ID token
+tidak ada: setiap NFT memiliki alamat mint-nya sendiri.
+
+Jika Anda belum membaca [panduan
+ERC20](/developers/docs/migrate-to-solana/ethereum/standards/erc20), mulailah dari sana.
+Panduan itu menjelaskan mint account dan token account, yang digunakan kembali oleh NFT.
+
+| Komponen | ERC721 | Solana |
+| --- | --- | --- |
+| Pengenal | Alamat kontrak ditambah `tokenId` | Alamat mint NFT |
+| Kepemilikan | Pemetaan pemilik di dalam kontrak | Pemilik token account yang menyimpan satu unit tersebut |
+| Metadata | `tokenURI()` pada kontrak | Akun metadata berisi nama, simbol, dan URI |
+| Koleksi | Kontrak | NFT koleksi yang dirujuk oleh setiap item dan diverifikasi oleh otoritas koleksi |
+| Batas suplai | Logika kontrak | Suplai 1 dengan 0 desimal. Akun master edition memegang otoritas mint, sehingga tidak ada lagi yang dapat dicetak. |
+| Royalti | ERC2981, opsional bagi marketplace | Biaya penjual (seller fee) dalam metadata. Beberapa standar membatasi transfer hanya ke program yang membayarnya. |
+
+## Pilih standar NFT [#standards]
+
+ERC721 hanyalah satu antarmuka. Solana memiliki beberapa standar NFT, dan masing-masing
+memiliki kompromi dalam dukungan wallet, biaya, dan fitur:
+
+<Columns cols={2}>
+<Card title="Metaplex Token Metadata" href="/developers/docs/tokens/metaplex" arrow>
+
+Mint Token Program dengan suplai 1, ditambah akun metadata dan edition.
+Didukung secara luas oleh wallet dan marketplace.
+
+</Card>
+<Card title="Metaplex Core" href="https://www.metaplex.com/docs/smart-contracts/core">
+
+Satu akun per NFT, dengan plugin untuk royalti, pembekuan, dan atribut.
+Biaya mint lebih rendah karena lebih sedikit akun yang dibuat.
+
+</Card>
+<Card title="NFT Terkompresi" href="https://www.metaplex.com/docs/smart-contracts/bubblegum-v2">
+
+Hanya hash dari setiap NFT yang disimpan onchain, dalam akun Merkle tree yang dikelola oleh
+Metaplex Bubblegum. Indexer menyajikan data NFT. Cocok untuk koleksi dengan
+jumlah item yang sangat besar.
+
+</Card>
+<Card title="Token Extensions" href="/developers/docs/tokens/extensions/dynamic-metadata-nft" arrow>
+
+Mint Token Extensions yang menyimpan metadata-nya di mint itu sendiri, tanpa program
+metadata terpisah.
+
+</Card>
+</Columns>
+
+Bagian selanjutnya dari panduan ini menggunakan Metaplex Token Metadata, yang paling mirip dengan cara
+developer ERC721 memandang mint dan transfer. NFT Core dan terkompresi menggunakan
+instruksi mereka sendiri untuk operasi yang sama.
+
+## Fungsi ERC721 di Solana [#function-map]
+
+Dengan Token Metadata, fungsi ERC721 dipetakan ke pembacaan akun dan instruksi Token Program.
+
+| ERC721 | Solana | Pemetaannya |
+| --- | --- | --- |
+| `name()`, `symbol()` | Kolom metadata | Baca `name` dan `symbol` dari akun metadata NFT. |
+| `tokenURI()` | `uri` metadata | Baca `uri` dari akun metadata. URI ini menunjuk ke JSON offchain yang berisi gambar dan atribut. |
+| `ownerOf()` | Pemilik token account | Temukan token account yang menyimpan satu unit NFT tersebut, lalu baca pemiliknya. |
+| `balanceOf()` | Kueri indexer | Daftarkan NFT milik sebuah wallet melalui penyedia RPC yang mendukung API Digital Asset Standard (DAS). |
+| `transferFrom()` | `TransferChecked` | Transfer 1 unit dengan 0 desimal ke token account milik penerima. |
+| `safeTransferFrom()` | Tidak ada padanannya | Solana tidak memiliki callback penerima. Transfer dikirim ke token account yang harus sudah ada, tetapi tidak ada yang memeriksa apakah pemiliknya dapat memindahkan NFT tersebut, jadi verifikasi sendiri alamat penerima. |
+| `approve()` | Seorang delegate | Setujui satu delegate pada token account milik NFT tersebut. |
+| `setApprovalForAll()` | Tidak ada padanannya | Delegasi berlaku per token account. Tidak ada operator yang dapat memindahkan semua NFT yang dimiliki sebuah wallet. |
+
+## Mint NFT [#mint-an-nft]
+
+Mint token ERC721 dilakukan dengan memanggil fungsi pada kontrak koleksi. Mint
+dengan Token Metadata membuat akun-akun NFT dalam satu transaksi. SDK menyusun
+instruksi ini untuk Anda, dan langkah-langkah berikut menunjukkan apa yang dilakukannya:
+
+<Steps>
+<Step title="Buat mint">
+
+Buat mint account dengan 0 desimal. Alamatnya mengidentifikasi NFT tersebut.
+
+</Step>
+<Step title="Mint satu unit">
+
+Mint tepat 1 token ke token account milik pemegang pertama.
+
+</Step>
+<Step title="Lampirkan metadata">
+
+Buat akun metadata dengan nama, simbol, dan URI yang menunjuk ke
+JSON offchain. Tetapkan koleksinya, yaitu alamat mint dari NFT koleksi.
+Otoritas koleksi kemudian memverifikasi item tersebut, dan aplikasi hanya memercayai
+referensi koleksi yang terverifikasi.
+
+</Step>
+<Step title="Buat master edition">
+
+Akun master edition mengambil alih otoritas mint, sehingga suplai tetap di
+1.
+
+</Step>
+</Steps>
+
+## Baca data NFT [#read-nft-data]
+
+Ambil akun metadata untuk mendapatkan nama, simbol, dan URI. Untuk menemukan pemilik,
+cari token account yang menyimpan NFT tersebut dan baca kolom `owner`-nya.
+Pencarian itu memanggil `getTokenLargestAccounts`, yang ditolak oleh endpoint RPC publik
+dengan galat batas laju (rate limit), sehingga contoh ini menggunakan URL dari penyedia RPC:
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchToken } from "@solana-program/token";
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+const rpc = createSolanaRpc("<RPC_PROVIDER_URL>");
+const mint = address("<NFT_MINT_ADDRESS>");
+
+// name(), symbol(), and tokenURI()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol, metadata.data.uri);
+
+// ownerOf(): the owner of the token account that holds the single unit
+const { value } = await rpc.getTokenLargestAccounts(mint).send();
+const [largest] = value;
+if (largest?.amount !== "1") throw new Error("No token account holds this NFT");
+const tokenAccount = await fetchToken(rpc, largest.address);
+console.log(tokenAccount.data.owner);
+```
+
+<Note>
+
+**Gunakan indexer untuk kueri pemilik dan koleksi**
+
+Pertanyaan seperti siapa yang memiliki sebuah NFT, NFT apa saja yang dimiliki sebuah wallet, atau NFT mana saja yang
+termasuk dalam sebuah koleksi mencakup banyak akun. Penyedia RPC menjawabnya melalui
+[Digital Asset Standard API](https://www.metaplex.com/docs/dev-tools/das-api),
+yang juga mencakup NFT Core dan terkompresi.
+
+</Note>
+
+## Transfer dan persetujuan [#transfer]
+
+Mentransfer NFT sama seperti [transfer
+token](/developers/docs/migrate-to-solana/ethereum/standards/erc20#transfer) untuk
+token fungible, dengan jumlah 1 dan 0 desimal. Buat associated token account milik penerima
+dalam transaksi yang sama jika belum ada.
+
+```ts
+getTransferCheckedInstruction({
+  source, // the current holder's token account
+  mint,
+  destination, // the recipient's token account
+  authority: holder,
+  amount: 1n,
+  decimals: 0,
+});
+```
+
+<Warning>
+
+**Beberapa NFT tidak menggunakan transfer token biasa**
+
+[NFT
+Programmable](https://www.metaplex.com/docs/smart-contracts/token-metadata/pnfts) ditransfer
+melalui program Token Metadata agar aturan royalti berlaku. NFT Core
+dan terkompresi memiliki instruksi transfer masing-masing. Periksa standarnya
+sebelum Anda menyusun transaksi.
+
+</Warning>
+
+Marketplace di Ethereum meminta `setApprovalForAll`. Marketplace Solana bekerja
+per NFT: pemegang menyetujui PDA dari program marketplace sebagai
+[delegate](/developers/docs/tokens/basics/approve-delegate) pada token
+account milik NFT tersebut, atau memindahkan NFT ke akun escrow yang dikendalikan oleh program.
+
+## Tradeoff [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC721: Satu kontrak per koleksi">
+
+- Setiap koleksi dapat menyesuaikan logika mint dan transfer.
+- ID token berada di dalam satu kontrak, sehingga event kontrak tersebut dan fungsi
+  enumerasi opsionalnya mencakup seluruh koleksi.
+- Setiap koleksi adalah deployment yang memerlukan peninjauan sendiri.
+- Royalti bergantung pada kesediaan setiap marketplace untuk menghormati ERC2981.
+
+</Card>
+<Card title="NFT Solana: Program bersama, satu alamat per NFT">
+
+- Mint adalah transaksi terhadap program yang telah diaudit.
+- Setiap NFT adalah kumpulan akunnya sendiri, sehingga kueri koleksi memerlukan indexer.
+- Ada beberapa standar, dan wallet serta marketplace harus mendukung standar yang
+  Anda pilih.
+- NFT Programmable dan plugin Core dapat membatasi transfer hanya ke program yang membayar
+  royalti.
+
+</Card>
+</Columns>
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Pelajari mint account, token account, dan transfer.
+
+</Card>
+<Card title="Metadata Metaplex" href="/developers/docs/tokens/metaplex" arrow>
+
+Buat dan perbarui akun metadata sebuah token.
+
+</Card>
+<Card title="Panduan Lengkap" href="/developers/docs/migrate-to-solana/ethereum/complete-guide">
+
+Tinjau akun, program, dan PDA.
+
+</Card>
+</Columns>

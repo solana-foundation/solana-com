@@ -9,7 +9,7 @@ description: Methoden zur Verarbeitung von Transaktionen
 pub fn send_transaction(&mut self, tx: impl Into<VersionedTransaction>) -> Result<TransactionMetadata, FailedTransactionMetadata>
 ```
 
-Transaktion ausführen und Zustand ändern.
+Führt die Transaktion aus und ändert den Zustand.
 
 ```rust
 let tx = Transaction::new_signed_with_payer(
@@ -38,12 +38,12 @@ match svm.send_transaction(tx) {
 pub fn simulate_transaction(&self, tx: impl Into<VersionedTransaction>) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata>
 ```
 
-Transaktion simulieren, ohne den Zustand zu ändern.
+Simuliert die Transaktion, ohne den Zustand zu ändern.
 
 Gibt `SimulatedTransactionInfo` zurück, das Folgendes enthält:
 
-- `meta`: Transaktionsmetadaten (Logs, Compute-Einheiten, Signatur usw.)
-- `post_accounts`: Konten-Zustände nach der Simulation
+- `meta`: Transaktionsmetadaten (Logs, Compute Units, Signatur usw.)
+- `post_accounts`: Zustände der Konten nach der Simulation
 
 ```rust
 // State before simulation
@@ -61,6 +61,7 @@ if let Ok(sim_info) = result {
     println!("Compute units: {}", sim_info.meta.compute_units_consumed);
 
     // Can inspect post_accounts to see what would change
+    // (needs `use solana_sdk::account::ReadableAccount;` for `.lamports()`)
     for (pubkey, account) in sim_info.post_accounts {
         println!("Account {} would have {} lamports", pubkey, account.lamports());
     }
@@ -70,14 +71,14 @@ if let Ok(sim_info) = result {
 }
 ```
 
-## Wann Simulation verwendet werden sollte
+## Wann die Simulation verwendet werden sollte
 
 Verwende `simulate_transaction()`, um:
 
-- Transaktionsgültigkeit zu testen, ohne den Zustand zu ändern
-- Verbrauch von Compute-Einheiten zu prüfen
+- die Gültigkeit einer Transaktion zu testen, ohne den Zustand zu ändern
+- den Verbrauch von Compute Units zu prüfen
 - Transaktionslogs ohne Commitment zu überprüfen
-- Fehlerbehandlungspfade zu testen
+- Pfade der Fehlerbehandlung zu testen
 
 ```rust
 // Test if transaction would succeed
@@ -100,20 +101,43 @@ match result {
 
 ## Fehlerfälle testen
 
+Hier wird `invalid_tx` von Konten bezahlt, die die Fee nicht decken können. Ein Zahler
+mit nur 1.000 lamports scheitert mit `InsufficientFundsForFee`; ein Zahler, der
+gar nicht existiert, scheitert früher mit `AccountNotFound`.
+
 ```rust
+use solana_sdk::{account::Account, transaction::TransactionError};
+
+// A payer with too few lamports to pay the fee
+let poor_payer = Keypair::new();
+svm.set_account(poor_payer.pubkey(), Account {
+    lamports: 1_000,
+    data: vec![],
+    owner: Pubkey::default(),
+    executable: false,
+    rent_epoch: 0,
+}).unwrap();
+
+let invalid_tx = Transaction::new_signed_with_payer(
+    &[instruction],
+    Some(&poor_payer.pubkey()),
+    &[&poor_payer],
+    svm.latest_blockhash(),
+);
+
 // Simulate expected failure
 let result = svm.simulate_transaction(invalid_tx);
 assert!(result.is_err());
 
 match result.unwrap_err().err {
-    TransactionError::InsufficientFundsForFee => {
+    TransactionError::InsufficientFundsForFee | TransactionError::AccountNotFound => {
         println!("Expected error occurred");
     }
     _ => panic!("Unexpected error"),
 }
 ```
 
-## Zustand bleibt unverändert
+## Der Zustand bleibt unverändert
 
 ```rust
 let balance_before = svm.get_balance(&pubkey).unwrap_or(0);
@@ -141,10 +165,11 @@ pub struct TransactionMetadata {
     pub compute_units_consumed: u64,
     pub return_data: TransactionReturnData,
     pub fee: u64,
+    pub loaded_accounts_data_size: u32,
 }
 ```
 
-### Auf Transaktionsdaten zugreifen
+### Zugriff auf Transaktionsdaten
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -161,8 +186,8 @@ for log in &result.logs {
 println!("CU consumed: {}", result.compute_units_consumed);
 
 // Return data
-if let Some(data) = result.return_data.data {
-    println!("Program returned: {:?}", data);
+if !result.return_data.data.is_empty() {
+    println!("Program returned: {:?}", result.return_data.data);
 }
 
 // Inner instructions (CPIs)
@@ -180,14 +205,16 @@ println!("Fee paid: {} lamports", result.fee);
 pub fn get_transaction(&self, signature: &Signature) -> Option<&TransactionResult>
 ```
 
-Wobei
+Dabei gilt
 `TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`.
 
-Transaktion aus dem Verlauf abfragen. Erfordert, dass
-`with_transaction_history()` gesetzt ist.
+Fragt eine Transaktion aus dem Verlauf ab. `LiteSVM::new()` behält standardmäßig die letzten 32
+Transaktionen; mit `with_transaction_history(n)` lassen sich mehr behalten.
+Bei `with_transaction_history(0)` ist der Verlauf deaktiviert und `get_transaction`
+gibt immer `None` zurück.
 
 ```rust
-let mut svm = LiteSVM::default()
+let mut svm = LiteSVM::new()
     .with_transaction_history(100);
 
 let result = svm.send_transaction(tx).unwrap();
@@ -208,7 +235,7 @@ if let Some(tx_result) = svm.get_transaction(&signature) {
 pub fn latest_blockhash(&self) -> Hash
 ```
 
-Aktuellen Blockhash für Transaktionen abrufen.
+Ruft den aktuellen Blockhash für Transaktionen ab.
 
 ```rust
 let blockhash = svm.latest_blockhash();
@@ -227,7 +254,7 @@ let tx = Transaction::new_signed_with_payer(
 pub fn expire_blockhash(&mut self)
 ```
 
-Aktuellen Blockhash ablaufen lassen.
+Erzwingt das Ablaufen des aktuellen Blockhashs.
 
 ```rust
 let old_hash = svm.latest_blockhash();
@@ -253,7 +280,7 @@ if svm.simulate_transaction(tx.clone()).is_ok() {
 }
 ```
 
-### Compute Units verfolgen
+### Compute Units nachverfolgen
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -266,7 +293,7 @@ assert!(
 );
 ```
 
-### Transaktionsprotokolle prüfen
+### Transaktionslogs prüfen
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();

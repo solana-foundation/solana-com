@@ -1,739 +1,380 @@
 ---
-date: 2025-10-28T00:00:00Z
-difficulty: beginner
-title: "كيفية البدء مع x402 على سولانا"
+title: x402 على سولانا
+sidebarTitle: "كيف يعمل x402"
 description:
-  "This guide explains what x402 is and how to build a simple 'HTTP 402 Payment
-  Required' flow on Solana with a minimal server verifier and a client that pays
-  and then accesses the endpoint."
-tags:
-  - ts
-  - payments
-  - http402
-  - x402
-keywords:
-  - tutorial
-  - payments
-  - http 402
-  - x402
-  - solana pay
+  أنشئ عميلاً وخادم موارد بأحدث إصدار من x402 V2 لواجهات HTTP API المحمية بالدفع، مع التسوية باستخدام رموز SPL على سولانا.
+"og:title": Build x402 V2 Payments on Solana
+"twitter:title": Build x402 V2 Payments on Solana
 ---
 
-## ما هو x402؟
+[x402](https://www.x402.org/) هو بروتوكول دفع مفتوح لموارد الإنترنت. يعيد خادم الموارد الرمز `402 Payment Required` مع خيارات الدفع المقبولة، ثم يوقّع العميل المتوافق أحد الخيارات ويعيد إرسال
+الطلب.
 
-[x402](https://www.x402.org/) هو بروتوكول مفتوح للمدفوعات الأصيلة على الإنترنت. رمز الخطأ 402 يعني "الدفع مطلوب" وكان موجودًا منذ زمن طويل في مواصفات HTTP، لكنه أصبح قابلاً للاستخدام الفعلي الآن فقط بفضل ظهور شبكات البلوكشين. يشير بروتوكول 402 حاليًا إلى تطبيق نمط HTTP 402 Payment Required: يطلب الخادم دفعةً قبل إرجاع استجابة محمية. على سولانا، يُنفَّذ هذا عادةً بمطالبة العميل بإرسال تحويل صغير، ثم يتحقق الخادم من ذلك على السلسلة ويقدم المحتوى.
+يستخدم هذا الدليل x402 V2. استخدمت تكاملات V1 ترويسات مثل `X-PAYMENT`
+وأسماء شبكات مثل `solana-devnet`. لا تستخدم حقول V1 هذه في أي
+تكامل جديد.
 
-في الوقت الحالي، لم يتضح بعد أي من حزم SDK الخاصة بـ 402 ستكون الأكثر شيوعًا. لذا في هذا الدليل سنوضح كيفية تطبيق x402 باستخدام خادم وعميل بسيطَين، وسنُدرج جميع حزم SDK المتاحة لـ 402 مع توضيح مستوى دعم سولانا الحالي لكل منها.
+يُعدّ الدليل التعليمي [حماية نقطة نهاية بجدار دفع](/developers/docs/payments/paywall-api) استثناءً مقصوداً: فهو يبني تدفق V1 (`X-PAYMENT`) يدوياً باستخدام
+`@solana/kit`، لتتمكن من رؤية كل عملية تحقق يجريها الخادم. أما
+[خطوة الإطلاق الفعلي](/developers/docs/payments/paywall-api/go-live) فيه فتنقل ذلك الخادم إلى
+حزمة V2 SDK الموضحة هنا.
 
-## كيف يعمل؟
+لتجربة التدفق الكامل أولاً، اتبع
+[دع وكيلاً يدفع (x402)](/developers/docs/payments/pay-sh#let-an-agent-pay-x402)
+ونفّذ عملية دفع واحدة على واجهة API تجريبية محلية.
 
-ثمة عدة طرق لتطبيق x402، تتراوح بين البسيط للغاية والمُدار بالكامل.
+## أدوار البروتوكول
 
-**فكرة البروتوكول**: استخدام HTTP العادي. يصل العميل إلى رابطك ← تردّ بـ 402 Payment Required مع كائن JSON لمتطلبات الدفع ← يدفع العميل ويُعيد المحاولة مع رأس X-PAYMENT ← تتحقق/تُسوّي ← تردّ بـ 200 OK. لا حسابات، لا OAuth.
+يفصل x402 بين تطبيق HTTP وبنية التسوية التحتية:
 
-![مخطط تدفق x402](/assets/guides/x402/x402-flow-diagram.png)
+- **العميل** يطلب مورداً، ويختار متطلب دفع مدعوماً،
+  ويوقّع حمولة الدفع، ثم يعيد المحاولة.
+- **خادم الموارد** يصف المورد والمدفوعات التي يقبلها. ولا
+  ينفّذ الطلب إلا بعد نجاح التحقق.
+- **الميسِّر (Facilitator)** يتحقق اختيارياً من حمولات الدفع ويرسل
+  المعاملات. ويمكن لخادم الموارد أيضاً أن يتولى التيسير بنفسه.
 
-ملاحظة: المُيسِّر اختياري تمامًا ويمكنك أيضًا تطبيق منطق التحقق الخاص بك ببضعة أسطر من الكود. يُجرّد المُيسِّر تفاصيل تكامل البلوكشين من الخادم والعميل مما يُسهّل التطبيق.
+## تدفق HTTP V2
 
-**أجزاء المواصفات التي يجب معرفتها**: هيكل PaymentRequirements، ورأس X-PAYMENT المُرمَّز بـ base64، وX-PAYMENT-RESPONSE الاختياري عند النجاح، وواجهة برمجة المُيسِّر الاختيارية لـ /verify و/settle و/supported. المخطط الملموس الحالي هو exact (دفع مبلغ محدد). أخرى مثل `upto` مقترحة.
+ينقل HTTP كائنات البروتوكول المشفّرة بصيغة base64 في ثلاث ترويسات:
 
-**دعم سولانا**: البروتوكول نفسه مستقل عن السلسلة؛ على سولانا يدعم جميع رموز SPL. دعم سولانا متاح أو قيد التطوير لمعظم حزم SDK الخاصة بـ 402.
+| الاتجاه        | الترويسة              | القيمة                                  |
+| ---------------- | ------------------- | -------------------------------------- |
+| من الخادم إلى العميل | `PAYMENT-REQUIRED`  | كائن `PaymentRequired`             |
+| من العميل إلى الخادم | `PAYMENT-SIGNATURE` | كائن `PaymentPayload` موقَّع              |
+| من الخادم إلى العميل | `PAYMENT-RESPONSE`  | نتيجة التحقق والتسوية |
 
-في ما يلي قائمة بـ
-[حزم SDK المتاحة لـ 402](#حزم-sdk-ودعمها-لسولانا) مع مستوى دعمها الحالي لسولانا.
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Solana
+    Client->>API: GET /weather
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Note over Client,API: Client picks a requirement and checks its spend limits
+    Client->>API: GET /weather with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator-->>API: Valid payment authorization
+    API->>Facilitator: POST /settle
+    Facilitator->>Solana: Submit transaction
+    Solana-->>Facilitator: Confirmed transaction
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the weather and PAYMENT-RESPONSE
+    %% focal: GET /weather with PAYMENT-SIGNATURE
+```
 
-## حالات الاستخدام
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="10ff8f40eee2">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-light.svg" alt="x402 V2 Flow" />
 
-يُتيح x402 مجموعة واسعة من سيناريوهات المدفوعات الصغيرة والدفع مقابل الاستخدام التي لم تكن مجدية اقتصاديًا قبل البلوكشين. تخيّل نتفليكس تدفع مقابل كل مشاهدة أو سبوتيفاي تدفع مقابل كل أغنية بدلاً من الاشتراكات. فيما يلي بعض الأفكار الممكنة، لكن الطيف الكامل من الإمكانيات مفتوح للخيال:
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2.svg" alt="x402 V2 Flow" />
 
-**الذكاء الاصطناعي وتجارة الوكلاء:**
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm-light.svg" alt="x402 V2 Flow" />
 
-- **وصول وكيل الذكاء الاصطناعي إلى API**: الدفع لكل استدلال LLM أو توليد صور أو استدعاء لـ API نموذج ذكاء اصطناعي (انظر [مثال ACK](#ack))
-- **تحقيق الدخل من خادم MCP**: فرض رسوم على أدوات بروتوكول سياق النموذج ومصادر البيانات وقدرات الوكيل المتخصصة (انظر [MCPay.tech](#mcpaytech))
-- **المدفوعات بين الوكلاء**: تمكين الوكلاء المستقلين من التعامل مع بعضهم البعض مقابل الخدمات والبيانات (انظر [مثال a2a-x402](#a2a-x402-google))
-- **بيانات تدريب الذكاء الاصطناعي المميزة**: بيع الوصول إلى مجموعات البيانات المنتقاة على أساس كل استعلام
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm.svg" alt="x402 V2 Flow" />
+</div>
 
-**المحتوى والوسائط:**
+<p className="sol-caption">تدفق x402 V2</p>
 
-- **المقالات المدفوعة**: فرض مبالغ صغيرة لكل مقالة بدلاً من الاشتراكات الكاملة
-- **بث الفيديو/الصوت**: الدفع لكل مشاهدة أو لكل دقيقة من المحتوى
-- **الصور عالية الدقة**: فتح التنزيلات بالدقة الكاملة بعد الدفع
-(انظر [مثال ACK](#ack)) أو
-[مثال x402 coinbase](https://github.com/x402-foundation/x402/tree/main/typescript/packages/http/paywall)
-- **الوصول إلى النشرات الإخبارية المميزة**: تحقيق الدخل من إصدارات النشرات الإخبارية الفردية
+كائنات البروتوكول هي بيانات نقل. لا تحلّل الترويسات المشفّرة ولا تُنشئها
+بدمج السلاسل النصية؛ استخدم مكتبة عميل أو خادم x402.
 
-**خدمات المطورين:**
+## شبكات سولانا وأصولها
 
-- **قياس استخدام API**: الدفع لكل استدعاء RPC أو استعلام قاعدة بيانات أو وحدة حوسبة (انظر [مثال Corbits](#corbits))
-- **الدوال بدون خادم**: فرض رسوم على تنفيذ الدوال الفردية
+يعرّف x402 V2 الشبكات بمعرّفات
+[CAIP-2](https://chainagnostic.org/CAIPs/caip-2):
 
-**البيانات والتحليلات:**
+| الشبكة | المعرّف                                |
+| ------- | ----------------------------------------- |
+| Mainnet | `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` |
+| Devnet  | `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` |
 
-- **بيانات السوق في الوقت الفعلي**: تغذية أسعار لكل اقتباس أو لكل نقطة بيانات
-- **لوحات التحليلات**: فتح تقارير أو صادرات بيانات محددة
-- **بيانات مستشعرات إنترنت الأشياء**: مدفوعات صغيرة لقراءات المستشعرات من شبكات DePIN
+معرّفات CAIP-2 هذه هي معرّفات بروتوكول، وليست القيمة الكاملة التي تعيدها
+طريقة RPC المسماة `getGenesisHash` في سولانا. تعيد شبكة Mainnet عبر RPC القيمة
+`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`. عند التحقق من أن RPC
+متصل بشبكة Mainnet، قارن استجابته بقيمة genesis hash الكاملة تلك، ثم
+اضبط x402 باستخدام معرّف CAIP-2 الخاص بشبكة Mainnet الوارد في الجدول أعلاه.
 
-**الألعاب والسلع الافتراضية:**
+تحدد متطلبات سولانا عملة SPL أو Token-2022 (mint) في الحقل `asset`، والمستلم
+في `payTo`، والمبلغ بوحدات الرمز الأساسية. وإذا قبلتَ سلسلة سعر
+مثل `"$0.01"`، فإن مكتبة الخادم تحوّلها إلى العملة المستقرة الافتراضية
+المضبوطة.
 
-- **الوصول إلى خادم الألعاب**: الدفع لكل جلسة أو لكل ساعة
-- **تحميلات الإضافات/الأصول**: تحقيق الدخل من المحتوى الذي أنشأه المستخدمون
-- **رسوم الدخول في البطولات**: توزيع آلي لمجموعة الجوائز
+أبرز مخططات سولانا هي:
 
-**متنوع:**
+- **`exact`**: يفوّض العميل المبلغ المحدد بدقة في المتطلب. استخدمه
+  للموارد ذات السعر الثابت ولاستدعاءات API لكل طلب.
+- **`upto`**: يفوّض العميل حداً أقصى ويسوّي البائع الاستخدام الفعلي
+  ضمن ذلك الحد. استخدمه فقط عندما يدعم العميل والخادم والميسِّر
+  جميعاً تنفيذ `upto` على سولانا.
 
-- **تصفية البريد الإلكتروني/الرسائل المباشرة**: اشتراط الدفع للوصول إلى صندوق الوارد الخاص بك (منع البريد العشوائي)
-- **موارد الحوسبة**: الدفع لكل ساعة CPU أو دقيقة GPU أو جيجابايت تخزين
-- **الوصول إلى VPN/البروكسي**: تسعير النطاق الترددي لكل جيجابايت
-- **تنزيلات الملفات لمرة واحدة**: بيع الملفات الرقمية دون تكاليف الاشتراك
-(انظر [مثال ACK](#ack))
+دعم المخططات مسألة تشغيلية وليست نحوية فقط. قبل الإعلان عن زوج
+`(scheme, network)`، تأكد من أن خادم الموارد والميسِّر لديك قادران على
+التحقق من ذلك الزوج وتسويته في بيئة الإنتاج.
 
-الميزة الرئيسية لـ x402 على سولانا هي **انخفاض تكاليف المعاملات** (أجزاء من السنت) مما يجعل المدفوعات الصغيرة الحقيقية قابلة للتطبيق، إضافةً إلى **التسوية الفورية** التي تُتيح التحكم في الوصول في الوقت الفعلي.
+## إنشاء خادم موارد باستخدام Express
 
-## حزم SDK ودعمها لسولانا
-
-هذه قائمة متطورة وسيتم تحديثها مع إصدار المزيد من حزم SDK أو إضافة دعم سولانا.
-
-| SDK / المشروع                           | دعم سولانا           | ملاحظات                                                      | التوثيق / الرابط                                                    |
-| --------------------------------------- | ------------------------ | ---------------------------------------------------------- | ------------------------------------------------------------- |
-| [Corbits](#corbits)                     | نعم                      | حزمة SDK ملائمة لـ 402 على سولانا                           | [التوثيق](https://corbits.dev/)                                  |
-| [MCPay.tech](#mcpaytech)                | نعم                      | الدفع لخوادم MCP بمدفوعات صغيرة                       | [الموقع](https://mcpay.tech/)                                |
-| [PayAI Facilitator](#payai-facilitator) | نعم                      | مُيسِّر x402 مع دعم سولانا                       | [payai.network](https://payai.network/)                       |
-| [Coinbase](#coinbase)                   | نعم / Python قيد التطوير | التطبيق المرجعي لـ Coinbase لبروتوكول x402 | [GitHub](https://github.com/coinbase/x402)                    |
-| [ACK](#ack)                             | في طلب سحب (PR)                    | بروتوكول دفع للوكلاء مع دعم x402                | [GitHub](https://github.com/agentcommercekit/ack)             |
-| [Crossmint](#crossmint)                 | قيد التطوير           | المدفوعات والمحافظ؛ التمويل الوكيل؛ غير مخصص لـ x402      | [crossmint.com](https://www.crossmint.com/)                   |
-| [A2A x402 (Google)](#a2a-x402-google)   | قيد التطوير           | مدفوعات بين الوكلاء باستخدام ذكاء اصطناعي Google                    | [GitHub](https://github.com/google-agentic-commerce/a2a-x402) |
-| [Nexus (Thirdweb)](#nexus-thirdweb)     | قيد التطوير           | غلاف x402 حول مفاتيح API                               | [Nexus](https://nexus.thirdweb.com/)                          |
-| [x402scan](#x402scan)                   | غير متاح (مستكشف)           | مستكشف نظام x402 البيئي (ليس حزمة SDK)                       | [x402scan.com](https://x402scan.com/)                         |
-| [مثال أصيل](#المثال-الأصيل)       | نعم                      | مثال بسيط بدون تبعيات                       | [الأمثلة](https://github.com/Woody4618/x402-solana-examples) |
-
-### Corbits
-
-حزمة SDK مُصمَّمة أولاً لسولانا لتطبيق تدفقات x402 بسرعة على سولانا. راجع التوثيق:
-https://corbits.dev/
-
-مثال يتيح لك الدفع مقابل طلبات RPC على سولانا.
+أنشئ مشروعاً وثبّت حزم x402 V2. يتيح `"type": "module"` للبرامج
+النصية في هذه الصفحة استخدام `await` على المستوى الأعلى:
 
 ```bash
-npm install @faremeter/payment-solana @faremeter/fetch @faremeter/info
-@solana/web3.js
+npm init -y && npm pkg set type=module
+npm install @x402/core @x402/express @x402/svm express
+npm install --save-dev @types/express tsx
 ```
 
-أنشئ ملف `payer-wallet.json` وزوّده ببعض USDC وبعض SOL على الشبكة الرئيسية.
+عيّن مستلماً على سولانا وعنوان URL لميسِّر x402، ثم احمِ مساراً واحداً:
 
-```ts filename=e2e.ts
-import {
-  Keypair,
-  PublicKey,
-  VersionedTransaction,
-  Connection
-} from "@solana/web3.js";
-import { createPaymentHandler } from "@faremeter/payment-solana/exact";
-import { wrap } from "@faremeter/fetch";
-import { lookupKnownSPLToken } from "@faremeter/info/solana";
-import * as fs from "fs";
-
-// Load keypair from file
-const keypairData = JSON.parse(fs.readFileSync("./payer-wallet.json", "utf-8"));
-const keypair = Keypair.fromSecretKey(Uint8Array.from(keypairData));
-
-const network = "mainnet-beta";
-const connection = new Connection("https://api.mainnet.solana.com");
-const usdcInfo = lookupKnownSPLToken(network, "USDC");
-const usdcMint = new PublicKey(usdcInfo.address);
-
-// Create wallet interface
-const wallet = {
-  network,
-  publicKey: keypair.publicKey,
-  updateTransaction: async (tx: VersionedTransaction) => {
-    tx.sign([keypair]);
-    return tx;
-  }
-};
-
-// Setup payment handler
-const handler = createPaymentHandler(wallet, usdcMint, connection);
-const fetchWithPayer = wrap(fetch, { handlers: [handler] });
-
-// Call the API - payment happens automatically
-const response = await fetchWithPayer("https://helius.api.corbits.dev", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getBlockHeight"
-  })
-});
-
-const data = await response.json();
-console.log(data);
-```
-
-```bash
-npx tsx e2e.ts
-```
-
-سيدفع هذا مقابل طلب RPC ويعيد ارتفاع الكتلة مستخدمًا بروتوكول corbits 402.
-
-### Coinbase
-
-[التطبيق المرجعي لـ Coinbase](https://github.com/coinbase/x402) لبروتوكول
-x402 يوفر مكتبات TypeScript وأمثلة لتدفقات العميل والخادم على حدٍّ سواء. يتضمن المستودع اختبارات شاملة من البداية إلى النهاية تغطي 6 سيناريوهات مختلفة لـ SVM (الآلة الافتراضية لسولانا). يشمل التطبيق التحقق من الدفع وتوليد الإيصالات ومعالجة الأخطاء.
-
-الميزات الرئيسية:
-
-- تطبيقات عميل وخادم بـ TypeScript
-- أدوات التحقق من الدفع
-- دعم مخططات دفع متعددة (المبلغ المحدد، والمبلغ الأقصى)
-- مجموعة اختبارات مع أمثلة على معاملات سولانا
-- الفصل بين منطق البروتوكول ومنطق الأعمال
-
-يمكنك العثور على مثال سهل الاستخدام مع خادم وعميل بسيطَين
-[هنا](https://github.com/Woody4618/x402-solana-examples/tree/main/pay-using-coinbase).
-
-```ts filename=server.ts
-const app = express();
-const PORT = 3000;
-
-// Apply x402 payment middleware
-// This automatically handles:
-// - 402 responses with payment requirements
-// - Payment verification (pre-flight checks)
-// - Transaction submission via facilitator
-// - Settlement confirmation
-app.use(
-  paymentMiddleware(RECIPIENT, {
-    // Protected endpoint: requires $0.001 USDC payment
-    "GET /premium": {
-      price: "$0.0001", // Price in USD (converted to USDC)
-      network: "solana-devnet" // Solana devnet
-    },
-
-    // Another endpoint with different price
-    "GET /expensive": {
-      price: "$0.001",
-      network: "solana-devnet"
-    }
-  })
-);
-
-// Protected endpoints - only accessible after payment
-app.get("/premium", (req, res) => {
-  res.json({
-    message: "🎉 Premium content accessed!",
-    data: {
-      secret: "This is premium content",
-      timestamp: new Date().toISOString()
-    }
-  });
-});
-```
-
-دعم Python قيد التطوير مع توفر مثال عملي من البداية إلى النهاية
-[هنا](https://github.com/Woody4618/x402/tree/solana-python).
-
-### ACK
-
-يدعم Agent Commerce Kit (ACK) بروتوكول x402 لكنه يضيف طبقات حيوية لاقتصاد الوكلاء: هوية وكيل قابلة للتحقق (ACK-ID) باستخدام W3C DIDs/VCs وإيصالات مؤمَّنة تشفيريًا (ACK-Pay) كبيانات اعتماد قابلة للتحقق. يُتيح هذا للوكلاء إثبات الملكية والمصادقة باستقلالية وإنشاء إثباتات دفع جاهزة للامتثال، مما يعالج أزمة الهوية وعقبات المعاملات التي تحول دون مشاركة وكلاء الذكاء الاصطناعي في التجارة.
-
-![مخطط تدفق ACK](/assets/guides/x402/ack-flow-diagram.png)
-
-يوجد طلب سحب (PR) مع مثال شامل من البداية إلى النهاية لم يُدمج بعد لكنه يعمل. يوجد أيضًا [مثال مباشر](https://solana-paywal.vercel.app/) يوضح كيفية حجب الصور بالدفع وصندوق موسيقى وAPI قادر على تحريك الصور. يمكن العثور على الكود المصدري للأمثلة إلى جانب بوت تويتر يستخدم الـ API لتحريك الصور في التسلسل الزمني [هنا](https://github.com/Woody4618/solana-paywal-x402).
-
-### MCPay.tech
-
-مدفوعات صغيرة بالدفع لكل طلب لخوادم MCP (بروتوكول سياق النموذج) باستخدام تدفقات مشابهة لـ x402. يُمكّن المطورين من تحقيق الدخل من أدوات MCP والموارد بالمطالبة بمدفوعات صغيرة لكل استدعاء API أو استدعاء أداة، مما يُسهّل فرض رسوم على وصول وكيل الذكاء الاصطناعي إلى مصادر البيانات المميزة والأدوات المتخصصة أو الموارد الحاسوبية. الموقع: https://mcpay.tech/
-
-### PayAI Facilitator
-
-مُيسِّر x402 مُصمَّم أولاً لسولانا مع تاجر صدى مباشر لاختبار المدفوعات واستردادها. يتولى PayAI في الوقت الحالي تغطية جميع رسوم المعاملات. الموقع:
-https://payai.network/
-
-### A2A x402 (Google)
-
-مبادرة 402 بين الوكلاء تستكشف تدفقات دفع مطلوبة موحّدة. دعم سولانا قيد التطوير حاليًا ويمكن العثور على مثال دردشة يعمل
-[هنا](https://github.com/Woody4618/a2a-x402/tree/solana)
-
-### Crossmint
-
-Crossmint هي منصة شاملة للشركات والوكلاء لدمج مسارات التشفير — بما في ذلك المحافظ وبوابات الدخول وتنسيق العملات المستقرة والمزيد. دعم x402 على سولانا قيد التطوير حاليًا ومن المقرر اكتماله بحلول 30.10.2025. الموقع: https://www.crossmint.com/
-
-### x402scan
-
-مستكشف لنظام x402 البيئي يوفر إحصائيات شاملة وقوائم مشاريع وتحليلات لتطبيقات x402. تتبع أحجام المعاملات واكتشف التجار النشطين وراقب نمو نقاط النهاية التي تتطلب الدفع عبر شبكات مختلفة. الموقع: https://x402scan.com/
-
-### Nexus (Thirdweb)
-
-يطور Thirdweb Nexus غلاف x402 حول مفاتيح API (قيد التطوير حاليًا). الموقع: https://nexus.thirdweb.com/
-
-## المثال الأصيل
-
-مثال أصيل بدون تبعيات مع خادم وعميل بسيطَين.
-
-يمكنك استنساخ المستودع وتشغيل المثال:
-
-```bash
-git clone https://github.com/Woody4618/x402-solana-examples
-
-npm install
-
-# Terminal 1: Start server
-npm run usdc:server
-
-# Terminal 2: Run client (requires devnet USDC)
-npm run usdc:client
-```
-
-### نظرة عامة على التدفق
-
-1. يطلب العميل `/premium`.
-2. يردّ الخادم بـ 402 مع شروط الدفع: المستلم والمبلغ.
-3. ينشئ العميل معاملة مع تعليمة تحويل إلى المستلم.
-4. يُعيد العميل محاولة `/premium` مع حمولة المعاملة.
-5. يتحقق الخادم من المعاملة ويرسلها إلى الشبكة.
-6. بمجرد التأكيد، يردّ الخادم بـ 200.
-
-**البديل الخاص بـ سولانا:** على سولانا، يمكنك تنفيذ نوع مختلف حيث يقوم
-العميل بإرسال المعاملة مباشرةً إلى الشبكة مع تعليمة مذكرة
-(بدلاً من إرسالها إلى الخادم)، ثم يرسل توقيع المعاملة فقط
-إلى الخادم للتحقق منه. يحل هذا مشكلة انقطاع الاتصال—إذا انقطع اتصال العميل بعد الدفع ولكن قبل
-aستلام المحتوى، يمكنه إعادة المحاولة بنفس التوقيع بما أن الدفع
-مؤكد بالفعل على السلسلة. غير أن هذا النهج يحيد عن تدفق معيار x402.org
-القياسي (الذي يتوقع من الخادم بث المعاملة)، لذا نستخدم
-النهج القياسي في هذا المثال.
-
-ملاحظة: لم يخضع كود هذا المثال لأي تدقيق وليس جاهزاً للإنتاج، وهو
-لأغراض توضيحية فحسب. يُظهر أنه يمكنك تنفيذ x402 بدون
-تبعيات وبدون استخدام ميسّر. استخدام ميسّر أمر مفيد لأنه
-يخفي التعقيد ويمكنه تولي رسوم المعاملات، لكنه قد يكون أيضاً
-nقطة فشل واحدة، كما في حالة نفاد أموال محفظة الميسّر
-مثلاً. يقوم خادم المثال بإرسال المعاملات الموقعة من العميل. قد تحتاج إلى
-validator هذه المعاملات.
-
-### الخادم الأدنى (Express)
-
-```ts filename=server.ts
-// x402-compliant server with USDC (SPL Token) payments
+```ts server.ts
 import express from "express";
-import { Connection, PublicKey, Transaction } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID, getAssociatedTokenAddress } from "@solana/spl-token";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { paymentMiddleware, x402ResourceServer } from "@x402/express";
+import { ExactSvmScheme } from "@x402/svm/exact/server";
 
-const connection = new Connection("https://api.devnet.solana.com", "confirmed");
+const network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+const payTo = process.env.SOLANA_PAY_TO;
+const facilitatorUrl = process.env.FACILITATOR_URL;
 
-// Devnet USDC mint address
-const USDC_MINT = new PublicKey("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
-
-// Your recipient wallet address (same as SOL example)
-const RECIPIENT_WALLET = new PublicKey(
-  "seFkxFkXEY9JGEpCyPfCWTuPZG9WK6ucf95zvKCfsRX"
-);
-
-// Derive the recipient's USDC token account (Associated Token Account)
-const RECIPIENT_TOKEN_ACCOUNT = await getAssociatedTokenAddress(
-  USDC_MINT,
-  RECIPIENT_WALLET
-);
-
-// Picking a small USDC price
-const PRICE_USDC = 100; // 0.0001 USDC
-
-const app = express();
-app.use(express.json());
-
-// x402 endpoint - Quote or verify payment
-app.get("/premium", async (req, res) => {
-  const xPaymentHeader = req.header("X-Payment");
-
-  // If client provided X-Payment header, verify and submit transaction
-  if (xPaymentHeader) {
-    try {
-      // Decode base64 and parse JSON (x402 standard)
-      const paymentData = JSON.parse(
-        Buffer.from(xPaymentHeader, "base64").toString("utf-8")
-      ) as {
-        x402Version: number;
-        scheme: string;
-        network: string;
-        payload: {
-          serializedTransaction: string;
-        };
-      };
-
-      console.log("Received USDC payment proof from client");
-      console.log(`  Network: ${paymentData.network}`);
-
-      // Deserialize the transaction
-      const txBuffer = Buffer.from(
-        paymentData.payload.serializedTransaction,
-        "base64"
-      );
-      const tx = Transaction.from(txBuffer);
-
-      console.log("Verifying SPL Token transfer instructions...");
-
-      // Step 1: Introspect and decode SPL Token transfer instruction
-      const instructions = tx.instructions;
-      let validTransfer = false;
-      let transferAmount = 0;
-
-      for (const ix of instructions) {
-        // Check if this is a Token Program instruction
-        if (ix.programId.equals(TOKEN_PROGRAM_ID)) {
-          // SPL Token Transfer instruction layout:
-          // [0] = instruction type (3 for Transfer)
-          // [1-8] = amount (u64, little-endian)
-          if (ix.data.length >= 9 && ix.data[0] === 3) {
-            // Read the amount (u64 in little-endian, starts at byte 1)
-            transferAmount = Number(ix.data.readBigUInt64LE(1));
-
-            // Verify accounts: [source, destination, owner]
-            if (ix.keys.length >= 2) {
-              const destAccount = ix.keys[1].pubkey;
-              if (
-                destAccount.equals(RECIPIENT_TOKEN_ACCOUNT) &&
-                transferAmount >= PRICE_USDC
-              ) {
-                validTransfer = true;
-                console.log(
-                  `  ✓ Valid USDC transfer: ${transferAmount / 1000000} USDC`
-                );
-                console.log(`    To: ${RECIPIENT_TOKEN_ACCOUNT.toBase58()}`);
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (!validTransfer) {
-        return res.status(402).json({
-          error:
-            "Transaction does not contain valid USDC transfer to recipient with correct amount",
-          details:
-            transferAmount > 0
-              ? `Found transfer of ${transferAmount}, expected ${PRICE_USDC}`
-              : "No valid token transfer instruction found"
-        });
-      }
-
-      // Step 2: Simulate the transaction BEFORE submitting
-      console.log("Simulating transaction...");
-      try {
-        const simulation = await connection.simulateTransaction(tx);
-
-        if (simulation.value.err) {
-          console.error("Simulation failed:", simulation.value.err);
-          return res.status(402).json({
-            error: "Transaction simulation failed",
-            details: simulation.value.err,
-            logs: simulation.value.logs
-          });
-        }
-
-        console.log("  ✓ Simulation successful");
-      } catch (simError) {
-        console.error("Simulation error:", simError);
-        return res.status(402).json({
-          error: "Failed to simulate transaction",
-          details:
-            simError instanceof Error ? simError.message : "Unknown error"
-        });
-      }
-
-      // Step 3: Submit the transaction (only if verified and simulated successfully)
-      // Note: Solana blockchain automatically rejects duplicate transaction signatures
-      console.log("Submitting transaction to network...");
-
-      const signature = await connection.sendRawTransaction(txBuffer, {
-        skipPreflight: false,
-        preflightCommitment: "confirmed"
-      });
-
-      console.log(`Transaction submitted: ${signature}`);
-
-      // Wait for confirmation
-      const confirmation = await connection.confirmTransaction(
-        signature,
-        "confirmed"
-      );
-
-      if (confirmation.value.err) {
-        return res.status(402).json({
-          error: "Transaction failed onchain",
-          details: confirmation.value.err
-        });
-      }
-
-      // Fetch the transaction to verify payment details
-      const confirmedTx = await connection.getTransaction(signature, {
-        commitment: "confirmed",
-        maxSupportedTransactionVersion: 0
-      });
-
-      if (!confirmedTx) {
-        return res.status(402).json({
-          error: "Could not fetch confirmed transaction"
-        });
-      }
-
-      // Verify token balance changes from transaction metadata
-      const postTokenBalances = confirmedTx.meta?.postTokenBalances ?? [];
-      const preTokenBalances = confirmedTx.meta?.preTokenBalances ?? [];
-
-      // Find the recipient's token account in the balance changes
-      let amountReceived = 0;
-      for (let i = 0; i < postTokenBalances.length; i++) {
-        const postBal = postTokenBalances[i];
-        const preBal = preTokenBalances.find(
-          (pre) => pre.accountIndex === postBal.accountIndex
-        );
-
-        // Check if this is the recipient's account
-        const accountKey =
-          confirmedTx.transaction.message.staticAccountKeys[
-            postBal.accountIndex
-          ];
-        if (accountKey && accountKey.equals(RECIPIENT_TOKEN_ACCOUNT)) {
-          const postAmount = postBal.uiTokenAmount.amount;
-          const preAmount = preBal?.uiTokenAmount.amount ?? "0";
-          amountReceived = Number(postAmount) - Number(preAmount);
-          break;
-        }
-      }
-
-      if (amountReceived < PRICE_USDC) {
-        return res.status(402).json({
-          error: `Insufficient payment: received ${amountReceived}, expected ${PRICE_USDC}`
-        });
-      }
-
-      console.log(
-        `Payment verified: ${amountReceived / 1000000} USDC received`
-      );
-      console.log(
-        `View transaction: https://explorer.solana.com/tx/${signature}?cluster=devnet`
-      );
-
-      // Payment verified! Return premium content
-      return res.json({
-        data: "Premium content - USDC payment verified!",
-        paymentDetails: {
-          signature,
-          amount: amountReceived,
-          amountUSDC: amountReceived / 1000000,
-          recipient: RECIPIENT_TOKEN_ACCOUNT.toBase58(),
-          explorerUrl: `https://explorer.solana.com/tx/${signature}?cluster=devnet`
-        }
-      });
-    } catch (e) {
-      console.error("Payment verification error:", e);
-      return res.status(402).json({
-        error: "Payment verification failed",
-        details: e instanceof Error ? e.message : "Unknown error"
-      });
-    }
-  }
-
-  // No payment provided - return 402 with payment details
-  console.log("New USDC payment quote requested");
-
-  return res.status(402).json({
-    payment: {
-      recipientWallet: RECIPIENT_WALLET.toBase58(),
-      tokenAccount: RECIPIENT_TOKEN_ACCOUNT.toBase58(),
-      mint: USDC_MINT.toBase58(),
-      amount: PRICE_USDC,
-      amountUSDC: PRICE_USDC / 1000000,
-      cluster: "devnet",
-      message: "Send USDC to the token account"
-    }
-  });
-});
-
-app.listen(3001, () => console.log("x402 USDC server listening on :3001"));
-```
-
-### العميل الأدنى (Node)
-
-```ts filename=client.ts
-import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
-import {
-  createTransferInstruction,
-  getOrCreateAssociatedTokenAccount,
-  createAssociatedTokenAccountInstruction,
-  getAccount
-} from "@solana/spl-token";
-import fetch from "node-fetch";
-import { readFileSync } from "fs";
-
-const connection = new Connection("https://api.devnet.solana.com", "confirmed");
-
-const keypairData = JSON.parse(
-  readFileSync("./pay-in-usdc/client.json", "utf-8")
-);
-const payer = Keypair.fromSecretKey(Uint8Array.from(keypairData));
-
-async function run() {
-  // 1) Request payment quote from server
-  const quote = await fetch("http://localhost:3001/premium");
-  const q = (await quote.json()) as {
-    payment: {
-      tokenAccount: string;
-      mint: string;
-      amount: number;
-      amountUSDC: number;
-      cluster: string;
-    };
-  };
-  if (quote.status !== 402) throw new Error("Expected 402 quote");
-
-  const recipientTokenAccount = new PublicKey(q.payment.tokenAccount);
-  const mint = new PublicKey(q.payment.mint);
-  const amount = q.payment.amount;
-
-  console.log("USDC Payment required:");
-  console.log(`  Recipient Token Account: ${q.payment.tokenAccount}`);
-  console.log(`  Mint (USDC): ${q.payment.mint}`);
-  console.log(
-    `  Amount: ${q.payment.amountUSDC} USDC (${amount} smallest units)`
-  );
-
-  // 2) Get or create the payer's associated token account
-  console.log("\nChecking/creating associated token account...");
-  const payerTokenAccount = await getOrCreateAssociatedTokenAccount(
-    connection,
-    payer,
-    mint,
-    payer.publicKey
-  );
-
-  console.log(`  Payer Token Account: ${payerTokenAccount.address.toBase58()}`);
-
-  // Check if payer has enough USDC
-  const balance = await connection.getTokenAccountBalance(
-    payerTokenAccount.address
-  );
-  console.log(`  Current Balance: ${balance.value.uiAmountString} USDC`);
-
-  if (Number(balance.value.amount) < amount) {
-    throw new Error(
-      `Insufficient USDC balance. Have: ${balance.value.uiAmountString}, Need: ${q.payment.amountUSDC}`
-    );
-  }
-
-  // 3) Check if recipient token account exists, create if not
-  console.log("\nChecking recipient token account...");
-  let recipientAccountExists = false;
-  try {
-    await getAccount(connection, recipientTokenAccount);
-    recipientAccountExists = true;
-    console.log("  ✓ Recipient token account exists");
-  } catch (error) {
-    console.log("  ⚠ Recipient token account doesn't exist, will create it");
-  }
-
-  // 4) Create USDC transfer transaction (but DON'T submit it)
-  const { blockhash } = await connection.getLatestBlockhash();
-  const tx = new Transaction({
-    feePayer: payer.publicKey,
-    blockhash,
-    lastValidBlockHeight: (await connection.getLatestBlockhash())
-      .lastValidBlockHeight
-  });
-
-  // Add create account instruction if needed
-  if (!recipientAccountExists) {
-    // We need to know the recipient wallet address to create the ATA
-    // The server should provide this, so let's get it from the wallet address
-    // Usually the server will already have the token account, but to be sure for the examples
-    // lets create one.
-    const recipientWallet = new PublicKey(
-      "seFkxFkXEY9JGEpCyPfCWTuPZG9WK6ucf95zvKCfsRX"
-    );
-
-    const createAccountIx = createAssociatedTokenAccountInstruction(
-      payer.publicKey, // payer
-      recipientTokenAccount, // associated token account address
-      recipientWallet, // owner
-      mint // mint
-    );
-
-    tx.add(createAccountIx);
-    console.log("  + Added create token account instruction");
-  }
-
-  // Add transfer instruction
-  const transferIx = createTransferInstruction(
-    payerTokenAccount.address, // source
-    recipientTokenAccount, // destination
-    payer.publicKey, // owner
-    amount // amount in smallest units
-  );
-
-  tx.add(transferIx);
-
-  // Sign the transaction (but don't send it, the server will do that)
-  tx.sign(payer);
-
-  // Serialize the signed transaction
-  const serializedTx = tx.serialize().toString("base64");
-
-  console.log("\nTransaction created and signed (not submitted yet)");
-  console.log(`  Instructions: ${tx.instructions.length}`);
-
-  // 4) Send X-Payment header with serialized transaction (x402 standard)
-  const paymentProof = {
-    x402Version: 1,
-    scheme: "exact",
-    network:
-      q.payment.cluster === "devnet" ? "solana-devnet" : "solana-mainnet",
-    payload: {
-      serializedTransaction: serializedTx
-    }
-  };
-
-  // Base64 encode the payment proof
-  const xPaymentHeader = Buffer.from(JSON.stringify(paymentProof)).toString(
-    "base64"
-  );
-
-  console.log(
-    "\nSending payment proof to server (server will submit transaction)..."
-  );
-  const paid = await fetch("http://localhost:3001/premium", {
-    headers: {
-      "X-Payment": xPaymentHeader
-    }
-  });
-
-  const result = (await paid.json()) as {
-    data?: string;
-    error?: string;
-    paymentDetails?: {
-      signature: string;
-      amount: number;
-      amountUSDC: number;
-      recipient: string;
-      explorerUrl: string;
-    };
-  };
-
-  console.log("\nServer response:");
-  console.log(result);
-
-  // Display explorer link if payment was successful
-  if (result.paymentDetails?.explorerUrl) {
-    console.log("\n🔗 View transaction on Solana Explorer:");
-    console.log(result.paymentDetails.explorerUrl);
-  }
+if (!payTo || !facilitatorUrl) {
+  throw new Error("Set SOLANA_PAY_TO and FACILITATOR_URL");
 }
 
-run().catch(console.error);
+const facilitator = new HTTPFacilitatorClient({ url: facilitatorUrl });
+const resourceServer = new x402ResourceServer(facilitator).register(
+  network,
+  new ExactSvmScheme()
+);
+
+const app = express();
+
+app.use(
+  paymentMiddleware(
+    {
+      "GET /weather": {
+        accepts: [
+          {
+            scheme: "exact",
+            price: "$0.001",
+            network,
+            payTo
+          }
+        ],
+        description: "Weather data",
+        mimeType: "application/json"
+      }
+    },
+    resourceServer
+  )
+);
+
+app.get("/weather", (_req, res) => {
+  res.json({ weather: "sunny", temperature: 21 });
+});
+
+app.listen(4021, () => {
+  console.log("x402 API listening on http://127.0.0.1:4021");
+});
 ```
 
-### التحسينات
+شغّل الخادم باستخدام محفظة المستلم وميسِّر. على Devnet يمكنك
+استخدام الميسِّر العام على `https://x402.org/facilitator`. فهو يدعم
+مخطط `exact` على سولانا Devnet ويدفع رسوم الشبكة عند تسوية
+الدفعة:
 
-- فكّر في إعادة JWT بعد الدفع حتى يتمكن العملاء من إعادة استخدام الوصول لفترة وجيزة.
-  يجعل ACK ذلك أمراً سهلاً للغاية.
-- تأكد من عدم تسرب مفاتيحك وضعها في متغيرات البيئة.
+```bash
+SOLANA_PAY_TO=<YOUR_WALLET_ADDRESS> FACILITATOR_URL=https://x402.org/facilitator npx tsx server.ts
+```
+
+سيتلقى أي طلب عادي الآن متطلب دفع بصيغة V2:
+
+```bash
+curl -i http://127.0.0.1:4021/weather
+```
+
+يجب أن يُدرج الميسِّر دعم `exact` لشبكة سولانا المضبوطة في
+نقطة النهاية `/supported` (`curl https://x402.org/facilitator/supported`) قبل
+أن يتمكن العميل من إكمال هذا المثال.
+
+قبل الإعلان عن المسار، أنشئ associated token account للمستلم
+لعملة mint المقبولة. جهّزه بطريقة متماثلة القدرة (idempotent) أثناء الإعداد وحدد أي
+حساب سيموّل rent الخاص به. قد يتكفّل الميسِّر برسوم معاملة التسوية،
+لكن ذلك لا يعني أنه سينشئ حساب المستلم أو يموّل
+rent الخاص به.
+
+ينشئ هذا البرنامج النصي حساب USDC على Devnet للعنوان `SOLANA_PAY_TO` باستخدام
+تعليمة الإنشاء متماثلة القدرة، لذا فإن تشغيله مرة أخرى لا يغيّر شيئاً. يدفع
+keypair الخاص بـ CLI سولانا في `~/.config/solana/id.json` قيمة rent؛ موّله بعملة
+SOL الخاصة بـ Devnet من [faucet.solana.com](https://faucet.solana.com):
+
+```bash
+npm install @solana/kit@^8 @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+```
+
+```ts create-recipient-account.ts
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import {
+  address,
+  createClient,
+  createKeyPairSignerFromBytes
+} from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenIdempotentInstructionAsync,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const payTo = address(process.env.SOLANA_PAY_TO!);
+const usdcMint = address("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(readFileSync(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+// Succeeds whether or not the account already exists
+await client.sendTransaction([
+  await getCreateAssociatedTokenIdempotentInstructionAsync({
+    payer,
+    owner: payTo,
+    mint: usdcMint
+  })
+]);
+
+const [recipientAccount] = await findAssociatedTokenPda({
+  owner: payTo,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+console.log("Recipient USDC account:", recipientAccount);
+```
+
+## إنشاء عميل يدعم الدفع
+
+ثبّت عميل fetch وتبعيات موقّع سولانا. تتطلب `@x402/svm` الإصدار
+`@solana/kit` 8 أو أحدث:
+
+```bash
+npm install @scure/base @solana/kit@^8 @x402/fetch @x402/svm
+```
+
+يوقّع العميل باستخدام keypair مخصص للاستخدام المؤقت على Devnet، ويقرؤه كمفتاح
+سري بصيغة base58 من `SOLANA_PRIVATE_KEY`. أنشئ واحداً باستخدام CLI سولانا وشفّره
+(نفّذ هذا في مجلد المشروع حيث ثُبّتت `@scure/base`):
+
+```bash
+solana-keygen new --no-bip39-passphrase --outfile client.json
+export SOLANA_PRIVATE_KEY=$(node --input-type=module -e '
+import { base58 } from "@scure/base";
+import { readFileSync } from "node:fs";
+console.log(base58.encode(new Uint8Array(JSON.parse(readFileSync("client.json", "utf8")))));
+')
+```
+
+أرسل USDC على Devnet إلى عنوان العميل (`solana-keygen pubkey client.json`)
+من [صنبور Circle](https://faucet.circle.com)، مع اختيار سولانا Devnet. لا يحتاج
+العميل إلى SOL: فالميسِّر يدفع رسوم المعاملة.
+
+لا يقبل العميل أدناه سوى متطلبات USDC على Devnet التي لا تتجاوز `0.01` USDC
+(`10,000` وحدة أساسية) قبل تسجيل مخطط سولانا:
+
+```ts client.ts
+import { base58 } from "@scure/base";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+import { x402Client, wrapFetchWithPayment } from "@x402/fetch";
+import { ExactSvmScheme } from "@x402/svm/exact/client";
+
+const secret = process.env.SOLANA_PRIVATE_KEY;
+
+if (!secret) {
+  throw new Error("Set SOLANA_PRIVATE_KEY for this development example");
+}
+
+const signer = await createKeyPairSignerFromBytes(base58.decode(secret));
+const client = new x402Client();
+
+client.registerPolicy((_version, requirements) =>
+  requirements.filter(
+    ({ network, asset, amount }) =>
+      network === "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" &&
+      asset === "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU" &&
+      BigInt(amount) <= 10_000n
+  )
+);
+client.register("solana:*", new ExactSvmScheme(signer));
+
+const fetchWithPayment = wrapFetchWithPayment(fetch, client);
+const response = await fetchWithPayment("http://127.0.0.1:4021/weather");
+
+if (!response.ok) {
+  throw new Error(`Request failed with ${response.status}`);
+}
+
+console.log(await response.json());
+console.log(response.headers.get("PAYMENT-RESPONSE"));
+```
+
+مع تشغيل الخادم، ادفع مقابل طلب واحد:
+
+```bash
+npx tsx client.ts
+```
+
+<Danger>
+  **استخدم موقّعاً مقيّداً في بيئة الإنتاج**
+
+  لا يُقبل مفتاح البيئة إلا لحساب تطوير مؤقت. ينبغي أن تتلقى وكلاء
+  الإنتاج واجهة توقيع ذات حدود لكل دفعة وحدود تراكمية، لا مادة
+  المفتاح الخاص الخام.
+</Danger>
+
+## متطلبات التحقق
+
+بالنسبة إلى مخطط `exact` على سولانا، لا يقتصر التحقق على التأكد من أن
+للمعاملة توقيعاً صالحاً. يجب أن يفرض المتحقق تخطيط التعليمات المتوقع،
+والمبلغ، وmint، وassociated token account الخاص بالمستلم، وصلاحية التحويل،
+وحدود ميزانية الحوسبة، وقيود دافع الرسوم.
+
+تحقق أيضاً مما يلي:
+
+- تطابق الحمولة المتطلب المحدد والمورد المطلوب.
+- الشبكة والأصل مدرجان في القائمة المسموح بها لدى خدمتك.
+- التفويض غير منتهي الصلاحية ولم تُعد إرساله.
+- تبلغ التسوية مستوى التأكيد المطلوب قبل التنفيذ.
+- لا يمكن لإعادة المحاولة أن تسوّي عملية الشراء نفسها أو تنفّذها مرتين.
+
+استخدم حزمة SDK المرجعية أو تنفيذاً مطابقاً بدلاً من كتابة متحقق
+جزئي من المعاملات.
+
+## الخطوات التالية
+
+<Columns cols={2}>
+  <Card title="دليل تعليمي: حماية نقطة نهاية بجدار دفع" href="/developers/docs/payments/paywall-api">
+    أنشئ نقطة نهاية محمية بجدار دفع خطوة بخطوة على شبكة محلية، مع إظهار كل
+    عملية تحقق من الدفع.
+  </Card>
+  <Card
+    title="دع وكيلاً يدفع (x402)"
+    href="/developers/docs/payments/pay-sh#let-an-agent-pay-x402"
+  >
+    أكمل عملية دفع واحدة عبر x402 V2 على واجهة API تجريبية محلية دون نقل
+    أموال حقيقية.
+  </Card>
+  <Card title="كن ميسِّر x402" href="/developers/docs/tools/x402-facilitator" arrow>
+    قارن بين التحقق والتسوية المُدارين والمستضافين ذاتياً وداخل العملية.
+  </Card>
+  <Card title="استخدام x402 مع Kora" href="/developers/docs/tools/kora/guides/x402" arrow>
+    شغّل ميسِّراً مرجعياً مع سياسة معاملات سولانا وتكفّل الرسوم
+    المقدَّمين من Kora.
+  </Card>
+</Columns>
+
+## مراجع البروتوكول
+
+- [مواصفات بروتوكول x402](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [نقل HTTP في x402](https://github.com/x402-foundation/x402/blob/main/specs/transports-v2/http.md)
+- [مخطط x402 exact لسولانا](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_svm.md)

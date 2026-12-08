@@ -3,17 +3,122 @@ title: Cross-Program Invocation
 description: Cara menguji program yang memanggil program lain
 ---
 
+## Program yang Diuji
+
+Pengujian di bawah ini memuat dua program: callee yang mencatat pesan, dan caller
+yang memanggil callee, yang ID programnya diterimanya sebagai akun. Letakkan keduanya
+dalam satu workspace Cargo, sehingga `cargo build-sbf` menulis `caller.so` dan
+`callee.so` ke folder bersama `target/deploy/`:
+
+```
+cpi-example/
+├── Cargo.toml
+├── callee/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── caller/
+    ├── Cargo.toml
+    ├── src/lib.rs
+    └── tests/cpi_test.rs
+```
+
+Workspace `Cargo.toml` menetapkan `resolver = "2"`. Tanpanya, Cargo menerapkan
+fitur dependensi pengujian ke build program, dan `cargo build-sbf` gagal
+begitu LiteSVM menjadi dev-dependency:
+
+```toml Cargo.toml
+[workspace]
+members = ["callee", "caller"]
+resolver = "2"
+```
+
+Kedua program memiliki `Cargo.toml` yang sama, kecuali nama paketnya:
+
+```toml caller/Cargo.toml
+[package]
+name = "caller"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.2.0"
+```
+
+```rust callee/src/lib.rs
+use solana_program::{
+    account_info::AccountInfo, entrypoint, entrypoint::ProgramResult, msg, pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    _accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    msg!("Callee invoked");
+    Ok(())
+}
+```
+
+```rust caller/src/lib.rs
+use solana_program::{
+    account_info::{next_account_info, AccountInfo},
+    entrypoint,
+    entrypoint::ProgramResult,
+    instruction::Instruction,
+    msg,
+    program::invoke,
+    pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let accounts_iter = &mut accounts.iter();
+    let _payer = next_account_info(accounts_iter)?;
+    let callee_program = next_account_info(accounts_iter)?;
+
+    msg!("Caller invoking callee");
+    // Invoke the callee program, whose ID arrives as the second account
+    invoke(
+        &Instruction::new_with_bytes(*callee_program.key, &[], vec![]),
+        &[callee_program.clone()],
+    )?;
+    Ok(())
+}
+```
+
+Tambahkan dependensi pengujian ke caller, lalu bangun kedua program dari
+root workspace. Menambahkannya sebelum build pertama memungkinkan Cargo menyelesaikan
+dependensi program dan pengujian secara bersamaan:
+
+```bash
+cd caller
+cargo add --dev litesvm solana-sdk@4
+cargo add --dev solana-system-interface --features bincode
+cd ..
+cargo build-sbf
+```
+
 ## Pengujian Lengkap
 
-```rust title="tests/cpi_test.rs"
+```rust caller/tests/cpi_test.rs
 use litesvm::LiteSVM;
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
     signature::{Keypair, Signer},
     transaction::Transaction,
-    system_program,
 };
+use solana_system_interface::program as system_program;
 
 #[test]
 fn test_cross_program_invocation() {
@@ -25,12 +130,12 @@ fn test_cross_program_invocation() {
 
     svm.add_program(
         caller_program,
-        include_bytes!("../target/deploy/caller.so")
+        include_bytes!("../../target/deploy/caller.so")
     ).unwrap();
 
     svm.add_program(
         callee_program,
-        include_bytes!("../target/deploy/callee.so")
+        include_bytes!("../../target/deploy/callee.so")
     ).unwrap();
 
     // Setup accounts
@@ -45,7 +150,7 @@ fn test_cross_program_invocation() {
             AccountMeta::new_readonly(callee_program, false),
             AccountMeta::new_readonly(system_program::id(), false),
         ],
-        data: vec![1], // Instruction to trigger CPI
+        data: vec![], // The caller ignores instruction data
     };
 
     let tx = Transaction::new_signed_with_payer(
@@ -75,23 +180,21 @@ fn test_cross_program_invocation() {
 }
 ```
 
-## Poin-Poin Utama
+## Poin Penting
 
-1. **Beberapa Program**: Deploy semua program yang terlibat dalam rantai Cross
-   Program Invocation
-2. **ID Program**: Masukkan ID program yang dipanggil sebagai akun dalam
-   instruksi
-3. **System Program**: Sering diperlukan untuk operasi Cross Program Invocation
-   (transfer, pembuatan akun, dll.)
-4. **Verifikasi Log**: Periksa log untuk memastikan semua program dalam rantai
-   panggilan telah dieksekusi
+1. **Beberapa Program**: Deploy semua program yang terlibat dalam rantai CPI
+2. **ID Program**: Teruskan ID program callee sebagai akun dalam instruksi
+3. **System Program**: Sering diperlukan untuk operasi CPI (transfer, pembuatan akun,
+   dll.)
+4. **Verifikasi Log**: Periksa log untuk memverifikasi bahwa semua program dalam rantai panggilan
+   telah dieksekusi
 
-Untuk informasi deployment yang lebih lengkap, baca
-[bagian ini](/docs/tools/litesvm/testing-your-program/deploy).
+Untuk informasi deployment yang lebih mendetail, baca
+[bagian ini](/developers/docs/tools/litesvm/testing-your-program/deploy).
 
-## Memahami Log Cross Program Invocation
+## Memahami Log CPI
 
-Saat Cross Program Invocation terjadi, Anda akan melihat log seperti:
+Saat CPI terjadi, Anda akan melihat log seperti:
 
 ```
 Program A invoke [1]
@@ -100,4 +203,4 @@ Program B success
 Program A success
 ```
 
-Angka dalam tanda kurung menunjukkan kedalaman pemanggilan.
+Angka dalam tanda kurung menunjukkan kedalaman panggilan.

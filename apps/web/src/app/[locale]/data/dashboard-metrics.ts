@@ -61,11 +61,18 @@ export function getKpiCharts(
   visibleCharts: readonly ChartDefinition[],
   isRpcTab: boolean,
 ) {
-  return isRpcTab
-    ? visibleCharts
-        .filter((chart) => chart.valueLabel === "Milliseconds")
-        .slice(0, kpiCount)
-    : visibleCharts.slice(0, kpiCount);
+  if (isRpcTab) {
+    return visibleCharts
+      .filter((chart) => chart.valueLabel === "Milliseconds")
+      .slice(0, kpiCount);
+  }
+  const ordered = visibleCharts.filter((c) => c.kpiOrder !== undefined);
+  if (ordered.length > 0) {
+    return [...ordered]
+      .sort((a, b) => (a.kpiOrder ?? 99) - (b.kpiOrder ?? 99))
+      .slice(0, kpiCount);
+  }
+  return visibleCharts.slice(0, kpiCount);
 }
 
 export function filterRowsForCharts(

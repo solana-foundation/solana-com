@@ -1,46 +1,158 @@
 ---
 title: Overzicht
-description: Overzicht van het Solana-abonnementenprogramma.
+description: Overzicht van het Solana Subscriptions-programma.
+anchorAliases:
+  on-chain-events: onchain-events
 ---
 
 Het Subscriptions Delegation Program stelt ontwikkelaars in staat om gebruikers
-toe te staan toekomstige tokenoverdrachten vanuit hun wallets te autoriseren met
-duidelijke limieten. Het is ontworpen voor terugkerende betalingen,
-abonnementen, handelaarsfacturering en andere stromen waarbij een gebruiker niet
-elke overdracht handmatig hoeft te ondertekenen.
+toekomstige tokenoverdrachten vanuit hun wallets te laten autoriseren met duidelijke limieten.
+Het is ontworpen voor terugkerende betalingen, abonnementen, merchant-facturering en andere
+flows waarbij een gebruiker niet elke overdracht handmatig hoeft te ondertekenen.
 
 ## Doel
 
-Solana token accounts kunnen een andere authority goedkeuren om tokens te
-verplaatsen, maar elk token account kan slechts één goedgekeurde authority
-tegelijk hebben. Dat maakt het moeilijk voor één wallet om veilig meerdere
-bestedingsregelingen voor dezelfde token te ondersteunen, zoals een maandelijks
-abonnement, een vast bestedingsbudget en een handelaarsfactureringsovereenkomst.
+Solana token accounts kunnen een andere authority goedkeuren om tokens te verplaatsen, maar elk
+token account kan op een bepaald moment maar één goedgekeurde authority hebben. Dat maakt het lastig
+voor één wallet om meerdere bestedingsafspraken voor dezelfde
+token veilig te ondersteunen, zoals een maandelijks abonnement, een vast bestedingslimiet en een
+factureringsovereenkomst met een merchant.
 
-Dit programma lost dat op door elk `(user, token mint)`-paar een
-programmagestuurde **Subscription Authority** te geven. Het token account van de
-gebruiker keurt die authority eenmalig goed. Het programma controleert
-vervolgens elke gevraagde overdracht tegen een afzonderlijk record dat
-definieert wie geld kan opnemen, hoeveel ze kunnen opnemen en wanneer de
-autorisatie verloopt of wordt gereset.
+Dit programma lost dat op door elk `(user, token mint)`-paar een door het
+programma beheerde **Subscription Authority** te geven. Het token account van de gebruiker keurt
+die authority één keer goed. Het programma controleert vervolgens elke aangevraagde overdracht aan de hand van een
+apart record dat bepaalt wie geld mag opnemen, hoeveel, en
+wanneer de autorisatie verloopt of wordt gereset.
 
-De Subscription Authority kan zelfstandig geen geld verplaatsen. Een overdracht
-slaagt alleen wanneer deze overeenkomt met een van de actieve autorisaties van
-de gebruiker.
+De Subscription Authority kan zelf geen geld verplaatsen. Een overdracht slaagt alleen
+als deze overeenkomt met een van de actieve autorisaties van de gebruiker.
 
-<Callout type="info">
-  Om een HTTP API achter een abonnementsplan te plaatsen met een opdrachtregelgateway, zie
-  de [Pay.sh-gids](/docs/payments/pay-sh).
-</Callout>
+<Info>
+  Om een HTTP API achter een abonnement te plaatsen met een command-line gateway, zie
+  de [Pay.sh-handleiding](/developers/docs/payments/pay-sh).
+</Info>
 
-## Programma-ID
+## Program-ID
 
 ```text
 De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44
 ```
 
-Het programma-ID is gedeclareerd in `program/src/lib.rs`. Lokale
-Surfpool-workflows installeren het programma op dit canonieke adres.
+De program-ID wordt gedeclareerd in `program/src/lib.rs`. Lokale Surfpool-workflows
+installeren het programma op dit canonieke adres.
+
+## Een lokale omgeving instellen
+
+De handleidingen in dit onderdeel bouwen voort op enkele gedeelde waarden: een gebruiker die betaalt, een
+delegatee of merchant die int, een token mint en gefinancierde token accounts.
+Deze setup maakt ze aan op een lokaal netwerk, zodat je elk fragment kunt uitvoeren
+zonder echt geld.
+
+Maak een project aan en installeer de TypeScript SDK met de `@solana/kit`-versies
+die deze ondersteunt. Met `"type": "module"` kunnen de scripts `await` op het hoogste niveau
+gebruiken:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+npm install --save-dev tsx
+```
+
+Installeer de [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+en start een lokaal netwerk dat mainnet forkt, zodat het Subscriptions-programma en
+de USDC-mint bij het eerste gebruik vanaf mainnet worden geladen. Laat het draaien in een eigen
+terminal:
+
+```bash
+surfpool start --network mainnet
+```
+
+Maak daarna de signers aan en financier ze. De RPC-methode `surfnet_setTokenAccount` van Surfpool
+schrijft een token account met elk gewenst saldo, dus je hebt geen faucet
+of mint authority nodig. Sla dit op als `setup.ts`:
+
+```ts setup.ts
+import { address, generateKeyPairSigner } from '@solana/kit';
+import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+const RPC_URL = 'http://127.0.0.1:8899';
+
+// Mainnet USDC, which Surfpool clones on first use
+const usdcMint = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+export const userSigner = await generateKeyPairSigner(); // grants delegations and pays
+export const subscriberSigner = userSigner; // the same user, in the subscription plan guide
+export const delegateeSigner = await generateKeyPairSigner(); // pulls from fixed and recurring delegations
+export const merchantSigner = await generateKeyPairSigner(); // publishes plans and receives payments
+
+async function surfnet(method: string, params: unknown[]) {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const { error } = await response.json();
+  if (error) throw new Error(`${method}: ${error.message}`);
+}
+
+// 1 SOL each for transaction fees and rent
+for (const wallet of [userSigner, delegateeSigner, merchantSigner]) {
+  await surfnet('requestAirdrop', [wallet.address, 1_000_000_000]);
+}
+
+// 100 USDC for the user, and an empty USDC account for the merchant
+await surfnet('surfnet_setTokenAccount', [
+  userSigner.address,
+  usdcMint,
+  { amount: 100_000_000, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+await surfnet('surfnet_setTokenAccount', [
+  merchantSigner.address,
+  usdcMint,
+  { amount: 0, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+
+// The merchant's USDC account, which receives payments
+export const [merchantTokenAccount] = await findAssociatedTokenPda({
+  mint: usdcMint,
+  owner: merchantSigner.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+```
+
+Voer elke handleiding uit in een eigen bestand naast `setup.ts`, zoals `fixed.ts`. Begin
+het bestand met deze import. Die voert eerst `setup.ts` uit, zodat elke run met
+nieuwe gefinancierde wallets begint:
+
+```ts
+import {
+  delegateeSigner,
+  merchantSigner,
+  merchantTokenAccount,
+  subscriberSigner,
+  userSigner,
+} from './setup';
+```
+
+Plak de TypeScript-fragmenten uit de handleiding in volgorde eronder. Verplaats hun imports naar
+de bovenkant van het bestand en importeer elke naam één keer. Vul daarna de placeholders in:
+
+| In de handleiding                                                                                                                     | Gebruik                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `TOKEN_MINT_ADDRESS_HERE`                                                                                                        | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (USDC) |
+| `address('DELEGATEE_WALLET_ADDRESS_HERE')`, `address('PULLER_WALLET_ADDRESS_HERE')`, `address('NEW_PULLER_WALLET_ADDRESS_HERE')` | `delegateeSigner.address`                             |
+| `address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE')`, `address('MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE')`                               | `merchantTokenAccount`                                |
+| `merchantOrPullerSigner`                                                                                                         | `merchantSigner`                                      |
+
+Voer het bestand uit met `npx tsx fixed.ts`. Begin met
+[Subscription Authority aanmaken](/developers/docs/payments/subscriptions/create-subscription-authority).
+[Subscription Authority sluiten](/developers/docs/payments/subscriptions/close-subscription-authority)
+sluit een authority die in een andere handleiding is aangemaakt. Voeg de fragmenten toe aan het einde van
+het bestand van die handleiding, laat hun declaraties van `client`, `tokenMint` en
+`subscriptionAuthorityPda` weg, die het bestand al heeft, en laat
+`receiver` weg, omdat geen sponsor de authority heeft gefinancierd.
 
 ## Delegatiemodellen
 
@@ -48,67 +160,64 @@ Het programma ondersteunt drie autorisatiemodellen:
 
 | Model                | Doel                                                                                                                               |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Vaste delegatie     | Laat een andere wallet of service tot een vast totaalbedrag uitgeven, optioneel tot een vervaltijd.                                      |
-| Terugkerende delegatie | Laat een andere wallet of service tot een limiet uitgeven die elke periode wordt gereset, zoals dagelijks, wekelijks of maandelijks.                        |
-| Abonnementsplan    | Laat een handelaar factureringsvoorwaarden publiceren die gebruikers kunnen accepteren, en sta vervolgens goedgekeurde incasseerders toe om abonnees elke factureringsperiode te belasten. |
+| Vaste delegatie     | Laat een andere wallet of service tot een vast totaalbedrag besteden, optioneel tot een verlooptijdstip.                                      |
+| Terugkerende delegatie | Laat een andere wallet of service tot een limiet besteden die elke periode wordt gereset, zoals dagelijks, wekelijks of maandelijks.                        |
+| Abonnementsplan    | Laat een merchant factureringsvoorwaarden publiceren die gebruikers kunnen accepteren, en sta vervolgens goedgekeurde incassanten toe om abonnees elke factureringsperiode te belasten. |
 
-## Ondersteunde Tokens
+## Ondersteunde tokens
 
 Ondersteunt alle mints van zowel SPL Token als Token-2022.
 
-Voor Token-2022 mints met een geconfigureerde `TransferHook` stuurt het
-programma de hook-accounts van de mint (hook-programma, `ExtraAccountMetaList`
-PDA, extra's) door naar de `TransferChecked` CPI bij elke gedelegeerde
-overdracht, zodat het hook-beleid wordt gehandhaafd. De SDK lost ze voor je op:
+Voor Token-2022-mints met een geconfigureerde `TransferHook` stuurt het programma de
+hook-accounts van de mint (hook-programma, `ExtraAccountMetaList`-PDA, extra's) door naar de
+`TransferChecked`-CPI bij elke gedelegeerde overdracht, zodat het hookbeleid
+wordt afgedwongen. De SDK bepaalt ze voor je:
 
 - Plugin-client (`transferFixed`, `transferRecurring`, `transferSubscription`) —
   automatisch toegevoegd.
-- Handmatig bouwen — roep `resolveTransferHookAccounts` aan, geef
+- Handmatig bouwen — roep `resolveTransferHookAccounts` aan en geef
   `transferHookAccounts` mee.
 
-## On-Chain Gebeurtenissen
+## Onchain-events
 
-Het programma verzendt on-chain gebeurtenissen via self-CPI zodat indexers en
-applicaties activiteit kunnen bijhouden. Alle gebeurtenissen zijn geregistreerd
-in de gepubliceerde IDL, zodat gegenereerde clients ze kunnen decoderen. De
-uitgezonden gebeurtenissen zijn:
+Het programma zendt onchain-events uit via self-CPI, zodat indexers en applicaties
+activiteit kunnen volgen. Alle events zijn geregistreerd in de gepubliceerde IDL, zodat gegenereerde
+clients ze kunnen decoderen. De uitgezonden events zijn:
 
-- `FixedTransferEvent`, `RecurringTransferEvent`, en `SubscriptionTransferEvent`
-  — één per gedelegeerde overdracht. Elk draagt de gecrediteerde
-  `receiverTokenAccount`; `SubscriptionTransferEvent` draagt ook de `puller`.
-- `SubscriptionCreatedEvent`, `SubscriptionCancelledEvent`, en
-  `SubscriptionResumedEvent` — levenscyclus van abonnementen.
-  `SubscriptionCreatedEvent` bevat de `payer`. Tweezijdig ondertekende onmiddellijke
-  annuleringen genereren ook een `SubscriptionCancelledEvent`, waarbij `expiresAtTs` wordt ingesteld
-  op het tijdstip van annulering in plaats van het einde van de factureringsperiode.
+- `FixedTransferEvent`, `RecurringTransferEvent` en
+  `SubscriptionTransferEvent` — één per gedelegeerde overdracht. Elk bevat de
+  gecrediteerde `receiverTokenAccount`; `SubscriptionTransferEvent` bevat ook de
+  `puller`.
+- `SubscriptionCreatedEvent`, `SubscriptionCancelledEvent` en
+  `SubscriptionResumedEvent` — levenscyclus van het abonnement.
+  `SubscriptionCreatedEvent` bevat de `payer`. Onmiddellijke annuleringen met dubbele ondertekening
+  zenden ook `SubscriptionCancelledEvent` uit, waarbij `expiresAtTs` is ingesteld
+  op het annuleringstijdstip in plaats van het einde van de factureringsperiode.
 - `PlanUpdatedEvent` — uitgezonden wanneer een plan wordt bijgewerkt.
 
 ## Versiebeheer
 
-Door het programma beheerde records bevatten een versieveld. Dit geeft het
-programma een manier om accountgegevens in de loop van de tijd bij te werken
-zonder bestaande gebruikers te verstoren. De migratiestrategie ondersteunt:
+Records die eigendom zijn van het programma bevatten een versieveld. Zo kan het programma
+accountgegevens na verloop van tijd upgraden zonder bestaande gebruikers te breken. De migratiestrategie
+ondersteunt:
 
 - Lazy in-place update
-- Expliciete migratie-instructie
-- Intrekken en opnieuw aanmaken als terugvaloptie
+- Expliciete migrate-instructie
+- Fallback: intrekken en opnieuw aanmaken
 
 ## Bijdragers
 
 Het project wordt onderhouden door bijdragers aan de
-[`solana-program/subscriptions` repository](https://github.com/solana-program/subscriptions).
+[`solana-program/subscriptions`-repository](https://github.com/solana-program/subscriptions).
 
 ## Auditstatus
 
-Het programma is geauditeerd door Cantina. De auditstatus, baseline-commit,
-fix-geverifieerde commit en de huidige niet-geauditeerde delta worden
-bijgehouden in de
-[`audits/` map](https://github.com/solana-program/subscriptions/tree/main/audits)
-van de repository.
+Het programma is geaudit door Cantina. De auditstatus, de baseline-commit,
+de commit met geverifieerde fixes en het huidige niet-geauditeerde verschil worden bijgehouden in de
+[`audits/`-map](https://github.com/solana-program/subscriptions/tree/main/audits) van de repository.
 
 ## Demoapplicatie
 
-Als je zelf met het programma wilt experimenteren, kun je een
-[voorbeeldapplicatie hier bekijken](https://solana-subscriptions-program.vercel.app/)
-om een end-to-end implementatie te zien van de concepten die in dit onderdeel
-worden behandeld.
+Als je zelf met het programma wilt experimenteren, kun je hier een
+[voorbeeldapplicatie](https://solana-subscriptions-program.vercel.app/) bekijken met een
+end-to-end-implementatie van de concepten uit dit onderdeel.

@@ -1,17 +1,26 @@
 ---
 title: Вывод средств
 description:
-  Вывод токенов из экземпляра Private Channels обратно в ваш кошелёк Solana
+  Вывод токенов из экземпляра Private Channels обратно на ваш кошелёк Solana
 ---
+
+<Info>
+  На этой странице описана архитектура на основе разреженного дерева Меркла (Sparse Merkle Tree) в solana-private-channels,
+  коммит `c9e2240` — исходный код программы, развёрнутой в devnet (см.
+  [Установка](/developers/docs/tools/private-channels/quickstart/installation)).
+  Начиная с коммита `46a8e24` (2026-09-09), в upstream-ветке `main` вместо этого используется ончейн-
+  битовая карта выводов, а клиенты, сгенерированные из `main`, не содержат
+  параметров SMT и `ResetSmtRoot`.
+</Info>
 
 ## Обзор
 
-Вывод средств из Private Channels — это двухэтапный процесс. Сначала пользователь сжигает
-баланс токенов на стороне канала, вызывая `WithdrawFunds` в программе Withdraw
-Program. Затем оператор вызывает `ReleaseFunds` в программе Escrow Program (devnet,
-в данном руководстве) с действительным доказательством исключения Sparse Merkle Tree для освобождения
-средств. Доказательство SMT гарантирует, что каждый нонс вывода может быть использован только один раз,
-предотвращая двойное расходование.
+Вывод средств из Private Channels выполняется в два шага. Сначала пользователь сжигает
+свой баланс токенов внутри канала, вызвав `WithdrawFunds` в программе
+Withdraw. Затем оператор вызывает `ReleaseFunds` в программе Escrow (в devnet,
+в этом руководстве), передавая корректное доказательство исключения из разреженного дерева Меркла (SMT), чтобы освободить
+средства. Доказательство SMT гарантирует, что каждый nonce вывода можно использовать только один раз,
+что предотвращает двойную трату.
 
 ```mermaid
 sequenceDiagram
@@ -21,7 +30,7 @@ sequenceDiagram
     participant Devnet as Solana Devnet
 
     User->>Channel: WithdrawFunds (burns channel-side balance)
-    Channel-->>User: Burn confirmed off-chain
+    Channel-->>User: Burn confirmed offchain
 
     Operator->>Channel: Poll for burn events
     Operator->>Operator: Write pending withdrawal to database
@@ -29,14 +38,33 @@ sequenceDiagram
     Devnet-->>User: Tokens released to devnet ATA
 ```
 
-## Шаг 1: Инициирование вывода на канале
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
 
-Вызовите `WithdrawFunds` в программе Withdraw Program, чтобы сжечь баланс на стороне канала.
-Используйте вариант `Async`, который автоматически выводит PDA `tokenAccount` и является
-рекомендуемой формой для использования в production:
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## Шаг 1: инициируйте вывод в канале
+
+Вызовите `WithdrawFunds` в программе Withdraw, чтобы сжечь свой баланс внутри канала.
+Используйте вариант `Async`, который автоматически определяет PDA `tokenAccount` и является
+рекомендуемым вариантом для продакшена:
+
+<Note>
+  `userSigner` должен быть `TransactionSendingSigner`, например подписантом кошелька из
+  `@solana/kit-plugin-wallet`. С обычным `KeyPairSigner`
+  `assertIsTransactionMessageWithSingleSendingSigner` выбрасывает ошибку `No
+  TransactionSendingSigner was identified`, и ничего не отправляется. Для скриптов с keypair
+  замените последние два вызова на `signTransactionMessageWithSigners`
+  и `sendAndConfirmTransactionFactory` либо используйте `client.sendTransaction([...])`.
+</Note>
 
 ```typescript
-import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated";
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
 import {
   createSolanaRpc,
   address,
@@ -81,42 +109,41 @@ const signature = getBase58Decoder().decode(signatureBytes);
 console.log("Withdrawal initiated:", signature);
 ```
 
-- Идентификатор программы Withdraw Program: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
-- Отправьте эту транзакцию на шлюз (`http://localhost:8899`), а не на
+- ID программы Withdraw: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Отправляйте эту транзакцию на шлюз (`http://localhost:8899`), а не на
   публичный RPC Solana
-- Если указан `destination`, освобождённые средства поступят на этот кошелёк вместо
-  кошелька подписанта
+- Если указан `destination`, освобождённые средства поступят на этот кошелёк, а не на кошелёк
+  подписанта
 
 ## Чего ожидать
 
-После вызова `WithdrawFunds` никаких дополнительных действий не требуется. Операторские
-сервисы выполняют расчёт автоматически:
+После вызова `WithdrawFunds` никаких дополнительных действий не требуется. Сервисы
+оператора выполняют расчёт автоматически:
 
-1. `indexer-private-channel` опрашивает канал каждую 1 секунду на наличие событий сжигания
-   и записывает запись об ожидающем выводе при их обнаружении
-2. `operator-private-channel` опрашивает базу данных каждую 1 секунду на наличие ожидающих
-   записей и отправляет `ReleaseFunds` в программу Escrow Program в Solana devnet
-   с требуемым доказательством исключения SMT; он проверяет подтверждение в devnet до
-   5 раз с интервалом 400 мс перед повторной попыткой
+1. `indexer-private-channel` каждую секунду опрашивает канал на наличие событий сжигания
+   и при обнаружении вашего события записывает запись об ожидающем выводе
+2. `operator-private-channel` каждую секунду опрашивает базу данных на наличие ожидающих
+   записей и отправляет `ReleaseFunds` в программу Escrow в Solana devnet
+   с необходимым доказательством исключения SMT; перед повторной попыткой он опрашивает devnet для подтверждения до
+   5 раз с интервалом 400 мс
 
-Средства, как правило, появляются в вашем кошельке devnet в течение нескольких секунд при нормальных
-условиях.
+В обычных условиях средства появляются на вашем кошельке в devnet в течение нескольких секунд.
 
-## Как оператор выполняет расчёт (справочная информация)
+## Как оператор проводит расчёт (справочная информация)
 
-После сжигания на стороне канала подготовленный оператор должен вызвать `ReleaseFunds` в
-программе Escrow Program с действительным доказательством исключения SMT; оператор не может освободить
-средства без доказательства того, что нонс вывода ранее не использовался. Этот шаг
+После сжигания в канале назначенный оператор должен вызвать `ReleaseFunds` в
+программе Escrow с корректным доказательством исключения SMT; оператор не может освободить
+средства, не доказав, что nonce вывода ранее не использовался. Этот шаг
 выполняется автоматически сервисом `operator-private-channel`; вам не нужно вызывать
 его самостоятельно.
 
-Оператор предоставляет:
+Оператор передаёт:
 
-- `amount`: должно совпадать со сожжённой суммой
+- `amount`: должен совпадать со сожжённой суммой
 - `user`: кошелёк получателя в devnet
-- `new_withdrawal_root`: обновлённый корень SMT после данного вывода
-- `transaction_nonce`: уникальный нонс для этого листа
-- `sibling_proofs`: 512 байт (16 x 32-байтовых хэша смежных узлов для доказательства дерева)
+- `new_withdrawal_root`: обновлённый корень SMT после этого вывода
+- `transaction_nonce`: уникальный nonce для этого листа
+- `sibling_proofs`: 512 байт (16 хешей-соседей по 32 байта для доказательства по дереву)
 
 ## Проверка
 
@@ -149,35 +176,35 @@ const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
 console.log(balance.value.uiAmountString);
 ```
 
-## Быстрый старт завершён
+## Вы завершили краткое руководство
 
-Вы прошли полный цикл Private Channels в devnet: внесли SPL-токены в эскроу,
-отправили внецепочечный перевод через шлюз и вывели средства
-обратно в ваш кошелёк devnet.
+Вы прошли полный цикл Private Channels в devnet: внесли токены SPL в
+escrow, отправили офчейн-перевод через шлюз и вывели средства
+обратно на свой кошелёк в devnet.
 
-<Cards>
+<Columns cols={2}>
   <Card
     title="Жизненный цикл канала"
-    href="/docs/tools/private-channels/concepts/channels"
+    href="/developers/docs/tools/private-channels/concepts/channels"
   >
-    Подробно изучите участников и полный процесс от депозита до вывода средств.
+    Подробно изучите участников и весь процесс от внесения средств до вывода.
   </Card>
   <Card
     title="Аутентификация и роли"
-    href="/docs/tools/private-channels/concepts/auth"
+    href="/developers/docs/tools/private-channels/concepts/auth"
   >
-    Добавьте JWT-аутентификацию в вашу интеграцию.
+    Добавьте аутентификацию JWT в свою интеграцию.
   </Card>
   <Card
-    title="Справочник по ReleaseFunds"
-    href="/docs/tools/private-channels/instructions/release-funds"
+    title="Справочник по Release Funds"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
   >
-    Полный справочник по инструкции ReleaseFunds для инструментария оператора.
+    Полное описание инструкции ReleaseFunds для инструментов оператора.
   </Card>
   <Card
-    title="Sparse Merkle Tree"
-    href="/docs/tools/private-channels/concepts/smt"
+    title="Разреженное дерево Меркла"
+    href="/developers/docs/tools/private-channels/concepts/smt"
   >
-    Узнайте, как доказательства вывода предотвращают двойное расходование.
+    Узнайте, как доказательства вывода предотвращают двойную трату.
   </Card>
-</Cards>
+</Columns>

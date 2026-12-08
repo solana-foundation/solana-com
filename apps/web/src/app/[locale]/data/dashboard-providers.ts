@@ -15,10 +15,40 @@ import {
 } from "./dashboard-constants";
 import type { DashboardTranslator } from "./dashboard-types";
 
+/**
+ * The providers a tab shows when the URL has no `providers` param: every
+ * available provider except the tab's default-off ones. If every provider is
+ * default-off, show them all rather than an empty dashboard.
+ */
+export function getDefaultProviders(
+  availableProviders: readonly ProviderName[],
+  defaultOffProviders: readonly ProviderName[] = [],
+) {
+  const defaultOffSet = new Set(defaultOffProviders);
+  const defaultProviders = availableProviders.filter(
+    (provider) => !defaultOffSet.has(provider),
+  );
+
+  return defaultProviders.length > 0
+    ? defaultProviders
+    : [...availableProviders];
+}
+
+/** The tab's default-off providers that have data, in display order. */
+export function getDefaultOffProviders(
+  availableProviders: readonly ProviderName[],
+  defaultOffProviders: readonly ProviderName[] = [],
+) {
+  const defaultOffSet = new Set(defaultOffProviders);
+
+  return availableProviders.filter((provider) => defaultOffSet.has(provider));
+}
+
 export function updateProvidersParam(
   params: URLSearchParams,
   selectedProviders: Set<ProviderName>,
   availableProviders: readonly ProviderName[],
+  defaultProviders: readonly ProviderName[] = availableProviders,
 ) {
   const nextProviders = getOrderedSelectedProviders(
     selectedProviders,
@@ -27,7 +57,8 @@ export function updateProvidersParam(
 
   if (nextProviders.length === 0) {
     params.set("providers", emptyProvidersParam);
-  } else if (hasAllProvidersSelected(selectedProviders, availableProviders)) {
+  } else if (isSameSelection(nextProviders, defaultProviders)) {
+    // The tab's default selection is the URL without a param.
     params.delete("providers");
   } else {
     params.set("providers", nextProviders.join(","));
@@ -109,9 +140,10 @@ export function getOrderedProviderNames(providerNames: Iterable<string>) {
 export function parseProviders(
   value: string | null,
   availableProviders: readonly ProviderName[] = [],
+  defaultProviders: readonly ProviderName[] = availableProviders,
 ) {
   if (!value) {
-    return new Set(availableProviders);
+    return new Set(defaultProviders);
   }
 
   if (value === emptyProvidersParam) {
@@ -122,12 +154,12 @@ export function parseProviders(
 
   if (parsedProviders.length === 0 || availableProviders.length === 0) {
     return new Set(
-      parsedProviders.length > 0 ? parsedProviders : availableProviders,
+      parsedProviders.length > 0 ? parsedProviders : defaultProviders,
     );
   }
 
   if (hasInvalidProviderParam(value, availableProviders)) {
-    return new Set(availableProviders);
+    return new Set(defaultProviders);
   }
 
   const availableProviderSet = new Set(availableProviders);
@@ -137,7 +169,19 @@ export function parseProviders(
 
   return selectedProviders.length > 0
     ? new Set(selectedProviders)
-    : new Set(availableProviders);
+    : new Set(defaultProviders);
+}
+
+function isSameSelection(
+  selectedProviders: readonly ProviderName[],
+  defaultProviders: readonly ProviderName[],
+) {
+  const defaultSet = new Set(defaultProviders);
+
+  return (
+    selectedProviders.length === defaultSet.size &&
+    selectedProviders.every((provider) => defaultSet.has(provider))
+  );
 }
 
 export function hasInvalidProviderParam(
