@@ -31,6 +31,12 @@ export const upgradeDiagramOptions = [
       "The three routes out of a proposed block and the certificate each produces",
   },
   {
+    label: "fast leader handover",
+    value: "flh-handover",
+    description:
+      "How a leader switches parents mid-window, leaving two banks in one slot",
+  },
+  {
     label: "account data copies vs direct mapping",
     value: "dm-copy-paths",
     description:
