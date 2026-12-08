@@ -1,0 +1,231 @@
+---
+title: "Solana의 ERC721: 컨트랙트 없는 NFT"
+sidebarTitle: "ERC721: 대체 불가능 토큰"
+description: "ERC721을 Solana NFT에 매핑합니다: 토큰 ID 대신 mint 주소, Metaplex 메타데이터, NFT 표준, 전송, @solana/kit 예제를 다룹니다."
+type: guide
+---
+
+ERC721 컬렉션은 각 토큰 ID의 소유자를 추적하는 컨트랙트입니다. Solana
+NFT는 고유한 주소로 식별되는 독립적인 계정 집합이며, 컬렉션
+컨트랙트는 존재하지 않습니다. 이 가이드는 각 ERC721 개념을 그에 대응하는 Solana 개념에 매핑합니다.
+
+## Solana에서 NFT가 작동하는 방식 [#how-nfts-work]
+
+기존 Solana NFT 모델에서 NFT는 공급량이 1인 토큰입니다.
+[Token Program](/developers/docs/tokens)이 mint account와 보유자의 token
+account를 소유하고, 메타데이터 계정이 이름, 심볼, URI를 추가합니다. 토큰 ID는
+존재하지 않으며, 각 NFT는 고유한 mint 주소를 가집니다.
+
+[ERC20
+가이드](/developers/docs/migrate-to-solana/ethereum/standards/erc20)를 아직 읽지 않았다면 먼저 읽어 보세요.
+NFT가 재사용하는 mint accounts와 token accounts를 설명합니다.
+
+| 구성 요소 | ERC721 | Solana |
+| --- | --- | --- |
+| 식별자 | 컨트랙트 주소와 `tokenId` | NFT의 mint 주소 |
+| 소유권 | 컨트랙트 내 소유자 매핑 | 단일 수량을 보유한 token account의 소유자 |
+| 메타데이터 | 컨트랙트의 `tokenURI()` | 이름, 심볼, URI가 담긴 메타데이터 계정 |
+| 컬렉션 | 컨트랙트 | 각 항목이 참조하고 컬렉션의 권한자가 검증하는 컬렉션 NFT |
+| 공급량 제한 | 컨트랙트 로직 | 공급량 1, 소수 자릿수 0. master edition 계정이 mint authority를 보유하므로 더 이상 민팅할 수 없습니다. |
+| 로열티 | ERC2981, 마켓플레이스에서 선택 사항 | 메타데이터에 포함된 판매자 수수료. 일부 표준은 이를 지급하는 프로그램으로만 전송을 제한합니다. |
+
+## NFT 표준 선택하기 [#standards]
+
+ERC721은 하나의 인터페이스입니다. Solana에는 여러 NFT 표준이 있으며, 각각
+지갑 지원, 비용, 기능 면에서 장단점이 다릅니다.
+
+<Columns cols={2}>
+<Card title="Metaplex Token Metadata" href="/developers/docs/tokens/metaplex" arrow>
+
+공급량이 1인 Token Program mint에 메타데이터 계정과 edition 계정이 더해진 구조입니다.
+지갑과 마켓플레이스에서 폭넓게 지원합니다.
+
+</Card>
+<Card title="Metaplex Core" href="https://www.metaplex.com/docs/smart-contracts/core">
+
+NFT당 계정 하나로 구성되며, 로열티, 동결, 속성을 위한 플러그인을 제공합니다.
+생성되는 계정이 적어 민팅 비용이 더 저렴합니다.
+
+</Card>
+<Card title="압축 NFT" href="https://www.metaplex.com/docs/smart-contracts/bubblegum-v2">
+
+각 NFT의 해시만 Metaplex Bubblegum이 관리하는 Merkle tree 계정에
+온체인으로 저장됩니다. NFT 데이터는 인덱서가 제공합니다. 항목 수가
+매우 많은 컬렉션에 적합합니다.
+
+</Card>
+<Card title="Token Extensions" href="/developers/docs/tokens/extensions/dynamic-metadata-nft" arrow>
+
+별도의 메타데이터 프로그램 없이 메타데이터를 mint 자체에 저장하는
+Token Extensions mint입니다.
+
+</Card>
+</Columns>
+
+이 가이드의 나머지 부분은 ERC721 개발자가 mint와 전송을 생각하는 방식에 가장 가까운
+Metaplex Token Metadata를 사용합니다. Core와 압축 NFT는 같은 작업에
+자체 명령어를 사용합니다.
+
+## Solana에서의 ERC721 함수 [#function-map]
+
+Token Metadata를 사용하면 ERC721 함수는 계정 읽기와 Token Program
+명령어에 매핑됩니다.
+
+| ERC721 | Solana | 매핑 방식 |
+| --- | --- | --- |
+| `name()`, `symbol()` | 메타데이터 필드 | NFT의 메타데이터 계정에서 `name`과 `symbol`을 읽습니다. |
+| `tokenURI()` | 메타데이터 `uri` | 메타데이터 계정에서 `uri`를 읽습니다. 이미지와 속성이 담긴 오프체인 JSON을 가리킵니다. |
+| `ownerOf()` | token account 소유자 | NFT의 단일 수량을 보유한 token account를 찾아 그 소유자를 읽습니다. |
+| `balanceOf()` | 인덱서 쿼리 | Digital Asset Standard(DAS) API를 지원하는 RPC 제공업체를 통해 지갑의 NFT를 조회합니다. |
+| `transferFrom()` | `TransferChecked` | 소수 자릿수 0으로 1 단위를 수신자의 token account로 전송합니다. |
+| `safeTransferFrom()` | 대응 항목 없음 | Solana에는 수신자 콜백이 없습니다. 전송은 이미 존재하는 token account로 이루어지지만, 그 소유자가 NFT를 이동할 수 있는지는 아무도 확인하지 않으므로 수신자 주소를 직접 검증해야 합니다. |
+| `approve()` | delegate | NFT의 token account에 대해 delegate 하나를 승인합니다. |
+| `setApprovalForAll()` | 대응 항목 없음 | 위임은 token account 단위로 이루어집니다. 어떤 operator도 지갑이 보유한 모든 NFT를 이동할 수 없습니다. |
+
+## NFT 민팅하기 [#mint-an-nft]
+
+ERC721 토큰을 민팅하려면 컬렉션 컨트랙트의 함수를 호출합니다. Token Metadata로
+민팅하면 하나의 트랜잭션에서 NFT의 계정이 생성됩니다. SDK가 이러한
+명령어를 대신 만들어 주며, 아래 단계는 그 동작을 보여 줍니다.
+
+<Steps>
+<Step title="mint 생성">
+
+소수 자릿수가 0인 mint account를 생성합니다. 이 주소가 NFT를 식별합니다.
+
+</Step>
+<Step title="1 단위 민팅">
+
+첫 번째 보유자의 token account로 정확히 1개의 토큰을 민팅합니다.
+
+</Step>
+<Step title="메타데이터 연결">
+
+이름, 심볼, 오프체인 JSON을 가리키는 URI로 메타데이터 계정을 생성합니다.
+컬렉션 NFT의 mint 주소인 컬렉션을 설정합니다. 그러면 컬렉션의 권한자가 해당
+항목을 검증하며, 앱은 검증된 컬렉션 참조만 신뢰합니다.
+
+</Step>
+<Step title="master edition 생성">
+
+master edition 계정이 mint authority를 넘겨받으므로 공급량은
+1로 유지됩니다.
+
+</Step>
+</Steps>
+
+## NFT 데이터 읽기 [#read-nft-data]
+
+이름, 심볼, URI는 메타데이터 계정을 가져와서 확인합니다. 소유자를 찾으려면
+NFT를 보유한 token account를 조회하고 그 `owner` 필드를 읽습니다. 이
+조회는 `getTokenLargestAccounts`를 호출하는데, 공개 RPC 엔드포인트는 이를
+요청 제한 오류로 거부하므로 예제에서는 RPC 제공업체의 URL을 사용합니다.
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchToken } from "@solana-program/token";
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+const rpc = createSolanaRpc("<RPC_PROVIDER_URL>");
+const mint = address("<NFT_MINT_ADDRESS>");
+
+// name(), symbol(), and tokenURI()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol, metadata.data.uri);
+
+// ownerOf(): the owner of the token account that holds the single unit
+const { value } = await rpc.getTokenLargestAccounts(mint).send();
+const [largest] = value;
+if (largest?.amount !== "1") throw new Error("No token account holds this NFT");
+const tokenAccount = await fetchToken(rpc, largest.address);
+console.log(tokenAccount.data.owner);
+```
+
+<Note>
+
+**소유자 및 컬렉션 쿼리에는 인덱서를 사용하세요**
+
+NFT의 소유자가 누구인지, 지갑이 어떤 NFT를 보유하는지, 어떤 NFT가 컬렉션에
+속하는지와 같은 질문은 여러 계정에 걸쳐 있습니다. RPC 제공업체는
+[Digital Asset Standard API](https://www.metaplex.com/docs/dev-tools/das-api)를 통해 이에 답하며,
+이는 Core와 압축 NFT도 포함합니다.
+
+</Note>
+
+## 전송과 승인 [#transfer]
+
+NFT 전송은 대체 가능 토큰의 [토큰
+전송](/developers/docs/migrate-to-solana/ethereum/standards/erc20#transfer)과 같으며,
+수량은 1, 소수 자릿수는 0입니다. 수신자의
+associated token account가 없다면 같은 트랜잭션에서 생성하세요.
+
+```ts
+getTransferCheckedInstruction({
+  source, // the current holder's token account
+  mint,
+  destination, // the recipient's token account
+  authority: holder,
+  amount: 1n,
+  decimals: 0,
+});
+```
+
+<Warning>
+
+**일부 NFT는 일반 토큰 전송을 사용하지 않습니다**
+
+[Programmable
+NFT](https://www.metaplex.com/docs/smart-contracts/token-metadata/pnfts)는 로열티 규칙이 적용되도록 Token Metadata 프로그램을 통해
+전송됩니다. Core와 압축 NFT에는 각자의 전송 명령어가 있습니다. 트랜잭션을 만들기
+전에 표준을 확인하세요.
+
+</Warning>
+
+Ethereum의 마켓플레이스는 `setApprovalForAll`을 요구합니다. Solana 마켓플레이스는
+NFT별로 작동합니다. 보유자가 마켓플레이스 프로그램의 PDA를 해당 NFT의 token account에
+대한 [delegate](/developers/docs/tokens/basics/approve-delegate)로 승인하거나,
+프로그램이 제어하는 에스크로 계정으로 NFT를 옮깁니다.
+
+## 장단점 [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC721: 컬렉션마다 컨트랙트 하나">
+
+- 각 컬렉션이 민팅 및 전송 로직을 자유롭게 커스터마이즈할 수 있습니다.
+- 토큰 ID가 하나의 컨트랙트 안에 있으므로, 해당 컨트랙트의 이벤트와 선택적
+  열거 함수가 컬렉션 전체를 다룹니다.
+- 모든 컬렉션은 별도의 검토가 필요한 배포입니다.
+- 로열티는 각 마켓플레이스가 ERC2981을 준수하는지에 달려 있습니다.
+
+</Card>
+<Card title="Solana NFT: 공유 프로그램, NFT마다 주소 하나">
+
+- 민팅은 감사를 거친 프로그램에 대한 트랜잭션입니다.
+- 각 NFT는 독립적인 계정 집합이므로 컬렉션 쿼리에는 인덱서가 필요합니다.
+- 여러 표준이 존재하며, 지갑과 마켓플레이스가 선택한 표준을
+  지원해야 합니다.
+- Programmable NFT와 Core 플러그인은 로열티를 지급하는 프로그램으로만
+  전송을 제한할 수 있습니다.
+
+</Card>
+</Columns>
+
+## 다음 단계 [#next-steps]
+
+<Columns cols={3}>
+<Card title="Solana의 ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+mint accounts, token accounts, 전송에 대해 알아봅니다.
+
+</Card>
+<Card title="Metaplex 메타데이터" href="/developers/docs/tokens/metaplex" arrow>
+
+토큰의 메타데이터 계정을 생성하고 업데이트합니다.
+
+</Card>
+<Card title="전체 가이드" href="/developers/docs/migrate-to-solana/ethereum/complete-guide">
+
+계정, 프로그램, PDA를 복습합니다.
+
+</Card>
+</Columns>

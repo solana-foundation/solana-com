@@ -63,7 +63,6 @@ export const rpcRegionOptions = [
 
 export const rpcInfraOptions = [
   { label: "TSW", sourceValue: "tsw", value: "tsw" },
-  { label: "LAT", sourceValue: "latitude", value: "lat" },
   { label: "AWS", sourceValue: "aws", value: "aws" },
   { label: "GCP", sourceValue: "gcp", value: "gcp" },
 ] as const;
@@ -140,15 +139,6 @@ const rpcRegionSourceValuesByInfra: Record<
     tyo: ["tyo2"],
     sgp: ["sgp2"],
   },
-  lat: {
-    nyc: ["nyc"],
-    lax: ["lax"],
-    lon: ["lon"],
-    fra: ["fra"],
-    ams: ["ams"],
-    tyo: ["tyo"],
-    sgp: ["sgp"],
-  },
   aws: {
     iad: ["us-east-1"],
     sfo: ["us-west-1"],
@@ -180,7 +170,6 @@ function getConfiguredRpcRegions(infra: RpcLatencyInfra) {
 export const fallbackRpcRegionsByInfra: RpcLatencyFiltersResponse["regionsByInfra"] =
   {
     tsw: getConfiguredRpcRegions("tsw"),
-    lat: getConfiguredRpcRegions("lat"),
     aws: getConfiguredRpcRegions("aws"),
     gcp: getConfiguredRpcRegions("gcp"),
   };
@@ -221,7 +210,6 @@ export function getRpcRegionsByInfra(
 
   return {
     tsw: getRegions("tsw"),
-    lat: getRegions("lat"),
     aws: getRegions("aws"),
     gcp: getRegions("gcp"),
   };
@@ -247,7 +235,6 @@ function buildRpcRegionParamAliases() {
 
 const rpcRegionParamAliases = buildRpcRegionParamAliases();
 const rpcInfraParamAliases: Partial<Record<string, RpcLatencyInfra>> = {
-  latitude: "lat",
   terraswitch: "tsw",
 };
 
@@ -398,6 +385,8 @@ export type ChartDefinition = {
   aggregation: Aggregation;
   seriesField: SeriesField;
   fullWidth?: boolean;
+  /** Position in the KPI counter bar (1-based). When set, this chart appears in the KPI row at that position regardless of its grid order. */
+  kpiOrder?: number;
   lowerIsBetter?: boolean;
   methodology?: readonly MethodologyComment[];
   /** Enables the per-chart Daily/Weekly/Monthly(/Cumulative) dropdown. */
@@ -509,7 +498,10 @@ export function getRpcErrorKindOption(value: string) {
   return rpcErrorKindOptions.find((option) => option.value === value);
 }
 
+export type DefaultOffProviders = Partial<Record<DashboardTab, ProviderName[]>>;
+
 export type DataApiResponse = {
+  defaultOff?: DefaultOffProviders;
   generatedAt: string;
   rangeDays: number;
   truncated: boolean;
@@ -525,10 +517,11 @@ export const providerColors: Record<string, string> = {
   BlockRazor: "#FACC15",
   Blockworks: "#E32EE9",
   bloXroute: "#86EFAC",
+  Carbium: "#ffbd00",
   Chainstack: "#7B61FF",
   DeFiLlama: "#3B8CFF",
   Dune: "#F75F47",
-  FluxRPC: "#F2C14E",
+  FluxRPC: "#ff3ed2ff",
   Helius: "#E84125",
   Jito: "#A78BFA",
   Quicknode: "#6CFF75",
@@ -549,6 +542,7 @@ const providerAliases: Record<string, ProviderName> = {
   astralane: "Astralane",
   blockrazor: "BlockRazor",
   bloxroute: "bloXroute",
+  carbium: "Carbium",
   chainstack: "Chainstack",
   DefiLama: "DeFiLlama",
   DefiLlama: "DeFiLlama",
@@ -728,6 +722,7 @@ export const chartDefinitions = [
   {
     id: "transaction-count",
     tab: "overview",
+    kpiOrder: 1,
     title: "Transaction Count (Total)",
     valueLabel: "Count",
     metrics: ["Transaction Count (Total)"],
@@ -736,26 +731,20 @@ export const chartDefinitions = [
     periodViews: flowPeriodViews,
   },
   {
-    id: "sol-price",
+    id: "average-tps",
     tab: "overview",
-    title: "SOL Price",
-    valueLabel: "USD",
-    metrics: ["SOL Price"],
+    kpiOrder: 4,
+    title: "Average TPS",
+    valueLabel: "TPS",
+    metrics: ["Average TPS"],
     aggregation: "avg",
     seriesField: "provider",
-  },
-  {
-    id: "avg-cost-units",
-    tab: "overview",
-    title: "Compute Units",
-    valueLabel: "Compute Units",
-    metrics: ["Compute Units"],
-    aggregation: "avg",
-    seriesField: "provider",
+    periodViews: averagePeriodViews,
   },
   {
     id: "daily-fees",
     tab: "overview",
+    kpiOrder: 3,
     title: "Fees",
     valueLabel: "SOL",
     metrics: ["Fees"],
@@ -764,44 +753,23 @@ export const chartDefinitions = [
     periodViews: flowPeriodViews,
   },
   {
-    id: "successful-transactions",
+    id: "median-transaction-fee",
     tab: "overview",
-    title: "Non Vote Transaction Count (Success)",
-    valueLabel: "Count",
-    metrics: ["Non Vote Transaction Count (Success)"],
+    title: "Median Transaction Fee",
+    valueLabel: "USD",
+    metrics: ["Median Transaction Fee"],
     aggregation: "avg",
     seriesField: "provider",
-    periodViews: flowPeriodViews,
-  },
-  {
-    id: "failed-transactions",
-    tab: "overview",
-    title: "Non Vote Transaction Count (Failed)",
-    valueLabel: "Count",
-    metrics: ["Non Vote Transaction Count (Failed)"],
-    aggregation: "avg",
-    seriesField: "provider",
-    periodViews: flowPeriodViews,
-  },
-  {
-    id: "vote-transactions",
-    tab: "overview",
-    title: "Transaction Count (Vote)",
-    valueLabel: "Count",
-    metrics: ["Transaction Count (Vote)"],
-    aggregation: "avg",
-    seriesField: "provider",
-    periodViews: flowPeriodViews,
-  },
-  {
-    id: "slots",
-    tab: "overview",
-    title: "Slots",
-    valueLabel: "Count",
-    metrics: ["Slots"],
-    aggregation: "avg",
-    seriesField: "provider",
-    periodViews: flowPeriodViews,
+    lowerIsBetter: true,
+    // Weekly and monthly views average the daily medians.
+    periodViews: averagePeriodViews,
+    methodology: [
+      {
+        provider: "Token Terminal",
+        description:
+          "Successful non-vote transactions only. Other providers include failed transactions.",
+      },
+    ],
   },
   {
     id: "fee-payers",
@@ -819,6 +787,16 @@ export const chartDefinitions = [
           "Distinct signers of successful transactions, not just fee payers, capturing fee-sponsored users.",
       },
     ],
+  },
+  {
+    id: "sol-price",
+    tab: "overview",
+    kpiOrder: 2,
+    title: "SOL Price",
+    valueLabel: "USD",
+    metrics: ["SOL Price"],
+    aggregation: "avg",
+    seriesField: "provider",
   },
   {
     id: "application-revenue",
@@ -841,6 +819,55 @@ export const chartDefinitions = [
           "Daily app revenue aggregated across tracked Solana protocols.",
       },
     ],
+  },
+  {
+    id: "avg-cost-units",
+    tab: "overview",
+    title: "Compute Units",
+    valueLabel: "Compute Units",
+    metrics: ["Compute Units"],
+    aggregation: "avg",
+    seriesField: "provider",
+  },
+  {
+    id: "successful-transactions",
+    tab: "overview",
+    title: "Non Vote Transaction Count (Success)",
+    valueLabel: "Count",
+    metrics: ["Non Vote Transaction Count (Success)"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
+    id: "failed-transactions",
+    tab: "overview",
+    title: "Non Vote Transaction Count (Failed)",
+    valueLabel: "Count",
+    metrics: ["Non Vote Transaction Count (Failed)"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
+    id: "slots",
+    tab: "overview",
+    title: "Slots",
+    valueLabel: "Count",
+    metrics: ["Slots"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
+    id: "vote-transactions",
+    tab: "overview",
+    title: "Transaction Count (Vote)",
+    valueLabel: "Count",
+    metrics: ["Transaction Count (Vote)"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
   },
   {
     id: "total-stake",
@@ -879,16 +906,6 @@ export const chartDefinitions = [
     metrics: ["SOL Price (Network)"],
     aggregation: "avg",
     seriesField: "provider",
-  },
-  {
-    id: "average-tps",
-    tab: "network",
-    title: "Average TPS",
-    valueLabel: "TPS",
-    metrics: ["Average TPS"],
-    aggregation: "avg",
-    seriesField: "provider",
-    periodViews: averagePeriodViews,
   },
   {
     id: "dex-volume",
@@ -1089,6 +1106,11 @@ export const chartDefinitions = [
           "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
+      },
+      {
         provider: "Helius",
         description:
           "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
@@ -1119,6 +1141,11 @@ export const chartDefinitions = [
     methodology: [
       {
         provider: "Alchemy",
+        description:
+          "Prometheus rate over 5 minutes for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
+        provider: "Carbium",
         description:
           "Prometheus rate over 5 minutes for the selected RPC method, region, and infrastructure filter.",
       },
@@ -1156,6 +1183,11 @@ export const chartDefinitions = [
           "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
         provider: "Helius",
         description:
           "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
@@ -1189,6 +1221,11 @@ export const chartDefinitions = [
           "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
         provider: "Helius",
         description:
           "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
@@ -1218,6 +1255,11 @@ export const chartDefinitions = [
     methodology: [
       {
         provider: "Alchemy",
+        description:
+          "Prometheus histogram p99 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
+        provider: "Carbium",
         description:
           "Prometheus histogram p99 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },

@@ -1,0 +1,179 @@
+---
+title: "EIP-1967 di Solana: Upgrade Program Tanpa Proxy"
+sidebarTitle: "EIP-1967: Proxy yang dapat di-upgrade"
+description: "Gantikan proxy yang dapat di-upgrade dengan otoritas upgrade Solana: deploy ulang ke program ID yang sama, transfer atau cabut otoritas, dan migrasikan data akun."
+type: guide
+---
+
+Kontrak Ethereum bersifat immutable, sehingga sistem yang dapat di-upgrade
+merutekan panggilan melalui proxy yang distandarkan oleh EIP-1967. Program
+Solana dapat di-upgrade di level protokol: otoritas upgrade mengganti kode pada
+program ID yang sama.
+
+## Apa yang didefinisikan EIP-1967 [#what-eip1967-defines]
+
+Kontrak proxy menyimpan state dan meneruskan setiap panggilan ke kontrak
+implementasi dengan `delegatecall`. EIP-1967 menetapkan slot penyimpanan tempat proxy
+menyimpan alamat implementasi dan alamat admin, sehingga tool dapat menemukannya
+dan slot tersebut tidak bertabrakan dengan variabel milik implementasi.
+
+<Steps>
+<Step title="Pengguna memanggil proxy">
+
+Alamat proxy tidak pernah berubah.
+
+</Step>
+<Step title="Proxy mendelegasikan">
+
+`delegatecall` menjalankan kode implementasi terhadap penyimpanan milik proxy.
+
+</Step>
+<Step title="Admin melakukan upgrade">
+
+Admin mengarahkan proxy ke kontrak implementasi yang baru.
+
+</Step>
+<Step title="Penyimpanan harus cocok">
+
+Implementasi baru harus mempertahankan tata letak penyimpanan yang sama.
+
+</Step>
+</Steps>
+
+## Cara kerja upgrade di Solana [#upgrades-on-solana]
+
+Alamat program Solana mengarah ke program data account yang menyimpan kode
+dan [otoritas upgrade](/developers/docs/core/programs/program-deployment).
+Upgrade menulis kode baru ke akun tersebut. Pemanggil tetap menggunakan
+program ID yang sama, dan state tidak terpengaruh karena disimpan di akun yang terpisah.
+
+```mermaid
+flowchart TD
+    P["Program account<br/>The program ID that clients call"]
+    P -->|points to| P0["Program data account<br/>The executable code and the upgrade authority"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="653c65942071">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-sm-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071-sm.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+</div>
+
+<p className="sol-caption">Upgrade mengganti kode di program data account. Program ID dan akun data yang dimiliki program tetap sama.</p>
+
+<Columns cols={2}>
+<Card title="Proxy EIP-1967">
+
+- Anda men-deploy sebuah proxy dan sebuah implementasi.
+- `delegatecall` menambah gas pada setiap panggilan.
+- Tabrakan penyimpanan antarversi dapat merusak state.
+- Admin adalah sebuah alamat di slot penyimpanan.
+
+</Card>
+<Card title="Program Solana">
+
+- Anda men-deploy satu program. Kemampuan upgrade sudah bawaan.
+- Panggilan langsung menuju program.
+- State disimpan di akun terpisah dengan tata letaknya masing-masing.
+- Otoritas upgrade adalah sebuah field dari program data account.
+
+</Card>
+</Columns>
+
+## Upgrade, transfer, atau kunci program [#upgrade-a-program]
+
+Otoritas upgrade menandatangani setiap perintah ini. Menghapus otoritas dengan
+`--final` tidak dapat dibatalkan.
+
+```bash Terminal
+# Deploy a new build to the same program ID
+solana program deploy ./target/deploy/my_program.so --program-id <PROGRAM_ID>
+
+# Hand the upgrade authority to another keypair
+solana program set-upgrade-authority <PROGRAM_ID> --new-upgrade-authority <NEW_AUTHORITY_KEYPAIR>
+
+# Make the program immutable
+solana program set-upgrade-authority <PROGRAM_ID> --final
+```
+
+<Warning>
+
+**Lindungi otoritas upgrade**
+
+Siapa pun yang memegang otoritas upgrade dapat mengganti kode program. Pindahkan ke
+multisig atau program tata kelola (governance) sebelum peluncuran. Alamat semacam itu tidak dapat menandatangani di
+CLI, jadi teruskan dengan `--skip-new-upgrade-authority-signer-check`. Setelah
+itu, lakukan upgrade dengan menulis build baru ke buffer account dan menyetujui
+upgrade melalui multisig. Publikasikan [build
+terverifikasi](/developers/docs/programs/verified-builds) agar pengguna dapat memastikan bahwa kode
+yang di-deploy sesuai dengan source Anda.
+
+</Warning>
+
+## Migrasi data akun [#state-migrations]
+
+Upgrade mengubah kode, sedangkan akun yang sudah ada tetap memakai tata letak lamanya. Rencanakan
+perubahan data seperti Anda merencanakan perubahan tata letak penyimpanan di balik proxy.
+
+<Steps>
+<Step title="Beri versi pada akun Anda">
+
+Simpan field versi di setiap tipe akun agar program dapat membedakan
+tata letaknya.
+
+</Step>
+<Step title="Tambahkan field baru di akhir">
+
+Tambahkan field di akhir struct, dan ubah ukuran setiap akun yang sudah ada sebelum
+kode baru membacanya, kecuali Anda telah menyediakan padding. Mengubah urutan atau menghapus field
+akan merusak deserialisasi akun yang sudah ada.
+
+</Step>
+<Step title="Ubah ukuran akun yang sudah ada">
+
+Perbesar akun dengan realokasi, yaitu instruksi yang mengubah ukuran datanya,
+dan danai deposit rent tambahan. Sebuah akun dapat bertambah paling banyak 10 KiB per
+instruksi.
+
+</Step>
+<Step title="Migrasi secara lazy atau berkelompok">
+
+Upgrade setiap akun saat pemiliknya menggunakannya berikutnya, atau jalankan skrip yang memanggil
+instruksi migrasi untuk setiap akun.
+
+</Step>
+</Steps>
+
+## Perbandingan [#comparison]
+
+| Pertanyaan | Proxy EIP-1967 | Solana |
+| --- | --- | --- |
+| Apa yang tetap konstan? | Alamat proxy | Program ID |
+| Siapa yang dapat melakukan upgrade? | Admin proxy | Otoritas upgrade |
+| Bagaimana membuatnya immutable? | Lepaskan peran admin atau deploy tanpa proxy | Setel otoritas upgrade ke none |
+| Di mana state disimpan? | Di penyimpanan proxy | Di akun data yang dimiliki program |
+| Bagaimana pengguna memverifikasi kode? | Source terverifikasi untuk implementasi | Build program yang terverifikasi |
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="Deployment program" href="/developers/docs/core/programs/program-deployment" arrow>
+
+Pelajari cara loader meng-upgrade program.
+
+</Card>
+<Card title="Build terverifikasi" href="/developers/docs/programs/verified-builds" arrow>
+
+Publikasikan build yang dapat direproduksi oleh orang lain.
+
+</Card>
+<Card title="Pola Solidity" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#patterns">
+
+Petakan pola Solidity lainnya ke Solana.
+
+</Card>
+</Columns>

@@ -9,7 +9,6 @@ import {
   useEffect,
   useMemo,
   useRef,
-  useState,
 } from "react";
 import useSWR from "swr";
 import { useLocale, useTranslations } from "@workspace/i18n/client";
@@ -43,6 +42,7 @@ import {
   fetchData,
   fetchRpcFilters,
   fetchStablecoinCoverage,
+  fetchValidatorStats,
 } from "./dashboard-fetch";
 import {
   filterRowsForCharts,
@@ -53,6 +53,8 @@ import {
 } from "./dashboard-metrics";
 import {
   getAvailableProviders,
+  getDefaultOffProviders,
+  getDefaultProviders,
   getFooterProvidersLabel,
   getRpcInfraLabel,
   getRpcRegionLabel,
@@ -76,6 +78,8 @@ import type {
   StablecoinCoverageResponse,
   StablecoinCoverageRow,
 } from "./stablecoin-coverage-data";
+import { ValidatorDiversitySection } from "./validator-diversity";
+import type { ValidatorStatsResponse } from "./validator-stats-data";
 
 export { getSenderEconomicsItems } from "./sender-provider-experience";
 export { applyQueryUpdates } from "./dashboard-query";
@@ -94,7 +98,6 @@ const emptyCoverageRows: StablecoinCoverageRow[] = [];
 export function SolanaDataDashboard() {
   const locale = useLocale();
   const t = useTranslations("dataDashboard");
-  const showProviderControls = useMinWidth("(min-width: 768px)");
   const {
     activeTab,
     linkedChartId,
@@ -110,6 +113,7 @@ export function SolanaDataDashboard() {
   const isRpcTab = activeTab === "rpc";
   const isSendersTab = activeTab === "senders";
   const isStablecoinsTab = activeTab === "stablecoins";
+  const isNetworkTab = activeTab === "network";
   const isLiveInfrastructureTab = isRpcTab || isSendersTab;
   const { data: rpcFilters } = useSWR<RpcLatencyFiltersResponse>(
     isRpcTab ? "/api/rpc/filters" : null,
@@ -159,6 +163,16 @@ export function SolanaDataDashboard() {
     fetchCoverage,
     dataSWRConfig,
   );
+  const fetchValidatorStatsData = useCallback(
+    (url: string) => fetchValidatorStats(url, errorMessages),
+    [errorMessages],
+  );
+  const { data: validatorStats, isLoading: isValidatorStatsLoading } =
+    useSWR<ValidatorStatsResponse>(
+      isNetworkTab ? "/api/databricks/validator-stats" : null,
+      fetchValidatorStatsData,
+      dataSWRConfig,
+    );
   const rows = useMemo(
     () =>
       filterRowsForCharts(
@@ -169,9 +183,18 @@ export function SolanaDataDashboard() {
     [activeCharts, data?.rows, isSendersTab],
   );
   const availableProviders = useMemo(() => getAvailableProviders(rows), [rows]);
+  const tabDefaultOff = data?.defaultOff?.[activeTab];
+  const defaultOffProviders = useMemo(
+    () => getDefaultOffProviders(availableProviders, tabDefaultOff),
+    [availableProviders, tabDefaultOff],
+  );
+  const defaultProviders = useMemo(
+    () => getDefaultProviders(availableProviders, defaultOffProviders),
+    [availableProviders, defaultOffProviders],
+  );
   const selectedProviders = useMemo(
-    () => parseProviders(providerParam, availableProviders),
-    [availableProviders, providerParam],
+    () => parseProviders(providerParam, availableProviders, defaultProviders),
+    [availableProviders, defaultProviders, providerParam],
   );
   const selectedProviderList = useMemo(
     () => getSelectedProviderList(selectedProviders, availableProviders),
@@ -183,6 +206,7 @@ export function SolanaDataDashboard() {
   );
   const updateQuery = useDashboardQueryUpdater(
     availableProviders,
+    defaultProviders,
     queryString,
     setQueryString,
   );
@@ -200,8 +224,8 @@ export function SolanaDataDashboard() {
       return;
     }
 
-    updateQuery({ providers: new Set(availableProviders) });
-  }, [availableProviders, providerParam, updateQuery]);
+    updateQuery({ providers: new Set(defaultProviders) });
+  }, [availableProviders, defaultProviders, providerParam, updateQuery]);
 
   useEffect(() => {
     if (
@@ -290,20 +314,23 @@ export function SolanaDataDashboard() {
               {t("header.description")}
             </p>
             {isLiveInfrastructureTab ? null : (
-              <p className="nd-body-s text-nd-mid-em-text/80 mt-3 pt-1 max-w-[560px]">
-                {t.rich("header.disclaimer", {
-                  link: (chunks) => (
-                    <a
-                      className="text-nd-high-em-text underline underline-offset-2"
-                      href={backfillRequestsUrl}
-                      rel="noopener noreferrer"
-                      target="_blank"
-                    >
-                      {chunks}
-                    </a>
-                  ),
-                })}
-              </p>
+              <div className="nd-body-s text-nd-mid-em-text/80 mt-3 pt-1 max-w-[560px]">
+                <p>{t("header.disclaimer")}</p>
+                <p className="mt-1">
+                  {t.rich("header.disclaimerAction", {
+                    link: (chunks) => (
+                      <a
+                        className="text-nd-high-em-text underline underline-offset-2"
+                        href={backfillRequestsUrl}
+                        rel="noopener noreferrer"
+                        target="_blank"
+                      >
+                        {chunks}
+                      </a>
+                    ),
+                  })}
+                </p>
+              </div>
             )}
           </div>
         </header>
@@ -316,6 +343,7 @@ export function SolanaDataDashboard() {
           <DashboardControls
             activeTab={activeTab}
             availableProviders={availableProviders}
+            defaultOffProviders={defaultOffProviders}
             isRefreshing={isRefreshing}
             range={range}
             rpcInfra={rpcInfra}
@@ -324,7 +352,7 @@ export function SolanaDataDashboard() {
             rpcRegionsByInfra={rpcRegionsByInfra}
             rpcTimeframe={rpcTimeframe}
             selectedProviders={selectedProviders}
-            showProviderControls={showProviderControls && !isSendersTab}
+            showProviderControls={!isSendersTab}
             showRangeControl={!isLiveInfrastructureTab}
             showRpcFilterControls={isRpcTab}
             showTimeframeControl={isLiveInfrastructureTab}
@@ -387,10 +415,17 @@ export function SolanaDataDashboard() {
                 />
               ) : null}
 
+              {isNetworkTab ? (
+                <ValidatorDiversitySection
+                  epochs={validatorStats?.epochs ?? []}
+                  isLoading={isValidatorStatsLoading}
+                />
+              ) : null}
+
               <ChartGrid
                 activeCharts={activeCharts}
                 activeTab={activeTab}
-                isConnectedToPrevious={hasKpiGrid}
+                isConnectedToPrevious={hasKpiGrid || isNetworkTab}
                 isLoading={isInitialLoading}
                 isRefreshing={isRefreshing}
                 range={range}
@@ -547,20 +582,4 @@ function useScrollToLinkedChart(
         target.getBoundingClientRect().top + window.scrollY - stickyOffset - 16,
     });
   });
-}
-
-function useMinWidth(query: string) {
-  const [matches, setMatches] = useState(false);
-
-  useEffect(() => {
-    const mediaQuery = window.matchMedia(query);
-    const updateMatches = () => setMatches(mediaQuery.matches);
-
-    updateMatches();
-    mediaQuery.addEventListener("change", updateMatches);
-
-    return () => mediaQuery.removeEventListener("change", updateMatches);
-  }, [query]);
-
-  return matches;
 }

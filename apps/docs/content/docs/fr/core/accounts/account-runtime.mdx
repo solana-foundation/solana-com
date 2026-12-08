@@ -1,0 +1,137 @@
+---
+title: Runtime des comptes
+sidebarTitle: "Runtime des comptes"
+description:
+  Comment le runtime Solana charge et valide les comptes avant l'exécution, et le format de sérialisation utilisé pour transmettre les données des comptes aux programmes.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/constants-reference
+---
+
+<Info>
+  **Résumé**
+
+  Avant l'exécution, le runtime charge les comptes, valide le payeur des frais, vérifie
+  l'exemption de rent et sérialise les données des comptes dans une disposition mémoire
+  accessible aux programmes.
+</Info>
+
+<Note>
+  Cette page traite du fonctionnement interne du runtime. La plupart des développeurs n'ont pas besoin de ces
+  informations pour créer des programmes. Consultez [Structure
+  des comptes](/developers/docs/core/accounts/account-structure) pour la
+  vue destinée aux développeurs.
+</Note>
+
+## Chargement des comptes
+
+Avant l'exécution d'une transaction, le runtime charge tous les comptes référencés via
+[`load_transaction_accounts()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L489-L519).
+Ce processus effectue plusieurs validations :
+
+1. **Validation du payeur des frais** : le payeur des frais (premier compte) doit exister, être un
+   compte système ou un compte nonce, et disposer d'assez de lamports pour couvrir les frais
+   ([`validate_fee_payer()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417)).
+   Après le paiement des frais, le compte doit soit rester exempt de rent, soit tomber à
+   exactement 0 lamport. Il ne peut pas se retrouver entre 0 et le minimum d'exemption de rent.
+   Les comptes nonce doivent toujours conserver assez de lamports pour rester exempts de rent. Si
+   le payeur n'est ni un compte système ni un compte nonce, la transaction
+   échoue avec `TransactionError::InvalidAccountForFee`.
+
+2. **Limite de taille des données chargées** : la taille totale de tous les comptes chargés (y compris
+   un
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   de 64 octets par compte) ne doit pas dépasser
+   [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (64 Mio). Le dépassement de cette limite produit
+   `TransactionError::MaxLoadedAccountsDataSizeExceeded`.
+
+3. **Validation du program account** : chaque programme invoqué par une instruction doit
+   exister et appartenir à un loader valide : l'un des
+   [`PROGRAM_OWNERS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account/src/lib.rs#L802)
+   (BPF Loader Upgradeable, BPF Loader, BPF Loader Deprecated, Loader V4) ou le
+   loader natif. Si le program account n'existe pas, la transaction échoue
+   avec `TransactionError::ProgramAccountNotFound`. S'il existe mais possède un
+   propriétaire invalide, la transaction échoue avec
+   `TransactionError::InvalidProgramForExecution`.
+
+4. **Comptes inexistants** : les comptes qui n'existent pas on-chain sont chargés comme des
+   comptes par défaut (0 lamport, données vides, appartenant au system program) avec
+   `rent_epoch` défini sur `u64::MAX`.
+
+## Format de sérialisation BPF
+
+Lorsqu'un programme est invoqué, le runtime sérialise les comptes dans un tampon
+mémoire contigu et le transmet à la VM BPF. Le format de sérialisation (pour le
+format aligné standard utilisé par tous les loaders sauf le loader-v1 déprécié) est
+défini dans
+[`serialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L474-L578).
+
+Le tampon commence par un `u64` (8 octets, little-endian) contenant le nombre de
+comptes. Ensuite, pour chaque compte de l'instruction, le tampon contient :
+
+| Décalage        | Taille            | Champ                                  | Type                                                                                                      |
+| ------------- | --------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 0             | 1               | marqueur de doublon                       | `u8` (`0xFF` = unique, index = doublon de ce compte)                                                 |
+| 1             | 1               | is_signer                              | `u8` (0 ou 1)                                                                                             |
+| 2             | 1               | is_writable                            | `u8` (0 ou 1)                                                                                             |
+| 3             | 1               | executable                             | `u8` (0 ou 1)                                                                                             |
+| 4             | 4               | original_data_len (réservé, toujours 0) | `[0u8; 4]`                                                                                                |
+| 8             | 32              | key                                    | `Pubkey`                                                                                                  |
+| 40            | 32              | owner                                  | `Pubkey`                                                                                                  |
+| 72            | 8               | lamports                               | `u64` (little-endian)                                                                                     |
+| 80            | 8               | data_len                               | `u64` (little-endian)                                                                                     |
+| 88            | data_len        | data                                   | `[u8]`                                                                                                    |
+| 88 + data_len | 10240 + remplissage | espace de réallocation + alignement              | Rempli de zéros jusqu'à `MAX_PERMITTED_DATA_INCREASE` (10 Kio) + remplissage pour l'alignement sur `BPF_ALIGN_OF_U128` (8 octets) |
+| ...           | 8               | rent_epoch                             | `u64` (little-endian)                                                                                     |
+
+Après tous les comptes, le tampon ajoute :
+
+| Taille                 | Champ                                       |
+| -------------------- | ------------------------------------------- |
+| 8                    | instruction_data_len (`u64`, little-endian) |
+| instruction_data_len | instruction_data                            |
+| 32                   | program_id (`Pubkey`)                       |
+
+Pour les comptes en doublon, seul 1 octet (le marqueur de doublon avec l'index de
+l'original) plus 7 octets de remplissage sont écrits.
+
+## Déduplication des comptes
+
+Lorsque la même clé publique de compte apparaît plusieurs fois dans le tableau
+`accounts` d'une instruction, le runtime les
+[déduplique](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607-L623).
+Chaque entrée de la liste des comptes de l'instruction reçoit sa propre structure
+[`InstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L75),
+mais les entrées qui font référence au même compte au niveau de la transaction pointent vers
+les mêmes données sous-jacentes.
+
+La méthode
+[`is_instruction_account_duplicate`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L607)
+détermine si un index de compte d'instruction donné correspond à la première
+occurrence ou à un doublon, en recherchant l'index de compte au niveau de la transaction et
+en trouvant le premier index au niveau de l'instruction qui y correspond :
+
+- Si l'index du compte d'instruction courant est égal au premier index associé, il ne s'agit
+  **pas** d'un doublon (retourne `None`).
+- Sinon, elle retourne `Some(first_index)`, où `first_index` est l'index de
+  la première occurrence.
+
+Comme toutes les références au même compte partagent le même `AccountSharedData`
+sous-jacent, les modifications effectuées via n'importe quelle référence sont immédiatement
+visibles via toutes les autres références. Cependant, un seul emprunt mutable peut être
+détenu à la fois. Tenter d'emprunter le même compte de façon mutable via deux
+index de compte d'instruction différents simultanément retourne
+`InstructionError::AccountBorrowFailed`. Les programmes doivent libérer un emprunt
+avant d'en acquérir un autre sur le même compte sous-jacent.
+
+Une fois le programme exécuté, le runtime désérialise le tampon
+([`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L580-L667))
+et applique les éventuelles modifications apportées à `lamports`, `data` (y compris les changements de longueur jusqu'à
+`MAX_PERMITTED_DATA_INCREASE`) et `owner`.

@@ -1,0 +1,605 @@
+---
+title: Guide d'intégration de Confidential Balances
+sidebarTitle: "Guide d'intégration de Confidential Balances"
+description:
+  Découvrez comment intégrer les tokens qui utilisent Confidential Balances dans les wallets, les explorateurs, les plateformes d'échange et d'autres applications.
+---
+
+## Contexte
+
+L'extension Confidential Balances permet aux mints Token-2022 de conserver chiffrés onchain les montants des transferts
+et les soldes des comptes. Les soldes étant chiffrés, leur affichage
+nécessite les clés de déchiffrement du propriétaire, et l'envoi nécessite de générer
+des preuves à divulgation nulle de connaissance (zero-knowledge) côté client.
+
+Ce guide s'adresse aux équipes qui **intègrent** les tokens Confidential Balances (wallets,
+explorateurs, plateformes d'échange, custodians, indexeurs) plutôt qu'aux émetteurs qui configurent un
+mint. Si vous construisez le flux sous-jacent de zéro, commencez par les
+pages pas à pas indiquées ci-dessous ; ce guide se concentre sur ce que votre produit doit
+faire pour bien prendre en charge ces tokens.
+
+Les adresses des comptes, le mint et le propriétaire de chaque compte restent **publics**. Seuls les
+montants et les soldes sont chiffrés ; tout le reste, y compris qui effectue des transactions
+avec qui, demeure visible. Cela garantit la confidentialité vis-à-vis des observateurs publics,
+pas l'anonymat.
+
+### Ressources
+
+- [Présentation de Confidential Balances et guides pas à pas](/developers/docs/tokens/extensions/confidential-transfer)
+- [Code Rust de l'extension](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [Client JS `@solana-program/token-2022`](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (instructions, analyse de l'état des comptes, dérivation de clés et utilitaires
+  de haut niveau pour les transferts confidentiels)
+- [SDK WASM `@solana/zk-sdk`](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (primitives de chiffrement et génération des données de preuve)
+- [Client JS `@solana-program/zk-elgamal-proof`](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (instructions de vérification des preuves)
+- [Crate Rust `spl-token-client`](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (utilitaires de haut niveau de bout en bout en Rust)
+
+## En bref
+
+- Chaque token account confidentiel conserve un **solde public** ainsi qu'un solde
+  chiffré **en attente** et un solde **disponible**. Un token peut passer librement
+  de l'état public à l'état confidentiel, et inversement.
+- Pour **afficher** un solde confidentiel, vous avez besoin des clés du propriétaire. L'approche
+  recommandée consiste à les dériver du wallet du propriétaire, à déchiffrer le
+  solde disponible avec la clé AES (rapide), puis à déchiffrer les montants en attente avec
+  la clé ElGamal si nécessaire.
+- Pour **envoyer** de façon confidentielle, vous générez des preuves ZK côté client (égalité,
+  validité du texte chiffré, intervalle), généralement placées dans des **comptes d'état de contexte
+  de preuve** temporaires, puis vous soumettez le transfert. `@solana-program/token-2022` (JS)
+  et `spl-token-client` (Rust) fournissent tous deux des utilitaires de haut niveau qui construisent les preuves
+  et enchaînent les transactions pour vous.
+- Les transferts confidentiels ont jusqu'ici nécessité plusieurs transactions dépendantes
+  parce que les preuves dépassaient la limite de taille des transactions. Le format
+  de transaction v1 relève cette limite, ce qui permet d'exécuter un transfert confidentiel dans
+  une seule transaction onchain.
+- Un wallet qui n'ajoute aucune prise en charge continue de fonctionner : il affiche le solde public
+  et les transferts standard continuent de fonctionner. Les fonds confidentiels restent accessibles à tout
+  client compatible avec la confidentialité disposant des clés du propriétaire.
+
+## Termes
+
+- **ElGamal keypair** : le keypair à clé publique du propriétaire, utilisé pour chiffrer les soldes
+  et construire les preuves ZK. La clé publique est stockée sur chaque compte configuré.
+- **Clé AES** : la clé symétrique du propriétaire, utilisée pour chiffrer le « solde disponible
+  déchiffrable » afin que le propriétaire puisse lire son solde disponible en temps
+  constant, sans résoudre de logarithme discret.
+- **Solde en attente** : solde chiffré des fonds reçus via des dépôts ou
+  des transferts entrants qui n'ont pas encore été appliqués. Ne peut pas être dépensé directement.
+- **Solde disponible** : solde chiffré qui peut être transféré ou retiré.
+- **Apply (appliquer)** : l'étape qui fait passer le solde en attente vers le solde disponible.
+- **Compte d'état de contexte de preuve** : un compte onchain temporaire contenant une
+  preuve ZK préalablement vérifiée, référencée par une instruction confidentielle puis
+  fermée afin de récupérer le rent.
+- **Auditeur** : une clé ElGamal globale facultative sur le mint ; lorsqu'elle est définie, chaque
+  transfert chiffre en plus son montant avec cette clé afin qu'une partie désignée
+  puisse le déchiffrer.
+
+## Modèle de compte et soldes
+
+Lorsqu'un compte est configuré pour Confidential Balances, l'extension
+`ConfidentialTransferAccount` stocke (entre autres champs) :
+
+- `elgamal_pubkey` : la clé publique ElGamal du compte.
+- `pending_balance_lo` / `pending_balance_hi` : textes chiffrés ElGamal du
+  solde en attente, répartis en bits de poids faible et de poids fort (le déchiffrement des bits de poids fort est
+  plus coûteux, c'est pourquoi ils sont conservés séparément).
+- `available_balance` : texte chiffré ElGamal du solde dépensable.
+- `decryptable_available_balance` : un texte chiffré **AES** du même solde
+  disponible, que le propriétaire peut déchiffrer instantanément. C'est le champ à utiliser pour
+  l'affichage.
+- `allow_confidential_credits` / `allow_non_confidential_credits` : indique si le
+  compte accepte actuellement les crédits entrants confidentiels ou publics.
+- `pending_balance_credit_counter` et `maximum_pending_balance_credit_counter` :
+  le nombre de crédits cumulés sur le solde en attente et le plafond au-delà duquel une
+  application (apply) est requise.
+
+Tous ces champs sont renvoyés dans l'état analysé du compte via le RPC standard.
+N'importe qui peut lire les textes chiffrés, mais seuls les détenteurs de clés peuvent retrouver les
+montants sous-jacents.
+
+## Gestion des clés
+
+Chaque compte confidentiel utilise deux clés : un **ElGamal keypair** pour le chiffrement
+et les preuves, et une **clé AES** pour le déchiffrement rapide des soldes. La manière dont vous produisez et
+stockez ces clés relève d'un choix d'intégration. Voici quelques options courantes :
+
+- **Dériver à partir d'une signature de wallet (option par défaut recommandée).** Le propriétaire signe un
+  message canonique à domaine séparé et les clés sont dérivées de cette
+  signature ; elles sont donc reproductibles à partir du seul wallet et vous n'avez pas
+  à les stocker. La dérivation standard lie les clés au wallet principal uniquement
+  et n'utilise aucun seed, de sorte que les clients ne peuvent pas dériver accidentellement des clés
+  différentes : un wallet correspond à un ElGamal keypair et une clé AES pour tous les mints
+  et tous les token accounts.
+- **Dériver à partir d'un matériel de clé indépendant.** Pour les passkeys, les enclaves sécurisées ou
+  les configurations MPC, dérivez les clés à partir d'une sortie WebAuthn PRF ou d'un autre matériel
+  de clé d'entrée afin que les clés confidentielles ne soient pas liées à la clé de signature
+  du compte. `@solana/zk-sdk` expose `ConfidentialKeys.fromIkm` et
+  `ConfidentialKeys.fromPrf` à cet effet.
+- **Générer et gérer directement.** Les fournisseurs de custody et de MPC peuvent préférer
+  générer les clés et les gérer comme tout autre matériel de clé sensible.
+
+Le client `@solana-program/token-2022` fournit des utilitaires pour l'approche recommandée :
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  Les clés confidentielles sont des clés de déchiffrement. Traitez une demande de signature du message
+  de dérivation comme le déverrouillage d'une vue privée des soldes de l'utilisateur. Privilégiez la dérivation
+  à la demande plutôt que le stockage ; si vous les stockez malgré tout (par exemple dans un service
+  de custody), protégez-les avec la même rigueur que les clés de signature. Les wallets doivent
+  exposer cette signature via un flux de dérivation dédié et refuser les requêtes génériques
+  signMessage pour les messages commençant par `solana-conf-bal/v1`, car
+  cette signature constitue le matériel de clé d'entrée des clés de déchiffrement de l'utilisateur.
+</Warning>
+
+Les utilitaires de dérivation renvoient du matériel de clé sérialisé. Les utilitaires d'opération
+de haut niveau (présentés plus loin) prennent des objets WASM `ElGamalKeypair` et `AeKey` ; reconstruisez-les
+donc à partir des octets lorsque vous en avez besoin :
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## Création et configuration des comptes
+
+Avant qu'un compte puisse détenir un solde confidentiel, il lui faut l'extension
+`ConfidentialTransferAccount`, qui ajoute environ 295 octets au
+token account (de l'ordre de 0,0015 SOL de rent supplémentaire). La mise en place comprend deux étapes :
+créer le token account, puis configurer l'extension.
+
+La configuration exige normalement que le **propriétaire du compte** signe et fournisse une preuve
+qu'il détient la clé publique ElGamal définie sur le compte. Un wallet ou
+une plateforme d'échange peut créer et alimenter le token account de base pour un utilisateur, mais elle ne peut pas
+configurer l'extension confidentielle au nom de l'utilisateur sans cette
+signature.
+
+Pour cette raison, évitez de provisionner silencieusement des comptes confidentiels pour chaque
+utilisateur : cela coûte du rent supplémentaire et nécessite tout de même l'intervention du propriétaire. Configurez à la première
+utilisation, ou lorsque l'utilisateur choisit d'activer Confidential Balances.
+
+Le **registre ElGamal** supprime l'étape propriétaire par compte. Un utilisateur enregistre
+sa clé publique ElGamal une seule fois (en signant une preuve lors de l'enregistrement), et
+l'entrée du registre est réutilisable pour tous les mints. Ensuite, un tiers peut
+configurer des comptes confidentiels pour l'utilisateur avec
+`ConfigureAccountWithRegistry`, qui ne nécessite ni signature ni preuve du propriétaire au moment de la
+configuration, seulement un payeur pour le rent. C'est le mécanisme à utiliser si vous
+souhaitez provisionner des comptes confidentiels pour vos utilisateurs de manière fluide.
+
+Le programme de registre ElGamal (`spl-elgamal-registry`) est déployé à l'adresse
+`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg` sur mainnet et devnet.
+
+<Info>
+  Le `spl-token-client` Rust dispose d'un utilitaire qui configure un token account à partir du
+  registre (`confidential_transfer_configure_token_account_with_registry`).
+  Le client JS `@solana-program/token-2022` ne propose que le constructeur de bas niveau
+  `getConfigureConfidentialTransferAccountWithRegistryInstruction` : il
+  n'a pas de client pour le programme de registre ni d'utilitaire qui construise la preuve
+  d'enregistrement. Créez et mettez à jour les comptes du registre depuis Rust avec les
+  instructions `create_registry` et `update_registry` de
+  `spl-elgamal-registry-interface`.
+</Info>
+
+## Affichage des soldes
+
+Une intégration robuste affiche le solde public à l'aide du solde de token standard,
+détecte l'extension confidentielle et, lorsque l'utilisateur a déverrouillé ses clés,
+déchiffre et affiche le solde disponible.
+
+Il est préférable de lire le solde disponible depuis `decryptable_available_balance` à l'aide
+de la clé AES, ce qui se fait en temps constant. Déchiffrer directement le `available_balance` ElGamal
+nécessite de résoudre un logarithme discret et doit être évité pour un affichage
+courant.
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+Lorsque l'utilisateur n'a pas déverrouillé ses clés, affichez le solde public et indiquez
+qu'un solde confidentiel existe mais est verrouillé, plutôt que d'afficher zéro.
+
+## Réception de transferts
+
+Les dépôts et transferts entrants arrivent dans le solde **en attente** et ne sont pas
+dépensables tant qu'ils n'ont pas été appliqués. Chaque crédit incrémente
+`pending_balance_credit_counter` ; une fois que celui-ci atteint
+`maximum_pending_balance_credit_counter`, le compte ne peut plus recevoir de
+crédits confidentiels tant que le propriétaire n'a pas appliqué le solde en attente.
+
+Les intégrations qui détiennent des fonds pour le compte des utilisateurs doivent :
+
+- Présenter séparément le solde en attente et le solde disponible afin que les utilisateurs comprennent pourquoi un
+  montant tout juste reçu n'est pas encore dépensable.
+- Appliquer le solde en attente au nom de l'utilisateur à des moments judicieux (par exemple
+  avant un envoi) afin que les soldes ne restent pas bloqués.
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Consultez la page
+[Appliquer le solde en attente](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance)
+pour le flux complet.
+
+## Envoi de transferts
+
+Un transfert confidentiel nécessite trois preuves à divulgation nulle de connaissance générées côté
+client :
+
+- **Preuve d'égalité** que le texte chiffré du nouveau solde de l'expéditeur chiffre la même
+  valeur qu'un engagement (commitment) récent que l'expéditeur peut ouvrir.
+- **Preuve de validité des textes chiffrés** que les textes chiffrés du montant du transfert sont
+  bien formés sous les clés de la source, de la destination et (si elle est définie) de l'auditeur.
+- **Preuve d'intervalle** que le montant et le solde restant de l'expéditeur sont des
+  entiers non négatifs valides, ce qui empêche de créer de la valeur à partir de rien.
+
+Ces preuves sont trop volumineuses pour tenir en ligne dans la limite de taille des transactions legacy et v0,
+donc le schéma habituel consiste à créer des **comptes d'état de contexte de preuve**,
+y vérifier chaque preuve, les référencer depuis l'instruction de transfert, puis
+les fermer pour récupérer le rent. Cela s'étend sur plusieurs transactions dépendantes. Le
+format de transaction v1 relève cette limite, ce qui permet d'exécuter un transfert confidentiel
+dans une seule transaction onchain et simplifie ce flux.
+
+Vous n'avez pas à assembler les preuves à la main. Les deux clients fournissent un
+utilitaire de haut niveau qui construit les preuves et produit les instructions à
+soumettre :
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Si vous avez besoin d'un contrôle plus fin, les briques de bas niveau sont également disponibles :
+`@solana/zk-sdk` génère les données de chaque preuve
+(`CiphertextCommitmentEqualityProofData`,
+`BatchedGroupedCiphertext3HandlesValidityProofData`,
+`BatchedRangeProofU128Data`), `@solana-program/zk-elgamal-proof` fournit les
+instructions de vérification des preuves, et `@solana-program/token-2022` fournit les
+instructions `confidentialTransfer` et celles des comptes d'état de contexte.
+
+Consultez la page
+[Transférer des tokens](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens)
+pour la séquence d'instructions détaillée.
+
+## Retrait
+
+Le retrait fait repasser les fonds du solde disponible confidentiel vers le solde
+public, après quoi ils se comportent comme n'importe quel solde de token ordinaire.
+Le retrait nécessite également des preuves (une preuve d'égalité et une preuve d'intervalle), exposées sous la forme
+`getConfidentialWithdrawInstructionPlan` dans le client JS et
+`confidential_transfer_withdraw` dans le client Rust. Appliquez d'abord tout solde en attente
+afin que le montant total soit disponible. Voir
+[Retirer des tokens](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens).
+
+## Extensions confidentielles associées
+
+Deux extensions facultatives s'appuient sur Confidential Balances. Toutes deux relèvent principalement de
+la responsabilité de l'émetteur, mais chacune modifie un point que l'intégrateur doit gérer :
+
+- **Frais de transfert confidentiels.** Lorsqu'un mint associe les transferts confidentiels à
+  des [frais de transfert](/developers/docs/tokens/extensions/transfer-fees), les envois utilisent un chemin de
+  transfert avec frais (`confidential_transfer_transfer_with_fee` dans le client Rust),
+  et les frais retenus sont chiffrés comme le montant. La collecte des frais retenus
+  (harvest et withdraw) incombe à l'autorité des frais, pas à l'intégrateur.
+- **Émission et destruction (mint et burn) confidentielles.** Un mint doté de cette extension émet et détruit
+  l'offre de manière confidentielle, ce qui désactive le chemin public de dépôt et de retrait.
+  Les tokens ne peuvent pas passer entre le solde public et le solde confidentiel sur un tel
+  mint ; n'affichez donc pas le dépôt ou le retrait pour celui-ci.
+
+Pour les détails au niveau du protocole concernant ces deux extensions, consultez la
+[documentation de Confidential Balances](https://www.solana-program.com/docs/confidential-balances).
+
+## Analyse des transactions de transfert confidentiel
+
+Les explorateurs et les indexeurs doivent reconnaître et étiqueter l'activité de transfert
+confidentiel sans pouvoir lire les montants. Le client
+`@solana-program/token-2022` expose `identifyToken2022Instruction` pour
+classer chaque instruction Token-2022, ainsi que des analyseurs par instruction (par exemple
+`parseConfidentialTransferInstruction`) pour décoder les comptes et les champs
+non secrets. Les montants chiffrés restent des textes chiffrés : affichez-les comme confidentiels
+plutôt que de restituer les octets sous forme de nombre.
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+Limites d'indexation à anticiper :
+
+- **Aucun montant pour les transferts confidentiels.** Un `ConfidentialTransfer` contient
+  des montants chiffrés ; les analyses de volume, de flux et de taille de transfert ne peuvent donc pas être
+  calculées à partir de celui-ci. Marquez ces transferts comme confidentiels plutôt que d'enregistrer
+  un zéro ou un texte chiffré brut.
+- **Aucune variation de solde.** Les mouvements confidentiels ne modifient pas le solde
+  public du token ; la comparaison des soldes de token avant/après, sur laquelle repose l'essentiel de l'indexation des transferts,
+  ne les capture donc pas. Les soldes en attente et disponibles sont
+  des textes chiffrés.
+- **Les dépôts et les retraits sont en clair.** `ConfidentialDeposit` et
+  `ConfidentialWithdraw` contiennent des montants en clair ; vous pouvez donc toujours indexer
+  les flux entrant dans le pool confidentiel et en sortant, mais pas les transferts qui s'y déroulent.
+- **Un transfert s'étend aujourd'hui sur plusieurs transactions.** Les comptes d'état de contexte
+  de preuve sont créés, utilisés, puis fermés autour du transfert ; corrélez donc les
+  transactions associées plutôt que de les traiter isolément. Cette contrainte disparaît
+  dès que les transferts confidentiels en une seule transaction seront disponibles (voir ci-dessus).
+- **Les mints avec auditeur sont déchiffrables.** Si un mint possède un auditeur global et que vous détenez
+  la clé de l'auditeur, vous pouvez déchiffrer les montants des transferts de ce mint (voir ci-dessous).
+
+## Auditeurs et conformité
+
+Un mint peut configurer une clé publique ElGamal d'**auditeur global**. Lorsqu'elle est définie, chaque
+transfert confidentiel doit inclure le montant chiffré avec la clé de l'auditeur,
+de sorte que le détenteur de la clé secrète de l'auditeur puisse déchiffrer tous les montants de transfert de
+ce mint. La preuve de validité couvre le texte chiffré de l'auditeur ; en tant qu'intégrateur,
+vous n'avez donc rien de particulier à faire sur le chemin d'envoi, hormis transmettre la clé de l'auditeur
+issue de la configuration du mint (les utilitaires de haut niveau la lisent pour vous).
+
+Si votre produit est l'auditeur (par exemple un émetteur régulé ou un fournisseur de
+conformité), vous déchiffrez les montants des transferts avec la clé secrète de l'auditeur, de la même façon
+qu'un propriétaire déchiffre son propre solde. Les propriétaires peuvent également partager sélectivement
+leurs clés avec une partie donnée sans les exposer publiquement — mais avec la
+dérivation standard liée au wallet, les mêmes clés couvrent tous les soldes confidentiels
+du propriétaire ; les partager divulgue donc chaque compte confidentiel, et pas
+seulement un seul.
+
+### Surveillance des transactions (KYT)
+
+Pour les fournisseurs de KYT (know-your-transaction) et de LCB-FT, les transferts confidentiels modifient ce
+qui est observable, mais pas le modèle global :
+
+- **L'analyse des adresses et des graphes n'est pas affectée.** Les expéditeurs, les destinataires, les mints et les
+  propriétaires de comptes restent publics ; le filtrage des adresses, la détection des sanctions et
+  l'analyse du graphe des contreparties fonctionnent donc comme pour n'importe quel token.
+- **Les heuristiques basées sur les montants nécessitent la clé de l'auditeur.** Le fractionnement (structuring), la déclaration
+  par seuil et la notation du risque basée sur le volume ne peuvent pas lire seuls les montants des transferts
+  confidentiels. Les montants des dépôts et des retraits restent en clair ; la
+  taille des flux entrant dans le pool confidentiel et en sortant reste donc visible.
+- **La couverture repose sur le modèle d'auditeur.** Sur les mints qui configurent un auditeur
+  global, un fournisseur opérant avec la clé de l'auditeur (ou recevant une divulgation sélective
+  de la part de l'utilisateur ou de l'émetteur) peut retrouver les montants des transferts. Les émetteurs dans des contextes
+  réglementés doivent prévoir de configurer un auditeur ou de prendre en charge la divulgation sélective afin que la
+  surveillance soit possible.
+
+## Rétrocompatibilité
+
+- Un token account confidentiel possède toujours un solde public. Les wallets et applications
+  qui ne prennent pas en charge l'extension continuent de fonctionner et affichent le solde public.
+- Les transferts standard continuent de fonctionner pour le solde public tant que la
+  destination autorise les crédits non confidentiels.
+- Les soldes confidentiels ne sont pas visibles pour les outils qui ne les prennent pas en charge, mais les fonds
+  ne sont pas perdus : tout client compatible avec la confidentialité peut y accéder avec les clés du propriétaire.
+- Les montants étant chiffrés, les analyses au niveau de l'offre et du volume qui reposent sur
+  la lecture des montants des transferts ne verront pas l'activité confidentielle. Prévoyez vos tableaux de bord
+  et votre comptabilité en conséquence.
+
+## Priorités d'intégration recommandées par plateforme
+
+### Exigences générales
+
+| Exigence                   | Description                                                                                                                                                     | Priorité |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Détecter l'extension          | Reconnaître Confidential Balances sur les mints et les comptes et gérer explicitement ces tokens plutôt que de supposer un modèle exclusivement public.                              | **P0**   |
+| Ne jamais perdre de fonds confidentiels | Même sans prise en charge complète, signalez l'existence d'un solde confidentiel afin que les utilisateurs ne pensent pas que leur compte est vide.                                            | **P0**   |
+| Gestion rigoureuse des clés          | Choisissez une stratégie de gestion des clés ElGamal et AES. La dérivation à partir du portefeuille du propriétaire est l'option par défaut recommandée ; si vous stockez des clés, protégez-les comme des clés de signature. | **P0**   |
+
+---
+
+### Portefeuilles
+
+| Exigence                          | Description                                                                                                          | Priorité |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| Afficher le solde public               | Affichez toujours le solde public à l'aide des lectures standard de solde de jetons.                                                   | **P0**   |
+| Déverrouiller et afficher le solde disponible | Permettez à l'utilisateur de déverrouiller les clés via une signature et affichez le solde disponible déchiffré (via le solde déchiffrable AES). | **P0**   |
+| Distinguer solde en attente et solde disponible            | Affichez séparément les soldes en attente et invitez à les appliquer lorsque des fonds sont reçus.                                     | **P1**   |
+| Appliquer automatiquement les soldes en attente          | Appliquez les soldes en attente à des moments opportuns (par ex. avant un envoi) afin que les fonds ne restent pas bloqués.                           | **P1**   |
+| Envoyer de manière confidentielle                  | Prenez en charge les flux de dépôt, de transfert et de retrait avec génération de preuves côté client.                                     | **P1**   |
+| UX de l'état verrouillé                      | Lorsque les clés ne sont pas déverrouillées, indiquez clairement qu'un solde confidentiel existe plutôt que d'afficher zéro.                 | **P1**   |
+| Intégration / pédagogie               | Aidez les utilisateurs à comprendre ce qui reste privé (montants et soldes) ainsi que l'étape de déverrouillage des clés.                             | **P2**   |
+
+---
+
+### Explorateurs et indexeurs
+
+| Exigence                                 | Description                                                                                                     | Priorité |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| Étiqueter les comptes et les mints confidentiels       | Signalez clairement les comptes et les mints qui utilisent l'extension, et affichez le solde public.                            | **P0**   |
+| Analyser les instructions confidentielles             | Décodez les instructions de configuration, de dépôt, d'application, de transfert et de retrait, et affichez leur type (pas les montants). | **P0**   |
+| Ne pas afficher les montants chiffrés sous forme de nombres | N'affichez jamais les champs de texte chiffré comme s'il s'agissait de soldes en clair ; présentez-les comme confidentiels.                   | **P0**   |
+| Indexer les flux publics de dépôt/retrait         | Enregistrez les montants en clair lors des dépôts et des retraits afin de suivre les flux entrants et sortants du pool confidentiel.         | **P1**   |
+| Corréler les transferts multi-transactions       | Regroupez les transactions de préparation de la preuve, de transfert et de nettoyage qui composent un même transfert confidentiel.               | **P1**   |
+| Afficher la configuration de l'auditeur                  | Indiquez si un mint dispose d'un auditeur global configuré.                                                         | **P1**   |
+| Cycle de vie du compte de preuve                     | Reconnaissez la création et la clôture des comptes d'état de contexte de preuve afin que les transactions restent lisibles.                       | **P2**   |
+
+---
+
+### Plateformes d'échange et dépositaires
+
+| Exigence                         | Description                                                                                                                                                            | Priorité |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Suivre l'état public et confidentiel | Tenez compte des soldes publics et confidentiels lors du crédit des dépôts et du calcul des avoirs.                                                                      | **P0**   |
+| Appliquer les soldes en attente lors des dépôts           | Appliquez les soldes en attente à l'arrivée des dépôts confidentiels afin que les montants crédités soient exacts.                                                                             | **P0**   |
+| Gestion sécurisée des clés                 | Si vous détenez des fonds confidentiels en dépôt, gérez les clés ElGamal/AES avec la même rigueur que les clés de signature.                                                                | **P0**   |
+| Provisionnement des comptes via le registre   | Pour configurer des comptes confidentiels pour les utilisateurs, faites enregistrer une fois une clé ElGamal par chaque utilisateur et provisionnez via le chemin du registre plutôt que d'exiger une signature par compte. | **P1**   |
+| Retraits vers les utilisateurs                | Prenez en charge les retraits confidentiels ou publics selon la configuration du compte de destination.                                                                         | **P1**   |
+| Conformité / prise en charge des auditeurs        | Lorsque cela est requis, utilisez des clés d'auditeur ou la divulgation sélective pour satisfaire aux obligations de déclaration.                                                                                | **P1**   |
+| Comptabilité interne sur les montants bruts  | Réconciliez avec les montants déchiffrés en périphérie et stockez-les ; n'essayez pas d'agréger les textes chiffrés.                                                               | **P1**   |
+
+---
+
+### Fournisseurs de conformité et de KYT
+
+| Exigence                   | Description                                                                                                      | Priorité |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| Filtrage des adresses et analyse de graphe   | Filtrez les expéditeurs, destinataires, mints et propriétaires, et effectuez une analyse de graphe des contreparties ; ces éléments restent publics.            | **P0**   |
+| Suivre les dépôts/retraits publics | Surveillez les montants de dépôt et de retrait en clair, qui constituent les points d'entrée et de sortie observables du pool confidentiel. | **P0**   |
+| Visibilité des montants via la clé d'auditeur | Pour les mints avec auditeur, déchiffrez les montants des transferts à l'aide de la clé d'auditeur afin de permettre une détection fondée sur les montants.     | **P1**   |
+| Réception des divulgations sélectives   | Prenez en charge les divulgations de montants partagées par les utilisateurs ou les émetteurs via les clés du propriétaire.                                      | **P2**   |

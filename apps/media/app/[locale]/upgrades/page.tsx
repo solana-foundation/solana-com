@@ -46,6 +46,31 @@ function normalizeMetrics(value: unknown): UpgradeListItem["metrics"] {
     );
 }
 
+function normalizePhases(value: unknown): UpgradeListItem["phases"] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .map((item) => {
+      if (!isRecord(item)) {
+        return null;
+      }
+
+      const release = toStringValue(item.release);
+      if (!release || !isUpgradeStage(item.stage)) {
+        return null;
+      }
+
+      return {
+        release,
+        stage: item.stage,
+        subtitle: toStringValue(item.subtitle),
+      };
+    })
+    .filter((item): item is UpgradeListItem["phases"][number] => item !== null);
+}
+
 async function getPublishedUpgrades(): Promise<UpgradeListItem[]> {
   const slugs = await reader.collections.upgrades.list();
   const upgrades = await Promise.all(
@@ -69,6 +94,7 @@ async function getPublishedUpgrades(): Promise<UpgradeListItem[]> {
         metrics: normalizeMetrics(entry.metrics),
         release: toStringValue(entry.release) || null,
         order: typeof entry.order === "number" ? entry.order : null,
+        phases: normalizePhases(entry.phases),
       } satisfies UpgradeListItem;
     }),
   );

@@ -1,0 +1,169 @@
+---
+title: نظرة عامة
+description: نظرة عامة على برنامج الاشتراكات في سولانا.
+anchorAliases:
+  on-chain-events: onchain-events
+---
+
+يتيح برنامج تفويض الاشتراكات (Subscriptions Delegation Program) للمطورين تمكين المستخدمين من تفويض عمليات نقل الرموز المستقبلية من محافظهم ضمن حدود واضحة. وقد صُمم للمدفوعات المتكررة والاشتراكات وفوترة التجار وغيرها من التدفقات التي لا ينبغي فيها أن يضطر المستخدم إلى توقيع كل عملية نقل يدويًا.
+
+## الغرض
+
+يمكن لـ token accounts في سولانا الموافقة على سلطة أخرى لنقل الرموز، لكن لا يمكن أن يكون لكل token account سوى سلطة معتمدة واحدة في كل مرة. وهذا يجعل من الصعب على المحفظة الواحدة دعم عدة ترتيبات إنفاق للرمز نفسه بأمان، مثل اشتراك شهري، وحد إنفاق ثابت، واتفاقية فوترة مع تاجر.
+
+يحل هذا البرنامج المشكلة بمنح كل زوج `(user, token mint)` **سلطة اشتراك (Subscription Authority)** يتحكم بها البرنامج. يوافق token account الخاص بالمستخدم على هذه السلطة مرة واحدة. ثم يتحقق البرنامج من كل عملية نقل مطلوبة مقابل سجل منفصل يحدد من يمكنه سحب الأموال، وكم يمكنه سحب، ومتى تنتهي صلاحية التفويض أو يُعاد ضبطه.
+
+لا تستطيع سلطة الاشتراك نقل الأموال بمفردها. ولا تنجح عملية النقل إلا إذا طابقت أحد تفويضات المستخدم النشطة.
+
+<Info>
+  لوضع واجهة HTTP API خلف خطة اشتراك باستخدام بوابة سطر أوامر، راجع [دليل Pay.sh](/developers/docs/payments/pay-sh).
+</Info>
+
+## معرّف البرنامج
+
+```text
+De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44
+```
+
+يتم الإعلان عن معرّف البرنامج في `program/src/lib.rs`. وتقوم مسارات عمل Surfpool المحلية بتثبيت البرنامج على هذا العنوان المعتمد.
+
+## إعداد بيئة محلية
+
+تعتمد الأدلة في هذا القسم على بعض القيم المشتركة: مستخدم يدفع، ومفوَّض أو تاجر يحصّل المبالغ، وسك رمز (token mint)، وtoken accounts ممولة. يُنشئ هذا الإعداد كل ذلك على شبكة محلية، بحيث يمكنك تشغيل كل مقتطف دون أموال حقيقية.
+
+أنشئ مشروعًا وثبّت TypeScript SDK مع إصدارات `@solana/kit` التي يدعمها. يتيح `"type": "module"` للنصوص البرمجية استخدام `await` على المستوى الأعلى:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+npm install --save-dev tsx
+```
+
+ثبّت [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) وابدأ شبكة محلية تستنسخ الشبكة الرئيسية (mainnet)، بحيث يتم تحميل برنامج Subscriptions وسك USDC من الشبكة الرئيسية عند أول استخدام. اترك الشبكة تعمل في طرفية (terminal) خاصة بها:
+
+```bash
+surfpool start --network mainnet
+```
+
+ثم أنشئ الموقّعين وموّلهم. تكتب طريقة RPC الخاصة بـ Surfpool والمسماة `surfnet_setTokenAccount` token account بأي رصيد، لذا لا تحتاج إلى faucet أو سلطة سك. احفظ هذا في الملف `setup.ts`:
+
+```ts setup.ts
+import { address, generateKeyPairSigner } from '@solana/kit';
+import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+const RPC_URL = 'http://127.0.0.1:8899';
+
+// Mainnet USDC, which Surfpool clones on first use
+const usdcMint = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+export const userSigner = await generateKeyPairSigner(); // grants delegations and pays
+export const subscriberSigner = userSigner; // the same user, in the subscription plan guide
+export const delegateeSigner = await generateKeyPairSigner(); // pulls from fixed and recurring delegations
+export const merchantSigner = await generateKeyPairSigner(); // publishes plans and receives payments
+
+async function surfnet(method: string, params: unknown[]) {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const { error } = await response.json();
+  if (error) throw new Error(`${method}: ${error.message}`);
+}
+
+// 1 SOL each for transaction fees and rent
+for (const wallet of [userSigner, delegateeSigner, merchantSigner]) {
+  await surfnet('requestAirdrop', [wallet.address, 1_000_000_000]);
+}
+
+// 100 USDC for the user, and an empty USDC account for the merchant
+await surfnet('surfnet_setTokenAccount', [
+  userSigner.address,
+  usdcMint,
+  { amount: 100_000_000, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+await surfnet('surfnet_setTokenAccount', [
+  merchantSigner.address,
+  usdcMint,
+  { amount: 0, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+
+// The merchant's USDC account, which receives payments
+export const [merchantTokenAccount] = await findAssociatedTokenPda({
+  mint: usdcMint,
+  owner: merchantSigner.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+```
+
+شغّل كل دليل في ملف خاص به بجوار `setup.ts`، مثل `fixed.ts`. ابدأ الملف بعبارة الاستيراد هذه. فهي تشغّل `setup.ts` أولًا، بحيث تبدأ كل عملية تشغيل بمحافظ جديدة ممولة:
+
+```ts
+import {
+  delegateeSigner,
+  merchantSigner,
+  merchantTokenAccount,
+  subscriberSigner,
+  userSigner,
+} from './setup';
+```
+
+الصق مقتطفات TypeScript الخاصة بالدليل أسفله بالترتيب. انقل عبارات الاستيراد إلى أعلى الملف واستورد كل اسم مرة واحدة فقط. ثم املأ العناصر النائبة:
+
+| في الدليل                                                                                                                     | استخدم                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `TOKEN_MINT_ADDRESS_HERE`                                                                                                        | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (USDC) |
+| `address('DELEGATEE_WALLET_ADDRESS_HERE')`, `address('PULLER_WALLET_ADDRESS_HERE')`, `address('NEW_PULLER_WALLET_ADDRESS_HERE')` | `delegateeSigner.address`                             |
+| `address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE')`, `address('MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE')`                               | `merchantTokenAccount`                                |
+| `merchantOrPullerSigner`                                                                                                         | `merchantSigner`                                      |
+
+شغّل الملف باستخدام `npx tsx fixed.ts`. ابدأ بـ [إنشاء سلطة الاشتراك](/developers/docs/payments/subscriptions/create-subscription-authority). أما [إغلاق سلطة الاشتراك](/developers/docs/payments/subscriptions/close-subscription-authority) فيغلق سلطة أنشأها دليل آخر. أضف مقتطفاته إلى نهاية ملف ذلك الدليل، واحذف تصريحات `client` و`tokenMint` و`subscriptionAuthorityPda` الموجودة أصلًا في الملف، واترك `receiver` جانبًا، لأنه لا توجد جهة راعية موّلت السلطة.
+
+## نماذج التفويض
+
+يدعم البرنامج ثلاثة نماذج للتفويض:
+
+| النموذج                | الغرض                                                                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| تفويض ثابت     | السماح لمحفظة أو خدمة أخرى بإنفاق مبلغ إجمالي ثابت كحد أقصى، مع إمكانية تحديد وقت انتهاء الصلاحية.                                      |
+| تفويض متكرر | السماح لمحفظة أو خدمة أخرى بالإنفاق ضمن حد يُعاد ضبطه في كل فترة، مثل يوميًا أو أسبوعيًا أو شهريًا.                        |
+| خطة اشتراك    | السماح للتاجر بنشر شروط الفوترة التي يمكن للمستخدمين قبولها، ثم السماح لجهات التحصيل المعتمدة بخصم المبالغ من المشتركين في كل فترة فوترة. |
+
+## الرموز المدعومة
+
+يدعم جميع عمليات السك (mints) من SPL Token وToken-2022.
+
+بالنسبة لعمليات السك في Token-2022 التي تحتوي على `TransferHook` مُهيَّأ، يمرّر البرنامج حسابات الخطاف (hook) الخاصة بالسك (برنامج الخطاف، وPDA الخاص بـ `ExtraAccountMetaList`، والحسابات الإضافية) إلى استدعاء CPI الخاص بـ `TransferChecked` في كل عملية نقل مفوَّضة، وبذلك تُطبَّق سياسة الخطاف. ويقوم SDK بتحديدها نيابةً عنك:
+
+- عميل الإضافة (Plugin client) ‏(`transferFixed` و`transferRecurring` و`transferSubscription`) — تُضاف تلقائيًا.
+- عند البناء يدويًا — استدعِ `resolveTransferHookAccounts` ومرّر `transferHookAccounts`.
+
+## أحداث السلسلة (Onchain Events)
+
+يُصدر البرنامج أحداثًا على السلسلة (onchain) عبر self-CPI حتى تتمكن المفهرسات والتطبيقات من تتبع النشاط. جميع الأحداث مسجلة في IDL المنشور، بحيث يمكن للعملاء المولَّدين فك ترميزها. والأحداث المُصدرة هي:
+
+- `FixedTransferEvent` و`RecurringTransferEvent` و`SubscriptionTransferEvent` — حدث واحد لكل عملية نقل مفوَّضة. يحمل كل منها `receiverTokenAccount` المقيَّد له المبلغ؛ كما يحمل `SubscriptionTransferEvent` أيضًا `puller`.
+- `SubscriptionCreatedEvent` و`SubscriptionCancelledEvent` و`SubscriptionResumedEvent` — دورة حياة الاشتراك. يحمل `SubscriptionCreatedEvent` قيمة `payer`. كما تُصدر عمليات الإلغاء الفوري المزدوجة التوقيع `SubscriptionCancelledEvent`، مع ضبط `expiresAtTs` على وقت الإلغاء بدلًا من نهاية فترة الفوترة.
+- `PlanUpdatedEvent` — يُصدر عند تحديث خطة.
+
+## إدارة الإصدارات
+
+تتضمن السجلات التي يملكها البرنامج حقل إصدار. يمنح هذا البرنامج مسارًا لترقية بيانات الحسابات بمرور الوقت دون الإضرار بالمستخدمين الحاليين. وتدعم استراتيجية الترحيل ما يلي:
+
+- تحديث تدريجي في مكانه (Lazy in-place update)
+- تعليمة ترحيل صريحة (Explicit migrate instruction)
+- خيار احتياطي بالإلغاء وإعادة الإنشاء
+
+## المساهمون
+
+يتولى صيانة المشروع المساهمون في [مستودع `solana-program/subscriptions`](https://github.com/solana-program/subscriptions).
+
+## حالة التدقيق
+
+خضع البرنامج للتدقيق من قِبل Cantina. ويجري تتبع حالة التدقيق، والالتزام الأساسي (baseline commit)، والالتزام الذي تم التحقق من إصلاحاته، والفروقات الحالية غير المدقَّقة في [دليل `audits/`](https://github.com/solana-program/subscriptions/tree/main/audits) في المستودع.
+
+## تطبيق تجريبي
+
+إذا أردت تجربة البرنامج بنفسك، يمكنك الاطلاع على [تطبيق نموذجي هنا](https://solana-subscriptions-program.vercel.app/) لمشاهدة تنفيذ متكامل للمفاهيم الواردة في هذا القسم.

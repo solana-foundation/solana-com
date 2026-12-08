@@ -1,0 +1,191 @@
+---
+title: İşlem İncelemesi
+sidebarTitle: "İşlem incelemesi"
+description:
+  "@solana/transaction-introspection ile onaylanmış bir Solana işleminin kodunu çözün ve inceleyin - hesap indekslerini ve lookup table adreslerini çözümleyin, dış ve iç (CPI) talimatlar arasında gezinin ve bunları program istemcileriyle ayrıştırın."
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions/transaction-structure
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/rpc/http/gettransaction
+---
+
+<Info>
+  **Özet**
+
+  `@solana/transaction-introspection`, bir `getTransaction` RPC yanıtını gerçek
+  adresler içeren bir talimat listesine dönüştürür. Hesap indekslerini (lookup
+  table adresleri dahil) çözümler, iç CPI talimatlarının kodunu çözer ve tüm
+  talimat ağacında explorer sırasıyla gezinir.
+</Info>
+
+<Info>
+  Bir programın çalışma zamanında kardeş talimatları _onchain_ olarak nasıl incelediğini mi arıyorsunuz?
+  Bu, Instructions sysvar'ıdır - bkz. [Talimat
+  İncelemesi](/developers/docs/core/instructions/instruction-introspection). Bu sayfa ise bir işlemin RPC yanıtından _offchain_ olarak kodunun çözülmesini ele alır.
+</Info>
+
+Bir [`getTransaction`](/developers/docs/rpc/http/gettransaction) yanıtı size doğrudan kullanıma hazır bir talimat listesi sunmaz. Hesaplar sayısal indeksler olarak saklanır,
+[sürümlü işlemler](/developers/docs/core/transactions/versioned-transactions) bu hesapları statik anahtarlara ve
+[Address Lookup Table'lardan](/developers/docs/core/transactions/versioned-transactions) yüklenen adreslere böler ve
+cross-program invocations (CPIs) kaynaklı iç talimatlar, işlem meta verilerinde kodlanmış bloblar olarak gelir.
+
+`@solana/transaction-introspection` bu çözümlemeyi sizin yerinize yapar. Wire formatındaki işlemin kodunu çözer, her hesap indeksini `Address` değerine geri eşler, iç talimatları normalleştirir ve talimatları bir blok gezgininin gösterdiği dıştan içe sırayla döndürür. Döndürülen talimatlar, codama ile üretilmiş istemcilerin (ör. `@solana-program/*`) `parseXInstruction` yardımcılarına doğrudan takılır.
+
+```shell Terminal
+npm install @solana/transaction-introspection @solana/kit @solana/instructions @solana-program/token
+```
+
+## Yanıtın kodunu çözün
+
+İşlemi wire formatında bir kodlamayla getirin ve yanıtı
+`decodeTransactionFromRpcResponse` fonksiyonuna geçirin.
+
+```ts title="Decode a transaction"
+import { createSolanaRpc, signature } from "@solana/kit";
+import { decodeTransactionFromRpcResponse } from "@solana/transaction-introspection";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const txid =
+  "4UFK4rGHADtybYjMhpk7y5Dq3V95SjM1tvD2WkBGjZUtPKxgmj6yxiHDy1V969NusK1XXpYP7H6HhdjWAn5hDxMf";
+
+const rpcTx = await rpc
+  .getTransaction(signature(txid), {
+    commitment: "confirmed",
+    encoding: "base64",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+if (!rpcTx) throw new Error(`Transaction ${txid} not found`);
+
+const { compiledMessage, loadedAddresses } =
+  decodeTransactionFromRpcResponse(rpcTx);
+```
+
+Sonraki kod parçaları bu adımdaki `rpcTx`, `compiledMessage` ve `loadedAddresses`
+değerlerini yeniden kullanır.
+
+<Info>
+  **v1 işlemlerine hazırlık**
+
+  [v1 formatı](/developers/docs/core/transactions/versioned-transactions#v1-format) etkin olduğundan
+  `maxSupportedTransactionVersion: 1` değerini geçirin; aksi halde v1 işlemlerinde getirme başarısız olur.
+  `decodeTransactionFromRpcResponse`, `legacy`, `0` ve `1` sürümlerini aynı şekilde işler
+  (`@solana/kit` 7.0'dan itibaren). Bir v1 mesajının kaynak limitlerini ComputeBudget talimatlarında değil,
+  bir `transactionConfig` nesnesinde taşıdığını unutmayın; bu yüzden compute limitlerini veya öncelik ücretlerini
+  çözülmüş talimatları tarayarak bulan kod, v1 için hiçbir şey bulamaz.
+</Info>
+
+<Warning>
+  `base64`, `base58` veya `json` kodlamasıyla getirin.
+  `decodeTransactionFromRpcResponse`, `jsonParsed` yanıtlarını reddeder - bu
+  kodlama, RPC düğümünden talimatları sunucu tarafında ayrıştırmasını ister;
+  dolayısıyla istemci tarafında kodu çözülecek bir şey kalmaz.
+</Warning>
+
+## Talimatlar arasında gezinin
+
+`walkInstructions`, hem dış hem de iç tüm talimatları bir blok gezgininin gösterdiği sırayla bir dizi olarak döndürür: her dış talimatı, hemen ardından onun CPI'larının ürettiği iç talimatlar izler. Her talimat, çağrı hiyerarşisinde nerede durduğunu açıklayan bir `trace` alanı taşır.
+
+```ts title="Walk every instruction"
+import { walkInstructions } from "@solana/transaction-introspection";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  const location =
+    ix.trace.kind === "outer"
+      ? `outer[${ix.trace.index}]`
+      : `inner[${ix.trace.outerIndex}/${ix.trace.innerIndex}]`;
+  console.log(location, ix.programAddress, ix.accounts?.length ?? 0);
+}
+```
+
+`trace` ayrık bir birleşim (discriminated union) türüdür: üst düzey bir talimat için `{ kind: "outer", index }`, bir dış talimatın altında yer alan bir CPI talimatı için ise `{ kind: "inner", outerIndex, innerIndex, stackHeight? }`.
+
+`meta` isteğe bağlıdır - `null` olabilecek durumlarda bile `rpcTx.meta` değerini doğrudan geçirin. Meta olmadığında `walkInstructions` yalnızca dış talimatları döndürür.
+
+## Bir program istemcisiyle ayrıştırın
+
+`walkInstructions` tarafından döndürülen her talimat bir `ResolvedInstruction` olduğundan, `@solana/instructions` paketindeki predicate'lerle ve `@solana-program/*` istemcilerinin ürettiği `identifyXInstruction` / `parseXInstruction` yardımcılarıyla doğrudan çalışır - dönüştürme adımı gerekmez.
+
+Bu örnek, bir işlemdeki her Token Program `SyncNative` talimatını, üst düzeyde ya da bir CPI içinde çalışmış olmasına bakmaksızın denetler.
+
+```ts title="Find and parse SyncNative instructions"
+import {
+  isInstructionForProgram,
+  isInstructionWithAccounts,
+  isInstructionWithData
+} from "@solana/instructions";
+import { walkInstructions } from "@solana/transaction-introspection";
+import {
+  identifyTokenInstruction,
+  parseSyncNativeInstruction,
+  TOKEN_PROGRAM_ADDRESS,
+  TokenInstruction
+} from "@solana-program/token";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  if (!isInstructionForProgram(ix, TOKEN_PROGRAM_ADDRESS)) continue;
+  if (!isInstructionWithData(ix) || !isInstructionWithAccounts(ix)) continue;
+  if (identifyTokenInstruction(ix) !== TokenInstruction.SyncNative) continue;
+
+  const parsed = parseSyncNativeInstruction(ix);
+  console.log(ix.trace, parsed);
+}
+```
+
+## Alt düzey yardımcılar
+
+`walkInstructions` çoğu ihtiyacı karşılar, ancak paket onun üzerine kurulduğu parçaları da sunar:
+
+- `getInstructionsFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  yalnızca dış talimatları, çözümlenmiş hesapları ve çözülmüş verilerle birlikte döndürür.
+- `getInnerInstructionsFromMeta(meta, accountMetas)`, işlem meta verilerinden iç CPI
+  talimatlarının kodunu çözer.
+- `getAccountMetasFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  tam hesap listesini işlem sırasıyla döndürür - önceki yardımcının iç talimat hesap indekslerini çözümlemek için ihtiyaç duyduğu girdi budur.
+
+```ts title="Resolve outer and inner instructions separately"
+import {
+  getAccountMetasFromCompiledTransactionMessage,
+  getInnerInstructionsFromMeta,
+  getInstructionsFromCompiledTransactionMessage
+} from "@solana/transaction-introspection";
+
+const outer = getInstructionsFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+const accountMetas = getAccountMetasFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+if (!rpcTx.meta) throw new Error("Transaction metadata missing");
+const inner = getInnerInstructionsFromMeta(rpcTx.meta, accountMetas);
+```
+
+<Info>
+  **Rust mı kullanıyorsunuz?**
+
+  Bu paketin Rust'ta bir karşılığı yoktur. Rust'ta ayrıştırılmış talimatlar almak için
+  [`getTransaction`](/developers/docs/rpc/http/gettransaction) çağrısında `UiTransactionEncoding::JsonParsed` isteyin ve hesapları ile iç talimatları RPC düğümünün sizin yerinize çözümlemesine bırakın.
+</Info>
+
+## Ayrıca bakın
+
+- [İşlem Yapısı](/developers/docs/core/transactions/transaction-structure) - bu paketin kodunu çözdüğü yanıtın
+  anatomisi
+- [Sürümlü İşlemler](/developers/docs/core/transactions/versioned-transactions) - Address Lookup Table'ların hesapları statik ve yüklenen gruplara nasıl böldüğü
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction) - işlemi döndüren RPC yöntemi

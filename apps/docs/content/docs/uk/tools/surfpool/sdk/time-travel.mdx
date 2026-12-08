@@ -1,0 +1,206 @@
+---
+title: Подорож у часі
+description:
+  Перемотайте годинник Surfnet уперед до абсолютного slot, epoch або Unix-мітки часу чи повністю призупиніть його. Корисно для тестів, що перевіряють графіки вестингу, локапи, вікна закінчення терміну дії або межі epoch.
+---
+
+Середовище виконання Surfpool надає три допоміжні функції для подорожі в часі. Кожна з них переміщує локальний
+годинник до абсолютної цілі (а не відносного зсуву) та повертає оновлений
+`EpochInfo`, щоб тести могли перевірити, що runtime справді досяг запитаного
+часу.
+
+| Допоміжна функція                                               | Ціль                         | Повертає                                  |
+| ---------------------------------------------------- | ------------------------------ | ---------------------------------------- |
+| `time_travel_to_slot` / `timeTravelToSlot`           | Абсолютний номер slot           | `EpochInfo` з новим `absolute_slot` |
+| `time_travel_to_epoch` / `timeTravelToEpoch`         | Абсолютний номер epoch          | `EpochInfo` з новим `epoch`         |
+| `time_travel_to_timestamp` / `timeTravelToTimestamp` | Unix-мітка часу в мілісекундах | `EpochInfo`, що відображає відповідний slot  |
+
+<Warning>
+  **Лише вперед**
+
+  Подорож у часі може переміщувати годинник лише **вперед**. Ціль у минулому
+  відхиляється, а не ігнорується: допоміжні функції Rust повертають `Err`, а
+  JS-функції генерують виняток. Помилка JS — це загальне
+  `cheatcode failed: surfnet_timeTravel: ... Internal error` без одиниці виміру чи
+  цілі. Деталі є лише в журналі runtime.
+</Warning>
+
+## Перехід до slot
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::Surfnet;
+
+let surfnet = Surfnet::start().await?;
+let cheats = surfnet.cheatcodes();
+
+let info = cheats.time_travel_to_slot(1_000_000)?;
+assert!(info.absolute_slot >= 1_000_000);
+```
+
+```ts TypeScript
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  const info = surfnet.timeTravelToSlot(1_000_000);
+  console.assert(info.absoluteSlot >= 1_000_000);
+} finally {
+  surfnet.stop();
+}
+```
+
+</CodeGroup>
+
+## Перехід до epoch
+
+<CodeGroup>
+
+```rust Rust
+let info = cheats.time_travel_to_epoch(420)?;
+assert_eq!(info.epoch, 420);
+```
+
+```ts TypeScript
+const info = surfnet.timeTravelToEpoch(420);
+console.assert(info.epoch === 420);
+```
+
+</CodeGroup>
+
+## Перехід до Unix-мітки часу
+
+Передавайте мітку часу в **мілісекундах**, що минули від епохи Unix, — в тій самій
+одиниці, що й `Date.now()` у JavaScript, — а не в секундах. Runtime обчислює
+найближчий slot для цієї мітки часу.
+
+<CodeGroup>
+
+```rust Rust
+// 2030-01-01T00:00:00Z
+let info = cheats.time_travel_to_timestamp(1_893_456_000_000)?;
+```
+
+```ts TypeScript
+// 2030-01-01T00:00:00Z
+const info = surfnet.timeTravelToTimestamp(1_893_456_000_000);
+```
+
+</CodeGroup>
+
+<Warning>
+  **Годинник повертає секунди, а не мілісекунди**
+
+  Кожна мітка часу, яку ви зчитуєте з runtime, подається в **секундах** — це
+  `unix_timestamp` ончейн-sysvar `Clock` і
+  [`ClockValue`](/developers/docs/tools/surfpool/sdk/js-reference#clockvalue) у події
+  `systemClockUpdated`. Якщо передати таке значення безпосередньо в допоміжну
+  функцію подорожі в часі, воно відповідатиме моменту на початку 1970 року, тож виклик
+  буде відхилено як ціль у минулому. Спершу помножте на 1000.
+</Warning>
+
+```ts
+// WRONG — `unixTimestamp` is in seconds, so this is a past target.
+surfnet.timeTravelToTimestamp(clock.unixTimestamp + 3600);
+
+// RIGHT — convert to milliseconds.
+surfnet.timeTravelToTimestamp((clock.unixTimestamp + 3600) * 1000);
+```
+
+## Призупинення та відновлення годинника
+
+Подорож у часі перестрибує до цілі, а призупинення взагалі зупиняє хід годинника.
+`surfnet_pauseClock` зупиняє створення slot і перебіг часу, доки не буде виконано
+`surfnet_resumeClock` — звертайтеся до нього, коли тесту потрібно, щоб slot і
+мітка часу залишалися незмінними протягом кількох перевірок.
+
+Ні Rust SDK, ні клас `Surfnet` у `@solana/surfpool` не обгортають ці два
+cheatcode. Викликайте їх через
+[плагін Kit](/developers/docs/tools/surfpool/sdk/kit-plugin) або безпосередньо через JSON-RPC.
+
+```ts
+const paused = await client.cheatcodes.pauseClock().send();
+
+// Nothing advances until the clock is resumed, so this is the only thing that
+// moves the slot.
+await client.cheatcodes
+  .timeTravel({ absoluteSlot: paused.absoluteSlot + 1_000n })
+  .send();
+
+await client.cheatcodes.resumeClock().send();
+```
+
+Обидва cheatcode повертають `EpochInfo` — стан годинника на момент призупинення та
+після відновлення. Зверніть увагу на дві речі, яких ця структура _не_ містить:
+
+- **Немає мітки часу.** `EpochInfo` не має поля часу. Натомість зчитайте
+  змодельований Unix-час із sysvar `Clock`: `getAccountInfo` для
+  `SysvarC1ock11111111111111111111111111111111` із кодуванням `jsonParsed` —
+  знову ж таки, в секундах.
+- **Немає прапорця паузи.** Жоден метод RPC не повідомляє, чи годинник зараз
+  призупинено. У SDK відстежуйте
+  [подію `clockUpdate`](/developers/docs/tools/surfpool/sdk/events), яка спрацьовує з
+  `clockCommand` щоразу, коли виконується пауза, відновлення чи зміна інтервалу.
+  Інакше відстежуйте стан у своєму тесті.
+
+## Типові шаблони
+
+### Тестування вікна локапу або вестингу
+
+Наведений нижче приклад — це лише схема: `assertWithdrawFails` і
+`assertWithdrawSucceeds` — заповнювачі для будь-яких клієнтських допоміжних функцій,
+які ваш набір тестів використовує для перевірки поведінки RPC.
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+const beneficiary = Surfnet.newKeypair();
+
+// 1. Set up a vesting account that unlocks at slot 1,000,000.
+surfnet.setAccount(/* ...lockup program state... */);
+
+// 2. Verify withdrawal fails before unlock.
+await assertWithdrawFails(surfnet.rpcUrl, beneficiary);
+
+// 3. Travel past the unlock slot.
+surfnet.timeTravelToSlot(1_000_001);
+
+// 4. Verify withdrawal succeeds.
+await assertWithdrawSucceeds(surfnet.rpcUrl, beneficiary);
+
+surfnet.stop();
+```
+
+### Моделювання сценарію з кількома epoch
+
+<Warning>
+  **Проміжні slot пропускаються**
+
+  Подорож у часі стрибає безпосередньо до цілі — перехід від epoch 1 до epoch 5
+  пропускає slot між ними. Якщо вашій програмі потрібно, щоб спрацьовувала кожна
+  проміжна межа epoch (наприклад, для нарахування винагород за кожен epoch),
+  викликайте `time_travel_to_epoch` окремо для кожного epoch, виконуючи потрібні
+  транзакції між викликами.
+</Warning>
+
+```rust
+for epoch in 2..=5 {
+    cheats.time_travel_to_epoch(epoch)?;
+    surfnet.rpc_client().send_transaction(&claim_rewards_tx)?;
+}
+```
+
+## Структура EpochInfo
+
+Обидва SDK повертають об'єкт у форматі `EpochInfo` з такими полями:
+
+| Поле             | Rust                             | JS                          |
+| ----------------- | -------------------------------- | --------------------------- |
+| Абсолютний slot     | `absolute_slot: u64`             | `absoluteSlot: number`      |
+| Slot в межах epoch | `slot_index: u64`                | `slotIndex: number`         |
+| Кількість slot в epoch   | `slots_in_epoch: u64`            | `slotsInEpoch: number`      |
+| Номер epoch      | `epoch: u64`                     | `epoch: number`             |
+| Висота блоку      | `block_height: u64`              | `blockHeight: number`       |
+| Кількість транзакцій | `transaction_count: Option<u64>` | `transactionCount?: number` |

@@ -1,0 +1,296 @@
+---
+title: "Collega una app chain già in esecuzione tramite IBC"
+sidebarTitle: "Bridge IBC"
+description: "Mantieni in esecuzione una chain Cosmos SDK e collega il suo token a Solana con un programma light client Tendermint, un modulo di escrow e mint verificati da prove. Copre architettura, operatori, autorità, limiti e il design di riferimento di Akash."
+type: guide
+---
+
+Usa questa guida quando la chain Cosmos continua a funzionare e vuoi avere il suo token su
+Solana. Copre i [programmi](/developers/docs/core/programs), il modulo
+Cosmos, gli operatori e le autorità di cui ha bisogno un bridge basato su light client, usando
+il design pubblicato da Akash come riferimento.
+
+**Mantieni la chain. Dimostra ogni mint.** I token vengono bloccati su Cosmos e coniati
+su Solana solo a fronte di una prova che i programmi Solana verificano autonomamente, tramite un
+light client della tua chain.
+
+<Columns cols={3}>
+<Card title="Verificato, non attestato">
+
+Un programma light client controlla le firme dei validatori sugli header di Cosmos, e il
+programma token controlla una storage proof di ogni deposito.
+
+</Card>
+<Card title="La supply resta su Cosmos">
+
+Ogni token su Solana è garantito da un escrow su Cosmos. Monitora questa invariante
+in modo continuo.
+
+</Card>
+<Card title="Un'operatività continua">
+
+Relayer, reporter, pause guardian e upgrade authority hanno bisogno di responsabili per tutto il
+tempo in cui il bridge resta in funzione.
+
+</Card>
+</Columns>
+
+## Quando fare il bridge invece di fermare la chain [#when-to-use]
+
+Fai il bridge quando la chain Cosmos continua a funzionare ma vuoi il suo token su Solana: per
+la liquidità, i wallet e le applicazioni di Solana, mentre i validatori, la governance e
+il resto del prodotto restano dove sono.
+
+In questo design la supply canonica resta su Cosmos. Ogni token su Solana è
+garantito da un token bloccato in escrow su Cosmos, e il lato Solana conia solo
+dopo aver verificato onchain quel blocco, tramite un light client della chain Cosmos.
+Non c'è alcun multisig o oracolo che attesti i depositi.
+
+Se prevedi di dismettere la chain, usa invece [halt e
+claim](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim),
+oppure fai prima il bridge ed esegui un claim finale in un secondo momento. La
+[panoramica](/developers/docs/migrate-to-solana/cosmos/app-chain) confronta i
+percorsi.
+
+Questa guida segue il design
+[pubblicato da Akash](https://github.com/akash-network/node/tree/main/contracts/solana)
+per il bridge di AKT, che è l'esempio open source più completo. Non era
+ancora stato eseguito su mainnet al momento della stesura di questa guida.
+
+## Architettura [#architecture]
+
+Tre programmi Solana e un modulo Cosmos svolgono il lavoro, collegati da relayer
+offchain che chiunque può eseguire. Un trasferimento passa attraverso sei fasi:
+
+| Fase | Dove | Cosa succede |
+| --- | --- | --- |
+| 1 | Cosmos | Il titolare invia un messaggio di deposito che indica un destinatario Solana e un importo. |
+| 2 | Cosmos | Il modulo di escrow blocca i token e salva un record del trasferimento nello stato della chain. |
+| 3 | Relayer verso Solana | Il relayer invia gli header Cosmos più recenti. Il programma light client verifica le firme dei validatori e salva la consensus root. |
+| 4 | Relayer verso Solana | Il relayer carica una prova di appartenenza per il record del trasferimento in un account proof buffer. |
+| 5 | Relayer verso Solana | Il relayer chiama mint. Il programma token verifica la prova rispetto alla root salvata. Se il destinatario non è valido registra un void permanente; altrimenti controlla i limiti di mint e conia i token SPL. |
+| 6 | Reporter verso Cosmos | I reporter leggono l'esito finalizzato su Solana e lo riportano. Il modulo di escrow regola il trasferimento oppure lo rimborsa. |
+
+- **Il modulo di escrow su Cosmos** blocca i depositi e conserva un record di ogni
+  trasferimento, identificato da un ID univoco, nello stato della chain.
+- **Il programma light client su Solana** tiene traccia della chain Cosmos. Accetta un
+  nuovo header solo se è firmato da una parte sufficiente del set di validatori di cui si
+  fida già, quindi salva la state root di quel blocco.
+- **Il programma token su Solana** possiede il mint. Conia solo quando riceve una
+  storage proof che dimostra che il record del trasferimento esiste sotto una root che il light client
+  ha verificato.
+- **Un access manager** controlla chi può inviare aggiornamenti degli header al light
+  client.
+
+I relayer trasportano header e prove, ma non possono falsificare né gli uni né le altre, quindi un
+relayer malevolo può ritardare i trasferimenti ma non creare token.
+
+## I programmi Solana [#solana-programs]
+
+### Light client
+
+Non devi scrivere il light client. Il progetto IBC contracts pubblica
+programmi Solana, tra cui un light client Tendermint ICS-07 e un access
+manager, in
+[ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana).
+Akash distribuisce un fork di questi programmi fissato a un commit specifico.
+
+Le storage proof sono più grandi di quanto consenta una singola transazione Solana, quindi il relayer
+le carica a blocchi in un account proof buffer prima di chiamare mint. Il costo di verifica
+degli header cresce con la dimensione del set di validatori, quindi misuralo
+rispetto al numero reale di validatori della tua chain prima di dimensionare le commissioni dei relayer.
+
+### Programma token
+
+Il programma token detiene la mint authority come PDA, quindi nessuna chiave può coniare al di fuori
+dei controlli del programma. La sua istruzione mint ha questo aspetto:
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **Un account di stato per ogni trasferimento** previene i replay. Mint e void creano lo
+  stesso account, quindi una volta che uno dei due ha successo, l'altro non può più riuscire.
+- **I destinatari non validi diventano void** anziché errori. Un void permanente è un
+  esito dimostrabile che il lato Cosmos può usare per rimborsare il deposito.
+- **I limiti di mint** per trasferimento e per giorno contengono i danni causati da un bug o da un
+  verificatore compromesso.
+- **Solo chiamate di primo livello.** Akash accetta le chiamate mint solo come istruzioni
+  di primo livello, precedute esclusivamente da istruzioni di compute budget, il che
+  restringe ciò che un attaccante può comporre.
+- **Nessuna freeze authority.** Akash crea il mint con il Token Program classico, sei decimali,
+  supply iniziale pari a zero e metadati Metaplex.
+
+## Il modulo di escrow Cosmos [#cosmos-module]
+
+Il lato Cosmos richiede un modulo che faccia più che bloccare token. Nel modulo
+`x/sink` di Akash, ogni trasferimento passa attraverso stati espliciti:
+
+| Stato | Significato |
+| --- | --- |
+| In sospeso | Bloccato su Cosmos, non ancora coniato né annullato (void) su Solana |
+| Coniato | Coniato su Solana; l'escrow continua a garantirlo |
+| Void | Void dimostrato su Solana; idoneo al rimborso |
+| Rimborso in sospeso | Rimborso richiesto e in attesa della fine di una finestra di contestazione |
+| Rimborsato | Restituito al depositante su Cosmos |
+
+Il saldo di escrow del modulo deve sempre essere uguale alla somma degli importi in sospeso, coniati,
+void e con rimborso in sospeso, e l'escrow a garanzia dei mint deve essere uguale alla
+supply su Solana. Monitora entrambe le invarianti in modo continuo.
+
+In questo design Cosmos non può verificare direttamente lo stato di Solana. Al suo posto, un insieme di
+reporter indipendenti legge gli esiti finalizzati su Solana e li riporta, e
+il modulo agisce solo in presenza di un quorum di più di due terzi di essi, dopo una
+finestra di contestazione. Anche la governance può confermare o annullare (void) i trasferimenti. Questa è
+l'assunzione di fiducia da spiegare ai titolari: i rimborsi dipendono da reporter e
+governance, mentre i mint dipendono solo dalla verifica onchain.
+
+Altri dettagli che Akash gestisce nel modulo: all'indirizzo di escrow è bloccata la ricezione
+di normali trasferimenti bancari, un messaggio di deposito deve essere l'unico messaggio nella
+propria transazione, e depositi, rimborsi e account hanno ciascuno i propri rate limit.
+
+## Operatori offchain [#operators]
+
+- **I relayer** monitorano Cosmos alla ricerca di depositi, mantengono aggiornato il light client, caricano
+  le prove e chiamano mint. Le chiamate mint e void non richiedono permessi. Gli aggiornamenti degli header
+  richiedono un ruolo di relayer assegnato dall'access manager, a meno che tu non apra il relaying
+  a chiunque.
+- **I reporter** eseguono ciascuno i propri nodi Cosmos e Solana, così un solo provider RPC
+  difettoso non può ingannare il quorum. Firmano i report su Cosmos e non detengono alcuna
+  chiave Solana. Akash prevede sette reporter con un quorum di cinque.
+
+### Cosa succede quando si fermano
+
+I relayer influiscono sulla liveness, non sulla sicurezza. Se nessuno aggiorna il light client per
+più del suo trusting period, il client scade, i mint si fermano e il recupero
+richiede un nuovo re-pin governato verso un nuovo client. Metti in pausa i depositi su Cosmos prima che ciò
+accada, così i titolari non bloccano token che non possono essere coniati. I reporter che
+tacciono non attivano mai da soli un rimborso o un veto.
+
+Finanzia i fee payer dei relayer per diversi giorni di aggiornamenti degli header, proof buffer e
+rent dei token account, e imposta avvisi per i saldi bassi.
+
+## Autorità e limiti [#authorities]
+
+Chiunque possa aggiornare il programma token, il light client o l'access manager
+può coniare senza limiti, sostituendo il programma o il verificatore di cui si fida.
+Tratta tutte e tre le upgrade authority come un unico livello di sicurezza.
+
+| Potere | Detentore consigliato |
+| --- | --- |
+| Upgrade authority per tutti e tre i programmi e istruzioni di amministrazione del programma token | Un multisig con timelock, come [Squads](https://squads.xyz), con membri su hardware wallet |
+| Pause guardian su Solana | Una chiave di reperibilità che può solo mettere in pausa il mint; solo il multisig può riprendere |
+| Pause guardian su Cosmos | Una chiave o un gruppo stabilito dalla governance che può disattivare depositi o rimborsi; solo la governance li riattiva |
+| Ruolo di relayer | Una hot key per relayer, in grado di aggiornare gli header ma non di falsificarli |
+| Parametri del modulo di escrow | Governance di Cosmos |
+
+Inizia con limiti di mint bassi per trasferimento e giornalieri, e alzali solo dopo che il
+bridge ha funzionato sotto carico reale. Akash imposta limiti più alti per un trasferimento
+iniziale pianificato e li abbassa in seguito.
+
+## Limiti del design [#design-limits]
+
+- **Una sola direzione.** Il design di Akash conia su Solana ma non prevede un percorso
+  di burn e rilascio verso Cosmos; l'unico percorso di ritorno è il rimborso di un deposito che non è
+  mai stato coniato. Un percorso di ritorno richiede che Cosmos verifichi lo stato di Solana, tramite un
+  light client Solana su Cosmos o un'altra attestazione di cui sei disposto a fidarti.
+- **Supply su due chain.** Siti di dati di mercato, explorer ed exchange devono
+  sapere che la supply su Solana è garantita dall'escrow Cosmos e non è un
+  'emissione aggiuntiva. Pubblica insieme l'indirizzo del mint e l'indirizzo dell'escrow.
+- **Scelta del programma token.** Il programma di Akash supporta solo il Token Program
+  classico. Se ti servono i Token Extensions, progetta fin dall'inizio il percorso di mint e i limiti
+  per tali estensioni.
+- **Operatività continua.** A differenza di un programma di claim, il bridge non finisce mai.
+  Pianifica il personale per relayer, reporter, monitoraggio e gestione degli incidenti per
+  tutto il tempo in cui rimane in funzione.
+
+## Caso di studio: Akash [#case-study-akash]
+
+Akash, una chain Cosmos SDK per il calcolo decentralizzato, ha pubblicato il suo bridge AKT in
+[akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana),
+insieme al modulo `x/sink` nello stesso repository. Include il programma
+AKT, la build del light client e dell'access manager, un relayer e un
+reporter in TypeScript con build di rilascio, runbook di deployment e un perimetro di audit.
+
+La sua documentazione dichiara di non essere ancora stata eseguita su mainnet e che sono ancora necessari audit
+dei programmi, del modulo e dei servizi prima del lancio.
+Consideralo un design di riferimento e controlla il repository per lo stato aggiornato.
+
+### Scelte di design da replicare
+
+- **Prove verificate nel programma token.** Il programma AKT verifica direttamente la storage
+  proof rispetto alla root salvata dal light client, anziché fidarsi di un
+  programma di attestazione separato.
+- **Mint e void condividono un unico account di stato,** il che fa sì che ogni trasferimento si risolva
+  esattamente una volta.
+- **La pausa è separata dalla ripresa.** Le chiavi di reperibilità possono fermare subito mint o depositi,
+  ma solo il multisig o la governance possono riattivarli.
+- **Invarianti scritte.** Il runbook di deployment indica le equazioni di supply che gli
+  operatori devono monitorare, così una discrepanza è un allarme, non un'indagine forense.
+
+## Checklist di lancio [#launch-checklist]
+
+- Sottoponi ad audit il programma token, la build del light client che distribuisci, il modulo Cosmos
+  e i servizi di relayer e reporter.
+- Produci build verificabili e registra insieme hash dei programmi, commit e IDL.
+- Sposta tutte e tre le upgrade authority sul multisig con timelock e verificale
+  onchain.
+- Inizializza il light client da un checkpoint che verifichi in modo indipendente.
+- Imposta limiti di mint bassi, assegna i pause guardian su entrambe le chain e prova una pausa
+  e una ripresa.
+- Esegui almeno due relayer e l'intero set di reporter su infrastrutture
+  indipendenti.
+- Monitora le invarianti di escrow e supply, la freschezza del light client e i saldi dei fee
+  payer, con avvisi.
+- Pubblica l'indirizzo del mint, l'indirizzo dell'escrow e i metadati del token a wallet,
+  explorer, exchange e siti di dati di mercato prima del primo deposito.
+- Prova l'intero flusso su devnet o testnet con una copia della tua chain,
+  includendo un void e un rimborso.

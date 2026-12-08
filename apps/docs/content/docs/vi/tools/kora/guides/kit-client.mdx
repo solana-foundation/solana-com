@@ -1,0 +1,239 @@
+---
+title: Tích hợp Kit Client
+description:
+  Xây dựng giao dịch không tốn gas bằng createKitKoraClient với kiến trúc plugin của Kit để tự động xử lý phí.
+date: 2026-03-09
+---
+
+_Cập nhật lần cuối: 2026-03-09_
+
+## Những gì bạn sẽ xây dựng
+
+Kit client (`createKitKoraClient`) là cách được khuyến nghị để tích hợp Kora
+vào các ứng dụng Solana. Nó đưa tính năng trừu tượng hóa phí của Kora vào kiến trúc
+plugin của Kit, mang đến cho bạn một client tự động xử lý:
+
+- Quản lý blockhash
+- Ước tính phí và chèn instruction thanh toán
+- Ký giao dịch thông qua Kora
+- Gửi và xác nhận giao dịch
+- Tối ưu compute budget (ước tính CU dựa trên mô phỏng)
+
+Điều này có nghĩa là bạn có thể dùng các plugin chương trình của Kit như `tokenProgram()` và để Kora
+xử lý toàn bộ sự phức tạp của phí gas ở phía sau.
+
+## Điều kiện tiên quyết
+
+- Đã hoàn thành
+  [Hướng dẫn bắt đầu nhanh với Kora](/developers/docs/tools/kora/getting-started/quick-start) —
+  chạy máy chủ Kora và validator cục bộ
+- Đã quen thuộc với [Solana Kit](https://www.solanakit.com/) và hệ thống
+  plugin của nó
+
+## Cài đặt
+
+```bash
+npm install @solana/kora @solana/kit@^6.1 @solana-program/token@^0.12 \
+  @solana-program/compute-budget@^0.13 \
+  @solana/kit-plugin-instruction-plan@^0.6 @solana/kit-plugin-payer@^0.6 \
+  @solana/kit-plugin-rpc@^0.6
+```
+
+Hãy ghim các peer dependency (`@solana/kit`, `@solana-program/token`,
+`@solana-program/compute-budget`, `@solana/kit-plugin-*`) vào các phiên bản này.
+`@solana/kora` 0.2.x yêu cầu Kit 6.1 trở lên trong nhánh 6.x. **Kit 7 trở
+lên không được hỗ trợ.** Dự án đã có Kit 7 trở lên sẽ không cài đặt được
+do xung đột `ERESOLVE`, còn các lần cài đặt bỏ qua kiểm tra peer
+(`--legacy-peer-deps`, hoặc pnpm không ghim phiên bản) sẽ lấy Kit mới nhất,
+phiên bản mà `@solana/kora` 0.2.x không thể tải. Xem
+[Cài đặt](/developers/docs/tools/kora/getting-started/installation#peer-dependencies)
+để biết chính xác các lỗi này.
+
+## Tạo Client
+
+`createKitKoraClient` kết hợp nhiều plugin Kit thành một client duy nhất
+đáp ứng `ClientWithPayer`, `ClientWithTransactionPlanning` và
+`ClientWithTransactionSending`.
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080", // Kora RPC endpoint
+  rpcUrl: "http://127.0.0.1:8899", // Solana RPC for CU estimation
+  feeToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), // USDC mint
+  feePayerWallet: userSigner, // TransactionSigner for fee payment
+});
+```
+
+`feePayerWallet` phải là một `TransactionSigner` — đây là ví cấp quyền
+thanh toán phí bằng SPL token cho operator Kora. Operator Kora
+sẽ xử lý các khoản phí mạng bằng SOL.
+
+### Tùy chọn cấu hình
+
+| Tùy chọn             | Bắt buộc | Mô tả                                                                                                |
+| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `endpoint`         | Có      | URL endpoint RPC của Kora                                                                                      |
+| `rpcUrl`           | Có      | URL RPC của Solana (không phải endpoint Kora) — dùng để mô phỏng compute unit và đảm bảo tương thích với plugin chương trình |
+| `feeToken`         | Có      | Địa chỉ mint SPL dùng để thanh toán phí (ví dụ: USDC)                                                              |
+| `feePayerWallet`   | Có      | `TransactionSigner` cấp quyền thanh toán phí bằng SPL                                                    |
+| `apiKey`           | Không       | API key để xác thực với Kora                                                                            |
+| `hmacSecret`       | Không       | HMAC secret để xác thực dựa trên chữ ký                                                             |
+| `computeUnitLimit` | Không       | Giới hạn CU cố định. Nếu bỏ qua, Kora sẽ mô phỏng giao dịch để ước tính CU tối ưu (khuyến nghị)            |
+| `computeUnitPrice` | Không       | Phí ưu tiên tính bằng micro-lamport                                                                             |
+| `tokenProgramId`   | Không       | Mặc định là Token Program. Đặt thành `TOKEN_2022_PROGRAM_ADDRESS` cho các fee token Token-2022                   |
+
+## Sử dụng với các plugin chương trình của Kit
+
+Kit client có thể kết hợp với các plugin chương trình của Kit. Ví dụ, với
+`tokenProgram()`:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import {
+  findAssociatedTokenPda,
+  tokenProgram,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+import { address } from "@solana/kit";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+const koraClient = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: usdcMint,
+  feePayerWallet: userSigner,
+});
+
+// Derive the sender's and recipient's associated token accounts
+const [senderAta] = await findAssociatedTokenPda({
+  owner: userSigner.address,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [recipientAta] = await findAssociatedTokenPda({
+  owner: recipientAddress,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+// Compose with the token program plugin
+const client = koraClient.use(tokenProgram());
+
+// Use token program methods — Kora handles all fee abstraction
+await client.token.instructions
+  .transferToATA({
+    source: senderAta,
+    destination: recipientAta, // the recipient's ATA, not their wallet address
+    recipient: recipientAddress, // wallet that owns the destination ATA
+    mint: usdcMint,
+    decimals: 6,
+    amount: 1_000_000n, // 1 USDC
+    authority: userSigner,
+  })
+  .sendTransaction();
+```
+
+`transferToATA` yêu cầu `mint`, `decimals` và `recipient` ngoài
+nguồn, đích, số lượng và authority. `destination` phải là
+associated token account của người nhận (sẽ được tạo theo kiểu idempotent nếu chưa có),
+không phải địa chỉ ví của người nhận.
+
+Ở phía sau, Kit client sẽ:
+
+1. Lập kế hoạch giao dịch với blockhash do Kora quản lý và các instruction compute budget
+2. Ước tính phí và chèn (hoặc cập nhật) instruction thanh toán SPL cho
+   operator Kora
+3. Ký một phần giao dịch bằng ví của người dùng
+4. Gửi giao dịch đến Kora để đồng ký và đệ trình lên Solana
+
+## Truy cập các phương thức RPC của Kora
+
+Kit client cũng cung cấp toàn bộ API của Kora thông qua namespace `.kora` (từ
+`koraPlugin`):
+
+```typescript
+// Get server configuration
+const config = await client.kora.getConfig();
+
+// Get supported fee tokens
+const { tokens } = await client.kora.getSupportedTokens();
+
+// Estimate fees for an arbitrary transaction
+const estimate = await client.kora.estimateTransactionFee({
+  transaction: base64EncodedTx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+});
+```
+
+Tất cả phản hồi của phương thức `.kora` đều dùng các giá trị có kiểu của Kit (`Address`, `Blockhash`,
+`Signature`) thay vì chuỗi thô.
+
+## Hỗ trợ Token-2022
+
+Để thanh toán phí bằng token Token-2022, hãy truyền địa chỉ chương trình Token-2022 làm
+tùy chọn `tokenProgramId`:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+// Token-2022 program address
+const TOKEN_2022_PROGRAM_ADDRESS = address(
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+);
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: address("your-token-2022-mint"),
+  feePayerWallet: userSigner,
+  tokenProgramId: TOKEN_2022_PROGRAM_ADDRESS,
+});
+```
+
+Ví dụ tự định nghĩa địa chỉ thay vì import
+`TOKEN_2022_PROGRAM_ADDRESS` từ `@solana-program/token-2022`: mọi bản phát hành của
+gói đó hoạt động với Kit 6 đều khai báo peer dependency vào
+`@solana/sysvars` 5, vốn xung đột với Kit 6 (`npm install` thất bại với
+`ERESOLVE`).
+
+## Compute Budget
+
+Theo mặc định, Kit client mô phỏng giao dịch trên Solana RPC để
+xác định giới hạn compute unit tối ưu. Nhờ đó việc phân bổ CU sát hơn
+và phí thấp hơn.
+
+Để ghi đè bằng một giá trị cố định:
+
+```typescript
+import type { MicroLamports } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  // ...
+  computeUnitLimit: 200_000,
+  computeUnitPrice: 1_000_000n as MicroLamports, // priority fee in micro-lamports
+});
+```
+
+`computeUnitPrice` có kiểu `MicroLamports` được gắn nhãn (branded) của Kit, nên một
+`bigint` thông thường sẽ không qua được kiểm tra kiểu; hãy ép kiểu bằng `as MicroLamports`.
+
+## Khi nào dùng từng loại Client
+
+| Client                | Trường hợp sử dụng                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `createKitKoraClient` | **Khuyến nghị.** Tích hợp Kit đầy đủ với tính năng tự động xử lý phí. Phù hợp nhất cho các ứng dụng dùng plugin chương trình của Kit. |
+| `KoraClient`          | Truy cập RPC trực tiếp khi bạn cần toàn quyền kiểm soát việc dựng, ký và gửi giao dịch.                |
+| `koraPlugin`          | Thêm các phương thức Kora vào một Kit client hiện có mà bạn đã kết hợp với các plugin khác.                           |
+
+## Các bước tiếp theo
+
+- [Quy trình giao dịch đầy đủ](/developers/docs/tools/kora/guides/full-demo) — Hướng dẫn
+  chi tiết ở mức thấp hơn, dùng trực tiếp `KoraClient`
+- [Tài liệu tham khảo API](/developers/docs/tools/kora/json-rpc-api) — Tất cả các phương thức RPC hiện có
+- [Cấu hình Kora](/developers/docs/tools/kora/operators/configuration) — Các tùy chọn cấu hình
+  phía máy chủ

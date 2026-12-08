@@ -1,0 +1,123 @@
+---
+title: Muokkaussäännöt
+sidebarTitle: "Muokkaussäännöt"
+description:
+  Ajonaikaisesti valvotut säännöt Solana-tilin lamports-saldon, datan, omistajan, suoritettavuuslipun ja lainaussemantiikan muokkaamiseen.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+<Info>
+  **Yhteenveto**
+
+  Ajonaikaiset tarkistukset jokaisen käskyn jälkeen: vain omistaja voi vähentää tilin lamports-saldoa tai muokata dataa, data voi kasvaa enintään 10 KiB käskyä kohden, omistajan vaihtaminen edellyttää nollattua dataa ja suoritettavuuslippua ei voi peruuttaa.
+</Info>
+
+Solanan ajonaikainen ympäristö valvoo näitä sääntöjä jokaisen käskyn suorituksen jälkeen
+[`BorrowedInstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L722-L727)
+-metodien kautta. Jokainen sääntö tarkistetaan muokkaushetkellä, ja transaktio
+perutaan, jos jokin tarkistus epäonnistuu.
+
+## Lamports-säännöt
+
+| Sääntö                                                  | Valvonta                                                                                                                                                                                                                          | Virhe                         |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| Vain omistaja voi vähentää tilin lamports-saldoa                     | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L785): tarkistaa `is_owned_by_current_program()`, kun `lamports < current`                                                         | `ExternalAccountLamportSpend` |
+| Vain luku -tilien lamports-saldoa ei voi muuttaa       | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L788-L789): tarkistaa `is_writable()`                                                                                                   | `ReadonlyLamportChange`       |
+| Mikä tahansa ohjelma voi lisätä lamports-saldoa kirjoitettavalle tilille | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L789): omistajuustarkistus koskee vain tilannetta, jossa uusi saldo on nykyistä saldoa pienempi; kirjoitettavuustarkistus koskee silti aina | `ReadonlyLamportChange`       |
+| Lamports-saldojen on täsmättävä käskyn aikana           | [`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398): varmistaa, että `get_lamports_delta() == 0`                                                                          | `UnbalancedInstruction`       |
+
+## Datasäännöt
+
+| Sääntö                                         | Valvonta                                                                                                                                                                                                                          | Virhe                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| Vain omistaja voi muokata dataa               | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1013-L1023): tarkistaa `is_owned_by_current_program()`                                                                          | `ExternalAccountDataModified`        |
+| Vain luku -tilien dataa ei voi muokata | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1015-L1016): tarkistaa `is_writable()`                                                                                          | `ReadonlyDataModified`               |
+| Vain omistaja voi muuttaa datan kokoa               | [`can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1027-L1037): tarkistaa `is_owned_by_current_program()`, kun `new_len != old_len`                                                | `AccountDataSizeChanged`             |
+| Datan enimmäiskoko: 10 MiB                        | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L315-L332): tarkistaa `new_len <= MAX_ACCOUNT_DATA_LEN`                                    | `InvalidRealloc`                     |
+| Enimmäiskasvu käskyä kohden: 10 KiB           | Deserialisointi funktiossa [`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L626-L629): tarkistaa `post_len - pre_len <= MAX_PERMITTED_DATA_INCREASE`                    | `InvalidRealloc`                     |
+| Enimmäiskasvu transaktiota kohden: 20 MiB           | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L324-L330): tarkistaa kumulatiivisen `resize_delta <= MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` | `MaxAccountsDataAllocationsExceeded` |
+
+## Omistajasäännöt
+
+| Sääntö                                          | Valvonta                                                                                                                                     | Virhe               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| Vain nykyinen omistaja voi määrittää omistajan uudelleen | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L753-L755): tarkistaa `is_owned_by_current_program()` | `ModifiedProgramId` |
+| Tilin on oltava kirjoitettava                      | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L757-L759): tarkistaa `is_writable()`                 | `ModifiedProgramId` |
+| Datan on oltava nollattu                 | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L761-L763): tarkistaa `is_zeroed(data)`               | `ModifiedProgramId` |
+
+<Security title="These rules limit writes, not reads">
+  Mikä tahansa ohjelma voi lukea minkä tahansa sille välitetyn tilin. Ohjelma, joka
+  deserialisoi tilin tarkistamatta sen omistajaa, lukee dataa, jonka hyökkääjä voi luoda
+  omalla ohjelmallaan mihin tahansa valitsemaansa osoitteeseen. Tarkista omistaja ennen
+  kuin luotat dataan:
+
+  ```rust title="Native Rust"
+  if config_account.owner != program_id {
+      return Err(ProgramError::IncorrectProgramId);
+  }
+  ```
+
+  Anchorissa `Account<'info, T>` tarkistaa sekä omistajan että tilin
+  discriminatorin. `UncheckedAccount` ja `AccountInfo` eivät tarkista kumpaakaan.
+</Security>
+
+## Suoritettavuuslipun säännöt
+
+| Sääntö                            | Valvonta                                                                                                                                               | Virhe                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Tilin on oltava rent-exempt     | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L961-L967): tarkistaa `rent.is_exempt(lamports, data_len)` | `ExecutableAccountNotRentExempt` |
+| Vain omistaja voi asettaa lipun | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L969-L971): tarkistaa `is_owned_by_current_program()`      | `ExecutableModified`             |
+| Tilin on oltava kirjoitettava        | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L973-L975): tarkistaa `is_writable()`                      | `ExecutableModified`             |
+
+## Rent-tilasiirtymät
+
+Tili on aina yhdessä kolmesta
+[`RentState`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L19-L30)
+-arvosta: `Uninitialized` (0 lamports), `RentPaying` (yli 0, mutta alle
+rent-exempt-vähimmäismäärän) ja `RentExempt` (vähintään vähimmäismäärä).
+Kielletyt siirtymät tuottavat virheen `TransactionError::InsufficientFundsForRent`.
+
+Ajonaikainen ympäristö valvoo näitä sääntöjä funktion
+[`transition_allowed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L107-L126)
+avulla:
+
+- Mikä tahansa tili voi siirtyä tilaan `Uninitialized` (sulkeminen) tai `RentExempt`.
+- Mikään tili ei voi siirtyä tilaan `RentPaying` tilasta `Uninitialized` tai
+  `RentExempt`. Kaikkien uusien tilien on oltava rent-exempt.
+
+<Security title="Close accounts completely">
+  Ajonaikainen ympäristö poistaa tilin, jonka lamports-saldo on nolla, vasta transaktion
+  päätyttyä. Siihen asti saman transaktion myöhempi käsky voi lähettää
+  lamports-saldoa takaisin ja käyttää tiliä uudelleen vanhoine tietoineen. Kun suljet
+  tilin:
+
+  1. Siirrä koko lamports-saldo kohdetilille.
+  2. Pienennä data nollapituiseksi tai nollaa se.
+  3. Määritä tili takaisin ohjelman System Program omistukseen.
+
+  Anchorin `close = destination` -rajoite tekee kaikki kolme. Ohjelmien, jotka
+  sulkevat tilejä käsin, tulisi myös hylätä tilit, jotka on jo merkitty
+  suljetuiksi.
+</Security>
+
+## Tilin lainaussäännöt
+
+Käskyn suorituksen aikana ajonaikainen ympäristö valvoo tileillä yhden kirjoittajan
+lainaussemantiikkaa. Ohjelma voi saada tiliin joko yhden muokattavan viittauksen tai
+usean muuttumattoman viittauksen, mutta ei molempia samanaikaisesti. Jos
+ohjelma yrittää lainata tilin, joka on jo lainattu muokattavasti (tai
+lainata muokattavasti tilin, joka on jo lainattu muuttumattomasti), käsky
+epäonnistuu virheeseen `AccountBorrowFailed` funktioissa
+[`try_borrow()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L498-L508)
+ja
+[`try_borrow_mut()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L512-L520).
+Jos käsky päättyy, vaikka laina on yhä voimassa, ajonaikainen ympäristö
+palauttaa virheen `AccountBorrowOutstanding` funktiossa
+[`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L374-L385).

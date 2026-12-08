@@ -1,0 +1,582 @@
+---
+title: Allekirjoittajat
+description: Kora-allekirjoittajien käyttöönotto ja hallinta
+---
+
+_Viimeksi päivitetty: 2025-08-22_
+
+## Mikä on allekirjoittaja?
+
+**Allekirjoittaja** (signer) on kryptografinen keypair, jota Kora-solmusi käyttää
+Solana-transaktioiden allekirjoittamiseen maksujen maksajana. Kun käyttäjät lähettävät transaktioita
+Kora-solmullesi, solmu validoi ne ja allekirjoittaa ne yhdessä allekirjoittajasi yksityisellä avaimella
+kattaakseen SOL-transaktiomaksut.
+
+**Huomautus**: Oletuksena tokeneilla maksetut maksut lähetetään allekirjoittajan osoitteeseen.
+Voit kuitenkin määrittää erillisen `payment_address`-asetuksen `kora.toml`-tiedostossasi,
+jolloin maksut vastaanotetaan eri osoitteeseen ja allekirjoittaja pysyy erillään. Katso lisätietoja
+[määritysoppaasta](/developers/docs/tools/kora/operators/configuration).
+
+Allekirjoittajasi keypair antaa suoran pääsyn SOL-varoihisi, joilla maksetaan
+transaktiomaksut. Jos se vaarantuu, hyökkääjä voisi:
+
+- Tyhjentää SOL-saldosi
+- Allekirjoittaa luvattomia transaktioita
+- Häiritä paymaster-palvelusi toimintaa
+
+## Allekirjoittajan määritys
+
+Kora RPC CLI vaatii, että `signers.toml` määritetään `--signers-config`-lipulla.
+`signers.toml`-tiedostossa määritetään solmusi allekirjoittajat ja
+allekirjoittajien asetukset. `signers.toml` sisältää kaksi osiota:
+
+1. `[signer_pool]` - allekirjoittajapoolin asetukset
+2. `[[signers]]` - kunkin allekirjoittajan asetukset (vähintään yksi allekirjoittaja vaaditaan,
+   ellei käytetä `--no-load-signer`-lippua, jonka toiminnallisuus on
+   rajoitettu)
+
+### `[signer_pool]`
+
+Allekirjoittajapoolin asetuksissa määritetään koko poolia koskevat
+ominaisuudet:
+
+- `strategy` - Allekirjoittajien valintastrategia. Käytettävissä olevat strategiat
+  ovat:
+  - `round_robin` (oletus) - Käy allekirjoittajat läpi järjestyksessä.
+  - `random` - Valitsee allekirjoittajat satunnaisesti.
+  - `weighted` - Valitsee allekirjoittajat painon perusteella.
+
+### `[[signers]]`
+
+Kukin allekirjoittaja määritetään seuraavilla:
+
+- `name`: allekirjoittajan ihmisluettava tunniste, jonka on oltava yksilöllinen
+  allekirjoittajapoolissa
+- valinnainen `weight`: luku, joka määrittää allekirjoittajan painon, jos
+  `strategy` on `weighted`
+- `type` ja tyyppikohtaiset asetukset (katso [allekirjoittajatyypit](#signer-types))
+
+Yksi allekirjoittaja vaaditaan, ellei käytetä `--no-load-signer`-lippua, jonka
+toiminnallisuus on rajoitettu. Tuotantoympäristöissä suositellaan useiden
+allekirjoittajien määrittämistä luotettavuuden ja suorituskyvyn parantamiseksi.
+
+### Esimerkki
+
+Tässä on esimerkki `signers.toml`-tiedostosta, joka määrittää round-robin-allekirjoittajapoolin
+kolmella allekirjoittajalla (_huomaa: käsittelemme eri allekirjoittajatyypit ja niiden asetukset
+seuraavassa osiossa_):
+
+```toml
+[signer_pool]
+# Selection strategy: round_robin, random, weighted
+strategy = "round_robin"
+
+# Primary memory signer
+[[signers]]
+name = "signer_1"
+type = "memory"
+private_key_env = "SIGNER_1_PRIVATE_KEY"
+# weight = 1 # Not required if strategy is not weighted
+
+# Backup memory signer
+[[signers]]
+name = "signer_2"
+type = "memory"
+private_key_env = "SIGNER_2_PRIVATE_KEY"
+# weight = 1 # Not required if strategy is not weighted
+
+# Turnkey signer for high-value operations
+[[signers]]
+name = "signer_3_turnkey"
+type = "turnkey"
+api_public_key_env = "TURNKEY_API_PUBLIC_KEY"
+api_private_key_env = "TURNKEY_API_PRIVATE_KEY"
+organization_id_env = "TURNKEY_ORG_ID"
+private_key_id_env = "TURNKEY_PRIVATE_KEY_ID"
+public_key_env = "TURNKEY_PUBLIC_KEY"
+# weight = 2  # Higher weight = selected more often
+```
+
+### Ympäristömuuttujat
+
+Aseta ympäristömuuttujat kaikille määritetyille allekirjoittajille:
+
+```bash
+# Memory signers
+SIGNER_1_PRIVATE_KEY="your_base58_private_key_1"
+SIGNER_2_PRIVATE_KEY="your_base58_private_key_2"
+
+# Turnkey signer
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+TURNKEY_ORG_ID="your_turnkey_organization_id"
+TURNKEY_PRIVATE_KEY_ID="your_turnkey_private_key_id"
+TURNKEY_PUBLIC_KEY="your_turnkey_public_key"
+```
+
+### Käynnistä Kora allekirjoittajamäärityksellä
+
+```bash
+kora --config path/to/kora.toml rpc start --signers-config path/to/signers.toml
+```
+
+## Allekirjoittajatyypit
+
+Kora tukee neljää pääasiallista allekirjoittajatyyppiä, joilla on erilaiset tietoturva- ja
+toimintaominaisuudet (sekä vaihtoehto ilman allekirjoittajaa rajoitettuun testaukseen):
+
+- [Yksityinen avain](#private-key-signer) - yksinkertainen, itse hallittu
+- [Turnkey](#turnkey-signer) - avainhallintapalvelu
+- [Privy](#privy-signer) - avainhallintapalvelu
+- [Vault](#vault-signer) - HashiCorp Vault -integraatio
+- [Ei allekirjoittajaa](#no-signer) - ei allekirjoittajaa (rajoitettuun testaukseen)
+
+## Yksityisen avaimen allekirjoittaja
+
+Yksinkertaisin tapa - tallenna yksityinen avaimesi suoraan ympäristömuuttujiin
+tai välitä se CLI-lipuilla. Kora hyväksyy yksityiset avaimet kolmessa muodossa:
+
+### 1. Base58-muoto (oletus)
+
+Tavallinen Solanan base58-koodattu yksityinen avain:
+
+```bash
+KORA_PRIVATE_KEY="5KKsLVU6TcbVDK4BS6K1DGDxnh4Q9xjYJ8XaDCG5t8ht..."
+```
+
+### 2. U8Array-muoto
+
+64 tavun taulukko JSON-muodossa:
+
+```bash
+KORA_PRIVATE_KEY="[174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56, 222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15, 185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121, 35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135]"
+```
+
+### 3. JSON-tiedoston polku
+
+Polku JSON-tiedostoon, joka sisältää keypair-avainparin:
+
+```bash
+KORA_PRIVATE_KEY="/path/to/keypair.json"
+```
+
+Missä `keypair.json` sisältää:
+
+```json
+[
+  174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56,
+  222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15,
+  185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121,
+  35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135
+]
+```
+
+### Luo uusi keypair
+
+Voit luoda Kora-solmullesi uuden keypair-avainparin Solana CLI:llä:
+
+```bash
+# Generate new keypair file
+solana-keygen new --outfile ~/.config/solana/kora-keypair.json
+
+# Get the public key
+solana-keygen pubkey ~/.config/solana/kora-keypair.json
+
+# Fund with SOL for transaction fees
+solana transfer --from <your-funding-wallet> --allow-unfunded-recipient <kora-public-key> 0.1
+```
+
+Uudella keypair-avainparilla ei ole vielä tiliä onchain-ketjussa, joten `solana transfer` vaatii
+`--allow-unfunded-recipient`-lipun, jotta sille voi lähettää SOL-varoja.
+
+### Signer.toml-määritys
+
+Pakolliset muuttujat:
+
+- `name` - Allekirjoittajan nimi
+- `type` - Allekirjoittajan tyyppi (on oltava `memory`)
+- `private_key_env` - Ympäristömuuttuja, joka sisältää yksityisen avaimen
+
+```toml
+[[signers]]
+name = "my_memory_signer"
+type = "memory"
+private_key_env = "KORA_PRIVATE_KEY" # (or your environment variable name)
+```
+
+## Turnkey-allekirjoittaja
+
+[Turnkey](https://www.turnkey.com/) tarjoaa yritystason avainhallinnan
+laitteistopohjaisilla suojausmoduuleilla (HSM) ja käytäntöhallinnalla.
+
+### Edellytykset
+
+Tarvitset **Turnkey-tilin** käyttääksesi Turnkey-allekirjoittajaa. Rekisteröidy osoitteessa
+[turnkey.com](https://www.turnkey.com/)
+
+### Käyttöönotto
+
+Tarvitset viisi avainta Turnkey-allekirjoittajan käyttöön:
+
+- Turnkeyn organisaatiotunnus (organization ID)
+- Turnkey API:n julkinen avain
+- Turnkey API:n yksityinen avain
+- Turnkeyn yksityisen avaimen tunnus (private key ID)
+- Turnkeyn julkinen avain
+
+Haetaan ne Turnkeystä:
+
+#### 1. Turnkey-organisaatio
+
+Napsauta käyttäjävalikkoa Turnkey-hallintapaneelin oikeassa yläkulmassa ja kopioi
+organisaatiotunnus:
+
+<Frame caption="Turnkeyn organisaatiotunnus">
+  ![Turnkeyn organisaatiotunnus](/docs-assets/assets/docs/tools/kora/signers/turnkey-org.jpg)
+</Frame>
+
+Tallenna organisaatiotunnus ympäristömuuttujaan:
+
+```bash
+TURNKEY_ORG_ID="your_organization_id"
+```
+
+#### 2. Turnkey API -avaimet
+
+- Napsauta käyttäjävalikkoa Turnkey-hallintapaneelin oikeassa yläkulmassa ja valitse
+  "Account Settings".
+- Napsauta kohdassa "API Keys" "+ Create API Key".
+- Valitse "Generate API keys in-browser"
+- Anna API-avaimelle nimi ja napsauta "Continue"
+- Tallenna julkinen ja yksityinen avain ja napsauta "Approve"
+
+<Frame caption="Turnkey API -avaimet">
+  ![Turnkey API -avaimet](/docs-assets/assets/docs/tools/kora/signers/turnkey-api.jpg)
+</Frame>
+
+Tallenna API:n julkinen ja yksityinen avain ympäristömuuttujiin:
+
+```bash
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+```
+
+#### 3. Turnkey-lompakon avaimet
+
+Siirry päävalikosta kohtaan
+["Wallets"](https://app.turnkey.com/dashboard/wallets) ja napsauta "Create Private
+Key".
+
+Luomme uuden ED25519-yksityisen avaimen, jonka osoitetyypiksi valitaan "Solana":
+
+<Frame caption="Turnkey-lompakot">
+  ![Turnkey-lompakot](/docs-assets/assets/docs/tools/kora/signers/turnkey-pk.jpg)
+</Frame>
+
+Napsauta "Continue" ja sen jälkeen "Approve".
+
+Lompakkosivullasi pitäisi näkyä uusi yksityinen avaimesi. Avaa se napsauttamalla nähdäksesi
+tiedot. Sinun on kopioitava "Private key ID" ja lompakon "Address".
+Tallenna ne ympäristömuuttujiin:
+
+```bash
+TURNKEY_PRIVATE_KEY_ID="your_private_key_id" #7936...
+TURNKEY_PUBLIC_KEY="your_solana_address" # 4gBe...
+```
+
+<Frame caption="Turnkey-lompakon tiedot">
+  ![Turnkey-lompakon tiedot](/docs-assets/assets/docs/tools/kora/signers/turnkey-pk2.jpg)
+</Frame>
+
+Lompakkoon on siirrettävä SOL-varoja transaktiomaksujen maksamiseksi.
+
+### Ympäristömuuttujien määrittäminen
+
+Sinulla pitäisi nyt olla seuraavat ympäristömuuttujat:
+
+```bash
+# .env file
+TURNKEY_ORG_ID="your_organization_id"
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+TURNKEY_PRIVATE_KEY_ID="your_private_key_id"
+TURNKEY_PUBLIC_KEY="your_solana_public_key"
+```
+
+Katso täydellinen `.env.example`-tiedosto [Kora-repositoriosta](https://github.com/solana-foundation/kora).
+
+Jos tarvitset tukea Turnkeyn kanssa, katso
+[Turnkeyn dokumentaatio](https://docs.turnkey.com/embedded-wallets/overview).
+
+### Signer.toml-määritys
+
+Pakolliset muuttujat:
+
+- `name` - Allekirjoittajan nimi
+- `type` - Allekirjoittajan tyyppi (on oltava `turnkey`)
+- `api_public_key_env` - Ympäristömuuttuja, joka sisältää Turnkey API:n
+  julkisen avaimen
+- `api_private_key_env` - Ympäristömuuttuja, joka sisältää Turnkey API:n
+  yksityisen avaimen
+- `organization_id_env` - Ympäristömuuttuja, joka sisältää Turnkeyn
+  organisaatiotunnuksen
+- `private_key_id_env` - Ympäristömuuttuja, joka sisältää Turnkeyn yksityisen
+  avaimen tunnuksen
+- `public_key_env` - Ympäristömuuttuja, joka sisältää Turnkeyn julkisen avaimen
+
+```toml
+[[signers]]
+name = "my_turnkey_signer"
+type = "turnkey"
+api_public_key_env = "TURNKEY_API_PUBLIC_KEY"
+api_private_key_env = "TURNKEY_API_PRIVATE_KEY"
+organization_id_env = "TURNKEY_ORG_ID"
+private_key_id_env = "TURNKEY_PRIVATE_KEY_ID"
+public_key_env = "TURNKEY_PUBLIC_KEY"
+```
+
+## Privy-allekirjoittaja
+
+[Privy](https://www.privy.io/) tarjoaa upotetun lompakkoinfrastruktuurin ja turvallisen
+avainhallinnan Web3-sovelluksille.
+
+### Edellytykset
+
+Tarvitset **Privy-tilin** käyttääksesi Privy-allekirjoittajaa. Rekisteröidy osoitteessa
+[privy.io](https://www.privy.io/)
+
+### Käyttöönotto
+
+Tarvitset kolme avainta Privy-allekirjoittajan käyttöön:
+
+- Privy App ID
+- Privy App Secret
+- Privy Wallet ID
+
+Haetaan ne Privystä:
+
+#### 1. Privy App ID
+
+Valitse hallintapaneelistasi sovellus, jota haluat käyttää Koran kanssa (tai napsauta
+"+ New app", jos sinulla ei vielä ole sovellusta).
+
+Valitse "Retrieve API Keys" ja napsauta "+ New Secret":
+
+<Frame caption="Privy-lompakot">
+  ![Privy-lompakot](/docs-assets/assets/docs/tools/kora/signers/privy-app.jpg)
+</Frame>
+
+Kopioi "App ID" ja "App Secret" ja tallenna ne ympäristömuuttujiin:
+
+```bash
+PRIVY_APP_ID="your_privy_app_id"
+PRIVY_APP_SECRET="your_privy_app_secret"
+```
+
+#### 2. Privy-lompakko
+
+Seuraavaksi meidän on luotava Koralle uusi lompakko. Napsauta hallintapaneelin sivupalkissa
+"Wallets" kohdassa "Wallet Infrastructure" ja valitse "New Wallet".
+
+Valitse lohkoketjuksi "Solana" ja napsauta "Save".
+
+Napsauta lompakkoa nähdäksesi tiedot:
+
+<Frame caption="Privy-lompakot">
+  ![Privy-lompakot](/docs-assets/assets/docs/tools/kora/signers/privy-wallet.jpg)
+</Frame>
+
+Kopioi "Wallet ID" ja tallenna se ympäristömuuttujiin:
+
+```bash
+PRIVY_WALLET_ID="your_privy_wallet_id"
+```
+
+Lompakkoon on siirrettävä SOL-varoja transaktiomaksujen maksamiseksi.
+
+### Ympäristömuuttujien määrittäminen
+
+Sinulla pitäisi nyt olla seuraavat ympäristömuuttujat:
+
+```bash
+# .env file
+PRIVY_APP_ID="your_privy_app_id"
+PRIVY_APP_SECRET="your_privy_app_secret"
+PRIVY_WALLET_ID="your_wallet_id"
+```
+
+Katso täydellinen `.env.example`-tiedosto [Kora-repositoriosta](https://github.com/solana-foundation/kora).
+
+Jos tarvitset tukea Privyn kanssa, katso
+[Privyn dokumentaatio](https://docs.privy.io/wallets/overview).
+
+### Signer.toml-määritys
+
+Pakolliset muuttujat:
+
+- `name` - Allekirjoittajan nimi
+- `type` - Allekirjoittajan tyyppi (on oltava `privy`)
+- `app_id_env` - Ympäristömuuttuja, joka sisältää Privyn sovellustunnuksen (app ID)
+- `app_secret_env` - Ympäristömuuttuja, joka sisältää Privyn sovellussalaisuuden (app secret)
+- `wallet_id_env` - Ympäristömuuttuja, joka sisältää Privyn lompakkotunnuksen (wallet ID)
+
+```toml
+[[signers]]
+name = "my_privy_signer"
+type = "privy"
+app_id_env = "PRIVY_APP_ID"
+app_secret_env = "PRIVY_APP_SECRET"
+wallet_id_env = "PRIVY_WALLET_ID"
+```
+
+## Vault-allekirjoittaja
+
+[HashiCorp Vault](https://developer.hashicorp.com/vault) voi säilyttää allekirjoitusavaimen
+[Transit secrets engine](https://developer.hashicorp.com/vault/docs/secrets/transit) -moduulissaan.
+Kora lähettää jokaisen transaktion Vaultin `transit/sign/<key name>`-päätepisteeseen eikä
+koskaan näe yksityistä avainta.
+
+### Edellytykset
+
+- Vault-palvelin, jossa Transit secrets engine on otettu käyttöön polussa `transit/`
+- Vault-token, jolla voi allekirjoittaa Transit-avaimilla
+
+### Käyttöönotto
+
+Luo Koralle `ed25519`-Transit-avain ja lue sen julkinen avain:
+
+```bash
+vault secrets enable transit
+vault write -f transit/keys/kora-signer type=ed25519
+
+# The public key is under data.keys."1".public_key, base64-encoded
+vault read -format=json transit/keys/kora-signer
+```
+
+Kora tarvitsee avaimen Solana-osoitteen, joka on sama julkinen avain base58-muodossa.
+Muunna se projektissa, johon on asennettu `@solana/kit`:
+
+```bash
+node -e 'import("@solana/kit").then(({ getBase58Decoder }) => console.log(getBase58Decoder().decode(Buffer.from(process.argv[1], "base64"))))' <base64-public-key>
+```
+
+Kyseiseen osoitteeseen on siirrettävä SOL-varoja transaktiomaksujen maksamiseksi.
+
+### Ympäristömuuttujien määrittäminen
+
+```bash
+# .env file
+VAULT_ADDR="https://vault.example.com:8200"
+VAULT_TOKEN="your_vault_token"
+VAULT_KEY_NAME="kora-signer"         # Transit key name
+VAULT_PUBKEY="your_solana_address"   # base58 public key of the Transit key
+```
+
+### Signer.toml-määritys
+
+Pakolliset muuttujat:
+
+- `name` - Allekirjoittajan nimi
+- `type` - Allekirjoittajan tyyppi (on oltava `vault`)
+- `vault_addr_env` - Ympäristömuuttuja, joka sisältää Vaultin osoitteen
+- `vault_token_env` - Ympäristömuuttuja, joka sisältää Vault-tokenin
+- `key_name_env` - Ympäristömuuttuja, joka sisältää Transit-avaimen nimen
+- `pubkey_env` - Ympäristömuuttuja, joka sisältää allekirjoittajan base58-muotoisen
+  julkisen avaimen
+
+```toml
+[[signers]]
+name = "my_vault_signer"
+type = "vault"
+vault_addr_env = "VAULT_ADDR"
+vault_token_env = "VAULT_TOKEN"
+key_name_env = "VAULT_KEY_NAME"
+pubkey_env = "VAULT_PUBKEY"
+```
+
+Repositorion `signers.example.toml` versiossa `v2.0.5` käytetään Vaultille nimiä `addr_env` ja
+`token_env`, mutta Kora 2.0.5 hylkää nämä nimet. Käytä nimiä `vault_addr_env` ja
+`vault_token_env` yllä esitetyllä tavalla.
+
+## Ei allekirjoittajaa
+
+Jos allekirjoittajaa ei ole määritetty, Kora palauttaa virheen. Jos haluat ajaa Koraa
+ilman allekirjoittajaa, käynnistä se `--no-load-signer`-lipulla:
+
+```bash
+kora --config path/to/kora.toml rpc start --no-load-signer
+```
+
+Huomaa, että tämä rajoittaa solmusi käsittelemään vain pyyntöjä, jotka eivät
+vaadi allekirjoittajaa. Menetelmät, jotka tarvitsevat allekirjoittajan (esimerkiksi `getConfig`), palauttavat
+`Signer pool not initialized`.
+
+## Vianmääritys
+
+### Pikaopas
+
+| Virheilmoitus                                                     | Allekirjoittajatyyppi  | Pikakorjaus                                                 |
+| ----------------------------------------------------------------- | ------------ | --------------------------------------------------------- |
+| "At least one signer must be configured"                          | Mikä tahansa          | Allekirjoittajatiedostossa on `signers = []`; lisää vähintään yksi allekirjoittaja |
+| "Failed to read config file"                                      | Mikä tahansa          | Tarkista tiedostopolku ja sisältö                              |
+| "Failed to parse signers config TOML"                             | Mikä tahansa          | Tarkista tiedostomuoto ja allekirjoittajien sisältö                     |
+| "Duplicate signer name"                                           | Mikä tahansa          | Varmista, että jokaisella allekirjoittajalla on määrityksessä yksilöllinen nimi |
+| "Invalid base58 string"                                           | Yksityinen avain  | Tarkista avaimen muoto ja varmista, ettei siinä ole ylimääräisiä välilyöntejä                         |
+| "Invalid private key length"                                      | Yksityinen avain  | Käytä täydellistä 64-tavuista Solana-avainta                           |
+| "Environment variable 'KORA_PRIVATE_KEY' required for signer 'main' is not set" (nimet vaihtelevat) | Yksityinen avain, Turnkey, Privy, Vault | Aseta ympäristömuuttuja, joka on nimetty allekirjoittajan `*_env`-kentässä |
+| "Failed to create Vault client"                                   | Vault        | Tarkista Vaultin tunnistetiedot                                  |
+| "Failed to sign with \[service\]"                                 | Mikä tahansa          | Tarkista palvelun tila, tunnistetiedot ja käyttörajoitukset          |
+| "Signer pool not initialized"                                     | Useita allekirjoittajia | Tarkista `signers.toml`-tiedoston polku ja muoto                      |
+| "Cannot create empty signer pool"                                 | Useita allekirjoittajia | Lisää määritykseen vähintään yksi allekirjoittaja                         |
+| "Signer with pubkey ... not found"                                | Useita allekirjoittajia | Tarkista, että allekirjoittajavihje vastaa määritettyjä allekirjoittajia              |
+| "Signers configuration is required unless using --no-load-signer" | Mikä tahansa          | Lisää allekirjoittajien määritystiedosto                          |
+
+### Yleisiä vianmääritysvinkkejä
+
+#### Ota yksityiskohtainen lokitus käyttöön
+
+Lisää yksityiskohtainen lokitus ongelmien selvittämiseksi:
+
+```bash
+RUST_LOG=debug kora --config kora.toml rpc start --signers-config signers.toml
+```
+
+## Tietoturva ja parhaat käytännöt
+
+### Yleinen tietoturva
+
+- Käytä Koralle omia keypair-avainpareja (älä käytä uudelleen henkilökohtaisia lompakoita)
+- Siirrä lompakkoon vain sellaisia SOL-varoja, jotka olet valmis käyttämään maksuihin
+- Pidä käyttösaldo minimissä automaattisen seurannan ja täydennysten avulla
+- Toteuta seuranta ja hälytykset epätavallisen toiminnan varalle
+- Kaikki yksityiset avaimet ja API-avaimet tulee tallentaa ympäristömuuttujiin tai
+  salaisuuksien hallintajärjestelmiin (Railway secrets, AWS Secrets Manager jne.)
+
+## Allekirjoittajan määrittäminen (asiakaspuoli)
+
+Asiakkaat voivat määrittää ensisijaisen allekirjoittajan, jotta toisiinsa liittyvissä
+toiminnoissa käytetään samaa allekirjoittajaa:
+
+```typescript
+// Fetch the signer and payment address by calling getPayerSigner
+const { signer_address, payment_address } = await client.getPayerSigner();
+console.log(signer_address, payment_address);
+
+// Estimate with specific signer
+const estimate = await client.estimateTransactionFee({
+  transaction: tx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+  signer_key: signer_address, // Public key of preferred signer (one of the signers in the signer pool)
+});
+
+// Sign with same signer
+const signed = await client.signTransaction({
+  transaction: tx,
+  signer_key: signer_address, // Same signer for consistency
+});
+```
+
+Ilman allekirjoittaja-avaimia määritetty strategia ratkaisee allekirjoittajan valinnan. On
+tärkeää huomata, että avainten on oltava yhdenmukaisia samaan transaktioon liittyvissä
+kutsuissa (esim. jos luot transaktion tietyllä allekirjoittaja-avaimella,
+sinun on käytettävä samaa allekirjoittaja-avainta kaikissa siihen liittyvissä kutsuissa).

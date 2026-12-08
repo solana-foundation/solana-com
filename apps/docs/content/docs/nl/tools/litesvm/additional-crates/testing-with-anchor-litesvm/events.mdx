@@ -1,0 +1,364 @@
+---
+title: Events
+description: Anchor-events uit transactielogs parsen en asserten
+---
+
+## Anchor-events begrijpen
+
+Anchor-programma's kunnen events uitzenden die tijdens de uitvoering van een transactie worden gelogd.
+Deze events worden in de transactielogs Base64-gecodeerd weergegeven met het prefix
+`Program data:`. De `anchor-litesvm`-crate biedt hulpmiddelen om deze events te parsen en
+te asserten.
+
+```
+┌─────────────────────────────────────────────────┐
+│ Anchor Event Structure                          │
+├────────────────┬────────────────────────────────┤
+│ Discriminator  │ Event Data                     │
+│ (8 bytes)      │ (serialized fields)            │
+└────────────────┴────────────────────────────────┘
+```
+
+<Warning>
+  Voor deze voorbeelden is een SBPF v0-build van je programma nodig. `anchor-litesvm` 0.4
+  gebruikt LiteSVM 0.11, dat geen SBPF v3-programma's kan laden, waardoor `build_with_program`
+  een panic veroorzaakt met `Failed to add program: Instruction(InvalidAccountData)`. Bij
+  Anchor 1.2 en hoger bouw je met `anchor build --arch v0` en voer je
+  `anchor test --skip-build` uit. Voor Anchor 1.1.x, en voor de plek waar je de test
+  en de IDL neerzet, zie de
+  [Quick Start](/developers/docs/tools/litesvm/additional-crates/testing-with-anchor-litesvm#installation).
+</Warning>
+
+## Events definiëren
+
+Definieer eerst je events in je Anchor-programma:
+
+```rust
+use anchor_lang::prelude::*;
+
+#[event]
+pub struct TransferEvent {
+    pub from: Pubkey,
+    pub to: Pubkey,
+    pub amount: u64,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct InitializeEvent {
+    pub authority: Pubkey,
+    pub name: String,
+}
+```
+
+## Events parsen
+
+In je tests genereert `declare_program!(your_program)` de event-structs op basis van
+de IDL van het programma, in de module `your_program::events`.
+
+### Alle events van een bepaald type parsen
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, EventHelpers, Signer, TestHelpers};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::events::TransferEvent;
+
+#[test]
+fn test_parse_events() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    // Execute instruction that emits events
+    let ix = ctx.program()
+        .accounts(your_program::client::accounts::Transfer { /* ... */ })
+        .args(your_program::client::args::Transfer { amount: 1000 })
+        .instruction()
+        .unwrap();
+
+    let result = ctx.execute_instruction(ix, &[&user]).unwrap();
+
+    // Parse all TransferEvent events from the transaction
+    let events: Vec<TransferEvent> = result.parse_events().unwrap();
+
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].amount, 1000);
+}
+```
+
+### Eén enkel event parsen
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, EventHelpers};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::events::TransferEvent;
+
+#[test]
+fn test_parse_single_event() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    // ... execute instruction ...
+
+    // Get the first event of the type
+    let event: TransferEvent = result.parse_event().unwrap();
+
+    println!("Transfer: {} -> {} ({})", event.from, event.to, event.amount);
+}
+```
+
+## Events asserten
+
+### Asserten dat een event is uitgezonden
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, EventHelpers, Signer, TestHelpers};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::events::InitializeEvent;
+
+#[test]
+fn test_assert_event_emitted() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    let ix = ctx.program()
+        .accounts(your_program::client::accounts::Initialize { /* ... */ })
+        .args(your_program::client::args::Initialize { name: "test".to_string() })
+        .instruction()
+        .unwrap();
+
+    let result = ctx.execute_instruction(ix, &[&user]).unwrap();
+
+    // Assert that at least one InitializeEvent was emitted
+    result.assert_event_emitted::<InitializeEvent>();
+}
+```
+
+<Info>
+  `assert_event_emitted` veroorzaakt een panic als er in de transactielogs geen events van het opgegeven type
+  worden gevonden.
+</Info>
+
+### Aantal events asserten
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, EventHelpers, Signer, TestHelpers};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::events::TransferEvent;
+
+#[test]
+fn test_assert_event_count() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    let user = ctx.svm.create_funded_account(10_000_000_000).unwrap();
+
+    // Execute instruction that emits multiple events
+    let ix = ctx.program()
+        .accounts(your_program::client::accounts::BatchTransfer { /* ... */ })
+        .args(your_program::client::args::BatchTransfer { recipients: vec![...], amounts: vec![...] })
+        .instruction()
+        .unwrap();
+
+    let result = ctx.execute_instruction(ix, &[&user]).unwrap();
+
+    // Assert exactly 3 TransferEvent events were emitted
+    result.assert_event_count::<TransferEvent>(3);
+}
+```
+
+### Controleren of een event bestaat
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::{AnchorLiteSVM, EventHelpers};
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::events::TransferEvent;
+
+#[test]
+fn test_has_event() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        your_program::ID,
+        include_bytes!("../../../target/deploy/your_program.so"),
+    );
+
+    // ... execute instruction ...
+
+    // Check without panicking
+    if result.has_event::<TransferEvent>() {
+        let event: TransferEvent = result.parse_event().unwrap();
+        println!("Transfer occurred: {}", event.amount);
+    } else {
+        println!("No transfer in this transaction");
+    }
+}
+```
+
+## Handmatig events parsen
+
+Voor geavanceerde use cases kun je eventdata rechtstreeks parsen:
+
+```rust
+use anchor_lang::prelude::*;
+use anchor_litesvm::parse_event_data;
+
+anchor_lang::declare_program!(your_program);
+
+use your_program::events::TransferEvent;
+
+#[test]
+fn test_manual_parse() {
+    // If you have the base64-encoded event data
+    let base64_data = "SGVsbG8gV29ybGQ="; // Example
+
+    let event: TransferEvent = parse_event_data(base64_data).unwrap();
+}
+```
+
+## Eventfouten
+
+De `EventError`-enum biedt gedetailleerde foutinformatie:
+
+```rust
+use anchor_litesvm::{EventError, EventHelpers};
+
+match result.parse_event::<TransferEvent>() {
+    Ok(event) => println!("Amount: {}", event.amount),
+    Err(EventError::EventNotFound) => println!("No event found"),
+    Err(EventError::ParseError(msg)) => println!("Parse error: {}", msg),
+    Err(EventError::Base64Error(e)) => println!("Invalid Base64 encoding: {e}"),
+    Err(EventError::InvalidFormat) => println!("Malformed event data"),
+    Err(EventError::AnchorError(msg)) => println!("Anchor error: {}", msg),
+}
+```
+
+| Fout                      | Beschrijving                            |
+| -------------------------- | -------------------------------------- |
+| `EventNotFound`            | Geen event van het opgegeven type in de logs |
+| `ParseError(String)`       | Parsen van eventdata mislukt             |
+| `Base64Error(DecodeError)` | Base64-decodering mislukt                |
+| `InvalidFormat`            | Eventdata heeft een ongeldige structuur       |
+| `AnchorError(String)`      | Anchor-deserialisatie mislukt          |
+
+## Volledig voorbeeld
+
+Hier is een uitgebreid voorbeeld van eventafhandeling met een vault-
+programma. De instructies `create_vault`, `deposit` en `withdraw` zenden de events
+`VaultCreated`, `Deposit` en `Withdrawal` uit:
+
+```rust
+use anchor_lang::{prelude::*, system_program};
+use anchor_litesvm::{AnchorLiteSVM, EventHelpers, Signer, TestHelpers};
+
+// declare_program! generates the client types and an `events` module with
+// the program's event structs
+anchor_lang::declare_program!(vault);
+
+use vault::events::{Deposit, VaultCreated, Withdrawal};
+
+#[test]
+fn test_vault_events() {
+    let mut ctx = AnchorLiteSVM::build_with_program(
+        vault::ID,
+        include_bytes!("../../../target/deploy/vault.so"),
+    );
+
+    let authority = ctx.svm.create_funded_account(100_000_000_000).unwrap();
+    let depositor = ctx.svm.create_funded_account(50_000_000_000).unwrap();
+
+    let vault_pda = ctx.svm.get_pda(
+        &[b"vault", authority.pubkey().as_ref()],
+        &vault::ID,
+    );
+
+    // Create vault
+    let create_ix = ctx.program()
+        .accounts(vault::client::accounts::CreateVault {
+            authority: authority.pubkey(),
+            vault: vault_pda,
+            system_program: system_program::ID,
+        })
+        .args(vault::client::args::CreateVault {})
+        .instruction()
+        .unwrap();
+
+    let result = ctx.execute_instruction(create_ix, &[&authority]).unwrap();
+
+    // Assert VaultCreated event
+    result.assert_event_emitted::<VaultCreated>();
+    let created_event: VaultCreated = result.parse_event().unwrap();
+    assert_eq!(created_event.vault, vault_pda);
+    assert_eq!(created_event.authority, authority.pubkey());
+
+    // Deposit. The client accounts struct is named after the instruction
+    // (`deposit`), whatever the program calls its Accounts struct.
+    let deposit_ix = ctx.program()
+        .accounts(vault::client::accounts::Deposit {
+            vault: vault_pda,
+            depositor: depositor.pubkey(),
+            system_program: system_program::ID,
+        })
+        .args(vault::client::args::Deposit { amount: 10_000_000_000 })
+        .instruction()
+        .unwrap();
+
+    let result = ctx.execute_instruction(deposit_ix, &[&depositor]).unwrap();
+
+    // Assert Deposit event
+    result.assert_event_emitted::<Deposit>();
+    let deposit_event: Deposit = result.parse_event().unwrap();
+    assert_eq!(deposit_event.amount, 10_000_000_000);
+    assert_eq!(deposit_event.depositor, depositor.pubkey());
+
+    // Withdrawal
+    let withdraw_ix = ctx.program()
+        .accounts(vault::client::accounts::Withdraw {
+            vault: vault_pda,
+            authority: authority.pubkey(),
+            recipient: authority.pubkey(),
+        })
+        .args(vault::client::args::Withdraw { amount: 5_000_000_000 })
+        .instruction()
+        .unwrap();
+
+    let result = ctx.execute_instruction(withdraw_ix, &[&authority]).unwrap();
+
+    // Check withdrawal event
+    assert!(result.has_event::<Withdrawal>());
+    let withdraw_event: Withdrawal = result.parse_event().unwrap();
+    assert_eq!(withdraw_event.amount, 5_000_000_000);
+
+    println!("All event tests passed!");
+}
+```
+
+<Info>
+  Events zijn een uitstekende manier om te controleren of je programma correct is uitgevoerd, zonder
+  accounts op te halen en te deserialiseren. Ze zijn vooral handig om
+  statuswijzigingen in de loop van de tijd bij te houden.
+</Info>

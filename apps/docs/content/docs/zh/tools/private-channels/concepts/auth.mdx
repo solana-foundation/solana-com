@@ -1,0 +1,316 @@
+---
+title: 身份验证与角色
+description:
+  Private Channels 中的 JWT 身份验证和基于角色的访问控制
+---
+
+## 概览
+
+Private Channels 包含一个可选的 Auth Service（认证服务），通过 JWT 身份验证和基于角色的访问控制（RBAC）
+来限制对网关的访问。禁用身份验证时，网关接受所有连接；启用后，
+客户端必须在每个请求中提供有效的 JWT。
+
+本页面同时面向两类读者：
+
+- **开发者** - 注册、登录、钱包验证以及发起
+  经过身份验证的请求
+- **运维人员** - 启用认证服务、配置 `JWT_SECRET`，以及
+  配置 `operator` 角色
+
+## 启用身份验证
+
+通过在网关和认证服务上同时设置 `JWT_SECRET`（非空）来启用身份验证。认证服务还需要
+`AUTH_DATABASE_URL`。
+
+未设置 `JWT_SECRET` 时，网关以开放模式运行，无需任何令牌。
+
+> **Docker Compose：** 认证服务属于 Docker Compose 的 profile，**默认不会
+> 启动**。若要包含该服务，请在 `docker compose` 命令中传入 `--profile auth`，并同时带上 `--env-file .env`，以便 `JWT_SECRET` 和 `POSTGRES_PASSWORD` 等密钥能够被正确解析（一旦传入任何 `--env-file` 参数，Compose 就会禁用其
+> 自动加载 `.env` 的行为）：
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## Auth Service API
+
+所有端点都位于 `/auth` 之下。认证服务监听 `AUTH_PORT`
+（默认为 `8903`）。
+
+### `POST /auth/register`
+
+创建新账户。所有用户注册时均被赋予 `user` 角色。
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- 用户名：5-32 个字符，可包含字母、数字以及 `_` 和 `-`
+- 密码：6-128 个字符
+- 返回创建的用户信息；绝不会返回密码
+
+### `POST /auth/login`
+
+验证身份并获取有效期为 24 小时的已签名 JWT。
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+返回 `{ "token": "<jwt>" }`。用户名错误和密码错误都会返回
+`401`，以防止用户名枚举。
+
+### `POST /auth/challenge-wallet`
+
+请求签名挑战，以证明对 Solana 钱包的所有权。需要
+有效的 JWT；请求没有请求体。
+
+返回消息、nonce 和过期时间。挑战将在 10 分钟后过期。请
+原样对返回的 `message` 进行签名；其中包含用户 ID 和 nonce：
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+提交已签名的挑战，将钱包注册为已验证状态。需要有效的
+JWT。
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+服务会重建挑战消息，验证 Ed25519 签名，
+并保存该钱包。每个 nonce 只能使用一次；重放请求
+会被拒绝，并返回 `400 invalid or expired challenge`。
+
+返回 `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`。
+
+### `GET /auth/wallets`
+
+列出已通过身份验证的用户的所有已验证钱包。需要有效的 JWT。
+
+### `DELETE /auth/wallets/{pubkey}`
+
+从已通过身份验证的用户账户中移除已验证的钱包。需要有效的
+JWT。成功时返回 `204`；如果该钱包未绑定到该用户，则返回 `400 wallet not associated with this user`。
+
+### `GET /health`
+
+存活检查。返回 `200` 和空响应体。无需身份验证。
+
+## JWT 结构
+
+令牌使用 HS256 算法，签发 24 小时后过期。
+
+| 声明  | 值                           |
+| ------ | ------------------------------- |
+| `sub`  | 用户 UUID                       |
+| `role` | `"user"` 或 `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | Unix 时间戳（签发后 24 小时） |
+
+> `iss` 和 `aud` 存在于 JWT 载荷中，但由
+> 网关的 JWT 配置进行验证，不会被反序列化到应用层的 claims
+> 结构体中。应用层代码只能访问 `sub`、`role` 和 `exp`。
+
+在 `Authorization` 请求头中传递令牌：
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## 角色
+
+### user
+
+注册时的默认角色。
+
+- 访问范围仅限于该用户自己已验证的钱包
+- 禁止调用：`getBlock`、`getTransaction`、`simulateTransaction`
+- 可以：调用 Escrow Program 的 `Deposit`，通过
+  `WithdrawFunds` 发起提款
+
+### operator
+
+提升权限的角色。必须直接配置；不存在从 `user` 升级为 `operator` 的
+自助途径。
+
+**授予该角色**需使用 Admin CLI（`auth-admin`，已安装在这些服务的
+Docker 镜像中）。它从 `AUTH_DATABASE_URL` 读取认证数据库 URL，
+并通过用户名识别用户：
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+也可以直接使用 SQL：
+
+<Warning>
+  这是一项特权数据库操作。请相应地限制对 Auth Service
+  数据库的访问，并审计所有角色变更。
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**不经自助验证流程注册钱包（Admin CLI，`auth-admin`，
+使用与上文相同的环境变量）：**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+这会将已验证的钱包直接插入 `verified_wallets` 表，
+绕过挑战/验证流程。该操作对 `(user_id, pubkey)` 强制唯一约束。它本身**不会**授予 `operator` 角色；若需授予，请使用
+`set-role` 或上面的 SQL 更新语句。此命令用于在无需交互式挑战/验证流程的情况下，将钱包绑定到
+账户（例如服务账户）。
+
+**权限：**
+
+- 绕过所有钱包所有权检查
+- 可完全访问所有网关 RPC 方法，包括 `getBlock`、
+  `getTransaction`、`simulateTransaction`
+- 以下方法需要此角色：`ReleaseFunds`、`ResetSmtRoot`（上游 `main` 中为 `RotateBitmap`）
+
+## 完整的身份验证流程
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## 发起经过身份验证的请求
+
+每个网关请求都需携带令牌。下面的示例读取
+用户通道 token account 的余额，由于该账户的所有者是用户已验证的钱包之一，因此 `user` 角色可以查询：
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+该通道的 RPC 仅提供下方
+[访问矩阵](#rpc-method-access-matrix)中的方法。它没有 `getBalance`，因此
+请使用 `getTokenAccountBalance` 读取代币余额。
+
+## 网关端点
+
+以下端点无需身份验证：
+
+| 端点  | 方法 | 描述                               | 成功                  | 失败                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | 存活检查                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | 深度就绪检查；探测写入和读取节点 | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+有关 `JWT_SECRET` 和网关环境变量的说明，请参阅
+[配置参考](/developers/docs/tools/private-channels/operators/configuration)。
+
+## RPC 方法访问矩阵
+
+网关可识别以下方法。设置 `JWT_SECRET` 后，
+访问权限取决于 JWT 角色：
+
+| 方法                        | 路由      | 无 JWT | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | 写入节点 | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | 读取节点  | ✓      | ✓                | ✓          |
+| `getSlot`                     | 读取节点  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | 读取节点  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | 读取节点  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | 读取节点  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | 读取节点  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | 读取节点  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | 读取节点  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | 读取节点  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | 读取节点  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | 读取节点  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | 读取节点  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | 读取节点  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | 读取节点  | ✓      | ✓                | ✓          |
+| `getSupply`                   | 读取节点  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | 读取节点  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | 读取节点  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | 读取节点  | 401    | 受所有权限制¹ | ✓          |
+| `getTokenAccountBalance`      | 读取节点  | 401    | 受所有权限制¹ | ✓          |
+| `getSignaturesForAddress`     | 读取节点  | 401    | 受所有权限制¹ | ✓          |
+| `getBlock`                    | 读取节点  | 401    | 403              | ✓          |
+| `getTransaction`              | 读取节点  | 401    | 403              | ✓          |
+| `simulateTransaction`         | 读取节点  | 401    | 403              | ✓          |
+
+¹ **受所有权限制**：对于 SPL Token account（owner 字段为 `TokenkegQ...`
+或 `TokenzQ...`，数据至少 165 字节），网关会检查
+`owner` 或 `delegate` 字段是否与已通过身份验证的用户的某个已验证
+钱包匹配。对于任何其他账户类型（System Program 钱包或未知的
+PDA），则改为检查所查询的 pubkey 本身是否为该用户的
+已验证钱包之一，因为此类账户没有可供检查的 owner/delegate 字段。
+任一检查失败都会返回 403。
+
+² 在 commit `c9e2240`（本文档所针对的版本）中未提供；上游
+`main` 已新增该方法。

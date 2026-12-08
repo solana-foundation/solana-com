@@ -1,0 +1,403 @@
+---
+title: 오퍼레이터
+description: Docker Compose로 Private Channels 인스턴스 배포 및 운영하기
+anchorAliases:
+  set-up-the-admin-ui: set-up-instance-management-tooling
+---
+
+## Private Channels 오퍼레이터란?
+
+오퍼레이터는 Solana Mainnet과 프라이빗 채널 네트워크를 연결하는, 온체인 권한을 부여받은 신뢰할 수 있는 주체입니다. 오퍼레이터는 인스턴스 admin이 `AddOperator`로 프로비저닝하며, 이때 온체인 `Operator` PDA가 생성됩니다. 이 과정이 없으면 누구도 `ReleaseFunds`를 호출할 수 없습니다. 실제로 오퍼레이터는 입금을 감시하고, 채널 측 토큰을 발행하고, 출금을 감지하며, 자금을 Mainnet으로 정산하는 서비스를 운영하는 조직 또는 팀입니다. 인스턴스를 운영하면 사용자에게 Solana Mainnet에 나타나지 않는 프라이빗 대용량 전송, 네이티브 Solana TPS를 넘어서는 수수료 없는 즉각적인 처리량, 그리고 RBAC를 통한 접근 제어를 제공할 수 있습니다.
+
+<Info>
+  인스턴스를 직접 배포하는 것이 아니라 기존 Private Channels 인스턴스와 연동하는 개발자라면,
+  대신 [빠른 시작](/developers/docs/tools/private-channels/quickstart/installation)부터 확인하세요.
+</Info>
+
+## 시작하기 전에
+
+<Info>
+  이 가이드는 solana-private-channels 커밋 `c9e2240`을 기준으로 합니다. 이 커밋은
+  devnet의 `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`에 배포된 에스크로
+  프로그램의 소스입니다. 업스트림 `main`은 이미 변경되었습니다. `ESCROW_INSTANCE_ID`가
+  `COMMON_ESCROW_INSTANCE_ID`로 이름이 바뀌었고, permanent-delegate 키와 더 많은 시크릿이
+  필요하며, `allow_mint`에 인자가 추가되었고, Sparse Merkle Tree가 온체인 출금
+  비트맵으로 대체되었습니다. devnet 프로그램은 여전히 `c9e2240` 코드를 실행하므로,
+  이 가이드는 `c9e2240` 체크아웃에서 따라 하세요.
+</Info>
+
+### 사전 요구 사항
+
+Docker 이미지와 일치하도록 호스트에서 다음 버전을 고정하세요:
+
+- Docker Engine 26 이상 (macOS Apple Silicon: Settings -> Virtual Machine Options에서
+  "Docker VMM" 활성화)
+- Node.js **24** 및 pnpm **10.15.1**, 저장소의 Dockerfile과 `versions.env`가
+  사용하는 버전
+- Solana CLI **3.1.13** (Agave)
+- Rust **1.91.0**
+- Devnet용 Yellowstone gRPC 엔드포인트 (Helius, Triton, QuickNode에서 제공)
+
+네트워크 요구 사항과 기본 포트 할당은 저장소의
+[`docs/TECHNICAL_REQUIREMENTS.md`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/TECHNICAL_REQUIREMENTS.md)를 참조하세요.
+
+이 가이드가 기준으로 하는 커밋에서 저장소를 클론한 다음, 고정된 Solana 툴체인을 설치하고 SBF 캐시를 미리 준비하세요:
+
+```bash
+git clone https://github.com/solana-foundation/solana-private-channels.git
+cd solana-private-channels
+git checkout c9e2240
+make install-toolchain
+```
+
+### 서비스
+
+Private Channels 인스턴스를 운영하려면 지속적으로 다섯 가지 책임을 맡아야 하며, 각 책임은 Docker Compose 스택의 전용 컨테이너가 처리합니다:
+
+1. **Mainnet에서 입금 인덱싱** - `indexer-solana`가 Yellowstone gRPC를 통해 Solana Mainnet의
+   `Deposit` 이벤트를 감시하고, `operator-solana`가 확정된 입금을 가져와 채널 네트워크에
+   동일한 토큰 잔액을 발행합니다
+2. **채널에서 출금 인덱싱** - `indexer-private-channel`이 1초마다 채널을 폴링하여
+   `WithdrawFunds` 소각 이벤트를 찾고, 대기 중인 출금 레코드를 데이터베이스에 기록합니다
+3. **Mainnet에서 자금 해제** - `operator-private-channel`이 대기 중인 레코드를 가져와
+   해당 출금 nonce에 대한 [Sparse Merkle Tree](/developers/docs/tools/private-channels/concepts/smt) 제외 증명과 함께
+   Escrow Program의 `ReleaseFunds`를 호출합니다
+4. **Sparse Merkle Tree 교체** - 트리의 nonce 65,536개를 모두 사용하면
+   `operator-private-channel`이 `ResetSmtRoot`를 호출해 새 트리를 시작합니다. 각 nonce를
+   최대 한 번만 해제하는 온체인 증명 검사가 재전송된 출금에 대한 최후의 방어선입니다
+5. **게이트웨이 및 인증 서비스 실행** - 게이트웨이는 모든 클라이언트 트래픽을 받는 단일 공개
+   엔드포인트이며, 인증 서비스(선택 사항)는 `JWT_SECRET`이 설정되면 JWT/RBAC를 적용합니다
+
+전체 서비스 목록과 포트 할당은 [구성 레퍼런스](/developers/docs/tools/private-channels/operators/configuration)를 참조하세요.
+
+> **보안 참고:** Write-node 및 read-node 포트는 루프백
+> (`127.0.0.1`)에만 바인딩되지만, 그 외 여러 서비스(게이트웨이, 인증, 오퍼레이터
+> 메트릭, Grafana, Prometheus, cAdvisor)는 기본적으로 모든 네트워크
+> 인터페이스에 게시됩니다. 공개 배포 전에 전체 포트 표를 확인하고 이 포트들을 방화벽으로 차단하려면
+> [구성 레퍼런스](/developers/docs/tools/private-channels/operators/configuration#service-port-reference)를 참조하세요. RBAC는 게이트웨이 자체의 JSON-RPC 메서드만
+> 보호하며, 이러한 다른 서비스는 보호하지 않습니다.
+
+### 접근 제어: 오픈 vs. RBAC
+
+기본적으로 게이트웨이는 모든 연결을 허용하며 토큰이 필요하지 않습니다. JWT 기반 RBAC를 활성화하려면 `JWT_SECRET`을 설정하고 `--profile auth`로 스택을 시작하세요. `operator` 역할을 프로비저닝하고 사용자 지갑을 등록하는 방법을 포함한 전체 구성 레퍼런스는 **[인증 및 역할](/developers/docs/tools/private-channels/concepts/auth)** 을 참조하세요.
+
+인증을 활성화하는 경우, 스택을 시작하기 전에 다음 항목을 환경에 추가하세요:
+
+```bash
+JWT_SECRET=<openssl rand -hex 32>   # must match on gateway and auth service
+AUTH_PORT=8903
+```
+
+## 환경 설정
+
+`.env.devnet`은 devnet 전용 기본값이 채워진 상태로 이미 저장소에서 추적되고 있습니다.
+`.env.example`에서 다시 생성하면 해당 기본값이 덮어써지므로, 직접 편집하세요.
+
+아래 배포 단계를 진행하면서 나머지 값을 채우세요. 일부 값은 배포 도중에만 확인할 수 있습니다.
+시크릿은 gitignore 처리된 `.env` 파일에, 시크릿이 아닌 변수는 `.env.devnet`에 넣으세요.
+
+**시크릿 - 즉시 설정하세요:**
+
+```bash
+POSTGRES_PASSWORD=<openssl rand -hex 32>
+POSTGRES_REPLICATION_PASSWORD=<openssl rand -hex 32>
+GF_ADMIN_PASSWORD=<openssl rand -hex 16>
+```
+
+`make docker-devnet-up`은 두 PostgreSQL 비밀번호가 없으면 시작을 거부합니다.
+`GF_ADMIN_PASSWORD`는 검사하지 않지만 `.env.devnet`이 이를 `admin`으로 설정하므로,
+여기서 재정의하세요.
+
+**배포 중에 확보하는 변수:**
+
+```bash
+ESCROW_INSTANCE_ID=<instance address - from Step 3>
+ADMIN_PRIVATE_KEY=<operator keypair as u8 array or base58 - from Step 4>
+DEVNET_RPC_URL=https://api.devnet.solana.com
+DEVNET_YELLOWSTONE_ENDPOINT=<your Yellowstone gRPC endpoint>
+INDEXER_YELLOWSTONE_TOKEN=<your Yellowstone auth token>
+```
+
+<Warning>
+  `ADMIN_PRIVATE_KEY`는 오프체인 서비스 자체에 필요한 수수료 지불 서명자이며, 3단계의 온체인
+  인스턴스 admin과는 무관합니다. 이 가이드는 아래 4단계에서 생성한 **오퍼레이터** keypair를
+  `ADMIN_PRIVATE_KEY`에 넣고, 선택 사항인 `OPERATOR_PRIVATE_KEY`는 설정하지 않은 채로 두므로
+  오퍼레이터 서명자는 동일한 키로 대체됩니다. 3단계의 프로토콜 수준 인스턴스 admin keypair는
+  어느 변수에도 절대 넣지 마세요.
+</Warning>
+
+전체 환경 변수 레퍼런스는 **[구성](/developers/docs/tools/private-channels/operators/configuration)** 을 참조하세요.
+
+## 배포
+
+<Steps titleSize="h3">
+
+<Step title="이미지 빌드">
+
+```bash
+make docker-devnet-build
+```
+
+모든 Rust 서비스를 공유 Docker 이미지로 컴파일합니다. 첫 빌드에는 30분에서 1시간이 걸립니다.
+
+</Step>
+
+<Step title="인스턴스 관리 도구 설정">
+
+escrow 인스턴스의 생성 및 구성(`CreateInstance`, `AllowMint`, `AddOperator`)은
+저장소 루트에서 실행하는 [`scripts/devnet`](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/scripts/devnet)의 CLI 바이너리로 수행합니다.
+이 바이너리는 keypair 파일에서 서명자를 읽으므로, 먼저 해당 파일을 생성하세요:
+
+```bash
+mkdir -p keypairs
+# Escrow admin (Instance.admin): signs create_instance, allow_mint, add_operator
+solana-keygen new -o ./keypairs/escrow-admin.json -s --no-bip39-passphrase
+# User: holds the whitelisted token, signs deposit and withdraw
+solana-keygen new -o ./keypairs/user.json -s --no-bip39-passphrase
+```
+
+이 바이너리는 Codama가 생성한 escrow 및 withdraw 클라이언트에 맞춰 컴파일되며,
+해당 클라이언트는 저장소에 포함되어 있지 않습니다. 첫 `cargo run` 전에 프로그램 의존성을 설치하고
+클라이언트를 생성하세요:
+
+```bash
+make install
+make generate-clients
+```
+
+스크립트는 체크아웃한 프로그램 소스로 명령어를 구성하므로, 스크립트가 호출하는 escrow 프로그램은
+소스와 일치해야 합니다. `c9e2240`에서 이 프로그램은 devnet 배포 소스와 `declare_id!` 줄
+(`9tgHa1`로의 변경)만 다르므로, 배포된 프로그램은 이 커밋에 대해 최신 상태입니다.
+2026년 6월 23일 이후 재배포되지 않았는지 확인하려면:
+
+```bash
+solana program show 9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU --url devnet   # note "Last Deployed In Slot"
+solana block-time <LAST_DEPLOYED_SLOT> --url devnet
+```
+
+프로그램이 더 새로운 커밋에서 재배포되었거나 프로그램 소스를 변경한 경우, 스크립트와 프로그램이
+일치하지 않아 `create_instance`가 실패할 수 있습니다(예: `NotEnoughAccountKeys`).
+[devnet 빠른 시작의 0단계](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/DEVNET_QUICKSTART.md#step-0-check-the-on-chain-programs-are-current-upgrade-if-stale)에 설명된 대로 체크아웃한 소스에서 프로그램을 재배포하세요.
+
+</Step>
+
+<Step title="escrow 인스턴스 생성">
+
+escrow admin keypair에 수수료용 Devnet SOL이 있는지 확인하고(필요하면
+[Solana Faucet](https://faucet.solana.com/) 사용), `scripts/devnet`에서 CLI 스크립트를 실행하세요.
+인스턴스를 생성하고 그 주소(`escrow_instance_id`)를 출력합니다. 이 주소를
+`.env.devnet`의 `ESCROW_INSTANCE_ID`로 설정하세요.
+
+```bash
+cargo run --bin create_instance -- \
+  https://api.devnet.solana.com \
+  ./keypairs/escrow-admin.json
+```
+
+</Step>
+
+<Step title="오퍼레이터 keypair 생성">
+
+```bash
+solana-keygen new -o operator-keypair.json -s --no-bip39-passphrase
+solana-keygen pubkey operator-keypair.json
+```
+
+keypair 내용을 환경의 `ADMIN_PRIVATE_KEY`로 설정하세요. 공개 키는 환경 변수가 아니며,
+아래 "인스턴스 구성" 단계에서 오퍼레이터 pubkey로 직접 전달합니다.
+
+</Step>
+
+<Step title="환경 변수 마무리">
+
+`.env.devnet`에 `ESCROW_INSTANCE_ID`, `DEVNET_RPC_URL`,
+`DEVNET_YELLOWSTONE_ENDPOINT`, `INDEXER_YELLOWSTONE_TOKEN`을 업데이트하세요. 시크릿
+(`POSTGRES_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `GF_ADMIN_PASSWORD`,
+`ADMIN_PRIVATE_KEY`)은 gitignore 처리된 `.env` 파일에 넣으세요.
+
+RBAC를 활성화하기로 했다면
+([접근 제어: 오픈 vs. RBAC](#access-control-open-vs-rbac)), 지금 `JWT_SECRET`과 `AUTH_PORT`도
+추가하세요.
+
+</Step>
+
+<Step title="모든 서비스 시작">
+
+인증 없이:
+
+```bash
+make docker-devnet-up
+```
+
+인증 사용 시:
+
+```bash
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+```
+
+Compose는 `--env-file` 플래그가 하나라도 전달되면 `.env` 자동 로드를 비활성화하므로,
+마지막의 `--env-file .env`가 필요합니다. 이를 생략하면 위에서 `.env`에 넣은
+`POSTGRES_PASSWORD`, `ADMIN_PRIVATE_KEY`, `JWT_SECRET`이 빈 값으로 처리되어
+스택이 올바르게 시작되지 않습니다.
+
+> 인스턴스를 구성하기 전에 서비스를 먼저 시작하세요. 인덱서는 이벤트를 실시간으로
+> 스트리밍하므로, 스택을 먼저 실행해 두면 백필 없이도 `AllowMint`와 첫 입금이
+> 순서대로 인덱싱됩니다.
+
+</Step>
+
+<Step title="인스턴스 구성">
+
+스택이 실행 중인 상태에서 `scripts/devnet` cargo 바이너리를 사용해 토큰 민트를 허용 목록에
+추가하고 오퍼레이터를 등록하세요.
+
+1. **Allow Mint**: 지원하려는 토큰 민트를 허용 목록에 추가합니다(예:
+   Devnet USDC, `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`):
+
+   ```bash
+   cargo run --bin allow_mint -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <MINT_ADDRESS>
+   ```
+
+2. **Add Operator**: "오퍼레이터 keypair 생성" 단계에서 만든 오퍼레이터 공개 키를
+   등록합니다:
+
+   ```bash
+   cargo run --bin add_operator -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <OPERATOR_PUBKEY>
+   ```
+
+</Step>
+
+</Steps>
+
+<Warning>
+
+이 가이드는 Solana devnet을 대상으로 합니다. Mainnet의 경우:
+
+- 프로그램 ID는 `declare_id!()`를 통해 컴파일 시점에 포함됩니다. 저장소에서 올바른
+  Mainnet ID를 사용하고 있는지 확인하세요
+- Yellowstone gRPC 엔드포인트는 Mainnet 요금제가 필요하며, devnet 엔드포인트는
+  Mainnet 이벤트를 스트리밍하지 않습니다
+- 오퍼레이터 지갑은 모든 `ReleaseFunds` 호출의 SOL 수수료를 지불하므로, 예상 출금량에 맞춰
+  SOL 잔액을 산정하세요
+- 공개 배포 전에 모든 기본 자격 증명(Grafana, PostgreSQL)을 변경하세요
+
+</Warning>
+
+## 운영
+
+### 인스턴스 관리
+
+escrow admin keypair는 설정 이후 인스턴스를 관리합니다. `c9e2240`의 `scripts/devnet`에는
+위의 설정 명령과 테스트용 `deposit`, `withdraw` 명령만 있습니다. 민트 차단, 오퍼레이터 해제,
+admin 역할 이전에는 CLI 스크립트가 없으므로, 생성된
+[escrow 프로그램 클라이언트](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/private-channel-escrow-program/clients)로
+[BlockMint](/developers/docs/tools/private-channels/instructions/block-mint),
+[RemoveOperator](/developers/docs/tools/private-channels/instructions/remove-operator),
+[SetNewAdmin](/developers/docs/tools/private-channels/instructions/set-new-admin)
+명령어를 전송하세요.
+`BlockMint`는 해당 민트의 `AllowedMint` 계정을 닫습니다. 그 민트의 새 입금은
+실패하며, 같은 계정을 읽는 `ReleaseFunds`도 실패합니다. 해당 민트에 대해 `allow_mint`를
+다시 실행하기 전까지는 그 민트의 출금을 정산할 수 없습니다.
+
+### 유용한 명령어
+
+```bash
+# View logs (all services)
+make docker-devnet-logs
+
+# View logs (specific service)
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana
+
+# Stop services
+make docker-devnet-down
+
+# Stop and wipe all state (volumes)
+make docker-devnet-clean
+```
+
+### 모니터링
+
+스택에는 지표 및 컨테이너 모니터링을 위한 Prometheus, Grafana, cAdvisor가 포함되어 있습니다.
+Grafana는 포트 `37429`에서 모든 네트워크 인터페이스에 게시됩니다.
+
+<Warning>
+  `.env.devnet`은 Grafana admin 비밀번호(`GF_ADMIN_PASSWORD`)를 `admin`으로
+  설정합니다. 스택을 시작하기 전에 `.env`에서 재정의하고, localhost 밖의 네트워크에서는
+  포트 37429를 방화벽으로 차단하세요.
+</Warning>
+
+## 문제 해결
+
+### 입금 후 채널 잔액이 업데이트되지 않음
+
+1. Mainnet 익스플로러에서 Mainnet 입금 트랜잭션이 반영되었는지 확인하세요
+2. `indexer-solana`가 실행 중인지 확인하세요:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana`
+3. `operator-solana`가 실행 중인지 확인하세요:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-solana`
+4. Yellowstone gRPC 엔드포인트에 접근할 수 있고 토큰이 유효한지 확인하세요
+   (`DEVNET_YELLOWSTONE_ENDPOINT`, `INDEXER_YELLOWSTONE_TOKEN`)
+5. 인덱서가 반영 전에 파이널리티 안전 지연을 적용하므로, 온체인 확정 후 최대 30초까지
+   기다려 주세요
+
+### 출금이 Mainnet에 정산되지 않음
+
+1. `indexer-private-channel`이 실행 중인지 확인하세요:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-private-channel`
+2. `operator-private-channel`이 실행 중인지 확인하세요:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-private-channel`
+3. `ADMIN_PRIVATE_KEY`의 오퍼레이터 keypair가 온체인에서 `AddOperator`로 등록된 키와
+   일치하는지 확인하세요
+4. `operator-private-channel`이 시작 시 종료되고 로그에 `SMT root mismatch`가 있다면,
+   데이터베이스에서 재구성한 SMT 루트가 온체인 `withdrawal_transactions_root`와
+   일치하지 않는 것입니다. 재시작하기 전에 저장소의
+   [출금 파이프라인 중단 런북](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/runbooks/withdrawal_pipeline_halt_runbook.md)을
+   따르세요
+
+### JWT 인증 실패 (모든 요청에서 401)
+
+1. `JWT_SECRET`이 게이트웨이와 인증 서비스 컨테이너 모두에서 동일한지 확인하세요
+2. 스택이 `--profile auth`로 시작되었는지 확인하세요
+3. 토큰은 24시간 후 만료됩니다. 다시 인증하여 새 토큰을 받으세요
+
+### 첫 빌드가 너무 오래 걸림
+
+정상입니다. 첫 `make docker-devnet-build`는 모든 Rust 서비스를 컴파일하며 일반적인 하드웨어에서
+30~60분이 걸릴 수 있습니다. 이후 빌드는 Docker 레이어 캐시를 사용하므로 훨씬 빠릅니다.
+
+## 다음 단계
+
+<Columns cols={2}>
+  <Card
+    title="빠른 시작"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    배포를 테스트하세요: devnet에서 입금, 전송, 출금을 해 보세요.
+  </Card>
+  <Card
+    title="구성"
+    href="/developers/docs/tools/private-channels/operators/configuration"
+  >
+    모든 서비스의 전체 환경 변수 레퍼런스입니다.
+  </Card>
+  <Card
+    title="인증 및 역할"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    JWT 인증을 구성하고 오퍼레이터 역할 사용자를 프로비저닝하세요.
+  </Card>
+  <Card
+    title="명령어"
+    href="/developers/docs/tools/private-channels/instructions/create-instance"
+  >
+    모든 온체인 명령어의 전체 레퍼런스입니다.
+  </Card>
+</Columns>

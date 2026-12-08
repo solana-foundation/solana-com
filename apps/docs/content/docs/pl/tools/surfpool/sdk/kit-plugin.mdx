@@ -1,0 +1,388 @@
+---
+title: Plugin Kit
+description:
+  Uruchom wbudowany Surfnet za klientem Solana Kit. Jeden plugin zapewnia wstępnie zasilone konto płatnika, pełny stos RPC i typowane cheatcodes.
+---
+
+`@solana/surfpool/kit` uruchamia Surfnet — lokalną sieć zgodną z Solana —
+wewnątrz procesu testowego i zwraca klienta
+[Solana Kit](https://www.solanakit.com/) już do niego podłączonego. Jedno
+wywołanie `.use(surfpool())` zastępuje plugin RPC, po który zwykle sięgasz
+(`solanaLocalRpc()`, `litesvm()`), i dodaje wstępnie zasilone konto płatnika oraz
+cheatcodes Surfpool:
+
+```ts
+import { createClient } from "@solana/kit";
+import { surfpool } from "@solana/surfpool/kit";
+
+const client = await createClient().use(surfpool());
+
+const slot = await client.rpc.getSlot().send();
+await client.cheatcodes.timeTravel({ absoluteSlot: 1_000_000n }).send();
+```
+
+Bez wybierania portu, bez generowania i zasilania konta płatnika oraz bez osobnego procesu `surfpool start`,
+którym trzeba zarządzać. Jesteś nowy w SDK? Zacznij od
+[przeglądu](/developers/docs/tools/surfpool/sdk/overview).
+
+## Którego punktu wejścia potrzebujesz
+
+| Punkt wejścia                       | Użyj go, gdy                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `surfpool()`                      | **Domyślny wybór dla testów.** Izolowany Surfnet dla każdego pliku testowego, z już skonfigurowanym klientem Kit.             |
+| `surfpool({ rpcUrl })`            | Długo działająca instancja `surfpool start` jest współdzielona między procesami albo Twoja platforma nie ma natywnego pliku binarnego. |
+| `surfnetCheatcodes()`             | Masz już klienta i chcesz dodać do niego tylko cheatcodes.                                                 |
+| `Surfnet` z `@solana/surfpool` | Nie używasz Kit — zobacz [dokumentację JS](/developers/docs/tools/surfpool/sdk/js-reference).                    |
+
+## Wymagania wstępne
+
+- **Node.js 20.18+** — minimalna wersja, którą deklaruje `@solana/kit` 8. Sam `@solana/surfpool`
+  działa na wersji 18+, ale pakiety Kit już nie. `@solana/surfpool` 1.7.0
+  deklaruje zależność peer `@solana/kit` w wersji `^8`.
+- **[Obsługiwana platforma](/developers/docs/tools/surfpool/sdk/installation)** (macOS,
+  Linux x86-64) dla trybu wbudowanego, który ładuje natywny plik binarny. W innych przypadkach użyj
+  trybu dołączania.
+- **Znajomość kompozycji pluginów w Kit** — klientów buduje się przez łączenie
+  wywołań `.use()`, a każdy plugin dodaje do klienta właściwości.
+
+## Instalacja
+
+```bash
+npm install --save-dev @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana/surfpool @solana-program/system @solana-program/token
+```
+
+Pakiety Kit są zadeklarowane jako opcjonalne zależności peer pakietu
+`@solana/surfpool`: pomiń je, jeśli używasz bezpośrednio tylko klasy `Surfnet`, ale
+importowanie `@solana/surfpool/kit` wymaga `@solana/kit` oraz
+`@solana/kit-plugin-rpc`. `@solana-program/system` i `@solana-program/token`
+to klienty programów używane w poniższych przykładach. Zobacz
+[Instalacja](/developers/docs/tools/surfpool/sdk/installation), aby poznać macierz obsługiwanych platform
+oraz wskazówki dotyczące rozwiązywania problemów.
+
+## Tryb wbudowany
+
+Wywołanie `surfpool()` bez `rpcUrl` uruchamia Surfnet w tym samym procesie na dynamicznych
+portach i kieruje do niego całego klienta Kit. Plugin jest asynchroniczny, więc użyj `await` dla
+łańcucha `.use()`:
+
+```ts
+import { createClient } from "@solana/kit";
+import { surfpool } from "@solana/surfpool/kit";
+
+const client = await createClient().use(surfpool());
+```
+
+<Info>
+  **Równoległe pliki testowe**
+
+  Każde wywołanie `surfpool()` zajmuje własne dynamiczne porty, więc każdy plik testowy może
+  uruchomić własny, izolowany Surfnet, a cały zestaw testów nadal działa równolegle.
+</Info>
+
+### Kompletny test
+
+Uruchom Surfnet, wyślij transfer opłacony przez wstępnie zasilone konto płatnika i sprawdź
+wynik. Przykłady tutaj używają `node:test`; Vitest i Jest działają tak samo,
+korzystając z własnych hooków `after` / `afterAll`.
+
+```ts transfer.test.ts
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { surfpool } from "@solana/surfpool/kit";
+
+const client = await createClient().use(surfpool());
+
+after(() => {
+  client.surfnet.stop();
+});
+
+test("transfers SOL on an embedded Surfnet", async () => {
+  const recipient = await generateKeyPairSigner();
+  const amount = lamports(5_000_000n);
+
+  await client.sendTransaction(
+    getTransferSolInstruction({
+      amount,
+      destination: recipient.address,
+      source: client.payer
+    })
+  );
+
+  const { value: balance } = await client.rpc
+    .getBalance(recipient.address)
+    .send();
+  assert.equal(balance, amount);
+});
+```
+
+### Cykl życia
+
+Wywołaj `client.surfnet.stop()` podczas czyszczenia po testach, jak powyżej, aby zwolnić porty i
+serwery Surfnetu. `stop()` jest idempotentne i synchroniczne — kończy się dopiero wtedy,
+gdy środowisko uruchomieniowe faktycznie się zamknie. Zatrzymanie jest ostateczne; utworzenie kolejnego klienta
+uruchamia nową instancję.
+
+<Warning>
+  **Czyszczenie nie jest automatyczne**
+
+  Klient przechowywany w zakresie modułu — typowy wzorzec dla pliku testowego — nigdy nie jest
+  zwalniany, więc nic nie zatrzyma Surfnetu za Ciebie. Bez hooka czyszczącego
+  proces może się zawiesić lub zapisać ostrzeżenia `connection reset`, gdy system operacyjny zamyka
+  gniazda przy wyjściu.
+</Warning>
+
+### Co instaluje plugin
+
+| W kliencie                                        | Pochodzi z                                                   | Co to jest                                                                |
+| ---------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| `client.payer`                                       | `@solana/kit-plugin-signer`                                  | `KeyPairSigner` dla wstępnie zasilonego konta płatnika Surfnetu                  |
+| `client.rpc` / `client.rpcSubscriptions`             | `@solana/kit-plugin-rpc`                                     | Standardowi klienci RPC i subskrypcji Solana, skierowani na Surfnet |
+| `client.airdrop`                                     | `@solana/kit-plugin-rpc`                                     | `requestAirdrop` wywoływane na Surfnecie                                      |
+| `client.getMinimumBalance`                           | `@solana/kit-plugin-rpc`                                     | Sprawdzanie kwot zwolnienia z opłaty rent                                                    |
+| `client.transactionPlanner` / `...PlanExecutor`      | `@solana/kit-plugin-rpc`                                     | Planowanie i wykonywanie transakcji                                        |
+| `client.sendTransaction` / `client.sendTransactions` | `@solana/kit-plugin-rpc` (przez `kit-plugin-instruction-plan`) | Planowanie i wysyłanie instrukcji w jednym wywołaniu                                    |
+| `client.rpcUrl` / `client.wsUrl`                     | `@solana/surfpool/kit`                                       | Adresy URL HTTP i WebSocket Surfnetu                                     |
+| `client.surfnet`                                     | `@solana/surfpool/kit`                                       | Natywny uchwyt `Surfnet` (`fundSol`, `deploy`, `drainEvents`, …)       |
+| `client.cheatcodes`                                  | `@solana/surfpool/kit`                                       | Typowane RPC obejmujące każdy cheatcode `surfnet_*`                          |
+
+Plugin nie instaluje `identity`. Dodaj je przez `.use(identity(...))`, jeśli
+Twój test potrzebuje autorytetu oddzielnego od `client.payer`.
+
+## Cheatcodes
+
+Cheatcodes to mutacje stanu, które omijają normalny przebieg transakcji — wykonują się
+natychmiast, bez zużywania blockhasha i bez opłat, co jest dokładnie tym,
+czego potrzeba przy przygotowywaniu testów. `client.cheatcodes` udostępnia wszystkie z nich jako typowane RPC.
+
+Nazwy metod pomijają prefiks `surfnet_`, więc `surfnet_pauseClock` to
+`client.cheatcodes.pauseClock()`, a odpowiedzi przychodzą już wypakowane z
+obwiedni `{ context, value }`.
+
+```ts
+import { address, generateKeyPairSigner } from "@solana/kit";
+
+// Deterministic clock.
+const paused = await client.cheatcodes.pauseClock().send();
+await client.cheatcodes
+  .timeTravel({ absoluteSlot: paused.absoluteSlot + 1_000n })
+  .send();
+await client.cheatcodes.resumeClock().send();
+
+// Arbitrary account state. `data` is hex-encoded.
+const account = (await generateKeyPairSigner()).address;
+const owner = (await generateKeyPairSigner()).address;
+await client.cheatcodes
+  .setAccount(account, { data: "aabbcc", lamports: 777_777, owner })
+  .send();
+
+// Token balances, without minting through the token program. The mint must
+// already exist — create it, or clone it from mainnet with cloneProgramAccount.
+const mint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+await client.cheatcodes
+  .setTokenAccount(owner, mint, { amount: 1_000_000n })
+  .send();
+```
+
+Pełna lista metod — w tym `streamAccount`, `cloneProgramAccount`,
+`profileTransaction`, `registerIdl` i `resetNetwork` — jest opisana w sekcji
+[Cheatcodes](/developers/docs/tools/surfpool/sdk/cheatcodes) oraz w
+[dokumentacji RPC](/developers/docs/tools/surfpool/rpc/cheatcodes).
+
+### Zapisywanie strukturalnych kont za pomocą kodeka
+
+`setAccount` przyjmuje surowe bajty w formacie hex, co dobrze współgra z koderami kont
+dostarczanymi z klientami programów Kit. Zamiast wysyłać transakcje, aby zbudować stan,
+zakoduj żądane konto i zapisz je bezpośrednio — tutaj w pełni
+zainicjowany mint SPL z już ustawioną podażą:
+
+```ts
+import {
+  fetchMint,
+  getMintEncoder,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+import {
+  generateKeyPairSigner,
+  getBase16Decoder,
+  none,
+  some
+} from "@solana/kit";
+
+const mint = (await generateKeyPairSigner()).address;
+
+const data = getMintEncoder().encode({
+  decimals: 6,
+  freezeAuthority: none(),
+  isInitialized: true,
+  mintAuthority: some(client.payer.address),
+  supply: 1_000_000_000n
+});
+
+// Rent-exempt minimum for an 82-byte mint on this Surfnet.
+const rent = await client.rpc
+  .getMinimumBalanceForRentExemption(BigInt(data.length))
+  .send();
+
+await client.cheatcodes
+  .setAccount(mint, {
+    // getBase16Decoder() turns the encoded bytes into the hex `data` expects.
+    data: getBase16Decoder().decode(data),
+    lamports: rent,
+    owner: TOKEN_PROGRAM_ADDRESS
+  })
+  .send();
+
+// Reads back as a normal mint through the program client.
+const account = await fetchMint(client.rpc, mint);
+account.data.decimals; // 6
+account.data.supply; // 1_000_000_000n
+```
+
+Ten sam wzorzec działa dla każdego klienta wygenerowanego przez Codama: zakoduj za pomocą
+kodera konta, zamień na hex i przekaż do `setAccount`. Połącz to z
+`setTokenAccount` powyżej, aby utworzyć mint i zasilone konta posiadaczy bez ani jednej
+transakcji.
+
+<Info>
+  **Odpowiedzi cheatcodes używają bigint**
+
+  Transport cheatcodes parsuje każdą liczbę całkowitą JSON jako `bigint`, dzięki czemu wartości `u64`,
+  takie jak `rentEpoch`, zachowują dokładność powyżej 2^53. Dane żądań akceptują `number
+  | bigint`.
+</Info>
+
+### Cheatcodes bez pluginu
+
+Dwa mniejsze punkty wejścia obsługują przypadki, w których nie potrzebujesz pełnego pluginu. Oba
+są synchroniczne — jedynie podłączają transport, więc żaden nie wymaga `await`.
+
+```ts
+import { createClient } from "@solana/kit";
+import {
+  createSurfnetCheatcodesRpc,
+  surfnetCheatcodes
+} from "@solana/surfpool/kit";
+
+// Standalone RPC, no Kit client involved.
+const cheatcodes = createSurfnetCheatcodesRpc("http://127.0.0.1:8899");
+await cheatcodes.pauseClock().send();
+
+// Add `client.cheatcodes` to a client you already composed.
+const client = createClient().use(surfnetCheatcodes());
+```
+
+`surfnetCheatcodes()` ustala swój endpoint na podstawie `url`, jeśli został podany, następnie na podstawie
+istniejącego `client.rpcUrl` (więc współpracuje z dowolnym klientem, który go zawiera), a
+na końcu na podstawie `DEFAULT_SURFNET_ENDPOINT` (`http://127.0.0.1:8899`). Oba przyjmują opcję
+`headers` do uwierzytelniania na zdalnym Surfpool.
+
+## Konfiguracja
+
+Opcje uruchamiania Surfnetu umieszcza się pod kluczem `surfnet`; są one przekazywane do
+`Surfnet.startWithConfig()`. Wszystko inne trafia do lokalnego pluginu Solana
+RPC:
+
+```ts
+const client = await createClient().use(
+  surfpool({
+    surfnet: { offline: true }, // Surfnet startup config
+    skipPreflight: true // forwarded to solanaLocalRpc()
+  })
+);
+```
+
+Pomiń `surfnet` całkowicie, a plugin wywoła `Surfnet.start()` z
+ustawieniami domyślnymi. Zobacz [Konfiguracja](/developers/docs/tools/surfpool/sdk/configuration), aby poznać
+pełny zestaw opcji uruchamiania — zapasowe zdalne RPC, tryb produkcji bloków, parametry czasowe
+(slot timing), bramki funkcji i niestandardowe konta płatników.
+
+## Łączenie z pluginami programów
+
+Ponieważ `surfpool()` spełnia te same kontrakty co `solanaLocalRpc()`, pluginy programów
+Kit nakładają się na niego, a ich instrukcje wykonują się na wbudowanym
+Surfnecie. Oczekiwać trzeba tylko końcowego wyniku — `use()` na asynchronicznym
+kliencie zwraca kolejnego klienta asynchronicznego, więc pluginy synchroniczne i asynchroniczne można dowolnie łączyć.
+
+```ts
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { tokenProgram } from "@solana-program/token";
+import { surfpool } from "@solana/surfpool/kit";
+
+const client = await createClient().use(surfpool()).use(tokenProgram());
+
+const newMint = await generateKeyPairSigner();
+await client.token.instructions
+  .createMint({ decimals: 6, mintAuthority: client.payer.address, newMint })
+  .sendTransaction();
+
+await client.token.instructions
+  .mintToATA({
+    amount: 1_000_000n,
+    decimals: 6,
+    mint: newMint.address,
+    mintAuthority: client.payer,
+    owner: client.payer.address
+  })
+  .sendTransaction();
+```
+
+## Tryb dołączania
+
+Przekazanie `rpcUrl` przełącza plugin w tryb dołączania: łączy się on z
+już działającym Surfpool — uruchomionym za pomocą
+[`surfpool start`](/developers/docs/tools/surfpool/toolchain/cli) — zamiast uruchamiać własny.
+Żaden moduł natywny nie jest ładowany, więc ten tryb działa na platformach bez gotowego
+pliku binarnego. Jest też synchroniczny, więc nic nie wymaga `await`:
+
+```ts
+import { createKeyPairSignerFromBytes, createClient } from "@solana/kit";
+import { payer } from "@solana/kit-plugin-signer";
+import { surfpool } from "@solana/surfpool/kit";
+import { readFile } from "node:fs/promises";
+
+// Any funded signer works; this loads the local CLI keypair.
+const keypairPath = `${process.env.HOME}/.config/solana/id.json`;
+const myPayer = await createKeyPairSignerFromBytes(
+  new Uint8Array(JSON.parse(await readFile(keypairPath, "utf8")))
+);
+
+const client = createClient()
+  .use(payer(myPayer))
+  .use(surfpool({ rpcUrl: "http://127.0.0.1:8899" }));
+```
+
+Trzy różnice względem trybu wbudowanego:
+
+- **Klient musi już mieć `payer`.** Tryb dołączania nie ma dostępu do klucza tajnego
+  płatnika działającej instancji, więc go nie instaluje. Zasil dowolnego
+  podpisującego, którego przekażesz, za pomocą `client.cheatcodes.setAccount(...)` lub własnego
+  faucetu działającej instancji.
+- **Nie ma uchwytu `client.surfnet`.** Pomocniki działające w procesie są niedostępne;
+  do manipulowania stanem użyj zamiast tego `client.cheatcodes`.
+- **Konfiguracja uruchamiania `surfnet` jest odrzucana.** Instancja już działa, więc
+  `rpcUrl` i `surfnet` wzajemnie się wykluczają w typach.
+
+<Warning>
+  **Port WebSocket**
+
+  Surfpool obsługuje subskrypcje na własnym porcie (domyślnie `8900`, `--ws-port`),
+  niezależnym od portu HTTP. Gdy `rpcUrl` zawiera jawny port, plugin
+  wyprowadza adres URL subskrypcji jako port `8900` na tym samym hoście. Gdy portu nie ma
+  — na przykład za proxy — zmieniany jest tylko protokół na `ws`/`wss`. Ustaw
+  `rpcSubscriptionsUrl` samodzielnie, gdy żadna z tych reguł nie pasuje.
+</Warning>
+
+## Następne kroki
+
+- [Programy](/developers/docs/tools/surfpool/sdk/programs) — wdróż swój program na
+  Surfnecie przed testem
+- [Cheatcodes](/developers/docs/tools/surfpool/sdk/cheatcodes) — pełny zakres
+  mutacji stanu
+- [Konfiguracja](/developers/docs/tools/surfpool/sdk/configuration) — forkowanie mainnetu,
+  produkcja bloków, bramki funkcji
+- [Instalacja](/developers/docs/tools/surfpool/sdk/installation) — obsługiwane platformy i
+  rozwiązywanie problemów
+- [Dokumentacja JS](/developers/docs/tools/surfpool/sdk/js-reference) — klasa `Surfnet`
+  stojąca za `client.surfnet`

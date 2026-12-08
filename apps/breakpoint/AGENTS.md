@@ -121,6 +121,9 @@ authority for every visual update.
 Before adding a new component, check whether one of these can be reused or
 narrowly extended.
 
+`@boxicons/react` icons default to the `basic` outline pack. Prefer the filled
+style: pass `pack="filled"`, as in `<Robot pack="filled" aria-hidden />`.
+
 ## Live Event State
 
 The home page has three editions, chosen by `CONFERENCE_STATE` in

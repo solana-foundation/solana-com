@@ -1,0 +1,234 @@
+---
+title: "ERC3643 su Solana: token con permessi"
+sidebarTitle: "ERC3643: token con permessi"
+description: "Associa i controlli di identità, i blocchi e i trasferimenti forzati di ERC3643 alle Token Extensions di Solana: transfer hook, default account state e permanent delegate."
+type: guide
+---
+
+ERC3643 definisce i token regolamentati: solo i titolari verificati possono riceverli e
+l'emittente può congelare o recuperare i saldi. Su Solana, il Token Extensions
+Program offre questi controlli come opzioni su un mint. Questa guida associa ogni
+funzionalità di ERC3643 a un'estensione.
+
+## Cosa definisce ERC3643 [#what-erc3643-defines]
+
+ERC3643, noto anche come T-REX, estende ERC20 con la conformità onchain. Il contratto
+del token consulta un registro delle identità e un insieme di regole di conformità prima di
+ogni trasferimento. Si basa su tre capacità:
+
+<Columns cols={3}>
+<Card title="Verifiche di idoneità">
+
+Un trasferimento va a buon fine solo se il destinatario è verificato nel registro delle identità,
+nessuna delle parti è congelata e le regole di conformità lo consentono.
+
+</Card>
+<Card title="Regole di conformità">
+
+Il contratto applica allowlist, limiti ai titolari e regole di giurisdizione.
+
+</Card>
+<Card title="Controllo dell'emittente">
+
+Gli agenti possono congelare indirizzi, forzare trasferimenti e recuperare token.
+
+</Card>
+</Columns>
+
+## Le funzionalità di ERC3643 su Solana [#feature-map]
+
+Un token ERC3643 è un contratto personalizzato. Un token con permessi su Solana è un mint
+sotto il [Token Extensions Program](/developers/docs/tokens/extensions) con
+le giuste estensioni abilitate, più un piccolo programma dove servono regole personalizzate.
+
+| ERC3643 | Solana | Come si associano |
+| --- | --- | --- |
+| Registro delle identità | Transfer hook o Token ACL | Un programma hook verifica una allowlist a ogni trasferimento. Token ACL gestisce per te le liste di autorizzazione e di blocco. |
+| Moduli di conformità | Programma transfer hook | Scrivi limiti, tetti ai titolari e regole di giurisdizione nel programma che l'hook richiama. |
+| Nuovi titolari bloccati per impostazione predefinita | Default account state | Crea ogni nuovo token account congelato e scongelalo dopo la verifica. |
+| `setAddressFrozen` | Freeze authority | La freeze authority del mint congela e scongela i singoli token account. Il congelamento parziale di un saldo non ha un equivalente diretto. |
+| `forcedTransfer`, recupero | Permanent delegate | Un'unica authority può trasferire o bruciare token da qualsiasi account del mint. Un account congelato deve essere prima scongelato e il transfer hook viene comunque eseguito. |
+| `pause` | Estensione Pausable | Un'authority mette in pausa tutti i trasferimenti, i mint e i burn del mint. |
+| Ruoli degli agenti | Mint authority | Assegna le authority di mint, freeze e delegate a un multisig o a un PDA del tuo programma. |
+| Audit del codice del token | Audit del programma hook | La logica del token è il programma condiviso e sottoposto ad audit. Solo il tuo programma hook è personalizzato. |
+
+## Come viene eseguito un trasferimento con restrizioni [#transfer-flow]
+
+Il mittente invia una normale istruzione `TransferChecked`. Il Token Extensions
+Program esegue i controlli integrati e poi richiama il tuo hook. Se l'hook restituisce
+un errore, l'intera transazione fallisce, come un trasferimento ERC3643 non conforme
+viene annullato.
+
+<Steps>
+<Step title="Il mittente trasferisce">
+
+La transazione include gli account aggiuntivi di cui l'hook ha bisogno.
+
+</Step>
+<Step title="Controlli integrati">
+
+Il token program rifiuta gli account congelati e i mint in pausa.
+
+</Step>
+<Step title="L'hook viene eseguito">
+
+Il programma richiama il tuo hook, che verifica il mittente e il destinatario.
+
+</Step>
+<Step title="I saldi vengono aggiornati">
+
+Il trasferimento si completa solo se tutti i controlli vengono superati.
+
+</Step>
+</Steps>
+
+## Scegliere un approccio [#choose-an-approach]
+
+Puoi combinarli. La combinazione giusta dipende da quanta logica personalizzata ti serve
+e dall'esperienza wallet che vuoi offrire.
+
+<Columns cols={2}>
+<Card title="Default account state" href="/developers/docs/tokens/extensions/default-state" arrow>
+
+Il filtro più semplice. I nuovi token account nascono congelati e l'emittente scongela ogni
+titolare verificato.
+
+</Card>
+<Card title="Transfer hook" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+L'opzione più flessibile. Il tuo programma viene eseguito a ogni trasferimento e può verificare qualsiasi
+stato onchain.
+
+</Card>
+<Card title="Token ACL" href="/developers/docs/tokenization/token-acl" arrow>
+
+Liste di autorizzazione e di blocco con scongelamento permissionless, così i titolari idonei non devono attendere
+l'emittente.
+
+</Card>
+<Card title="Conformità basata su attestazioni" href="/developers/docs/tokenization/compliance/attestation-based-compliance" arrow>
+
+Verifica le credenziali rilasciate da un verificatore invece di mantenere una tua lista.
+
+</Card>
+</Columns>
+
+## Creare un token con verifica KYC [#build-it]
+
+Questa traccia usa un transfer hook con una allowlist. Consulta il [tutorial sul transfer
+hook](/developers/docs/tokens/extensions/transfer-hook) per il codice completo
+del programma e del client.
+
+<Steps>
+<Step title="Scrivi e distribuisci il programma hook">
+
+Il programma implementa l'interfaccia transfer hook. Il token program richiama la sua
+istruzione transfer hook con l'account di origine, il mint, l'account
+di destinazione, l'authority del trasferimento, l'elenco dei meta degli account aggiuntivi e gli account
+aggiuntivi che hai registrato. Arrivano tutti in sola lettura, senza il privilegio di
+signer del mittente. L'istruzione restituisce un errore per bloccare il trasferimento. Chiunque può
+inoltre richiamare l'istruzione direttamente, quindi l'esempio verifica prima il flag `transferring`
+dell'account di origine con l'helper `assert_is_transferring` del
+tutorial.
+
+```rust
+// The token program calls this instruction on every transfer of the mint.
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    // Reject direct calls: the flag is set only while a transfer is running.
+    assert_is_transferring(&ctx)?;
+
+    let allowlist = &ctx.accounts.allowlist;
+    let sender = ctx.accounts.source_token.owner;
+    let recipient = ctx.accounts.destination_token.owner;
+
+    require!(allowlist.allowed.contains(&sender), HookError::SenderNotAllowed);
+    require!(allowlist.allowed.contains(&recipient), HookError::RecipientNotAllowed);
+    Ok(())
+}
+```
+
+</Step>
+<Step title="Crea il mint con le estensioni">
+
+Collega il mint al programma hook e abilita la freeze authority e il
+permanent delegate. La maggior parte delle estensioni non può essere aggiunta dopo la creazione del mint, quindi
+abilitale ora. Potrai comunque modificare in seguito le loro authority e l'ID
+del programma hook.
+
+```bash Terminal
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-hook <HOOK_PROGRAM_ID> \
+  --enable-permanent-delegate \
+  --enable-freeze
+```
+
+</Step>
+<Step title="Registra gli account aggiuntivi dell'hook">
+
+Inizializza una sola volta l'elenco dei meta degli account aggiuntivi per il mint. Indica al token
+program quali account, come la allowlist, passare all'hook.
+
+</Step>
+<Step title="Registra i titolari">
+
+Dopo che un titolare ha superato la verifica, aggiungilo alla allowlist. L'hook viene eseguito
+solo sui trasferimenti, non su mint o burn. L'emittente può coniare l'offerta iniziale
+e deve verificare da sé l'idoneità prima del mint. Usa il default account state se
+i conti non verificati non devono ricevere token coniati.
+
+</Step>
+<Step title="Trasferisci">
+
+I titolari usano wallet standard e l'istruzione di trasferimento standard. Un trasferimento
+verso o da un indirizzo che non è nella allowlist fallisce.
+
+</Step>
+</Steps>
+
+<Warning>
+
+**Non conservare la allowlist in un unico account**
+
+L'esempio memorizza gli indirizzi in un'unica lista per restare breve. In produzione,
+deriva un PDA per ogni titolare approvato e fai verificare all'hook che l'account
+esista. Le ricerche restano economiche anche al crescere del numero di titolari.
+
+</Warning>
+
+## Prima del lancio [#checklist]
+
+Rivedi questi punti con i tuoi team di conformità e sicurezza.
+
+- Scegli tutte le estensioni prima di creare il mint. La maggior parte non può essere aggiunta in seguito.
+- Custodisci le authority di mint, freeze e permanent delegate in un multisig o in un
+  PDA controllato da un programma, mai in una singola hot key.
+- Verifica che l'hook rifiuti un mittente non verificato, un destinatario non verificato e
+  un account allowlist sostituito.
+- Decidi come i trasferimenti forzati superano l'hook. L'hook viene eseguito anche sui trasferimenti firmati
+  dal permanent delegate, quindi lascialo passare quando l'authority è il permanent
+  delegate, oppure recupera i token bruciandoli e coniandoli di nuovo.
+- Verifica che i wallet, gli exchange e i programmi DeFi da cui dipendi supportino
+  i mint Token Extensions con le tue estensioni.
+- Documenta chi può congelare, forzare un trasferimento o bruciare. Alcuni wallet ed explorer
+  segnalano un permanent delegate, quindi informa tu stesso i titolari.
+
+## Prossimi passi [#next-steps]
+
+<Columns cols={3}>
+<Card title="Token Extensions nella guida ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#token-extensions">
+
+Scopri le altre funzionalità che puoi abilitare su un mint.
+
+</Card>
+<Card title="Tutorial sul transfer hook" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+Crea e testa un programma hook completo.
+
+</Card>
+<Card title="Token ACL" href="/developers/docs/tokenization/token-acl" arrow>
+
+Emetti un token con permessi e liste gestite.
+
+</Card>
+</Columns>

@@ -7,12 +7,17 @@ import type { SupportedClient } from "@/lib/upgrades/group-by-release";
  * Lists the client releases that support a protocol version. Clients are
  * free-form content entries, so a new validator client shows up here as soon
  * as an editor adds it to the protocol version record.
+ *
+ * `compact` renders the list inline with a small label, for the version header
+ * row on the upgrades listing.
  */
 export function SupportedClients({
   clients,
+  compact = false,
   className,
 }: {
   clients: SupportedClient[];
+  compact?: boolean;
   className?: string;
 }) {
   const t = useTranslations("upgrades.clients");
@@ -21,12 +26,26 @@ export function SupportedClients({
     return null;
   }
 
+  const Label = compact ? "span" : "h3";
+
   return (
-    <div className={className}>
-      <div className="mb-2.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50">
+    <div
+      className={cn(compact && "flex flex-wrap items-center gap-2", className)}
+    >
+      <Label
+        className={cn(
+          "m-0 font-semibold uppercase tracking-[0.08em] text-white/50",
+          compact ? "text-[10.5px]" : "mb-2.5 text-[11px]",
+        )}
+      >
         {t("title")}
-      </div>
-      <ul className="m-0 flex list-none flex-wrap gap-2 p-0">
+      </Label>
+      <ul
+        className={cn(
+          "m-0 flex list-none flex-wrap p-0",
+          compact ? "gap-1.5" : "gap-2",
+        )}
+      >
         {clients.map((client) => {
           const content = (
             <>
@@ -42,16 +61,26 @@ export function SupportedClients({
               {client.url && (
                 <ArrowUpRight
                   aria-hidden="true"
-                  className="size-3.5 text-white/50 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#14F195]"
+                  className={cn(
+                    "text-white/50 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#14F195]",
+                    compact ? "size-3" : "size-3.5",
+                  )}
                 />
               )}
             </>
           );
-          const itemClassName =
-            "group inline-flex items-center gap-2 rounded-lg border border-white/10 bg-black/30 px-3 py-1.5 text-[13.5px]";
+          const itemClassName = cn(
+            "group inline-flex max-w-full flex-wrap items-center border border-white/10 bg-black/30 transition-colors",
+            compact
+              ? "gap-1.5 rounded-md px-2 py-0.5 text-xs"
+              : "gap-2 rounded-lg px-3 py-1.5 text-[13.5px]",
+          );
 
           return (
-            <li key={`${client.name}-${client.version}`}>
+            <li
+              className="min-w-0 max-w-full break-words"
+              key={`${client.name}-${client.version}`}
+            >
               {client.url ? (
                 <a
                   href={client.url}
@@ -67,7 +96,7 @@ export function SupportedClients({
                   })}
                   className={cn(
                     itemClassName,
-                    "transition-colors hover:border-white/25 hover:bg-white/[0.06]",
+                    "hover:border-white/25 hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#14F195]",
                   )}
                 >
                   {content}

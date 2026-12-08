@@ -1,0 +1,234 @@
+---
+title: "ERC3643 op Solana: permissioned tokens"
+sidebarTitle: "ERC3643: permissioned tokens"
+description: "Koppel ERC3643-identiteitscontroles, freezes en geforceerde transfers aan Solana Token Extensions: transfer hooks, default account state en permanent delegate."
+type: guide
+---
+
+ERC3643 definieert gereguleerde tokens: alleen geverifieerde houders kunnen ze ontvangen,
+en de uitgever kan saldo's bevriezen of terughalen. Op Solana biedt het Token Extensions
+Program deze controles als opties op een mint. Deze gids koppelt elke
+ERC3643-functie aan een extensie.
+
+## Wat ERC3643 definieert [#what-erc3643-defines]
+
+ERC3643, ook bekend als T-REX, breidt ERC20 uit met onchain compliance. Het token-
+contract raadpleegt vóór elke transfer een identiteitsregister en een set
+compliance-regels. Het berust op drie mogelijkheden:
+
+<Columns cols={3}>
+<Card title="Geschiktheidscontroles">
+
+Een transfer slaagt alleen als de ontvanger is geverifieerd in het identiteitsregister,
+geen van beide partijen is bevroren en de compliance-regels het toestaan.
+
+</Card>
+<Card title="Compliance-regels">
+
+Het contract dwingt allowlists, limieten voor houders en jurisdictieregels af.
+
+</Card>
+<Card title="Controle door de uitgever">
+
+Agents kunnen adressen bevriezen, transfers forceren en tokens terughalen.
+
+</Card>
+</Columns>
+
+## ERC3643-functies op Solana [#feature-map]
+
+Een ERC3643-token is een custom contract. Een permissioned token op Solana is een mint
+onder het [Token Extensions Program](/developers/docs/tokens/extensions) met
+de juiste extensies ingeschakeld, plus een klein programma waar je aangepaste regels nodig hebt.
+
+| ERC3643 | Solana | Hoe het wordt gekoppeld |
+| --- | --- | --- |
+| Identiteitsregister | Transfer hook of Token ACL | Een hook-programma controleert bij elke transfer een allowlist. Token ACL beheert allow- en blocklists voor je. |
+| Compliance-modules | Transfer hook-programma | Schrijf limieten, maximale aantallen houders en jurisdictieregels in het programma dat de hook aanroept. |
+| Nieuwe houders standaard geblokkeerd | Default account state | Maak elk nieuw token account bevroren aan en ontdooi het na verificatie. |
+| `setAddressFrozen` | Freeze authority | De freeze authority van de mint bevriest en ontdooit afzonderlijke token accounts. Een gedeeltelijke freeze van een saldo heeft geen directe equivalent. |
+| `forcedTransfer`, herstel | Permanent delegate | Eén authority kan tokens overdragen of verbranden vanaf elk account van de mint. Een bevroren account moet eerst worden ontdooid, en de transfer hook wordt nog steeds uitgevoerd. |
+| `pause` | Pausable-extensie | Een authority pauzeert alle transfers, mints en burns voor de mint. |
+| Agent-rollen | Mint authorities | Wijs de mint-, freeze- en delegate authorities toe aan een multisig of aan een PDA van je programma. |
+| Audit van tokencode | Audit van hook-programma | De tokenlogica is het gedeelde, geauditeerde programma. Alleen je hook-programma is custom. |
+
+## Hoe een afgeschermde transfer verloopt [#transfer-flow]
+
+De afzender dient een normale `TransferChecked`-instructie in. Het Token Extensions
+Program voert de ingebouwde controles uit en roept vervolgens je hook aan. Als de hook
+een fout retourneert, mislukt de hele transactie, zoals een niet-conforme ERC3643-transfer
+wordt teruggedraaid.
+
+<Steps>
+<Step title="Afzender verstuurt transfer">
+
+De transactie bevat de extra accounts die de hook nodig heeft.
+
+</Step>
+<Step title="Ingebouwde controles">
+
+Het token program weigert bevroren accounts en gepauzeerde mints.
+
+</Step>
+<Step title="Hook wordt uitgevoerd">
+
+Het programma roept je hook aan, die de afzender en de ontvanger controleert.
+
+</Step>
+<Step title="Saldo's worden bijgewerkt">
+
+De transfer wordt alleen voltooid als elke controle slaagt.
+
+</Step>
+</Steps>
+
+## Kies een aanpak [#choose-an-approach]
+
+Je kunt deze combineren. De juiste mix hangt af van hoeveel aangepaste logica je nodig hebt
+en van de wallet-ervaring die je wilt.
+
+<Columns cols={2}>
+<Card title="Default account state" href="/developers/docs/tokens/extensions/default-state" arrow>
+
+De eenvoudigste afscherming. Nieuwe token accounts starten bevroren, en de uitgever ontdooit elke
+geverifieerde houder.
+
+</Card>
+<Card title="Transfer hook" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+De meest flexibele optie. Je programma wordt bij elke transfer uitgevoerd en kan elke
+onchain status controleren.
+
+</Card>
+<Card title="Token ACL" href="/developers/docs/tokenization/token-acl" arrow>
+
+Allow- en blocklists met permissionless thaw, zodat geschikte houders niet op
+de uitgever hoeven te wachten.
+
+</Card>
+<Card title="Compliance op basis van attestaties" href="/developers/docs/tokenization/compliance/attestation-based-compliance" arrow>
+
+Controleer credentials die door een verificateur zijn uitgegeven, in plaats van een eigen lijst bij te houden.
+
+</Card>
+</Columns>
+
+## Bouw een token met KYC-afscherming [#build-it]
+
+Deze opzet gebruikt een transfer hook met een allowlist. Zie de [transfer hook-
+tutorial](/developers/docs/tokens/extensions/transfer-hook) voor de volledige
+programma- en clientcode.
+
+<Steps>
+<Step title="Schrijf en deploy het hook-programma">
+
+Het programma implementeert de transfer hook-interface. Het token program roept de
+transfer hook-instructie aan met het bronaccount, de mint, het bestemmingsaccount,
+de transfer authority, de extra account meta list en de extra
+accounts die je hebt geregistreerd. Alles komt alleen-lezen binnen, zonder de
+ondertekenaarsrechten van de afzender. De instructie retourneert een fout om de transfer te blokkeren.
+Iedereen kan de instructie ook rechtstreeks aanroepen, dus het voorbeeld controleert eerst de
+`transferring`-vlag van het bronaccount met de helper `assert_is_transferring` uit de
+tutorial.
+
+```rust
+// The token program calls this instruction on every transfer of the mint.
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    // Reject direct calls: the flag is set only while a transfer is running.
+    assert_is_transferring(&ctx)?;
+
+    let allowlist = &ctx.accounts.allowlist;
+    let sender = ctx.accounts.source_token.owner;
+    let recipient = ctx.accounts.destination_token.owner;
+
+    require!(allowlist.allowed.contains(&sender), HookError::SenderNotAllowed);
+    require!(allowlist.allowed.contains(&recipient), HookError::RecipientNotAllowed);
+    Ok(())
+}
+```
+
+</Step>
+<Step title="Maak de mint aan met extensies">
+
+Laat de mint naar het hook-programma wijzen en schakel de freeze authority en de
+permanent delegate in. De meeste extensies kunnen niet worden toegevoegd nadat de mint bestaat, dus
+schakel ze nu in. Je kunt hun authorities, en de ID van het hook-programma,
+later nog wel wijzigen.
+
+```bash Terminal
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-hook <HOOK_PROGRAM_ID> \
+  --enable-permanent-delegate \
+  --enable-freeze
+```
+
+</Step>
+<Step title="Registreer de extra accounts van de hook">
+
+Initialiseer de extra account meta list voor de mint één keer. Hij vertelt het token
+program welke accounts, zoals de allowlist, aan de hook moeten worden doorgegeven.
+
+</Step>
+<Step title="Onboard houders">
+
+Nadat een houder de verificatie heeft doorstaan, voeg je hem toe aan de allowlist. De hook wordt
+alleen uitgevoerd bij transfers, niet bij mint of burn. De uitgever kan de initiële supply minten
+en moet zelf de geschiktheid controleren voordat hij mint. Gebruik default account state als
+niet-geverifieerde accounts geen geminte tokens mogen ontvangen.
+
+</Step>
+<Step title="Transfer">
+
+Houders gebruiken standaard wallets en de standaard transfer-instructie. Een transfer
+naar of van een adres dat niet op de allowlist staat, mislukt.
+
+</Step>
+</Steps>
+
+<Warning>
+
+**Bewaar de allowlist niet in één account**
+
+Het voorbeeld slaat adressen op in één lijst om kort te blijven. Leid voor productie
+één PDA af per goedgekeurde houder en laat de hook controleren of het account
+bestaat. Zo blijven opzoekingen goedkoop naarmate het aantal houders groeit.
+
+</Warning>
+
+## Voordat je live gaat [#checklist]
+
+Loop deze punten door met je compliance- en securityteams.
+
+- Kies alle extensies voordat je de mint aanmaakt. De meeste kunnen later niet meer worden toegevoegd.
+- Houd de mint-, freeze- en permanent delegate authorities in een multisig of een
+  door een programma beheerde PDA, nooit in één enkele hot key.
+- Test of de hook een niet-geverifieerde afzender, een niet-geverifieerde ontvanger en
+  een vervangen allowlist-account weigert.
+- Bepaal hoe geforceerde transfers de hook passeren. De hook wordt ook uitgevoerd bij transfers die door
+  de permanent delegate zijn ondertekend, dus laat de transfer door wanneer de authority de permanent
+  delegate is, of haal tokens terug door ze te verbranden en opnieuw te minten.
+- Controleer of de wallets, exchanges en DeFi-programma's waarop je vertrouwt,
+  Token Extensions mints met jouw extensies ondersteunen.
+- Documenteer wie kan bevriezen, een transfer kan forceren of kan verbranden. Sommige wallets en explorers
+  markeren een permanent delegate, dus informeer houders er zelf over.
+
+## Volgende stappen [#next-steps]
+
+<Columns cols={3}>
+<Card title="Token Extensions in de ERC20-gids" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#token-extensions">
+
+Bekijk de andere functies die je op een mint kunt inschakelen.
+
+</Card>
+<Card title="Transfer hook-tutorial" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+Bouw en test een compleet hook-programma.
+
+</Card>
+<Card title="Token ACL" href="/developers/docs/tokenization/token-acl" arrow>
+
+Geef een permissioned token uit met beheerde lijsten.
+
+</Card>
+</Columns>

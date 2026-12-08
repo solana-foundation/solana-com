@@ -1,0 +1,154 @@
+---
+title: "SolanaにおけるEIP-2612: 1つのトランザクションで承認と実行を行う"
+sidebarTitle: "EIP-2612: Permit承認"
+description: "Solanaにpermit関数が不要な理由を解説します。承認とアクションを1つのトランザクションにまとめ、スポンサーが手数料を支払う方法を紹介します。"
+type: guide
+---
+
+EIP-2612 は ERC20 に `permit` を追加し、保有者がオフチェーン署名でスペンダーを承認できるようにする仕様です。これにより承認用のトランザクションが不要になり、第三者がガス代を支払えるようになります。Solana のトランザクションなら、トークン拡張機能なしでこの両方を実現できます。
+
+## Ethereumにおけるpermitの役割 [#what-permit-solves]
+
+標準的な ERC20 のフローでは2つのトランザクションが必要です。保有者がコントラクトを承認し、その後トークンを消費するコントラクトを呼び出します。ガス代は両方とも保有者が負担します。EIP-2612 では、保有者が EIP-712 メッセージに署名し、1回の `permit` 呼び出しでその署名からアローワンスが設定されます。
+
+<Columns cols={2}>
+<Card title="permitを使わない ERC20">
+
+- トランザクション1: `approve(spender, amount)`。
+- トランザクション2: `transferFrom` を呼び出すアクション。
+- 保有者は両方のトランザクションに ETH が必要です。
+
+</Card>
+<Card title="EIP-2612 を使う ERC20">
+
+- 保有者がオフチェーンで型付きメッセージに署名します。
+- 1つのトランザクションで `permit` を呼び出し、続けてアクションを実行します。
+- リレイヤーがトランザクションを送信し、ガス代を支払えます。
+
+</Card>
+</Columns>
+
+## Solanaが同じニーズを満たす方法 [#solana-equivalents]
+
+permit 拡張機能の代わりとなる3つのプロトコル機能があり、Token Program の変更は不要です。
+
+<Columns cols={3}>
+<Card title="1つのトランザクションに複数の instructions" href="/developers/docs/core/transactions" arrow>
+
+承認とアクションを1つのトランザクションにまとめます。両方とも成功するか、両方とも失敗します。
+
+</Card>
+<Card title="別の手数料支払者" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+保有者は承認のためだけに署名し、手数料はリレイヤーまたはバックエンドが支払います。
+
+</Card>
+<Card title="デリゲート" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+スペンダーが後から操作する必要がある場合は、固定額でデリゲートとして承認します。
+
+</Card>
+</Columns>
+
+| ニーズ | EIP-2612 | Solana |
+| --- | --- | --- |
+| 承認と実行を1ステップで行う | 1回の呼び出しで `permit` とアクションを実行 | 1つのトランザクション内の2つの instructions |
+| 保有者が手数料を支払わない | リレイヤーが署名済みの permit を送信 | リレイヤーが手数料支払者として署名 |
+| リプレイ保護 | 署名済みメッセージに含まれる所有者ごとのノンスと有効期限 | トランザクションの最新ブロックハッシュ(有効期限も決まります) |
+| 署名形式 | トークンのドメインに紐づく EIP-712 型付きデータ | トランザクション自体に対する保有者の署名 |
+| トークン側の変更 | トークンが拡張機能を実装している必要がある | 不要。すべてのトークンが同じ方法で動作します。 |
+
+## 1つのトランザクションで承認と実行を行う [#approve-and-act]
+
+同じトランザクションに [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate) instruction と、お使いのプログラムの instruction を追加します。承認額は次の instruction が消費する額とちょうど同じにして、アローワンスが残らないようにします。消費額がそれより少なくなる可能性がある場合は、最後に `Revoke` instruction を追加してください。token account に設定できるデリゲートは1つだけなので、新しい承認は既存の承認を置き換えます。
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**承認を省略できる場合も多くあります**
+
+保有者の署名は、保有者を署名者として指定しているすべての instructions に適用され、その instruction が行う CPI にも及びます。そのため、プログラムはデリゲートなしで保有者のトークンを直接転送できます。プログラムが動かせる量に上限を設けたい場合は、承認を使用してください。
+
+</Note>
+
+## スポンサーに手数料を支払ってもらう [#sponsored-transactions]
+
+保有者がガス代を気にせず利用できるフローにするには、スポンサーを手数料支払者に設定します。保有者とスポンサーが同じトランザクションに署名するため、保有者は手数料のための SOL を必要としません。スポンサーは、トランザクションで作成されるアカウントの rent デポジットを負担することもできます。
+
+<Steps>
+<Step title="構築">
+
+スポンサーを手数料支払者に設定し、保有者の instructions を追加します。
+
+</Step>
+<Step title="保有者が署名">
+
+この署名で、承認とアクションが認可されます。
+
+</Step>
+<Step title="スポンサーが署名">
+
+この署名で、手数料の支払いが認可されます。
+
+</Step>
+<Step title="送信">
+
+ネットワークはスポンサーに手数料を請求します。
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## オフチェーン署名がまだ必要なケース [#offchain-signatures]
+
+オーダーブックやインテントシステムなど、署名を先に集めておき、後からその署名に基づいて実行する設計もあります。この用途には2つの手段があります。
+
+- **署名付きメッセージ:** 保有者がウォレットでオフチェーンメッセージに署名し、プログラムは同じトランザクション内の Ed25519 署名検証 instruction を確認することで検証します。メッセージにノンスまたは注文 ID を含め、プログラム側で使用済みとして記録することで、各署名付きメッセージが1回だけ有効になるようにします。有効期限を加えると、未使用の署名が有効でいられる期間を制限できます。
+- **[永続ノンス(Durable nonce)](/developers/docs/core/transactions/durable-nonces):** 最新のブロックハッシュの代わりに永続ノンスを使用するトランザクションは期限切れにならないため、リレイヤーが後から送信できます。ノンスアカウントが必要で、ノンス権限者がノンスを進めるまで有効です。永続ノンスは2027年初頭頃に置き換えられる予定のため、これを使って構築する前にリンク先のページを確認してください。
+
+## 次のステップ [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 ガイドの承認" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+ERC20 のアローワンスと Solana のデリゲートを比較します。
+
+</Card>
+<Card title="Solana における ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+ペイマスターとスマートアカウントを Solana に対応づけます。
+
+</Card>
+<Card title="手数料スポンサー" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+スポンサー付き転送の検証済みの例を確認できます。
+
+</Card>
+</Columns>

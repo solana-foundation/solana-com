@@ -10,6 +10,13 @@ export type UpgradeMetric = {
   label: string;
 };
 
+/** One protocol version's share of an upgrade that rolls out across several. */
+export type UpgradePhase = {
+  release: string;
+  stage: UpgradeStage;
+  subtitle: string;
+};
+
 export type UpgradeListItem = {
   slug: string;
   title: string;
@@ -20,6 +27,7 @@ export type UpgradeListItem = {
   metrics: UpgradeMetric[];
   release: string | null;
   order: number | null;
+  phases: UpgradePhase[];
 };
 
 /**
@@ -78,10 +86,35 @@ function compareUpgradeOrder(a: UpgradeListItem, b: UpgradeListItem): number {
   return dateValue(b.publishedAt) - dateValue(a.publishedAt);
 }
 
+/**
+ * An upgrade with phases is listed once per phase, under that phase's version
+ * with its own stage and subtitle, so a finished version can collapse while
+ * the remaining work stays visible where it ships. Every row links to the
+ * same article. Metrics describe the whole rollout, so rows omit them.
+ */
+function toListingRows(upgrade: UpgradeListItem): UpgradeListItem[] {
+  if (upgrade.phases.length === 0) {
+    return [upgrade];
+  }
+
+  return upgrade.phases.map((phase) => ({
+    ...upgrade,
+    metrics: [],
+    release: phase.release,
+    stage: phase.stage,
+    subtitle: phase.subtitle || upgrade.subtitle,
+  }));
+}
+
+/**
+ * Versions run soonest first, so the next changes to land lead the list, and
+ * Unscheduled follows them.
+ */
 export function groupUpgradesByRelease(
   upgrades: UpgradeListItem[],
   releases: ReleaseInput[],
 ): ReleaseGroup[] {
+  const rows = upgrades.flatMap(toListingRows);
   const upgradeBySlug = new Map(
     upgrades.map((upgrade) => [upgrade.slug, upgrade] as const),
   );
@@ -98,7 +131,7 @@ export function groupUpgradesByRelease(
       ? (upgradeBySlug.get(release.overview) ?? null)
       : null;
 
-    const groupUpgrades = upgrades
+    const groupUpgrades = rows
       .filter(
         (upgrade) =>
           upgrade.release === release.slug && !overviewSlugs.has(upgrade.slug),
@@ -116,7 +149,7 @@ export function groupUpgradesByRelease(
       upgrades: groupUpgrades,
     };
   });
-  const unscheduledUpgrades = upgrades
+  const unscheduledUpgrades = rows
     .filter(
       (upgrade) =>
         !overviewSlugs.has(upgrade.slug) &&
@@ -138,22 +171,21 @@ export function groupUpgradesByRelease(
   }
 
   const nonEmptyGroups = groups.filter(
-    (group) => group.overview !== null || group.upgrades.length > 0,
+    (group) =>
+      group.overview !== null ||
+      group.upgrades.length > 0 ||
+      group.clients.length > 0,
   );
 
-  const plannedGroups = nonEmptyGroups
-    .filter((group) => group.status === "planned")
-    .sort((a, b) => dateValue(b.expectedDate) - dateValue(a.expectedDate));
-
-  const shippedGroups = nonEmptyGroups
-    .filter((group) => group.status === "shipped")
-    .sort((a, b) => dateValue(b.expectedDate) - dateValue(a.expectedDate));
+  const datedGroups = nonEmptyGroups
+    .filter((group) => group.status !== null)
+    .sort((a, b) => dateValue(a.expectedDate) - dateValue(b.expectedDate));
 
   const unscheduledGroup = nonEmptyGroups.filter(
     (group) => group.status === null,
   );
 
-  return [...plannedGroups, ...shippedGroups, ...unscheduledGroup];
+  return [...datedGroups, ...unscheduledGroup];
 }
 
 /**

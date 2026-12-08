@@ -1,0 +1,265 @@
+---
+title: "ERC4626 на Solana: токенизированные хранилища"
+sidebarTitle: "ERC4626: токенизированные хранилища"
+description: "Создайте хранилище в стиле ERC4626 на Solana с помощью программы, token account под управлением PDA и минта долей. Описаны соответствие функций, математика долей и типичные ошибки."
+type: guide
+---
+
+ERC4626 стандартизирует хранилища: вы вносите актив, получаете доли и погашаете
+доли в обмен на пропорциональное количество актива. На Solana стандарта хранилищ
+нет. Ту же модель вы собираете из программы, token account, которым управляет
+программа, и минта долей. В этом руководстве показаны все компоненты и математика.
+
+## Что определяет ERC4626 [#what-erc4626-defines]
+
+Хранилище ERC4626 — это контракт ERC20, который хранит один базовый токен.
+Вкладчики получают токены долей, а соотношение общих активов к общему числу долей
+определяет цену одной доли. Стандарт фиксирует интерфейс, поэтому агрегаторы и
+фронтенды интегрируют любое хранилище одинаково, какая бы стратегия за ним ни
+работала.
+
+Жизненный цикл включает четыре точки входа: `deposit` и `mint` переводят активы
+в хранилище, а `withdraw` и `redeem` выводят их. View-функции, такие как
+`convertToShares` и `previewDeposit`, позволяют клиентам рассчитать суммы до
+отправки транзакции.
+
+## Аккаунты, из которых состоит хранилище на Solana [#vault-accounts]
+
+Контракт ERC4626 — это одновременно хранилище, кастодиан и токен долей. На
+Solana это отдельные аккаунты, которыми управляет одна программа через
+[PDA](/developers/docs/core/pda):
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Одна программа хранилища может обслуживать много хранилищ. Каждое хранилище — это набор аккаунтов.</p>
+
+| Компонент | Аккаунт | Назначение |
+| --- | --- | --- |
+| Базовый актив | Существующий минт | Токен, который принимает хранилище, например USDC |
+| Доли | Новый минт, где PDA является mint authority | Отслеживает пропорциональное владение хранилищем |
+| Хранение | token account, которым владеет PDA | Хранит внесённые активы |
+| Состояние хранилища | Небольшой аккаунт с данными | Хранит минт долей, общие активы, bump PDA и настройки |
+| Authority | PDA, полученный из адреса состояния хранилища | Подписывает переводы из хранилища и выпуск долей |
+
+## Функции ERC4626 на Solana [#function-map]
+
+Функции, изменяющие состояние, становятся инструкциями вашей программы. View-функции
+превращаются в чтение аккаунтов на стороне клиента.
+
+| ERC4626 | Solana | Как это соотносится |
+| --- | --- | --- |
+| `asset()` | Адрес базового минта | Прочитайте его из token account хранилища или из состояния хранилища. |
+| `totalAssets()` | Поле состояния хранилища | Прочитайте сумму, которую программа отслеживает в состоянии хранилища. Фактический баланс токенов может изменить любой, кто отправит токены в хранилище. |
+| `totalSupply()` | Supply минта долей | Прочитайте `supply` из минта долей. |
+| `deposit()`, `mint()` | Инструкция депозита | Переведите активы в хранилище и выпустите доли вкладчику. Вариант `mint` с точным числом долей округляет количество активов вверх. |
+| `withdraw()`, `redeem()` | Инструкция погашения | Сожгите доли держателя и переведите активы из хранилища с подписью PDA. Вариант `withdraw` с точным количеством активов округляет число долей вверх. |
+| `convertTo*`, `preview*` | Расчёт или симуляция на стороне клиента | Рассчитайте по двум балансам или симулируйте транзакцию, чтобы до подписания увидеть точные изменения балансов. |
+| Переводы токенов долей | Переводы через Token Program | Доли — обычный токен. Кошельки и другие программы обрабатывают их как любой минт. |
+| Погашение для другого владельца | Delegate на аккаунте долей | Держатель долей назначает delegate, который затем подписывает погашение. |
+
+## Депозит и погашение [#deposit-and-redeem]
+
+Депозит — это одна инструкция, которая выполняет два вызова Cross Program Invocation (CPI) к
+Token Program. Первый вкладчик получает доли один к одному. Последующие
+вкладчики получают `assets × share supply ÷ total assets`. В примере расчёт
+ведётся по сумме, которую хранилище отслеживает в своём состоянии, поэтому токены,
+отправленные прямо в хранилище, не могут изменить цену доли.
+
+<Steps>
+<Step title="Пользователь вызывает deposit">
+
+В транзакции перечислены token account пользователя, token account хранилища,
+минт долей и состояние хранилища.
+
+</Step>
+<Step title="Расчёт долей">
+
+Программа считывает supply долей и отслеживаемую сумму общих активов, а затем
+вычисляет количество долей для выпуска.
+
+</Step>
+<Step title="Перевод активов в хранилище">
+
+CPI переводит активы от пользователя в хранилище. Его авторизует подпись
+пользователя.
+
+</Step>
+<Step title="Выпуск долей">
+
+CPI выпускает доли пользователю. PDA подписывает как mint authority, а программа
+добавляет депозит к отслеживаемой сумме.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Погашение выполняется в обратном направлении. Держатель получает `shares × total
+assets ÷ share supply`.
+
+<Steps>
+<Step title="Пользователь вызывает redeem">
+
+В транзакции перечислены те же аккаунты, что и при депозите.
+
+</Step>
+<Step title="Расчёт активов">
+
+Программа вычисляет активы, причитающиеся за доли.
+
+</Step>
+<Step title="Сжигание долей">
+
+CPI сжигает доли с аккаунта долей пользователя.
+
+</Step>
+<Step title="Перевод активов из хранилища">
+
+CPI переводит активы пользователю. PDA подписывает за token account хранилища.
+
+</Step>
+</Steps>
+
+## Различия в дизайне [#design-differences]
+
+<Columns cols={2}>
+<Card title="Хранилище ERC4626">
+
+- Один контракт — это и хранилище, и токен долей.
+- Во многие хранилища в deposit и redeem добавляют защиту `nonReentrant`.
+- View-функции контракта возвращают предварительные расчёты.
+- Каждое хранилище — это новое развёртывание контракта.
+
+</Card>
+<Card title="Хранилище на Solana">
+
+- Токен долей — это отдельный минт, которым управляет PDA хранилища.
+- Рантайм блокирует реентерабельность из Token Program обратно в вашу программу.
+- Каждый аккаунт указывается заранее, поэтому кошельки симулируют транзакцию и
+  показывают изменения балансов.
+- Одна программа может создать любое количество хранилищ в виде новых аккаунтов.
+
+</Card>
+</Columns>
+
+## На что обратить внимание [#pitfalls]
+
+Ошибки в хранилищах обычно связаны с математикой или проверкой аккаунтов.
+Проверьте каждый пункт перед развёртыванием.
+
+- Рассчитывайте доли до перевода токенов. Данные аккаунта, загруженные ранее,
+  не обновляются после CPI, пока вы не загрузите их заново.
+- Округляйте в пользу хранилища: доли вниз при депозите и активы вниз при
+  погашении. Варианты с точным результатом округляют в другую сторону: доли вверх
+  при withdraw и активы вверх при mint.
+- Отслеживайте общие активы в состоянии хранилища, как это делает пример. Хранилище,
+  которое читает фактический баланс токенов, позволяет злоумышленнику «пожертвовать»
+  токены пустому хранилищу и завысить цену доли.
+- Выполняйте расчёты в `u128` с проверяемыми операциями, возвращайте ошибку при
+  переполнении или делении на ноль и отклоняйте депозиты, при которых будет выпущено
+  ноль долей.
+- Проверяйте, что token account хранилища, минт долей и сиды PDA соответствуют
+  состоянию хранилища. Вызывающая сторона сама выбирает передаваемые аккаунты.
+- Получайте authority PDA хранилища из адреса состояния хранилища. Единый PDA,
+  общий для всех хранилищ, имел бы полномочия над каждым из них.
+- Если базовый минт использует Token Extensions с комиссией за перевод, хранилище
+  получит меньше отправленной суммы. Перезагрузите token account хранилища после
+  перевода и учтите разницу.
+
+## Дальнейшие шаги [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 на Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Повторите про минты, token account и delegate.
+
+</Card>
+<Card title="CPI токенов" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Переводите, выпускайте и сжигайте токены из собственной программы.
+
+</Card>
+<Card title="Чек-лист безопасности" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Проверьте валидацию аккаунтов и CPI перед развёртыванием.
+
+</Card>
+</Columns>

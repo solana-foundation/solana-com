@@ -1,0 +1,293 @@
+---
+title: Yleiskatsaus
+description: Private Channels -protokollan arkkitehtuuri ja tiedonkulku
+---
+
+<Warning>
+  OtterSec auditoi Private Channelsin (kolme raporttia päivätty 2. syyskuuta 2026,
+  commiteissa `977327b` ja `d2a25b3`) ja Cantina arvioi sen uudelleen (19. lokakuuta
+  2026, commitissa `641a5f1b`); raportit ovat repositorion
+  [`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits)
+  -kansiossa. Tämä dokumentaatio kohdistuu commitiin `c9e2240`, joka on devnet-ohjelman lähdekoodi,
+  ja monet auditointihavaintojen korjaukset tehtiin sen jälkeen. Teetä käyttöönottamasi tarkka commit
+  ja konfiguraatio tarkastettavana ennen kuin käytät sitä oikeiden varojen kanssa.
+</Warning>
+
+<Info>
+  **Otatko instanssin käyttöön?** Siirry [operaattorin
+  oppaaseen](/developers/docs/tools/private-channels/operators). **Integroitko olemassa
+  olevaan instanssiin?** Siirry
+  [pikaoppaaseen](/developers/docs/tools/private-channels/quickstart/installation). Tämä sivu
+  on arkkitehtuuriviite molemmille kohderyhmille.
+</Info>
+
+## Arkkitehtuuri
+
+Private Channels koostuu neljästä komponentista: kahdesta ketjussa toimivasta Solana-ohjelmasta
+(Escrow ja Withdraw) ja kahdesta ketjun ulkopuolisesta palvelusta (Gateway ja Auth Service).
+Yhdessä ne muodostavat tilakanavaprotokollan, jossa varat sijaitsevat Mainnetissä, mutta
+siirrot selvitetään ketjun ulkopuolella.
+
+### Escrow-ohjelma
+
+Escrow-ohjelma on ketjussa toimiva Solana-ohjelma, joka säilyttää talletetut SPL-tokenit.
+Se on järjestelmän luottamuksen perusta: kaikki varat ovat lopulta
+escrow-tilillä, kunnes operaattori esittää kelvollisen Sparse Merkle Tree -poissulkutodistuksen
+niiden vapauttamiseksi.
+
+- Ohjelman tunnus: `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- Tämä tunnus käännetään ohjelman binääriin `declare_id!()`-makron avulla. Ketjun ulkopuoliset
+  palvelut lukevat saman tunnuksen käännösaikaisesti generoidusta client crate -paketista, eivät
+  ympäristömuuttujasta.
+- Hallinnoi `Instance`-, `AllowedMint`- ja `Operator`-PDA-tilejä
+- Instruktiot: `CreateInstance`, `AllowMint`, `BlockMint`, `AddOperator`,
+  `RemoveOperator`, `SetNewAdmin`, `Deposit`, `ReleaseFunds`, `ResetSmtRoot`
+
+### Withdraw-ohjelma
+
+Withdraw-ohjelma toimii yksityisellä kanavaverkolla, ei Solana Mainnetissä.
+Käyttäjät kutsuvat `WithdrawFunds`-instruktiota polttaakseen kanavapuolen tokenisaldonsa. Tämä poltto
+ei vapauta varoja automaattisesti, vaan ilmoittaa operaattorille, että
+nosto on odottamassa. Operaattori kutsuu sitten Escrow-ohjelman `ReleaseFunds`-instruktiota
+kelvollisen SMT-todistuksen kanssa saattaakseen selvityksen päätökseen.
+
+- Ohjelman tunnus: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Tämä tunnus käännetään ohjelman binääriin. Ketjun ulkopuoliset palvelut lukevat saman
+  tunnuksen käännösaikaisesti generoidusta client crate -paketista, eivät ympäristömuuttujasta.
+
+### Gateway
+
+Gateway on Solanan JSON-RPC-yhteensopiva välityspalvelin, joka reitittää asiakaspyynnöt
+kanavaverkon kirjoitussolmulle (transaktioiden lähetystä varten) ja lukusolmulle (kyselyjä
+varten). Se konfiguroidaan ympäristömuuttujilla: `GATEWAY_PORT`,
+`GATEWAY_WRITE_URL`, `GATEWAY_READ_URL`.
+
+Terveysendpointit (ei vaadi todennusta):
+
+- `GET /health` - elossaolotarkistus; palauttaa `200 {"status":"ok"}`
+- `GET /ready` - perusteellinen valmiustarkistus, testaa kirjoitus- ja lukusolmut; palauttaa
+  `200 {"status":"ready"}` tai `503 {"status":"degraded"}`
+
+#### RPC-metodien reititys ja käyttöoikeudet
+
+Gateway reitittää `sendTransaction`-metodin kirjoitussolmulle ja kaikki muut metodit
+lukusolmulle. Yli 64 kt:n pyynnöt hylätään HTTP-virheellä 413. Kun
+todennus on käytössä, metodien käyttöoikeus rajataan JWT-roolin mukaan. Katso koko
+metodimatriisi kohdasta
+**[Todennus ja roolit](/developers/docs/tools/private-channels/concepts/auth)**.
+
+### Auth Service
+
+Auth Service on valinnainen komponentti, joka myöntää HS256-JWT-tokeneita (voimassa 24 tuntia)
+gatewayn pääsynhallintaa varten. Se otetaan käyttöön, kun `JWT_SECRET`-
+ympäristömuuttuja on asetettu. Ilman sitä gateway hyväksyy kaikki yhteydet.
+
+JWT-claimit: `sub` (käyttäjän UUID), `role` (`"user"` tai `"operator"`), `iss`
+(`"private-channel-auth"`), `aud` (`"private-channel-gateway"`), `exp` (Unix-
+aikaleima). Gatewayn JWT-konfiguraatio validoi `iss`- ja `aud`-claimit,
+niitä ei deserialisoida sovelluksen claims-structiin: vain `sub`, `role` ja
+`exp` ovat sovellustason koodin käytettävissä.
+
+Roolit:
+
+- `user` - pääsy rajattu käyttäjän omiin vahvistettuihin lompakoihin; ei voi kutsua `getBlock`-,
+  `getTransaction`- tai `simulateTransaction`-metodeja
+- `operator` - ohittaa kaikki omistajuustarkistukset; täysi pääsy RPC-metodeihin; täytyy
+  määrittää tietokantaan (ei itsepalvelukorotusta)
+
+### Streamer
+
+Streamer on WebSocket-palvelin, joka työntää kanavan tilapäivitykset
+yhdistetyille asiakkaille reaaliajassa, jolloin RPC:tä ei tarvitse kysellä jatkuvasti. Se kyselee
+PostgreSQL:stä tilamuutoksia. Se kuuluu Docker Composen perusstackiin, ei
+tässä oppaassa käyttöön otettavaan devnet-stackiin; katso
+[konfiguraatioviite](/developers/docs/tools/private-channels/operators/configuration#service-port-reference).
+
+- Portti: `8902`, muokattavissa `STREAMER_PORT`-muuttujalla
+- Yhteys: `ws://localhost:8902`
+- Terveysendpoint: `GET /health` - palauttaa `503`, jos jokin sisäinen kyselysilmukka
+  jumittuu yli 30 sekunnin ajaksi
+
+<Warning>
+  WebSocket-tapahtumaskeemaa ei ole vielä dokumentoitu julkisesti. Katso toteutuksen tiedot
+  tiedostosta [`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs),
+  kunnes virallinen dokumentaatio on saatavilla.
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## Transaktioputki
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+Gatewayhin lähetetyt transaktiot kulkevat viisivaiheisen putken läpi, ennen kuin
+niiden tila kirjataan:
+
+1. **Dedup** - suodattaa kaksoiskappaletransaktiot pois ennen putkeen pääsyä
+2. **SigVerify** - validoi transaktioiden allekirjoitukset allekirjoittajan julkista
+   avainta vasten
+3. **Sequencer** - järjestää kelvolliset transaktiot deterministisesti kanonisen
+   historian muodostamiseksi
+4. **Executor** - suorittaa transaktiot kanavan tilikerrosta vasten
+   (BOB Cache + AccountsDB) ja päivittää saldot ketjun ulkopuolella
+5. **Settler** - kirjaa kertyneet transaktiotulokset PostgreSQL:ään ja
+   päivittää Redis-välimuistin; luo uudet blockhashit seuraavaa lohkosykliä varten.
+   Mainnet-selvityksestä (`ReleaseFunds`-kutsu) huolehtii erikseen
+   `operator-private-channel`-palvelu
+
+## Keskeiset ominaisuudet
+
+### Yksityisyys
+
+Kanavan osallistujien välisiä siirtoja ei kirjata Solana Mainnetiin. Vain
+talletukset (kanavaan siirtyminen) ja lopulliset nostot (kanavasta poistuminen)
+näkyvät ketjussa. Vastapuolten henkilöllisyydet ja siirtosummat eivät ole ulkopuolisten
+tarkkailijoiden nähtävillä kanavan toiminnan aikana.
+
+### Suorituskyky
+
+Ketjun ulkopuolinen putki poistaa Solanan lohkoajan kriittiseltä polulta.
+Siirrot vahvistuvat, kun sequencer käsittelee ne, ei kun Solana-lohko
+vahvistuu. Tämä mahdollistaa alle sekunnin lopullisuuden ja Solanan natiivia
+TPS-arvoa suuremman läpisyötön sovellustason siirroille.
+
+### Selvitys
+
+Jokainen nosto on suojattu ketjussa varmennettavalla Sparse Merkle Tree -todistuksella. SMT-
+juuri tallennetaan Escrow-ohjelman kenttään `Instance.withdrawal_transactions_root`.
+Kun `ReleaseFunds` kutsutaan, ohjelma varmistaa ensin poissulkutodistuksen
+näkemättömälle noncelle nykyistä ketjussa olevaa juurta vasten ja varmistaa sitten erillisen
+sisällyttämistodistuksen kyseiselle noncelle kutsujan antamaa uutta juurta vasten. Vasta
+kun molemmat tarkistukset menevät läpi, se tallentaa uuden juuren, mikä estää kaksoiskulutuksen
+vaikka operaattoriavain vaarantuisi.
+
+## Tietoturvamalli
+
+**Admin-avain** - hallitsee instanssin luontia (`CreateInstance`) ja operaattoreiden
+määrittämistä (`AddOperator` / `RemoveOperator`). Admin-avaimen vaarantuminen
+mahdollistaa mielivaltaisten operaattoreiden määrittämisen. `SetNewAdmin` siirtää admin-oikeudet
+peruuttamattomasti yhdellä askeleella; suojaa admin-avain sen mukaisesti.
+
+**Operaattoriavaimet** - voivat kutsua `ReleaseFunds`- ja `ResetSmtRoot`-instruktioita. Ne eivät voi
+vapauttaa varoja ilman kelvollista SMT-poissulkutodistusta nykyistä ketjussa olevaa
+juurta vasten. Ketjussa suoritettava `verify_smt_exclusion_proof`-tarkistus on viimeinen
+puolustuslinja luvattomia nostoja vastaan: pelkkä vaarantunut operaattoriavain
+ei riitä escrow-tilin tyhjentämiseen.
+
+**SMT-juuri** - tallennettu ketjuun kenttään `Instance.withdrawal_transactions_root`.
+Päivitetään atomisesti jokaisen `ReleaseFunds`-kutsun yhteydessä. Koska jokaisen todistuksen on
+viitattava näkemättömään noncelle, saman kanavasaldon kaksoiskulutus on
+mahdotonta, vaikka operaattoriavain vaarantuisi.
+
+**Puun kierrätys** - `Instance.current_tree_index` seuraa puun kausia. Kun
+`ResetSmtRoot` kutsutaan, se kasvattaa puun indeksiä ja mitätöi kaikki
+edellisen puukauden noncet, mikä antaa puhtaan pöydän uusille selvityssykleille.
+
+## Operatiivisten avainten tietoturva
+
+<Warning>
+  Ketjun ulkopuoliset palvelut käyttävät omaa allekirjoittajatermistöään, joka ei liity
+  yllä tietoturvamallissa kuvattuihin ketjussa oleviin admin- ja operaattorivaltuuksiin.
+  Muuttuja `ADMIN_PRIVATE_KEY` vaaditaan jokaiselle operaattoripalvelulle ja sillä maksetaan
+  transaktiomaksut; erillinen, valinnainen `OPERATOR_PRIVATE_KEY` antaa
+  ketjussa vaadittavan Operator-allekirjoituksen kutsuille `ReleaseFunds` ja `ResetSmtRoot`, ja
+  jos sitä ei ole asetettu, käytetään muuttujan `ADMIN_PRIVATE_KEY` arvoa. Älä koskaan aseta protokollatason
+  instanssin admin-avainta (jota käytetään kutsuihin `CreateInstance` / `AddOperator` / `SetNewAdmin`)
+  kumpaankaan muuttujaan äläkä paljasta sitä ajon aikana; pidä kyseinen avain kylmänä ja offline-tilassa.
+</Warning>
+
+Kutsut `ReleaseFunds` ja `ResetSmtRoot` vaativat kaksi ketjussa tarkistettavaa allekirjoitusta: transaktiomaksujen maksajan
+(muuttujasta `ADMIN_PRIVATE_KEY`) ja Operator-PDA:n valtuuttajan (muuttujasta `OPERATOR_PRIVATE_KEY`
+tai muuttujasta `ADMIN_PRIVATE_KEY`, jos edellistä ei ole asetettu). Tämän käyttöönotto-oppaan
+devnet-läpikäynnissä generoitu operaattorin keypair asetetaan
+muuttujaan `ADMIN_PRIVATE_KEY` ja `OPERATOR_PRIVATE_KEY` jätetään asettamatta, joten sama keypair
+toimii molemmissa allekirjoittajarooleissa. Kohtele avainta, joka päätyy muuttujaan `ADMIN_PRIVATE_KEY`,
+samoin kontrollein kuin kuuman lompakon yksityistä avainta:
+
+- Tallenna se vain gitignore-listalla olevaan `.env`-tiedostoon, älä koskaan tiedostoon `.env.devnet` tai
+  mihinkään commitoituun konfiguraatioon
+- Tuotantokäyttöönotoissa harkitse salaisuuksien hallintapalvelua (AWS Secrets Manager,
+  HashiCorp Vault) selkotekstisen ympäristömuuttujan sijaan
+- Protokollatason instanssin admin-keypair (jota käytetään `AddOperator`- /
+  `SetNewAdmin`-kutsuihin) tulee pitää kylmänä; sitä tarvitaan vain instanssin käyttöönotossa
+  ja operaattoreiden määrittämisessä, ei ajon aikana
+
+`SetNewAdmin` siirtää admin-oikeudet **peruuttamattomasti yhdessä transaktiossa**:
+nykyisellä adminilla ei ole palautuspolkua ilman uuden adminin myötävaikutusta. Älä
+kutsu sitä tarkistamatta kohdeosoitetta.
+
+## Seuraavat vaiheet
+
+<Columns cols={2}>
+  <Card
+    title="Pikaopas"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Määritä ympäristösi ja generoi TypeScript-clientit.
+  </Card>
+  <Card title="Kanavat" href="/developers/docs/tools/private-channels/concepts/channels">
+    Tutustu osallistujiin ja kanavan elinkaareen.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Selvitä, miten nostotodistukset varmennetaan ketjussa.
+  </Card>
+  <Card
+    title="Instruktiot"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    Täydellinen instruktioviite kaikille ohjelmille.
+  </Card>
+</Columns>
