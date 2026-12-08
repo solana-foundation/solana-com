@@ -357,8 +357,30 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
       },
     },
     companyId: "orbitflare",
+{
+    id: "publicnode",
+    name: "PublicNode",
+    url: "https://solana.publicnode.com/",
+    features: {
+      free: {
+        sourceUrl: "https://solana.publicnode.com",
+        checkedOn: "2026-12-08",
+      },
+      websocket: {
+        sourceUrl: "https://solana.publicnode.com",
+        checkedOn: "2026-12-08",
+      },
+      grpc: {
+        sourceUrl: "https://solana.publicnode.com",
+        checkedOn: "2026-12-08",
+      },
+      dedicated: {
+        sourceUrl: "https://www.allnodes.com/sol/host/full-node",
+        checkedOn: "2026-12-08",
+      },
+    },
+    companyId: "allnodes",
   },
-  {
     id: "quicknode",
     name: "Quicknode",
     url: "https://www.quicknode.com/chains/solana",
