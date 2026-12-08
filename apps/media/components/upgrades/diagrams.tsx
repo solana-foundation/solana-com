@@ -2686,3 +2686,442 @@ export function DmAccountAccess() {
     </Figure>
   );
 }
+
+export function RpcRequestRouting() {
+  const services = [
+    {
+      y: 154,
+      name: "Cloudbreak",
+      role: "Account state · PostgreSQL",
+      count: "14 methods",
+      tone: "green",
+      lines: [
+        "e.g. getAccountInfo, getBalance, getProgramAccounts,",
+        "getTokenAccountsByOwner, + optional modules (getSupply, getVoteAccounts…)",
+      ],
+    },
+    {
+      y: 242,
+      name: "Superbank",
+      role: "Ledger history · ClickHouse",
+      count: "15 methods",
+      tone: "green",
+      lines: [
+        "e.g. getTransaction, getSignaturesForAddress,",
+        "getSignatureStatuses, getLatestBlockhash, getBlock",
+      ],
+    },
+    {
+      y: 330,
+      name: "Agave v5.0",
+      role: "Live node",
+      count: "keeps 23 methods",
+      tone: "plain",
+      lines: [
+        "e.g. sendTransaction, simulateTransaction, getFeeForMessage,",
+        "getLeaderSchedule, + WebSocket subscriptions",
+      ],
+    },
+  ] as const;
+
+  const routerY = 253;
+  const routerMid = routerY + 27;
+
+  return (
+    <Figure
+      caption={
+        <>
+          Agave v5.0 stops answering reads. A router sends each method to
+          Cloudbreak, Superbank, or Agave.
+        </>
+      }
+      minWidth={720}
+    >
+      <svg
+        viewBox="0 0 900 442"
+        role="img"
+        aria-label="Who answers JSON-RPC requests, today and in Agave v5.0. Today, an app sends every request to one Agave RPC node, which answers all 54 standard HTTP methods: reads, scans, history and sendTransaction. In Agave v5.0, the app sends requests to a router, which is your RPC endpoint, and the router sends each method to one of three services. Cloudbreak serves account state from PostgreSQL, 14 methods including getAccountInfo, getBalance, getProgramAccounts and getTokenAccountsByOwner, plus optional modules. Superbank serves ledger history from ClickHouse, 15 methods including getTransaction, getSignaturesForAddress, getSignatureStatuses, getLatestBlockhash and getBlock. Agave v5.0 stays the live node and keeps 23 methods including sendTransaction, simulateTransaction, getFeeForMessage, getLeaderSchedule and WebSocket subscriptions. getSlot and getHealth are served by both Cloudbreak and Superbank."
+      >
+        <defs>
+          <marker
+            id="rrFlow"
+            markerWidth="7"
+            markerHeight="7"
+            refX="6"
+            refY="3.5"
+            orient="auto"
+          >
+            <polygon points="0,0 7,3.5 0,7" fill="currentColor" />
+          </marker>
+        </defs>
+
+        <g fontFamily="ui-monospace, monospace">
+          {/* ============ TODAY ============ */}
+          <text x="8" y="20" fontSize="10.5" fontWeight="600" fill="#79828F">
+            today: one node answers everything
+          </text>
+          <g textAnchor="middle">
+            <rect
+              x="8"
+              y="46"
+              width="120"
+              height="54"
+              rx="4"
+              fill="#161A20"
+              stroke="#272D36"
+            />
+            <text
+              x="68"
+              y="78"
+              fontSize="10.5"
+              fontWeight="600"
+              fill="currentColor"
+            >
+              App
+            </text>
+            <path
+              d="M 128 73 L 166 73"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.3"
+              markerEnd="url(#rrFlow)"
+            />
+            <rect
+              x="170"
+              y="38"
+              width="330"
+              height="70"
+              rx="4"
+              fill="#161A20"
+              stroke="#272D36"
+            />
+            <text
+              x="335"
+              y="60"
+              fontSize="10.5"
+              fontWeight="600"
+              fill="currentColor"
+            >
+              Agave RPC node
+            </text>
+            <text x="335" y="78" fontSize="9.5" fill="#79828F">
+              answers all 54 standard HTTP methods
+            </text>
+            <text x="335" y="94" fontSize="9.5" fill="#79828F">
+              reads, scans, history, sendTransaction
+            </text>
+          </g>
+
+          <line
+            x1="8"
+            y1="126"
+            x2="892"
+            y2="126"
+            stroke="#272D36"
+            strokeWidth="1"
+            strokeDasharray="3 4"
+          />
+
+          {/* ============ AGAVE v5.0 ============ */}
+          <text x="8" y="146" fontSize="10.5" fontWeight="600" fill="#14F195">
+            Agave v5.0: a router splits the work
+          </text>
+
+          <g textAnchor="middle">
+            <rect
+              x="8"
+              y={routerY}
+              width="120"
+              height="54"
+              rx="4"
+              fill="#161A20"
+              stroke="#272D36"
+            />
+            <text
+              x="68"
+              y={routerMid + 4}
+              fontSize="10.5"
+              fontWeight="600"
+              fill="currentColor"
+            >
+              App
+            </text>
+            <path
+              d={`M 128 ${routerMid} L 166 ${routerMid}`}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.3"
+              markerEnd="url(#rrFlow)"
+            />
+            <rect
+              x="170"
+              y={routerY}
+              width="150"
+              height="54"
+              rx="4"
+              fill="#0F2E24"
+              stroke="#14F195"
+              strokeWidth="1.4"
+            />
+            <text
+              x="245"
+              y={routerMid - 3}
+              fontSize="10.5"
+              fontWeight="600"
+              fill="#14F195"
+            >
+              Router
+            </text>
+            <text x="245" y={routerMid + 13} fontSize="9.5" fill="#79828F">
+              your RPC endpoint
+            </text>
+          </g>
+
+          {services.map((svc) => {
+            const green = svc.tone === "green";
+            const mid = svc.y + 38;
+            return (
+              <g key={svc.name}>
+                <path
+                  d={
+                    mid === routerMid
+                      ? `M 320 ${routerMid} L 396 ${mid}`
+                      : `M 320 ${routerMid} L 360 ${routerMid} L 360 ${mid} L 396 ${mid}`
+                  }
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                  markerEnd="url(#rrFlow)"
+                />
+                <rect
+                  x="400"
+                  y={svc.y}
+                  width="492"
+                  height="76"
+                  rx="4"
+                  fill={green ? "#0F2E24" : "#161A20"}
+                  stroke={green ? "#14F195" : "#272D36"}
+                  strokeWidth={green ? 1.4 : 1}
+                />
+                <text
+                  x="414"
+                  y={svc.y + 20}
+                  fontSize="10.5"
+                  fontWeight="600"
+                  fill={green ? "#14F195" : "currentColor"}
+                >
+                  {svc.name}
+                </text>
+                <text
+                  x="878"
+                  y={svc.y + 20}
+                  fontSize="9.5"
+                  textAnchor="end"
+                  fill={green ? "#14F195" : "#79828F"}
+                >
+                  {svc.count}
+                </text>
+                <text x="414" y={svc.y + 36} fontSize="9.5" fill="#79828F">
+                  {svc.role}
+                </text>
+                {svc.lines.map((line, i) => (
+                  <text
+                    key={line}
+                    x="414"
+                    y={svc.y + 54 + i * 14}
+                    fontSize="9.5"
+                    fill="#79828F"
+                  >
+                    {line}
+                  </text>
+                ))}
+              </g>
+            );
+          })}
+
+          <text x="8" y="432" fontSize="10" fill="#79828F">
+            getSlot and getHealth are served by both Cloudbreak and Superbank:
+            14 + 15 + these 2 = the 31 methods that move
+          </text>
+        </g>
+      </svg>
+    </Figure>
+  );
+}
+
+export function RpcDataFlow() {
+  const sources = [
+    "Yellowstone Fumarole",
+    "Yellowstone gRPC",
+    "JSON-RPC getBlock",
+    "Bigtable",
+  ] as const;
+
+  const box = (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    title: string,
+    sub: string | null,
+    opts: { green?: boolean; dashed?: boolean } = {},
+  ) => (
+    <g key={title} textAnchor="middle">
+      <rect
+        x={x}
+        y={y}
+        width={w}
+        height={h}
+        rx="4"
+        fill={opts.green ? "#0F2E24" : "#161A20"}
+        stroke={opts.green ? "#14F195" : "#272D36"}
+        strokeWidth={opts.green ? 1.4 : 1}
+        strokeDasharray={opts.dashed ? "4 3" : undefined}
+      />
+      <text
+        x={x + w / 2}
+        y={sub ? y + h / 2 - 3 : y + h / 2 + 4}
+        fontSize="10.5"
+        fontWeight="600"
+        fill={opts.green ? "#14F195" : opts.dashed ? "#79828F" : "currentColor"}
+      >
+        {title}
+      </text>
+      {sub ? (
+        <text x={x + w / 2} y={y + h / 2 + 13} fontSize="9.5" fill="#79828F">
+          {sub}
+        </text>
+      ) : null}
+    </g>
+  );
+
+  const arrow = (d: string, dashed = false) => (
+    <path
+      d={d}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeDasharray={dashed ? "4 3" : undefined}
+      markerEnd="url(#dfFlow)"
+    />
+  );
+
+  return (
+    <Figure
+      caption={
+        <>
+          Cloudbreak and Superbank keep their own copies of chain data, fed from
+          a validator&apos;s Yellowstone gRPC stream or another ledger source.
+        </>
+      }
+      minWidth={720}
+    >
+      <svg
+        viewBox="0 0 900 500"
+        role="img"
+        aria-label="How data reaches Cloudbreak and Superbank. For Cloudbreak, a validator running Agave with the Yellowstone gRPC Geyser plugin streams to the Cloudbreak indexer, which writes to PostgreSQL filtered by program owner, and the Cloudbreak API server answers JSON-RPC from it. An optional snapshot seeds the indexer, and is required for the getSupply, getLargestAccounts and getTokenLargestAccounts modules. For Superbank, an ingester reads from Yellowstone Fumarole, Yellowstone gRPC, JSON-RPC getBlock or Bigtable and writes to ClickHouse, and the stateless Superbank RPC server answers from it. An optional head cache, off by default and fed by a Yellowstone gRPC stream, serves recent slots and is needed for getSignatureStatuses without searchTransactionHistory and for processed commitment."
+      >
+        <defs>
+          <marker
+            id="dfFlow"
+            markerWidth="7"
+            markerHeight="7"
+            refX="6"
+            refY="3.5"
+            orient="auto"
+          >
+            <polygon points="0,0 7,3.5 0,7" fill="currentColor" />
+          </marker>
+        </defs>
+
+        <g fontFamily="ui-monospace, monospace">
+          {/* ============ CLOUDBREAK ============ */}
+          <text x="8" y="20" fontSize="10.5" fontWeight="600" fill="#14F195">
+            Cloudbreak: account state
+          </text>
+          {box(
+            8,
+            36,
+            190,
+            56,
+            "Validator (Agave)",
+            "Yellowstone gRPC Geyser plugin",
+          )}
+          {arrow("M 198 64 L 266 64")}
+          <text
+            x="232"
+            y="56"
+            fontSize="9.5"
+            textAnchor="middle"
+            fill="#79828F"
+          >
+            stream
+          </text>
+          {box(270, 36, 150, 56, "Cloudbreak indexer", null, { green: true })}
+          {arrow("M 420 64 L 486 64")}
+          {box(490, 36, 160, 56, "PostgreSQL", "filtered by program owner")}
+          {arrow("M 650 64 L 686 64")}
+          {box(690, 36, 202, 56, "Cloudbreak API server", "JSON-RPC", {
+            green: true,
+          })}
+
+          {box(270, 122, 150, 38, "Snapshot", "optional", { dashed: true })}
+          {arrow("M 345 122 L 345 96", true)}
+          <text x="270" y="180" fontSize="9.5" fill="#79828F">
+            required for the getSupply, getLargestAccounts and
+          </text>
+          <text x="270" y="194" fontSize="9.5" fill="#79828F">
+            getTokenLargestAccounts modules
+          </text>
+
+          <line
+            x1="8"
+            y1="216"
+            x2="892"
+            y2="216"
+            stroke="#272D36"
+            strokeWidth="1"
+            strokeDasharray="3 4"
+          />
+
+          {/* ============ SUPERBANK ============ */}
+          <text x="8" y="240" fontSize="10.5" fontWeight="600" fill="#14F195">
+            Superbank: ledger history
+          </text>
+          {sources.map((label, i) =>
+            box(8, 256 + i * 38, 190, 30, label, null),
+          )}
+          {sources.map((label, i) =>
+            arrow(
+              `M 198 ${271 + i * 38} L 234 ${271 + i * 38} L 234 ${328} L 266 ${328}`,
+            ),
+          )}
+          {box(270, 300, 150, 56, "Superbank ingester", "ingests the ledger", {
+            green: true,
+          })}
+          {arrow("M 420 328 L 486 328")}
+          {box(490, 300, 160, 56, "ClickHouse", null)}
+          {arrow("M 650 328 L 686 328")}
+          {box(690, 300, 202, 56, "Superbank RPC server", "stateless", {
+            green: true,
+          })}
+
+          {box(270, 408, 150, 40, "Yellowstone gRPC", "stream", {
+            dashed: true,
+          })}
+          {arrow("M 420 428 L 486 428", true)}
+          {box(490, 408, 160, 40, "Head cache", "off by default", {
+            dashed: true,
+          })}
+          {arrow("M 650 428 L 791 428 L 791 360", true)}
+          <text x="270" y="474" fontSize="9.5" fill="#79828F">
+            serves recent slots: needed for getSignatureStatuses without
+          </text>
+          <text x="270" y="488" fontSize="9.5" fill="#79828F">
+            searchTransactionHistory, and for processed
+          </text>
+        </g>
+      </svg>
+    </Figure>
+  );
+}
