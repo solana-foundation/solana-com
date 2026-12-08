@@ -171,7 +171,7 @@ export function HomepageHero() {
         pointerX.set(event.clientX - bounds.left + 28);
         pointerY.set(event.clientY - bounds.top - 236);
       }}
-      className="relative z-[1] h-[450px] w-full bg-black md:h-[650px] lg:h-[850px]"
+      className="relative z-[1] h-[500px] w-full bg-black md:h-[650px] lg:h-[850px]"
     >
       {/* Host city skyline, alternating between Hong Kong and Miami */}
       <div
@@ -251,40 +251,56 @@ export function HomepageHero() {
       </motion.div>
 
       {/* 2027 events: each row links to its event and turns the globe to it */}
-      <ul className="absolute bottom-5 left-6 right-6 z-10 md:bottom-10 md:left-12 md:right-auto md:w-[460px] lg:bottom-14 lg:left-[260px] lg:w-[520px] 2xl:left-[395px]">
-        {HERO_EVENTS.map((event) => {
-          const className =
-            "group flex items-baseline justify-between gap-4 border-t border-white/15 py-3 text-white transition-colors hover:border-accelerate-green focus-visible:border-accelerate-green focus-visible:outline-none md:py-4";
-          const content = (
-            <>
-              <span className="text-[26px] font-light uppercase leading-none tracking-[1px] transition-transform duration-300 group-hover:translate-x-2 group-focus-visible:translate-x-2 md:text-[40px] lg:text-[48px]">
-                {t(`eventLineup.events.${event.messages}.city`)}
-              </span>
-              <span className="text-right text-[13px] leading-[1.2] text-accelerate-green md:text-[18px]">
-                {t(`eventLineup.events.${event.messages}.dateLocation`)}
-              </span>
-            </>
-          );
-          const handlers = {
-            onPointerEnter: () => setHoveredCity(event.city),
-            onPointerLeave: () => setHoveredCity(null),
-          };
+      <div className="absolute bottom-5 left-6 right-6 z-10 md:bottom-10 md:left-12 md:right-auto md:w-[460px] lg:bottom-14 lg:left-[260px] lg:w-[520px] 2xl:left-[395px]">
+        <ul>
+          {HERO_EVENTS.map((event) => {
+            const className =
+              "group flex items-baseline justify-between gap-4 border-t border-white/15 py-3 text-white transition-colors hover:border-accelerate-green focus-visible:border-accelerate-green focus-visible:outline-none md:py-4";
+            const content = (
+              <>
+                <span className="text-[26px] font-light uppercase leading-none tracking-[1px] transition-transform duration-300 group-hover:translate-x-2 group-focus-visible:translate-x-2 md:text-[40px] lg:text-[48px]">
+                  {t(`eventLineup.events.${event.messages}.city`)}
+                </span>
+                <span className="text-right text-[13px] leading-[1.2] text-accelerate-green md:text-[18px]">
+                  {t(`eventLineup.events.${event.messages}.dateLocation`)}
+                </span>
+              </>
+            );
+            const handlers = {
+              onPointerEnter: () => setHoveredCity(event.city),
+              onPointerLeave: () => setHoveredCity(null),
+            };
 
-          return (
-            <li key={event.city}>
-              {event.href.startsWith("#") ? (
-                <a href={event.href} className={className} {...handlers}>
-                  {content}
-                </a>
-              ) : (
-                <Link href={event.href} className={className} {...handlers}>
-                  {content}
-                </Link>
-              )}
-            </li>
-          );
-        })}
-      </ul>
+            return (
+              <li key={event.city}>
+                {event.href.startsWith("#") ? (
+                  <a href={event.href} className={className} {...handlers}>
+                    {content}
+                  </a>
+                ) : (
+                  <Link href={event.href} className={className} {...handlers}>
+                    {content}
+                  </Link>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+
+        {/* Accelerate's partner across the 2027 events */}
+        <div className="flex flex-col items-start gap-2 border-t border-white/15 pt-3 md:gap-3 md:pt-4">
+          <span className="text-[12px] leading-none text-accelerate-gray-100 md:text-[14px]">
+            {t("hero.partnerLabel")}
+          </span>
+          <Image
+            src={getImagePath("/images/consensus-logo.svg")}
+            alt={t("hero.partnerLogoAlt")}
+            width={205}
+            height={23}
+            className="h-4 w-auto md:h-5 lg:h-6"
+          />
+        </div>
+      </div>
 
       {/* City photo that follows the cursor over an event row (fine pointers only) */}
       <motion.div
