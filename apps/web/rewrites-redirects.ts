@@ -140,7 +140,7 @@ const dissolvedGuideRedirects: RedirectInput[] = withMdVariants([
   },
   {
     source: "/developers/guides/advanced/actions",
-    destination: "/docs/tools/actions",
+    destination: "/docs/tools",
   },
   {
     source: "/developers/guides/advanced/security-best-practices",
@@ -246,7 +246,7 @@ const dissolvedGuideRedirects: RedirectInput[] = withMdVariants([
   },
   {
     source: "/developers/guides/getstarted/actions",
-    destination: "/docs/tools/actions",
+    destination: "/docs/tools",
   },
   {
     source: "/developers/guides/getstarted/solana-token-airdrop-and-faucets",
@@ -341,7 +341,7 @@ const movedDocsRedirects: RedirectInput[] = withMdVariants([
   },
   {
     source: "/docs/advanced/actions",
-    destination: "/docs/tools/actions",
+    destination: "/docs/tools",
   },
   {
     source: "/developers/guides/token-extensions/confidential-transfer",
@@ -1369,6 +1369,10 @@ export default {
       destination: "https://launch.solana.com/products/contra",
     },
     {
+      source: "/solutions/actions",
+      destination: "/solutions",
+    },
+    {
       source: "/2024-outlook",
       destination: "/2024outlook",
     },
@@ -1413,15 +1417,15 @@ export default {
     // content redirects:
     {
       source: "/docs/actions",
-      destination: "/docs/tools/actions",
+      destination: "/docs/tools",
     },
     {
       source: "/docs/blinks",
-      destination: "/docs/tools/actions",
+      destination: "/docs/tools",
     },
     {
       source: "/docs/advanced/blinks",
-      destination: "/docs/tools/actions",
+      destination: "/docs/tools",
     },
     {
       source: "/docs/advanced",
