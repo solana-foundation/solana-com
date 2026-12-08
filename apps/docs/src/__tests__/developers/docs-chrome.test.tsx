@@ -5,7 +5,9 @@ import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import en from "../../../../../packages/i18n/messages/web/en/common.json";
 import docsConfig from "@@/content/docs.json";
+import elLabels from "@@/content/navigation/el/labels.json";
 import enNav from "@@/content/navigation/en.json";
+import jaLabels from "@@/content/navigation/ja/labels.json";
 
 vi.mock("@workspace/i18n/server", () => ({
   getTranslations: async ({
@@ -28,7 +30,6 @@ const {
   docsSearchHref,
   getDocsFooterColumns,
   getDocsTabs,
-  labelSlug,
 } = await import("@/data/developers/docs-nav");
 
 function renderWithIntl(ui: ReactElement, locale = "en") {
@@ -69,13 +70,19 @@ describe("docs tabs on /developers", () => {
     expect(tabs[5]!.label).toBe("Migrate to Solana");
   });
 
-  it("uses English labels and locale-prefixed hrefs in every locale", () => {
-    const tabs = getDocsTabs("ja");
-    expect(tabs[1]!.label).toBe("Payments");
-    expect(tabs[1]!.key).toBe(labelSlug("Payments"));
-    expect(tabs[1]!.href).toBe("/ja/developers/docs/payments");
-    expect(getDocsTabs("el")[0]!.label).toBe("Start here");
-  });
+  it.each([
+    ["ja", jaLabels.tabs.payments],
+    ["el", elLabels.tabs.payments],
+  ])(
+    "uses localized labels, stable keys and locale-prefixed hrefs for %s",
+    (locale, label) => {
+      expect(getDocsTabs(locale)[1]).toMatchObject({
+        label,
+        key: "payments",
+        href: `/${locale}/developers/docs/payments`,
+      });
+    },
+  );
 
   it("builds the search hand-off URLs", () => {
     expect(docsSearchHref("en")).toBe("/developers/docs?q=");
