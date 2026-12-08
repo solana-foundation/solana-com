@@ -12,12 +12,22 @@ export const STAGE_LABELS = {
   mainnetActivation: "Mainnet activation",
 } as const;
 
+/** Column headings for the stage dots; full names are in STAGE_LABELS. */
+export const STAGE_SHORT_LABELS = {
+  research: "Research",
+  implementation: "Code",
+  testing: "Testing",
+  securityReview: "Review",
+  mainnetActivation: "Mainnet",
+} as const;
+
+/** What a filled stage dot means: public evidence for that stage. */
 export const STAGE_DEFINITIONS = {
-  research: "Proposal or design work.",
-  implementation: "Code under development.",
-  testing: "Running in an identified test or environment.",
-  securityReview: "Review underway or complete, with its scope recorded.",
-  mainnetActivation: "Activation work, confirmed only by a dated record.",
+  research: "A design, proposal or research paper is published.",
+  implementation: "Code is public.",
+  testing: "A passing test is published, with its environment.",
+  securityReview: "A security review is published, with its scope.",
+  mainnetActivation: "A dated source confirms it is live on mainnet.",
 } as const;
 
 export const ENVIRONMENT_LABELS = {

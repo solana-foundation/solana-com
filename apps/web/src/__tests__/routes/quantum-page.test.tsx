@@ -20,7 +20,7 @@ describe("/quantum", () => {
       name: "What should I do today?",
     });
     const milestones = screen.getByRole("heading", {
-      name: "The roadmap",
+      name: "Countdown to March 31, 2027",
     });
     expect(
       today.compareDocumentPosition(milestones) &
@@ -94,27 +94,58 @@ describe("/quantum", () => {
     expect(screen.getByRole("heading", { name: /Squads/ })).toBeInTheDocument();
   });
 
-  it("keeps a passed target unverified and never shows success", () => {
-    renderAt("2027-04-02");
-    const roadmap = screen.getByRole("list", { name: "Roadmap" });
-    expect(within(roadmap).getByText(/Target date passed/)).toBeInTheDocument();
-    expect(within(roadmap).queryByText(/Active on mainnet/)).toBeNull();
-    // "Today" moves after the passed target.
-    const items = within(roadmap).getAllByRole("listitem");
-    const todayIndex = items.findIndex((item) =>
-      item.hasAttribute("aria-current"),
-    );
-    const targetIndex = items.findIndex((item) =>
-      item.textContent?.includes("Target: March 31, 2027"),
-    );
-    expect(todayIndex).toBeGreaterThan(targetIndex);
+  it("counts days to the target without inventing a cutoff time", () => {
+    renderAt("2027-03-30");
+    let countdown = screen.getByRole("group", {
+      name: "Asset security target",
+    });
+    expect(within(countdown).getByText("1")).toBeInTheDocument();
+    expect(within(countdown).getByText("day")).toBeInTheDocument();
+    expect(
+      within(countdown).getByText("Not yet live on mainnet"),
+    ).toBeInTheDocument();
+    cleanup();
+
+    renderAt("2027-03-31");
+    countdown = screen.getByRole("group", { name: "Asset security target" });
+    expect(within(countdown).getByText("0")).toBeInTheDocument();
   });
 
-  it("shows targets as not yet active before the date", () => {
-    renderAt("2027-03-31");
-    const roadmap = screen.getByRole("list", { name: "Roadmap" });
+  it("stops the countdown after the target and never shows success", () => {
+    renderAt("2027-04-02");
     expect(
-      within(roadmap).getAllByText("Not yet active on mainnet"),
-    ).toHaveLength(2);
+      screen.getByRole("heading", { name: "Target: March 31, 2027" }),
+    ).toBeInTheDocument();
+    const countdown = screen.getByRole("group", {
+      name: "Asset security target",
+    });
+    expect(
+      within(countdown).getByText(/Target date passed/),
+    ).toBeInTheDocument();
+    expect(within(countdown).queryByText(/^\d+$/)).toBeNull();
+    expect(within(countdown).queryByText(/Live on mainnet/)).toBeNull();
+  });
+
+  it("shows stage dots only for stages with public evidence", () => {
+    renderAt("2026-12-07");
+    const row = screen.getByRole("article", { name: "Larger transactions" });
+    expect(
+      within(row).getByText(/Mainnet activation: evidence published/),
+    ).toBeInTheDocument();
+    // Activation does not fill in the missing security review.
+    expect(
+      within(row).getByText(/Security review: no public evidence/),
+    ).toBeInTheDocument();
+  });
+
+  it("lists both planned changes with their targets", () => {
+    renderAt("2026-12-07");
+    expect(
+      screen.getByRole("heading", { name: "Recovery keys" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Quantumglow" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Target: End of 2027")).toBeInTheDocument();
   });
 });

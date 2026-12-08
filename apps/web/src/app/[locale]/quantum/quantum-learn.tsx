@@ -5,11 +5,14 @@ import {
   AccordionTrigger,
 } from "@workspace/ui/accordion";
 import {
+  QUANTUM_CAMPAIGNS,
   QUANTUM_FAQ,
   QUANTUM_SOURCES,
   QUANTUM_TECHNICAL_RESOURCES,
   QUANTUM_UPDATE_CHANNELS,
   QUANTUM_UPDATES,
+  QUANTUM_VIDEOS,
+  type LearnLink,
   type QuantumSourceId,
   type UpdateItem,
   type UpdateKind,
@@ -78,7 +81,10 @@ export function QuantumUpdates() {
     >
       <Container className="grid gap-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-16">
         <div className="flex flex-col gap-6">
-          <SectionHeader id="updates-title" title="Latest work">
+          <SectionHeader
+            id="updates-title"
+            title="Latest work on post-quantum Solana"
+          >
             <p>
               Official announcements appear on{" "}
               <SmartLink href={QUANTUM_UPDATE_CHANNELS.news}>
@@ -120,6 +126,35 @@ export function QuantumUpdates() {
   );
 }
 
+function LinkList({
+  title,
+  links,
+}: {
+  title: string;
+  links: readonly LearnLink[];
+}) {
+  if (!links.length) return null;
+  return (
+    <div className="flex flex-col gap-4">
+      <h3 className="nd-heading-xs text-white">{title}</h3>
+      <ul className="flex flex-col">
+        {links.map((link) => (
+          <li
+            key={link.url}
+            className="flex flex-col gap-0.5 border-t border-nd-border-light py-3"
+          >
+            <SmartLink href={link.url}>{link.title}</SmartLink>
+            <span className="text-sm text-nd-mid-em-text">
+              {link.publisher}
+              {link.published && `, ${formatDate(link.published)}`}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export function QuantumLearn() {
   return (
     <section
@@ -129,7 +164,7 @@ export function QuantumLearn() {
     >
       <Container className="grid gap-12 lg:grid-cols-[minmax(0,8fr)_minmax(0,4fr)] lg:gap-16">
         <div className="flex flex-col gap-8">
-          <SectionHeader id="faq-title" title="Questions" />
+          <SectionHeader id="faq-title" title="Learn and take part" />
           <Accordion type="multiple">
             {QUANTUM_FAQ.map((item) => (
               <AccordionItem
@@ -161,27 +196,34 @@ export function QuantumLearn() {
         <aside
           id="resources"
           aria-labelledby="resources-title"
-          className="flex scroll-mt-24 flex-col gap-6 lg:pt-2"
+          className="flex scroll-mt-24 flex-col gap-10 lg:pt-2"
         >
-          <h2 id="resources-title" className="nd-heading-xs text-white">
-            Technical reading
-          </h2>
-          <ul className="flex flex-col">
-            {QUANTUM_TECHNICAL_RESOURCES.map((id) => {
-              const source = QUANTUM_SOURCES[id];
-              return (
-                <li
-                  key={id}
-                  className="flex flex-col gap-0.5 border-t border-nd-border-light py-3"
-                >
-                  <SmartLink href={source.url}>{source.title}</SmartLink>
-                  <span className="text-sm text-nd-mid-em-text">
-                    {source.publisher}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
+          <LinkList
+            title="Hackathons and campaigns"
+            links={QUANTUM_CAMPAIGNS}
+          />
+          <LinkList title="Videos" links={QUANTUM_VIDEOS} />
+          <div className="flex flex-col gap-6">
+            <h3 id="resources-title" className="nd-heading-xs text-white">
+              Technical resources
+            </h3>
+            <ul className="flex flex-col">
+              {QUANTUM_TECHNICAL_RESOURCES.map((id) => {
+                const source = QUANTUM_SOURCES[id];
+                return (
+                  <li
+                    key={id}
+                    className="flex flex-col gap-0.5 border-t border-nd-border-light py-3"
+                  >
+                    <SmartLink href={source.url}>{source.title}</SmartLink>
+                    <span className="text-sm text-nd-mid-em-text">
+                      {source.publisher}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         </aside>
       </Container>
     </section>

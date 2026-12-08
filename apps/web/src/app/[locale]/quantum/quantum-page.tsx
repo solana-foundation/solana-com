@@ -3,7 +3,9 @@ import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { Button } from "@/app/components/ui/button";
 import { Container } from "@/component-library/container";
 import {
-  QUANTUM_AUDIENCE_GUIDANCE,
+  ASSET_SECURITY_TARGET,
+  CONSENSUS_TARGET,
+  CURRENT_SAFETY_STATEMENT,
   QUANTUM_SOURCES,
   QUANTUM_SPOTLIGHT,
   toIsoDate,
@@ -11,72 +13,54 @@ import {
 import { QuantumDashboard } from "./quantum-dashboard";
 import { QuantumDirectory } from "./quantum-directory";
 import { QuantumLearn, QuantumUpdates } from "./quantum-learn";
-import {
-  SectionHeader,
-  SourceLinks,
-  Status,
-  focusRingClass,
-  sectionClass,
-} from "./quantum-shared";
+import { SectionHeader, focusRingClass, sectionClass } from "./quantum-shared";
 import { QuantumToday } from "./quantum-today";
 
 const SECTIONS = [
   { href: "#today", label: "What to do today" },
-  { href: "#milestones", label: "Roadmap" },
+  { href: "#milestones", label: "Countdown and progress" },
   { href: "#coverage", label: "Coverage" },
-  { href: "#directory", label: "Ecosystem" },
-  { href: "#updates", label: "Updates" },
-  { href: "#faq", label: "FAQ" },
+  { href: "#directory", label: "Ecosystem readiness" },
+  { href: "#updates", label: "Latest work" },
+  { href: "#faq", label: "Learn and take part" },
 ];
-
-const holders = QUANTUM_AUDIENCE_GUIDANCE.find(
-  (guidance) => guidance.audience === "holders",
-)!;
 
 function Hero() {
   return (
     <section>
-      <Container className="flex flex-col gap-12 pb-16 pt-20 md:gap-16 md:pb-20 md:pt-32">
+      <Container className="flex flex-col gap-10 pb-16 pt-20 md:pb-20 md:pt-32">
         <div className="flex max-w-[880px] flex-col gap-6">
-          <h1 className="nd-heading-2xl">Quantum Solana</h1>
-          <p className="nd-body-xl max-w-[640px] text-nd-mid-em-text">
-            Core developers are upgrading Solana’s cryptography to protect
-            assets and consensus against future quantum threats.
+          <h1 className="nd-heading-2xl">Solana is going post-quantum</h1>
+          <p className="nd-body-xl max-w-[720px] text-nd-mid-em-text">
+            {CURRENT_SAFETY_STATEMENT} Core developers are building for a
+            post-quantum future, targeting post-quantum asset security on
+            mainnet by {ASSET_SECURITY_TARGET.label}, and post-quantum consensus
+            by the {CONSENSUS_TARGET.label.toLowerCase()}.
           </p>
         </div>
-
-        <div className="flex flex-col gap-6 border-t border-nd-border-light pt-8 lg:flex-row lg:items-end lg:justify-between">
-          <div className="flex max-w-[640px] flex-col gap-2">
-            <p className="nd-heading-s text-white">
-              <Status tone="confirmed">{holders.actionToday.text}</Status>
-            </p>
-            <SourceLinks ids={holders.actionToday.sourceIds} />
-          </div>
-          <div className="flex flex-wrap gap-3">
-            <Button
-              asChild
-              size="lg"
-              className="h-12 rounded-full bg-nd-cta px-5 text-nd-inverse hover:bg-nd-primary/90"
-            >
-              <a href="#today">
-                What to do today
-                <ArrowDown className="!size-4" aria-hidden="true" />
-              </a>
-            </Button>
-            <Button
-              asChild
-              size="lg"
-              variant="secondary-outline"
-              className="h-12 rounded-full px-5 text-white"
-            >
-              <a href={QUANTUM_SOURCES.foundationPostQuantum.url}>
-                Read the announcement
-              </a>
-            </Button>
-          </div>
+        <div className="flex flex-wrap gap-3">
+          <Button
+            asChild
+            size="lg"
+            className="h-12 rounded-full bg-nd-cta px-5 text-nd-inverse hover:bg-nd-primary/90"
+          >
+            <a href="#today">
+              What to do today
+              <ArrowDown className="!size-4" aria-hidden="true" />
+            </a>
+          </Button>
+          <Button
+            asChild
+            size="lg"
+            variant="secondary-outline"
+            className="h-12 rounded-full px-5 text-white"
+          >
+            <a href={QUANTUM_SOURCES.foundationPostQuantum.url}>
+              Read Solana’s post-quantum plan
+            </a>
+          </Button>
         </div>
-
-        <nav aria-label="On this page">
+        <nav aria-label="On this page" className="pt-2">
           <ul className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
             {SECTIONS.map((section) => (
               <li key={section.href}>
@@ -164,7 +148,7 @@ export function QuantumPage({
         <Container className="flex flex-col gap-10">
           <SectionHeader
             id="directory-title"
-            title="Post-quantum work across the ecosystem"
+            title="Ecosystem post-quantum readiness"
           >
             <p>
               Each capability has its own status. “Team-reported” means nobody

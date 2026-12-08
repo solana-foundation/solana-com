@@ -1,26 +1,28 @@
 import type { ReactNode } from "react";
+import { Plus } from "@boxicons/react/Plus";
 import {
   COVERAGE_LABELS,
   ENVIRONMENT_LABELS,
   EVIDENCE_TYPE_LABELS,
   QUANTUM_COVERAGE,
   QUANTUM_MILESTONES,
+  QUANTUM_PLANNED_CHANGES,
   QUANTUM_REVIEW_POLICY,
   STAGE_DEFINITIONS,
   STAGE_LABELS,
-  TRACK_LABELS,
+  STAGE_ORDER,
+  STAGE_SHORT_LABELS,
   getActivationState,
+  getDaysToTarget,
   getFreshness,
-  getReviewState,
-  toIsoDate,
+  getStageEvidence,
   type CoverageStatus,
   type Evidence,
-  type IsoDate,
   type Milestone,
   type QuantumMilestoneId,
   type QuantumSourceId,
   type Sourced,
-  type Track,
+  type Stage,
 } from "@/data/quantum";
 import { Container } from "@/component-library/container";
 import {
@@ -30,6 +32,7 @@ import {
   SourceLinks,
   Status,
   fieldLabelClass,
+  focusRingClass,
   formatDate,
   inlineLinkClass,
   sectionClass,
@@ -55,7 +58,7 @@ function ActivationStatus({
   if (state.kind === "confirmed") {
     return (
       <Status tone="confirmed">
-        Active on mainnet since{" "}
+        Live on mainnet since{" "}
         {formatDate(state.evidence.occurred ?? state.evidence.published!)}
       </Status>
     );
@@ -67,131 +70,159 @@ function ActivationStatus({
       </Status>
     );
   }
-  return <Status tone="pending">Not yet active on mainnet</Status>;
+  return <Status tone="pending">Not yet live on mainnet</Status>;
 }
 
-/* ── Roadmap ───────────────────────────────────────────────────────────── */
+/* ── Countdown ─────────────────────────────────────────────────────────── */
 
-type RoadmapPoint = {
-  key: string;
-  date: IsoDate;
-  when: string;
-  title: string;
-  kind: "done" | "today" | "target";
-  detail: ReactNode;
-};
-
-function evidenceDate(id: QuantumMilestoneId, type: Evidence["type"]) {
-  const item = getMilestone(id).evidence.find(
-    (evidence) => evidence.type === type,
-  );
-  return item?.occurred ?? item?.published;
-}
-
-function getRoadmap(now: Date): RoadmapPoint[] {
-  const points: RoadmapPoint[] = [];
-
-  const txV1 = evidenceDate("transaction-v1", "activation");
-  if (txV1) {
-    points.push({
-      key: "tx-v1",
-      date: txV1,
-      when: formatDate(txV1),
-      title: "Larger transactions live on mainnet",
-      kind: "done",
-      detail: "Transaction v1 makes room for post-quantum signatures.",
-    });
-  }
-  const prototype = evidenceDate("asset-security-mainnet", "testResult");
-  if (prototype) {
-    points.push({
-      key: "prototype",
-      date: prototype,
-      when: formatDate(prototype),
-      title: "Post-quantum prototype cluster runs",
-      kind: "done",
-      detail: "Every signature post-quantum, on a private test cluster.",
-    });
-  }
-  const targets = [
-    ["asset-security-mainnet", "Asset security on mainnet"],
-    ["quantumglow", "Consensus on mainnet"],
-  ] as const;
-  for (const [id, title] of targets) {
-    const milestone = getMilestone(id);
-    if (milestone.target.status !== "confirmed") continue;
-    points.push({
-      key: milestone.id,
-      date: milestone.target.value.lastDay,
-      when: `Target: ${milestone.target.value.label}`,
-      title,
-      kind: "target",
-      detail: <ActivationStatus milestone={milestone} now={now} />,
-    });
-  }
-
-  const today = toIsoDate(now);
-  const todayPoint: RoadmapPoint = {
-    key: "today",
-    date: today,
-    when: "Today",
-    title: "You are here",
-    kind: "today",
-    detail: (
-      <a href="#today" className={inlineLinkClass}>
-        See what to do today
-      </a>
-    ),
-  };
-  points.sort((a, b) => a.date.localeCompare(b.date));
-  const index = points.findIndex((point) => point.date > today);
-  points.splice(index === -1 ? points.length : index, 0, todayPoint);
-  return points;
-}
-
-const DOT_CLASS: Record<RoadmapPoint["kind"], string> = {
-  done: "bg-nd-highlight-green",
-  today: "bg-nd-highlight-lavendar ring-4 ring-nd-highlight-lavendar/25",
-  target: "border-2 border-white bg-nd-bg",
-};
-
-function Roadmap({ now }: { now: Date }) {
-  const points = getRoadmap(now);
+function Countdown({ now }: { now: Date }) {
+  const assets = getMilestone("asset-security-mainnet");
+  const consensus = getMilestone("quantumglow");
+  if (assets.target.status !== "confirmed") return null;
+  const target = assets.target.value;
+  const days = getDaysToTarget(target, now);
   return (
-    <ol
-      aria-label="Roadmap"
-      className="grid gap-8 md:auto-cols-fr md:grid-flow-col md:gap-6"
+    <div
+      role="group"
+      aria-label="Asset security target"
+      className="grid gap-10 border-y border-nd-border-light py-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16"
     >
-      {points.map((point, index) => (
-        <li
-          key={point.key}
-          aria-current={point.kind === "today" ? "step" : undefined}
-          className="relative flex flex-col gap-1.5 pl-8 md:pl-0 md:pt-10"
-        >
-          {index < points.length - 1 && (
+      <div className="flex flex-col gap-3">
+        {days !== null ? (
+          <p className="flex items-baseline gap-4">
+            <span className="text-[clamp(4.5rem,12vw,9rem)] font-medium leading-none tracking-tight text-white tabular-nums">
+              {days}
+            </span>
+            <span className="nd-body-xl text-nd-mid-em-text">
+              {days === 1 ? "day" : "days"}
+            </span>
+          </p>
+        ) : null}
+        <p className="nd-heading-s text-white">Target: {target.label}</p>
+        <p className="text-nd-mid-em-text">
+          Post-quantum asset security on mainnet. A development target, not a
+          guarantee and not a deadline for holders.
+        </p>
+      </div>
+
+      <dl className="flex flex-col gap-5 lg:pt-3">
+        <div className="flex flex-col gap-1.5">
+          <dt className={fieldLabelClass}>Verified progress</dt>
+          <dd className="flex flex-col gap-1.5 text-white">
+            <ActivationStatus milestone={assets} now={now} />
+            {assets.stage.status === "confirmed" && (
+              <span className="text-nd-mid-em-text">
+                Current stage: {STAGE_LABELS[assets.stage.value]}.{" "}
+                {assets.stageNote}
+              </span>
+            )}
+          </dd>
+        </div>
+        {consensus.target.status === "confirmed" && (
+          <div className="flex flex-col gap-1.5 border-t border-nd-border-light pt-5">
+            <dt className={fieldLabelClass}>Next target</dt>
+            <dd className="text-white">
+              Post-quantum consensus by the{" "}
+              {consensus.target.value.label.toLowerCase()}
+            </dd>
+          </div>
+        )}
+        <SourceLinks ids={assets.target.sourceIds} />
+      </dl>
+    </div>
+  );
+}
+
+/* ── Planned changes ───────────────────────────────────────────────────── */
+
+function PlannedChanges() {
+  return (
+    <div className="flex flex-col gap-8">
+      <p className="nd-body-l max-w-[720px] text-nd-mid-em-text">
+        Core developers are upgrading Solana’s cryptography to protect assets
+        and consensus against future quantum threats. They plan two changes:
+      </p>
+      <ul className="grid gap-x-12 md:grid-cols-2">
+        {QUANTUM_PLANNED_CHANGES.map((change) => {
+          const milestone = getMilestone(change.milestoneId);
+          return (
+            <li
+              key={change.title}
+              className="flex flex-col gap-2 border-t border-nd-border-light py-5"
+            >
+              <h3 className="nd-heading-xs text-white">{change.title}</h3>
+              <p className="leading-relaxed text-nd-mid-em-text">
+                {change.description}
+              </p>
+              {milestone.target.status === "confirmed" && (
+                <p className="text-sm text-white">
+                  Target: {milestone.target.value.label}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+/* ── Progress rows ─────────────────────────────────────────────────────── */
+
+const DOTS_GRID = "grid grid-cols-5";
+
+/** One-line status from the furthest stage with public evidence. */
+function evidencedStatus(milestone: QuantumMilestone, now: Date): ReactNode {
+  const activation = getActivationState(milestone, now);
+  if (activation.kind !== "notConfirmed") {
+    return <ActivationStatus milestone={milestone} now={now} />;
+  }
+  const stages = getStageEvidence(milestone.evidence);
+  if (stages.securityReview) return "Security review published";
+  if (stages.testing) {
+    const test = milestone.evidence.find(
+      (item) => item.type === "testResult" && item.outcome === "passed",
+    );
+    return test?.environment === "prototype"
+      ? "Tested on a private prototype"
+      : "Test results published";
+  }
+  if (stages.implementation) return "Code published";
+  if (stages.research) return "Research published";
+  return "No public evidence yet";
+}
+
+function StageDots({ stages }: { stages: Record<Stage, boolean> }) {
+  return (
+    <div className="relative">
+      <span
+        aria-hidden="true"
+        className="absolute left-[10%] right-[10%] top-1/2 h-px bg-nd-border-prominent"
+      />
+      <ol
+        aria-label="Stages with public evidence"
+        className={`relative ${DOTS_GRID}`}
+      >
+        {STAGE_ORDER.map((stage) => (
+          <li key={stage} className="flex flex-col items-center gap-1.5">
             <span
               aria-hidden="true"
-              className="absolute left-[5px] top-4 h-[calc(100%+2rem)] w-px bg-nd-border-prominent md:left-3 md:top-[5px] md:h-px md:w-[calc(100%+1.5rem)]"
+              className={`size-3 rounded-full ${
+                stages[stage]
+                  ? "bg-nd-highlight-lavendar"
+                  : "border border-nd-mid-em-text bg-nd-bg"
+              }`}
             />
-          )}
-          <span
-            aria-hidden="true"
-            className={`absolute left-0 top-1.5 size-3 rounded-full md:top-0 ${DOT_CLASS[point.kind]}`}
-          />
-          <span
-            className={`text-sm ${point.kind === "today" ? "text-nd-highlight-lavendar" : "text-nd-mid-em-text"}`}
-          >
-            {point.when}
-          </span>
-          <span className="font-medium text-white">{point.title}</span>
-          <span className="text-sm text-nd-mid-em-text">{point.detail}</span>
-        </li>
-      ))}
-    </ol>
+            <span className="sr-only">
+              {STAGE_LABELS[stage]}:{" "}
+              {stages[stage] ? "evidence published" : "no public evidence"}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </div>
   );
 }
-
-/* ── Milestones ────────────────────────────────────────────────────────── */
 
 function SourcedValue<T>({
   field,
@@ -222,33 +253,14 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-const EVIDENCE_NOUNS: Record<Evidence["type"], [string, string]> = {
-  specification: ["specification", "specifications"],
-  code: ["code link", "code links"],
-  testResult: ["test result", "test results"],
-  securityReview: ["security review", "security reviews"],
-  activation: ["activation record", "activation records"],
-};
-
-function evidenceSummary(evidence: readonly Evidence[]) {
-  if (!evidence.length) return "None published yet";
-  const counts = new Map<Evidence["type"], number>();
-  for (const item of evidence) {
-    counts.set(item.type, (counts.get(item.type) ?? 0) + 1);
-  }
-  const summary = [...counts]
-    .map(
-      ([type, count]) => `${count} ${EVIDENCE_NOUNS[type][count > 1 ? 1 : 0]}`,
-    )
-    .join(", ");
-  return summary;
-}
-
 function EvidenceList({ evidence }: { evidence: readonly Evidence[] }) {
+  if (!evidence.length) {
+    return <Status tone="unknown">No public evidence yet</Status>;
+  }
   return (
     <ul className="flex flex-col gap-4">
       {evidence.map((item) => (
-        <li key={item.url + item.label} className="flex flex-col gap-1 text-sm">
+        <li key={item.url + item.label} className="flex flex-col gap-1">
           <SmartLink href={item.url}>{item.label}</SmartLink>
           <span className="text-nd-mid-em-text">
             {EVIDENCE_TYPE_LABELS[item.type]}
@@ -270,7 +282,7 @@ function EvidenceList({ evidence }: { evidence: readonly Evidence[] }) {
   );
 }
 
-function MilestoneRow({
+function ProgressRow({
   milestone,
   now,
 }: {
@@ -278,96 +290,164 @@ function MilestoneRow({
   now: Date;
 }) {
   const titleId = `milestone-${milestone.id}`;
-  const review = getReviewState(milestone.evidence);
   const freshness = getFreshness(milestone, QUANTUM_REVIEW_POLICY, now);
+  const isEcosystem = milestone.track === "ecosystem";
   return (
     <article
       aria-labelledby={titleId}
-      className="grid gap-6 border-t border-nd-border-light py-8 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-12"
+      className="border-t border-nd-border-light"
     >
-      <div className="flex flex-col gap-3">
-        <h4 id={titleId} className="nd-heading-xs text-white">
-          {milestone.title}
-        </h4>
-        <p className="leading-relaxed text-nd-mid-em-text">
-          {milestone.protects}
-        </p>
-        <p className="text-sm text-white">
-          <ActivationStatus milestone={milestone} now={now} />
-        </p>
-        {freshness.needsReverification && (
-          <p className="text-sm text-nd-highlight-gold">
-            <Status tone="attention">
-              Re-verification due. Last verified{" "}
-              {formatDate(freshness.lastVerified)}
-            </Status>
-          </p>
-        )}
-        {freshness.conflict && (
-          <p className="text-sm text-nd-highlight-gold">
-            Sources disagree, under review: {freshness.conflict.note}
-          </p>
-        )}
-      </div>
+      <details className="group">
+        <summary
+          className={`grid cursor-pointer list-none gap-4 py-6 md:grid-cols-[minmax(0,1fr)_minmax(0,22rem)_1.5rem] md:items-center md:gap-8 [&::-webkit-details-marker]:hidden ${focusRingClass}`}
+        >
+          <div className="flex flex-col gap-1">
+            <h3 id={titleId} className="nd-heading-xs text-white">
+              {milestone.title}
+            </h3>
+            <p className="text-sm text-nd-mid-em-text">
+              {isEcosystem
+                ? "Tracked per product in the directory below"
+                : evidencedStatus(milestone, now)}
+            </p>
+            <p className="text-sm text-nd-mid-em-text">
+              Owner:{" "}
+              {milestone.owner.status === "confirmed"
+                ? milestone.owner.value
+                : "unconfirmed"}
+              {", "}target:{" "}
+              {milestone.target.status === "confirmed"
+                ? milestone.target.value.label
+                : "unconfirmed"}
+              {", "}updated {formatDate(milestone.lastUpdated)}
+            </p>
+            {(freshness.needsReverification || freshness.conflict) && (
+              <p className="text-sm text-nd-highlight-gold">
+                <Status tone="attention">
+                  {freshness.needsReverification
+                    ? `Re-verification due. Last verified ${formatDate(freshness.lastVerified)}`
+                    : "Sources disagree, under review"}
+                </Status>
+              </p>
+            )}
+          </div>
+          {isEcosystem ? (
+            <span aria-hidden="true" />
+          ) : (
+            <StageDots stages={getStageEvidence(milestone.evidence)} />
+          )}
+          <Plus
+            aria-hidden="true"
+            className="hidden size-5 justify-self-end text-nd-mid-em-text transition-transform group-open:rotate-45 motion-reduce:transition-none md:block"
+          />
+        </summary>
 
-      <div className="flex flex-col gap-6">
-        <dl className="grid grid-cols-2 gap-x-6 gap-y-5 sm:grid-cols-3">
-          <Fact label="Owner">
-            <SourcedValue field={milestone.owner} render={(value) => value} />
-          </Fact>
-          <Fact label="Target date">
-            <SourcedValue
-              field={milestone.target}
-              render={(value) => value.label}
-            />
-          </Fact>
-          <Fact label="Current stage">
-            <SourcedValue
-              field={milestone.stage}
-              render={(value) => STAGE_LABELS[value]}
-            />
-          </Fact>
-          <Fact label="Evidence">{evidenceSummary(milestone.evidence)}</Fact>
-          <Fact label="Security review">
-            {review.kind === "available" ? "Published" : "None published"}
-          </Fact>
-          <Fact label="Last updated">{formatDate(milestone.lastUpdated)}</Fact>
-          <div className="col-span-2 sm:col-span-3">
+        <div className="grid gap-8 pb-8 md:grid-cols-2 md:gap-12">
+          <dl className="flex flex-col gap-4">
+            <Fact label="About">{milestone.summary}</Fact>
+            <Fact label="What it protects">{milestone.protects}</Fact>
+            <Fact label="What it does not cover">{milestone.doesNotCover}</Fact>
+            <Fact label="Current stage">
+              <SourcedValue
+                field={milestone.stage}
+                render={(value) => STAGE_LABELS[value]}
+              />
+              {milestone.stageNote && (
+                <span className="mt-1 block text-nd-mid-em-text">
+                  {milestone.stageNote}
+                </span>
+              )}
+            </Fact>
             <Fact label="Next step">
               <SourcedValue
                 field={milestone.nextStep}
                 render={(value) => value}
               />
             </Fact>
-          </div>
-        </dl>
-
-        <Disclosure summary="Evidence and full details">
-          <div className="flex flex-col gap-6 border-l border-nd-border-prominent pl-5">
-            {milestone.evidence.length > 0 && (
-              <EvidenceList evidence={milestone.evidence} />
+            <Fact label="Complete when">
+              <ul className="list-disc pl-4">
+                {milestone.completionConditions.map((condition) => (
+                  <li key={condition}>{condition}</li>
+                ))}
+              </ul>
+            </Fact>
+            {milestone.owner.status === "unconfirmed" && (
+              <Fact label="Owner">
+                <SourcedValue
+                  field={milestone.owner}
+                  render={(value: string) => value}
+                />
+              </Fact>
             )}
-            <dl className="flex flex-col gap-4">
-              <Fact label="About">{milestone.summary}</Fact>
-              {milestone.stageNote && (
-                <Fact label="About the stage">{milestone.stageNote}</Fact>
+            {freshness.conflict && (
+              <Fact label="Sources disagree">{freshness.conflict.note}</Fact>
+            )}
+          </dl>
+          <dl className="flex flex-col gap-4">
+            <Fact label="Evidence">
+              {isEcosystem ? (
+                <a href="#directory" className={inlineLinkClass}>
+                  See the ecosystem directory
+                </a>
+              ) : (
+                <EvidenceList evidence={milestone.evidence} />
               )}
-              <Fact label="Does not cover">{milestone.doesNotCover}</Fact>
-              <Fact label="Complete when">
-                <ul className="list-disc pl-4">
-                  {milestone.completionConditions.map((condition) => (
-                    <li key={condition}>{condition}</li>
-                  ))}
-                </ul>
-              </Fact>
-              <Fact label="Sources checked">
-                {formatDate(milestone.lastVerified)}
-              </Fact>
-            </dl>
-          </div>
-        </Disclosure>
-      </div>
+            </Fact>
+            <Fact label="Sources checked">
+              {formatDate(milestone.lastVerified)}
+            </Fact>
+          </dl>
+        </div>
+      </details>
     </article>
+  );
+}
+
+function Progress({ now }: { now: Date }) {
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-col gap-3">
+        <h3 className="nd-heading-m text-white">Progress</h3>
+        <p className="max-w-[720px] text-nd-mid-em-text">
+          Each workstream moves through five stages. A stage counts only once
+          its evidence is public, and a later stage never fills in an earlier
+          one. Open a row for owner, next step and evidence.
+        </p>
+      </div>
+      <div>
+        <div
+          aria-hidden="true"
+          className="hidden gap-8 pb-3 text-xs text-nd-mid-em-text md:grid md:grid-cols-[minmax(0,1fr)_minmax(0,22rem)_1.5rem]"
+        >
+          <span>Workstream</span>
+          <span className={DOTS_GRID}>
+            {STAGE_ORDER.map((stage) => (
+              <span key={stage} className="text-center">
+                {STAGE_SHORT_LABELS[stage]}
+              </span>
+            ))}
+          </span>
+          <span />
+        </div>
+        {milestones.map((milestone) => (
+          <ProgressRow key={milestone.id} milestone={milestone} now={now} />
+        ))}
+      </div>
+      <Disclosure summary="What each stage means">
+        <dl className="grid max-w-[1000px] gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          {STAGE_ORDER.map((stage) => (
+            <div key={stage} className="flex flex-col gap-1">
+              <dt className="text-sm font-medium text-white">
+                {STAGE_LABELS[stage]}
+              </dt>
+              <dd className="text-sm text-nd-mid-em-text">
+                {STAGE_DEFINITIONS[stage]}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </Disclosure>
+    </div>
   );
 }
 
@@ -418,17 +498,16 @@ function Coverage() {
   );
 }
 
+function countdownTitle(now: Date) {
+  const target = getMilestone("asset-security-mainnet");
+  if (target.target.status !== "confirmed") return "Progress";
+  const { label } = target.target.value;
+  return getDaysToTarget(target.target.value, now) === null
+    ? `Target: ${label}`
+    : `Countdown to ${label}`;
+}
+
 /* ── Section ───────────────────────────────────────────────────────────── */
-
-const TRACK_ORDER: Track[] = ["assets", "ecosystem", "consensus"];
-
-const TRACK_INTROS: Record<Track, string> = {
-  assets: "Protects accounts and the assets in them.",
-  ecosystem:
-    "Support in individual wallets, apps, exchanges and custodians, tracked separately from protocol activation.",
-  consensus:
-    "Protects the signatures validators use to agree on blocks. Separate from key registration.",
-};
 
 export function QuantumDashboard({ now }: { now: Date }) {
   return (
@@ -438,65 +517,13 @@ export function QuantumDashboard({ now }: { now: Date }) {
       className={sectionClass}
     >
       <Container className="flex flex-col gap-16 md:gap-20">
-        <div className="flex flex-col gap-12">
-          <SectionHeader id="milestones-title" title="The roadmap">
-            <p>
-              Dates are development targets, not guarantees and not deadlines
-              for holders. A status changes only when a dated source confirms
-              it.
-            </p>
-          </SectionHeader>
-          <Roadmap now={now} />
+        <div className="flex flex-col gap-10">
+          <SectionHeader id="milestones-title" title={countdownTitle(now)} />
+          <Countdown now={now} />
+          <PlannedChanges />
         </div>
-
-        {TRACK_ORDER.map((track) => (
-          <div key={track} className="flex flex-col gap-4">
-            <div className="flex max-w-[720px] flex-col gap-2">
-              <h3 className="nd-heading-m text-white">{TRACK_LABELS[track]}</h3>
-              <p className="text-nd-mid-em-text">{TRACK_INTROS[track]}</p>
-            </div>
-            <div>
-              {milestones
-                .filter((milestone) => milestone.track === track)
-                .map((milestone) => (
-                  <MilestoneRow
-                    key={milestone.id}
-                    milestone={milestone}
-                    now={now}
-                  />
-                ))}
-            </div>
-            {track === "assets" && (
-              <div className="pt-8">
-                <Coverage />
-              </div>
-            )}
-          </div>
-        ))}
-
-        <Disclosure summary="How progress stages are defined">
-          <div className="flex max-w-[960px] flex-col gap-4">
-            <p className="text-sm text-nd-mid-em-text">
-              A stage names the current work. It does not mean every earlier
-              stage is finished, so security review and mainnet status are shown
-              separately.
-            </p>
-            <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-              {(Object.keys(STAGE_LABELS) as (keyof typeof STAGE_LABELS)[]).map(
-                (stage) => (
-                  <div key={stage} className="flex flex-col gap-1">
-                    <dt className="text-sm font-medium text-white">
-                      {STAGE_LABELS[stage]}
-                    </dt>
-                    <dd className="text-sm text-nd-mid-em-text">
-                      {STAGE_DEFINITIONS[stage]}
-                    </dd>
-                  </div>
-                ),
-              )}
-            </dl>
-          </div>
-        </Disclosure>
+        <Progress now={now} />
+        <Coverage />
       </Container>
     </section>
   );

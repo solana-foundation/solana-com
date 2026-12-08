@@ -95,3 +95,15 @@ Add a `DirectoryEntry` to `QUANTUM_DIRECTORY` with one `Capability` per distinct
 feature. Readiness belongs to a capability in an environment, not to a company.
 Set `companyId` when the team exists in `@workspace/ecosystem-data` so the
 shared logo is used.
+
+## Progress dots, countdown, videos and campaigns
+
+- Each progress row fills a stage dot only when that stage has public evidence:
+  `specification` (research), `code`, a passing `testResult`, a `securityReview`
+  with scope, or dated mainnet `activation`. A later stage never fills an
+  earlier one.
+- The countdown counts whole days to `ASSET_SECURITY_TARGET.lastDay` (UTC). It
+  stops after that day and shows the verified status instead. Change the target
+  in `records.ts`, with a dated `QUANTUM_UPDATES` entry.
+- Add published videos to `QUANTUM_VIDEOS` and live hackathons or campaigns to
+  `QUANTUM_CAMPAIGNS`. Each list only appears once it has an entry.

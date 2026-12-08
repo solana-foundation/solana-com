@@ -5,6 +5,8 @@ import type {
   DirectoryEntry,
   FaqItem,
   Milestone,
+  LearnLink,
+  PlannedChange,
   ReviewPolicy,
   Spotlight,
   Target,
@@ -33,7 +35,7 @@ export const QUANTUM_REVIEW_POLICY: ReviewPolicy = {
 
 /** Shown in the hero, holder guidance and FAQ. Source: foundationPostQuantum. */
 export const CURRENT_SAFETY_STATEMENT =
-  "Assets on Solana are safe today against known attacks.";
+  "Assets on Solana are safe against known attacks today.";
 
 /* ── Targets ───────────────────────────────────────────────────────────── */
 
@@ -51,137 +53,11 @@ export const CONSENSUS_TARGET: Target = {
 
 export const QUANTUM_MILESTONES = [
   {
-    id: "asset-security-mainnet",
-    track: "assets",
-    title: "Post-quantum asset security on mainnet",
-    summary:
-      "Phase 1 of the plan: let account holders secure assets with post-quantum keys on Solana mainnet.",
-    owner: {
-      status: "confirmed",
-      value: "Anza",
-      sourceIds: ["anzaPostQuantumPath"],
-    },
-    target: {
-      status: "confirmed",
-      value: ASSET_SECURITY_TARGET,
-      sourceIds: ["foundationPostQuantum", "anzaPostQuantumPath"],
-    },
-    stage: {
-      status: "confirmed",
-      value: "testing",
-      sourceIds: ["anzaPostQuantumPath"],
-    },
-    stageNote:
-      "A private prototype cluster runs every signature on post-quantum cryptography. It is not a public test network.",
-    nextStep: {
-      status: "confirmed",
-      value:
-        "Make a post-quantum cluster publicly available, then test higher security levels and hash-based schemes on it.",
-      sourceIds: ["anzaPostQuantumPath"],
-    },
-    protects:
-      "Accounts whose holders register post-quantum keys. If Ed25519 is broken, the network can stop accepting Ed25519 signatures and accept the registered keys instead, without moving funds.",
-    doesNotCover:
-      "Consensus (see Quantumglow), accounts that have not registered keys, and programs that verify signatures themselves, such as bridges.",
-    completionConditions: [
-      "A dated primary source confirms the PQ Key Registry is active on mainnet.",
-      "Wallets have published instructions for holders to register keys.",
-    ],
-    evidence: [
-      {
-        type: "testResult",
-        label: "Prototype cluster run, December 1, 2026",
-        url: "https://www.anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era",
-        sourceId: "anzaPostQuantumPath",
-        published: "2026-12-03",
-        occurred: "2026-12-01",
-        lastVerified: "2026-12-07",
-        environment: "prototype",
-        outcome: "passed",
-        scope:
-          "About 18,400 TPS of simple transfers over a 6-hour run, each signed with Falcon-512. Votes used Ax; gossip and block propagation used Falcon-512.",
-        limitations:
-          "Ten machines: eight validators and two load generators. Not a mainnet performance projection. Hash-based consensus costs grow with validator count, which eight validators cannot show.",
-      },
-      {
-        type: "code",
-        label: "Ed25519-PoKoS",
-        url: "https://github.com/anza-xyz/cryptography/tree/master/experimental/ed25519-pokos",
-        sourceId: "pokosCode",
-        lastVerified: "2026-12-07",
-        scope:
-          "Experimental zero-knowledge proof that a seed-derived Ed25519 key is yours without revealing the key or seed.",
-        limitations: "Marked experimental in the repository.",
-      },
-      {
-        type: "code",
-        label: "Falcon in solana-sdk (open pull request)",
-        url: "https://github.com/anza-xyz/solana-sdk/pull/537",
-        sourceId: "anzaFalconPr",
-        published: "2026-01-26",
-        lastVerified: "2026-12-07",
-        scope: "Falcon signatures for the Solana SDK, from liboqs.",
-        limitations: "Open, not merged, when last verified.",
-      },
-      {
-        type: "code",
-        label: "Falcon verification in Firedancer (closed pull request)",
-        url: "https://github.com/firedancer-io/firedancer/pull/9446",
-        sourceId: "firedancerFalconPr",
-        published: "2026-04-22",
-        lastVerified: "2026-12-07",
-        scope: "Falcon signature verification for the Firedancer client.",
-        limitations: "Closed without merging when last verified.",
-      },
-    ],
-    lastUpdated: "2026-12-07",
-    lastVerified: "2026-12-07",
-  },
-  {
-    id: "pq-key-registry",
-    track: "assets",
-    title: "PQ Key Registry (recovery keys)",
-    summary:
-      "A new native program that links an account’s Ed25519 key to post-quantum keys registered in advance, under several schemes at once.",
-    owner: {
-      status: "confirmed",
-      value: "Anza",
-      sourceIds: ["anzaPostQuantumPath"],
-    },
-    target: {
-      status: "confirmed",
-      value: { label: "Q1 2027", lastDay: "2027-03-31" },
-      sourceIds: ["foundationPostQuantum"],
-    },
-    stage: {
-      status: "confirmed",
-      value: "implementation",
-      sourceIds: ["anzaPostQuantumPath"],
-    },
-    stageNote:
-      "Anza says it is implementing the program. No public code, specification or test environment for it has been published.",
-    nextStep: {
-      status: "unconfirmed",
-      note: "No dated next deliverable has been announced.",
-    },
-    protects:
-      "The link between each registered account and its post-quantum keys. A wallet registers a 32-byte commitment to keys it derives from the existing seed phrase. After a switch, the account keeps its address.",
-    doesNotCover:
-      "Accounts that have not registered, and keys imported without a seed phrase until their separate migration path is published.",
-    completionConditions: [
-      "A dated primary source confirms the program is active on mainnet.",
-      "Registration instructions for wallets are published.",
-    ],
-    evidence: [],
-    lastUpdated: "2026-12-07",
-    lastVerified: "2026-12-07",
-  },
-  {
     id: "transaction-v1",
     track: "assets",
-    title: "Transaction v1 (SIMD-0385)",
+    title: "Larger transactions",
     summary:
-      "A transaction format that raised the maximum transaction size from 1,232 to 4,096 bytes, enough for Falcon, XMSS and the smallest ML-DSA signatures.",
+      "Transaction v1 (SIMD-0385) raised the maximum transaction size from 1,232 to 4,096 bytes, enough for Falcon, XMSS and the smallest ML-DSA signatures.",
     owner: {
       status: "unconfirmed",
       note: "The proposal lists its authors; a delivery owner is not stated.",
@@ -234,57 +110,164 @@ export const QUANTUM_MILESTONES = [
     lastVerified: "2026-12-07",
   },
   {
-    id: "simd-0579",
+    id: "asset-security-mainnet",
     track: "assets",
-    title: "Keccak-p[1600] syscall (SIMD-0579)",
+    title: "Post-quantum signatures",
     summary:
-      "A proposed syscall to cut the compute cost of verifying post-quantum signatures in onchain programs.",
+      "Phase 1: post-quantum signatures that let holders secure assets on Solana mainnet.",
     owner: {
-      status: "unconfirmed",
-      note: "The proposal lists David Rubin (Jump) and two other authors; a delivery owner is not stated.",
+      status: "confirmed",
+      value: "Anza",
+      sourceIds: ["anzaPostQuantumPath"],
     },
     target: {
       status: "confirmed",
-      value: { label: "Q1 2027", lastDay: "2027-03-31" },
-      sourceIds: ["foundationPostQuantum"],
+      value: ASSET_SECURITY_TARGET,
+      sourceIds: ["foundationPostQuantum", "anzaPostQuantumPath"],
     },
     stage: {
       status: "confirmed",
-      value: "research",
-      sourceIds: ["simd0579"],
+      value: "testing",
+      sourceIds: ["anzaPostQuantumPath"],
     },
-    stageNote: "The proposal’s status is Idea.",
+    stageNote:
+      "A private prototype cluster runs every signature on post-quantum cryptography. It is not a public test network.",
     nextStep: {
       status: "confirmed",
-      value: "Review and acceptance through the SIMD process.",
-      sourceIds: ["simd0579"],
+      value:
+        "Make a post-quantum cluster publicly available, then test higher security levels and hash-based schemes on it.",
+      sourceIds: ["anzaPostQuantumPath"],
     },
     protects:
-      "Nothing on its own. The Foundation announcement says it halves the cost of onchain post-quantum signature schemes.",
-    doesNotCover: "Key registration or consensus.",
+      "Accounts whose holders register post-quantum keys. If Ed25519 is broken, the network can stop accepting Ed25519 signatures and accept the registered keys instead, without moving funds.",
+    doesNotCover:
+      "Consensus (see Quantumglow), accounts that have not registered keys, and programs that verify signatures themselves, such as bridges.",
     completionConditions: [
-      "The SIMD is accepted, and a dated primary source confirms the feature is active on mainnet.",
+      "A dated primary source confirms post-quantum transaction signatures and the PQ Key Registry are active on mainnet.",
+      "Wallets have published instructions for holders to register keys.",
     ],
     evidence: [
       {
         type: "specification",
-        label: "SIMD-0579",
-        url: "https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0579-keccak-p1600-syscall.md",
-        sourceId: "simd0579",
-        published: "2026-07-08",
+        label: "Securing Solana Against a Powerful Quantum Adversary",
+        url: "https://www.anza.xyz/blog/securing-solana-against-a-powerful-quantum-adversary",
+        sourceId: "anzaQuantumAdversary",
         lastVerified: "2026-12-07",
-        scope: "Proposed Keccak-p[1600] syscall. Status: Idea.",
+        scope: "Anza research on post-quantum signature schemes for Solana.",
+      },
+      {
+        type: "specification",
+        label: "Quantum Migration Paths for Solana",
+        url: "https://jumpcrypto.com/resources/quantum-migration-paths-for-solana",
+        sourceId: "jumpMigrationPaths",
+        lastVerified: "2026-12-07",
+        scope: "Firedancer (Jump) research on migration paths.",
+      },
+      {
+        type: "code",
+        label: "Falcon in solana-sdk (open pull request)",
+        url: "https://github.com/anza-xyz/solana-sdk/pull/537",
+        sourceId: "anzaFalconPr",
+        published: "2026-01-26",
+        lastVerified: "2026-12-07",
+        scope: "Falcon signatures for the Solana SDK, from liboqs.",
+        limitations: "Open, not merged, when last verified.",
+      },
+      {
+        type: "code",
+        label: "Falcon verification in Firedancer (closed pull request)",
+        url: "https://github.com/firedancer-io/firedancer/pull/9446",
+        sourceId: "firedancerFalconPr",
+        published: "2026-04-22",
+        lastVerified: "2026-12-07",
+        scope: "Falcon signature verification for the Firedancer client.",
+        limitations: "Closed without merging when last verified.",
+      },
+      {
+        type: "testResult",
+        label: "Prototype cluster run, December 1, 2026",
+        url: "https://www.anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era",
+        sourceId: "anzaPostQuantumPath",
+        published: "2026-12-03",
+        occurred: "2026-12-01",
+        lastVerified: "2026-12-07",
+        environment: "prototype",
+        outcome: "passed",
+        scope:
+          "About 18,400 TPS of simple transfers over a 6-hour run, each signed with Falcon-512.",
+        limitations:
+          "Ten machines: eight validators and two load generators. Not a mainnet performance projection.",
       },
     ],
-    lastUpdated: "2026-12-07",
+    lastUpdated: "2026-12-08",
+    lastVerified: "2026-12-07",
+  },
+  {
+    id: "pq-key-registry",
+    track: "assets",
+    title: "Wallet migration",
+    summary:
+      "Recovery keys: a new native program, the PQ Key Registry, lets wallets pre-register post-quantum keys under several schemes. If one scheme breaks, the network stops accepting it and moves to a key the holder still has.",
+    owner: {
+      status: "confirmed",
+      value: "Anza",
+      sourceIds: ["anzaPostQuantumPath"],
+    },
+    target: {
+      status: "confirmed",
+      value: { label: "March 2027", lastDay: "2027-03-31" },
+      sourceIds: ["foundationPostQuantum"],
+    },
+    stage: {
+      status: "confirmed",
+      value: "implementation",
+      sourceIds: ["anzaPostQuantumPath"],
+    },
+    stageNote:
+      "Anza says it is implementing the program. Its code and a test environment have not been published.",
+    nextStep: {
+      status: "unconfirmed",
+      note: "No dated next deliverable has been announced.",
+    },
+    protects:
+      "The link between each registered account and its post-quantum keys. A wallet registers a 32-byte commitment to keys it derives from the existing seed phrase. After a switch, the account keeps its address.",
+    doesNotCover:
+      "Accounts that have not registered, and keys imported without a seed phrase until their separate migration path is published.",
+    completionConditions: [
+      "A dated primary source confirms the program is active on mainnet.",
+      "Registration instructions for wallets are published.",
+    ],
+    evidence: [
+      {
+        type: "specification",
+        label: "PQ Key Registry design",
+        url: "https://www.anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era",
+        sourceId: "anzaPostQuantumPath",
+        published: "2026-12-03",
+        lastVerified: "2026-12-07",
+        scope: "How wallets derive, register and switch to post-quantum keys.",
+      },
+      {
+        type: "code",
+        label: "Ed25519-PoKoS",
+        url: "https://github.com/anza-xyz/cryptography/tree/master/experimental/ed25519-pokos",
+        sourceId: "pokosCode",
+        lastVerified: "2026-12-07",
+        scope:
+          "Experimental zero-knowledge proof that a seed-derived Ed25519 key is yours without revealing the key or seed.",
+        limitations:
+          "Marked experimental. This is the ownership proof, not the registry program.",
+      },
+    ],
+    lastUpdated: "2026-12-08",
     lastVerified: "2026-12-07",
   },
   {
     id: "quantumglow",
     track: "consensus",
-    title: "Quantumglow consensus upgrade",
+    title: "Consensus",
     summary:
-      "Phase 2: replace the BLS12-381 signatures in Alpenglow consensus with Ax, a hash-based scheme modeled on XMSS.",
+      "Quantumglow: Anza is replacing the elliptic-curve (BLS12-381) signatures in consensus with Ax, a hash-based scheme modeled on XMSS.",
     owner: {
       status: "confirmed",
       value: "Anza",
@@ -301,7 +284,7 @@ export const QUANTUM_MILESTONES = [
       sourceIds: ["anzaQuantumglow"],
     },
     stageNote:
-      "The design is published as research. The private prototype cluster already signs votes with Ax; that is a test of the scheme, not of the full upgrade.",
+      "The design is published as research. The prototype cluster already signs votes with Ax; that tests the scheme, not the full upgrade.",
     nextStep: {
       status: "unconfirmed",
       note: "No implementation milestone has been announced.",
@@ -330,16 +313,89 @@ export const QUANTUM_MILESTONES = [
         url: "https://www.anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era",
         sourceId: "anzaPostQuantumPath",
         published: "2026-12-03",
+        occurred: "2026-12-01",
+        lastVerified: "2026-12-07",
+        environment: "prototype",
+        outcome: "passed",
+        scope: "Eight validators reached consensus with Ax-signed votes.",
+        limitations:
+          "Tests the signature scheme, not the full Quantumglow upgrade. Eight validators cannot show how consensus traffic grows with validator count.",
+      },
+    ],
+    lastUpdated: "2026-12-08",
+    lastVerified: "2026-12-07",
+  },
+  {
+    id: "networking-applications",
+    track: "consensus",
+    title: "Networking and applications",
+    summary:
+      "Post-quantum signatures for validator networking (gossip, block propagation, connections) and cheaper verification for onchain programs.",
+    owner: {
+      status: "unconfirmed",
+      note: "Anza runs the prototype; SIMD-0579 lists David Rubin (Jump) and two other authors.",
+    },
+    target: {
+      status: "confirmed",
+      value: { label: "Q1 2027 for SIMD-0579", lastDay: "2027-03-31" },
+      sourceIds: ["foundationPostQuantum"],
+    },
+    stage: {
+      status: "confirmed",
+      value: "research",
+      sourceIds: ["simd0579"],
+    },
+    stageNote:
+      "SIMD-0579, a Keccak-p[1600] syscall to cut the cost of onchain post-quantum verification, has status Idea.",
+    nextStep: {
+      status: "confirmed",
+      value:
+        "Replace the QUIC key exchange and test workloads closer to real traffic.",
+      sourceIds: ["anzaPostQuantumPath"],
+    },
+    protects:
+      "Messages between validators, and programs that verify post-quantum signatures onchain.",
+    doesNotCover:
+      "Bridges and other programs that check signatures themselves; they need their own upgrade path.",
+    completionConditions: [
+      "Dated primary sources confirm post-quantum networking and SIMD-0579 are active on mainnet.",
+    ],
+    evidence: [
+      {
+        type: "specification",
+        label: "SIMD-0579: Keccak-p[1600] syscall",
+        url: "https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0579-keccak-p1600-syscall.md",
+        sourceId: "simd0579",
+        published: "2026-07-08",
+        lastVerified: "2026-12-07",
+        scope: "Proposed syscall. Status: Idea.",
+      },
+      {
+        type: "specification",
+        label: "Falcon verification preprint (Firedancer)",
+        url: "https://eprint.iacr.org/2026/1539",
+        sourceId: "firedancerFalconPreprint",
+        published: "2026-07-30",
+        lastVerified: "2026-12-07",
+        scope: "Fast Falcon signature verification.",
+      },
+      {
+        type: "testResult",
+        label: "Post-quantum networking on the prototype cluster",
+        url: "https://www.anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era",
+        sourceId: "anzaPostQuantumPath",
+        published: "2026-12-03",
+        occurred: "2026-12-01",
         lastVerified: "2026-12-07",
         environment: "prototype",
         outcome: "passed",
         scope:
-          "Eight validators reached consensus with Ax-signed votes during the December 1, 2026 run.",
+          "Gossip and block propagation signed with Falcon-512; validator connections used ML-KEM key exchange.",
         limitations:
-          "Eight validators cannot show how hash-based consensus traffic grows with validator count.",
+          "Private ten-machine prototype. QUIC key exchange not yet replaced.",
       },
     ],
-    lastUpdated: "2026-12-07",
+    lastUpdated: "2026-12-08",
     lastVerified: "2026-12-07",
   },
   {
@@ -379,6 +435,26 @@ export const QUANTUM_MILESTONES = [
 ] as const satisfies readonly Milestone<S>[];
 
 export type QuantumMilestoneId = (typeof QUANTUM_MILESTONES)[number]["id"];
+
+/* ── Planned changes ───────────────────────────────────────────────────── */
+
+/** The two protocol changes, as the Foundation announcement describes them. */
+export const QUANTUM_PLANNED_CHANGES = [
+  {
+    title: "Recovery keys",
+    description:
+      "Users will be able to pre-register recovery keys under several post-quantum signature schemes. If one scheme breaks, the network will stop accepting it and move to a key the user still holds.",
+    milestoneId: "pq-key-registry",
+    sourceIds: ["foundationPostQuantum"],
+  },
+  {
+    title: "Quantumglow",
+    description:
+      "Anza is developing Quantumglow, which replaces the elliptic-curve signatures in consensus with hash-based ones.",
+    milestoneId: "quantumglow",
+    sourceIds: ["foundationPostQuantum"],
+  },
+] as const satisfies readonly PlannedChange[];
 
 /* ── Ecosystem directory ───────────────────────────────────────────────── */
 
@@ -614,7 +690,11 @@ export const QUANTUM_AUDIENCE_GUIDANCE = [
         url: "https://github.com/blueshift-gg/solana-falcon512",
       },
     ],
-    milestoneIds: ["pq-key-registry", "transaction-v1", "simd-0579"],
+    milestoneIds: [
+      "pq-key-registry",
+      "transaction-v1",
+      "networking-applications",
+    ],
   },
   {
     audience: "exchanges",
@@ -824,8 +904,7 @@ export const QUANTUM_FAQ = [
 export const QUANTUM_UPDATES = [
   {
     date: "2026-12-03",
-    title:
-      "Solana Is Going Post-Quantum: targets March 31, 2027 for asset security",
+    title: "Solana shares its plan for post-quantum readiness by March 2027",
     kind: "official",
     sourceId: "foundationPostQuantum",
   },
@@ -836,39 +915,61 @@ export const QUANTUM_UPDATES = [
     sourceId: "anzaPostQuantumPath",
   },
   {
-    date: "2026-10-09",
-    title: "Blueshift merges ML-DSA-44 and Winternitz/XMSS signers into Vector",
+    date: "2026-10-13",
+    title:
+      "Squads, Solana’s largest multisig provider, adds post-quantum signatures in a test",
     kind: "ecosystem",
-    sourceId: "vectorPqPr",
+    sourceId: "foundationPostQuantum",
+    url: "https://x.com/gansersol/status/2110056332023714037",
+  },
+  {
+    date: "2026-10-11",
+    title:
+      "The first prototype Solana cluster runs with post-quantum signatures at 18.5k TPS",
+    kind: "coreDeveloper",
+    sourceId: "foundationPostQuantum",
   },
   {
     date: "2026-09-15",
     title:
-      "Transaction v1 goes live on mainnet, raising the size limit to 4,096 bytes",
+      "Transaction v1 goes live, raising the maximum transaction size from 1,232 B to 4,096 B",
     kind: "official",
     sourceId: "foundationPostQuantum",
+    url: "https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md",
+  },
+  {
+    date: "2026-09-13",
+    title: "Blueshift adds ML-DSA to Vector to help secure funds on Solana",
+    kind: "ecosystem",
+    sourceId: "foundationPostQuantum",
+    url: "https://github.com/blueshift-gg/vector/pull/13",
   },
   {
     date: "2026-07-30",
-    title: "Anza publishes Quantumglow, a post-quantum design for consensus",
+    title: "Firedancer publishes a preprint on efficient Falcon verification",
+    kind: "coreDeveloper",
+    sourceId: "foundationPostQuantum",
+    url: "https://eprint.iacr.org/2026/1539",
+  },
+  {
+    date: "2026-07-30",
+    title:
+      "Anza publishes Quantumglow, an upgrade to Alpenglow that makes consensus quantum secure",
     kind: "coreDeveloper",
     sourceId: "anzaQuantumglow",
   },
   {
-    date: "2026-07-30",
-    title: "Firedancer publishes a preprint on fast Falcon verification",
+    date: "2026-07-09",
+    title:
+      "SIMD-0579 proposes a Keccak-p1600 syscall to cut the cost of onchain post-quantum signatures",
     kind: "coreDeveloper",
-    sourceId: "firedancerFalconPreprint",
-  },
-  {
-    date: "2026-07-08",
-    title: "SIMD-0579 proposes a Keccak-p[1600] syscall",
-    kind: "coreDeveloper",
-    sourceId: "simd0579",
+    sourceId: "foundationPostQuantum",
+    url: "https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0579-keccak-p1600-syscall.md",
   },
   {
     date: "2026-05-02",
-    title: "Blueshift publishes Falcon-512 for onchain programs",
+    title:
+      "Blueshift publishes a Falcon implementation for onchain programs, such as a post-quantum vault",
     kind: "ecosystem",
     sourceId: "foundationPostQuantum",
     url: "https://github.com/blueshift-gg/solana-falcon512",
@@ -881,7 +982,8 @@ export const QUANTUM_UPDATES = [
   },
   {
     date: "2026-04-08",
-    title: "Anza publishes Ed25519-PoKoS",
+    title:
+      "Anza creates Ed25519-PoKoS, a zero-knowledge proof of key ownership usable even after a curve break",
     kind: "coreDeveloper",
     sourceId: "foundationPostQuantum",
     url: "https://github.com/anza-xyz/cryptography/tree/master/experimental/ed25519-pokos",
@@ -908,6 +1010,14 @@ export const QUANTUM_SPOTLIGHT = {
   },
   sourceId: "blueshiftQday",
 } as const satisfies Spotlight<S>;
+
+/* ── Learn and take part ─────────────────────────────────────────────────── */
+
+/** DevRel and cryptographer videos. Empty until published ones are supplied. */
+export const QUANTUM_VIDEOS: readonly LearnLink[] = [];
+
+/** Hackathons and campaigns. Add each one when it launches. */
+export const QUANTUM_CAMPAIGNS: readonly LearnLink[] = [];
 
 /* ── Links ─────────────────────────────────────────────────────────────── */
 

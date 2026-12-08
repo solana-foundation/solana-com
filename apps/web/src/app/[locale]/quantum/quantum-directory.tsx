@@ -191,6 +191,12 @@ export function QuantumDirectory({
 
   return (
     <div className="flex flex-col gap-10">
+      {featured.length === 0 && (
+        <p className="max-w-[720px] text-sm text-nd-mid-em-text">
+          Shipped capabilities are featured here once a deployment on mainnet is
+          independently verified. None is yet.
+        </p>
+      )}
       {featured.length > 0 && (
         <div className="flex flex-col gap-3">
           <h3 className="nd-heading-xs text-white">Shipped on mainnet</h3>

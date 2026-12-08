@@ -7,6 +7,7 @@ import type {
   IsoDate,
   Milestone,
   ReviewPolicy,
+  Stage,
   Target,
 } from "./types";
 
@@ -187,4 +188,47 @@ export function filterDirectory<T extends DirectoryEntry>(
     );
     return terms.every((term) => haystack.includes(term));
   });
+}
+
+/* ── Stage evidence ────────────────────────────────────────────────────── */
+
+export const STAGE_ORDER: readonly Stage[] = [
+  "research",
+  "implementation",
+  "testing",
+  "securityReview",
+  "mainnetActivation",
+];
+
+/**
+ * Which stages have public evidence. Each stage is checked on its own, so a
+ * later stage never fills in an earlier one: a mainnet activation without a
+ * published review still shows the review as missing.
+ */
+export function getStageEvidence(
+  evidence: readonly Evidence[],
+): Record<Stage, boolean> {
+  return {
+    research: evidence.some((item) => item.type === "specification"),
+    implementation: evidence.some((item) => item.type === "code"),
+    testing: evidence.some(
+      (item) => item.type === "testResult" && item.outcome === "passed",
+    ),
+    securityReview: getReviewState(evidence).kind === "available",
+    mainnetActivation: Boolean(findActivationEvidence(evidence)),
+  };
+}
+
+/* ── Countdown ─────────────────────────────────────────────────────────── */
+
+/**
+ * Whole days from today (UTC) to the target's last day, or `null` once the
+ * target has passed. Date-only targets get a day count, never a clock, so no
+ * cutoff time is invented. The target day itself counts as 0.
+ */
+export function getDaysToTarget(target: Target, now: Date): number | null {
+  if (hasTargetPassed(target, now)) return null;
+  return Math.round(
+    (Date.parse(target.lastDay) - Date.parse(toIsoDate(now))) / DAY_MS,
+  );
 }

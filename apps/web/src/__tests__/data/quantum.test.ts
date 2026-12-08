@@ -9,6 +9,8 @@ import {
   QUANTUM_UPDATES,
   filterDirectory,
   getActivationState,
+  getDaysToTarget,
+  getStageEvidence,
   getCapabilityLabels,
   getFreshness,
   getReviewState,
@@ -343,5 +345,27 @@ describe("directory search", () => {
         (entry) => entry.id,
       ),
     ).toEqual(["squads"]);
+  });
+});
+
+describe("stage evidence and countdown", () => {
+  it("checks each stage independently", () => {
+    const txV1 = QUANTUM_MILESTONES.find(
+      (item) => item.id === "transaction-v1",
+    )! as Milestone;
+    expect(getStageEvidence(txV1.evidence)).toEqual({
+      research: true,
+      implementation: false,
+      testing: false,
+      securityReview: false,
+      mainnetActivation: true,
+    });
+  });
+
+  it("counts whole days to a date-only target and stops after it", () => {
+    const target = { label: "March 31, 2027", lastDay: "2027-03-31" as const };
+    expect(getDaysToTarget(target, day("2027-03-30"))).toBe(1);
+    expect(getDaysToTarget(target, day("2027-03-31"))).toBe(0);
+    expect(getDaysToTarget(target, day("2027-04-01"))).toBeNull();
   });
 });

@@ -249,3 +249,19 @@ export type Spotlight<S extends string = string> = {
   cta: { label: string; url: string };
   sourceId: S;
 };
+
+/** One of the planned protocol changes, tied to its milestone's target. */
+export type PlannedChange = {
+  title: string;
+  description: string;
+  milestoneId: string;
+  sourceIds: readonly string[];
+};
+
+/** A video, hackathon or campaign. Add only once it is published. */
+export type LearnLink = {
+  title: string;
+  url: string;
+  publisher: string;
+  published?: IsoDate;
+};
