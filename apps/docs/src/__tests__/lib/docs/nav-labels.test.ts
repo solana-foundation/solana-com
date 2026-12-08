@@ -11,6 +11,10 @@ vi.mock("@@/content/navigation/ja/labels.json", () => ({
   },
 }));
 
+// German as Lingo writes it before translating anything, so the test does not
+// change meaning when the real file is translated.
+vi.mock("@@/content/navigation/de/labels.json", () => ({ default: {} }));
+
 // Every nav path is an English page titled after its last segment.
 vi.mock("@/lib/docs/source", () => ({
   docsSource: {

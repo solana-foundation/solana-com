@@ -6,6 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import en from "../../../../../packages/i18n/messages/web/en/common.json";
 import docsConfig from "@@/content/docs.json";
 import enNav from "@@/content/navigation/en.json";
+import elLabelsJson from "@@/content/navigation/el/labels.json";
+import jaLabelsJson from "@@/content/navigation/ja/labels.json";
+
+type NavLabels = { tabs?: Record<string, string> };
+const jaLabels = jaLabelsJson as NavLabels;
+const elLabels = elLabelsJson as NavLabels;
 
 vi.mock("@workspace/i18n/server", () => ({
   getTranslations: async ({
@@ -69,12 +75,15 @@ describe("docs tabs on /developers", () => {
     expect(tabs[5]!.label).toBe("Migrate to Solana");
   });
 
-  it("uses English labels and locale-prefixed hrefs in every locale", () => {
+  it("keys tabs by their English label and prefixes hrefs with the locale", () => {
     const tabs = getDocsTabs("ja");
-    expect(tabs[1]!.label).toBe("Payments");
+    // The label is the locale's translation, or English where it has none.
+    expect(tabs[1]!.label).toBe(jaLabels.tabs?.payments || "Payments");
     expect(tabs[1]!.key).toBe(labelSlug("Payments"));
     expect(tabs[1]!.href).toBe("/ja/developers/docs/payments");
-    expect(getDocsTabs("el")[0]!.label).toBe("Start here");
+    expect(getDocsTabs("el")[0]!.label).toBe(
+      elLabels.tabs?.["start-here"] || "Start here",
+    );
   });
 
   it("builds the search hand-off URLs", () => {
