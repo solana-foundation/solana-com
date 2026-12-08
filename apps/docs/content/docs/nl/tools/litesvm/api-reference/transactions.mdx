@@ -1,6 +1,6 @@
 ---
 title: Transacties
-description: Methoden voor het verwerken van transacties
+description: Methoden voor het afhandelen van transacties
 ---
 
 ## send_transaction
@@ -9,7 +9,7 @@ description: Methoden voor het verwerken van transacties
 pub fn send_transaction(&mut self, tx: impl Into<VersionedTransaction>) -> Result<TransactionMetadata, FailedTransactionMetadata>
 ```
 
-Voer een transactie uit en wijzig de toestand.
+Voer een transactie uit en wijzig de state.
 
 ```rust
 let tx = Transaction::new_signed_with_payer(
@@ -38,12 +38,12 @@ match svm.send_transaction(tx) {
 pub fn simulate_transaction(&self, tx: impl Into<VersionedTransaction>) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata>
 ```
 
-Simuleer een transactie zonder de toestand te wijzigen.
+Simuleer een transactie zonder de state te wijzigen.
 
-Geeft `SimulatedTransactionInfo` terug dat het volgende bevat:
+Geeft `SimulatedTransactionInfo` terug, dat het volgende bevat:
 
-- `meta`: Transactiemetadata (logs, compute-eenheden, handtekening, enz.)
-- `post_accounts`: Accounttoestanden na de simulatie
+- `meta`: transactiemetadata (logs, compute units, handtekening, enz.)
+- `post_accounts`: accountstatussen na de simulatie
 
 ```rust
 // State before simulation
@@ -61,6 +61,7 @@ if let Ok(sim_info) = result {
     println!("Compute units: {}", sim_info.meta.compute_units_consumed);
 
     // Can inspect post_accounts to see what would change
+    // (needs `use solana_sdk::account::ReadableAccount;` for `.lamports()`)
     for (pubkey, account) in sim_info.post_accounts {
         println!("Account {} would have {} lamports", pubkey, account.lamports());
     }
@@ -70,14 +71,14 @@ if let Ok(sim_info) = result {
 }
 ```
 
-## Wanneer Simulatie te Gebruiken
+## Wanneer simulatie gebruiken
 
 Gebruik `simulate_transaction()` om:
 
-- Transactiegeldigheid testen zonder de toestand te wijzigen
-- Verbruik van compute-eenheden controleren
-- Transactielogs verifiëren zonder vastlegging
-- Foutafhandelingspaden testen
+- de geldigheid van een transactie te testen zonder de state te wijzigen
+- het verbruik van compute units te controleren
+- transactielogs te verifiëren zonder commitment
+- foutafhandelingspaden te testen
 
 ```rust
 // Test if transaction would succeed
@@ -98,22 +99,46 @@ match result {
 }
 ```
 
-## Foutgevallen Testen
+## Foutscenario's testen
+
+Hier wordt `invalid_tx` betaald door een account dat de transactiekosten
+niet kan dekken. Een payer met slechts 1.000 lamports mislukt met
+`InsufficientFundsForFee`; een payer die helemaal niet bestaat mislukt eerder,
+met `AccountNotFound`.
 
 ```rust
+use solana_sdk::{account::Account, transaction::TransactionError};
+
+// A payer with too few lamports to pay the fee
+let poor_payer = Keypair::new();
+svm.set_account(poor_payer.pubkey(), Account {
+    lamports: 1_000,
+    data: vec![],
+    owner: Pubkey::default(),
+    executable: false,
+    rent_epoch: 0,
+}).unwrap();
+
+let invalid_tx = Transaction::new_signed_with_payer(
+    &[instruction],
+    Some(&poor_payer.pubkey()),
+    &[&poor_payer],
+    svm.latest_blockhash(),
+);
+
 // Simulate expected failure
 let result = svm.simulate_transaction(invalid_tx);
 assert!(result.is_err());
 
 match result.unwrap_err().err {
-    TransactionError::InsufficientFundsForFee => {
+    TransactionError::InsufficientFundsForFee | TransactionError::AccountNotFound => {
         println!("Expected error occurred");
     }
     _ => panic!("Unexpected error"),
 }
 ```
 
-## Toestand Blijft Ongewijzigd
+## State blijft ongewijzigd
 
 ```rust
 let balance_before = svm.get_balance(&pubkey).unwrap_or(0);
@@ -129,8 +154,8 @@ assert_eq!(svm.get_balance(&pubkey).unwrap_or(0), balance_before);
 
 ## Transactiemetadata
 
-`send_transaction()` geeft `TransactionMetadata` rechtstreeks terug, terwijl
-`simulate_transaction()` `SimulatedTransactionInfo` teruggeeft dat
+`send_transaction()` geeft rechtstreeks `TransactionMetadata` terug, terwijl
+`simulate_transaction()` `SimulatedTransactionInfo` teruggeeft, dat
 `meta: TransactionMetadata` bevat:
 
 ```rust
@@ -141,10 +166,11 @@ pub struct TransactionMetadata {
     pub compute_units_consumed: u64,
     pub return_data: TransactionReturnData,
     pub fee: u64,
+    pub loaded_accounts_data_size: u32,
 }
 ```
 
-### Transactiegegevens Openen
+### Toegang tot transactiegegevens
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -161,8 +187,8 @@ for log in &result.logs {
 println!("CU consumed: {}", result.compute_units_consumed);
 
 // Return data
-if let Some(data) = result.return_data.data {
-    println!("Program returned: {:?}", data);
+if !result.return_data.data.is_empty() {
+    println!("Program returned: {:?}", result.return_data.data);
 }
 
 // Inner instructions (CPIs)
@@ -183,11 +209,13 @@ pub fn get_transaction(&self, signature: &Signature) -> Option<&TransactionResul
 Waarbij
 `TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`.
 
-Transactie opvragen uit geschiedenis. Vereist dat `with_transaction_history()`
-is ingesteld.
+Vraag een transactie op uit de geschiedenis. `LiteSVM::new()` bewaart
+standaard de laatste 32 transacties; roep `with_transaction_history(n)` aan
+om er meer te bewaren. Met `with_transaction_history(0)` is de geschiedenis
+uitgeschakeld en geeft `get_transaction` altijd `None` terug.
 
 ```rust
-let mut svm = LiteSVM::default()
+let mut svm = LiteSVM::new()
     .with_transaction_history(100);
 
 let result = svm.send_transaction(tx).unwrap();
@@ -208,7 +236,7 @@ if let Some(tx_result) = svm.get_transaction(&signature) {
 pub fn latest_blockhash(&self) -> Hash
 ```
 
-Haal de huidige blockhash op voor transacties.
+Haal de huidige blockhash voor transacties op.
 
 ```rust
 let blockhash = svm.latest_blockhash();
@@ -227,7 +255,7 @@ let tx = Transaction::new_signed_with_payer(
 pub fn expire_blockhash(&mut self)
 ```
 
-Forceer de huidige blockhash om te verlopen.
+Forceer het verlopen van de huidige blockhash.
 
 ```rust
 let old_hash = svm.latest_blockhash();
@@ -239,9 +267,9 @@ assert_ne!(old_hash, new_hash);
 // Transactions with old_hash will now fail
 ```
 
-## Veelvoorkomende Patronen
+## Veelgebruikte patronen
 
-### Valideren Vóór Uitvoeren
+### Valideren vóór uitvoering
 
 ```rust
 // Simulate first to check validity
@@ -253,7 +281,7 @@ if svm.simulate_transaction(tx.clone()).is_ok() {
 }
 ```
 
-### Compute Units Bijhouden
+### Compute units bijhouden
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -266,7 +294,7 @@ assert!(
 );
 ```
 
-### Transactielogboeken Controleren
+### Transactielogs controleren
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();

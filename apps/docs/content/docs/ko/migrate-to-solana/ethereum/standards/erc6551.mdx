@@ -1,0 +1,168 @@
+---
+title: "Solana에서의 ERC6551: 토큰 바운드 계정"
+sidebarTitle: "ERC6551: 토큰 바운드 계정"
+description: "NFT의 mint 주소에서 파생한 PDA와 현재 보유자에게 권한을 부여하는 프로그램으로 Solana에서 NFT에 고유한 지갑을 부여하세요."
+type: guide
+---
+
+ERC6551은 모든 NFT에 해당 NFT의 소유자가 제어하는 스마트 컨트랙트 계정을 부여합니다.
+Solana에서는 NFT의 mint 주소에서 파생한 PDA와 현재 보유자가 대신 실행할 수 있도록
+하는 프로그램으로 같은 결과를 얻을 수 있습니다.
+
+## ERC6551이 정의하는 것 [#what-erc6551-defines]
+
+ERC6551은 모든 ERC721 토큰에 대해 계정 컨트랙트를 배포하는 레지스트리 컨트랙트를 추가합니다.
+계정의 주소는 결정적이며, 계정의 코드는 NFT를 소유한 사람이 해당 계정에서 호출을
+실행할 수 있게 합니다. 계정이 보유한 자산은 NFT가 판매될 때 NFT와 함께 이동합니다.
+
+<Steps>
+<Step title="레지스트리가 계정 생성">
+
+주소는 구현체, 체인 ID, NFT 컨트랙트, 토큰 ID, salt로 계산됩니다.
+
+</Step>
+<Step title="계정이 자산 보유">
+
+토큰과 다른 NFT를 받을 수 있습니다.
+
+</Step>
+<Step title="소유자가 실행">
+
+계정은 `ownerOf(tokenId)`를 확인한 뒤 호출을 전달합니다.
+
+</Step>
+<Step title="NFT 판매">
+
+새 소유자가 계정과 그 안의 모든 자산을 제어합니다.
+
+</Step>
+</Steps>
+
+## NFT마다 하나의 PDA [#pda-per-nft]
+
+[PDA](/developers/docs/core/pda)는 프로그램 ID와 seed에서 파생되는 주소입니다. NFT의 mint 주소를
+seed로 사용하면 각 NFT가 하나의 결정적 주소를 갖게 됩니다. 레지스트리 트랜잭션은
+필요 없습니다. 주소를 파생해 바로 SOL을 보낼 수 있습니다. 다만 PDA가 소유하는
+token account는 여전히 직접 생성하고 자금을 넣어야 합니다.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">하나의 프로그램이 모든 NFT에 지갑을 제공합니다.</p>
+
+| ERC6551 | Solana |
+| --- | --- |
+| 레지스트리 컨트랙트 | 트랜잭션 없이 PDA 파생 |
+| 계정 구현 컨트랙트 | 한 번 배포하는 지갑 프로그램 |
+| `ownerOf(tokenId)` 확인 | 서명자의 token account가 NFT를 보유하고 있는지 확인하는 검사 |
+| `execute()` | CPI에서 PDA를 대신해 서명하는 명령어 |
+
+## 현재 보유자에게 권한 부여 [#authorize-the-holder]
+
+프로그램은 PDA를 대신해 동작하기 전에 서명자가 NFT를 보유하고 있음을 증명해야 합니다.
+Anchor에서는 계정 제약 조건으로 이러한 검사를 표현합니다. mint는 공급량이 1이고
+소수점 자릿수가 0인 NFT여야 하며, token account는 서명자의 소유로 해당 mint에
+대한 것이어야 하고, 단일 단위를 보유하고 있어야 합니다.
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+검사를 통과하면 명령어가 `CpiContext::new_with_signer`와 PDA의 seed로 다른
+프로그램을 호출합니다. 예를 들어 PDA가 소유한 token account에서 토큰을 전송할 수
+있습니다. 전송 방법은 [토큰 CPI](/developers/docs/tokens/advanced/cpi)를 참고하세요.
+
+## 한눈에 비교 [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- 레지스트리가 NFT마다 하나의 계정 컨트랙트를 배포합니다.
+- 계정은 임의의 calldata로 모든 컨트랙트를 호출할 수 있습니다.
+- 기존 ERC721 컬렉션을 변경 없이 그대로 사용할 수 있습니다.
+
+</Card>
+<Card title="Solana">
+
+- 하나의 프로그램이 모든 NFT를 지원하며, PDA를 파생하는 데 트랜잭션이 필요 없습니다.
+- 모든 CPI에 계정 목록이 필요하므로, PDA가 수행할 수 있는 작업은 프로그램이 정의합니다.
+- NFT를 변경하지 않고도 mint 주소가 있는 모든 NFT에서 작동합니다.
+
+</Card>
+</Columns>
+
+## 확인해야 할 함정 [#pitfalls]
+
+지갑 프로그램을 배포하기 전에 다음 사항을 검토하세요.
+
+- mint가 NFT인지 확인하세요. 공급량이 1이고, 소수점 자릿수가 0이며, 추가 발행이
+  가능한 mint authority가 없어야 합니다. Metaplex NFT에서는 master edition이 해당
+  권한을 가집니다. 그렇지 않으면 둘 이상의 보유자가 같은 지갑에 대한 검사를 통과할
+  수 있습니다.
+- NFT token account의 수량, mint, 소유자를 확인하세요. 잔액이 0인 token account는
+  NFT가 판매된 후에도 계속 존재합니다.
+- 호출자가 다른 목적으로 PDA를 파생할 수 없도록 프로그램에서 seed 접두사를
+  고정하세요.
+- PDA가 호출할 수 있는 프로그램을 제한하거나 대상 프로그램 ID를 각각 검증하세요.
+  제한 없는 execute 명령어는 호출자가 전달하는 모든 프로그램(프런트엔드가 제공한
+  악성 프로그램 포함)에 대해 지갑 PDA가 서명하도록 허용합니다.
+- 지갑의 내용물이 NFT와 함께 이동한다는 점을 구매자에게 알리세요. 판매자가 판매 직전에
+  지갑을 비울 수 있으므로, 구매자의 트랜잭션에서 내용물을 확인하도록 하세요.
+- Metaplex Core 또는 압축 NFT는 token account가 없으므로, 해당 표준의 계정이나
+  증명으로 소유권을 검증하세요.
+
+## 다음 단계 [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Address" href="/developers/docs/core/pda" arrow>
+
+seed와 bump로 주소를 파생하는 방법을 알아보세요.
+
+</Card>
+<Card title="Solana에서의 ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Solana에서 사용할 수 있는 NFT 표준을 비교해 보세요.
+
+</Card>
+<Card title="Solana에서의 ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+동일한 PDA 패턴으로 스마트 월렛을 구축하세요.
+
+</Card>
+</Columns>

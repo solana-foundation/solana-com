@@ -1,0 +1,187 @@
+---
+title: "EIP-2612 auf Solana: Genehmigen und Ausführen in einer Transaktion"
+sidebarTitle: "EIP-2612: Permit-Genehmigungen"
+description: "Warum Solana keine Permit-Funktion braucht: Kombinieren Sie Genehmigung und Aktion in einer Transaktion und lassen Sie einen Sponsor die Fee zahlen."
+type: guide
+---
+
+EIP-2612 fügt ERC20 die Funktion `permit` hinzu, damit ein Inhaber einen Spender
+per Offchain-Signatur genehmigen kann. Dadurch entfällt die separate
+Genehmigungstransaktion, und jemand anderes kann das Gas bezahlen.
+Solana-Transaktionen bieten beides ohne Token-Erweiterung.
+
+## Was Permit auf Ethereum löst [#what-permit-solves]
+
+Ein Standard-ERC20-Ablauf benötigt zwei Transaktionen: Der Inhaber genehmigt
+einen Contract und ruft dann den Contract auf, der die Tokens ausgibt. Der
+Inhaber zahlt das Gas für beide. Mit EIP-2612 signiert der Inhaber eine
+EIP-712-Nachricht, und ein einziger `permit`-Aufruf setzt das Allowance anhand
+dieser Signatur.
+
+<Columns cols={2}>
+<Card title="ERC20 ohne Permit">
+
+- Transaktion 1: `approve(spender, amount)`.
+- Transaktion 2: die Aktion, die `transferFrom` aufruft.
+- Der Inhaber benötigt ETH für beide.
+
+</Card>
+<Card title="ERC20 mit EIP-2612">
+
+- Der Inhaber signiert eine typisierte Nachricht offchain.
+- Eine Transaktion ruft `permit` und anschließend die Aktion auf.
+- Ein Relayer kann sie senden und das Gas bezahlen.
+
+</Card>
+</Columns>
+
+## Wie Solana dieselben Anforderungen abdeckt [#solana-equivalents]
+
+Drei Protokollfunktionen ersetzen die Permit-Erweiterung, und am Token Program
+ist keine Änderung nötig:
+
+<Columns cols={3}>
+<Card title="Mehrere Anweisungen pro Transaktion" href="/developers/docs/core/transactions" arrow>
+
+Legen Sie Genehmigung und Aktion in eine Transaktion. Beide gelingen oder beide schlagen fehl.
+
+</Card>
+<Card title="Ein separater Fee Payer" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Ein Relayer oder Ihr Backend zahlt die Fee, während der Inhaber nur zur Autorisierung signiert.
+
+</Card>
+<Card title="Delegates" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+Wenn ein Spender später handeln muss, genehmigen Sie ihn als Delegate mit einem festen Betrag.
+
+</Card>
+</Columns>
+
+| Anforderung | EIP-2612 | Solana |
+| --- | --- | --- |
+| Ein Schritt für Genehmigen und Ausführen | `permit` plus die Aktion in einem Aufruf | Zwei Anweisungen in einer Transaktion |
+| Der Inhaber zahlt keine Fee | Ein Relayer sendet das signierte Permit | Der Relayer signiert als Fee Payer |
+| Replay-Schutz | Eine Nonce pro Inhaber und eine Deadline in der signierten Nachricht | Der aktuelle Blockhash der Transaktion, der auch ihren Ablauf festlegt |
+| Signaturformat | EIP-712-typisierte Daten, gebunden an die Domain des Tokens | Die Signatur des Inhabers auf der Transaktion selbst |
+| Token-Änderungen | Der Token muss die Erweiterung implementieren | Keine. Jeder Token funktioniert auf dieselbe Weise. |
+
+## Genehmigen und Ausführen in einer Transaktion [#approve-and-act]
+
+Fügen Sie derselben Transaktion eine [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)-Anweisung
+und die Anweisung Ihres Programms hinzu. Genehmigen Sie genau den Betrag, den
+die nächste Anweisung ausgibt, damit kein Allowance übrig bleibt. Falls sie
+weniger ausgeben könnte, fügen Sie am Ende eine `Revoke`-Anweisung hinzu. Ein
+token account hat genau einen Delegate, daher ersetzt die Genehmigung eine
+bestehende.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**Oft können Sie die Genehmigung überspringen**
+
+Die Signatur des Inhabers gilt für jede Anweisung, die den Inhaber als Signer
+auflistet, und sie erstreckt sich auf die CPIs, die diese Anweisung ausführt.
+Ihr Programm kann die Tokens des Inhabers daher direkt übertragen, ohne
+Delegate. Verwenden Sie eine Genehmigung, wenn Sie begrenzen möchten, was das
+Programm bewegen darf.
+
+</Note>
+
+## Einen Sponsor die Fee zahlen lassen [#sponsored-transactions]
+
+Um dem Inhaber einen Gasless-Ablauf zu ermöglichen, legen Sie einen Sponsor als
+Fee Payer fest. Der Inhaber und der Sponsor signieren dieselbe Transaktion, und
+der Inhaber benötigt kein SOL für die Fee. Der Sponsor kann außerdem die
+rent-Einlage für alle Konten finanzieren, die die Transaktion erstellt.
+
+<Steps>
+<Step title="Erstellen">
+
+Legen Sie den Sponsor als Fee Payer fest und fügen Sie die Anweisungen des Inhabers hinzu.
+
+</Step>
+<Step title="Inhaber signiert">
+
+Die Signatur autorisiert die Genehmigung und die Aktion.
+
+</Step>
+<Step title="Sponsor signiert">
+
+Die Signatur autorisiert die Zahlung der Fee.
+
+</Step>
+<Step title="Senden">
+
+Das Netzwerk belastet den Sponsor.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## Wann Sie weiterhin eine Offchain-Signatur benötigen [#offchain-signatures]
+
+Manche Designs sammeln jetzt eine Signatur ein und handeln erst später danach,
+zum Beispiel ein Orderbuch oder ein Intent-System. Zwei Werkzeuge decken dies ab:
+
+- **Signierte Nachrichten:** Der Inhaber signiert eine Offchain-Nachricht mit
+  seiner Wallet, und Ihr Programm verifiziert sie, indem es in derselben
+  Transaktion eine Anweisung zur Ed25519-Signaturverifizierung prüft. Nehmen Sie
+  eine Nonce oder eine Order-ID in die Nachricht auf, und lassen Sie Ihr Programm
+  sie als verwendet erfassen, sodass jede signierte Nachricht nur einmal gilt.
+  Fügen Sie ein Ablaufdatum hinzu, um zu begrenzen, wie lange eine ungenutzte
+  Signatur gültig bleibt.
+- **[Durable Nonces](/developers/docs/core/transactions/durable-nonces):** Eine
+  Transaktion, die anstelle eines aktuellen Blockhash eine Durable Nonce
+  verwendet, läuft nicht ab, sodass ein Relayer sie später senden kann. Dafür
+  sind Nonce-Konten erforderlich, und die Transaktion bleibt gültig, bis die
+  Nonce Authority die Nonce fortschreibt. Durable Nonces sollen etwa Anfang 2027
+  ersetzt werden. Prüfen Sie daher die verlinkte Seite, bevor Sie darauf
+  aufbauen.
+
+## Nächste Schritte [#next-steps]
+
+<Columns cols={3}>
+<Card title="Genehmigungen im ERC20-Leitfaden" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+Vergleichen Sie ERC20-Allowances mit Solana-Delegates.
+
+</Card>
+<Card title="ERC4337 auf Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Paymaster und Smart-Konten auf Solana abbilden.
+
+</Card>
+<Card title="Fee-Sponsoring" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Sehen Sie ein getestetes Beispiel einer gesponserten Überweisung.
+
+</Card>
+</Columns>

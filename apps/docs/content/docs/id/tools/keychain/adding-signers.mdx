@@ -1,41 +1,64 @@
 ---
-title: Menambahkan Penanda Tangan Baru
+title: Menambahkan Signer Baru
 description:
-  Panduan bagi penyedia layanan dompet untuk mengintegrasikan solusi manajemen
-  kunci baru
+  Panduan bagi penyedia layanan dompet untuk mengintegrasikan solusi manajemen kunci baru
+anchorAliases:
+  step-5-add-api-types-optional: step-5-add-api-types
 ---
 
-Panduan ini ditujukan untuk penyedia layanan dompet dan pengembang yang ingin
-mengintegrasikan solusi manajemen kunci baru ke dalam pustaka `solana-keychain`.
-Dengan menambahkan implementasi penanda tangan Anda, Anda akan memungkinkan
-pengembang menggunakan layanan Anda untuk penandatanganan transaksi Solana yang
-aman melalui antarmuka terpadu.
+Panduan ini ditujukan bagi penyedia layanan dompet dan developer yang ingin mengintegrasikan
+solusi manajemen kunci baru ke dalam library `solana-keychain`. Dengan menambahkan
+implementasi signer Anda, developer dapat menggunakan layanan Anda untuk penandatanganan
+transaksi Solana yang aman melalui antarmuka terpadu.
 
-_Menggunakan LLM? Lihat
-[Skill Menambahkan Penanda Tangan](https://github.com/solana-foundation/solana-keychain/tree/main/.claude/skills/add-signer)._
+Keychain menjaga implementasi Rust, TypeScript, Python, dan Go tetap setara.
+PR yang menyertakan keempatnya sangat diutamakan. Jika Anda hanya dapat berkontribusi
+pada satu bahasa, tidak masalah, tetapi implementasi lainnya akan tetap diwajibkan sebelum signer dirilis
+dalam sebuah release.
 
-## Ikhtisar Arsitektur
+_Menggunakan Claude Code? [Skill `add-signer-ci`](https://github.com/solana-foundation/solana-keychain/tree/main/.claude/skills/add-signer-ci)
+milik repo ini menyiapkan workflow CI untuk signer baru yang dikontribusikan melalui PR fork._
 
-Pustaka ini menggunakan arsitektur berbasis trait di mana semua penanda tangan
-mengimplementasikan trait `SolanaSigner` yang didefinisikan dalam
-`src/traits.rs`. Pustaka ini juga menyediakan enum `Signer` terpadu yang
-membungkus semua implementasi, memungkinkan pemilihan backend penandatanganan
-saat runtime sambil mempertahankan API yang konsisten.
+## Gambaran Umum Arsitektur
+
+Library ini menggunakan arsitektur berbasis trait yang didefinisikan di `src/traits.rs`. Setiap
+signer mengimplementasikan base trait `SolanaSigner` (`pubkey`, `sign_message`,
+`is_available`) ditambah tepat satu capability trait yang sesuai dengan bentuk penyedia:
+
+- `TransactionSigner` (`sign_transaction`): penyedia menandatangani byte milik
+  pemanggil dan pemanggil yang melakukan broadcast. Sebagian besar backend.
+- `ModifyingSigner` (`modify_and_sign_transaction`): penyedia menulis ulang
+  transaksi, lalu menandatanganinya tanpa melakukan broadcast.
+- `SendingSigner` (`sign_and_send_transaction`): penyedia menandatangani dan
+  melakukan broadcast di sisi server.
+
+Library ini juga menyediakan enum `Signer` terpadu yang membungkus semua
+implementasi, sehingga backend penandatanganan dapat dipilih saat runtime. Enum ini hanya mengimplementasikan
+base trait; capability diakses melalui `as_transaction_signer()`,
+`as_modifying_signer()`, dan `as_sending_signer()`.
 
 ## Daftar Periksa Integrasi Cepat
 
-- Buat modul penanda tangan Anda dengan implementasi
-- Implementasikan trait `SolanaSigner` (3 metode async + `pubkey()`)
-- Tambahkan flag fitur di `Cargo.toml`
-- Perbarui enum `Signer` di `src/lib.rs` (4 arm match)
-- Perbarui gerbang cfg impl reqwest `From` di `src/error.rs` (jika penanda
-  tangan Anda menggunakan reqwest)
-- Terapkan HTTPS dan konfigurasi timeout pada klien HTTP
-- Tambahkan pengujian komprehensif
+- Buat modul signer Anda beserta implementasinya
+- Implementasikan base trait `SolanaSigner` (`pubkey`, `sign_message`,
+  `is_available`) ditambah satu capability trait yang sesuai dengan bentuk penyedia Anda
+  (biasanya `TransactionSigner`)
+- Tambahkan feature flag di `Cargo.toml`, termasuk penanda internal `_remote` jika
+  signer Anda menggunakan reqwest
+- Perbarui enum `Signer` di `src/lib.rs` (varian, arm `dispatch_signer!`, dan
+  arm pada capability accessor yang sesuai dengan bentuk Anda)
+- Bangun HTTP client dari `HttpClientConfig` (hanya HTTPS, timeout, tanpa
+  redirect)
+- Tandatangani byte pesan dan verifikasi signature yang dikembalikan sebelum melampirkannya
+- Tambahkan unit test yang komprehensif (berbasis wiremock, di dalam modul Anda)
+- Tambahkan file integration test dan perbarui `.env.example`
+- Tambahkan implementasi TypeScript, Python, dan Go
 - Perbarui dokumentasi
+- Pembaruan workflow CI (koordinasikan dengan maintainer, lihat
+  [Pembaruan Workflow CI](#ci-workflow-updates-fork-prs))
 - Kirim PR
 
-## Langkah 1: Buat Modul Penanda Tangan Anda
+## Langkah 1: Buat Modul Signer Anda
 
 Buat direktori baru di bawah `src/` untuk implementasi Anda:
 
@@ -46,16 +69,20 @@ src/
 │   └── types.rs    # API request/response types (if needed)
 ```
 
-## Langkah 2: Definisikan Struct Penanda Tangan Anda
+## Langkah 2: Definisikan Struct Signer Anda
 
-Di `src/your_service/mod.rs`, definisikan struct penanda tangan Anda:
+Di `src/your_service/mod.rs`, definisikan struct signer Anda:
 
 ```rust
 //! YourService API signer integration
 
+mod types;
+
+use crate::sdk_adapter::{Pubkey, Signature, VersionedTransaction};
 use crate::{error::SignerError, traits::SolanaSigner};
-use solana_sdk::{pubkey::Pubkey, signature::Signature, transaction::Transaction};
+use base64::Engine;
 use std::str::FromStr;
+use types::{SignRequest, SignResponse};
 
 /// YourService-based signer using YourService's API
 #[derive(Clone)]
@@ -77,10 +104,14 @@ impl std::fmt::Debug for YourServiceSigner {
 }
 ```
 
-## Langkah 3: Implementasikan Constructor dan Metode Helper
+## Langkah 3: Implementasikan Constructor dan Method Pembantu
 
-Penanda tangan jarak jauh **wajib** menerapkan HTTPS dan mengkonfigurasi timeout
-HTTP. Gunakan struct `HttpClientConfig` bersama untuk pengaturan timeout.
+Signer jarak jauh **wajib** membangun HTTP client dari `HttpClientConfig`
+bersama. Method `build_client()`-nya mengembalikan client yang hanya menggunakan
+HTTPS, menerapkan timeout request dan koneksi, serta menolak setiap redirect. Client
+yang mengikuti redirect akan mengirim ulang header kredensial penyedia ke
+tujuan redirect, jadi jangan pernah memulai dari `reqwest::Client::builder()`. Jika Anda membutuhkan
+pengaturan tambahan, mulailah dari `client_builder()` dan tambahkan di sana.
 
 ```rust
 use crate::http_client_config::HttpClientConfig;
@@ -96,18 +127,8 @@ impl YourServiceSigner {
         let pubkey = Pubkey::from_str(&public_key)
             .map_err(|e| SignerError::InvalidPublicKey(format!("Invalid public key: {e}")))?;
 
-        let http = http_config.unwrap_or_default();
-        let builder = reqwest::Client::builder()
-            .timeout(http.resolved_request_timeout())
-            .connect_timeout(http.resolved_connect_timeout());
-
-        // Enforce HTTPS in production; wiremock uses HTTP in tests
-        #[cfg(not(test))]
-        let builder = builder.https_only(true);
-
-        let client = builder.build().map_err(|e| {
-            SignerError::ConfigError(format!("Failed to build HTTP client: {e}"))
-        })?;
+        // HTTPS only, request and connect timeouts, and no redirects
+        let client = http_config.unwrap_or_default().build_client()?;
 
         Ok(Self {
             api_key,
@@ -128,22 +149,23 @@ impl YourServiceSigner {
             .client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&serde_json::json!({
-                "wallet_id": self.wallet_id,
-                "message": encoded_message,
-            }))
+            .header("X-Api-Secret", &self.api_secret)
+            .json(&SignRequest {
+                wallet_id: self.wallet_id.clone(),
+                message: encoded_message,
+            })
             .send()
             .await?;
 
-        // Use generic error messages — never expose raw API response text
+        // Use generic error messages: never expose raw API response text
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            return Err(SignerError::RemoteApiError(format!(
+            return Err(SignerError::remote_api(format!(
                 "YourService API returned status {status}"
             )));
         }
 
-        // Parse response — always use map_err, never .expect() or .unwrap()
+        // Parse response: always use map_err, never .expect() or .unwrap()
         let response_data: SignResponse = response
             .json()
             .await
@@ -161,18 +183,22 @@ impl YourServiceSigner {
 }
 ```
 
-## Langkah 4: Implementasikan Trait SolanaSigner
+## Langkah 4: Implementasikan Trait Signer
 
-Trait ini memiliki 3 metode async (`sign_transaction`, `sign_message`,
-`is_available`) ditambah `pubkey()`. Perhatikan bahwa `sign_transaction`
-mengembalikan `SignTransactionResult` — enum bertanda yang menunjukkan apakah
-transaksi ditandatangani sepenuhnya atau ditandatangani sebagian.
+Base trait `SolanaSigner` memiliki 2 method async (`sign_message`,
+`is_available`) ditambah `pubkey()`. Penandatanganan transaksi berada di capability trait;
+sebagian besar penyedia mengimplementasikan `TransactionSigner`, yang `sign_transaction`-nya mengembalikan
+`SignTransactionResult` (enum bertag yang menandai transaksi telah ditandatangani
+sepenuhnya atau sebagian).
 
-Gunakan helper `TransactionUtil` bersama untuk penandatanganan dan serialisasi.
+Tandatangani byte pesan, bukan seluruh transaksi wire, dan verifikasi
+signature dari penyedia terhadap byte tersebut sebelum melampirkannya. Gunakan helper
+`TransactionUtil` bersama untuk penandatanganan dan serialisasi.
 
 ```rust
+use crate::signature_util::verify_or_reject;
+use crate::traits::{SignTransactionResult, TransactionSigner};
 use crate::transaction_util::TransactionUtil;
-use crate::traits::SignTransactionResult;
 
 #[async_trait::async_trait]
 impl SolanaSigner for YourServiceSigner {
@@ -180,28 +206,10 @@ impl SolanaSigner for YourServiceSigner {
         self.public_key
     }
 
-    async fn sign_transaction(
-        &self,
-        tx: &mut Transaction,
-    ) -> Result<SignTransactionResult, SignerError> {
-        let tx_bytes = bincode::serialize(tx)
-            .map_err(|e| SignerError::SerializationError(format!("Failed to serialize: {e}")))?;
-
-        let signature = self.sign(&tx_bytes).await?;
-
-        // Add the signature at the correct position
-        TransactionUtil::add_signature_to_transaction(tx, &self.public_key, signature)?;
-
-        // Serialize and classify as Complete or Partial
-        let serialized = TransactionUtil::serialize_transaction(tx)?;
-        Ok(TransactionUtil::classify_signed_transaction(
-            tx,
-            (serialized, signature),
-        ))
-    }
-
     async fn sign_message(&self, message: &[u8]) -> Result<Signature, SignerError> {
-        self.sign(message).await
+        let signature = self.sign(message).await?;
+        verify_or_reject(&signature, &self.public_key, message)?;
+        Ok(signature)
     }
 
     async fn is_available(&self) -> bool {
@@ -214,11 +222,37 @@ impl SolanaSigner for YourServiceSigner {
             .unwrap_or(false)
     }
 }
+
+#[async_trait::async_trait]
+impl TransactionSigner for YourServiceSigner {
+    async fn sign_transaction(
+        &self,
+        tx: &mut VersionedTransaction,
+    ) -> Result<SignTransactionResult, SignerError> {
+        let message = tx.message.serialize();
+        let signature = self.sign(&message).await?;
+        verify_or_reject(&signature, &self.public_key, &message)?;
+
+        TransactionUtil::add_signature_to_transaction(tx, &self.public_key, signature)?;
+        let serialized = TransactionUtil::serialize_transaction(tx)?;
+        Ok(TransactionUtil::classify_signed_transaction(
+            tx,
+            (serialized, signature),
+        ))
+    }
+}
 ```
 
-## Langkah 5: Tambahkan Tipe API (Opsional)
+Jika penyedia Anda menulis ulang transaksi sebelum menandatangani, implementasikan
+`ModifyingSigner` sebagai gantinya dan ganti transaksi pemanggil secara menyeluruh dengan
+byte dari penyedia. Jika penyedia melakukan broadcast di sisi server, implementasikan `SendingSigner`
+dan biarkan transaksi pemanggil tidak tersentuh. Jangan pernah mengimplementasikan capability yang
+tidak dapat dilayani oleh penyedia Anda.
 
-Jika API Anda memerlukan tipe khusus, buat `src/your_service/types.rs`:
+## Langkah 5: Tambahkan Tipe API
+
+Letakkan tipe request dan response di `src/your_service/types.rs` (dideklarasikan
+dengan `mod types;` pada Langkah 2):
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -237,24 +271,28 @@ pub struct SignResponse {
 
 ## Langkah 6: Tambahkan Feature Flag
 
-Perbarui `Cargo.toml` untuk menambahkan signer Anda sebagai fitur opsional:
+Perbarui `Cargo.toml` untuk menambahkan signer Anda sebagai fitur opsional. Backend jarak jauh
+menyertakan penanda internal `_remote`, yang mengatur impl `From<reqwest::Error>`
+di `src/error.rs`; tanpanya, `?` pada pemanggilan reqwest tidak akan dapat dikompilasi jika hanya
+fitur Anda yang diaktifkan.
 
 ```toml
 [features]
-default = ["memory"]
+default = ["memory", "sdk-v2"]
 memory = []
-vault = ["dep:reqwest", "dep:vaultrs", "dep:base64"]
-privy = ["dep:reqwest", "dep:base64"]
-turnkey = ["dep:reqwest", "dep:base64", "dep:p256", "dep:hex", "dep:chrono"]
-your_service = ["dep:reqwest", "dep:base64"]  # Add your feature
-all = ["memory", "vault", "privy", "turnkey", "your_service"]  # Update all
+vault = ["dep:reqwest", "_remote"]
+privy = ["dep:reqwest", "dep:p256", "_remote"]
+your_service = ["dep:reqwest", "_remote"]  # Add your feature
+all = ["memory", "vault", "privy", "...", "your_service"]  # Update all
 ```
 
 ## Langkah 7: Perbarui Enum Signer
 
-Tambahkan signer Anda ke `src/lib.rs`. Anda memerlukan 4 match arm dalam
-implementasi `SolanaSigner`: `pubkey`, `sign_transaction`, `sign_message`, dan
-`is_available`.
+Tambahkan signer Anda ke `src/lib.rs`. Impl `SolanaSigner` dasar melakukan dispatch melalui
+makro `dispatch_signer!`, jadi tambahkan satu arm di sana. Akses capability berada di
+accessor `as_transaction_signer()`, `as_modifying_signer()`, dan `as_sending_signer()`:
+tambahkan arm `Some(s)` ke accessor yang sesuai dengan capability trait Anda (dan,
+untuk backend sending atau modifying, arm `None` di `as_transaction_signer()`).
 
 ```rust
 // Add feature-gated module
@@ -296,55 +334,33 @@ impl Signer {
     }
 }
 
-// Update trait implementation — 4 match arms
-#[async_trait::async_trait]
-impl SolanaSigner for Signer {
-    fn pubkey(&self) -> sdk_adapter::Pubkey {
-        match self {
+// Update the dispatch macro: the base SolanaSigner impl uses it for
+// pubkey, sign_message and is_available
+macro_rules! dispatch_signer {
+    ($self:ident, $signer:pat => $body:expr) => {
+        match $self {
             // ... existing variants
             #[cfg(feature = "your_service")]
-            Signer::YourService(s) => s.pubkey(),
+            Signer::YourService($signer) => $body,
         }
-    }
+    };
+}
 
-    async fn sign_transaction(
-        &self,
-        tx: &mut sdk_adapter::Transaction,
-    ) -> Result<SignTransactionResult, SignerError> {
+// Add your arm to the capability accessor matching your shape
+impl Signer {
+    pub fn as_transaction_signer(&self) -> Option<&dyn TransactionSigner> {
         match self {
             // ... existing variants
             #[cfg(feature = "your_service")]
-            Signer::YourService(s) => s.sign_transaction(tx).await,
-        }
-    }
-
-    async fn sign_message(
-        &self,
-        message: &[u8],
-    ) -> Result<sdk_adapter::Signature, SignerError> {
-        match self {
-            // ... existing variants
-            #[cfg(feature = "your_service")]
-            Signer::YourService(s) => s.sign_message(message).await,
-        }
-    }
-
-    async fn is_available(&self) -> bool {
-        match self {
-            // ... existing variants
-            #[cfg(feature = "your_service")]
-            Signer::YourService(s) => s.is_available().await,
+            Signer::YourService(s) => Some(s),
         }
     }
 }
 ```
 
-Jika signer Anda menggunakan `reqwest`, tambahkan fitur Anda ke gate
-`#[cfg(any(...))]` pada implementasi `From<reqwest::Error>` di `src/error.rs`.
+## Langkah 8: Tambahkan Pengujian yang Komprehensif
 
-## Langkah 8: Tambahkan Pengujian Komprehensif
-
-Tambahkan pengujian ke modul Anda (di bagian bawah `src/your_service/mod.rs`):
+Tambahkan test ke modul Anda (di bagian bawah `src/your_service/mod.rs`):
 
 ```rust
 #[cfg(test)]
@@ -378,6 +394,7 @@ mod tests {
 
         Mock::given(method("POST"))
             .and(path("/sign"))
+            .and(header("Authorization", "Bearer test-key"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "signature": base64::engine::general_purpose::STANDARD.encode(signature.as_ref())
             })))
@@ -393,6 +410,8 @@ mod tests {
             None,
         ).unwrap();
         signer.api_base_url = mock_server.uri();
+        // wiremock serves plain HTTP, which the production client refuses
+        signer.client = reqwest::Client::new();
 
         let result = signer.sign_message(message).await;
         assert!(result.is_ok());
@@ -418,6 +437,7 @@ mod tests {
             None,
         ).unwrap();
         signer.api_base_url = mock_server.uri();
+        signer.client = reqwest::Client::new();
 
         let result = signer.sign_message(b"test").await;
         assert!(result.is_err());
@@ -425,19 +445,59 @@ mod tests {
 }
 ```
 
-## Langkah 9: Perbarui Dokumentasi
+Cakup juga kegagalan verifikasi signature: respons mock yang signature-nya
+tidak dapat diverifikasi harus mengembalikan error.
+
+## Langkah 9: Tambahkan Integration Test
+
+Buat `rust/src/tests/test_<name>_integration.rs`. Integration test dijalankan
+terhadap API layanan yang sebenarnya (bukan wiremock) dan dibatasi oleh fitur
+`integration-tests`. Setiap file membutuhkan:
+
+- Deklarasi `pub const` untuk nama variabel lingkungan
+- Helper `get_signer()` yang membaca variabel lingkungan melalui `dotenvy`
+- Tiga fungsi test: `test_<name>_sign_message`,
+  `test_<name>_sign_transaction`, dan `test_<name>_is_available`
+- Feature gate: `#[cfg(feature = "your_service")]` pada modul dan
+  `#[cfg(feature = "integration-tests")]` pada setiap test
+
+Lihat `rust/src/tests/test_para_integration.rs` sebagai referensi lengkap, dan
+deklarasikan modul Anda di `rust/src/tests/mod.rs`:
+
+```rust
+pub mod test_your_service_integration;
+```
+
+## Langkah 10: Perbarui Variabel Lingkungan
+
+Perbarui `.env.example` di root dengan variabel lingkungan signer Anda, mengikuti
+pola yang sudah ada:
+
+```bash
+# YourService Configuration (for SIGNER_TYPE=your_service)
+YOUR_SERVICE_API_KEY=your-api-key
+YOUR_SERVICE_WALLET_ID=your-wallet-id
+# YOUR_SERVICE_API_BASE_URL=https://api.yourservice.com/v1  # Optional, defaults to this
+```
+
+Cantumkan variabel wajib terlebih dahulu dengan nilai placeholder dan variabel opsional dijadikan komentar
+beserta nilai defaultnya. Setiap variabel lingkungan yang digunakan dalam integration test harus muncul di
+`.env.example`, dan suite TypeScript, Python, dan Go menggunakan nama yang sama.
+
+## Langkah 11: Perbarui Dokumentasi
 
 Tambahkan signer Anda ke tabel backend yang didukung di README.md:
 
-| Backend         | Kasus Penggunaan                                  | Feature Flag   |
-| --------------- | ------------------------------------------------- | -------------- |
-| **Memory**      | Keypair lokal, pengembangan, pengujian            | `memory`       |
+| Backend         | Kasus Penggunaan                                       | Feature Flag   |
+| --------------- | ---------------------------------------------- | -------------- |
+| **Memory**      | keypair lokal, pengembangan, pengujian           | `memory`       |
 | **Vault**       | Manajemen kunci enterprise dengan HashiCorp Vault | `vault`        |
-| **Privy**       | Dompet tertanam dengan infrastruktur Privy        | `privy`        |
-| **Turnkey**     | Manajemen kunci non-custodial melalui Turnkey     | `turnkey`      |
-| **YourService** | Deskripsi singkat layanan Anda                    | `your_service` |
+| **Privy**       | Dompet tertanam dengan infrastruktur Privy     | `privy`        |
+| **Turnkey**     | Manajemen kunci non-kustodial melalui Turnkey       | `turnkey`      |
+| **YourService** | Deskripsi singkat layanan Anda              | `your_service` |
 
-Tambahkan contoh penggunaan:
+Tambahkan juga backend Anda ke tabel signer-capabilities di README setiap
+bahasa. Tambahkan contoh penggunaan:
 
 ```rust
 use solana_keychain::{Signer, SolanaSigner};
@@ -460,101 +520,249 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Menguji Integrasi Anda
 
-Jalankan pengujian untuk fitur Anda:
+Gunakan recipe `just` alih-alih `cargo` langsung. Fitur SDK (`sdk-v2`,
+`sdk-v3`, `sdk-v4`) saling eksklusif, sehingga `cargo test --all-features`
+akan gagal.
 
 ```bash
-# Test only your signer
-cargo test --features your_service
+# Unit tests across the sdk-v2, sdk-v3 and sdk-v4 matrices
+just rust-test
 
-# Test with all features
-cargo test --all-features
+# Live integration tests (require credentials in .env)
+just rust-test-integration
 ```
+
+## Pembaruan Workflow CI (PR Fork)
+
+CI adalah proses dua fase. Koordinasikan dengan maintainer untuk menyiapkan `main` sebelum
+PR Anda dapat diuji: mereka memperbarui `fork-external-live-manual.yml`, menambahkan variabel lingkungan
+ke `ci.yml`, dan mengonfigurasi GitHub Secrets.
+
+PR Anda harus menyertakan perubahan Fase 2 ini bersama kode signer Anda:
+
+- **`ci.yml`**: tambahkan fitur Rust Anda ke matriks `backend` (sebelum `all`) dan
+  fungsi integration test Anda ke matriks `test`
+- **`typescript-ci.yml`**: tambahkan paket Anda ke matriks unit test dan integration
+  test, dan tambahkan variabel lingkungan ke langkah integration test
+- **`typescript-publish.yml`**: tambahkan paket Anda ke `PUBLISH_PACKAGES`, array
+  `packages` GitHub Release, dan tabel ringkasan
+- **`python-ci.yml`**: tambahkan backend ke gating `CI_SIGNER_*` di
+  `resolve-signers` dan ke matriks integrasi
+- **`go-ci.yml`**: tambahkan backend ke gating `CI_SIGNER_*` dan ke
+  `moduleBySigner`
 
 ## Signer TypeScript
 
 Jika Anda juga menambahkan paket signer TypeScript, buat di
-`typescript/packages/your-signer/`. Pola kunci:
+`typescript/packages/your-signer/`. Pola utama:
 
-- Fungsi factory `createYourSigner()` mengembalikan `SolanaSigner<TAddress>`
+- Fungsi factory `createYourSigner()` mengembalikan
+  `SolanaTransactionSigner<TAddress> & SolanaMessageSigner<TAddress>`; jaga agar
+  class signer tetap internal dan ekspor hanya factory beserta tipe config-nya
 - Ekspor interface config (`YourSignerConfig`)
-- Terapkan HTTPS pada field config `apiBaseUrl`
-- Bersihkan teks error API remote dengan `sanitizeRemoteErrorResponse()` dari
+- Jika backend Anda tidak dapat menandatangani pesan, hilangkan `SolanaMessageSigner` dan jangan
+  menyediakan method `signMessages` sama sekali: Kit mengklasifikasikan signer berdasarkan keberadaan method, sehingga
+  stub yang melempar error akan salah mengklasifikasikan signer
+- Terapkan HTTPS pada field config `apiBaseUrl` dengan `assertHttpsUrl()` dari
   `@solana/keychain-core`
-- Lindungi dari JSON yang salah format dengan optional chaining dan try/catch
+- Lakukan pemanggilan jarak jauh melalui `fetchSignerJson()` dari `@solana/keychain-core`,
+  yang menangani pemetaan error, sanitasi respons, penolakan redirect, dan
+  timeout default
+- Sanitasi teks error API jarak jauh lainnya dengan `sanitizeRemoteErrorResponse()`
+  dari `@solana/keychain-core`
 - Gunakan `throwSignerError(SignerErrorCode.*, { cause, message })` dari
   `@solana/keychain-core`
-- Tambahkan JSDoc `@throws` ke fungsi factory yang mencantumkan kode error
+- Patuhi `config?.abortSignal` di setiap method penandatanganan, dan teruskan ke
+  `fetchSignerJson()` dan `signBatchStaggered()`
+- Validasi `requestDelayMs` dengan `validateRequestDelayMs()` dan lakukan batch dengan
+  `signBatchStaggered()`
+- Tambahkan JSDoc `@throws` pada fungsi factory yang mencantumkan kode error
+- Deklarasikan paket `@solana/*` sebagai peer dependency pada `>=8.1.0`
+- Unit test dengan vitest dan `fetch` yang di-mock; integration test dengan
+  `runSignerIntegrationTest` dari `@solana/keychain-test-utils`
+
+### Sending Signer
+
+Jika penyedia Anda menulis ulang transaksi atau melakukan broadcast di sisi server,
+signature-nya tidak dapat diterapkan pada transaksi pemanggil, sehingga harus berupa
+`SolanaSendingSigner` dan bukan `SolanaTransactionSigner`:
+
+- Implementasikan `signAndSendTransactions()` dan jangan menyediakan `signTransactions`
+  (maupun `signMessages`, kecuali backend memang benar-benar menandatangani pesan)
+- Patuhi `config?.abortSignal`. Setelah penyedia menerima permintaan create, laporkan
+  setiap kegagalan (termasuk abort) sebagai `BROADCAST_UNCONFIRMED` dengan menyertakan
+  id transaksi penyedia, dengan alasan abort disimpan sebagai `cause`
+- Tambahkan overload `createKeychainSigner` bertipe yang mengembalikan tipe sending-signer Anda
+- Kecualikan backend Anda dari `KeychainKitPluginConfig` di
+  `typescript/packages/kit-plugin/src/keychain-plugin.ts`, karena sending
+  signer tidak dapat berfungsi sebagai `payer` atau `identity` client Kit
+- Pastikan dalam unit test bahwa `isTransactionPartialSigner()` bernilai false dan
+  `isTransactionSendingSigner()` bernilai true untuk instance Anda
 
 ### Perbarui Paket Umbrella
 
-Perbarui `typescript/packages/keychain/` — 6 file yang perlu dimodifikasi:
+Perbarui `typescript/packages/keychain/` (7 file yang perlu diubah):
 
-1. `src/types.ts` — Tambahkan `YourSignerConfig` ke discriminated union
+1. `src/types.ts`: Tambahkan `YourSignerConfig` ke discriminated union
    `KeychainSignerConfig`
-2. `src/create-keychain-signer.ts` — Impor factory, tambahkan case switch
-3. `src/resolve-address.ts` — Tambahkan ke case switch fast-path atau fetch-path
-4. `src/index.ts` — Tambahkan tipe config, namespace, fungsi factory, dan ekspor
-   class
-5. `package.json` — Tambahkan dependensi
-   `@solana/keychain-your-signer: "workspace:*"`
-6. `tsconfig.json` — Tambahkan referensi `{ "path": "../your-signer" }`
+2. `src/create-keychain-signer.ts`: Tambahkan case switch (setiap paket backend
+   dimuat dengan `import()` dinamis)
+3. `src/resolve-address.ts`: Tambahkan ke case switch fast-path atau fetch-path
+4. `src/index.ts`: Tambahkan ekspor tipe config, namespace, dan fungsi factory
+5. `package.json`: Tambahkan dependency `@solana/keychain-your-signer: "workspace:*"`
+6. `tsconfig.json`: Tambahkan referensi `{ "path": "../your-signer" }`
+7. `typescript/scripts/test-treeshake-umbrella.mjs`: Tambahkan paket Anda ke
+   `SIGNER_MARKERS` dan factory Anda ke `FACTORIES`
 
-Pernyataan switch memiliki pemeriksaan `never` yang menyeluruh — TypeScript akan
-error jika Anda menambahkan ke union tetapi melewatkan suatu case.
+Statement switch memiliki pemeriksaan `never` yang menyeluruh, sehingga TypeScript akan menampilkan error
+jika Anda menambahkan ke union tetapi melewatkan sebuah case. Setelah itu jalankan `just ts-treeshake`:
+setiap paket dan umbrella harus tetap dapat di-tree-shake.
 
-## Daftar Periksa Pengajuan
+## Signer Python
 
-Sebelum mengajukan PR Anda:
+Buat modul di `python/src/solana_keychain/your_signer/` (`__init__.py`
+ditambah `signer.py`). Pola utama:
 
-- Kode terkompilasi tanpa peringatan (`just build`)
-- Semua tes lulus (`just test`)
-- Kode diformat/linting lulus (`just fmt`)
-- Tidak ada nilai hardcoded atau secrets dalam kode
+- Buat subclass `SolanaSigner` dari `solana_keychain.core` (properti `pubkey`,
+  `async sign_message()`, `async is_available()`) ditambah tepat satu capability
+  class: `TransactionSigner` (`async sign_transaction()`), `ModifyingSigner`
+  (`async modify_and_sign_transaction()`) atau `SendingSigner`
+  (`async sign_and_send_transaction()`)
+- Ekspor factory `async create_your_signer()` yang meng-await `init()` ketika
+  backend menyelesaikan alamatnya secara jarak jauh; sebelum init, penandatanganan memunculkan
+  `SignerErrorCode.NOT_INITIALIZED`
+- Ekspor dataclass config (`YourSignerConfig`) dengan secret yang ditandai
+  `field(repr=False)`
+- Terapkan HTTPS pada field base-URL dengan `assert_https_url()`, dan arahkan setiap
+  request melalui `fetch_signer_json()`
+- Verifikasi signature penyedia sebelum mengembalikannya; gunakan
+  `signed_message_bytes()` untuk byte yang dicakup signature, jangan pernah menggunakan
+  prefix versi buatan sendiri
+- Daftarkan backend di `_BACKENDS` pada
+  `python/src/solana_keychain/keychain.py`
+- Jika backend membutuhkan SDK penyedia, lindungi import-nya, munculkan `ImportError`
+  yang menyebutkan `pip install 'solana-keychain[your-signer]'`, deklarasikan extra di
+  `python/pyproject.toml`, dan jangan pernah mengimpor backend secara eager dari root
+  paket
+- Unit test dengan pytest: `respx` untuk backend HTTP, stub client untuk backend
+  SDK, dan pemeriksaan bahwa tidak ada secret yang muncul di `str()` atau `repr()` dari error
+  yang dimunculkan
+- Tambahkan factory `make_your_signer()` ke
+  `python/tests/integration/test_live_signers.py` dan daftarkan di
+  `_MESSAGE_CAPABLE` (atau `_TRANSACTION_ONLY` untuk backend tanpa
+  `sign_message`)
+
+## Signer Go
+
+Setiap backend Go adalah modulnya sendiri, di `go/signers/yoursigner/` dengan module path
+`github.com/solana-foundation/solana-keychain/go/signers/yoursigner/v2`. Lihat
+`go/signers/para/` sebagai referensi. Pola utama:
+
+- Implementasikan `core.SolanaSigner` (`Pubkey()`, `SignMessage(ctx, message)`,
+  `IsAvailable(ctx)`) ditambah tepat satu capability interface:
+  `core.TransactionSigner`, `core.ModifyingSigner`, atau `core.SendingSigner`.
+  Capability dideteksi melalui type assertion, sehingga backend yang tidak dapat menandatangani
+  transaksi tidak boleh memiliki method `SignTransaction` sama sekali
+- Ekspor struct `Config` dan constructor `New` (`New(ctx, cfg)` ketika
+  backend menyelesaikan alamatnya secara jarak jauh; sebelum itu, kembalikan
+  `core.NewNotInitializedError`)
+- Bangun HTTP client dengan `core.NewHTTPClient` atau `core.ResolveHTTPClient`, dan
+  validasi base URL dengan `core.NormalizeHTTPSBaseURL`
+- Tandatangani transaksi dengan `core.SignTransactionWith`, yang menandatangani byte
+  pesan dan melampirkan signature; verifikasi signature penyedia dengan
+  `core.VerifySignature`
+- Kembalikan error dengan `core.NewSignerError` / `core.WrapSignerError` dan kode
+  yang stabil seperti `core.CodeSigningFailed`
+- Unit test dengan `httptest`; integration test di `integration_test.go` di balik
+  tag `//go:build integration`
+
+## Daftar Periksa Pengiriman
+
+Sebelum mengirim PR Anda:
+
+- Kode dapat dikompilasi tanpa peringatan (`just build`)
+- Semua test lulus (`just test`)
+- Kode sudah diformat/lulus linting (`just fmt`)
+- Tidak ada nilai hardcode atau secret di dalam kode
 - Pesan error bersifat generik (tanpa teks respons API mentah)
-- HTTPS diterapkan pada HTTP client remote
-- Timeout HTTP dikonfigurasi melalui `HttpClientConfig`
-- Mengikuti konvensi penamaan Rust (snake_case)
-- Ditambahkan ke tabel backend yang didukung di README.md
+- Tidak ada `.expect()` atau `.unwrap()` pada respons API yang tidak tepercaya
+- HTTP client dibangun dari `HttpClientConfig` (HTTPS diterapkan, timeout diatur,
+  redirect ditolak)
+- Signature yang dikembalikan diverifikasi terhadap byte pesan yang dihitung secara lokal
+- Mengikuti konvensi penamaan (snake_case untuk Rust dan Python, camelCase untuk
+  TypeScript)
+- Integration test ditambahkan dan `.env.example` diperbarui
+- Implementasi TypeScript, Python, dan Go disertakan (atau direncanakan bersama
+  maintainer)
+- Paket umbrella diperbarui (umbrella TypeScript, `_BACKENDS` Python)
+- Perubahan CI disertakan
+- Ditambahkan ke tabel backend yang didukung dan tabel signer-capabilities di README.md
 
 ## Tips Implementasi
 
 ### Penanganan Error
 
-Selalu gunakan varian `SignerError` yang ada. Jangan pernah menggunakan
-`.expect()` atau `.unwrap()` pada respons API yang tidak dipercaya:
+Selalu gunakan varian `SignerError` yang sudah ada. Baik `Display` maupun `Debug` pada
+`SignerError` telah disamarkan, jadi jaga agar pesan tetap generik dan jangan pernah menyertakan data
+respons API mentah. Jangan pernah menggunakan `.expect()` atau `.unwrap()` pada respons API yang tidak tepercaya:
 
 ```rust
-// Good — uses existing error types with generic messages
-return Err(SignerError::RemoteApiError(
-    format!("YourService API returned status {}", status)
-));
+// Good: uses the constructor with a generic message
+return Err(SignerError::remote_api(format!(
+    "YourService API returned status {status}"
+)));
 
-// Good — converts from standard errors
-let bytes = base64::decode(data)
+// Good: converts from standard errors
+let bytes = base64::engine::general_purpose::STANDARD
+    .decode(data)
     .map_err(|e| SignerError::SerializationError(format!("Failed to decode: {e}")))?;
 ```
 
-### Praktik Terbaik Keamanan
+### Persyaratan Keamanan
 
-- Jangan pernah mencatat data sensitif (private key, API secrets)
-- Gunakan impl `Debug` yang menyembunyikan field sensitif
-- Validasi semua input (public key, signature)
-- Gunakan HTTPS untuk semua panggilan API remote (diterapkan melalui
-  `https_only(true)`)
-- Konfigurasi request dan connect timeout melalui `HttpClientConfig`
-- Jangan pernah mengekspos teks error API remote mentah dalam pesan error
-- Gunakan `Option<Pubkey>` (bukan `Pubkey::default()`) untuk field public key
-  sebelum `init()`
+Ini bukan sekadar saran: konsumen memilih backend berdasarkan hal-hal ini. Jika
+penyedia Anda membuat salah satunya mustahil dipenuhi, sampaikan di PR dan di
+`docs/SECURITY_MODEL.md` milik repo.
+
+- **Verifikasi apa yang ditandatangani penyedia.** Hitung byte pesan secara lokal dan
+  verifikasi signature yang dikembalikan terhadap byte tersebut pada posisi yang dibutuhkan signer Anda
+  sebelum melampirkannya. Signature yang tidak lolos verifikasi harus gagal, dan tidak boleh
+  dilampirkan.
+- **Nyatakan apakah penyedia melakukan broadcast.** Jika penyedia mengeksekusi di sisi server,
+  implementasikan bentuk sending dan kembalikan signature yang mengidentifikasi
+  transaksi yang berhasil masuk. Jika penyedia tidak memiliki endpoint khusus tanda tangan, jadikan
+  backend sending-only alih-alih mengirim di belakang pemanggil.
+- **Jangan pernah membiarkan pemanggil memegang transaksi yang tidak dicakup signature.**
+  Penyedia yang menulis ulang transaksi menandatangani byte-nya sendiri: biarkan
+  transaksi pemanggil tidak tersentuh (kasus broadcast dikelola penyedia), atau gunakan
+  bentuk modifying dan ganti secara menyeluruh dengan byte dari penyedia.
+- **Laporkan ketidakpastian broadcast apa adanya.** Kegagalan setelah pengiriman mungkin tetap
+  berhasil masuk. Munculkan `BROADCAST_UNCONFIRMED` alih-alih error generik,
+  sertakan id transaksi penyedia kapan pun Anda memilikinya, dan kirim
+  idempotency key yang diturunkan dari pesan pada setiap create agar pengiriman ulang dengan byte yang identik
+  aman dilakukan.
+- **Jangan pernah menandatangani sebelum init.** Gunakan `Option<Pubkey>` (bukan `Pubkey::default()`) untuk
+  kunci publik sebelum `init()`, dan gagal dengan error config jika penandatanganan
+  dicoba lebih dulu.
+- Jangan pernah mencatat data sensitif ke log (private key, secret API, respons API mentah), dan
+  gunakan impl `Debug` yang menyembunyikan field sensitif
+- **Tolak redirect.** Bangun setiap HTTP client dengan
+  `HttpClientConfig::build_client()` (atau mulai dari `client_builder()`), jangan pernah
+  `reqwest::Client::builder()`. Ini menerapkan HTTPS, mengatur timeout request dan koneksi
+  (default: 30s/5s), dan menolak redirect, sehingga header kredensial
+  tidak pernah dikirim ulang ke tujuan redirect. Dalam test wiremock, ganti client
+  milik struct dengan `reqwest::Client` biasa.
+- Zeroize materi kunci perantara dengan `zeroize::Zeroizing<Vec<u8>>`
 
 ### Pengujian dengan Mock
 
-Gunakan `wiremock` untuk melakukan mocking API HTTP. Lakukan assertion pada tipe
-error saja, bukan teks pesan error:
+Gunakan `wiremock` untuk me-mock API HTTP. Lakukan assert hanya pada tipe error, bukan pada teks
+pesan error:
 
 ```rust
 #[cfg(test)]
 mod tests {
-    use wiremock::{MockServer, Mock, ResponseTemplate};
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn test_api_call() {
@@ -565,22 +773,27 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        // Use mock_server.uri() as your api_base_url
+        // Use mock_server.uri() as your api_base_url, with a plain
+        // reqwest::Client (wiremock serves HTTP)
     }
 }
 ```
 
 ## Mendapatkan Bantuan
 
-- Tinjau implementasi signer yang sudah ada untuk mempelajari pola-polanya:
-  - `src/memory/mod.rs` — Sederhana, sinkron
-  - `src/para/mod.rs` — Memerlukan inisialisasi (gunakan sebagai pola untuk
-    signer baru)
-  - `src/turnkey/mod.rs` — Penanganan signature yang kompleks
-  - `src/vault/mod.rs` — Library klien eksternal
-- File-file kunci: `src/traits.rs` (definisi trait), `src/transaction_util.rs`
-  (helper bersama), `src/http_client_config.rs` (konfigurasi timeout)
-- Buka issue untuk diskusi desain sebelum memulai pengerjaan
+- Tinjau implementasi signer yang sudah ada untuk melihat polanya:
+  - `src/memory/mod.rs`: Sederhana, sinkron
+  - `src/privy/mod.rs`: Membutuhkan inisialisasi
+  - `src/turnkey/mod.rs`: Penanganan signature yang kompleks
+  - `src/vault/mod.rs`: Library client eksternal
+  - `typescript/packages/para/`, `python/src/solana_keychain/para/`, dan
+    `go/signers/para/`: referensi lengkap dalam bahasa lainnya
+- File utama: `src/traits.rs` (definisi trait), `src/transaction_util.rs` dan
+  `src/signature_util.rs` (helper bersama), `src/http_client_config.rs` (builder
+  HTTP client: timeout, HTTPS, tanpa redirect)
+- Panduan lengkap repositori:
+  [docs/ADDING_SIGNERS.md](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md)
+- Buka issue untuk diskusi desain sebelum mulai mengerjakan
 
 ## Contoh Struktur PR
 
@@ -592,9 +805,13 @@ Adds support for YourService as a signing backend.
 - [X] Code compiles without warnings (`just build`)
 - [X] Code is formatted/linting passes (`just fmt`)
 - [X] Add comprehensive tests with wiremock - All tests pass (`just test`)
-- [X] Implemented SolanaSigner trait for YourServiceSigner
+- [X] Implemented SolanaSigner and TransactionSigner for YourServiceSigner
 - [X] Added feature flag 'your_service'
-- [X] HTTPS enforced, HTTP timeouts configured
+- [X] HTTP client from HttpClientConfig (HTTPS, timeouts, no redirects)
+- [X] Returned signatures verified before attaching
+- [X] Added integration tests and updated .env.example
+- [X] TypeScript, Python and Go implementations included
+- [X] CI Phase 2 changes included
 - [X] Added to README.md supported backends table
 
 Closes #1337

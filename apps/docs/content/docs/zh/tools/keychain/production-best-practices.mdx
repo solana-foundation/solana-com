@@ -1,41 +1,56 @@
 ---
 title: 生产环境最佳实践
 description:
-  在生产环境中安全运行 Keychain 签名后端 —
-  职责分离、密钥轮换、最小权限访问、可用性、传输安全、监控与审计。
+  在生产环境中安全运行 Keychain 签名后端，涵盖职责分离、密钥轮换、最小权限访问、可用性、传输安全、监控与审计。
 related:
-  - /docs/tools/keychain/choosing-a-backend
-  - /docs/payments/production-readiness
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
 ---
 
-Keychain 对签名后端进行了抽象，但在生产环境中运营签名者仍然是您的责任。这些实践适用于所有后端；有关选择后端的说明，请参阅[选择后端](/docs/tools/keychain/choosing-a-backend)。
+Keychain 对签名后端进行了抽象，但在生产环境中运行签名器仍由运维方负责。这些实践适用于所有后端；如何选择后端，请参阅[选择后端](/developers/docs/tools/keychain/choosing-a-backend)。
 
-## 分离热签名者与冷签名者
+## 分离热签名器与冷签名器
 
-使用低余额的运营（"热"）签名者处理频繁的自动化交易，使用独立的高价值（"冷"）签名者处理资金库转移。为冷签名者配备 MPC 托管或云 HSM，并在签名前要求审批策略。由于接口完全相同，每个角色可以使用不同的后端，而无需更改调用点。
+对于频繁的自动化交易，请使用余额较低的运营型（“热”）签名器；对于资金库转账，请使用独立的高价值（“冷”）签名器。冷签名器应由 MPC 托管或云 HSM 提供支持，并要求在签名前通过审批策略。由于接口完全一致，各个角色可以使用不同的后端，而无需修改调用位置。
 
 ## 有计划地轮换密钥
 
-在 Solana 上，签名密钥*即*账户地址，因此轮换密钥会产生新地址。请将密钥轮换规划为迁移过程：创建新密钥，将相关权限（或资金）重新分配至新地址，然后停用旧密钥。每个环境使用独立的密钥，确保开发网络密钥不会在主网上被重复使用。
+对于 keypair 账户，地址即公钥，因此轮换密钥会产生新的地址。请将轮换视为一次迁移来规划：创建新密钥，将相关权限（或资金）转移到新地址，然后停用旧密钥。每个环境应使用不同的密钥，确保 devnet 密钥绝不会在 mainnet 上复用。
 
 ## 授予最小权限访问
 
-将每个后端的凭证范围限定为签名所需的最低权限。对于 AWS KMS，即针对特定密钥的
-`kms:Sign` 和
-`kms:DescribeKey`；优先使用 IAM 角色而非静态凭证。将相同原则应用于 Vault 策略和托管钱包 API 密钥。
+将每个后端的凭证范围限制在签名所需的最低权限。对于 AWS KMS，即针对特定密钥授予 `kms:Sign`、`kms:DescribeKey` 和 `kms:GetPublicKey`（可用性检查会用到后两项）；优先使用 IAM 角色而非静态凭证。同样的原则也适用于 Vault 策略和托管钱包 API 密钥。
 
-## 规划高可用性
+## 做好可用性规划
 
-远程后端依赖网络服务。在依赖签名者之前请调用
-`isAvailable()`，对瞬时故障应用带退避的重试策略，并为服务中断定义回退路径。Keychain 对远程后端强制使用 HTTPS，并设置默认请求超时。
+远程后端依赖网络服务。在依赖某个签名器之前，请先检查其可用性（TypeScript 中为 `isAvailable()`，Rust 和 Python 中为 `is_available()`，Go 中为 `IsAvailable(ctx)`），对仅签名的失败采用退避策略重试，并为服务中断制定备用路径。请勿盲目重试会广播交易的后端（Crossmint、Fordefi 原生自动模式）：请参阅[处理未确认的广播](#handle-unconfirmed-broadcasts)。
 
-## 保护密钥与传输安全
+## 处理未确认的广播
 
-- 所有远程后端均通过 HTTPS 进行通信；非 HTTPS 端点将被拒绝。
-- 从密钥管理器或环境变量中提供 API 密钥、令牌和凭据 —— 切勿硬编码或将其提交至源代码控制系统。
-- Keychain 会对错误响应进行脱敏处理，以避免将密钥泄露到日志中；请确保您自己的日志记录中不含原始凭据和密钥材料。
+Crossmint 和 Fordefi 原生自动模式在服务端完成签名与广播，因此调用失败并不意味着交易没有上链。当服务商可能已接受该交易时，Keychain 会报告 `BROADCAST_UNCONFIRMED`（在 Rust 中为 `SignerError::BroadcastUnconfirmed`）。如果创建请求已被接受，该错误会携带服务商的交易 ID，并且始终携带创建请求所使用的幂等键（由消息派生）。
 
-## 监控与审计签名
+- 在进行任何其他操作之前，先使用交易 ID 与服务商对账。
+- 重新发送字节完全相同的交易是安全的：幂等键会对其去重。
+- 重新构建交易（例如使用新的 blockhash）会生成新的幂等键，因此会产生一笔新的转账。
 
-跟踪签名成功率、延迟和失败次数，并对异常峰值设置告警 —— 请参阅
-[生产就绪](/docs/payments/production-readiness#monitoring)中的指标说明。启用提供商侧审计日志（KMS、Vault 或托管方），并与您的应用程序提交的交易进行核对。
+## 保护密钥凭证与传输
+
+- 远程后端会对已配置的基础 URL 强制使用 HTTPS，拒绝重定向，并应用默认的请求超时。Vault 也不例外：所有语言默认都会拒绝纯 HTTP 地址，包括本地回环的 `vault server -dev`。对于本地开发，请运行 `vault server -dev-tls`，并将其输出的 CA 证书设置为 `VAULT_CACERT` 以信任它。只有 Rust 和 Go 可以选择启用纯 HTTP：
+  - Rust：使用 `VaultSigner::with_client_builder` 构建签名器。它会保留禁止重定向的策略，并将 TLS 交由你传入的 builder 处理。
+  - Go：在 `vault.Config` 中设置 `HTTPClient`。你提供的客户端会跳过 HTTPS 和重定向检查，因此请在其 `CheckRedirect` 中拒绝重定向。
+  - TypeScript 和 Python 没有纯 HTTP 选项。请使用 `vault server -dev-tls`。
+- API 密钥、令牌和凭证应由密钥管理器或环境变量提供。切勿将其硬编码，也不要提交到源代码管理中。
+- Keychain 会对错误响应进行脱敏处理，以避免将机密信息泄露到日志中；请确保你自己的日志中不包含原始凭证和密钥材料。
+
+## 监控并审计签名
+
+跟踪签名成功率、延迟和失败次数，并在出现突增时发出告警。请参阅[生产就绪](/developers/docs/tools/security#monitoring)中的指标。启用服务商侧的审计日志（KMS、Vault 或托管方），并将其与你的应用提交的交易进行对账。
+
+## 了解 Keychain 检查的内容
+
+- Keychain 验证的是签名环节，而不是你的交易：它不提供模拟、不检查交易内容，也没有策略引擎。请在你的应用中或服务商的策略控制中实施这些检查。
+- Fordefi 原生手动模式会在签名前改写交易（blockhash、Compute Budget 费用指令）。请基于其返回的交易继续操作，而不是你提交的那一笔，并且要先于任何其他签名器运行它。
+- Rust 会对中间密钥缓冲区进行清零；Python 和 Go 则无法做到。在这些语言中使用 Memory 后端时，请将整个进程内存视为敏感数据。
+- 使用 Ledger 时，设备屏幕是唯一可信的签名内容描述。请勿在生产环境中启用 `unsafe-debug` 特性，或为 `solana_remote_wallet` 启用 `TRACE` 日志，因为两者都会记录设备和交易的详细信息。
+
+完整内容请参阅[安全模型](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)。

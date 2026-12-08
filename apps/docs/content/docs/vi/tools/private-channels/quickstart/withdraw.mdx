@@ -1,0 +1,210 @@
+---
+title: Rút tiền
+description:
+  Rút token từ một phiên bản Private Channels về ví Solana của bạn
+---
+
+<Info>
+  Trang này mô tả thiết kế Sparse Merkle Tree tại commit `c9e2240` của solana-private-channels,
+  là mã nguồn của chương trình đã triển khai trên devnet (xem
+  [Cài đặt](/developers/docs/tools/private-channels/quickstart/installation)).
+  Kể từ commit `46a8e24` (2026-09-09), nhánh `main` upstream sử dụng bitmap rút tiền
+  trên chuỗi thay thế, và các client được tạo từ `main` không bao gồm
+  các tham số SMT hoặc `ResetSmtRoot`.
+</Info>
+
+## Tổng quan
+
+Việc rút tiền từ Private Channels gồm hai bước. Trước tiên, người dùng đốt
+số dư token phía kênh của mình bằng cách gọi `WithdrawFunds` trên Withdraw
+Program. Sau đó, operator gọi `ReleaseFunds` trên Escrow Program (devnet,
+trong hướng dẫn này) cùng với một bằng chứng loại trừ Sparse Merkle Tree hợp lệ để giải phóng
+số tiền. Bằng chứng SMT đảm bảo mỗi nonce rút tiền chỉ có thể được dùng một lần,
+ngăn chặn chi tiêu kép.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Channel as Private Channel Network
+    participant Operator as operator-private-channel
+    participant Devnet as Solana Devnet
+
+    User->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>User: Burn confirmed offchain
+
+    Operator->>Channel: Poll for burn events
+    Operator->>Operator: Write pending withdrawal to database
+    Operator->>Devnet: ReleaseFunds (with SMT exclusion proof)
+    Devnet-->>User: Tokens released to devnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## Bước 1: Bắt đầu rút tiền trên kênh
+
+Gọi `WithdrawFunds` trên Withdraw Program để đốt số dư phía kênh của bạn.
+Hãy dùng biến thể `Async`, biến thể này tự động suy ra PDA `tokenAccount` và là
+cách được khuyến nghị cho môi trường production:
+
+<Note>
+  `userSigner` phải là một `TransactionSendingSigner`, chẳng hạn như signer ví từ
+  `@solana/kit-plugin-wallet`. Với một `KeyPairSigner` thông thường,
+  `assertIsTransactionMessageWithSingleSendingSigner` sẽ báo lỗi `No
+  TransactionSendingSigner was identified` và không có gì được gửi đi. Đối với các script dùng keypair,
+  hãy thay hai lệnh gọi cuối bằng `signTransactionMessageWithSigners`
+  cùng với `sendAndConfirmTransactionFactory`, hoặc dùng `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const withdrawIx = await getWithdrawFundsInstructionAsync({
+  user: userSigner,
+  mint: address(mintAddress),
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  destination: null // null = release to signer's devnet wallet
+});
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: "legacy" }),
+  (m) => setTransactionMessageFeePayerSigner(userSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(withdrawIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Withdrawal initiated:", signature);
+```
+
+- Withdraw Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Gửi giao dịch này đến gateway (`http://localhost:8899`), không gửi đến RPC
+  Solana công khai
+- Nếu có cung cấp `destination`, số tiền được giải phóng sẽ chuyển đến ví đó thay vì ví của
+  signer
+
+## Điều cần biết
+
+Bạn không cần thực hiện thêm thao tác nào sau khi gọi `WithdrawFunds`. Các dịch vụ của operator
+sẽ tự động xử lý việc thanh toán:
+
+1. `indexer-private-channel` thăm dò kênh mỗi 1 giây để tìm các sự kiện đốt token
+   và ghi một bản ghi rút tiền đang chờ khi phát hiện giao dịch của bạn
+2. `operator-private-channel` thăm dò cơ sở dữ liệu mỗi 1 giây để tìm các bản ghi
+   đang chờ và gửi `ReleaseFunds` đến Escrow Program trên Solana devnet
+   cùng với bằng chứng loại trừ SMT bắt buộc; nó thăm dò xác nhận trên devnet tối đa
+   5 lần, mỗi lần cách nhau 400 ms, trước khi thử lại
+
+Trong điều kiện bình thường, tiền thường xuất hiện trong ví devnet của bạn chỉ sau vài giây.
+
+## Cách operator thanh toán (Tham khảo)
+
+Sau khi đốt token phía kênh, một operator đã được cấp quyền phải gọi `ReleaseFunds` trên
+Escrow Program cùng với bằng chứng loại trừ SMT hợp lệ; operator không thể giải phóng
+tiền nếu không chứng minh được nonce rút tiền chưa từng được sử dụng. Bước này
+được `operator-private-channel` xử lý tự động; bạn không cần tự
+gọi nó.
+
+Operator cung cấp:
+
+- `amount`: phải khớp với số lượng đã đốt
+- `user`: ví nhận trên devnet
+- `new_withdrawal_root`: SMT root được cập nhật sau lần rút này
+- `transaction_nonce`: nonce duy nhất cho leaf này
+- `sibling_proofs`: 512 byte (16 x 32-byte sibling hash cho bằng chứng của cây)
+
+## Xác minh
+
+Sau khi lệnh gọi của operator được xác nhận, hãy kiểm tra số dư token devnet của bạn:
+
+```bash
+spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
+```
+
+Hoặc qua RPC:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Query devnet directly; ReleaseFunds settles here, not through the gateway
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const [yourDevnetAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(userSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
+console.log(balance.value.uiAmountString);
+```
+
+## Bạn đã hoàn thành Quickstart
+
+Bạn đã chạy trọn vẹn chu trình Private Channels trên devnet: nạp token SPL vào
+escrow, gửi một giao dịch chuyển ngoài chuỗi qua gateway, và rút tiền
+về ví devnet của bạn.
+
+<Columns cols={2}>
+  <Card
+    title="Vòng đời kênh"
+    href="/developers/docs/tools/private-channels/concepts/channels"
+  >
+    Tìm hiểu chuyên sâu về các bên tham gia và toàn bộ luồng từ nạp tiền đến rút tiền.
+  </Card>
+  <Card
+    title="Xác thực & Vai trò"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Thêm xác thực JWT vào tích hợp của bạn.
+  </Card>
+  <Card
+    title="Tham chiếu Release Funds"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
+  >
+    Tài liệu tham chiếu đầy đủ về lệnh ReleaseFunds dành cho công cụ của operator.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Tìm hiểu cách các bằng chứng rút tiền ngăn chặn chi tiêu kép.
+  </Card>
+</Columns>

@@ -1,20 +1,28 @@
 ---
 title: Metaplex 元数据
-description: 学习如何使用 Metaplex 代币元数据程序为 SPL 代币添加元数据。
+sidebarTitle: "Metaplex 元数据"
+description:
+  了解如何使用 Metaplex Token Metadata Program 为 SPL 代币添加元数据。
+anchorAliases:
+  off-chain-metadata-format: offchain-metadata-format
 ---
 
-标准的 SPL 代币不包含名称、符号或图片等元数据。[Metaplex 代币元数据程序](https://developers.metaplex.com/token-metadata)通过为每个代币铸造账户创建关联的元数据账户来解决这个问题。
+标准 SPL 代币不包含名称、符号或图像等元数据。
+[Metaplex Token Metadata Program](https://developers.metaplex.com/token-metadata)
+通过为每个代币 mint 创建一个关联的元数据账户来解决这一问题。
 
-<Callout type="info">
-  本指南涵盖了可用于标准 SPL 代币和 Token-2022 的 Metaplex
-  代币元数据程序。如需使用 Token-2022
-  元数据扩展，请参阅[元数据扩展指南](/docs/tokens/extensions/metadata)，该扩展将元数据直接存储在铸造账户上。
-</Callout>
+<Info>
+  本指南介绍 Metaplex Token Metadata Program，它可用于
+  标准 SPL 代币和 Token-2022。若要使用 Token-2022 元数据扩展，
+  请参阅[元数据扩展指南](/developers/docs/tokens/extensions/metadata)，该扩展
+  将元数据直接存储在 mint account 上。
+</Info>
 
-## 代币元数据的工作原理
+## Token Metadata 的工作原理
 
-代币元数据程序为每个代币铸造创建一个 Program Derived Address
-(PDA)。该元数据账户存储链上信息,如代币的名称和符号,以及指向链下 JSON 元数据(图像、描述等)的 URI。
+Token Metadata Program 会为每个代币 mint 创建一个 program-derived address (PDA)。该元数据账户存储链上信息，例如代币的
+名称和符号，以及指向链下 JSON 元数据（图像、
+描述等）的 URI。
 
 ```text
 ┌─────────────────┐       ┌─────────────────────┐
@@ -30,18 +38,60 @@ description: 学习如何使用 Metaplex 代币元数据程序为 SPL 代币添�
 
 元数据 PDA 由以下种子派生：`["metadata", program_id, mint_address]`
 
+## 设置
+
+本页示例使用 `@solana/kit` 和 Metaplex Token Metadata
+Kit 客户端：
+
+```bash Terminal
+npm install @solana/kit @solana-program/token @metaplex-foundation/mpl-token-metadata-kit
+```
+
+`@metaplex-foundation/mpl-token-metadata-kit` 0.0.3 会在运行时加载
+`@solana-program/token`，但并未将其列为依赖项，因此
+请一并安装。Metaplex 客户端同样基于 `@solana/kit` 6 构建，
+npm 会为其安装第二份 Kit。这两份 Kit 的 RPC 类型并不
+匹配，因此更新示例使用 Kit 的
+`fetchEncodedAccount` 读取元数据账户，并通过 `decodeMetadata` 解码，而不是将
+`rpc` 传给 `fetchMetadata`。示例还会在发送前调用
+`assertIsTransactionWithBlockhashLifetime`，
+`sendAndConfirmTransactionFactory` 需要它来通过类型检查。
+
+示例会将交易发送到位于 `http://127.0.0.1:8899` 的本地 validator。
+普通的本地 validator 不包含 Token Metadata 程序，因此请启动
+一个从主网加载该程序的 validator。
+[Surfpool](/developers/docs/intro/installation/surfpool-cli-basics) 会按需从主网获取
+你的交易所用到的程序和账户：
+
+```bash Terminal
+surfpool start
+```
+
+使用 Solana CLI 的测试 validator 时，请在启动时克隆该程序：
+
+```bash Terminal
+solana-test-validator --clone-upgradeable-program metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s --url mainnet-beta
+```
+
+示例使用你默认的 Solana CLI keypair
+（`~/.config/solana/id.json`）进行签名，该 keypair 用于支付交易费用，并将成为
+代币的更新权限。如果你还没有，请使用
+`solana-keygen new` 创建。
+
 ## 创建带元数据的代币
 
-`createV1` 指令在单个交易中同时创建铸造账户及其元数据。
+`createV1` 指令可在一笔交易中同时创建 mint account 及其元数据。
 
 ### Typescript
 
-<CodeTabs storage="token-ts">
+<CodeGroup>
 
-```ts !! title="Kit"
+```ts Kit
 import {
   airdropFactory,
   appendTransactionMessageInstructions,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
   createSolanaRpc,
   createSolanaRpcSubscriptions,
   createTransactionMessage,
@@ -53,6 +103,8 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   signTransactionMessageWithSigners
 } from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import {
   getCreateV1InstructionAsync,
   TokenStandard
@@ -62,11 +114,16 @@ import {
 const rpc = createSolanaRpc("http://127.0.0.1:8899");
 const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
 
-// Generate keypairs
-const payer = await generateKeyPairSigner();
+// Load the default CLI keypair. It pays for the transaction and becomes the
+// update authority, so the update example below can sign with it.
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
 const mint = await generateKeyPairSigner();
 
-// Fund payer
+// Fund payer (local validator)
 await airdropFactory({ rpc, rpcSubscriptions })({
   recipientAddress: payer.address,
   lamports: lamports(1_000_000_000n),
@@ -97,6 +154,7 @@ const transactionMessage = pipe(
 
 const signedTransaction =
   await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
 
 await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
   signedTransaction,
@@ -106,10 +164,12 @@ await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
 console.log("Mint Address:", mint.address);
 ```
 
-```ts !! title="Kit Helper"
+```ts title="Kit Helper"
 import {
   airdropFactory,
   appendTransactionMessageInstructions,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
   createSolanaRpc,
   createSolanaRpcSubscriptions,
   createTransactionMessage,
@@ -121,17 +181,24 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   signTransactionMessageWithSigners
 } from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { createFungible } from "@metaplex-foundation/mpl-token-metadata-kit";
 
 // Create connection
 const rpc = createSolanaRpc("http://127.0.0.1:8899");
 const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
 
-// Generate keypairs
-const payer = await generateKeyPairSigner();
+// Load the default CLI keypair. It pays for the transaction and becomes the
+// update authority, so the update example below can sign with it.
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
 const mint = await generateKeyPairSigner();
 
-// Fund payer
+// Fund payer (local validator)
 await airdropFactory({ rpc, rpcSubscriptions })({
   recipientAddress: payer.address,
   lamports: lamports(1_000_000_000n),
@@ -161,6 +228,7 @@ const transactionMessage = pipe(
 
 const signedTransaction =
   await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
 
 await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
   signedTransaction,
@@ -170,45 +238,63 @@ await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
 console.log("Mint Address:", mint.address);
 ```
 
-</CodeTabs>
+</CodeGroup>
 
-## 获取代币元数据
+## 获取 Token Metadata
 
-要了解如何获取现有代币的元数据，请参阅[获取代币元数据](/developers/cookbook/tokens/fetch-token-metadata)实用指南。
+要了解如何获取现有代币的元数据，请参阅
+[获取 Token Metadata](/developers/cookbook/tokens/fetch-token-metadata)
+实用教程。
 
-## 更新代币元数据
+## 更新 Token Metadata
 
-如果账户是可变的，更新权限可以修改元数据。
+如果账户是可变的，更新权限持有者可以修改元数据。
 
-<CodeTabs storage="token-ts">
-
-```ts !! title="Kit"
+```ts Kit
 import {
+  address,
   appendTransactionMessageInstructions,
+  assertAccountExists,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
   createSolanaRpc,
   createSolanaRpcSubscriptions,
   createTransactionMessage,
+  fetchEncodedAccount,
   pipe,
   sendAndConfirmTransactionFactory,
   setTransactionMessageFeePayerSigner,
   setTransactionMessageLifetimeUsingBlockhash,
   signTransactionMessageWithSigners
 } from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import {
-  getUpdateV1InstructionAsync,
+  decodeMetadata,
   findMetadataPda,
-  fetchMetadata
+  getUpdateV1InstructionAsync
 } from "@metaplex-foundation/mpl-token-metadata-kit";
 
 const rpc = createSolanaRpc("http://127.0.0.1:8899");
 const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
 
-// authority must be a KeyPairSigner with update authority
-const mintAddress = "YOUR_MINT_ADDRESS";
+// Load the update authority as a KeyPairSigner (here, the default CLI keypair).
+// It must be the wallet that created the token and it must hold some SOL.
+const authority = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+
+// Replace with the address of a mutable token whose update authority is this
+// keypair, for example one you created with the create example above.
+const mintAddress = address("YOUR_MINT_ADDRESS");
 
 // Fetch current metadata to preserve existing values
 const [metadataAddress] = await findMetadataPda({ mint: mintAddress });
-const currentMetadata = await fetchMetadata(rpc, metadataAddress);
+const metadataAccount = await fetchEncodedAccount(rpc, metadataAddress);
+assertAccountExists(metadataAccount);
+const currentMetadata = decodeMetadata(metadataAccount);
 
 // Update metadata (must provide all data fields)
 const updateInstruction = await getUpdateV1InstructionAsync({
@@ -239,6 +325,7 @@ const transactionMessage = pipe(
 
 const signedTransaction =
   await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
 
 await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
   signedTransaction,
@@ -248,20 +335,18 @@ await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
 console.log("Metadata updated successfully");
 ```
 
-</CodeTabs>
-
 ## 代币标准
 
-代币元数据程序支持不同的代币标准：
+Token Metadata Program 支持不同的代币标准：
 
-| 标准                             | 描述                     | 使用场景     |
-| -------------------------------- | ------------------------ | ------------ |
-| `Fungible`                       | 带元数据的标准同质化代币 | 货币、积分   |
+| 标准                         | 描述                                | 使用场景            |
+| -------------------------------- | ------------------------------------------ | ------------------- |
+| `Fungible`                       | 带元数据的标准同质化代币      | 货币、积分  |
 | `FungibleAsset`                  | 代表独特资产的同质化代币 | 半同质化物品 |
-| `NonFungible`                    | 带主版本的 NFT           | 1/1 艺术品   |
-| `ProgrammableNonFungible`        | 强制版税的 NFT           | 创作者版税   |
-| `NonFungibleEdition`             | NFT 的印刷副本           | 限量版       |
-| `ProgrammableNonFungibleEdition` | 强制版税的印刷副本       | 限量版       |
+| `NonFungible`                    | 带 Master Edition 的 NFT                    | 1/1 艺术作品         |
+| `ProgrammableNonFungible`        | 强制执行版税的 NFT                | 创作者版税   |
+| `NonFungibleEdition`             | NFT 的印制副本                     | 限量版    |
+| `ProgrammableNonFungibleEdition` | 强制执行版税的印制副本       | 限量版    |
 
 ```ts
 import { TokenStandard } from "@metaplex-foundation/mpl-token-metadata-kit";
@@ -278,10 +363,11 @@ tokenStandard: TokenStandard.ProgrammableNonFungible;
 
 ## 链下元数据格式
 
-`uri` 字段指向一个包含扩展元数据的 JSON 文件。标准格式遵循
-[Metaplex 代币元数据标准](https://developers.metaplex.com/token-metadata/token-standard)：
+`uri` 字段指向一个包含扩展元数据的 JSON 文件。标准
+格式遵循
+[Metaplex Token Metadata 标准](https://developers.metaplex.com/token-metadata/token-standard)：
 
-```json title="token-metadata.json"
+```json token-metadata.json
 {
   "name": "My Token",
   "symbol": "MTK",
@@ -305,38 +391,49 @@ tokenStandard: TokenStandard.ProgrammableNonFungible;
 }
 ```
 
-<Callout type="caution">
-  将您的元数据 JSON 存储在可靠的永久存储解决方案上，例如 Arweave、IPFS 或专用
-  CDN。如果 URI 变得无法访问，钱包和浏览器将无法显示您的代币元数据。
-</Callout>
+<Danger>
+  请将元数据 JSON 存储在可靠的永久存储方案中，例如
+  Arweave、IPFS 或专用 CDN。如果该 URI 无法访问，钱包
+  和浏览器将无法显示你的代币元数据。
+</Danger>
 
 ## 元数据账户结构
 
-链上元数据账户包含:
+链上元数据账户存储一个 `Metadata` 结构体，其中名称、
+符号、URI、版税和创作者嵌套在一个 `Data` 结构体中
+（[源码](https://github.com/metaplex-foundation/mpl-token-metadata/blob/0236c068fca3e3a8fb7d9e8057da58ba010af05d/programs/token-metadata/program/src/state/metadata.rs#L68-L95)）：
 
 ```rust
 pub struct Metadata {
-    pub key: Key,                              // Account type identifier
-    pub update_authority: Pubkey,              // Can update metadata
-    pub mint: Pubkey,                          // Associated mint
-    pub name: String,                          // Token name (max 32 chars)
-    pub symbol: String,                        // Token symbol (max 10 chars)
-    pub uri: String,                           // URI to off-chain JSON (max 200 chars)
-    pub seller_fee_basis_points: u16,          // Royalty % (100 = 1%)
-    pub creators: Option<Vec<Creator>>,        // Creator list with shares
-    pub primary_sale_happened: bool,           // Primary sale flag
-    pub is_mutable: bool,                      // Can metadata be updated
-    pub edition_nonce: Option<u8>,             // Edition nonce
-    pub token_standard: Option<TokenStandard>, // Token type
-    pub collection: Option<Collection>,        // Collection info
-    pub uses: Option<Uses>,                    // Use tracking
+    pub key: Key,                                        // Account type identifier
+    pub update_authority: Pubkey,                        // Can update metadata
+    pub mint: Pubkey,                                    // Associated mint
+    pub data: Data,                                      // Name, symbol, URI, royalties, creators
+    pub primary_sale_happened: bool,                     // Primary sale flag
+    pub is_mutable: bool,                                // Can metadata be updated
+    pub edition_nonce: Option<u8>,                       // Edition nonce
+    pub token_standard: Option<TokenStandard>,           // Token type
+    pub collection: Option<Collection>,                  // Collection info
+    pub uses: Option<Uses>,                              // Use tracking
+    pub collection_details: Option<CollectionDetails>,   // Collection size (collection NFTs)
+    pub programmable_config: Option<ProgrammableConfig>, // Rule set (programmable NFTs)
+}
+
+pub struct Data {
+    pub name: String,                   // Token name (max 32 chars)
+    pub symbol: String,                 // Token symbol (max 10 chars)
+    pub uri: String,                    // URI to offchain JSON (max 200 chars)
+    pub seller_fee_basis_points: u16,   // Royalty % (100 = 1%)
+    pub creators: Option<Vec<Creator>>, // Creator list with shares
 }
 ```
 
 ## 最佳实践
 
-1. **设置适当的可变性**：对于永远不应更改的代币，使用 `isMutable: false`
-2. **使用可靠的 URI 托管**：链下元数据应存储在永久存储上
-3. **验证创建者**：应验证创建者地址以确认真实性
-4. **考虑版税**：为二次销售版税设置
-   `sellerFeeBasisPoints`（市场可能会也可能不会强制执行这些版税）
+1. **设置合适的可变性**：对于永远不应更改的代币，请使用 `isMutable: false`
+2. **使用可靠的 URI 托管**：链下元数据应存放在永久
+   存储上
+3. **验证创作者**：应验证创作者地址，以确认
+   真实性
+4. **考虑版税**：设置 `sellerFeeBasisPoints` 以获取二级销售
+   版税（市场可能会执行也可能不会执行）

@@ -1,0 +1,165 @@
+---
+title: "ERC1155 en Solana: colecciones multitoken"
+sidebarTitle: "ERC1155: colecciones multitoken"
+description: "Asigna los ID de token, los saldos y las transferencias por lotes de ERC1155 a mints de Solana, token accounts y transacciones con varias instrucciones."
+type: guide
+---
+
+ERC1155 permite que un solo contrato gestione muchos tipos de tokens, fungibles y no fungibles,
+y mueva varios de ellos en una sola llamada. En Solana, cada tipo de token es un mint bajo
+el Token Program, y una sola transacción puede transferir cualquier cantidad de ellos.
+
+## Qué define ERC1155 [#what-erc1155-defines]
+
+Un contrato ERC1155 almacena los saldos por ID de token y propietario. Un ID puede ser una
+moneda con un suministro grande, y otro puede ser un objeto único.
+`safeBatchTransferFrom` mueve varios ID a la vez, lo que ahorra gas en comparación con
+una llamada de ERC20 o ERC721 por token.
+
+<Columns cols={2}>
+<Card title="ERC1155: un contrato, muchos ID de token">
+
+- Los saldos se almacenan en un mapeo anidado de ID y propietario.
+- Un ID es fungible o único, según su suministro.
+- Las funciones por lotes mueven varios ID en una sola llamada.
+
+</Card>
+<Card title="Solana: un programa, un mint por ID">
+
+- Cada tipo de token es un mint bajo el Token Program.
+- El suministro y los decimales del mint determinan si es fungible.
+- Una transacción lleva una instrucción de transferencia por cada mint.
+
+</Card>
+</Columns>
+
+## Los ID de token se convierten en mints [#token-ids-as-mints]
+
+Crea un mint por cada ID de token de ERC1155. Todos los mints usan el mismo
+Token Program, así que añadir un tipo de token es una transacción y no requiere
+despliegue. Si no has leído la [guía de
+ERC20](/developers/docs/migrate-to-solana/ethereum/standards/erc20), allí se explican
+los mints y los token accounts.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Shared by every token type"]
+    P -->|owns| P0["Mint: gold<br/>Supply 1,000,000, fungible"]
+    P -->|owns| P1["Mint: potion<br/>Supply 500, 0 decimals"]
+    P -->|owns| P2["Mint: sword<br/>Supply 1, unique"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="67e6100a05df">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm.svg" alt="Three ERC1155 token IDs as three mints." />
+</div>
+
+<p className="sol-caption">Tres ID de token de ERC1155 como tres mints.</p>
+
+| Tipo de token ERC1155 | Mint de Solana |
+| --- | --- |
+| ID fungible, como una moneda | Un mint con decimales y un suministro grande |
+| ID semifungible, como un objeto apilable | Un mint con 0 decimales y un suministro superior a 1 |
+| ID no fungible | Un mint con 0 decimales y un suministro de 1, o un activo de Metaplex Core |
+
+## Funciones de ERC1155 en Solana [#function-map]
+
+Sustituye el argumento del ID de token por la dirección del mint.
+
+| ERC1155 | Solana | Cómo se asigna |
+| --- | --- | --- |
+| `balanceOf(owner, id)` | Cantidad del token account | Lee el associated token account del propietario para ese mint. |
+| `balanceOfBatch()` | Varias lecturas de cuentas | Obtén varios token accounts en una sola llamada RPC con `getMultipleAccounts`. |
+| `safeTransferFrom()` | `TransferChecked` | Transfiere entre los token accounts de los dos propietarios para el mint. Solana no tiene un callback del receptor, así que verifica tú mismo la dirección del destinatario. |
+| `safeBatchTransferFrom()` | Varias instrucciones | Añade una instrucción de transferencia por mint a la misma transacción. |
+| `setApprovalForAll()` | Sin equivalente | Aprueba un delegado por cada token account. Ningún operador cubre todos los tokens que tiene una billetera. |
+| `uri(id)` | `uri` de los metadatos | Cada mint tiene sus propios metadatos con un nombre, un símbolo y una URI. |
+
+## Transferencias por lotes [#batch-transfers]
+
+Una transferencia por lotes es una lista de instrucciones de transferencia en una sola transacción. Se ejecutan
+en orden y de forma atómica: si una falla, no se aplica ninguna.
+
+```ts
+const instructions = [
+  // Token ID 1: a stackable item with 0 decimals
+  getTransferCheckedInstruction({
+    source: potionSource,
+    mint: potionMint,
+    destination: potionDestination,
+    authority: sender,
+    amount: 50n,
+    decimals: 0,
+  }),
+  // Token ID 2: a unique item
+  getTransferCheckedInstruction({
+    source: swordSource,
+    mint: swordMint,
+    destination: swordDestination,
+    authority: sender,
+    amount: 1n,
+    decimals: 0,
+  }),
+];
+```
+
+<Note>
+
+**Ten en cuenta el tamaño de la transacción**
+
+Cada transferencia añade a la transacción una cuenta de origen, una cuenta de destino y un
+mint. Una transacción legacy o v0 admite 1232 bytes, y una transacción v1
+admite 4096 bytes. Divide un lote muy grande en varias transacciones. En una transacción
+v0, también puedes usar una tabla de búsqueda de direcciones, que almacena direcciones
+onchain para que la transacción las referencie mediante un índice.
+
+</Note>
+
+## Colecciones y metadatos [#collections-and-metadata]
+
+La dirección de un contrato ERC1155 agrupa sus ID de token. En Solana, los mints son
+independientes, así que los vinculas mediante metadatos:
+
+<Columns cols={3}>
+<Card title="Metadatos de Metaplex" href="/developers/docs/tokens/metaplex" arrow>
+
+Asigna a cada mint una cuenta de metadatos que haga referencia al mismo NFT de colección, y haz
+que la autoridad de la colección verifique cada una.
+
+</Card>
+<Card title="Extensión de metadatos" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+Almacena el nombre, el símbolo y la URI en un mint de Token Extensions.
+
+</Card>
+<Card title="Grupos de tokens" href="/developers/docs/tokens/extensions/group-member" arrow>
+
+Haz que un mint sea el grupo y registra los demás mints como sus miembros.
+
+</Card>
+</Columns>
+
+## Siguientes pasos [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 en Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Aprende sobre mint accounts, token accounts y transferencias.
+
+</Card>
+<Card title="ERC721 en Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Compara los estándares de NFT disponibles en Solana.
+
+</Card>
+<Card title="Transferir tokens" href="/developers/docs/tokens/basics/transfer-tokens" arrow>
+
+Consulta el código completo que firma y envía una transferencia.
+
+</Card>
+</Columns>

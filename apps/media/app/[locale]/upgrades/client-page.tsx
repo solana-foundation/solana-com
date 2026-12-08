@@ -1,24 +1,23 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { useFormatter, useTranslations } from "next-intl";
 import { Link } from "@workspace/i18n/routing";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
+import { ChevronDown } from "@boxicons/react/ChevronDown";
 import { cn } from "@/lib/utils";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { STAGE_BADGE_CLASSES } from "@/lib/upgrades/stage";
+import { SupportedClients } from "@/components/upgrades/supported-clients";
 import type {
   ReleaseGroup,
   UpgradeListItem,
+  UpgradeStage,
 } from "@/lib/upgrades/group-by-release";
-
-type View = "table" | "cards";
+import {
+  deriveAvailableStages,
+  filterReleaseGroups,
+  type FilteredReleaseGroup,
+} from "@/lib/upgrades/filter-groups";
 
 interface UpgradesClientPageProps {
   groups: ReleaseGroup[];
@@ -49,7 +48,7 @@ function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
   return (
     <span
       className={cn(
-        "whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium",
+        "inline-block max-w-full rounded-full border px-2.5 py-0.5 text-xs font-medium",
         STAGE_BADGE_CLASSES[stage],
       )}
     >
@@ -58,206 +57,279 @@ function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
   );
 }
 
-function UpgradeCard({ upgrade }: { upgrade: UpgradeListItem }) {
+function StageFilter({
+  stages,
+  selected,
+  onSelect,
+}: {
+  stages: UpgradeStage[];
+  selected: UpgradeStage | "all";
+  onSelect: (stage: UpgradeStage | "all") => void;
+}) {
   const t = useTranslations("upgrades.listing");
+  const tStage = useTranslations("upgrades.stage");
+  const options: (UpgradeStage | "all")[] = ["all", ...stages];
 
   return (
-    <Link
-      href={`/upgrades/${upgrade.slug}`}
-      className="group flex min-h-[320px] flex-col justify-between border border-white/10 bg-white/[0.03] p-6 transition-colors hover:border-white/25 hover:bg-white/[0.06] md:p-7"
+    <div
+      role="group"
+      aria-label={t("upgradeStage")}
+      className="mb-6 flex flex-wrap gap-1.5"
     >
-      <div>
-        <div className="mb-5 flex flex-wrap items-center gap-2">
-          <StageBadge stage={upgrade.stage} />
-        </div>
-        <h3 className="text-2xl font-semibold tracking-[-0.48px] md:text-3xl">
-          {upgrade.title}
-        </h3>
-        {(upgrade.subtitle || upgrade.description) && (
-          <p className="mt-4 line-clamp-3 text-base leading-7 text-[#ABABBA]">
-            {upgrade.subtitle || upgrade.description}
-          </p>
-        )}
-        {upgrade.metrics.length > 0 && (
-          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {upgrade.metrics.slice(0, 2).map((metric) => (
-              <div
-                key={`${upgrade.slug}-${metric.value}-${metric.label}`}
-                className="border border-white/10 bg-black/30 p-4"
-              >
-                <div className="text-2xl font-semibold text-white">
-                  {metric.value}
-                </div>
-                <div className="mt-1 text-xs leading-5 text-white/55">
-                  {metric.label}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-      <div className="mt-8 flex items-center justify-end gap-4 border-t border-white/10 pt-5">
-        <span className="inline-flex items-center gap-2 text-sm font-medium text-white">
-          {t("viewDetails")}
-          <ArrowUpRight className="size-4 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
-        </span>
-      </div>
-    </Link>
-  );
-}
-
-function OverviewCallout({ overview }: { overview: UpgradeListItem }) {
-  const t = useTranslations("upgrades.listing");
-
-  return (
-    <Link
-      href={`/upgrades/${overview.slug}`}
-      className="mb-4 block border border-[#14F195]/35 bg-[#14F195]/5 p-6 transition-colors hover:border-[#14F195]/55 hover:bg-[#14F195]/[0.08]"
-    >
-      <div className="mb-2.5 text-xs font-semibold uppercase tracking-[0.08em] text-[#14F195]">
-        {t("releaseOverview")}
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-5">
-        <div className="max-w-xl">
-          <p className="text-sm leading-6 text-[#ABABBA] md:text-[14.5px]">
-            {overview.subtitle || overview.description}
-          </p>
-        </div>
-        {overview.metrics.length > 0 && (
-          <div className="flex flex-wrap gap-6">
-            {overview.metrics.slice(0, 3).map((metric) => (
-              <div key={`${overview.slug}-${metric.value}-${metric.label}`}>
-                <div className="text-xl font-semibold tabular-nums text-white">
-                  {metric.value}
-                </div>
-                <div className="mt-1 max-w-[11rem] text-[11px] text-white/55">
-                  {metric.label}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </Link>
-  );
-}
-
-function ReleaseHeader({ group }: { group: ReleaseGroup }) {
-  const t = useTranslations("upgrades.releaseStatus");
-  const dateLabel = useReleaseDateLabel(group);
-
-  return (
-    <div className="mb-4 flex flex-wrap items-baseline gap-3">
-      <h2 className="m-0 text-[22px] font-semibold tracking-[-0.3px]">
-        {group.name}
-      </h2>
-      {group.status === "planned" && (
-        <span className="rounded-full border border-[#14F195]/35 bg-[#14F195]/[0.08] px-2.5 py-0.5 text-[11.5px] font-semibold text-[#14F195]">
-          {t("planned")}
-        </span>
-      )}
-      {group.status === "shipped" && (
-        <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11.5px] font-semibold text-white/70">
-          {t("shipped")}
-        </span>
-      )}
-      {dateLabel && <span className="text-sm text-white/50">{dateLabel}</span>}
+      {options.map((option) => (
+        <button
+          key={option}
+          type="button"
+          aria-pressed={selected === option}
+          onClick={() => onSelect(option)}
+          className={cn(
+            "cursor-pointer rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#14F195]",
+            selected === option
+              ? "border-white bg-white text-black"
+              : "border-white/15 text-white/60 hover:border-white/40 hover:text-white",
+          )}
+        >
+          {option === "all" ? t("allStages") : tStage(option)}
+        </button>
+      ))}
     </div>
   );
 }
 
-function TableView({ groups }: { groups: ReleaseGroup[] }) {
+/**
+ * One line that identifies the version: name, release status, date, and the
+ * client releases that support it.
+ */
+function ReleaseHeader({
+  group,
+  headingLevel,
+  trailing,
+}: {
+  group: ReleaseGroup;
+  headingLevel: "h2" | "h3" | "h4";
+  trailing?: React.ReactNode;
+}) {
+  const t = useTranslations("upgrades.releaseStatus");
+  const tListing = useTranslations("upgrades.listing");
+  const dateLabel = useReleaseDateLabel(group);
+  const Heading = headingLevel;
+
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <Heading className="m-0 text-lg font-semibold tracking-[-0.3px] md:text-xl">
+        {group.status === null ? t("unscheduled") : group.name}
+      </Heading>
+      {group.status && (
+        <span
+          className={cn(
+            "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
+            group.status === "planned"
+              ? "border-[#14F195]/35 bg-[#14F195]/[0.08] text-[#14F195]"
+              : "border-white/10 bg-white/[0.04] text-white/70",
+          )}
+        >
+          {t(group.status)}
+        </span>
+      )}
+      {dateLabel && <span className="text-sm text-white/50">{dateLabel}</span>}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 md:ms-auto">
+        {group.kind === "protocol" &&
+          (group.clients.length > 0 ? (
+            <SupportedClients clients={group.clients} compact />
+          ) : (
+            <span className="text-xs text-white/40">
+              {tListing("clientsTba")}
+            </span>
+          ))}
+        {trailing}
+      </div>
+    </div>
+  );
+}
+
+function UpgradeRows({ group }: { group: ReleaseGroup }) {
   const t = useTranslations("upgrades.listing");
+  const { overview } = group;
 
   return (
     <>
-      {groups.map((group) => (
-        <section key={group.key} className="mb-12 last:mb-0">
-          <ReleaseHeader group={group} />
-          {group.overview && <OverviewCallout overview={group.overview} />}
-          <div className="overflow-x-auto border border-white/10">
-            <table className="w-full min-w-[480px] table-fixed border-collapse">
-              <thead>
-                <tr className="border-b border-white/10 bg-white/[0.02]">
-                  <th className="w-[45%] p-3 px-5 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-white/50">
-                    {t("columnUpgrade")}
-                  </th>
-                  <th className="w-[27%] p-3 px-5 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-white/50">
-                    {t("columnKeyMetric")}
-                  </th>
-                  <th className="w-[28%] py-3 pl-12 pr-5 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-white/50">
-                    {t("columnStatus")}
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {group.upgrades.map((upgrade) => {
-                  const metric = upgrade.metrics[0];
-                  return (
-                    <tr
-                      key={upgrade.slug}
-                      className="group relative border-b border-white/10 transition-colors last:border-b-0 hover:bg-white/[0.06]"
-                    >
-                      <td className="p-4 px-5 align-top">
-                        <Link
-                          href={`/upgrades/${upgrade.slug}`}
-                          className="absolute inset-0"
-                          aria-label={upgrade.title}
-                        />
-                        <div className="text-[15px] font-semibold group-hover:underline">
-                          {upgrade.title}
-                        </div>
-                        <div className="mt-1 text-[13px] leading-5 text-[#ABABBA]">
-                          {upgrade.subtitle || upgrade.description}
-                        </div>
-                      </td>
-                      <td className="p-4 px-5 align-top">
-                        {metric && (
-                          <>
-                            <div className="font-semibold tabular-nums">
-                              {metric.value}
-                            </div>
-                            <div className="mt-0.5 text-xs text-white/50">
-                              {metric.label}
-                            </div>
-                          </>
-                        )}
-                      </td>
-                      <td className="py-4 pl-12 pr-5 align-top">
-                        <StageBadge stage={upgrade.stage} />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      ))}
+      {overview && (
+        <p className="m-0 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-white/10 px-5 py-3 text-sm text-[#ABABBA]">
+          <span>{overview.subtitle || overview.description}</span>
+          <Link
+            href={`/upgrades/${overview.slug}`}
+            className="group inline-flex items-center gap-1 font-medium text-white hover:underline"
+          >
+            {t("readOverview")}
+            <ArrowUpRight className="size-3.5 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
+          </Link>
+        </p>
+      )}
+      {group.upgrades.length === 0 ? (
+        <p className="m-0 px-5 py-4 text-sm text-[#ABABBA]">
+          {t("upgradesTba")}
+        </p>
+      ) : (
+        <ul className="m-0 list-none divide-y divide-white/10 p-0">
+          {group.upgrades.map((upgrade) => {
+            const metric = upgrade.metrics[0];
+            return (
+              <li
+                key={upgrade.slug}
+                className="group relative grid gap-x-6 gap-y-2 px-5 py-4 transition-colors hover:bg-white/[0.04] md:grid-cols-[minmax(0,1fr)_minmax(0,13rem)_minmax(0,13rem)] md:items-start"
+              >
+                <div className="min-w-0">
+                  <Link
+                    href={`/upgrades/${upgrade.slug}`}
+                    className="block w-fit text-[15px] font-semibold after:absolute after:inset-0 group-hover:underline"
+                  >
+                    {upgrade.title}
+                  </Link>
+                  {(upgrade.subtitle || upgrade.description) && (
+                    <p className="m-0 mt-1 text-[13px] leading-5 text-[#ABABBA]">
+                      {upgrade.subtitle || upgrade.description}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-baseline gap-2 text-sm max-md:empty:hidden md:block">
+                  {metric && (
+                    <>
+                      <div className="font-semibold tabular-nums">
+                        {metric.value}
+                      </div>
+                      <div className="text-xs text-white/50 md:mt-0.5">
+                        {metric.label}
+                      </div>
+                    </>
+                  )}
+                </div>
+                <div className="md:text-end">
+                  <StageBadge stage={upgrade.stage} />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </>
   );
 }
 
-function CardsView({ groups }: { groups: ReleaseGroup[] }) {
-  return (
-    <>
-      {groups.map((group) => {
-        const items = group.overview
-          ? [group.overview, ...group.upgrades]
-          : group.upgrades;
+const FRAME_CLASSES = "overflow-hidden rounded-xl border border-white/15";
+const HEADER_CLASSES = "bg-white/[0.03] px-5 py-4";
 
-        return (
-          <section key={group.key} className="mb-12 last:mb-0">
-            <ReleaseHeader group={group} />
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 md:gap-6 xl:grid-cols-3">
-              {items.map((upgrade) => (
-                <UpgradeCard key={upgrade.slug} upgrade={upgrade} />
-              ))}
-            </div>
-          </section>
-        );
-      })}
-    </>
+/**
+ * Every version sits in its own frame so its clients and upgrades read as one
+ * unit. Shipped versions where everything is already live collapse to the
+ * header row so the page stays short as versions pile up.
+ */
+function ReleaseCard({
+  group,
+  forceOpen,
+  collapsedHeadingLevel = "h3",
+}: {
+  group: FilteredReleaseGroup;
+  forceOpen: boolean;
+  collapsedHeadingLevel?: "h3" | "h4";
+}) {
+  const t = useTranslations("upgrades.listing");
+
+  if (!group.isCompleted) {
+    return (
+      <section className={FRAME_CLASSES}>
+        <div className={cn(HEADER_CLASSES, "border-b border-white/10")}>
+          <ReleaseHeader group={group} headingLevel="h2" />
+        </div>
+        <UpgradeRows group={group} />
+      </section>
+    );
+  }
+
+  const count = group.upgrades.length + (group.overview ? 1 : 0);
+
+  return (
+    <details
+      key={`${group.key}-${forceOpen}`}
+      open={forceOpen}
+      className={cn(FRAME_CLASSES, "group/release")}
+    >
+      <summary
+        className={cn(
+          HEADER_CLASSES,
+          "cursor-pointer list-none hover:bg-white/[0.05] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#14F195] group-open/release:border-b group-open/release:border-white/10 [&::-webkit-details-marker]:hidden",
+        )}
+      >
+        <ReleaseHeader
+          group={group}
+          headingLevel={collapsedHeadingLevel}
+          trailing={
+            <span className="flex items-center gap-2 text-xs text-white/50">
+              {t("collapsedLive", { count })}
+              <ChevronDown
+                aria-hidden="true"
+                className="size-4 transition-transform group-open/release:rotate-180"
+              />
+            </span>
+          }
+        />
+      </summary>
+      <UpgradeRows group={group} />
+    </details>
+  );
+}
+
+/**
+ * Agave client releases from before protocol versioning, bundled into one
+ * frame so the pre-1.0 history stays out of the way of current versions.
+ */
+function SolanaBetaCard({
+  groups,
+  forceOpen,
+}: {
+  groups: FilteredReleaseGroup[];
+  forceOpen: boolean;
+}) {
+  const t = useTranslations("upgrades.listing");
+
+  return (
+    <details
+      key={`solana-beta-${forceOpen}`}
+      open={forceOpen}
+      className={cn(FRAME_CLASSES, "group/beta")}
+    >
+      <summary
+        className={cn(
+          HEADER_CLASSES,
+          "cursor-pointer list-none hover:bg-white/[0.05] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#14F195] group-open/beta:border-b group-open/beta:border-white/10 [&::-webkit-details-marker]:hidden",
+        )}
+      >
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <h3 className="m-0 text-lg font-semibold tracking-[-0.3px] md:text-xl">
+            {t("solanaBeta")}
+          </h3>
+          <span className="text-xs text-white/50">
+            {t("solanaBetaDescription")}
+          </span>
+          <span className="flex items-center gap-2 text-xs text-white/50 md:ms-auto">
+            {t("betaReleases", { count: groups.length })}
+            <ChevronDown
+              aria-hidden="true"
+              className="size-4 transition-transform group-open/beta:rotate-180"
+            />
+          </span>
+        </div>
+      </summary>
+      <div className="flex flex-col gap-3 p-3">
+        {groups.map((group) => (
+          <ReleaseCard
+            key={group.key}
+            group={group}
+            forceOpen={forceOpen}
+            collapsedHeadingLevel="h4"
+          />
+        ))}
+      </div>
+    </details>
   );
 }
 
@@ -265,30 +337,9 @@ export default function UpgradesClientPage({
   groups,
 }: UpgradesClientPageProps) {
   const t = useTranslations("upgrades.listing");
-  const tReleaseStatus = useTranslations("upgrades.releaseStatus");
-  const [view, setView] = useState<View>("table");
-  const [selectedRelease, setSelectedRelease] = useState("all");
-
-  const releaseOptions = useMemo(
-    () =>
-      groups
-        .filter((group) => group.status !== null)
-        .map((group) => ({
-          key: group.key,
-          label: t("releaseOption", {
-            name: group.name,
-            status: tReleaseStatus(
-              group.status === "planned" ? "planned" : "shipped",
-            ),
-          }),
-        })),
-    [groups, t, tReleaseStatus],
+  const [selectedStage, setSelectedStage] = useState<UpgradeStage | "all">(
+    "all",
   );
-
-  const visibleGroups =
-    selectedRelease === "all"
-      ? groups
-      : groups.filter((group) => group.key === selectedRelease);
 
   if (groups.length === 0) {
     return (
@@ -298,79 +349,60 @@ export default function UpgradesClientPage({
     );
   }
 
+  const availableStages = deriveAvailableStages(groups);
+  const visibleGroups = filterReleaseGroups(groups, selectedStage);
+  // Groups arrive soonest first. Releases with nothing left to track sit at
+  // the very end, after Unscheduled, newest first, so current and upcoming
+  // work stays at the top.
+  const versionGroups = visibleGroups.filter(
+    (group) => group.kind !== "client",
+  );
+  const betaGroups = visibleGroups
+    .filter((group) => group.kind === "client")
+    .reverse();
+  const activeGroups = versionGroups.filter((group) => !group.isCompleted);
+  const completedGroups = versionGroups
+    .filter((group) => group.isCompleted)
+    .reverse();
+  // A stage filter is a request to see matching upgrades, so don't hide them
+  // inside collapsed versions.
+  const openCompleted = selectedStage !== "all";
+
   return (
     <div>
-      <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
-        <div className="flex flex-col gap-1.5">
-          <label
-            htmlFor="release-select"
-            className="text-[11px] font-semibold uppercase tracking-[0.08em] text-white/50"
-          >
-            {t("releaseLabel")}
-          </label>
-          <Select value={selectedRelease} onValueChange={setSelectedRelease}>
-            <SelectTrigger
-              id="release-select"
-              className="min-w-[220px] rounded-lg border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-[14.5px] font-medium text-white ring-offset-0 hover:border-white/25 focus:ring-0 focus:ring-offset-0"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="min-w-[220px] rounded-lg border-white/10 bg-black text-white shadow-xl">
-              <SelectItem
-                value="all"
-                className="text-[14.5px] focus:bg-white/10 focus:text-white"
-              >
-                {t("allReleases")}
-              </SelectItem>
-              {releaseOptions.map((option) => (
-                <SelectItem
-                  key={option.key}
-                  value={option.key}
-                  className="text-[14.5px] focus:bg-white/10 focus:text-white"
-                >
-                  {option.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="hidden flex-shrink-0 gap-0.5 rounded-lg border border-white/10 p-[3px] md:inline-flex">
-          <button
-            type="button"
-            aria-pressed={view === "table"}
-            onClick={() => setView("table")}
-            className={cn(
-              "rounded-md px-4 py-1.5 text-[13.5px] font-medium",
-              view === "table" ? "bg-white text-black" : "text-white/70",
-            )}
-          >
-            {t("viewList")}
-          </button>
-          <button
-            type="button"
-            aria-pressed={view === "cards"}
-            onClick={() => setView("cards")}
-            className={cn(
-              "rounded-md px-4 py-1.5 text-[13.5px] font-medium",
-              view === "cards" ? "bg-white text-black" : "text-white/70",
-            )}
-          >
-            {t("viewGrid")}
-          </button>
-        </div>
+      {availableStages.length > 1 && (
+        <StageFilter
+          stages={availableStages}
+          selected={selectedStage}
+          onSelect={setSelectedStage}
+        />
+      )}
+
+      <div className="flex flex-col gap-6">
+        {activeGroups.map((group) => (
+          <ReleaseCard key={group.key} group={group} forceOpen={false} />
+        ))}
       </div>
 
-      {/* Mobile always gets Grid — the table's horizontal scroll doesn't work well at that width. */}
-      <div className="md:hidden">
-        <CardsView groups={visibleGroups} />
-      </div>
-      <div className="hidden md:block">
-        {view === "table" ? (
-          <TableView groups={visibleGroups} />
-        ) : (
-          <CardsView groups={visibleGroups} />
-        )}
-      </div>
+      {(completedGroups.length > 0 || betaGroups.length > 0) && (
+        <section className="mt-12">
+          <h2 className="m-0 mb-3 text-xs font-semibold uppercase tracking-[0.08em] text-white/50">
+            {t("completed")}
+          </h2>
+          <div className="flex flex-col gap-3">
+            {completedGroups.map((group) => (
+              <ReleaseCard
+                key={group.key}
+                group={group}
+                forceOpen={openCompleted}
+              />
+            ))}
+            {betaGroups.length > 0 && (
+              <SolanaBetaCard groups={betaGroups} forceOpen={openCompleted} />
+            )}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

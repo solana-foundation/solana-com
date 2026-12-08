@@ -70,9 +70,14 @@ Content is stored in the `content/` directory:
 
 - `content/posts/` - News articles (MDX)
 - `content/podcasts/` - Podcast metadata (MDX)
+- `content/reports/` - Ecosystem research reports (MDX)
+- `content/upgrades/` - Network upgrade articles (MDX)
+- `content/releases/` - Release records used by upgrade content (MDX)
 - `content/authors/` - Author profiles (MDX)
 - `content/tags/` - Tag definitions (MDX)
 - `content/categories/` - Category definitions (MDX)
+- `content/ctas/`, `content/links/`, `content/switchbacks/` - Reusable CMS
+  content blocks
 - `content/global/` - Global site settings (JSON)
 
 Podcast episodes are fetched from RSS feeds configured in podcast metadata.
@@ -115,8 +120,8 @@ See `packages/ui-chrome/src/url-config.ts` for the routing logic.
 - `pnpm dev` - Start development server
 - `pnpm build` - Build for production
 - `pnpm start` - Start production server
-- `pnpm lint` - Run ESLint
-- `pnpm lint:fix` - Fix ESLint errors
+- `pnpm lint` - Run oxlint
+- `pnpm lint:fix` - Fix oxlint errors
 - `pnpm check-types` - Generate Next types and check TypeScript
 - `pnpm test` - Run unit tests
 - `pnpm clean` - Clean node_modules and generated files

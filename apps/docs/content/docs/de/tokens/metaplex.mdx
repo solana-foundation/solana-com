@@ -1,29 +1,28 @@
 ---
-title: Metaplex-Metadaten
+title: Metaplex Metadata
+sidebarTitle: "Metaplex-Metadaten"
 description:
-  Erfahren Sie, wie Sie SPL-Tokens mithilfe des Metaplex Token
-  Metadata-Programms Metadaten hinzufügen.
+  Erfahre, wie du SPL Tokens mit dem Metaplex Token Metadata Program Metadaten hinzufügst.
+anchorAliases:
+  off-chain-metadata-format: offchain-metadata-format
 ---
 
 Standard-SPL-Tokens enthalten keine Metadaten wie Name, Symbol oder Bild. Das
-[Metaplex Token Metadata-Programm](https://developers.metaplex.com/token-metadata)
-löst dies, indem es ein Metadaten-Konto erstellt, das mit jedem Token-Mint
-verknüpft ist.
+[Metaplex Token Metadata Program](https://developers.metaplex.com/token-metadata)
+löst dieses Problem, indem es ein mit jedem Token-Mint verknüpftes Metadaten-Konten erstellt.
 
-<Callout type="info">
-  Dieser Leitfaden behandelt das Metaplex Token Metadata-Programm, das für
-  Standard-SPL-Tokens und Token-2022 verwendet werden kann. Um die Token-2022
-  Metadata Extension zu verwenden, siehe den [Metadata
-  Extension-Leitfaden](/docs/tokens/extensions/metadata), der Metadaten direkt
-  auf dem Mint- Konten speichert.
-</Callout>
+<Info>
+  Diese Anleitung behandelt das Metaplex Token Metadata Program, das für
+  Standard-SPL-Tokens und Token-2022 verwendet werden kann. Informationen zur Token-2022 Metadata Extension
+  findest du in der [Anleitung zur Metadata Extension](/developers/docs/tokens/extensions/metadata), die
+  Metadaten direkt im mint account speichert.
+</Info>
 
 ## Wie Token-Metadaten funktionieren
 
-Das Token-Metadata-Programm erstellt eine Program Derived Address (PDA) für
-jedes Token-Mint. Dieses Metadaten-Konto speichert On-Chain-Informationen wie
-den Namen und das Symbol des Tokens sowie eine URI, die auf
-Off-Chain-JSON-Metadaten (Bilder, Beschreibungen usw.) verweist.
+Das Token Metadata Program erstellt für jeden Token-Mint eine Program Derived Address (PDA). Dieses Metadaten-Konten speichert Onchain-Informationen wie
+Name und Symbol des Tokens sowie eine URI, die auf Offchain-JSON-Metadaten (Bilder,
+Beschreibungen usw.) verweist.
 
 ```text
 ┌─────────────────┐       ┌─────────────────────┐
@@ -37,22 +36,62 @@ Off-Chain-JSON-Metadaten (Bilder, Beschreibungen usw.) verweist.
                           └─────────────────────┘
 ```
 
-Die Metadaten-PDA wird aus folgenden Seeds abgeleitet:
-`["metadata", program_id, mint_address]`
+Die Metadaten-PDA wird aus folgenden Seeds abgeleitet: `["metadata", program_id, mint_address]`
+
+## Einrichtung
+
+Die Beispiele auf dieser Seite verwenden `@solana/kit` und den Metaplex Token Metadata
+Kit-Client:
+
+```bash Terminal
+npm install @solana/kit @solana-program/token @metaplex-foundation/mpl-token-metadata-kit
+```
+
+`@metaplex-foundation/mpl-token-metadata-kit` 0.0.3 lädt
+`@solana-program/token` zur Laufzeit, ohne es als Abhängigkeit aufzuführen. Installiere
+das Paket daher ebenfalls. Der Metaplex-Client basiert außerdem auf `@solana/kit` 6, und
+npm installiert dafür eine zweite Kopie von Kit. Die RPC-Typen der beiden Kopien stimmen nicht
+überein. Deshalb liest das Update-Beispiel das Metadaten-Konten mit `fetchEncodedAccount` von Kit
+und dekodiert es mit `decodeMetadata`, statt `rpc` an `fetchMetadata` zu übergeben. Die Beispiele rufen vor dem Senden außerdem
+`assertIsTransactionWithBlockhashLifetime` auf, was
+`sendAndConfirmTransactionFactory` für die Typprüfung benötigt.
+
+Die Beispiele senden Transaktionen an lokale Validatoren unter `http://127.0.0.1:8899`.
+Einfache lokale Validatoren enthalten das Token Metadata Program nicht. Starte daher
+Validatoren, die es aus dem Mainnet laden.
+[Surfpool](/developers/docs/intro/installation/surfpool-cli-basics) ruft die
+Programme und Konten, die deine Transaktionen verwenden, bei Bedarf aus dem Mainnet ab:
+
+```bash Terminal
+surfpool start
+```
+
+Beim Test-Validatoren der Solana CLI klonst du das Programm beim Start:
+
+```bash Terminal
+solana-test-validator --clone-upgradeable-program metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s --url mainnet-beta
+```
+
+Die Beispiele signieren mit deinem Standard-keypair der Solana CLI
+(`~/.config/solana/id.json`), das die Transaktionen bezahlt und zur
+Update-Authority des Tokens wird. Falls du keines hast, erstelle es mit
+`solana-keygen new`.
 
 ## Token mit Metadaten erstellen
 
-Die Anweisungen `createV1` erstellt sowohl das Mint- Konten als auch seine
-Metadaten in einer einzigen Transaktion.
+Die Anweisung `createV1` erstellt sowohl den mint account als auch dessen Metadaten in einer
+einzigen Transaktion.
 
 ### Typescript
 
-<CodeTabs storage="token-ts">
+<CodeGroup>
 
-```ts !! title="Kit"
+```ts Kit
 import {
   airdropFactory,
   appendTransactionMessageInstructions,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
   createSolanaRpc,
   createSolanaRpcSubscriptions,
   createTransactionMessage,
@@ -64,6 +103,8 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   signTransactionMessageWithSigners
 } from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import {
   getCreateV1InstructionAsync,
   TokenStandard
@@ -73,11 +114,16 @@ import {
 const rpc = createSolanaRpc("http://127.0.0.1:8899");
 const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
 
-// Generate keypairs
-const payer = await generateKeyPairSigner();
+// Load the default CLI keypair. It pays for the transaction and becomes the
+// update authority, so the update example below can sign with it.
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
 const mint = await generateKeyPairSigner();
 
-// Fund payer
+// Fund payer (local validator)
 await airdropFactory({ rpc, rpcSubscriptions })({
   recipientAddress: payer.address,
   lamports: lamports(1_000_000_000n),
@@ -108,6 +154,7 @@ const transactionMessage = pipe(
 
 const signedTransaction =
   await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
 
 await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
   signedTransaction,
@@ -117,10 +164,12 @@ await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
 console.log("Mint Address:", mint.address);
 ```
 
-```ts !! title="Kit Helper"
+```ts title="Kit Helper"
 import {
   airdropFactory,
   appendTransactionMessageInstructions,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
   createSolanaRpc,
   createSolanaRpcSubscriptions,
   createTransactionMessage,
@@ -132,17 +181,24 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   signTransactionMessageWithSigners
 } from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { createFungible } from "@metaplex-foundation/mpl-token-metadata-kit";
 
 // Create connection
 const rpc = createSolanaRpc("http://127.0.0.1:8899");
 const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
 
-// Generate keypairs
-const payer = await generateKeyPairSigner();
+// Load the default CLI keypair. It pays for the transaction and becomes the
+// update authority, so the update example below can sign with it.
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
 const mint = await generateKeyPairSigner();
 
-// Fund payer
+// Fund payer (local validator)
 await airdropFactory({ rpc, rpcSubscriptions })({
   recipientAddress: payer.address,
   lamports: lamports(1_000_000_000n),
@@ -172,6 +228,7 @@ const transactionMessage = pipe(
 
 const signedTransaction =
   await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
 
 await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
   signedTransaction,
@@ -181,48 +238,62 @@ await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
 console.log("Mint Address:", mint.address);
 ```
 
-</CodeTabs>
+</CodeGroup>
 
 ## Token-Metadaten abrufen
 
-Um zu erfahren, wie Sie Metadaten für vorhandene Tokens abrufen, siehe das
-[Fetch Token Metadata](/developers/cookbook/tokens/fetch-token-metadata)
-Cookbook-Rezept.
+Wie du Metadaten für bestehende Tokens abrufst, erfährst du im Cookbook-Rezept
+[Token-Metadaten abrufen](/developers/cookbook/tokens/fetch-token-metadata).
 
 ## Token-Metadaten aktualisieren
 
-Die Upgrade-Authority kann die Metadaten ändern, wenn das Konten veränderbar
-ist.
+Die Update-Authority kann die Metadaten ändern, wenn das Konten veränderbar ist.
 
-<CodeTabs storage="token-ts">
-
-```ts !! title="Kit"
+```ts Kit
 import {
+  address,
   appendTransactionMessageInstructions,
+  assertAccountExists,
+  assertIsTransactionWithBlockhashLifetime,
+  createKeyPairSignerFromBytes,
   createSolanaRpc,
   createSolanaRpcSubscriptions,
   createTransactionMessage,
+  fetchEncodedAccount,
   pipe,
   sendAndConfirmTransactionFactory,
   setTransactionMessageFeePayerSigner,
   setTransactionMessageLifetimeUsingBlockhash,
   signTransactionMessageWithSigners
 } from "@solana/kit";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import {
-  getUpdateV1InstructionAsync,
+  decodeMetadata,
   findMetadataPda,
-  fetchMetadata
+  getUpdateV1InstructionAsync
 } from "@metaplex-foundation/mpl-token-metadata-kit";
 
 const rpc = createSolanaRpc("http://127.0.0.1:8899");
 const rpcSubscriptions = createSolanaRpcSubscriptions("ws://127.0.0.1:8900");
 
-// authority must be a KeyPairSigner with update authority
-const mintAddress = "YOUR_MINT_ADDRESS";
+// Load the update authority as a KeyPairSigner (here, the default CLI keypair).
+// It must be the wallet that created the token and it must hold some SOL.
+const authority = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(await readFile(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+
+// Replace with the address of a mutable token whose update authority is this
+// keypair, for example one you created with the create example above.
+const mintAddress = address("YOUR_MINT_ADDRESS");
 
 // Fetch current metadata to preserve existing values
 const [metadataAddress] = await findMetadataPda({ mint: mintAddress });
-const currentMetadata = await fetchMetadata(rpc, metadataAddress);
+const metadataAccount = await fetchEncodedAccount(rpc, metadataAddress);
+assertAccountExists(metadataAccount);
+const currentMetadata = decodeMetadata(metadataAccount);
 
 // Update metadata (must provide all data fields)
 const updateInstruction = await getUpdateV1InstructionAsync({
@@ -253,6 +324,7 @@ const transactionMessage = pipe(
 
 const signedTransaction =
   await signTransactionMessageWithSigners(transactionMessage);
+assertIsTransactionWithBlockhashLifetime(signedTransaction);
 
 await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
   signedTransaction,
@@ -262,20 +334,18 @@ await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
 console.log("Metadata updated successfully");
 ```
 
-</CodeTabs>
-
 ## Token-Standards
 
-Das Token Metadata-Programm unterstützt verschiedene Token-Standards:
+Das Token Metadata Program unterstützt verschiedene Token-Standards:
 
-| Standard                         | Beschreibung                                               | Anwendungsfall            |
-| -------------------------------- | ---------------------------------------------------------- | ------------------------- |
-| `Fungible`                       | Standard-Fungible-Token mit Metadaten                      | Währungen, Punkte         |
-| `FungibleAsset`                  | Fungibler Token, der ein einzigartiges Asset repräsentiert | Semi-fungible Gegenstände |
-| `NonFungible`                    | NFT mit Master Edition                                     | 1/1 Kunstwerk             |
-| `ProgrammableNonFungible`        | NFT mit durchgesetzten Lizenzgebühren                      | Creator-Lizenzgebühren    |
-| `NonFungibleEdition`             | Gedruckte Kopie eines NFT                                  | Limitierte Auflagen       |
-| `ProgrammableNonFungibleEdition` | Gedruckte Kopie mit durchgesetzten Lizenzgebühren          | Limitierte Auflagen       |
+| Standard                         | Beschreibung                                | Anwendungsfall            |
+| -------------------------------- | ------------------------------------------ | ------------------- |
+| `Fungible`                       | Standardmäßiger fungibler Token mit Metadaten      | Währungen, Punkte  |
+| `FungibleAsset`                  | Fungibler Token, der ein einzigartiges Asset darstellt | Semi-fungible Items |
+| `NonFungible`                    | NFT mit Master Edition                    | Einzelstück-Kunstwerke (1/1)         |
+| `ProgrammableNonFungible`        | NFT mit durchgesetzten Royalties                | Creator-Royalties   |
+| `NonFungibleEdition`             | Gedruckte Kopie eines NFT                     | Limitierte Editionen    |
+| `ProgrammableNonFungibleEdition` | Gedruckte Kopie mit durchgesetzten Royalties       | Limitierte Editionen    |
 
 ```ts
 import { TokenStandard } from "@metaplex-foundation/mpl-token-metadata-kit";
@@ -290,13 +360,13 @@ tokenStandard: TokenStandard.NonFungible;
 tokenStandard: TokenStandard.ProgrammableNonFungible;
 ```
 
-## Off-Chain-Metadatenformat
+## Offchain-Metadatenformat
 
-Das Feld `uri` verweist auf eine JSON-Datei, die erweiterte Metadaten enthält.
-Das Standardformat folgt dem
+Das Feld `uri` verweist auf eine JSON-Datei mit erweiterten Metadaten. Das Standardformat
+entspricht dem
 [Metaplex Token Metadata Standard](https://developers.metaplex.com/token-metadata/token-standard):
 
-```json title="token-metadata.json"
+```json token-metadata.json
 {
   "name": "My Token",
   "symbol": "MTK",
@@ -320,44 +390,50 @@ Das Standardformat folgt dem
 }
 ```
 
-<Callout type="caution">
-  Speichern Sie Ihre Metadaten-JSON-Datei auf einer zuverlässigen, dauerhaften
-  Speicherlösung wie Arweave, IPFS oder einem dedizierten CDN. Wenn die URI
-  nicht mehr erreichbar ist, können Wallets und Explorer die Metadaten Ihres
-  Tokens nicht anzeigen.
-</Callout>
+<Danger>
+  Speichere deine Metadaten-JSON auf einer zuverlässigen, dauerhaften Speicherlösung wie
+  Arweave, IPFS oder einem dedizierten CDN. Wenn die URI nicht mehr erreichbar ist, können Wallets
+  und Explorer die Metadaten deines Tokens nicht anzeigen.
+</Danger>
 
-## Struktur des Metadaten-Kontos
+## Struktur des Metadaten-Kontens
 
-Das On-Chain-Metadaten-Konto enthält:
+Das Onchain-Metadaten-Konten speichert ein `Metadata`-Struct, wobei Name,
+Symbol, URI, Royalties und Creators in einem `Data`-Struct verschachtelt sind
+([Quelle](https://github.com/metaplex-foundation/mpl-token-metadata/blob/0236c068fca3e3a8fb7d9e8057da58ba010af05d/programs/token-metadata/program/src/state/metadata.rs#L68-L95)):
 
 ```rust
 pub struct Metadata {
-    pub key: Key,                              // Account type identifier
-    pub update_authority: Pubkey,              // Can update metadata
-    pub mint: Pubkey,                          // Associated mint
-    pub name: String,                          // Token name (max 32 chars)
-    pub symbol: String,                        // Token symbol (max 10 chars)
-    pub uri: String,                           // URI to off-chain JSON (max 200 chars)
-    pub seller_fee_basis_points: u16,          // Royalty % (100 = 1%)
-    pub creators: Option<Vec<Creator>>,        // Creator list with shares
-    pub primary_sale_happened: bool,           // Primary sale flag
-    pub is_mutable: bool,                      // Can metadata be updated
-    pub edition_nonce: Option<u8>,             // Edition nonce
-    pub token_standard: Option<TokenStandard>, // Token type
-    pub collection: Option<Collection>,        // Collection info
-    pub uses: Option<Uses>,                    // Use tracking
+    pub key: Key,                                        // Account type identifier
+    pub update_authority: Pubkey,                        // Can update metadata
+    pub mint: Pubkey,                                    // Associated mint
+    pub data: Data,                                      // Name, symbol, URI, royalties, creators
+    pub primary_sale_happened: bool,                     // Primary sale flag
+    pub is_mutable: bool,                                // Can metadata be updated
+    pub edition_nonce: Option<u8>,                       // Edition nonce
+    pub token_standard: Option<TokenStandard>,           // Token type
+    pub collection: Option<Collection>,                  // Collection info
+    pub uses: Option<Uses>,                              // Use tracking
+    pub collection_details: Option<CollectionDetails>,   // Collection size (collection NFTs)
+    pub programmable_config: Option<ProgrammableConfig>, // Rule set (programmable NFTs)
+}
+
+pub struct Data {
+    pub name: String,                   // Token name (max 32 chars)
+    pub symbol: String,                 // Token symbol (max 10 chars)
+    pub uri: String,                    // URI to offchain JSON (max 200 chars)
+    pub seller_fee_basis_points: u16,   // Royalty % (100 = 1%)
+    pub creators: Option<Vec<Creator>>, // Creator list with shares
 }
 ```
 
 ## Best Practices
 
-1. **Legen Sie die passende Veränderbarkeit fest**: Verwenden Sie
-   `isMutable: false` für Tokens, die sich niemals ändern sollten
-2. **Verwenden Sie zuverlässiges URI-Hosting**: Off-Chain-Metadaten sollten auf
-   dauerhaftem Speicher liegen
-3. **Verifizieren Sie Creator**: Creator-Adressen sollten verifiziert werden, um
-   die Authentizität zu bestätigen
-4. **Berücksichtigen Sie Lizenzgebühren**: Legen Sie `sellerFeeBasisPoints` für
-   Lizenzgebühren bei Zweitverkäufen fest (Marktplätze können diese durchsetzen
-   oder auch nicht)
+1. **Passende Veränderbarkeit festlegen**: Verwende `isMutable: false` für Tokens, die sich
+   nie ändern sollen
+2. **Zuverlässiges URI-Hosting verwenden**: Offchain-Metadaten sollten auf dauerhaftem
+   Speicher liegen
+3. **Creators verifizieren**: Creator-Adressen sollten verifiziert werden, um die
+   Authentizität zu bestätigen
+4. **Royalties berücksichtigen**: Setze `sellerFeeBasisPoints` für Royalties bei
+   Zweitverkäufen (Marktplätze setzen diese möglicherweise durch, müssen es aber nicht)

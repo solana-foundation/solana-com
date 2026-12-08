@@ -1,22 +1,28 @@
 ---
 title: Инструменты верификации
+sidebarTitle: "Инструменты верификации"
 description:
-  Проверяйте поступающие платежи в стейблкоинах и сверяйте их со своими заказами.
+  Проверяйте входящие платежи в стейблкоинах и сверяйте их со своими заказами.
 ---
 
-Токены поступают в ваш кошелёк сразу после подтверждения транзакции. Получателю
-не требуется никаких действий. Solana атомарно увеличивает баланс токенов в
-аккаунте получателя и уменьшает баланс отправителя. В этом руководстве мы
-рассмотрим полезные инструменты для отслеживания баланса вашего token account и
-мониторинга входящих платежей.
+Токены поступают в ваш кошелёк в момент подтверждения транзакции. Получателю
+ничего делать не нужно. Solana атомарно увеличивает баланс token account
+получателя и уменьшает баланс отправителя. В этом руководстве мы рассмотрим
+полезные инструменты, которые помогут узнать баланс вашего token account и
+отслеживать входящие платежи.
 
 ## Запрос баланса токенов
 
-Проверьте свой баланс стейблкоинов с помощью метода RPC
-[`getTokenAccountBalance`](/docs/rpc/http/gettokenaccountbalance):
+Проверьте баланс стейблкоина с помощью RPC-метода
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance):
 
 ```typescript
-import { createSolanaRpc, address, type Address } from "@solana/kit";
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
 import {
   findAssociatedTokenPda,
   TOKEN_PROGRAM_ADDRESS
@@ -46,10 +52,19 @@ async function getBalance(walletAddress: Address) {
 
 ## Отслеживание входящих переводов
 
-Подпишитесь на свой token account для получения уведомлений о платежах в
-реальном времени с помощью метода RPC `accountNotifications`:
+Подпишитесь на свой token account, чтобы получать уведомления о платежах в
+реальном времени, используя RPC-метод `accountNotifications`:
 
 ```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
 const rpcSubscriptions = createSolanaRpcSubscriptions(
   "wss://api.mainnet.solana.com"
 );
@@ -60,14 +75,19 @@ async function watchPayments(
 ) {
   const abortController = new AbortController();
 
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
   const subscription = await rpcSubscriptions
     .accountNotifications(tokenAccountAddress, {
       commitment: "confirmed",
       encoding: "base64"
     })
     .subscribe({ abortSignal: abortController.signal });
-
-  let previousBalance = 0n;
 
   for await (const notification of subscription) {
     const [data] = notification.value.data;
@@ -83,33 +103,50 @@ async function watchPayments(
 }
 ```
 
-Обратите внимание, что здесь используются RPC-подписки и websocket-подключение к
-сети Solana.
+Обратите внимание: здесь мы используем RPC-подписки и websocket-соединение с
+сетью Solana.
 
-Каждое уведомление содержит строку с данными token account, закодированную в
-base64. Поскольку мы знаем, что рассматриваемый аккаунт — это token account, мы
-можем декодировать данные с помощью метода `getTokenCodec` из пакета
+Каждое уведомление содержит строку с данными token account в кодировке base64.
+Поскольку мы знаем, что аккаунт, который мы просматриваем, является token account,
+мы можем декодировать данные с помощью метода `getTokenCodec` из пакета
 `@solana-program/token`.
 
-Для production-приложений стоит рассмотреть более надёжные стриминговые решения.
-Некоторые варианты:
+Функция считывает текущий баланс до подписки, поэтому каждый платёж — это
+разница с предыдущим балансом, а не весь баланс аккаунта. Изменение баланса
+сообщает лишь о том, что средства поступили, но не о том, кто их отправил и за
+какой заказ они уплачены, а два перевода, пришедшие почти одновременно, могут
+отобразиться как одно изменение. Чтобы сопоставить каждый платёж с заказом,
+прочитайте его транзакцию, как показано в разделе
+[Разбор истории транзакций](#parsing-transaction-history) ниже.
+
+Обратите внимание: для production-приложений стоит рассмотреть более надёжное
+решение для потоковой передачи данных. Вот некоторые варианты:
 
 - [Alchemy](https://docs.alchemy.com/reference/subscription-api)
 - [Triton](https://docs.triton.one/chains/solana/streaming)
 - [Helius](https://www.helius.dev/docs/data-streaming)
 - [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
 
 ## Разбор истории транзакций
 
 В Solana есть RPC-методы, позволяющие получить историю транзакций аккаунта
-([`getSignaturesForAddress`](/docs/rpc/http/getsignaturesforaddress)) и детали
-транзакции ([`getTransaction`](/docs/rpc/http/gettransaction)). Для разбора
-истории транзакций мы получаем последние подписи для нашего token account, затем
-извлекаем pre/post балансы токенов каждой транзакции. Сравнивая баланс нашего
-ATA до и после каждой транзакции, можно определить сумму и направление платежа
-(входящий или исходящий).
+([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)) и узнать
+подробности транзакции
+([`getTransaction`](/developers/docs/rpc/http/gettransaction)). Чтобы разобрать историю
+транзакций, мы получаем последние подписи для нашего token account, а затем
+извлекаем для каждой транзакции балансы токенов до и после (pre/post). Сравнивая
+баланс нашего ATA до и после каждой транзакции, мы можем определить сумму и
+направление платежа (входящий или исходящий).
 
 ```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
 async function getRecentPayments(
   tokenAccountAddress: Address,
   limit = 100
@@ -117,18 +154,21 @@ async function getRecentPayments(
   const signatures = await rpc
     .getSignaturesForAddress(tokenAccountAddress, { limit })
     .send();
-  const payments: ParsedPayment[] = [];
+  const payments: Payment[] = [];
 
   for (const sig of signatures) {
     const tx = await rpc
-      .getTransaction(sig.signature, { maxSupportedTransactionVersion: 1 })
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
       .send();
 
     if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
 
     // Find our ATA's index in the transaction
     const accountKeys = tx.transaction.message.accountKeys;
-    const ataIndex = accountKeys.findIndex((key) => key === ata);
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
     if (ataIndex === -1) continue;
 
     // Compare pre/post balances for our ATA
@@ -157,50 +197,67 @@ async function getRecentPayments(
 }
 ```
 
-Чтобы определить контрагента, вы можете просканировать балансы токенов в
-транзакции и найти другой аккаунт, у которого баланс изменился в противоположном
-направлении — если вы получили средства, ищите аккаунт, у которого баланс
+Чтобы определить контрагента, можно просмотреть балансы токенов в транзакции и
+найти другой аккаунт, баланс которого изменился в противоположном
+направлении: если вы получили средства, ищите аккаунт, баланс которого
 уменьшился на ту же сумму.
 
-Поскольку переводы SPL-токенов могут использоваться не только для платежей между
-пользователями, такой подход может выявить транзакции, которые не являются
-платежами. Хорошей альтернативой здесь будет использование Memo.
+Поскольку переводы SPL-токенов могут быть не только платежами между
+пользователями, такой подход может выдать транзакции, которые платежами не
+являются. Хорошая альтернатива — использовать Memo.
 
-### Ограничения парсинга балансов до/после транзакции
+### Ограничения разбора балансов до и после
 
-Описанный выше подход хорошо работает для простых платежных сценариев. Однако
-компаниям, обрабатывающим платежи в больших объемах, часто требуется более
-детализированные и оперативные данные:
+Описанный выше подход хорошо работает для простых платёжных сценариев. Однако
+компаниям, обрабатывающим платежи в больших масштабах, часто нужны более
+детализированные данные в реальном времени:
 
-- **Разделение по инструкциям:** Одна транзакция может содержать несколько
-  переводов. Балансы до/после показывают только итоговое изменение, а не
+- **Разбивка по инструкциям:** одна транзакция может содержать несколько
+  переводов. Балансы до и после показывают только итоговое изменение, а не
   отдельные переводы.
-- **Многопользовательские транзакции:** Сложные транзакции (свопы, массовые
-  выплаты) включают несколько аккаунтов. Разница балансов не раскрывает полный
-  поток средств.
-- **Аудиторские требования:** Для финансового комплаенса часто требуется
-  восстановить точную последовательность переводов, а не только финальные
-  балансы.
+- **Транзакции с несколькими участниками:** сложные транзакции (обмены, пакетные
+  платежи) затрагивают несколько аккаунтов. Разница балансов не показывает
+  полную картину движения средств.
+- **Требования аудита:** для финансового комплаенса часто нужно восстановить
+  точную последовательность переводов, а не только итоговые балансы.
 
-Для продакшн-систем с большим объемом операций рассмотрите использование
-специализированных
-[индексирующих решений](/docs/payments/accept-payments/indexing), которые
-разбирают отдельные инструкции перевода и предоставляют детальную информацию по
-каждой транзакции.
+Для production-систем с большими объёмами рассмотрите специализированные
+[решения для индексации](/developers/docs/payments/accept-payments/indexing), которые разбирают
+отдельные инструкции перевода и дают детализацию на уровне транзакций.
 
-## Сверка платежей с помощью Memo
+## Сверка платежей с помощью мемо
 
-Когда отправители добавляют memo (ID счета, номера заказов), вы можете извлечь
-их из сообщения транзакции с помощью метода RPC `getTransaction` и кодировки
-`jsonParsed`:
+Если отправители указывают мемо (идентификаторы счетов, номера заказов), вы
+можете извлечь их из сообщения транзакции с помощью RPC-метода `getTransaction`
+и кодировки `jsonParsed`. RPC разбирает мемо только для некоторых версий
+программы Memo. Для остальных, например для программы, которую использует
+`@solana-program/memo`, инструкция содержит только `programId` и данные `data`
+в base58, поэтому сопоставляйте по идентификатору программы и декодируйте
+данные самостоятельно:
 
 ```typescript
-function extractMemos(transaction): string | null {
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
   const { instructions } = transaction.transaction.message;
   let memos = "";
   for (const instruction of instructions) {
-    if (instruction.program !== "spl-memo") continue;
-    memos += instruction.parsed + "; ";
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
   }
   return memos;
 }
@@ -221,23 +278,36 @@ async function getTransactionMemo(
 
 ## Защита
 
-Несколько сценариев, которых стоит избегать:
+Несколько вариантов сбоев, которых стоит избегать. Шаг
+[«Подтверждение платежей из бэкенда»](/developers/docs/payments/checkout/backend) в руководстве по оформлению заказа
+реализует защиту от всех из них в одном эндпоинте подтверждения, а
+[шаг запуска в продакшен](/developers/docs/payments/checkout/go-live) охватывает граничные
+случаи, с которыми сталкиваются реальные клиенты.
 
-- **Доверие фронтенду.** Страница оплаты сообщает: «платеж завершён», но
-  действительно ли транзакция прошла? Всегда проверяйте на сервере, делая запрос
-  к RPC. Подтверждения на фронтенде можно подделать.
+- **Доверие фронтенду.** Страница оформления заказа пишет «платёж завершён», но
+  дошла ли транзакция на самом деле? Всегда проверяйте на стороне сервера,
+  запрашивая RPC. Подтверждения на фронтенде можно подделать.
 
-- **Действия по статусу "processed".** Транзакции Solana проходят три стадии:
-  processed → confirmed → finalized. Транзакция со статусом "processed" всё ещё
-  может быть отклонена во время форка. Дождитесь статуса "confirmed" (1–2
-  секунды) перед отправкой заказа или "finalized" (~13 секунд) для крупных
-  транзакций.
+- **Действия по статусу «processed».** Транзакции Solana проходят три стадии:
+  processed → confirmed → finalized. Транзакция в статусе «processed» всё ещё
+  может быть отброшена, если её блок пропущен. Выполняйте заказ только после
+  того, как платёж получил статус `finalized`. В mainnet это занимает примерно
+  150 миллисекунд, а `confirmed` сообщает о том же блоке, поэтому код, который
+  проверяет `confirmed` (как в руководстве по оформлению заказа), так же
+  безопасен. См.
+  [расчёты и финальность](/developers/docs/defi/finality).
 
-- **Игнорирование mint.** Любой может создать токен с названием "USDC".
-  Проверяйте, что mint в token account совпадает с настоящим адресом mint
-  стейблкоина и программой токенов, а не только с именем токена.
+- **Игнорирование mint.** Любой может создать токен с названием «USDC». Проверяйте,
+  что mint token account совпадает с адресом mint настоящего стейблкоина и с
+  токен-программой, а не только с названием токена.
 
-- **Двойное выполнение.** Ваш webhook срабатывает, вы отправляете заказ.
-  Происходит сбой в сети — webhook срабатывает снова. Теперь вы отправили заказ
-  дважды. Храните обработанные подписи транзакций и проверяйте их перед
+- **Повторное выполнение заказа.** Срабатывает ваш вебхук, и вы отправляете
+  заказ. Сбой в сети, вебхук срабатывает снова. Теперь вы отправили заказ
+  дважды. Сохраняйте подписи обработанных транзакций и проверяйте их перед
   выполнением заказа.
+
+- **Сопоставление только по сумме.** Транзакции публичны, поэтому любой, кто
+  увидит платёж нужной суммы на ваш адрес, может выдать его за оплату своего
+  заказа. Сопоставляйте каждый платёж с заказом по уникальной
+  [ссылке (reference)](/developers/docs/tools/solana-pay/specification/version1-1#reference) (новому адресу, добавленному в перевод как аккаунт
+  только для чтения), а не по сумме.

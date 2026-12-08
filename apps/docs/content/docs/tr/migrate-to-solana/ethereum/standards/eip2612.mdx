@@ -1,0 +1,182 @@
+---
+title: "Solana'da EIP-2612: Tek İşlemde Onaylayın ve Çalıştırın"
+sidebarTitle: "EIP-2612: Permit onayları"
+description: "Solana'nın neden permit fonksiyonuna ihtiyaç duymadığını görün: onay ve eylemi tek işlemde birleştirin, ücreti bir sponsorun ödemesini sağlayın."
+type: guide
+---
+
+EIP-2612, ERC20'ye `permit` ekleyerek bir sahibin offchain imza ile bir harcayıcıyı
+onaylamasını sağlar. Böylece ayrı bir onay işlemi ortadan kalkar ve gas ücretini
+başkası ödeyebilir. Solana işlemleri her iki özelliği de bir token uzantısına
+gerek kalmadan sunar.
+
+## Permit, Ethereum'da neyi çözer [#what-permit-solves]
+
+Standart bir ERC20 akışı iki işlem gerektirir: sahip önce bir kontratı onaylar,
+ardından token'ları harcayan kontratı çağırır. Sahip her ikisi için de gas öder.
+EIP-2612 ile sahip bir EIP-712 mesajı imzalar ve tek bir `permit` çağrısı bu
+imzadan harcama izni (allowance) oluşturur.
+
+<Columns cols={2}>
+<Card title="Permit olmadan ERC20">
+
+- İşlem 1: `approve(spender, amount)`.
+- İşlem 2: `transferFrom` çağıran eylem.
+- Sahibin her ikisi için de ETH'e ihtiyacı vardır.
+
+</Card>
+<Card title="EIP-2612 ile ERC20">
+
+- Sahip, türlendirilmiş bir mesajı offchain imzalar.
+- Tek bir işlem önce `permit`'i, ardından eylemi çağırır.
+- Bir relayer işlemi gönderebilir ve gas ücretini ödeyebilir.
+
+</Card>
+</Columns>
+
+## Solana aynı ihtiyaçları nasıl karşılar [#solana-equivalents]
+
+Üç protokol özelliği permit uzantısının yerini tutar ve Token Program'da
+herhangi bir değişiklik gerekmez:
+
+<Columns cols={3}>
+<Card title="İşlem başına birden fazla talimat" href="/developers/docs/core/transactions" arrow>
+
+Onayı ve eylemi tek bir işleme koyun. İkisi birlikte başarılı olur ya da birlikte başarısız olur.
+
+</Card>
+<Card title="Ayrı bir fee payer" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Ücreti bir relayer ya da backend'iniz öderken sahip yalnızca yetkilendirmek için imzalar.
+
+</Card>
+<Card title="Delegate'ler" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+Bir harcayıcının daha sonra işlem yapması gerekiyorsa, onu sabit bir miktarla delegate olarak onaylayın.
+
+</Card>
+</Columns>
+
+| İhtiyaç | EIP-2612 | Solana |
+| --- | --- | --- |
+| Onay ve eylem için tek adım | `permit` ve eylem tek çağrıda | Tek işlemde iki talimat |
+| Sahip ücret ödemez | Bir relayer imzalı permit'i gönderir | Relayer, fee payer olarak imzalar |
+| Yeniden oynatma (replay) koruması | İmzalı mesajda sahip başına nonce ve son kullanma tarihi (deadline) | İşlemin güncel blockhash'i; aynı zamanda geçerlilik süresini de belirler |
+| İmza biçimi | Token'ın domain'ine bağlı EIP-712 türlendirilmiş veri | Sahibin işlemin kendisi üzerindeki imzası |
+| Token değişiklikleri | Token'ın uzantıyı uygulaması gerekir | Yok. Her token aynı şekilde çalışır. |
+
+## Tek işlemde onaylayın ve çalıştırın [#approve-and-act]
+
+Aynı işleme bir [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)
+talimatı ve programınızın talimatını ekleyin. Hiç harcama izni artığı kalmaması
+için, bir sonraki talimatın harcayacağı miktarı tam olarak onaylayın. Daha azını
+harcayabiliyorsa, sona bir `Revoke` talimatı ekleyin. Bir token account'un
+tek bir delegate'i vardır, dolayısıyla yeni onay mevcut olanın yerini alır.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**Çoğu zaman onayı atlayabilirsiniz**
+
+Sahibin imzası, sahibi imzalayan olarak listeleyen her talimat için geçerlidir ve
+bu talimatın yaptığı CPI'lara da uzanır. Bu nedenle programınız sahibin
+token'larını delegate olmadan doğrudan transfer edebilir. Programın taşıyabileceği
+miktarı sınırlamak istediğinizde onay kullanın.
+
+</Note>
+
+## Ücreti bir sponsorun ödemesine izin verin [#sponsored-transactions]
+
+Sahip için gas ücretsiz bir akış sağlamak üzere bir sponsoru fee payer olarak
+ayarlayın. Sahip ve sponsor aynı işlemi imzalar ve sahibin ücret için SOL'a
+ihtiyacı olmaz. Sponsor ayrıca işlemin oluşturduğu hesaplar için rent
+depozitosunu da karşılayabilir.
+
+<Steps>
+<Step title="Oluşturun">
+
+Sponsoru fee payer olarak ayarlayın ve sahibin talimatlarını ekleyin.
+
+</Step>
+<Step title="Sahip imzalar">
+
+İmza, onayı ve eylemi yetkilendirir.
+
+</Step>
+<Step title="Sponsor imzalar">
+
+İmza, ücretin ödenmesini yetkilendirir.
+
+</Step>
+<Step title="Gönderin">
+
+Ağ, ücreti sponsordan tahsil eder.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## Hâlâ offchain imzaya ihtiyaç duyduğunuzda [#offchain-signatures]
+
+Bazı tasarımlar bir imzayı şimdi toplar ve onunla daha sonra işlem yapar; örneğin
+bir emir defteri (order book) ya da bir intent sistemi. Bunu iki araç karşılar:
+
+- **İmzalı mesajlar:** sahip, cüzdanıyla offchain bir mesaj imzalar ve programınız
+  aynı işlemdeki bir Ed25519 imza doğrulama talimatını kontrol ederek bunu
+  doğrular. Mesaja bir nonce ya da emir kimliği ekleyin ve programınızın bunu
+  kullanılmış olarak kaydetmesini sağlayın; böylece her imzalı mesaj yalnızca
+  bir kez işe yarar. Kullanılmamış bir imzanın ne kadar süre geçerli kalacağını
+  sınırlamak için bir son kullanma süresi ekleyin.
+- **[Durable nonce'lar](/developers/docs/core/transactions/durable-nonces):** yakın tarihli bir blockhash yerine durable nonce
+  kullanan bir işlemin süresi dolmaz, bu nedenle bir relayer onu daha sonra
+  gönderebilir. Bir nonce hesabı gerektirir ve nonce yetkilisi nonce'u
+  ilerletene kadar geçerli kalır. Durable nonce'ların 2027 başlarında
+  değiştirilmesi planlanıyor; bu nedenle üzerine bir şey inşa etmeden önce
+  bağlantılı sayfaya bakın.
+
+## Sonraki adımlar [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 rehberinde onaylar" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+ERC20 allowance'larını Solana delegate'leriyle karşılaştırın.
+
+</Card>
+<Card title="Solana'da ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Paymaster'ları ve akıllı hesapları Solana'ya eşleyin.
+
+</Card>
+<Card title="Ücret sponsorluğu" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Sponsorlu bir transferin test edilmiş bir örneğine göz atın.
+
+</Card>
+</Columns>

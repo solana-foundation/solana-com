@@ -39,10 +39,12 @@ const MS_PER_SECOND = 1000;
 
 export const rpcLatencyProviders = [
   "alchemy",
+  "carbium",
   "chainstack",
   "fluxrpc",
   "helius",
   "quicknode",
+  "solanavibestation",
   "triton",
 ] as const;
 

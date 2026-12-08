@@ -1,0 +1,178 @@
+---
+title: "EIP-1967 op Solana: programma-upgrades zonder proxy's"
+sidebarTitle: "EIP-1967: Upgradebare proxy's"
+description: "Vervang upgradebare proxy's door de upgrade authority van Solana: deploy opnieuw naar hetzelfde programma-ID, draag de authority over of trek deze in, en migreer accountdata."
+type: guide
+---
+
+Ethereum-contracts zijn onveranderlijk, dus upgradebare systemen leiden aanroepen via een
+proxy die door EIP-1967 wordt gestandaardiseerd. Solana-programma's zijn upgradebaar op
+protocolniveau: een upgrade authority vervangt de code onder hetzelfde programma-ID.
+
+## Wat EIP-1967 definieert [#what-eip1967-defines]
+
+Een proxycontract bewaart de state en stuurt elke aanroep met `delegatecall` door naar een
+implementatiecontract. EIP-1967 legt de opslagslots vast waarin de proxy
+het implementatieadres en het beheerdersadres bewaart, zodat tools ze kunnen vinden
+en de slots niet botsen met de variabelen van de implementatie.
+
+<Steps>
+<Step title="Gebruiker roept de proxy aan">
+
+Het proxyadres verandert nooit.
+
+</Step>
+<Step title="Proxy delegeert">
+
+`delegatecall` voert de code van de implementatie uit op de opslag van de proxy.
+
+</Step>
+<Step title="Beheerder voert upgrade uit">
+
+De beheerder laat de proxy naar een nieuw implementatiecontract wijzen.
+
+</Step>
+<Step title="Opslag moet overeenkomen">
+
+De nieuwe implementatie moet dezelfde opslagindeling behouden.
+
+</Step>
+</Steps>
+
+## Hoe upgrades werken op Solana [#upgrades-on-solana]
+
+Het adres van een Solana-programma verwijst naar een programdata account waarin de code
+en de [upgrade authority](/developers/docs/core/programs/program-deployment) zijn opgeslagen.
+Een upgrade schrijft nieuwe code naar dat account. Aanroepers blijven hetzelfde
+programma-ID gebruiken en de state blijft ongemoeid, omdat die in aparte accounts staat.
+
+```mermaid
+flowchart TD
+    P["Program account<br/>The program ID that clients call"]
+    P -->|points to| P0["Program data account<br/>The executable code and the upgrade authority"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="653c65942071">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-sm-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071-sm.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+</div>
+
+<p className="sol-caption">Een upgrade vervangt de code in het programdata account. Het programma-ID en de dataaccounts waarvan het programma eigenaar is, blijven zoals ze zijn.</p>
+
+<Columns cols={2}>
+<Card title="EIP-1967-proxy">
+
+- Je deployt een proxy en een implementatie.
+- `delegatecall` voegt gas toe aan elke aanroep.
+- Opslagbotsingen tussen versies kunnen de state corrumperen.
+- De beheerder is een adres in een opslagslot.
+
+</Card>
+<Card title="Solana-programma">
+
+- Je deployt één programma. Upgradebaarheid is ingebouwd.
+- Aanroepen gaan rechtstreeks naar het programma.
+- State staat in aparte accounts met hun eigen indeling.
+- De upgrade authority is een veld van het programdata account.
+
+</Card>
+</Columns>
+
+## Een programma upgraden, overdragen of vergrendelen [#upgrade-a-program]
+
+De upgrade authority ondertekent elk van deze commando's. Het verwijderen van de authority met
+`--final` kan niet ongedaan worden gemaakt.
+
+```bash Terminal
+# Deploy a new build to the same program ID
+solana program deploy ./target/deploy/my_program.so --program-id <PROGRAM_ID>
+
+# Hand the upgrade authority to another keypair
+solana program set-upgrade-authority <PROGRAM_ID> --new-upgrade-authority <NEW_AUTHORITY_KEYPAIR>
+
+# Make the program immutable
+solana program set-upgrade-authority <PROGRAM_ID> --final
+```
+
+<Warning>
+
+**Bescherm de upgrade authority**
+
+Wie de upgrade authority bezit, kan de code van het programma vervangen. Verplaats deze vóór de lancering naar een
+multisig of een governanceprogramma. Zo'n adres kan niet ondertekenen in
+de CLI, dus geef het mee met `--skip-new-upgrade-authority-signer-check`. Upgrade daarna
+door de nieuwe build naar een bufferaccount te schrijven en de
+upgrade via de multisig goed te keuren. Publiceer een [geverifieerde
+build](/developers/docs/programs/verified-builds) zodat gebruikers kunnen controleren of de
+gedeployde code overeenkomt met jouw broncode.
+
+</Warning>
+
+## Accountdata migreren [#state-migrations]
+
+Een upgrade wijzigt de code, terwijl bestaande accounts hun oude indeling behouden. Plan
+de datawijziging zoals je een wijziging van de opslagindeling achter een proxy zou plannen.
+
+<Steps>
+<Step title="Geef je accounts een versie">
+
+Sla in elk accounttype een versieveld op, zodat het programma indelingen van
+elkaar kan onderscheiden.
+
+</Step>
+<Step title="Voeg nieuwe velden achteraan toe">
+
+Voeg velden toe aan het einde van een struct en pas de grootte van elk bestaand account aan voordat de
+nieuwe code het leest, tenzij je padding hebt gereserveerd. Het herordenen of verwijderen van velden
+breekt de deserialisatie van bestaande accounts.
+
+</Step>
+<Step title="Bestaande accounts vergroten">
+
+Laat een account groeien met een reallocatie, een instructie die de datagrootte wijzigt,
+en financier de extra rent-deposit. Een account kan per
+instructie met maximaal 10 KiB groeien.
+
+</Step>
+<Step title="Migreer lazy of in batches">
+
+Upgrade elk account de volgende keer dat de eigenaar het gebruikt, of draai een script dat
+de migratie-instructie voor elk account aanroept.
+
+</Step>
+</Steps>
+
+## Naast elkaar [#comparison]
+
+| Vraag | EIP-1967-proxy | Solana |
+| --- | --- | --- |
+| Wat blijft constant? | Het proxyadres | Het programma-ID |
+| Wie kan upgraden? | De proxybeheerder | De upgrade authority |
+| Hoe maak je het onveranderlijk? | Geef de beheerdersrol op of deploy zonder proxy | Stel de upgrade authority in op geen |
+| Waar staat de state? | In de opslag van de proxy | In dataaccounts waarvan het programma eigenaar is |
+| Hoe verifiëren gebruikers de code? | Geverifieerde broncode van de implementatie | Een geverifieerde build van het programma |
+
+## Volgende stappen [#next-steps]
+
+<Columns cols={3}>
+<Card title="Programma-deployment" href="/developers/docs/core/programs/program-deployment" arrow>
+
+Lees hoe de loader een programma upgradet.
+
+</Card>
+<Card title="Geverifieerde builds" href="/developers/docs/programs/verified-builds" arrow>
+
+Publiceer een build die anderen kunnen reproduceren.
+
+</Card>
+<Card title="Solidity-patronen" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#patterns">
+
+Vertaal andere Solidity-patronen naar Solana.
+
+</Card>
+</Columns>

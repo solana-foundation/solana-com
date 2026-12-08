@@ -1,0 +1,717 @@
+---
+title: "Arresto della chain e claim su Solana"
+sidebarTitle: "Arresto e claim"
+description: "Runbook per arrestare una app chain Cosmos SDK o CosmWasm e rilanciarla su Solana: governance, arresto della chain, snapshot, claim Merkle con pre-registrazione o firme con chiave Cosmos, vesting, migrazione dei programmi, comunicazioni agli utenti e dismissione."
+type: guide
+---
+
+Usa questo runbook quando stai dismettendo una chain Cosmos SDK o CosmWasm attiva e porti utenti, asset, governance e infrastruttura di prodotto su Solana. Segue la sequenza reale di migrazione: decisioni, operazioni di arresto, [architettura dei token](/developers/docs/tokens), collegamento degli indirizzi, lancio su Solana, [migrazione dei programmi](/developers/docs/core/programs), comunicazioni agli utenti e dismissione.
+
+**Considera questa operazione come un arresto e un rilancio coordinati.** La migrazione di una app chain Cosmos non è un normale aggiornamento della chain. Stai dismettendo un Layer 1 attivo, preservando gli obblighi che deteneva e rilanciando prodotto, token, governance e operazioni su Solana.
+
+<Columns cols={3}>
+<Card title="Pianifica l'arresto prima della riscrittura">
+
+Governance, coordinamento dei validatori, scadenze IBC, preavviso agli exchange e strategia di archiviazione devono essere definiti prima che i programmi di destinazione siano definitivi.
+
+</Card>
+<Card title="Separa la migrazione dei token dalla migrazione del prodotto">
+
+Regole di snapshot, flussi di claim, meccanismi di bridge e policy sui token non riscattati dovrebbero essere progetti espliciti, con propri responsabili, operatori e playbook di supporto.
+
+</Card>
+<Card title="Lancia su Solana come un cutover in produzione">
+
+Token mint, metadati, authority dei vault, programma di claim, liquidità, governance e comunicazioni agli utenti devono andare live in una sequenza che si possa provare e difendere.
+
+</Card>
+</Columns>
+
+## Prima di iniziare [#before-you-start]
+
+Questo runbook copre il percorso halt-and-claim: la chain Cosmos si ferma e i detentori riscattano i propri saldi su Solana. Se la chain deve continuare a funzionare, segui invece la [guida al bridge IBC](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge). La [panoramica sulle app chain](/developers/docs/migrate-to-solana/cosmos/app-chain) confronta i due percorsi e mappa i concetti di Cosmos su Solana.
+
+**Prerequisito:** il lavoro a livello di codice per riscrivere i contratti CosmWasm e i moduli personalizzati come programmi Solana è descritto nella [guida alla migrazione da CosmWasm](/developers/docs/migrate-to-solana/cosmos/cosmwasm). Le fasi seguenti presuppongono che la riscrittura sia pianificata o in corso.
+
+Su Solana, un [programma](/developers/docs/core/programs) è codice eseguibile onchain, un [account](/developers/docs/core/accounts) è lo stato persistente che i programmi leggono e scrivono, e una [transazione](/developers/docs/core/transactions) è il pacchetto firmato di istruzioni che chiede ai programmi di eseguire un lavoro.
+
+[Sentinel](https://github.com/sentinel-official/sentinel-solana) è un'implementazione di riferimento di questo percorso. Le sue scelte progettuali compaiono lungo tutto il runbook e sono riassunte nel [caso di studio](#case-study-sentinel).
+
+## Fase 0: pianificazione e annuncio [#planning-announcement]
+
+### Allineamento interno
+
+Fallo prima che esca qualsiasi comunicazione pubblica.
+
+- Concordate internamente una finestra target per l'arresto. Novanta giorni dall'annuncio pubblico sono un minimo ragionevole.
+- Inventaria ogni asset detenuto dagli utenti: saldi liquidi, saldi in staking, unbonding, posizioni LP, NFT, vesting, escrow e saldi dei contratti.
+- Assegna ogni contratto e modulo a uno di tre esiti: migrare, sostituire o dismettere.
+- Verifica ogni canale IBC attivo e individua gli operatori di relayer esterni e i team delle controparti.
+- Contatta in privato i principali operatori di validatori prima dell'annuncio pubblico.
+- Dai agli exchange listati un preavviso adeguato prima dell'inizio della finestra di migrazione pubblica.
+- Prepara un piano coordinato di comunicazione agli utenti: annunci sincronizzati sui tuoi canali, più banner di notifica persistenti sul tuo sito, nelle app e sui block explorer, ognuno con un link a una pagina informativa di migrazione canonica. Il [piano di comunicazione canale per canale](#user-migration) della Fase 6 è il modello da iniziare a compilare fin da ora.
+- Redigi in parallelo la proposta di governance e il runbook tecnico per l'arresto.
+- Stabilisci che cosa dovrà fare il portale di migrazione per il collegamento delle identità e per i claim.
+
+### Governance della community
+
+Anche se il team può coordinare l'arresto dei validatori senza una governance formale, saltarla di solito distrugge la fiducia. L'approccio operativamente più pulito è pubblicare prima una discussione di temperature check e solo in seguito un'azione di governance vincolante.
+
+La proposta dovrebbe spiegare chiaramente il nuovo asset Solana. La maggior parte dei token fungibili migrati diventa [token SPL](/developers/docs/tokens): token gestiti dai token program di Solana anziché dalla tua chain Cosmos dismessa.
+
+```text
+Title: [Deprecation Proposal] Shut Down CHAIN_NAME and Migrate to Solana
+
+Summary:
+The team proposes to sunset CHAIN_NAME on DATE, migrate TOKEN to Solana as an SPL token,
+and redirect development resources to the Solana ecosystem.
+
+Rationale:
+- Security, liquidity, ecosystem, or product fit reasons
+- Data supporting the decision
+
+Migration plan:
+- Token migration architecture
+- Smart contract migration path
+- Timeline and exchange coordination
+- Unclaimed token policy
+```
+
+### Tempistica consigliata
+
+```text
+Day 0:   Public announcement and forum proposal
+Day 14:  On-chain governance vote opens
+Day 21:  Governance vote closes
+Day 28:  Migration portal opens and exchange work begins
+Day 90:  Chain halts at the pre-announced block height
+Day 180: Optional migration-claim deadline
+```
+
+Le community numerose dovrebbero preferire finestre più lunghe, non più brevi.
+
+## Fase 1: arresto della chain Cosmos (tecnico) [#cosmos-shutdown]
+
+### Imposta l'altezza di blocco dell'arresto
+
+Scegli un'altezza abbastanza avanti nel futuro da permettere a validatori, exchange, relayer e utenti di agire. Ogni validatore deve configurare la stessa altezza di arresto.
+
+```toml
+# ~/.chain/config/app.toml
+halt-height = 12345678
+```
+
+```bash Terminal
+chaind start --halt-height=12345678
+```
+
+Il blocco di arresto viene committato. I nodi si fermano prima di elaborare il blocco successivo. Se la chain usa una versione più vecchia di Cosmos SDK, pretendi coerenza esatta dei binari tra i validatori prima dell'arresto.
+
+### Esporta lo stato finale
+
+```bash Terminal
+chaind export --height=12345678 --for-zero-height > final_state.json
+```
+
+Usa lo stato risultante come registro canonico per l'estrazione dei saldi e per il successivo lavoro di audit.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.bank.balances' > final_balances.json
+cat final_state.json | jq '.app_state.staking.delegations' > final_delegations.json
+cat final_state.json | jq '.app_state.staking.unbonding_delegations' > final_unbonding.json
+```
+
+### Calcola lo snapshot canonico
+
+Per una migrazione dei token 1:1, unisci i saldi bank, le delegazioni, gli unbonding, i saldi dei moduli che intendi onorare e gli eventuali saldi di token nei contratti che prometti di preservare.
+
+```python
+# snapshot_merge.py - pseudocode
+snapshot = {}
+
+for entry in balances:
+    addr = entry["address"]
+    amount = sum(c["amount"] for c in entry["coins"] if c["denom"] == "utoken")
+    snapshot[addr] = snapshot.get(addr, 0) + int(amount)
+
+for delegation in delegations:
+    addr = delegation["delegator_address"]
+    tokens = shares_to_tokens(delegation["shares"], delegation["validator_address"])
+    snapshot[addr] = snapshot.get(addr, 0) + int(tokens)
+
+for entry in unbonding:
+    addr = entry["delegator_address"]
+    for ubd in entry["entries"]:
+        snapshot[addr] = snapshot.get(addr, 0) + int(ubd["balance"])
+```
+
+Non fidarti della pipeline finché i totali non coincidono con la supply che intendi preservare. Lo strumento `sentinel-snapshot` di Sentinel è un riferimento in Go per questo passaggio: prima di leggere i saldi, verifica l'header di arresto rispetto a un commit firmato da più di due terzi del set di validatori e ricalcola la state root, poi riconcilia ogni foglia più la tesoreria con la supply totale all'altezza di arresto. Segnala inoltre gli indirizzi di moduli e di escrow IBC i cui saldi altrimenti risulterebbero non riscattabili.
+
+### Gestisci i canali IBC
+
+- Metti in pausa i relayer prima dell'arresto, in modo che nessun nuovo pacchetto entri in coda.
+- Svuota o fai andare in timeout i pacchetti in transito in modo intenzionale.
+- Avvisa le chain controparte e gli operatori di relayer con date reali, non con avvertimenti vaghi.
+
+I canali Transfer (ICS-20) non possono essere chiusi forzatamente con `close-init`; il modulo transfer rifiuta le chiusure avviate dagli utenti. Dismettili mettendo in pausa i relayer e lasciando andare in timeout i pacchetti in transito, poi coordina le controparti sulla data di arresto.
+
+### Offboarding dei validatori
+
+- Chiedi ai validatori di archiviare lo stato finale del nodo e i file di signing state.
+- Paga o riconcilia eventuali commissioni finali o obblighi di supporto prima che spariscano.
+- Pubblica un memo formale di offboarding dei validatori con l'altezza di arresto, i passaggi di esportazione e le aspettative di archiviazione.
+
+```text
+Subject: Validator Offboarding - Action Required
+
+The chain will halt at block HEIGHT on DATE.
+1. Configure halt-height=HEIGHT
+2. Export final state after halt
+3. Archive your node data to cold storage
+4. Confirm your final commission destination
+```
+
+## Fase 2: architettura della migrazione dei token [#token-migration-architecture]
+
+Per la maggior parte degli arresti di chain, il design più pulito è un claimer ad albero di Merkle su Solana basato su snapshot. Invece di mantenere attivo un bridge dopo l'arresto della chain Cosmos, finalizzi i saldi offchain, registri una Merkle root su Solana, finanzi un claim vault e lasci che ogni utente dimostri una sola volta il proprio diritto.
+
+Una Merkle root è un impegno crittografico compatto sull'intero file dei claim. Un claim vault è un [token account](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account) finanziato con la supply di migrazione. Il [programma](/developers/docs/core/programs) di claim verifica ogni prova, rilascia l'importo corretto di [token SPL](/developers/docs/tokens) e registra che il claim è stato completato. Un riferimento funzionante è disponibile nell'[esempio di Merkle token claimer](https://github.com/solana-foundation/program-examples/tree/main/tokens/merkle-tree-token-claimer).
+
+### Architettura consigliata: claimer ad albero di Merkle
+
+1. Esegui uno snapshot finale di Cosmos e normalizza il dataset dei saldi che intendi onorare.
+2. Converti ogni claim in una foglia deterministica. Con la pre-registrazione, la foglia indica il destinatario Solana: `{index, recipient, amount}`. Con i claim tramite firma, indica invece l'account Cosmos: `{index, cosmos_address,
+   amount}`. Vedi [collegamento degli indirizzi](#address-linking).
+3. Costruisci l'albero di Merkle offchain e pubblica la root insieme all'intero artefatto dello snapshot per la revisione della community.
+4. Distribuisci un programma di claim Solana che memorizzi la Merkle root, l'[authority](/developers/docs/references/terminology#authority) del vault, il [token mint](/developers/docs/references/terminology#token-mint) o gli account del token vault e la finestra di claim.
+5. Finanzia il claim vault con l'intera supply di migrazione.
+6. Richiedi a ogni claimant di inviare importo, indice della foglia e prova di Merkle, quindi segna quella foglia come riscattata nello stato onchain e trasferisci i suoi token SPL.
+
+### Cosa dovrebbe gestire il claimer Solana
+
+Nelle struct in stile Rust qui sotto, `Address` è il tipo attuale dell'SDK Solana per un indirizzo: la [chiave pubblica](/developers/docs/references/terminology#public-key-pubkey) codificata in base58 di un account, programma, mint, vault o wallet. I programmi Anchor continuano a chiamare lo stesso tipo da 32 byte `Pubkey`, ed è per questo che gli snippet Anchor in questa guida usano quel nome.
+
+```rust
+pub struct Distributor {
+    pub merkle_root: [u8; 32],
+    pub mint: Address,
+    pub vault: Address,
+    pub vault_authority_bump: u8,
+    pub claim_window_end_ts: i64,
+}
+
+pub struct ClaimStatus {
+    pub index: u64,
+    pub claimed: bool,
+}
+```
+
+Un'implementazione semplice usa un [Program Derived Address
+(PDA)](/developers/docs/core/pda) o una voce di bitmap per ogni indice di foglia per evitare doppi claim. Un PDA è un indirizzo deterministico controllato da un programma anziché dalla chiave privata di un utente. L'[istruzione](/developers/docs/core/instructions) di claim ricalcola l'hash della foglia, verifica la prova di Merkle rispetto alla root memorizzata, trasferisce o conia l'esatto importo SPL e poi registra lo stato del claim prima di restituire il controllo.
+
+Con un numero elevato di holder, suddividi i claim in shard: una Merkle root e una bitmap dei claim per shard, con lo shard derivato dall'indirizzo Cosmos. Sentinel usa 128 shard, ciascuno con un PDA bitmap di al massimo 8 KiB, il che mantiene brevi le prove ed evita un account di ricevuta che paga rent per ogni claim.
+
+```rust
+pub fn claim(
+    ctx: Context<Claim>,
+    index: u64,
+    amount: u64,
+    proof: Vec<[u8; 32]>,
+) -> Result<()> {
+    require!(!ctx.accounts.claim_status.claimed, ClaimError::AlreadyClaimed);
+    require!(
+        verify_proof(
+            ctx.accounts.distributor.merkle_root,
+            hash_leaf(index, ctx.accounts.recipient.key(), amount),
+            &proof,
+        ),
+        ClaimError::InvalidProof
+    );
+
+    transfer_from_vault(&ctx, amount)?;
+    ctx.accounts.claim_status.claimed = true;
+    Ok(())
+}
+```
+
+`transfer_from_vault` è il punto in cui avviene una [Cross Program Invocation
+(CPI)](/developers/docs/core/cpi): il programma di claim chiama il programma SPL Token per spostare i token dal vault al token account del claimant. Poiché l'authority del vault è un PDA, il programma firma quella CPI con i seed dell'authority anziché con una chiave privata. In Anchor il trasferimento si presenta così:
+
+```rust
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        token::Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+Se il rent per claim è rilevante alla tua scala, una variante senza rent tiene traccia dei claim consumati nello stato Merkle anziché negli account di ricevuta. Ogni claim invia una prova di esclusione che la sua foglia non è ancora in una root dei claim consumati memorizzata, più la root aggiornata che la include; il programma verifica entrambe rispetto allo stesso percorso di nodi fratelli e poi sostituisce la root sul posto. Il [programma di escrow per canali privati](https://github.com/solana-foundation/solana-private-channels/blob/main/private-channel-escrow-program/program/src/processor/release_funds.rs) della Solana Foundation implementa questo pattern con un albero di Merkle sparso. È più economico da amministrare e rimuove la barriera del rent per i claimant, in cambio della serializzazione dei claim sull'account della root e della necessità che il tuo servizio di prove tenga traccia dell'insieme dei claim consumati in evoluzione.
+
+### Perché questa architettura di solito è migliore
+
+- Ti serve solo un export canonico dei saldi, non un relay cross-chain live dopo l'arresto.
+- Chiunque può verificare il file dei claim pubblicato e ricalcolare la Merkle root prima del lancio.
+- Il programma onchain resta piccolo: verifica delle prove, rilascio dei token e protezione dal replay.
+- Le operazioni di supporto diventano più semplici perché ogni claim fallito è legato a una specifica foglia, prova e indirizzo destinatario.
+
+### Policy sui token non riscattati
+
+| Policy | Descrizione | Compromesso |
+| --- | --- | --- |
+| Burn | I saldi non riscattati scompaiono dopo la finestra. | Semplice ma punitivo. |
+| Tesoreria della community | I saldi non riscattati passano sotto il controllo di un multisig o della DAO. | Flessibile ma politicamente delicato. |
+| Escrow di claim esteso | Mantieni i saldi per un periodo di claim più lungo in un escrow governato. | Comodo per gli utenti ma richiede più lavoro operativo. |
+| Escrow permanente nel programma | Lascia i saldi non riscattati riscattabili per sempre nell'escrow del programma, senza scadenza. | Il meno ostile agli utenti, ma la supply circolante "reale" resta permanentemente incerta. |
+| Claim con decadimento | Integra un fattore di decadimento nel programma di claim: ad esempio, il 100% dell'allocazione per il primo anno, poi in diminuzione lineare fino a zero entro il secondo anno. | Crea urgenza senza un limite netto, ma aggiunge logica al programma e richiede comunque una destinazione per il residuo decaduto. |
+
+Una finestra di claim lunga o permanente basata su escrow è di solito la scelta meno ostile per gli utenti reali.
+
+## Collegamento degli indirizzi [#address-linking]
+
+Gli utenti Cosmos di solito hanno indirizzi account codificati in Bech32 basati su chiavi secp256k1, mentre i wallet Solana usano [chiavi pubbliche](/developers/docs/references/terminology#public-key-pubkey) Ed25519 codificate in base58. Nessuna delle due può essere derivata dall'altra, quindi ogni claim ha bisogno di un modo per dimostrare che chi riceve i token su Solana controlla l'account Cosmos presente nello snapshot.
+
+Mantieni separati i livelli nel tuo design: Bech32 è un formato di indirizzo, le chiavi degli account Cosmos sono di solito secp256k1 per la firma delle transazioni, e le chiavi di consenso dei validatori sono un'identità del tutto diversa. Non dare per scontato che una chiave di validatore o l'identità di un operatore di nodo debba corrispondere a un claim utente.
+
+Ci sono due modi per collegare gli indirizzi. Molte migrazioni li offrono entrambi.
+
+|  | Pre-registrazione | Claim con firma |
+| --- | --- | --- |
+| Quando agisce il detentore | Prima dello snapshot, su Cosmos | Dopo lo snapshot, su Solana |
+| Cosa contiene la foglia | Il destinatario Solana | L'indirizzo Cosmos |
+| Cosa verifica il programma di claim | Che il firmatario sia il destinatario indicato nella foglia | Una firma secp256k1 della chiave Cosmos sul destinatario Solana |
+| Requisito del wallet | Qualsiasi wallet Cosmos prima dell'arresto | Un wallet Cosmos che firma dati arbitrari (ADR-036), come `signArbitrary` di Keplr |
+| Detentori che non lo fanno in tempo | Hanno bisogno di un percorso alternativo | Possono fare il claim in qualsiasi momento consentito dal programma |
+
+### Opzione 1: pre-registrazione
+
+Prima dello snapshot, lascia che gli utenti registrino il proprio indirizzo Solana su Cosmos, così l'artefatto di migrazione contiene già la destinazione prevista. Il programma di claim deve poi solo verificare che il firmatario corrisponda al destinatario nella foglia.
+
+#### Esempio: record di pre-registrazione
+
+```json
+{
+  "cosmos_address": "osmo1...",
+  "solana_address": "7Yp...base58...",
+  "snapshot_height": 12345678,
+  "nonce": "migration-v1"
+}
+```
+
+### Opzione 2: claim con firma tramite la chiave Cosmos
+
+Il detentore firma con la propria chiave Cosmos originale un messaggio che indica il wallet Solana da pagare. Il programma di claim recupera la chiave pubblica secp256k1 da quella firma, ne deriva l'indirizzo Cosmos e verifica la prova di Merkle per quell'indirizzo. Non occorre fare nulla prima dello snapshot e la transazione può essere pagata da chiunque, perché il beneficiario è fissato dalla firma.
+
+Usa il formato ADR-036 che i wallet Cosmos già supportano per firmare dati arbitrari. Il wallet firma l'hash SHA-256 di questo sign doc JSON amino:
+
+```json
+{
+  "account_number": "0",
+  "chain_id": "",
+  "fee": { "amount": [], "gas": "0" },
+  "memo": "",
+  "msgs": [
+    {
+      "type": "sign/MsgSignData",
+      "value": {
+        "data": "BASE64(claim:SOLANA_BENEFICIARY:ROOTS_COMMITMENT_HEX:CLAIM_PROGRAM_ID)",
+        "signer": "osmo1..."
+      }
+    }
+  ],
+  "sequence": "0"
+}
+```
+
+Il sign doc qui sopra è indentato per facilitarne la lettura. Il wallet firma una sequenza di byte diversa: lo stesso documento come JSON compatto senza spazi, con le chiavi ordinate alfabeticamente a ogni livello e `data` in base64 standard con padding. Il tuo programma deve ricostruire esattamente quei byte prima di calcolare l'hash, altrimenti le firme valide dei wallet non verranno verificate. Controlla la tua implementazione con questo test vector:
+
+```text
+Payload (UTF-8):
+claim:9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin:00000000000000000000000000000000000000000000000000000000000000aa:Claim1111111111111111111111111111111111111
+
+Signer:
+osmo1example
+
+Signed bytes (compact JSON, keys sorted, data as padded standard base64):
+{"account_number":"0","chain_id":"","fee":{"amount":[],"gas":"0"},"memo":"","msgs":[{"type":"sign/MsgSignData","value":{"data":"Y2xhaW06OXhRZVd2RzgxNmJVeDlFUGpIbWFUMjN5dlZNMlpXYnJycFpiOVB1c1ZGaW46MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhYTpDbGFpbTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=","signer":"osmo1example"}}],"sequence":"0"}
+
+SHA-256 of the signed bytes:
+09a87f23fa7dd8b180b992efb6fd8c4f1616844e230c8cb785495b211c397ea9
+```
+
+Inserisci nel payload tutto ciò a cui la firma deve vincolarsi: il beneficiario, un impegno sulle root dello snapshot e l'ID del programma di claim. Senza gli ultimi due, una firma per un deployment o un dataset potrebbe essere riutilizzata contro un altro. Il lato programma usa la syscall [`sol_secp256k1_recover`](/developers/docs/core/programs/syscall-reference):
+
+```rust
+// Sketch of the claim check. Helpers such as adr036_sign_doc, is_high_s,
+// compress, hash160, and hash_leaf are yours to implement. adr036_sign_doc must
+// return the exact compact, sorted-key bytes shown in the test vector above.
+let payload = format!(
+    "claim:{}:{}:{}",
+    beneficiary,               // Solana wallet that receives the tokens
+    hex(&roots_commitment),    // ties the signature to this snapshot
+    crate::ID,                 // ties the signature to this program
+);
+let digest = sha256(adr036_sign_doc(&cosmos_address, payload.as_bytes()).as_bytes());
+
+require!(!is_high_s(&signature), ClaimError::MalleableSignature);
+let key = secp256k1_recover(&digest, recovery_id, &signature)
+    .map_err(|_| ClaimError::BadSignature)?;
+
+// A Cosmos account address is RIPEMD160(SHA256(compressed public key)).
+require!(
+    hash160(&compress(&key.to_bytes())) == cosmos_address_bytes,
+    ClaimError::WrongSigner
+);
+require!(
+    verify_proof(root, hash_leaf(index, &cosmos_address_bytes, amount), &proof),
+    ClaimError::InvalidProof
+);
+```
+
+Dettagli che contano in produzione:
+
+- **Rifiuta le firme high-S** prima del recupero, così ogni claim ha esattamente una firma valida.
+- **Prova entrambi i recovery ID** quando il wallet non ne restituisce uno. Il recupero costa poco rispetto a un claim fallito.
+- **Gestisci gli account che non hanno mai inviato una transazione.** La loro chiave pubblica non è onchain, quindi lo snapshot non può includerla. Inserisci nella foglia una chiave segnaposto e accetta qualsiasi chiave recuperata il cui hash corrisponda all'indirizzo.
+- **Gli account senza una chiave utilizzabile**, come gli account dei moduli e gli indirizzi di escrow IBC, non possono firmare. Indirizza i loro saldi a una tesoreria invece di lasciarli non riscattabili.
+
+Il distributor di Sentinel implementa questo flusso end to end, incluse root shardate e vesting. Vedi `sentinel-programs/programs/distributor` e il crate `distributor_adr036` in [sentinel-solana](https://github.com/sentinel-official/sentinel-solana).
+
+## Fase 3: lancio su Solana [#launching-on-solana]
+
+### Crea il token SPL
+
+Un [token SPL](/developers/docs/tokens) ha un [mint account](/developers/docs/tokens#mint-account) che definisce i decimali del token, i controlli sulla supply e le authority. Fai corrispondere con attenzione la precisione del token migrato e decidi se ti serve il [Token Program](/developers/docs/references/terminology#token-program) standard o le [Token Extensions](/developers/docs/tokens/extensions) per funzionalità come commissioni di trasferimento, metadati o controlli di compliance.
+
+```bash Terminal
+solana-keygen new --outfile migration-authority.json
+solana config set --keypair migration-authority.json
+solana config set --url mainnet-beta
+
+spl-token create-token --decimals 6 > token_address.txt
+```
+
+[mainnet-beta](/developers/docs/references/terminology#cluster) è il cluster di produzione di Solana. Prova l'intero lancio su un validator locale o su devnet prima di eseguire questi comandi per davvero.
+
+Dato che stai comunque distribuendo un programma di claim, valuta di creare il mint in modo deterministico da quel programma anziché da un keypair della CLI: inizializza il mint a un [PDA](/developers/docs/core/pda) con un'authority controllata dal programma, così l'indirizzo del mint deriva dal tuo programma e il passaggio di consegne dell'authority è logica esplicita del programma anziché un passaggio operativo. L'[esempio di programma create-token](https://github.com/solana-foundation/program-examples/tree/main/tokens/create-token) mostra la creazione del mint dal codice del programma.
+
+### Aggiungi i metadati
+
+Senza [metadati del token](/developers/docs/tokens/metaplex), wallet e aggregatori mostreranno un indirizzo di mint opaco. Risolvi il problema prima di indirizzare gli utenti alla nuova chain.
+
+Allegali con il [programma Metaplex Token Metadata](/developers/docs/tokens/metaplex), che funziona con i mint sia del Token Program sia di Token-2022, oppure usa la [metadata extension](/developers/docs/tokens/extensions/metadata) integrata se hai creato il mint con Token-2022. Se automatizzi il lancio con uno script invece di usare la CLI, la guida [Creare un token mint](/developers/docs/tokens/basics/create-mint) illustra gli stessi passaggi nel codice e rimanda a entrambe le opzioni per i metadati alla fine. In entrambi i casi si punta a un file JSON che ospiti tu:
+
+```json
+{
+  "name": "Your Token Name",
+  "symbol": "TKN",
+  "description": "Migrated from CHAIN_NAME Cosmos chain to Solana.",
+  "image": "https://your-metadata-server.com/logo.png",
+  "external_url": "https://yourproject.com"
+}
+```
+
+### Conia la supply e blocca le authority in modo ponderato
+
+```bash Terminal
+spl-token create-account MINT_ADDRESS
+spl-token mint MINT_ADDRESS 1000000000
+spl-token authorize MINT_ADDRESS mint --disable
+spl-token authorize MINT_ADDRESS freeze --disable
+```
+
+Una mint authority può creare altri token e una freeze authority può congelare i token account. Revoca queste [authority](/developers/docs/references/terminology#authority) solo dopo aver verificato supply, custodia del vault e firmatari operativi. Disabilitarle è un'azione irreversibile.
+
+### Multisig, elenchi di token e liquidità
+
+- Sposta il controllo della tesoreria e del vault di migrazione su una multisig come [Squads](https://squads.xyz).
+- Fai il bridge degli asset di tesoreria necessari fin dal primo giorno: gli USDC nativi passano da Cosmos (Noble) a Solana tramite il [Cross-Chain Transfer Protocol](https://developers.circle.com/cctp) di Circle, mentre gli altri asset richiedono una rotta di bridge consolidata che hai provato prima con un piccolo trasferimento.
+- Finanzia i wallet operativi con SOL di mainnet per deploy, rent e fee payer prima della settimana del cutover, e consulta la [pagina delle sovvenzioni e dei finanziamenti della Solana Foundation](https://solana.org/grants-funding) per i programmi di supporto all'ecosistema.
+- Invia i metadati del token alle piattaforme e ai registri su cui faranno affidamento i tuoi utenti.
+- Alimenta con liquidità almeno una piattaforma di liquidità rilevante prima che inizi la corsa alla migrazione.
+
+## Fase 4: Migrazione di smart contract / programmi [#program-migration]
+
+La riscrittura del contratto in sé è trattata nella [guida alla migrazione di CosmWasm](/developers/docs/migrate-to-solana/cosmos/cosmwasm). Dal punto di vista operativo, questa fase consiste nel decidere quale stato della chain attiva deve sopravvivere e come verrà rappresentato come account Solana.
+
+### Classifica ogni contratto e modulo
+
+```text
+Category A - Migrate with state
+Category B - Migrate logic only
+Category C - Deprecate
+Category D - Replace with native Solana equivalents
+```
+
+Per tutto ciò che rientra nella Categoria A, progetta il [layout degli account](/developers/docs/core/accounts) di destinazione prima di scrivere i job di migrazione. I programmi Solana sono eseguibili stateless, quindi saldi, posizioni, pianificazioni e configurazioni persistenti devono risiedere in account di proprietà del programma competente.
+
+### Migrazione del vesting
+
+Gli obblighi finanziari come i piani di vesting richiedono un trattamento esatto. Esportali in modo esplicito e inizializza uno stato Solana equivalente, non fogli di calcolo improvvisati. In [Anchor](/developers/docs/references/terminology#anchor), un framework Rust per i programmi Solana, `#[account]` contrassegna una struct che verrà serializzata in un account Solana.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.wasm.contracts' |   python3 extract_vesting.py > vesting_positions.json
+```
+
+```rust
+#[account]
+pub struct VestingSchedule {
+    pub recipient: Pubkey,
+    pub total_amount: u64,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+    pub claimed_amount: u64,
+    pub bump: u8,
+}
+```
+
+Il programma attorno a quello stato richiede due istruzioni: un'istruzione di finanziamento che blocca i token e un'istruzione di claim che rilascia solo ciò che il tempo ha sbloccato.
+
+- **`create_new_vest`:** convalida il piano prima di scriverlo: importi maggiori di zero, `start_timestamp` precedente a `end_timestamp` e un destinatario che corrisponda ai dati Cosmos esportati. Inizializza la [PDA](/developers/docs/core/pda) del piano a partire da seed stabili come `[b"vesting", recipient]`, memorizza il bump, imposta `claimed_amount` a zero e trasferisci l'intera allocazione in un vault di proprietà dell'authority PDA del programma nella stessa transazione, così che un piano non possa mai esistere senza fondi.
+- **`claim_vest`:** richiedi che il beneficiario firmi e corrisponda a `schedule.recipient`, leggi l'ora corrente dal sysvar Clock e calcola l'importo maturato con operazioni aritmetiche checked: interpolazione lineare tra i timestamp, più le eventuali regole di cliff esportate. Eroga `vested - claimed_amount`, aggiorna `claimed_amount` prima di trasferire dal vault tramite il firmatario PDA e rifiuta i claim per cui non è maturato nulla di nuovo.
+
+Non devi progettarlo da zero. Il [progetto token-vesting](https://github.com/solana-developers/developer-bootcamp-2024/tree/main/project-8-token-vesting) del bootcamp per sviluppatori Solana è un programma Anchor compilabile con esattamente questa struttura di istruzioni (creare gli account del piano, poi un claim guidato da Clock con gestione del cliff), e il [programma token-vesting](https://github.com/Bonfida/token-vesting) di Bonfida è un'implementazione sottoposta ad audit da Kudelski e distribuita su mainnet. Se i piani esportati hanno la forma standard cliff più lineare, valuta anche di caricarli in un prodotto di vesting esistente come [Jupiter Lock](https://lock.jup.ag) o [Streamflow](https://streamflow.finance) invece di gestire un programma personalizzato.
+
+Se gli account di vesting fanno parte della migrazione del token, puoi anche trasportarli nel claim stesso. Le foglie di Sentinel contengono un importo liquido, un importo bloccato e un hash del piano di vesting. Al momento del claim il programma eroga la parte liquida, verifica il piano rispetto all'hash e apre un account di vesting per la parte bloccata, che chiunque può attivare per rilasciare al beneficiario i token sbloccati. I piani di grandi dimensioni vengono prima caricati a blocchi in un buffer account, perché non stanno in una singola transazione.
+
+### Migrazione degli NFT
+
+I metadati CW721 sono più simili a quelli di Solana di quanto sembri. Un token CW721 punta a un JSON off-chain tramite `token_uri` (oppure memorizza gli stessi campi on-chain nella sua estensione di metadati), e questi campi seguono lo standard in stile OpenSea. Il [JSON Metaplex](https://www.metaplex.com/docs/smart-contracts/core/json-schema#json-schema-fields) condivide i campi principali, quindi `name`, `description`, `image`, `animation_url`, `external_url` e `attributes` di solito passano invariati; un `token_uri` esistente e ben formato spesso può essere riutilizzato così com'è.
+
+Mappa le differenze con attenzione: il JSON Metaplex si aspetta anche una `category` e un array `properties.files` con un URI e un tipo MIME per ogni file; la configurazione delle royalty esce dal JSON e passa a impostazioni di royalty onchain come il Metaplex Core Royalties Plugin; e i campi presenti solo in CW721, come `background_color` e `youtube_url`, non hanno un equivalente diretto. Ospita nuovamente su uno storage duraturo qualsiasi metadato o media che non controlli prima che la chain di origine si fermi.
+
+- Scegli lo [standard Solana per NFT o asset digitali](/developers/docs/tokens/metaplex) prima di scrivere la logica di claim. Per le collezioni di grandi dimensioni, gli [NFT compressi Bubblegum](https://www.metaplex.com/docs/smart-contracts/bubblegum-v2) mantengono il minting di massa economico (nell'ordine di 5 SOL complessivi per un milione di asset), ma wallet e marketplace li leggono tramite indexer DAS-API anziché con semplici fetch degli account, quindi verifica prima che gli strumenti di destinazione li supportino.
+- Preserva in modo intenzionale provenienza e identificatori dove dipendono da essi integrazioni esterne.
+- Distribuisci con lo stesso schema Merkle del claimer dei token: fai lo snapshot della proprietà CW721 come foglie `{contract, token_id, owner, solana_address}`, pubblica la root e lascia che ogni proprietario richieda il mint del corrispondente asset Solana (per gli asset compressi, l'istruzione di claim esegue il mint tramite CPI in Bubblegum).
+
+### Posizioni DeFi
+
+**Posizioni di liquidità:** fai lo snapshot dei saldi LP e dei rapporti tra asset da rispettare al momento della migrazione. Decidi se gli utenti riceveranno posizioni LP migrate, gli asset sottostanti o una nuova voce nel programma di liquidità su Solana.
+
+**Lending e borrowing:** fai lo snapshot di collaterale, passività e stato di rischio. Risolvi i debiti inesigibili e le eccezioni di policy prima della migrazione, per non importare l'insolvenza in un nuovo ambiente.
+
+**Delegazione e ricompense:** definisci come staking, unbonding in sospeso e ricompense maturate si mappano nel prodotto lato Solana.
+
+### Cosa di solito non migra 1:1
+
+- **Operazioni dei validatori:** dopo il passaggio, la tua app non possiede più un set di validatori dedicato.
+- **Canali IBC e stato dei client:** richiedono un nuovo piano di integrazione cross-chain anziché un porting letterale.
+- **Elementi interni dei moduli:** i parametri dei moduli Cosmos e i layout degli store raramente si mappano in modo pulito sui layout degli account Solana.
+- **Assunzioni sugli indexer:** dashboard e strumenti di supporto di solito richiedono un nuovo modello di lettura basato su account e log di Solana.
+
+### Vincoli di Solana da pianificare
+
+- **I programmi sono stateless:** i dati di migrazione persistenti devono risiedere negli account, non nell'eseguibile.
+- **L'allocazione degli account ha un costo:** dimensionamento degli account, rent e strategia di resize influenzano sia la progettazione della migrazione sia l'esperienza utente.
+- **Le transazioni hanno dimensioni limitate:** claim di grandi dimensioni, payload di prova o job di fan-out potrebbero dover essere suddivisi in più istruzioni o batch.
+- **Il calcolo per transazione è finito:** verifiche costose o flussi multi-programma richiedono budget e profiling prima del rilascio in produzione.
+- **I job operativi devono poter essere riavviati:** le migrazioni di grandi dimensioni devono prevedere ripetizioni, completamento parziale ed esecuzione riprendibile.
+- **I modelli di lettura spesso passano off-chain:** dashboard, audit e strumenti di supporto di solito dipendono da dati di account indicizzati anziché da entrypoint di query on-chain.
+
+## Fase 5: Migrazione della governance [#governance-migration]
+
+[Realms](https://realms.today) è la principale interfaccia DAO e di gestione della tesoreria per Solana. Si basa su [SPL Governance](https://github.com/solana-labs/solana-program-library/tree/master/governance), il programma di governance di Solana, e offre flussi di proposta, configurazione del voto, tesorerie DAO ed esecuzione governata per azioni come trasferimenti di tesoreria e [aggiornamenti dei programmi](/developers/docs/core/programs/program-deployment).
+
+Se la tua chain Cosmos usava la governance on-chain per segnalazione, controllo della tesoreria o approvazione degli aggiornamenti, la destinazione nativa Solana più vicina è di solito un Realm più una o più tesorerie governate. La migrazione non è uno a uno: la governance di Cosmos controlla lo stato della chain, mentre quella di Solana di solito controlla asset, authority dei programmi e flussi operativi.
+
+| Modello Cosmos | Destinazione Solana |
+| --- | --- |
+| Proposte di testo | Snapshot o altro processo di governance off-chain |
+| Modifiche dei parametri | Programma admin governato o authority del programma controllata da multisig |
+| Proposte di aggiornamento | Squads o flusso simile con upgrade authority controllata |
+| Community pool | Realms o multisig di tesoreria |
+
+### Realms vs. Squads
+
+Entrambi vengono descritti come gestione della tesoreria, il che li rende facili da confondere. Risolvono problemi diversi:
+
+- **[Realms](https://realms.today) è governance ponderata sui token.** Il potere di voto deriva dai token della community (o del council) depositati nel Realm, le proposte sono votate dai possessori di token e le proposte approvate eseguono le loro istruzioni on-chain. È l'analogo più vicino al modulo `x/gov` di Cosmos e alla community pool.
+- **[Squads](https://squads.xyz) è una multisig.** Un piccolo insieme di chiavi di membri identificati approva le transazioni secondo una soglia M-of-N; nessun voto con i token. È lo strumento per la custodia operativa: operazioni quotidiane di tesoreria, upgrade authority dei programmi e authority di mint o freeze.
+
+La maggior parte dei team finisce per usare entrambi: le decisioni su scala community e la tesoreria della community risiedono in un Realm, mentre le authority operative e i fondi di lavoro stanno in una multisig Squads che risponde a sua volta alla DAO.
+
+### Come migrare la governance in modo pulito
+
+- Crea la nuova DAO in Realms prima o insieme al lancio del token, in modo che il controllo della tesoreria e l'authority dei programmi non restino su un firmatario temporaneo più del necessario.
+- Decidi se il potere di governance deriva dal token della community migrato, da un token del council o da una struttura duale in cui un council più piccolo gestisce le operazioni urgenti.
+- Sposta in modo intenzionale asset di tesoreria, mint authority, freeze authority e upgrade authority in account governati, invece di lasciarli sui wallet del deployer.
+- Riscrivi i tipi di proposta ricorrenti di Cosmos come azioni Solana esplicite: trasferimenti di tesoreria, aggiornamenti dei parametri tramite programmi admin e aggiornamenti dei programmi tramite esecuzione governata.
+
+### Mappatura pratica
+
+Una upgrade authority è il firmatario autorizzato a sostituire il codice eseguibile di un programma Solana aggiornabile. Una proposta di software-upgrade di Cosmos di solito diventa una proposta di aggiornamento del programma Solana dopo che tale authority è stata trasferita alla governance. Le decisioni su tesoreria e community pool di solito diventano proposte di tesoreria in Realms eseguite da wallet governati.
+
+La scelta progettuale principale è chi può proporre e chi può porre il veto. Molte migrazioni iniziano con un Realm controllato dal council per sicurezza, per poi estendersi a un voto con i token più ampio quando token, tesoreria e authority dei programmi sono definiti su Solana.
+
+## Fase 6: Migrazione e comunicazione con gli utenti [#user-migration]
+
+### Piano di comunicazione
+
+È il piano che hai redatto durante la [pianificazione e l'annuncio](#planning-announcement), ora applicato a date reali. Il giorno 0 è l'annuncio pubblico.
+
+| Canale | Tempistica | Scopo |
+| --- | --- | --- |
+| Post sul blog | Giorno 0 | Motivazioni complete, cronologia e meccanica della migrazione |
+| Discord, Telegram, X | Giorno 0 | Annuncio in forma breve e cadenza dei promemoria |
+| Email | Giorno 0 | Avviso diretto a utenti e partner noti |
+| Banner su sito, app ed explorer | Dal giorno 0 all'halt | Conto alla rovescia persistente e link alla pagina informativa canonica sulla migrazione |
+| Contatto con validatori ed exchange | Prima del lancio pubblico | Preavviso operativo e coordinamento del cutover |
+
+### Requisiti del portale di migrazione
+
+- Collega i wallet Cosmos e Solana nello stesso flusso. Sul lato Solana, [wallet-adapter](https://github.com/anza-xyz/wallet-adapter) è l'integrazione React consolidata, e l'[esempio react-app di @solana/kit](https://github.com/anza-xyz/kit/tree/main/examples/react-app) mostra un flusso completo di connessione e accesso basato sui più recenti hook wallet-standard.
+- Mostra idoneità e importo richiedibile dallo snapshot canonico.
+- Supporta l'opzione di collegamento degli indirizzi scelta: mostra le destinazioni preregistrate oppure richiedi una firma ADR-036 dal wallet Cosmos per i [claim con firma](#address-linking).
+- Fornisci il tracciamento dello stato, le firme delle transazioni e un audit trail visibile all'utente.
+
+Il portale è il frontend del programma di claim descritto in [Architettura della migrazione dei token](#token-migration-architecture): cerca la foglia dell'utente nel file dei claim pubblicato, recupera la prova Merkle, invia la transazione di claim ed espone la firma risultante come audit trail.
+
+### Coordinamento con gli exchange
+
+Le piattaforme custodial hanno bisogno del nuovo indirizzo mint, del rapporto di conversione, della data di cutover, di una transazione di test e di un vero referente tecnico. Gli exchange di grandi dimensioni di solito hanno bisogno di più preavviso della tua community.
+
+## Fase 7: Dismissione dell'infrastruttura Cosmos [#decommissioning]
+
+### Fai prima l'inventario di tutto
+
+Su Solana, i servizi [RPC](/developers/docs/rpc) espongono dati di account e transazioni a wallet, indexer, dashboard e strumenti di supporto. Mantieni online abbastanza infrastruttura Cosmos RPC, LCD, gRPC ed explorer perché gli utenti possano verificare la cronologia mentre il prodotto lato Solana diventa la fonte di verità.
+
+```text
+Validators:
+  - primary validator
+  - sentry nodes
+  - seed nodes
+
+API and RPC:
+  - public RPC
+  - LCD or REST
+  - gRPC
+  - websocket
+
+Indexers and explorers:
+  - Mintscan, Big Dipper, internal explorer
+
+Relayers:
+  - Hermes or Go Relayer instances
+
+Storage and DNS:
+  - databases
+  - snapshots
+  - subdomains
+```
+
+### Archivia prima dello spegnimento
+
+```bash Terminal
+tar -czf chain-archive-final-$(date +%Y%m%d).tar.gz ~/.chain/
+aws s3 cp chain-archive-final-*.tar.gz s3://your-archive-bucket/
+
+chaind export --height=HALT_HEIGHT > final_state_archive.json
+gzip final_state_archive.json
+aws s3 cp final_state_archive.json.gz s3://your-archive-bucket/
+```
+
+Questi archivi sono importanti per il supporto legale, le controversie con gli utenti, la verificabilità della tesoreria e la verifica storica.
+
+### Sequenza di dismissione
+
+1. Ferma i relayer.
+2. Arresta i validatori ed esporta lo stato finale.
+3. Mantieni attivi i servizi RPC o LCD in sola lettura abbastanza a lungo perché utenti ed explorer possano interrogare la cronologia.
+4. Reindirizza i vecchi domini dell'applicazione al nuovo prodotto Solana.
+5. Porta la vecchia infrastruttura in uno stato esplicito di archivio o dismissione invece di spegnerla senza avvisare.
+
+### Pulizia di registry e DNS
+
+- Aggiorna chain-registry e la documentazione pubblica per segnare la chain come dismessa.
+- Avvisa gli operatori dei relayer e le controparti.
+- Reindirizza o dismetti i vecchi domini RPC, LCD e dell'applicazione secondo un calendario noto.
+- Segna i vecchi identificatori del token come deprecati nelle superfici di dati di mercato, dove possibile.
+
+## Checklist completa della migrazione [#full-migration-checklist]
+
+### Decisione e pianificazione
+
+- Allineatevi internamente su chain di destinazione, ambito della migrazione e finestra di halt.
+- Completa la revisione legale e l'inventario degli asset.
+- Classifica contratti e moduli come da migrare, sostituire o deprecare.
+- Verifica canali IBC, relayer, controparti, validatori e dipendenze dagli exchange.
+
+### Community e comunicazione
+
+- Pubblica le motivazioni sul forum prima dell'azione di governance vincolante.
+- Coordina exchange, validatori, relayer e controparti prima della corsa del pubblico.
+- Pubblica un calendario di promemoria ripetuti con date e altezze esatte.
+
+### Spegnimento di Cosmos
+
+- Imposta e verifica l'altezza di halt su tutti i validatori.
+- Metti in pausa i relayer e annulla IBC dove necessario.
+- Esporta lo stato finale e ricava i registri canonici di saldi e diritti.
+- Archivia i dati dei nodi e gli artefatti di stato su storage duraturo.
+
+### Lancio SPL e meccanica della migrazione
+
+- Crea il mint del token, i metadati, gli account di tesoreria e il piano di controllo multisig.
+- Conferma che halt e claim sia il percorso giusto; confrontalo con il [bridge IBC](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge).
+- Scegli l'opzione di collegamento degli indirizzi: preregistrazione, claim con firma o entrambe.
+- Definisci la policy per i token non reclamati prima del lancio.
+- Distribuisci e prova i programmi di claim o di bridge.
+
+### Migrazione della governance
+
+- Crea il nuovo Realm, il council e gli account di tesoreria governati prima di cedere le authority critiche.
+- Sposta mint authority, freeze authority, controllo della tesoreria e upgrade authority dei programmi nel sistema di governance scelto.
+- Decidi quali azioni richiedono voto con i token, approvazione del council o esecuzione multisig durante il periodo di transizione.
+
+### Migrazione di programmi e prodotto
+
+- Ricrea in modo intenzionale gli obblighi con stato, come vesting, escrow e ricompense.
+- Riscrivi il frontend e gli strumenti di supporto per i wallet Solana e la semantica delle transazioni.
+
+### Operazioni post-migrazione
+
+- Monitora il tasso di completamento dei claim e le code di supporto.
+- Pubblica un report post-migrazione con totali, scadenze e policy sui residui.
+- Dismetti o archivia l'infrastruttura Cosmos rimanente secondo un calendario pubblico.
+
+## Impara dagli altri team [#learn-from-others]
+
+#### Cosa ha funzionato nelle migrazioni precedenti
+
+- Finestre di migrazione a senso unico con scadenza pubblica e coordinamento con gli exchange hanno creato urgenza e alti tassi di completamento.
+- Processi pubblici di richiesta di proposte o di valutazione hanno dato alla community un vero quadro decisionale invece di un annuncio vago.
+- Lunghi periodi di preavviso, da 60 a 90 giorni, hanno ridotto i saldi bloccati e il caos nel supporto.
+- Archiviare lo stato della chain ha preservato la verificabilità e i dati storici di supporto.
+
+#### Cosa non ha funzionato
+
+- Finestre di preavviso brevi hanno lasciato bloccata una parte significativa dell'offerta.
+- Saltare il coordinamento con gli exchange ha lasciato indietro gli utenti custodial.
+- I team che non hanno archiviato lo stato hanno perso un registro autorevole di saldi e storia del protocollo.
+
+## Caso di studio: Sentinel [#case-study-sentinel]
+
+Sentinel gestisce una VPN decentralizzata sulla propria chain Cosmos SDK e la sta portando su Solana con questo percorso. Il codice è open source in [sentinel-solana](https://github.com/sentinel-official/sentinel-solana), un monorepo con programmi, SDK Go, client, daemon e strumenti di snapshot. Al momento della stesura di questa guida non era stato pubblicato alcun deployment su mainnet, quindi controlla il repository per lo stato aggiornato.
+
+### Cosa hanno costruito
+
+- **Un programma dVPN** che sostituisce i moduli node, provider, plan e subscription della chain, con payment channel in escrow tra utenti e nodi.
+- **Un programma distributor** che eroga lo snapshot finale da un vault Token-2022, con claim con firma, 128 root Merkle suddivise in shard, una bitmap dei claim per shard e vesting trasportato nelle foglie.
+- **Uno strumento di snapshot in Go** che autentica lo stato di halt rispetto al set di validatori e riconcilia ogni foglia con l'offerta totale.
+- **Un client Go** generato dagli IDL dei programmi a ogni build, usato da SDK e daemon tramite solana-go.
+
+### Scelte progettuali da copiare
+
+- **Nessuna preregistrazione.** I possessori firmano con la propria chiave Cosmos dopo lo snapshot, e la firma fissa il beneficiario Solana, così qualcun altro può pagare la commissione di transazione.
+- **Una configurazione che si autoverifica.** L'ultimo passaggio della genesi rifiuta di partire se le root non corrispondono all'impegno atteso, se il vault non contiene esattamente il totale richiedibile, se vault più tesoreria non è uguale all'offerta del mint o se le mint e freeze authority non sono già state revocate.
+- **Correzioni solo prima della finalizzazione.** I totali e le bitmap possono essere corretti
+  durante la configurazione. Dopo il passaggio finale, nessuna istruzione di amministrazione può modificare i
+  claim. L'autorità di upgrade del programma esiste ancora, quindi custodiscila in un
+  multisig.

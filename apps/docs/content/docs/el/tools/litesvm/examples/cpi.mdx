@@ -3,17 +3,122 @@ title: Cross-Program Invocation
 description: Πώς να δοκιμάσετε προγράμματα που καλούν άλλα προγράμματα
 ---
 
-## Πλήρης Δοκιμή
+## Προγράμματα υπό δοκιμή
 
-```rust title="tests/cpi_test.rs"
+Η παρακάτω δοκιμή φορτώνει δύο προγράμματα: ένα callee που καταγράφει ένα μήνυμα
+και ένα caller που καλεί το callee, του οποίου το αναγνωριστικό προγράμματος (program ID) λαμβάνει ως λογαριασμό.
+Τοποθετήστε και τα δύο σε ένα κοινό Cargo workspace, ώστε το `cargo build-sbf` να γράφει τα `caller.so` και
+`callee.so` στον κοινόχρηστο φάκελο `target/deploy/`:
+
+```
+cpi-example/
+├── Cargo.toml
+├── callee/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── caller/
+    ├── Cargo.toml
+    ├── src/lib.rs
+    └── tests/cpi_test.rs
+```
+
+Το `Cargo.toml` του workspace ορίζει `resolver = "2"`. Χωρίς αυτό, το Cargo εφαρμόζει τα
+χαρακτηριστικά (features) των εξαρτήσεων δοκιμών στο build του προγράμματος και το `cargo build-sbf` αποτυγχάνει
+μόλις το LiteSVM προστεθεί ως dev-dependency:
+
+```toml Cargo.toml
+[workspace]
+members = ["callee", "caller"]
+resolver = "2"
+```
+
+Και τα δύο προγράμματα έχουν το ίδιο `Cargo.toml`, εκτός από το όνομα του πακέτου:
+
+```toml caller/Cargo.toml
+[package]
+name = "caller"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.2.0"
+```
+
+```rust callee/src/lib.rs
+use solana_program::{
+    account_info::AccountInfo, entrypoint, entrypoint::ProgramResult, msg, pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    _accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    msg!("Callee invoked");
+    Ok(())
+}
+```
+
+```rust caller/src/lib.rs
+use solana_program::{
+    account_info::{next_account_info, AccountInfo},
+    entrypoint,
+    entrypoint::ProgramResult,
+    instruction::Instruction,
+    msg,
+    program::invoke,
+    pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let accounts_iter = &mut accounts.iter();
+    let _payer = next_account_info(accounts_iter)?;
+    let callee_program = next_account_info(accounts_iter)?;
+
+    msg!("Caller invoking callee");
+    // Invoke the callee program, whose ID arrives as the second account
+    invoke(
+        &Instruction::new_with_bytes(*callee_program.key, &[], vec![]),
+        &[callee_program.clone()],
+    )?;
+    Ok(())
+}
+```
+
+Προσθέστε τις εξαρτήσεις δοκιμών στο caller και στη συνέχεια κάντε build και στα δύο προγράμματα από τη
+ρίζα του workspace. Αν τις προσθέσετε πριν από το πρώτο build, το Cargo μπορεί να επιλύσει μαζί
+τις εξαρτήσεις του προγράμματος και των δοκιμών:
+
+```bash
+cd caller
+cargo add --dev litesvm solana-sdk@4
+cargo add --dev solana-system-interface --features bincode
+cd ..
+cargo build-sbf
+```
+
+## Πλήρης δοκιμή
+
+```rust caller/tests/cpi_test.rs
 use litesvm::LiteSVM;
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
     signature::{Keypair, Signer},
     transaction::Transaction,
-    system_program,
 };
+use solana_system_interface::program as system_program;
 
 #[test]
 fn test_cross_program_invocation() {
@@ -25,12 +130,12 @@ fn test_cross_program_invocation() {
 
     svm.add_program(
         caller_program,
-        include_bytes!("../target/deploy/caller.so")
+        include_bytes!("../../target/deploy/caller.so")
     ).unwrap();
 
     svm.add_program(
         callee_program,
-        include_bytes!("../target/deploy/callee.so")
+        include_bytes!("../../target/deploy/callee.so")
     ).unwrap();
 
     // Setup accounts
@@ -45,7 +150,7 @@ fn test_cross_program_invocation() {
             AccountMeta::new_readonly(callee_program, false),
             AccountMeta::new_readonly(system_program::id(), false),
         ],
-        data: vec![1], // Instruction to trigger CPI
+        data: vec![], // The caller ignores instruction data
     };
 
     let tx = Transaction::new_signed_with_payer(
@@ -75,23 +180,21 @@ fn test_cross_program_invocation() {
 }
 ```
 
-## Βασικά Σημεία
+## Βασικά σημεία
 
-1. **Πολλαπλά Προγράμματα**: Αναπτύξτε όλα τα προγράμματα που εμπλέκονται στην
-   αλυσίδα Cross Program Invocation
-2. **Αναγνωριστικά Προγραμμάτων**: Περάστε το αναγνωριστικό του καλούμενου
-   προγράμματος ως λογαριασμό στην εντολή
-3. **System Program**: Συχνά απαιτείται για λειτουργίες Cross Program Invocation
-   (μεταφορές, δημιουργία λογαριασμών κ.λπ.)
-4. **Επαλήθευση Αρχείων Καταγραφής**: Ελέγξτε τα αρχεία καταγραφής για να
-   επαληθεύσετε ότι εκτελέστηκαν όλα τα προγράμματα στην αλυσίδα κλήσεων
+1. **Πολλαπλά προγράμματα**: Αναπτύξτε (deploy) όλα τα προγράμματα που συμμετέχουν στην αλυσίδα CPI
+2. **Αναγνωριστικά προγραμμάτων (Program IDs)**: Περάστε το program ID του callee ως λογαριασμό στην εντολή
+3. **System Program**: Συχνά απαιτείται για λειτουργίες CPI (μεταφορές, δημιουργία
+   λογαριασμών κ.λπ.)
+4. **Επαλήθευση καταγραφών**: Ελέγξτε τις καταγραφές (logs) για να επαληθεύσετε ότι όλα τα προγράμματα της αλυσίδας κλήσεων
+   εκτελέστηκαν
 
-Για πιο αναλυτικές πληροφορίες ανάπτυξης, διαβάστε
-[αυτή την ενότητα](/docs/tools/litesvm/testing-your-program/deploy).
+Για πιο αναλυτικές πληροφορίες σχετικά με το deployment, διαβάστε
+[αυτή την ενότητα](/developers/docs/tools/litesvm/testing-your-program/deploy).
 
-## Κατανόηση Αρχείων Καταγραφής Cross Program Invocation
+## Κατανόηση των καταγραφών CPI
 
-Όταν συμβαίνει ένα Cross Program Invocation, θα δείτε αρχεία καταγραφής όπως:
+Όταν πραγματοποιείται μια CPI, θα δείτε καταγραφές όπως:
 
 ```
 Program A invoke [1]
@@ -100,4 +203,4 @@ Program B success
 Program A success
 ```
 
-Οι αριθμοί σε αγκύλες υποδηλώνουν το βάθος κλήσης.
+Οι αριθμοί στις αγκύλες υποδεικνύουν το βάθος της κλήσης.

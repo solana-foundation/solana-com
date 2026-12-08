@@ -1,0 +1,97 @@
+---
+title: Fonları Serbest Bırak
+description:
+  Bir SMT dışlama kanıtını doğruladıktan sonra tokenları escrow'dan kullanıcının cüzdanına serbest bırakır
+---
+
+Yetkilendirilmiş (provisioned) bir operatör tarafından çağrılır ve çekim nonce'u için
+geçerli bir Sparse Merkle Tree dışlama kanıtı bulunması koşuluyla, escrow'daki tokenları
+kullanıcının Mainnet cüzdanına serbest bırakır.
+
+<Info>
+  Bu sayfa, devnet'e dağıtılan programın kaynağı olan solana-private-channels
+  deposundaki `c9e2240` commit'inde yer alan Sparse Merkle Tree tasarımını belgelemektedir (bkz.
+  [Kurulum](/developers/docs/tools/private-channels/quickstart/installation)).
+  `46a8e24` commit'inden (2026-09-09) itibaren upstream `main`, bunun yerine onchain
+  çekim bitmap'i kullanır; `main`'den üretilen istemciler SMT parametrelerini
+  veya `ResetSmtRoot`'u içermez.
+</Info>
+
+## Hesaplar
+
+| Hesap                          | Yazılabilir | İmzalayan | Açıklama                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | Ücreti ödeyen                                                          |
+| `operator`                       |          | ✓      | Operatör imzalayıcısı                                                    |
+| `instance`                       | ✓        |        | Escrow instance PDA'sı (root onchain güncellenir)                        |
+| `operator_pda`                   |          |        | İmzalayanın yetkilendirildiğini kanıtlayan operatör PDA'sı                     |
+| `mint`                           |          |        | SPL token mint'i                                                     |
+| `allowed_mint`                   |          |        | AllowedMint PDA'sı - mint'in bu instance üzerinde izinli olduğunu doğrular |
+| `user_ata`                       | ✓        |        | Alıcının associated token account hesabı (hedef)                 |
+| `instance_ata`                   | ✓        |        | Escrow'un associated token account hesabı (kaynak)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | `EmitEvent` CPI için event authority PDA'sı                            |
+| `private_channel_escrow_program` |          |        | Escrow Programı (CPI için kendine referans)                            |
+
+## Parametreler
+
+| Parametre             | Tür        | Açıklama                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | Serbest bırakılacak token miktarı                                   |
+| `user`                | `Pubkey`    | Mainnet üzerindeki alıcı cüzdanı                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | Bu çekimin nonce'u dahil edildikten sonraki güncel SMT root'u      |
+| `transaction_nonce`   | `u64`       | Bu çekim yaprağını SMT içinde tanımlayan benzersiz nonce      |
+| `sibling_proofs`      | `[u8; 512]` | SMT dışlama kanıtı için 16 kardeş hash (her biri 32 bayt) |
+
+## Dönüş Değeri
+
+İşlemi oluşturmak ve göndermek için kullanılabilecek bir `TransactionBuilder`
+döndürür.
+
+## Örnek
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## Önemli Notlar
+
+- Çağıran, yetkilendirilmiş bir operatör olmalıdır: `operator_pda` mevcut olmalıdır
+  (`AddOperator` ile oluşturulur); geçersiz PDA `InvalidOperatorPda` hatası verir
+- `sibling_proofs` tam olarak 512 bayttır (16 × 32 baytlık hash; SMT ağaç
+  yüksekliği olan 16 ile eşleşir). Üretilen istemci `siblingProofs` ve
+  `newWithdrawalRoot` değerlerini `number[]` olarak tiplendirir; bu nedenle bir `Uint8Array`'i
+  `Array.from(...)` ile dönüştürün
+- `new_withdrawal_root`, bu çekimin nonce'u dahil edildikten sonraki güncel SMT
+  root'udur. Çağırmadan önce offchain olarak hesaplayın
+- `transaction_nonce`, `Instance.current_tree_index` için geçerli olmalıdır; geçersiz
+  bir nonce `InvalidTransactionNonceForCurrentTreeIndex` hatası verir
+- Program önce `verify_smt_exclusion_proof` çalıştırarak nonce'un mevcut root'a göre
+  henüz VAR OLMADIĞINI kanıtlar, ardından ayrı bir
+  `verify_smt_inclusion_proof` çalıştırarak nonce'un çağıran tarafından sağlanan
+  `new_withdrawal_root` içinde VAR OLDUĞUNU kanıtlar. Kontrollerden herhangi biri başarısız olursa
+  `InvalidSmtProof` hatası verir
+- `Instance.withdrawal_transactions_root` yalnızca her iki kontrol de geçildikten sonra
+  atomik olarak güncellenir; nonce yeniden kullanılamaz
+- `EmitEvent` CPI aracılığıyla bir olay yayar

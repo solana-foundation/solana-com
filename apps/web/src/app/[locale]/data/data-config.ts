@@ -63,7 +63,6 @@ export const rpcRegionOptions = [
 
 export const rpcInfraOptions = [
   { label: "TSW", sourceValue: "tsw", value: "tsw" },
-  { label: "LAT", sourceValue: "latitude", value: "lat" },
   { label: "AWS", sourceValue: "aws", value: "aws" },
   { label: "GCP", sourceValue: "gcp", value: "gcp" },
 ] as const;
@@ -140,15 +139,6 @@ const rpcRegionSourceValuesByInfra: Record<
     tyo: ["tyo2"],
     sgp: ["sgp2"],
   },
-  lat: {
-    nyc: ["nyc"],
-    lax: ["lax"],
-    lon: ["lon"],
-    fra: ["fra"],
-    ams: ["ams"],
-    tyo: ["tyo"],
-    sgp: ["sgp"],
-  },
   aws: {
     iad: ["us-east-1"],
     sfo: ["us-west-1"],
@@ -180,7 +170,6 @@ function getConfiguredRpcRegions(infra: RpcLatencyInfra) {
 export const fallbackRpcRegionsByInfra: RpcLatencyFiltersResponse["regionsByInfra"] =
   {
     tsw: getConfiguredRpcRegions("tsw"),
-    lat: getConfiguredRpcRegions("lat"),
     aws: getConfiguredRpcRegions("aws"),
     gcp: getConfiguredRpcRegions("gcp"),
   };
@@ -221,7 +210,6 @@ export function getRpcRegionsByInfra(
 
   return {
     tsw: getRegions("tsw"),
-    lat: getRegions("lat"),
     aws: getRegions("aws"),
     gcp: getRegions("gcp"),
   };
@@ -247,7 +235,6 @@ function buildRpcRegionParamAliases() {
 
 const rpcRegionParamAliases = buildRpcRegionParamAliases();
 const rpcInfraParamAliases: Partial<Record<string, RpcLatencyInfra>> = {
-  latitude: "lat",
   terraswitch: "tsw",
 };
 
@@ -332,6 +319,8 @@ export type DashboardTab =
   | "overview"
   | "network"
   | "defi"
+  | "lending"
+  | "perps"
   | "rpc"
   | "senders";
 export type Aggregation = "avg" | "sum";
@@ -339,6 +328,48 @@ export type SeriesField = "provider" | "metric";
 export type TimeGranularity = "day" | "hour";
 export type ChartVisualization = "line" | "bar";
 export type ChartScale = "linear" | "log";
+export type ChartPeriodView = "daily" | "weekly" | "monthly" | "cumulative";
+
+/**
+ * How daily values combine into a weekly or monthly point:
+ * - sum: flows (fees, transactions, volume) -> period total
+ * - avg: prices, ratios, and unique counts (which can't be summed) -> daily average
+ * - last: balances and levels (supply, stake) -> value on the period's last day
+ */
+export type PeriodRollup = "sum" | "avg" | "last";
+
+export type ChartPeriodViews = {
+  rollup: PeriodRollup;
+  /**
+   * Options offered in the chart's dropdown besides Daily. `cumulative` is a
+   * running total over the selected range, so it only makes sense with `sum`.
+   */
+  views: readonly Exclude<ChartPeriodView, "daily">[];
+};
+
+// Presets for the common cases. To offer a different set of options on one
+// chart, give it its own object, e.g. { rollup: "avg", views: ["weekly"] }.
+/** Daily flows (fees, transactions, volume): period totals plus a running total. */
+export const flowPeriodViews = {
+  rollup: "sum",
+  views: ["weekly", "monthly", "cumulative"],
+} as const satisfies ChartPeriodViews;
+
+/** Balances and levels (supply, stake, deposits): value at the end of the period. */
+export const levelPeriodViews = {
+  rollup: "last",
+  views: ["weekly", "monthly"],
+} as const satisfies ChartPeriodViews;
+
+/**
+ * Prices, ratios, and unique-user counts: average of the daily values. Unique
+ * counts can't be summed (the same address shows up on several days), and true
+ * weekly or monthly uniques aren't available from the pipeline.
+ */
+export const averagePeriodViews = {
+  rollup: "avg",
+  views: ["weekly", "monthly"],
+} as const satisfies ChartPeriodViews;
 
 export type MethodologyComment = {
   provider: ProviderName;
@@ -354,8 +385,12 @@ export type ChartDefinition = {
   aggregation: Aggregation;
   seriesField: SeriesField;
   fullWidth?: boolean;
+  /** Position in the KPI counter bar (1-based). When set, this chart appears in the KPI row at that position regardless of its grid order. */
+  kpiOrder?: number;
   lowerIsBetter?: boolean;
   methodology?: readonly MethodologyComment[];
+  /** Enables the per-chart Daily/Weekly/Monthly(/Cumulative) dropdown. */
+  periodViews?: ChartPeriodViews;
   scale?: ChartScale;
   timeGranularity?: TimeGranularity;
   visualization?: ChartVisualization;
@@ -463,7 +498,10 @@ export function getRpcErrorKindOption(value: string) {
   return rpcErrorKindOptions.find((option) => option.value === value);
 }
 
+export type DefaultOffProviders = Partial<Record<DashboardTab, ProviderName[]>>;
+
 export type DataApiResponse = {
+  defaultOff?: DefaultOffProviders;
   generatedAt: string;
   rangeDays: number;
   truncated: boolean;
@@ -479,13 +517,14 @@ export const providerColors: Record<string, string> = {
   BlockRazor: "#FACC15",
   Blockworks: "#E32EE9",
   bloXroute: "#86EFAC",
+  Carbium: "#ffbd00",
   Chainstack: "#7B61FF",
   DeFiLlama: "#3B8CFF",
   Dune: "#F75F47",
-  FluxRPC: "#F2C14E",
+  FluxRPC: "#ff3ed2ff",
   Helius: "#E84125",
   Jito: "#A78BFA",
-  QuickNode: "#6CFF75",
+  Quicknode: "#6CFF75",
   RWA: "#A1B9E3",
   Stakewiz: "#f6b486",
   Stellium: "#FB7185",
@@ -503,14 +542,16 @@ const providerAliases: Record<string, ProviderName> = {
   astralane: "Astralane",
   blockrazor: "BlockRazor",
   bloxroute: "bloXroute",
+  carbium: "Carbium",
   chainstack: "Chainstack",
   DefiLama: "DeFiLlama",
   DefiLlama: "DeFiLlama",
   fluxrpc: "FluxRPC",
   helius: "Helius",
   jito: "Jito",
-  Quicknode: "QuickNode",
-  quicknode: "QuickNode",
+  Quicknode: "Quicknode",
+  QuickNode: "Quicknode",
+  quicknode: "Quicknode",
   stellium: "Stellium",
   temporal: "Temporal",
   triton: "Triton",
@@ -539,6 +580,7 @@ export const chartDefinitions = [
     metrics: ["Total Supply"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: levelPeriodViews,
     methodology: [
       {
         provider: "Allium",
@@ -573,6 +615,7 @@ export const chartDefinitions = [
     metrics: ["Circulating Supply"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: levelPeriodViews,
     methodology: [
       {
         provider: "Allium",
@@ -612,6 +655,7 @@ export const chartDefinitions = [
     metrics: ["Transfer Count"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: flowPeriodViews,
   },
   {
     id: "stablecoin-active-addresses",
@@ -621,6 +665,7 @@ export const chartDefinitions = [
     metrics: ["Active Addresses"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: averagePeriodViews,
     methodology: [
       {
         provider: "Allium",
@@ -647,6 +692,7 @@ export const chartDefinitions = [
     metrics: ["Transfer Volume"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: flowPeriodViews,
     methodology: [
       {
         provider: "Allium",
@@ -676,74 +722,54 @@ export const chartDefinitions = [
   {
     id: "transaction-count",
     tab: "overview",
+    kpiOrder: 1,
     title: "Transaction Count (Total)",
     valueLabel: "Count",
     metrics: ["Transaction Count (Total)"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: flowPeriodViews,
   },
   {
-    id: "sol-price",
+    id: "average-tps",
     tab: "overview",
-    title: "SOL Price",
-    valueLabel: "USD",
-    metrics: ["SOL Price"],
+    kpiOrder: 4,
+    title: "Average TPS",
+    valueLabel: "TPS",
+    metrics: ["Average TPS"],
     aggregation: "avg",
     seriesField: "provider",
-  },
-  {
-    id: "avg-cost-units",
-    tab: "overview",
-    title: "Compute Units",
-    valueLabel: "Compute Units",
-    metrics: ["Compute Units"],
-    aggregation: "avg",
-    seriesField: "provider",
+    periodViews: averagePeriodViews,
   },
   {
     id: "daily-fees",
     tab: "overview",
+    kpiOrder: 3,
     title: "Fees",
     valueLabel: "SOL",
     metrics: ["Fees"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: flowPeriodViews,
   },
   {
-    id: "successful-transactions",
+    id: "median-transaction-fee",
     tab: "overview",
-    title: "Non Vote Transaction Count (Success)",
-    valueLabel: "Count",
-    metrics: ["Non Vote Transaction Count (Success)"],
+    title: "Median Transaction Fee",
+    valueLabel: "USD",
+    metrics: ["Median Transaction Fee"],
     aggregation: "avg",
     seriesField: "provider",
-  },
-  {
-    id: "failed-transactions",
-    tab: "overview",
-    title: "Non Vote Transaction Count (Failed)",
-    valueLabel: "Count",
-    metrics: ["Non Vote Transaction Count (Failed)"],
-    aggregation: "avg",
-    seriesField: "provider",
-  },
-  {
-    id: "vote-transactions",
-    tab: "overview",
-    title: "Transaction Count (Vote)",
-    valueLabel: "Count",
-    metrics: ["Transaction Count (Vote)"],
-    aggregation: "avg",
-    seriesField: "provider",
-  },
-  {
-    id: "slots",
-    tab: "overview",
-    title: "Slots",
-    valueLabel: "Count",
-    metrics: ["Slots"],
-    aggregation: "avg",
-    seriesField: "provider",
+    lowerIsBetter: true,
+    // Weekly and monthly views average the daily medians.
+    periodViews: averagePeriodViews,
+    methodology: [
+      {
+        provider: "Token Terminal",
+        description:
+          "Successful non-vote transactions only. Other providers include failed transactions.",
+      },
+    ],
   },
   {
     id: "fee-payers",
@@ -753,6 +779,7 @@ export const chartDefinitions = [
     metrics: ["Fee Payers"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: averagePeriodViews,
     methodology: [
       {
         provider: "Artemis",
@@ -762,6 +789,16 @@ export const chartDefinitions = [
     ],
   },
   {
+    id: "sol-price",
+    tab: "overview",
+    kpiOrder: 2,
+    title: "SOL Price",
+    valueLabel: "USD",
+    metrics: ["SOL Price"],
+    aggregation: "avg",
+    seriesField: "provider",
+  },
+  {
     id: "application-revenue",
     tab: "overview",
     title: "Application Revenue",
@@ -769,6 +806,7 @@ export const chartDefinitions = [
     metrics: ["Application Revenue"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: flowPeriodViews,
     methodology: [
       {
         provider: "Blockworks",
@@ -783,6 +821,55 @@ export const chartDefinitions = [
     ],
   },
   {
+    id: "avg-cost-units",
+    tab: "overview",
+    title: "Compute Units",
+    valueLabel: "Compute Units",
+    metrics: ["Compute Units"],
+    aggregation: "avg",
+    seriesField: "provider",
+  },
+  {
+    id: "successful-transactions",
+    tab: "overview",
+    title: "Non Vote Transaction Count (Success)",
+    valueLabel: "Count",
+    metrics: ["Non Vote Transaction Count (Success)"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
+    id: "failed-transactions",
+    tab: "overview",
+    title: "Non Vote Transaction Count (Failed)",
+    valueLabel: "Count",
+    metrics: ["Non Vote Transaction Count (Failed)"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
+    id: "slots",
+    tab: "overview",
+    title: "Slots",
+    valueLabel: "Count",
+    metrics: ["Slots"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
+    id: "vote-transactions",
+    tab: "overview",
+    title: "Transaction Count (Vote)",
+    valueLabel: "Count",
+    metrics: ["Transaction Count (Vote)"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
     id: "total-stake",
     tab: "network",
     title: "Total Stake",
@@ -790,6 +877,7 @@ export const chartDefinitions = [
     metrics: ["Total Stake"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: levelPeriodViews,
   },
   {
     id: "validator-count",
@@ -799,6 +887,7 @@ export const chartDefinitions = [
     metrics: ["Validator Count"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: levelPeriodViews,
   },
   {
     id: "top-asn-share",
@@ -826,6 +915,7 @@ export const chartDefinitions = [
     metrics: ["DEX Volume"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: flowPeriodViews,
     methodology: [
       {
         provider: "Allium",
@@ -851,6 +941,7 @@ export const chartDefinitions = [
     metrics: ["DEX Transactions"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: flowPeriodViews,
     methodology: [
       {
         provider: "Allium",
@@ -892,6 +983,7 @@ export const chartDefinitions = [
     metrics: ["DEX Traders"],
     aggregation: "avg",
     seriesField: "provider",
+    periodViews: averagePeriodViews,
     methodology: [
       {
         provider: "Allium",
@@ -899,6 +991,103 @@ export const chartDefinitions = [
           "Unique Solana DEX swap initiators; no bot filter applied.",
       },
     ],
+  },
+  {
+    id: "lending-total-deposits",
+    tab: "lending",
+    title: "Total Deposits",
+    valueLabel: "USD",
+    metrics: ["Total Deposits"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: levelPeriodViews,
+  },
+  {
+    id: "lending-total-borrowed",
+    tab: "lending",
+    title: "Total Borrowed",
+    valueLabel: "USD",
+    metrics: ["Total Borrowed"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: levelPeriodViews,
+  },
+  {
+    id: "lending-utilization-rate",
+    tab: "lending",
+    title: "Utilization Rate",
+    valueLabel: "Percent",
+    metrics: ["Utilization Rate"],
+    aggregation: "avg",
+    seriesField: "provider",
+  },
+  {
+    id: "lending-protocol-count",
+    tab: "lending",
+    title: "Protocol Count",
+    valueLabel: "Count",
+    metrics: ["Protocol Count"],
+    aggregation: "avg",
+    seriesField: "provider",
+  },
+  {
+    id: "perps-trading-volume",
+    tab: "perps",
+    title: "Trading Volume",
+    valueLabel: "USD",
+    metrics: ["Trading Volume"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
+    id: "perps-transactions",
+    tab: "perps",
+    title: "Transactions",
+    valueLabel: "Count",
+    metrics: ["Transactions"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+  },
+  {
+    id: "perps-open-interest-double-sided",
+    tab: "perps",
+    title: "Total OI (Double-Sided)",
+    valueLabel: "USD",
+    metrics: ["Total OI (Double-Sided)"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: levelPeriodViews,
+  },
+  {
+    id: "perps-open-interest-single-sided",
+    tab: "perps",
+    title: "Total OI (Single-Sided)",
+    valueLabel: "USD",
+    metrics: ["Total OI (Single-Sided)"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: levelPeriodViews,
+  },
+  {
+    id: "perps-traders",
+    tab: "perps",
+    title: "Traders",
+    valueLabel: "Count",
+    metrics: ["Traders"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: averagePeriodViews,
+  },
+  {
+    id: "perps-venue-count",
+    tab: "perps",
+    title: "Venue Count",
+    valueLabel: "Count",
+    metrics: ["Venue Count"],
+    aggregation: "avg",
+    seriesField: "provider",
   },
   {
     id: "rpc-error-rate",
@@ -917,12 +1106,17 @@ export const chartDefinitions = [
           "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
+      },
+      {
         provider: "Helius",
         description:
           "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
       },
       {
-        provider: "QuickNode",
+        provider: "Quicknode",
         description:
           "Errored rpc_requests_total divided by successful and errored requests for the selected filters. Skipped outcomes are neutral. Hover the chart for error types.",
       },
@@ -951,12 +1145,17 @@ export const chartDefinitions = [
           "Prometheus rate over 5 minutes for the selected RPC method, region, and infrastructure filter.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Prometheus rate over 5 minutes for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
         provider: "Helius",
         description:
           "Prometheus rate over 5 minutes for the selected RPC method, region, and infrastructure filter.",
       },
       {
-        provider: "QuickNode",
+        provider: "Quicknode",
         description:
           "Prometheus rate over 5 minutes for the selected RPC method, region, and infrastructure filter.",
       },
@@ -984,12 +1183,17 @@ export const chartDefinitions = [
           "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
         provider: "Helius",
         description:
           "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
-        provider: "QuickNode",
+        provider: "Quicknode",
         description:
           "Prometheus histogram p50 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
@@ -1017,12 +1221,17 @@ export const chartDefinitions = [
           "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
         provider: "Helius",
         description:
           "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
-        provider: "QuickNode",
+        provider: "Quicknode",
         description:
           "Prometheus histogram p95 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
@@ -1050,12 +1259,17 @@ export const chartDefinitions = [
           "Prometheus histogram p99 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
+        provider: "Carbium",
+        description:
+          "Prometheus histogram p99 over 1 hour for the selected RPC method, region, and infrastructure filter.",
+      },
+      {
         provider: "Helius",
         description:
           "Prometheus histogram p99 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },
       {
-        provider: "QuickNode",
+        provider: "Quicknode",
         description:
           "Prometheus histogram p99 over 1 hour for the selected RPC method, region, and infrastructure filter.",
       },

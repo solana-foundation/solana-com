@@ -1,18 +1,23 @@
 ---
-title: 概述
-description: Solana 订阅程序概述。
+title: 概览
+description: Solana 订阅程序概览。
+anchorAliases:
+  on-chain-events: onchain-events
 ---
 
-订阅委托程序使开发者能够让用户授权未来从其钱包进行的代币转账，并设定明确的限制。它专为定期付款、订阅服务、商家账单以及其他用户无需手动签署每笔转账的流程而设计。
+订阅委托程序（Subscriptions Delegation Program）让开发者可以让用户在明确的限额内，授权未来从其钱包发起的代币转账。它专为定期付款、订阅、商户计费以及其他无需用户手动签署每笔转账的场景而设计。
 
-## 目的
+## 用途
 
-Solana 代币账户可以授权另一个权限方转移代币，但每个代币账户一次只能拥有一个已批准的权限方。这使得一个钱包难以安全地支持同一代币的多个支出安排，例如月度订阅、固定支出额度和商家账单协议。
+Solana 的 token account 可以授权另一个权限方转移代币，但每个 token account 同一时间只能有一个已授权的权限方。这使得一个钱包很难为同一种代币安全地支持多种支出安排，例如月度订阅、固定支出额度和商户计费协议。
 
-该程序通过为每个 `(user, token mint)`
-配对提供一个由程序控制的**订阅权限**来解决这个问题。用户的代币账户只需授权该权限一次。然后，程序会根据单独的记录检查每个请求的转账，该记录定义了谁可以提取资金、可以提取多少资金，以及授权何时过期或重置。
+本程序通过为每个 `(user, token mint)` 组合提供一个由程序控制的**订阅授权方（Subscription Authority）** 来解决这个问题。用户的 token account 只需向该授权方授权一次。之后，程序会将每一笔转账请求与一条单独的记录进行比对，这条记录定义了谁可以划转资金、可以划转多少，以及授权何时到期或重置。
 
-订阅权限本身无法转移资金。只有当转账与用户的某个活跃授权匹配时，转账才会成功。
+订阅授权方本身无法转移资金。只有当转账与用户的某项有效授权相匹配时，转账才会成功。
+
+<Info>
+  如需通过命令行网关将 HTTP API 置于订阅方案之后，请参阅 [Pay.sh 指南](/developers/docs/payments/pay-sh)。
+</Info>
 
 ## 程序 ID
 
@@ -20,63 +25,145 @@ Solana 代币账户可以授权另一个权限方转移代币，但每个代币�
 De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44
 ```
 
-程序 ID 在 `program/src/lib.rs`
-中声明。本地 Surfpool 工作流会将程序安装在此规范地址。
+程序 ID 在 `program/src/lib.rs` 中声明。本地 Surfpool 工作流会将程序安装到这个规范地址。
+
+## 搭建本地环境
+
+本节中的指南基于几个共用的对象：付款的用户、收款的受委托方或商户、一个代币 mint，以及已充值的 token account。此设置会在本地网络上创建这些对象，因此你无需使用真实资金即可运行每一段代码。
+
+创建一个项目，并安装 TypeScript SDK 及其支持的 `@solana/kit` 版本。`"type": "module"` 让脚本可以使用顶层 `await`：
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
+npm install --save-dev tsx
+```
+
+安装 [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)，并启动一个 fork 主网的本地网络，这样 Subscriptions 程序和 USDC mint 会在首次使用时从主网加载。请让它在单独的终端中保持运行：
+
+```bash
+surfpool start --network mainnet
+```
+
+然后创建签名者并为其充值。Surfpool 的 `surfnet_setTokenAccount` RPC 方法可以写入任意余额的 token account，因此你不需要水龙头或 mint 权限。将其保存为 `setup.ts`：
+
+```ts setup.ts
+import { address, generateKeyPairSigner } from '@solana/kit';
+import { findAssociatedTokenPda, TOKEN_PROGRAM_ADDRESS } from '@solana-program/token';
+
+const RPC_URL = 'http://127.0.0.1:8899';
+
+// Mainnet USDC, which Surfpool clones on first use
+const usdcMint = address('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+export const userSigner = await generateKeyPairSigner(); // grants delegations and pays
+export const subscriberSigner = userSigner; // the same user, in the subscription plan guide
+export const delegateeSigner = await generateKeyPairSigner(); // pulls from fixed and recurring delegations
+export const merchantSigner = await generateKeyPairSigner(); // publishes plans and receives payments
+
+async function surfnet(method: string, params: unknown[]) {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const { error } = await response.json();
+  if (error) throw new Error(`${method}: ${error.message}`);
+}
+
+// 1 SOL each for transaction fees and rent
+for (const wallet of [userSigner, delegateeSigner, merchantSigner]) {
+  await surfnet('requestAirdrop', [wallet.address, 1_000_000_000]);
+}
+
+// 100 USDC for the user, and an empty USDC account for the merchant
+await surfnet('surfnet_setTokenAccount', [
+  userSigner.address,
+  usdcMint,
+  { amount: 100_000_000, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+await surfnet('surfnet_setTokenAccount', [
+  merchantSigner.address,
+  usdcMint,
+  { amount: 0, state: 'initialized' },
+  TOKEN_PROGRAM_ADDRESS,
+]);
+
+// The merchant's USDC account, which receives payments
+export const [merchantTokenAccount] = await findAssociatedTokenPda({
+  mint: usdcMint,
+  owner: merchantSigner.address,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+```
+
+将每个指南放在 `setup.ts` 旁边的单独文件中运行，例如 `fixed.ts`。文件开头先加入下面的导入语句。它会先运行 `setup.ts`，因此每次运行都会使用新的已充值钱包：
+
+```ts
+import {
+  delegateeSigner,
+  merchantSigner,
+  merchantTokenAccount,
+  subscriberSigner,
+  userSigner,
+} from './setup';
+```
+
+按顺序将指南中的 TypeScript 代码片段粘贴到其下方。把它们的导入语句移到文件顶部，并且每个名称只导入一次。然后填写占位符：
+
+| 指南中的内容                                                                                                                     | 替换为                                                   |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `TOKEN_MINT_ADDRESS_HERE`                                                                                                        | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`（USDC） |
+| `address('DELEGATEE_WALLET_ADDRESS_HERE')`, `address('PULLER_WALLET_ADDRESS_HERE')`, `address('NEW_PULLER_WALLET_ADDRESS_HERE')` | `delegateeSigner.address`                             |
+| `address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE')`, `address('MERCHANT_TOKEN_ACCOUNT_ADDRESS_HERE')`                               | `merchantTokenAccount`                                |
+| `merchantOrPullerSigner`                                                                                                         | `merchantSigner`                                      |
+
+使用 `npx tsx fixed.ts` 运行该文件。请从[创建订阅授权方](/developers/docs/payments/subscriptions/create-subscription-authority)开始。[关闭订阅授权方](/developers/docs/payments/subscriptions/close-subscription-authority)用于关闭由其他指南创建的授权方。请将其代码片段添加到该指南文件的末尾，删除其中的 `client`、`tokenMint` 和 `subscriptionAuthorityPda` 声明（文件中已有这些声明），并省略 `receiver`，因为没有赞助方为该授权方充值。
 
 ## 委托模型
 
-该程序支持三种授权模型:
+该程序支持三种授权模型：
 
 | 模型                | 用途                                                                                                                               |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| 固定委托     | 允许另一个钱包或服务支出最多固定总金额，可选择设置过期时间。                                      |
-| 定期委托 | 允许另一个钱包或服务支出最多一个限额，该限额每个周期（如每日、每周或每月）重置。                        |
-| 订阅计划    | 允许商家发布用户可接受的账单条款，然后允许已批准的收款方在每个账单周期向订阅者收费。 |
+| 固定委托     | 允许另一个钱包或服务在固定总额内支出，并可选择设置到期时间。                                      |
+| 定期委托 | 允许另一个钱包或服务在每个周期（如每日、每周或每月）重置的限额内支出。                        |
+| 订阅方案    | 允许商户发布计费条款供用户接受，然后允许获批的收款方在每个计费周期向订阅者收费。 |
 
 ## 支持的代币
 
-支持来自 SPL Token 和 Token-2022 的所有铸币。
+支持 SPL Token 和 Token-2022 的所有 mint。
 
-对于配置了 `TransferHook`
-的 Token-2022 铸币，程序会在每次委托转账时将铸币的钩子账户（钩子程序、`ExtraAccountMetaList`
-PDA、附加账户）转发至 `TransferChecked`
-CPI，从而强制执行钩子策略。SDK 会自动为您解析这些账户：
+对于配置了 `TransferHook` 的 Token-2022 mint，程序会在每次委托转账时，将该 mint 的 hook 账户（hook 程序、`ExtraAccountMetaList` PDA 及额外账户）转发到 `TransferChecked` CPI 中，从而确保 hook 策略得到执行。SDK 会为你自动解析这些账户：
 
 - 插件客户端（`transferFixed`、`transferRecurring`、`transferSubscription`）——自动附加。
-- 手动构建——调用 `resolveTransferHookAccounts`，传入 `transferHookAccounts`。
+- 手动构建——调用 `resolveTransferHookAccounts`，并传入 `transferHookAccounts`。
 
 ## 链上事件
 
-程序通过自 CPI 方式发出链上事件，供索引器和应用程序追踪活动。所有事件均已注册在已发布的 IDL 中，因此生成的客户端可以对其进行解码。发出的事件包括：
+程序通过自 CPI（self-CPI）发出链上事件，以便索引器和应用跟踪活动。所有事件都已在发布的 IDL 中注册，因此生成的客户端可以对其进行解码。发出的事件包括：
 
-- `FixedTransferEvent`、`RecurringTransferEvent` 和
-  `SubscriptionTransferEvent`——每次委托转账各触发一次。每个事件携带已记入的
-  `receiverTokenAccount`；`SubscriptionTransferEvent` 还携带 `puller`。
-- `SubscriptionCreatedEvent`、`SubscriptionCancelledEvent` 和
-  `SubscriptionResumedEvent` — 订阅生命周期事件。
-  `SubscriptionCreatedEvent` 携带 `payer` 字段。双方签署的立即取消操作也会触发 `SubscriptionCancelledEvent`，其中 `expiresAtTs` 将设置为取消时间，而非账单周期的结束时间。
-- `PlanUpdatedEvent`——在计划更新时触发。
+- `FixedTransferEvent`、`RecurringTransferEvent` 和 `SubscriptionTransferEvent`——每笔委托转账对应一个。每个事件都包含入账的 `receiverTokenAccount`；`SubscriptionTransferEvent` 还包含 `puller`。
+- `SubscriptionCreatedEvent`、`SubscriptionCancelledEvent` 和 `SubscriptionResumedEvent`——订阅生命周期事件。`SubscriptionCreatedEvent` 包含 `payer`。双方签名的即时取消也会发出 `SubscriptionCancelledEvent`，其 `expiresAtTs` 设置为取消时间，而不是计费周期的结束时间。
+- `PlanUpdatedEvent`——在方案更新时发出。
 
-## 版本管理
+## 版本控制
 
-程序拥有的记录包含一个版本字段。这为程序提供了一条随时间升级账户数据的路径，同时不影响现有用户。迁移策略支持：
+程序拥有的记录包含版本字段。这为程序提供了随时间推移升级账户数据的途径，同时不会影响现有用户。迁移策略支持：
 
-- 懒惰原地更新
+- 惰性原地更新
 - 显式迁移指令
-- 撤销并重建回退
+- 撤销并重新创建的备用方案
 
 ## 贡献者
 
-本项目由
-[`solana-program/subscriptions` 仓库](https://github.com/solana-program/subscriptions)
-的贡献者共同维护。
+该项目由 [`solana-program/subscriptions` 代码仓库](https://github.com/solana-program/subscriptions)的贡献者共同维护。
 
 ## 审计状态
 
-本程序已通过 Cantina 的审计。审计状态、基准提交、修复验证提交以及当前未审计的变更增量均在仓库的
-[`audits/` 目录](https://github.com/solana-program/subscriptions/tree/main/audits)
-中进行追踪。
+该程序已由 Cantina 审计。审计状态、基线提交、修复验证提交以及当前未经审计的差异均记录在代码仓库的 [`audits/` 目录](https://github.com/solana-program/subscriptions/tree/main/audits)中。
 
 ## 演示应用
 
-如果您希望亲自体验该程序，可以查看[此示例应用](https://solana-subscriptions-program.vercel.app/)，了解本节所涵盖概念的端到端实现。
+如果你想亲自体验该程序，可以查看[此处的示例应用](https://solana-subscriptions-program.vercel.app/)，了解本节所涵盖概念的端到端实现。

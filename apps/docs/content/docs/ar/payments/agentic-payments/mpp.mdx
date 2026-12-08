@@ -1,0 +1,184 @@
+---
+title: بروتوكول مدفوعات الآلات (Machine Payments Protocol) على سولانا
+description:
+  استخدم تحديات بروتوكول مدفوعات الآلات وبيانات الاعتماد والإيصالات للرسوم لمرة واحدة أو لجلسات الدفع المقاسة على سولانا.
+"og:title": MPP Agentic Payments on Solana
+"twitter:title": MPP Agentic Payments on Solana
+---
+
+يطبّق [بروتوكول مدفوعات الآلات (MPP)](https://mpp.dev/) دلالات مصادقة HTTP على المدفوعات. يرسل الخادم تحديًا للطلب غير المدفوع، ويعيد العميل بيانات اعتماد الدفع، ثم يعيد الخادم إيصالًا بعد قبول الدفعة.
+
+يفصل MPP بين ثلاثة اهتمامات:
+
+- يصف **الغرض (intent)** التفاعل التجاري، مثل `charge` لمرة واحدة أو `session` مقاسة.
+- تصف **طريقة الدفع** كيفية انتقال القيمة. تدعم طريقة سولانا عملة SOL الأصلية ورموز SPL للرسوم.
+- ينقل **نقل** HTTP التحديات وبيانات الاعتماد والإيصالات والأخطاء.
+
+يُنشر MPP كمجموعة من مسودات الإنترنت (Internet-Drafts). اعتبر [المواصفات الحالية](https://paymentauth.org/) المصدر المرجعي، وتوقّع تطور التفاصيل ما دامت المسودات قيد العمل.
+
+## تبادل HTTP
+
+يستخدم MPP حقول مصادقة HTTP القياسية بدلًا من ترويسات دفع خاصة بالبروتوكول:
+
+| الرسالة                 | تمثيل HTTP                                         |
+| ----------------------- | ----------------------------------------------------------- |
+| تحدي الدفع       | `402 Payment Required` مع `WWW-Authenticate: Payment ...` |
+| بيانات اعتماد الدفع      | طلب أُعيدت محاولته مع `Authorization: Payment ...`           |
+| إيصال ناجح      | استجابة المورد مع `Payment-Receipt: ...`               |
+| تفاصيل دفع غير صالحة | نص Problem Details باستخدام `application/problem+json`       |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: GET /report
+    Server-->>Client: 402 with WWW-Authenticate: Payment
+    Note over Client: Validate terms and authorize payment
+    Client->>Server: GET /report with Authorization: Payment
+    Server->>Server: Verify challenge binding and transaction
+    Server->>Solana: Broadcast signed transfer
+    Solana-->>Server: Confirmed transaction
+    Server-->>Client: 200 with the report and Payment-Receipt
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="e6a69dfe09ef">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef.svg" alt="MPP Charge Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm.svg" alt="MPP Charge Flow" />
+</div>
+
+<p className="sol-caption">تدفق رسوم MPP</p>
+
+يتضمن التحدي معرّفًا يولّده الخادم، والنطاق (realm)، والطريقة، والغرض، وطلب الدفع المشفّر، وتاريخ الانتهاء. تعيد بيانات الاعتماد صدى التحدي وتضيف إثبات الدفع الخاص بالطريقة. يجب على الخادم التحقق من الجزأين؛ فالتحويل الصالح الذي ينتمي إلى تحدٍّ مختلف يجب ألا يفتح المورد.
+
+## رسوم سولانا لمرة واحدة
+
+يدعم غرض `charge` في سولانا نوعين من بيانات الاعتماد:
+
+- **وضع السحب (Pull)** يستخدم معاملة موقّعة. يوقّع العميل التحويل ويرسل المعاملة إلى الخادم. يتحقق الخادم منها، ويضيف اختياريًا توقيع دافع الرسوم، ثم يبثها ويؤكدها ويعيد توقيع المعاملة في إيصاله.
+- **وضع الدفع (Push)** يستخدم توقيع معاملة. يبث العميل المعاملة أولًا، ثم يرسل التوقيع المؤكَّد إلى الخادم. يجلب الخادم المعاملة ويتحقق منها قبل إعادة المورد.
+
+يتيح وضع السحب رعاية الخادم لرسوم المعاملات ومنطق إعادة المحاولة من جانب الخادم. يفيد وضع الدفع عندما تتطلب المحفظة أن يرسل العميل معاملته بنفسه، لكنه لا يمكنه استخدام رعاية الرسوم من الخادم.
+
+للاطلاع على الحقول المعيارية وقواعد التحقق، راجع [مواصفات رسوم سولانا](https://paymentauth.org/draft-solana-charge-00.html).
+
+## إضافة رسوم MPP إلى واجهة Express API
+
+توفر Solana Pay Kit تكاملًا حديثًا بلغة TypeScript مع MPP وx402. أنشئ مشروعًا وثبّتها مع Express. يتيح `"type": "module"` للخادم استخدام `await` على المستوى الأعلى:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/pay-kit @solana/kit@^6.9.0 express
+npm install --save-dev @types/express tsx
+```
+
+يستخدم هذا المثال الأبسط بيئة Surfpool التجريبية المستضافة والمستلم التجريبي العام للحزمة. وهو مخصص للتطوير المحلي فقط:
+
+```ts server.ts
+import express from "express";
+import { createPayKit, usd } from "@solana/pay-kit";
+
+const pay = await createPayKit({
+  accept: ["mpp"],
+  rpcUrl: "https://402.surfnet.dev:8899"
+});
+
+const app = express();
+
+app.get("/report", pay.express(usd("0.01")), (_req, res) => {
+  res.json({ report: "Paid report" });
+});
+
+app.listen(4567, () => {
+  console.log("Paid API listening on http://127.0.0.1:4567");
+});
+```
+
+يستخدم الطلب المدرك للدفع أدناه عميل سطر الأوامر `pay`. ثبّته باستخدام `brew install pay` على macOS، أو نزّل الملف التنفيذي من [أحدث إصدار من `pay`](https://github.com/solana-foundation/pay/releases/latest) على Linux وWindows. لتخطي التثبيت، استبدل `pay` بـ `npx @solana/pay`. تغطي [Pay.sh](/developers/docs/payments/pay-sh) خيارات التثبيت.
+
+شغّل الخادم وقارن بين طلب غير مدفوع وطلب مدرك للدفع:
+
+```bash
+npx tsx server.ts
+curl -i http://127.0.0.1:4567/report
+pay --sandbox curl http://127.0.0.1:4567/report
+```
+
+لا يعمل معالج المسار إلا بعد أن تقبل الوسيطة (middleware) الدفعة.
+
+<Warning>
+  **مشكلة معروفة: فشل الدفع في البيئة التجريبية**
+
+  اعتبارًا من نوفمبر 2026، يعيد الطلب غير المدفوع تحدي `402` كما هو متوقع، لكن الطلب المدفوع ينتهي بالخطأ `Server returned 402 again after
+  payment`. يعرض سجل الخادم `Transaction simulation failed: Blockhash not
+  found` عندما تسوّي `@solana/pay-kit` الدفعة على البيئة التجريبية المستضافة. ليس السبب في شيفرة هذه الصفحة. تابع [Solana Pay Kit](https://github.com/solana-foundation/pay-kit/issues) لمعرفة الإصلاح. ولإتمام دفعة MPP محليًا في الوقت الحالي، شغّل [بوابة Pay.sh](/developers/docs/payments/pay-sh#gate-an-api) التي تصدر تحديات MPP.
+</Warning>
+
+<Warning>
+  **استبدل كل الإعدادات الافتراضية للبيئة التجريبية في الإنتاج**
+
+  اضبط شبكة صريحة، ومستلم التاجر، وRPC مخصصًا، وسرًّا ثابتًا لربط التحدي، وموقّعًا للإنتاج، ومخزنًا دائمًا لمنع إعادة التشغيل (replay). لا توجّه مدفوعات حقيقية أبدًا إلى موقّع تجريبي تابع للحزمة.
+</Warning>
+
+## الجلسات المقاسة
+
+استخدم `session` في MPP على سولانا عندما يجري العميل مدفوعات صغيرة ومترابطة كثيرة. تفتح الجلسة قناة دفع على السلسلة بحد أقصى للإيداع، ثم تستخدم قسائم موقّعة تراكمية مع نمو الاستخدام. يمكن للخادم التحقق من القسائم خارج السلسلة وتسوية أعلى مبلغ مقبول لاحقًا.
+
+يفيد هذا في الاستدلال المقاس بالرموز، والتنزيلات المقاسة بالبايت، والبيانات الحية، واستدعاءات الأدوات المتكررة. وهو لا يعادل إرسال دفعة منفصلة على السلسلة لكل حدث.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: Request with session support
+    Server-->>Client: 402 with a capped session challenge
+    Client->>Solana: Open channel and deposit maximum
+    Solana-->>Server: Channel confirmed
+    loop Metered usage
+        Client->>Server: Request with a larger signed voucher
+        Server-->>Client: Resource and receipt
+    end
+    Server->>Solana: Settle highest accepted voucher
+    Solana-->>Client: Return unused deposit when closed
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d3a3a38bc38c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c.svg" alt="MPP Session Lifecycle" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm.svg" alt="MPP Session Lifecycle" />
+</div>
+
+<p className="sol-caption">دورة حياة جلسة MPP</p>
+
+سمِّ الجلسة **دفعة جلسة** أو **قناة دفع** أو **تفويضًا متكررًا محدود السقف**. لا تسمِّها دفعًا متدفقًا إلا إذا كانت الخدمة وعقد الدفع يقيسان فعليًا تدفقًا من الاستخدام.
+
+## التحقق في الإنتاج
+
+في كل رسوم على سولانا، يجب على الخادم التحقق على الأقل مما يلي:
+
+- أن التحدي أصيل وغير منتهي الصلاحية ومرتبط بهذا الطلب ومخصص لهذا النطاق (realm).
+- أن المعاملة تستخدم الشبكة والأصل أو عملة mint والمستلم والمبلغ وبرنامج الرموز (token program) المتوقعة.
+- أن أي تعليمات لدافع الرسوم أو لحساب الرمز المرتبط (associated token account) مسموح بها صراحةً ولا يمكنها استنزاف موقّع الخادم.
+- أن المعاملة نجحت عند مستوى الالتزام (commitment level) المطلوب.
+- أن توقيع المعاملة لم يُستهلك من قبل.
+- أن فحص إعادة التشغيل وعملية الاستهلاك ذريّان عبر جميع نسخ الخادم.
+
+بالنسبة إلى الجلسات، احفظ أيضًا حالة القناة والمبلغ التراكمي المقبول وعلامة التسوية (settlement watermark) في مخزن مشترك. وثّق كيف يستعيد العملاء الأموال غير المستخدمة إذا أصبح الخادم غير متاح.
+
+## موارد ذات صلة
+
+- [مواصفات MPP](https://paymentauth.org/)
+- [وثائق بروتوكول MPP](https://mpp.dev/protocol)
+- [Solana Pay Kit](https://github.com/solana-foundation/pay-kit)
+- [نظرة عامة على المدفوعات الوكيلة](/developers/docs/payments/agentic-payments)
+- [الجاهزية للإنتاج](/developers/docs/tools/security#verify-addresses)

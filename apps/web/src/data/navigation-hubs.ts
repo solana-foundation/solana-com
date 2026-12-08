@@ -163,7 +163,7 @@ const navigationHubStaticConfigs = {
             href: "/solutions/stablecoins",
           },
           {
-            href: "/docs/payments",
+            href: "/developers/docs/payments",
           },
         ],
       },
@@ -204,6 +204,9 @@ const navigationHubStaticConfigs = {
         links: [
           {
             href: "/solutions/enterprise",
+          },
+          {
+            href: "/solutions/enterprise/faq",
           },
           {
             href: "/solutions/institutional-payments",
@@ -288,7 +291,7 @@ const navigationHubStaticConfigs = {
             href: "/solutions/sdp",
           },
           {
-            href: "/docs/payments",
+            href: "/developers/docs/payments",
           },
           {
             href: "/rpc",
@@ -310,16 +313,13 @@ const navigationHubStaticConfigs = {
         ],
       },
       {
-        href: "/solutions/actions",
+        href: "/developers/docs/tools/solana-pay",
         links: [
           {
-            href: "/solutions/actions",
+            href: "/developers/docs/tools/solana-pay",
           },
           {
-            href: "/docs/tools/solana-pay",
-          },
-          {
-            href: "/docs/tools/kora",
+            href: "/developers/docs/tools/kora",
           },
         ],
       },
@@ -359,9 +359,6 @@ const navigationHubStaticConfigs = {
             href: "/skills",
           },
           {
-            href: "/solutions/actions",
-          },
-          {
             href: "/solutions/ai",
           },
         ],
@@ -369,13 +366,10 @@ const navigationHubStaticConfigs = {
       {
         links: [
           {
-            href: "/docs/tools/commerce-kit",
+            href: "/developers/docs/tools/kora",
           },
           {
-            href: "/docs/tools/kora",
-          },
-          {
-            href: "/docs/tools/solana-pay",
+            href: "/developers/docs/tools/solana-pay",
           },
           {
             href: "/rpc",
@@ -394,19 +388,19 @@ const navigationHubStaticConfigs = {
       {
         links: [
           {
-            href: "/docs",
+            href: "/developers/docs",
           },
           {
-            href: "/docs/payments",
+            href: "/developers/docs/payments",
           },
           {
-            href: "/docs/tokens",
+            href: "/developers/docs/tokens",
           },
           {
             href: "/rpc",
           },
           {
-            href: "/docs/tools",
+            href: "/developers/docs/tools",
           },
         ],
       },
@@ -586,7 +580,7 @@ const navigationHubStaticConfigs = {
             href: "/validators",
           },
           {
-            href: "/docs",
+            href: "/developers/docs",
           },
           {
             href: "/research",
@@ -600,10 +594,10 @@ const navigationHubStaticConfigs = {
             href: "/rpc",
           },
           {
-            href: "/docs/rpc",
+            href: "/developers/docs/rpc",
           },
           {
-            href: "/docs",
+            href: "/developers/docs",
           },
         ],
       },
@@ -636,10 +630,10 @@ const navigationHubStaticConfigs = {
             href: "/rpc",
           },
           {
-            href: "/docs",
+            href: "/developers/docs",
           },
           {
-            href: "/docs/rpc",
+            href: "/developers/docs/rpc",
           },
         ],
       },
@@ -659,6 +653,10 @@ const navigationHubStaticConfigs = {
           },
           {
             href: "https://web3.okx.com/explorer/solana",
+            external: true,
+          },
+          {
+            href: "https://www.blockchain.com/explorer/assets/sol",
             external: true,
           },
           {

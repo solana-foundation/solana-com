@@ -40,10 +40,10 @@ pub fn simulate_transaction(&self, tx: impl Into<VersionedTransaction>) -> Resul
 
 Mô phỏng giao dịch mà không thay đổi trạng thái.
 
-Trả về `SimulatedTransactionInfo` bao gồm:
+Trả về `SimulatedTransactionInfo`, bao gồm:
 
-- `meta`: Siêu dữ liệu giao dịch (nhật ký, đơn vị tính toán, chữ ký, v.v.)
-- `post_accounts`: Trạng thái tài khoản sau khi mô phỏng
+- `meta`: Siêu dữ liệu của giao dịch (nhật ký, đơn vị tính toán, chữ ký, v.v.)
+- `post_accounts`: Trạng thái các tài khoản sau khi mô phỏng
 
 ```rust
 // State before simulation
@@ -61,6 +61,7 @@ if let Ok(sim_info) = result {
     println!("Compute units: {}", sim_info.meta.compute_units_consumed);
 
     // Can inspect post_accounts to see what would change
+    // (needs `use solana_sdk::account::ReadableAccount;` for `.lamports()`)
     for (pubkey, account) in sim_info.post_accounts {
         println!("Account {} would have {} lamports", pubkey, account.lamports());
     }
@@ -70,14 +71,14 @@ if let Ok(sim_info) = result {
 }
 ```
 
-## Khi Nào Nên Dùng Mô Phỏng
+## Khi nào nên dùng mô phỏng
 
 Dùng `simulate_transaction()` để:
 
 - Kiểm tra tính hợp lệ của giao dịch mà không thay đổi trạng thái
 - Kiểm tra mức tiêu thụ đơn vị tính toán
-- Xác minh nhật ký giao dịch mà không cần cam kết
-- Kiểm tra các luồng xử lý lỗi
+- Xác minh nhật ký giao dịch mà không cần commit
+- Kiểm thử các luồng xử lý lỗi
 
 ```rust
 // Test if transaction would succeed
@@ -98,22 +99,45 @@ match result {
 }
 ```
 
-## Kiểm Tra Các Trường Hợp Lỗi
+## Kiểm thử các trường hợp lỗi
+
+Ở đây, `invalid_tx` được thanh toán bởi một tài khoản không đủ số dư để trả phí. Người trả phí
+chỉ có 1,000 lamports sẽ thất bại với `InsufficientFundsForFee`; người trả phí
+hoàn toàn không tồn tại sẽ thất bại sớm hơn, với `AccountNotFound`.
 
 ```rust
+use solana_sdk::{account::Account, transaction::TransactionError};
+
+// A payer with too few lamports to pay the fee
+let poor_payer = Keypair::new();
+svm.set_account(poor_payer.pubkey(), Account {
+    lamports: 1_000,
+    data: vec![],
+    owner: Pubkey::default(),
+    executable: false,
+    rent_epoch: 0,
+}).unwrap();
+
+let invalid_tx = Transaction::new_signed_with_payer(
+    &[instruction],
+    Some(&poor_payer.pubkey()),
+    &[&poor_payer],
+    svm.latest_blockhash(),
+);
+
 // Simulate expected failure
 let result = svm.simulate_transaction(invalid_tx);
 assert!(result.is_err());
 
 match result.unwrap_err().err {
-    TransactionError::InsufficientFundsForFee => {
+    TransactionError::InsufficientFundsForFee | TransactionError::AccountNotFound => {
         println!("Expected error occurred");
     }
     _ => panic!("Unexpected error"),
 }
 ```
 
-## Trạng Thái Không Thay Đổi
+## Trạng thái không thay đổi
 
 ```rust
 let balance_before = svm.get_balance(&pubkey).unwrap_or(0);
@@ -127,10 +151,10 @@ for _ in 0..10 {
 assert_eq!(svm.get_balance(&pubkey).unwrap_or(0), balance_before);
 ```
 
-## Siêu Dữ Liệu Giao Dịch
+## Siêu dữ liệu giao dịch
 
-`send_transaction()` trả về `TransactionMetadata` trực tiếp, trong khi
-`simulate_transaction()` trả về `SimulatedTransactionInfo` bao gồm
+`send_transaction()` trả về trực tiếp `TransactionMetadata`, trong khi
+`simulate_transaction()` trả về `SimulatedTransactionInfo`, bao gồm
 `meta: TransactionMetadata`:
 
 ```rust
@@ -141,10 +165,11 @@ pub struct TransactionMetadata {
     pub compute_units_consumed: u64,
     pub return_data: TransactionReturnData,
     pub fee: u64,
+    pub loaded_accounts_data_size: u32,
 }
 ```
 
-### Truy Cập Dữ Liệu Giao Dịch
+### Truy cập dữ liệu giao dịch
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -161,8 +186,8 @@ for log in &result.logs {
 println!("CU consumed: {}", result.compute_units_consumed);
 
 // Return data
-if let Some(data) = result.return_data.data {
-    println!("Program returned: {:?}", data);
+if !result.return_data.data.is_empty() {
+    println!("Program returned: {:?}", result.return_data.data);
 }
 
 // Inner instructions (CPIs)
@@ -183,11 +208,13 @@ pub fn get_transaction(&self, signature: &Signature) -> Option<&TransactionResul
 Trong đó
 `TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`.
 
-Truy vấn giao dịch từ lịch sử. Yêu cầu `with_transaction_history()` phải được
-thiết lập.
+Truy vấn một giao dịch từ lịch sử. Theo mặc định, `LiteSVM::new()` giữ lại 32
+giao dịch gần nhất; hãy gọi `with_transaction_history(n)` để giữ nhiều hơn.
+Với `with_transaction_history(0)`, lịch sử bị tắt và `get_transaction`
+luôn trả về `None`.
 
 ```rust
-let mut svm = LiteSVM::default()
+let mut svm = LiteSVM::new()
     .with_transaction_history(100);
 
 let result = svm.send_transaction(tx).unwrap();
@@ -239,9 +266,9 @@ assert_ne!(old_hash, new_hash);
 // Transactions with old_hash will now fail
 ```
 
-## Các Mẫu Phổ Biến
+## Các mẫu thường dùng
 
-### Xác Thực Trước Khi Thực Thi
+### Xác thực trước khi thực thi
 
 ```rust
 // Simulate first to check validity
@@ -253,7 +280,7 @@ if svm.simulate_transaction(tx.clone()).is_ok() {
 }
 ```
 
-### Theo Dõi Đơn Vị Tính Toán
+### Theo dõi đơn vị tính toán
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -266,7 +293,7 @@ assert!(
 );
 ```
 
-### Kiểm Tra Nhật Ký Giao Dịch
+### Kiểm tra nhật ký giao dịch
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();

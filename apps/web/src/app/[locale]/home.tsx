@@ -32,8 +32,11 @@ import { CodeAlt as CodeFilled } from "@boxicons/react/CodeAlt";
 import { Signal5 } from "@boxicons/react/Signal5";
 import { TachometerAlt } from "@boxicons/react/TachometerAlt";
 import { PostItem } from "@/types/media";
+import type { StatsGridItem } from "@/component-library/stats-grid";
+import type { MetricSourceNoteProps } from "@/component-library/metric-source-note";
 import { fetchLatestPosts } from "@/lib/media/post";
 import { useEffect, useState, useMemo } from "react";
+import { useLocale } from "next-intl";
 
 const TransactionsStat = dynamic(
   () =>
@@ -44,6 +47,49 @@ const TransactionsStat = dynamic(
     ssr: false,
   },
 );
+
+const HERO_BANNERS = [
+  {
+    bannerEyebrow: "Samsung Wallet + Solana",
+    bannerDescription:
+      "Samsung Wallet partners with Solana to bring cross-border USDC transfers to Galaxy devices.",
+    bannerImgSrc: "/src/img/index/samsung-wallet-promo.webp",
+    bannerHref: "/news/samsung-wallet",
+    bannerLabel: "Read the announcement",
+  },
+  {
+    bannerEyebrow: "Thank you, London",
+    bannerDescription:
+      "Watch the Breakpoint 2026 Main Stage and register for Breakpoint 2027 in San Francisco, September 8-10.",
+    bannerImgSrc: "/src/img/index/breakpoint-2026-promo.webp",
+    bannerHref: "/breakpoint",
+    bannerLabel: "See the Breakpoint recap",
+    bannerExpiryDate: "2026-12-31",
+  },
+] as const;
+
+type HeroBanner = (typeof HERO_BANNERS)[number];
+
+const DEFAULT_HERO_BANNER = HERO_BANNERS[0];
+
+const isHeroBannerActive = (banner: HeroBanner, now = new Date()): boolean => {
+  const expiry =
+    "bannerExpiryDate" in banner ? banner.bannerExpiryDate : undefined;
+  if (!expiry) return true;
+
+  return now.toISOString().slice(0, 10) <= expiry;
+};
+
+const getRandomHeroBanner = (): HeroBanner => {
+  const activeBanners = HERO_BANNERS.filter((banner) =>
+    isHeroBannerActive(banner),
+  );
+
+  return (
+    activeBanners[Math.floor(Math.random() * activeBanners.length)] ??
+    DEFAULT_HERO_BANNER
+  );
+};
 
 interface HomePageProps {
   translations: {
@@ -66,12 +112,19 @@ interface HomePageProps {
     performanceTitle: React.ReactNode;
     performanceSubtitle: string;
     performanceCounterLabels: string[];
-    performanceStats: { value: string; label: string }[];
+    performanceStats: StatsGridItem[];
     whatsUpTitle: React.ReactNode;
     whatsUpCta: string;
     projectsTitle: React.ReactNode;
     projectsCta: string;
-    projectsTranslations: { name: string; stat: string; statLabel: string }[];
+    projectsTranslations: {
+      name: string;
+      stat: string;
+      statLabel: string;
+      /** Registry source for cards whose stat comes from the metrics registry. */
+      source?: MetricSourceNoteProps;
+      isMetric: boolean;
+    }[];
     newsTitle: React.ReactNode;
     newsButton: string;
     videosTitle: string;
@@ -96,7 +149,17 @@ export function HomePage({
   news,
   activeCampaign,
 }: HomePageProps) {
+  const locale = useLocale();
   const [newsFallback, setNewsFallback] = useState<PostItem[] | null>(null);
+  const [heroBanner, setHeroBanner] = useState<HeroBanner>(DEFAULT_HERO_BANNER);
+  const bannerHref =
+    locale !== "en" && heroBanner.bannerHref.startsWith("/")
+      ? `/${locale}${heroBanner.bannerHref}`
+      : heroBanner.bannerHref;
+
+  useEffect(() => {
+    setHeroBanner(getRandomHeroBanner());
+  }, []);
 
   // Workaround for Vercel preview mode
   // Fetch news fallback if news is empty
@@ -152,11 +215,8 @@ export function HomePage({
         <Hero
           title={translations.heroTitle}
           subtitle={translations.heroSubtitle}
-          bannerEyebrow="200ms: Monitoring the situation"
-          bannerDescription="Watch Solana’s measured path to 200ms with live slot-time and network metrics."
-          bannerImgSrc="/src/img/index/slot-200ms-promo.webp"
-          bannerHref="/200ms"
-          bannerLabel="Open live monitor"
+          {...heroBanner}
+          bannerHref={bannerHref}
           cta={translations.heroCta}
           bgJsonFilePath="/src/img/index/hero-bg.json"
           bgImageSrc="/src/img/index/hero-bg.webp"
@@ -271,6 +331,8 @@ export function HomePage({
           name: translations.projectsTranslations[index].name,
           stat: translations.projectsTranslations[index].stat,
           statLabel: translations.projectsTranslations[index].statLabel,
+          source: translations.projectsTranslations[index].source,
+          isMetric: translations.projectsTranslations[index].isMetric,
         }))}
         bgSrc="/src/img/index/projects-bg.webp"
         logos={PROJECTS_LOGOS}

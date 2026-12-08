@@ -1,6 +1,6 @@
 ---
 title: 트랜잭션
-description: 트랜잭션 처리 방법
+description: 트랜잭션을 처리하는 메서드
 ---
 
 ## send_transaction
@@ -9,7 +9,7 @@ description: 트랜잭션 처리 방법
 pub fn send_transaction(&mut self, tx: impl Into<VersionedTransaction>) -> Result<TransactionMetadata, FailedTransactionMetadata>
 ```
 
-트랜잭션을 실행하고 상태를 수정합니다.
+트랜잭션을 실행하고 상태를 변경합니다.
 
 ```rust
 let tx = Transaction::new_signed_with_payer(
@@ -38,11 +38,11 @@ match svm.send_transaction(tx) {
 pub fn simulate_transaction(&self, tx: impl Into<VersionedTransaction>) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata>
 ```
 
-상태를 수정하지 않고 트랜잭션을 시뮬레이션합니다.
+상태를 변경하지 않고 트랜잭션을 시뮬레이션합니다.
 
 다음을 포함하는 `SimulatedTransactionInfo`를 반환합니다:
 
-- `meta`: 트랜잭션 메타데이터 (로그, 컴퓨팅 유닛, 서명 등)
+- `meta`: 트랜잭션 메타데이터(로그, 컴퓨트 유닛, 서명 등)
 - `post_accounts`: 시뮬레이션 이후의 계정 상태
 
 ```rust
@@ -61,6 +61,7 @@ if let Ok(sim_info) = result {
     println!("Compute units: {}", sim_info.meta.compute_units_consumed);
 
     // Can inspect post_accounts to see what would change
+    // (needs `use solana_sdk::account::ReadableAccount;` for `.lamports()`)
     for (pubkey, account) in sim_info.post_accounts {
         println!("Account {} would have {} lamports", pubkey, account.lamports());
     }
@@ -70,12 +71,12 @@ if let Ok(sim_info) = result {
 }
 ```
 
-## 시뮬레이션 사용 시기
+## 시뮬레이션을 사용하는 경우
 
-다음 용도로 `simulate_transaction()`를 사용하세요:
+`simulate_transaction()`은 다음과 같은 경우에 사용하세요:
 
-- 상태를 수정하지 않고 트랜잭션 유효성 테스트
-- 컴퓨팅 유닛 소비량 확인
+- 상태를 변경하지 않고 트랜잭션의 유효성 테스트
+- 컴퓨트 유닛 소비량 확인
 - 커밋 없이 트랜잭션 로그 검증
 - 오류 처리 경로 테스트
 
@@ -100,20 +101,43 @@ match result {
 
 ## 오류 케이스 테스트
 
+여기서 `invalid_tx`의 비용은 수수료를 감당할 수 없는 계정이 지불합니다. 1,000 lamports만
+보유한 지불 계정은 `InsufficientFundsForFee`로 실패하며, 아예 존재하지 않는
+지불 계정은 그보다 먼저 `AccountNotFound`로 실패합니다.
+
 ```rust
+use solana_sdk::{account::Account, transaction::TransactionError};
+
+// A payer with too few lamports to pay the fee
+let poor_payer = Keypair::new();
+svm.set_account(poor_payer.pubkey(), Account {
+    lamports: 1_000,
+    data: vec![],
+    owner: Pubkey::default(),
+    executable: false,
+    rent_epoch: 0,
+}).unwrap();
+
+let invalid_tx = Transaction::new_signed_with_payer(
+    &[instruction],
+    Some(&poor_payer.pubkey()),
+    &[&poor_payer],
+    svm.latest_blockhash(),
+);
+
 // Simulate expected failure
 let result = svm.simulate_transaction(invalid_tx);
 assert!(result.is_err());
 
 match result.unwrap_err().err {
-    TransactionError::InsufficientFundsForFee => {
+    TransactionError::InsufficientFundsForFee | TransactionError::AccountNotFound => {
         println!("Expected error occurred");
     }
     _ => panic!("Unexpected error"),
 }
 ```
 
-## 상태 변경 없음
+## 상태는 변경되지 않음
 
 ```rust
 let balance_before = svm.get_balance(&pubkey).unwrap_or(0);
@@ -129,8 +153,8 @@ assert_eq!(svm.get_balance(&pubkey).unwrap_or(0), balance_before);
 
 ## 트랜잭션 메타데이터
 
-`send_transaction()`는 `TransactionMetadata`를 직접 반환하는 반면,
-`simulate_transaction()`는 `meta: TransactionMetadata`를 포함하는
+`send_transaction()`은 `TransactionMetadata`를 직접 반환하는 반면,
+`simulate_transaction()`은 `meta: TransactionMetadata`를 포함하는
 `SimulatedTransactionInfo`를 반환합니다:
 
 ```rust
@@ -141,10 +165,11 @@ pub struct TransactionMetadata {
     pub compute_units_consumed: u64,
     pub return_data: TransactionReturnData,
     pub fee: u64,
+    pub loaded_accounts_data_size: u32,
 }
 ```
 
-### 트랜잭션 데이터 접근
+### 트랜잭션 데이터 접근하기
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -161,8 +186,8 @@ for log in &result.logs {
 println!("CU consumed: {}", result.compute_units_consumed);
 
 // Return data
-if let Some(data) = result.return_data.data {
-    println!("Program returned: {:?}", data);
+if !result.return_data.data.is_empty() {
+    println!("Program returned: {:?}", result.return_data.data);
 }
 
 // Inner instructions (CPIs)
@@ -180,13 +205,16 @@ println!("Fee paid: {} lamports", result.fee);
 pub fn get_transaction(&self, signature: &Signature) -> Option<&TransactionResult>
 ```
 
-Where
-`TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`.
+여기서
+`TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`입니다.
 
-기록에서 트랜잭션을 조회합니다. `with_transaction_history()` 설정이 필요합니다.
+기록에서 트랜잭션을 조회합니다. `LiteSVM::new()`는 기본적으로 최근 32개의
+트랜잭션을 보관하며, 더 많이 보관하려면 `with_transaction_history(n)`을 호출하세요.
+`with_transaction_history(0)`을 사용하면 기록이 비활성화되어 `get_transaction`은
+항상 `None`을 반환합니다.
 
 ```rust
-let mut svm = LiteSVM::default()
+let mut svm = LiteSVM::new()
     .with_transaction_history(100);
 
 let result = svm.send_transaction(tx).unwrap();
@@ -240,7 +268,7 @@ assert_ne!(old_hash, new_hash);
 
 ## 일반적인 패턴
 
-### 실행 전 유효성 검사
+### 실행 전 검증
 
 ```rust
 // Simulate first to check validity
@@ -252,7 +280,7 @@ if svm.simulate_transaction(tx.clone()).is_ok() {
 }
 ```
 
-### 컴퓨팅 유닛 추적
+### 컴퓨트 유닛 추적
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();

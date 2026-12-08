@@ -8,6 +8,7 @@ import type {
 import {
   applyQueryUpdates,
   getAvailableProviders,
+  getChartsForTab,
   getKpiValue,
   getMedian,
   getSelectedProviderList,
@@ -15,6 +16,11 @@ import {
   parseProviders,
   updateProvidersParam,
 } from "@/app/[locale]/data/solana-data-dashboard";
+import {
+  getDefaultOffProviders,
+  getDefaultProviders,
+} from "@/app/[locale]/data/dashboard-providers";
+import { mapDefaultOff } from "@/app/[locale]/data/dashboard-query";
 import {
   getNextSenderComparison,
   getSenderComparisonSeries,
@@ -132,10 +138,19 @@ describe("provider query state", () => {
     expect(params.get("method")).toBe("getMultipleAccounts");
   });
 
-  it("preserves provider selections between warehouse tabs", () => {
+  it("resets provider selections when switching warehouse tabs", () => {
     const params = new URLSearchParams("tab=overview&providers=Allium");
 
-    applyQueryUpdates(params, { tab: "network" }, availableProviders);
+    applyQueryUpdates(params, { tab: "defi" }, availableProviders);
+
+    expect(params.get("tab")).toBe("defi");
+    expect(params.has("providers")).toBe(false);
+  });
+
+  it("keeps the provider selection when the tab doesn't change", () => {
+    const params = new URLSearchParams("tab=overview&providers=Allium");
+
+    applyQueryUpdates(params, { tab: "overview" }, availableProviders);
 
     expect(params.get("providers")).toBe("Allium");
   });
@@ -173,6 +188,84 @@ describe("provider query state", () => {
   });
 });
 
+describe("default-off providers", () => {
+  const defaultProviders = getDefaultProviders(availableProviders, [
+    "New Provider",
+  ]);
+
+  it("leaves default-off providers out of the defaults", () => {
+    expect(defaultProviders).toEqual(["Allium", "DeFiLlama", "Dune"]);
+  });
+
+  it("lists only default-off providers that have data, in display order", () => {
+    expect(
+      getDefaultOffProviders(availableProviders, ["Unknown", "New Provider"]),
+    ).toEqual(["New Provider"]);
+  });
+
+  it("shows every provider when all of them are default-off", () => {
+    expect(getDefaultProviders(["Allium"], ["Allium"])).toEqual(["Allium"]);
+  });
+
+  it("parses a missing param as the default providers", () => {
+    expect(parseProviders(null, availableProviders, defaultProviders)).toEqual(
+      new Set(defaultProviders),
+    );
+  });
+
+  it("falls back to the default providers for unknown values", () => {
+    expect(
+      parseProviders("NotAProvider", availableProviders, defaultProviders),
+    ).toEqual(new Set(defaultProviders));
+  });
+
+  it("drops the param when the selection equals the defaults", () => {
+    const params = new URLSearchParams("providers=Allium");
+
+    updateProvidersParam(
+      params,
+      new Set(defaultProviders),
+      availableProviders,
+      defaultProviders,
+    );
+
+    expect(params.has("providers")).toBe(false);
+  });
+
+  it("writes an explicit list when a default-off provider is added", () => {
+    const params = new URLSearchParams();
+
+    updateProvidersParam(
+      params,
+      new Set(availableProviders),
+      availableProviders,
+      defaultProviders,
+    );
+
+    expect(params.get("providers")).toBe(availableProviders.join(","));
+    expect(
+      parseProviders(
+        params.get("providers"),
+        availableProviders,
+        defaultProviders,
+      ),
+    ).toEqual(new Set(availableProviders));
+  });
+
+  it("maps data-api tabs and provider names onto the dashboard", () => {
+    expect(
+      mapDefaultOff({
+        DeFi: ["Artemis"],
+        Overview: ["DefiLlama", "Uniblock"],
+        "Not A Tab": ["Dune"],
+      }),
+    ).toEqual({
+      defi: ["Artemis"],
+      overview: ["DeFiLlama", "Uniblock"],
+    });
+  });
+});
+
 describe("available providers", () => {
   it("derives provider names from SQL rows", () => {
     const rows: MetricRow[] = [
@@ -188,6 +281,13 @@ describe("available providers", () => {
         metricName: "Supply",
         providerName: "Brand New Provider",
         unit: "USD",
+        value: 1,
+      },
+      {
+        date: "2026-06-01",
+        metricName: "RPC Avg Latency",
+        providerName: "carbium",
+        unit: "Milliseconds",
         value: 1,
       },
       {
@@ -215,6 +315,7 @@ describe("available providers", () => {
 
     expect(getAvailableProviders(rows)).toEqual([
       "Brand New Provider",
+      "Carbium",
       "Chainstack",
       "DeFiLlama",
       "Dune",
@@ -534,5 +635,17 @@ describe("KPI aggregation", () => {
     expect(
       getKpiValue(latencyChart, rows, selectedProviders, "minimum").value,
     ).toBe(40);
+  });
+});
+
+describe("RPC chart order", () => {
+  it("places tail latency ahead of the other RPC charts", () => {
+    expect(getChartsForTab("rpc").map((chart) => chart.id)).toEqual([
+      "rpc-p95-latency",
+      "rpc-p99-latency",
+      "rpc-p50-latency",
+      "rpc-avg-latency",
+      "rpc-error-rate",
+    ]);
   });
 });

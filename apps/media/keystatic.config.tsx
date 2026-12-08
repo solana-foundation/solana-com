@@ -52,6 +52,14 @@ const defaultAuthorRelationship = () => {
   };
 };
 
+const upgradeStageOptions = [
+  { label: "Planned", value: "planned" },
+  { label: "In Development", value: "in_development" },
+  { label: "Pending Feature Activation", value: "pending_activation" },
+  { label: "Partially Activated", value: "partially_active" },
+  { label: "Live on Mainnet", value: "live" },
+] as const;
+
 // Background options for section blocks (exported for use in components)
 export const backgroundOptions = [
   { label: "Default", value: "bg-default" },
@@ -203,15 +211,7 @@ export default config({
           label: "Stage",
           description:
             "Standardized rollout stage shown as the upgrade's badge.",
-          options: [
-            { label: "Planned", value: "planned" },
-            { label: "In Development", value: "in_development" },
-            {
-              label: "Pending Feature Activation",
-              value: "pending_activation",
-            },
-            { label: "Live on Mainnet", value: "live" },
-          ],
+          options: upgradeStageOptions,
           defaultValue: "in_development",
         }),
         metrics: fields.array(
@@ -230,6 +230,25 @@ export default config({
             itemLabel: (props) => props.fields.value.value || "Metric",
           },
         ),
+        additionalResources: fields.array(
+          fields.object({
+            label: fields.text({
+              label: "Label",
+              validation: { isRequired: true },
+            }),
+            url: fields.text({
+              label: "Link",
+              description: "A relative Solana.com path or an absolute URL.",
+              validation: { isRequired: true },
+            }),
+          }),
+          {
+            label: "Additional Resources",
+            description:
+              "Optional links to deep dives, announcements, and related material.",
+            itemLabel: (props) => props.fields.label.value || "Resource",
+          },
+        ),
         author: defaultAuthorRelationship(),
         publishedAt: fields.datetime({
           label: "Publish Date",
@@ -238,16 +257,52 @@ export default config({
           validation: { isRequired: true },
         }),
         release: fields.relationship({
-          label: "Release",
+          label: "Protocol Version",
           collection: "releases",
           description:
-            "The release this upgrade ships in. Leave unset for Unscheduled.",
+            "The protocol version this upgrade ships in. Leave unset for Unscheduled.",
         }),
         order: fields.integer({
           label: "Order",
           description:
             "Manual sort position within this upgrade's release. Lower numbers appear first; leave blank to sort by publish date.",
         }),
+        phases: fields.array(
+          fields.object({
+            release: fields.relationship({
+              label: "Protocol Version",
+              collection: "releases",
+              validation: { isRequired: true },
+            }),
+            stage: fields.select({
+              label: "Stage",
+              options: upgradeStageOptions,
+              defaultValue: "in_development",
+            }),
+            subtitle: fields.text({
+              label: "Subtitle",
+              description:
+                "What this phase delivers, shown in its row. Leave blank to use the upgrade's subtitle.",
+            }),
+            metric: fields.object(
+              {
+                value: fields.text({ label: "Value" }),
+                label: fields.text({ label: "Label" }),
+              },
+              {
+                label: "Metric",
+                description:
+                  "The number shown in this phase's row, for this phase only. Leave blank to show none: the upgrade's own metrics describe the whole rollout.",
+              },
+            ),
+          }),
+          {
+            label: "Rollout Phases",
+            description:
+              "For an upgrade that rolls out across protocol versions. Each phase is its own row on /upgrades, under its version, linking to this article. When set, the phases replace the single row placed by Protocol Version and Stage.",
+            itemLabel: (props) => props.fields.release.value || "Phase",
+          },
+        ),
         categories: fields.array(
           fields.object({
             category: fields.relationship({
@@ -287,14 +342,57 @@ export default config({
     }),
 
     releases: collection({
-      label: "Releases",
+      label: "Protocol Versions",
       slugField: "name",
       path: "content/releases/*",
       format: { contentField: "description" },
       schema: {
         name: fields.slug({
-          name: { label: "Name", validation: { isRequired: true } },
+          name: {
+            label: "Name",
+            description: 'The protocol version, e.g. "Solana 1.0".',
+            validation: { isRequired: true },
+          },
         }),
+        kind: fields.select({
+          label: "Kind",
+          description:
+            "Protocol versions group upgrades by the set of feature activations every client supports. Client releases are the Agave releases that predate Solana 1.0.",
+          options: [
+            { label: "Protocol version", value: "protocol" },
+            { label: "Client release (legacy)", value: "client" },
+          ],
+          defaultValue: "protocol",
+        }),
+        clients: fields.array(
+          fields.object({
+            name: fields.text({
+              label: "Client",
+              description:
+                'The validator client, e.g. "Agave" or "Firedancer".',
+              validation: { isRequired: true },
+            }),
+            version: fields.text({
+              label: "Version",
+              description:
+                'The first client release that supports this protocol version, e.g. "v4.4". Leave blank while it is not yet known.',
+            }),
+            url: fields.text({
+              label: "Release Notes",
+              description:
+                "Optional link to the client's release notes or schedule. A relative Solana.com path or an absolute URL.",
+            }),
+          }),
+          {
+            label: "Supported Clients",
+            description:
+              "Client releases that support this protocol version. Shown in the protocol version's overview.",
+            itemLabel: (props) =>
+              [props.fields.name.value, props.fields.version.value]
+                .filter(Boolean)
+                .join(" ") || "Client",
+          },
+        ),
         expectedDate: fields.date({
           label: "Expected Date",
           description: "When this release is expected to ship, or shipped.",
@@ -312,7 +410,7 @@ export default config({
           label: "Overview Article",
           collection: "upgrades",
           description:
-            "The upgrade article featured as this release's overview.",
+            "The upgrade article featured as this protocol version's overview.",
         }),
         description: fields.mdx({ label: "Description" }),
       },

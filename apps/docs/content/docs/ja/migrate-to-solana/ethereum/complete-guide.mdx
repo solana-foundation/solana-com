@@ -1,0 +1,799 @@
+---
+title: "Ethereum開発者のためのSolana開発完全ガイド"
+sidebarTitle: "完全ガイド"
+description: "Ethereumのアカウント、コントラクト、トランザクション、手数料、ツールをSolanaに対応付け、SolidityコントラクトをAnchorに移植し、両ネットワークのコンセンサスを比較します。"
+type: guide
+---
+
+Solanaのプログラムは状態を保持せず、1つのトランザクションで複数のプログラムを呼び出せ、手数料の競争はトランザクションが書き込むアカウントごとにローカルに留まります。このガイドでは、Ethereumのアカウント、コントラクト、トランザクション、手数料、ツールをSolanaの対応するものに対応付け、Solidityコントラクトを段階的に移植し、2つのネットワークがどのようにコンセンサスに到達するかを比較します。
+
+## 概要 [#at-a-glance]
+
+この表は、読み進めながら参照する早見表として使ってください。各行は、Ethereumの概念を、そのSolana側の対応物を説明するセクションに結び付けています。
+
+| 概念 | Ethereum | Solana |
+| --- | --- | --- |
+| [コンセンサス](#consensus) | Gasper:Casper-FFGとLMD-GHOST | Alpenglow:Votorによる投票とファイナリティ |
+| [ファイナリティ](#consensus) | 約13分(2 epoch) | 約150ミリ秒 |
+| [ステート](#accounts) | 各コントラクトアカウント内のストレージ | プログラムが所有するデータアカウント |
+| [ユーザーアカウント](#accounts) | 外部所有アカウント(EOA) | System Programが所有し、keypairで制御されるアカウント |
+| [スマートコントラクト](#programs) | コードとストレージを保持するコントラクトアカウント | プログラム:自身の状態を持たない実行可能アカウント |
+| [アカウントアブストラクション](#accounts) | ERC4337とEIP-7702 | ベースプロトコルにおけるフィー支払者、複数署名者、PDA |
+| [validatorソフトウェア](#clients-and-nodes) | 実行クライアントとコンセンサスクライアント | 単一のvalidatorクライアント |
+
+## メンタルモデル:プログラムとアカウント [#mental-model]
+
+Ethereumから移行する際、最も大きな変化はアカウントモデルです。Solidityのコントラクトは、コードとストレージを1つのアドレスに保持します。Solanaのプログラムはステートレスで、自身は何も保存せず、すべてのinstructionが読み書きするアカウントを渡します。
+
+Solanaはこの設計によってトランザクションを並列実行します。各トランザクションは使用するアカウントを事前に宣言するため、ランタイムは同じアカウントに書き込まないトランザクションを、別々のコアで同時に実行できます。
+
+```mermaid
+flowchart TD
+    C["Counter contract<br/>One address holds everything."]
+    C -->|holds| C0["Code<br/>increment()"]
+    C -->|holds| C1["Storage<br/>count"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2afeb6ff4fa7">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm.svg" alt="On Ethereum, one contract address holds the code and the count." />
+</div>
+
+<p className="sol-caption">Ethereumでは、1つのコントラクトアドレスがコードとカウントの両方を保持します。</p>
+
+```mermaid
+flowchart TD
+    P["Counter program<br/>increment instruction, no state"]
+    P -->|owns| P0["Counter account<br/>count: 3"]
+    P -->|owns| P1["Counter account<br/>count: 12"]
+    P -->|owns| P2["Counter account<br/>count: 40"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="4c02a197edd1">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+</div>
+
+<p className="sol-caption">Solanaでは、1つのcounterプログラムが任意の数のcounterアカウントに対応します。</p>
+
+コードでは、Solidityのコントラクトが`count`をステート変数として宣言します。Anchorプログラムは`Counter`アカウント型を宣言し、そのアカウントを`Increment`コンテキストに列挙します。どのcounterアカウントを渡すかは呼び出し側が選びます。
+
+```solidity Solidity
+contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+### 1つのプログラム、多数のアカウント
+
+ステートレスなプログラムは再利用できます。Ethereumでは、新しいERC20トークンごとに新しいコントラクトをデプロイします。Solanaでは、新しいトークンは、すでにデプロイ済みのToken Programの下に作成される新しい**mint account**です。mint accountには、供給量、小数桁数、ミントまたはフリーズできる主体が記録されます。
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once"]
+    P -->|owns| P0["Mint account<br/>Token A: supply, decimals, authorities"]
+    P -->|owns| P1["Mint account<br/>Token B: supply, decimals, authorities"]
+    P -->|owns| P2["Token accounts<br/>Each holder's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="3a0cc634824c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+</div>
+
+<p className="sol-caption">トークンの作成では、Token Programに1つのトランザクションを送信します。Rustを書く必要も、コントラクトをデプロイする必要もありません。</p>
+
+```bash Terminal
+spl-token create-token
+```
+
+## アカウント [#accounts]
+
+Ethereumには2種類のアカウントがあり、コントラクトアカウントが自身のストレージを保持します。Solanaでは、すべてのステートが、同じ5つのフィールドを持つアカウントです。このセクションでは、2つのモデルをフィールドごとに比較します。
+
+### Ethereumのアカウント
+
+Ethereumのアカウントは2種類とも、アドレスを持ち、ETHを保持できます。違いは、何によって制御されるかです。
+
+<Columns cols={2}>
+<Card title="外部所有アカウント:秘密鍵で制御される">
+
+- トランザクションに署名して開始します。
+- 残高とnonceを保持します。
+- EIP-7702でコントラクトに委任しない限り、コードを持ちません。
+
+</Card>
+<Card title="コントラクトアカウント:コードで制御される">
+
+- トランザクションまたは別のコントラクトから呼び出されたときに実行されます。
+- コードとストレージを保持します。
+- 秘密鍵を持たないため、トランザクションを開始できません。
+
+</Card>
+</Columns>
+
+| フィールド | 説明 |
+| --- | --- |
+| `nonce` | アカウントが送信したトランザクションの数。コントラクトの場合は、そのコントラクトが作成したコントラクトの数。 |
+| `balance` | アカウントが保持するETH(wei単位)。 |
+| `codeHash` | アカウントのEVMコードのハッシュ。委任のないEOAは、空のコードのハッシュを持ちます。 |
+| `storageRoot` | コントラクトのストレージを保持するMerkle Patricia trieのルートハッシュ。 |
+
+### Solanaのアカウント
+
+Solanaでは、ウォレット、プログラム、トークン残高、アプリケーションのステートはすべて[アカウント](/developers/docs/core/accounts)です。アカウントはファイルのように機能します。アドレスを持ち、バイト列を保持し、誰が変更できるかをランタイムに伝えるメタデータを持ちます。すべてのアカウントは同じ5つのフィールドを持ちます。
+
+| フィールド | 説明 |
+| --- | --- |
+| `lamports` | SOLの最小単位であるlamports単位の残高。`balance`に相当します。 |
+| `data` | アカウントが保存するバイト配列。プログラムの場合は、実行可能コードまたはそれへのポインターです。 |
+| `owner` | アカウントを所有するプログラム。`data`の変更やlamportsの引き出しができるのは所有者だけです。 |
+| `executable` | アカウントがプログラムかどうか。 |
+| `rent_epoch` | レガシーフィールド。rentの徴収は無効化されているため、このフィールドはもう変化しません。 |
+
+これらのフィールドから、次の3つのルールが導かれます。
+
+- **プログラムがデータを所有する。** プログラムは自身が所有するアカウントにステートを保存し、ランタイムは他のプログラムからの書き込みを拒否します。ウォレットは、System Programが所有するアカウントです。
+- **プログラムがアドレスを制御できる。** [Program Derived Address(PDA)](/developers/docs/core/pda)は、プログラムIDとシードの集合から導出され、秘密鍵を持ちません。それを導出したプログラムだけが、そのPDAに代わって署名できます。PDAはSolidityのマッピングの代わりになります。キーごとに1つのアドレスを導出し、その値をそのアカウントに保存します。
+- **ストレージにはデポジットが必要。** 各アカウントは、データサイズに比例した最小限のlamports残高を保持します。これを[rent](/developers/docs/core/rent)と呼びます。rentは繰り返し発生する手数料ではなく、返金可能なデポジットです。アカウントの作成時に支払い、アカウントを閉じると返還されます。
+
+### フィールドごとの対応
+
+Ethereumのアカウントフィールドの大半には、Solanaの対応するものがあります。1対1で対応しないのは、nonceとストレージルートの2つです。
+
+| Ethereum | Solana | 備考 |
+| --- | --- | --- |
+| `balance` | `lamports` | どちらもネイティブトークンの残高を保持します。 |
+| `nonce` | 対応なし | Solanaのトランザクションは、アカウントのnonceではなく、最近のブロックハッシュによって期限切れになります。 |
+| `codeHash` | `executable`と`data` | program accountは実行可能としてマークされ、コードを保存します。 |
+| `storageRoot` | 別アカウントの`data` | ステートは、プログラムが所有するデータアカウントに保存されます。 |
+| 対応なし | `owner` | すべてのSolanaアカウントは、自身を制御するプログラムを指定します。 |
+
+### アカウントアブストラクション
+
+Ethereumでは、トランザクションを開始してgasを支払えるのはEOAだけなので、スポンサー付き手数料、バッチ処理、カスタム署名ルールには追加の仕組みが必要です。ERC4337は、独立したEntryPointコントラクト、bundler、paymasterによってその仕組みを追加し、2023年3月にEthereumメインネットで稼働しました。2025年5月のPectraアップグレードに含まれたEIP-7702により、EOAはコントラクトコードに委任できます。
+
+Solanaのトランザクション形式は、別個の標準なしで、手数料のスポンサーとバッチ処理に対応しています。カスタム署名ルールには依然としてウォレットプログラムが必要で、これはPDAを通じて署名します。
+
+<Columns cols={3}>
+<Card title="どのウォレットでも手数料を支払える" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+フィー支払者はトランザクションの署名者の1人で、System Programが所有するアカウントである必要があります。ユーザーである必要はないため、スポンサー付きトランザクションにpaymasterコントラクトは不要です。
+
+</Card>
+<Card title="複数のinstructionと署名者" href="/developers/docs/core/transactions" arrow>
+
+1つのトランザクションに複数のinstructionと複数の署名を含められるため、バッチ処理や複数当事者による署名にbundlerは不要です。
+
+</Card>
+<Card title="プログラムがPDAに代わって署名する" href="/developers/docs/core/pda" arrow>
+
+プログラムは`invoke_signed`でPDAに代わって署名します。これにより、トークンを保持し、カスタムの認可ルールを適用できます。
+
+</Card>
+</Columns>
+
+<Note>
+
+**残る制約が1つあります**
+
+プログラムはトランザクションを開始できません。すべてのトランザクションは、ユーザー、リレイヤー、バックエンドサービスなどの外部署名者が送信し、手数料を支払います。
+
+</Note>
+
+## プログラム [#programs]
+
+[プログラム](/developers/docs/core/programs)は、実行可能コードを保持するアカウントです。各instructionは読み書きするアカウントを指定し、ランタイムがそれらのアカウントをプログラムに渡します。
+
+<Steps>
+<Step title="instructionが到着">
+
+プログラムID、アカウントのリスト、およびバイト配列のinstruction dataを指定します。
+
+</Step>
+<Step title="ランタイムがアカウントをロード">
+
+ランタイムは署名を検証し、instructionが列挙するすべてのアカウントをロードします。
+
+</Step>
+<Step title="プログラムが実行">
+
+1つのエントリポイントが、プログラムID、アカウント、instruction dataを受け取ります。
+
+</Step>
+<Step title="変更がコミットされる">
+
+ランタイムは、所有者ルールが守られ、すべてのinstructionsが成功した場合にのみ、アカウントの変更を保持します。
+
+</Step>
+</Steps>
+
+- プログラムは、`executable`がtrueに設定されたアカウントです。ローダープログラムがそれを所有します。
+- プログラムはSolanaのバイトコード形式であるsBPFにコンパイルされます。大半はRustで書かれ、sBPFをターゲットとするLLVMバックエンドを持つ言語であれば使用できます。
+- ステートはアカウントに保存されるため、デプロイ済みの1つのプログラムが、再デプロイなしで任意の数のユーザーとアセットに対応します。
+
+### ネイティブプログラムとSolana Program Library
+
+Solanaには、ほとんどのアプリケーションが書き直さずに呼び出すプログラムが付属しています。ネイティブプログラムはコア機能を提供します。System Programはアカウントを作成し、SOLを転送します。Solana Program Library(SPL)はトークンと関連機能を担います。Token Programはトークンをミントして転送し、Associated Token Account Programは各ウォレットのtoken accountを導出されたアドレスに作成します。
+
+### プログラムの記述
+
+ほとんどのチームは、アカウントの検証とシリアライズのコードを生成する[Anchor](https://www.anchor-lang.com/)フレームワークを使い、Rustでプログラムを書きます。
+
+フレームワークを使わずに書かれたRustプログラムは、通常、次のファイルに分割されます。
+
+| ファイル | 目的 |
+| --- | --- |
+| `lib.rs` | モジュールを登録 |
+| `entrypoint.rs` | プログラムへのエントリポイント |
+| `instruction.rs` | プログラムAPIとinstruction dataの(デ)シリアライズ |
+| `processor.rs` | プログラムロジック |
+| `state.rs` | アカウント型とステートの(デ)シリアライズ |
+| `error.rs` | プログラム固有のエラー |
+
+### デプロイとアップグレード
+
+ローカルのvalidatorまたはDevnetで開発とテストを行ってから、Mainnetにデプロイします。クライアントは、各クラスターのRPCエンドポイント経由で接続します。パブリックエンドポイントは共有でレート制限があるため、本番環境ではRPCプロバイダーを使用してください。
+
+| クラスター | RPCエンドポイント |
+| --- | --- |
+| Mainnet | `https://api.mainnet.solana.com` |
+| Testnet | `https://api.testnet.solana.com` |
+| Devnet | `https://api.devnet.solana.com` |
+| ローカルホスト | `http://localhost:8899` |
+
+```bash Terminal
+solana program deploy <PROGRAM_FILEPATH>
+```
+
+デプロイすると、コンパイル済みのプログラムがアップロードされ、program accountが作成されます。そのアカウントのアドレスが、すべてのinstructionが参照するプログラムIDです。
+
+プログラムはデフォルトでアップグレード可能です。プログラムのアップグレード権限者は、プログラムIDを変えずにコードを置き換えられるため、プロキシコントラクトは不要です。プログラムをイミュータブルにするには、アップグレード権限を削除します。
+
+```bash Terminal
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+## トランザクションとinstruction [#transactions]
+
+[instruction](/developers/docs/core/instructions)は1つのプログラムへの1回の呼び出しで、Ethereumコントラクトの関数呼び出しに相当します。[トランザクション](/developers/docs/core/transactions)は、1つ以上のinstructionsと、それらを承認する署名をまとめたものです。
+
+```mermaid
+flowchart LR
+    SIG["Signatures<br/>One per required signer. The first signer pays the fee."]
+    MSG["Message<br/>Everything the signers sign."]
+    MSG --> M0["Account addresses<br/>Every account the instructions read or write."]
+    MSG --> M1["Recent blockhash<br/>Expires the transaction after 150 blocks, about 30 seconds."]
+    MSG --> I0["Instruction 1: transfer tokens<br/>Program: Token Program<br/>Accounts: Source, destination, owner<br/>Data: Amount"]
+    MSG --> I1["Instruction 2: call your program<br/>Program: Your program ID<br/>Accounts: Accounts your program needs<br/>Data: Arguments"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9e5d95b775fd">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+</div>
+
+<p className="sol-caption">トランザクションはinstructionsを順番に実行します。1つでも失敗すると、トランザクション全体が失敗します。</p>
+
+<Columns cols={2}>
+<Card title="Ethereumのトランザクション">
+
+- 1つのコントラクトを呼び出します。バッチ処理にはmulticallコントラクトが必要です。
+- 送信者は1人です。各コントラクトは、直接の呼び出し元を`msg.sender`として認識します。
+- 送信者のアカウントnonceによって順序付けられます。
+- ステートへのアクセスを事前に宣言する必要はありません。
+
+</Card>
+<Card title="Solanaのトランザクション">
+
+- 複数のinstructionsを含み、それぞれ任意のプログラムを対象にでき、アトミックに実行されます。
+- 複数の署名者を持てます。フィー支払者はユーザーである必要はありません。
+- 最近のブロックハッシュを使用し、150ブロック(約30秒)後に期限切れになります。
+- 実行前に、読み書きするすべてのアカウントを列挙します。
+
+</Card>
+</Columns>
+
+### ウォレットからファイナリティまで
+
+Solanaにはパブリックなmempoolがありません。RPCノードは、トランザクションを現在のリーダーと、スケジュール上の次のリーダーに直接転送します。ブロックハッシュが期限切れになるまでにトランザクションが取り込まれない場合、クライアントは新しいブロックハッシュで署名し直します。
+
+<Steps>
+<Step title="構築と署名">
+
+アプリがトランザクションを構築し、ウォレットが署名します。
+
+</Step>
+<Step title="RPCで送信">
+
+RPCノードが、現在および次のリーダーにそれを転送します。
+
+</Step>
+<Step title="実行">
+
+リーダーがinstructionsを実行し、トランザクションをブロックに追加します。
+
+</Step>
+<Step title="ファイナライズ">
+
+validatorsが投票し、ブロックは生成から約150ミリ秒後にファイナルになります。
+
+</Step>
+</Steps>
+
+<Note>
+
+**コミットメントレベルを選ぶ**
+
+RPCの読み取りと確認は、[`commitment`](/developers/docs/core/transactions/confirmation)レベルを受け付けます。これはEthereumでのブロック確認数のカウントに代わるものです。`processed`はノードの最新ブロックで、まだスキップされる可能性があります。`finalized`はファイナライゼーション証明書を持つブロックです。`confirmed`は`finalized`と同じブロックを返し、互換性のために残されています。商品を発送する前、資金を解放する前、または決済記録を書き込む前には、`finalized`を使用してください。
+
+</Note>
+
+### 他のプログラムの呼び出し
+
+[Cross-Program Invocation(CPI)](/developers/docs/core/cpi)は、あるプログラムが別のプログラムのinstructionを呼び出すことで、Solidityコントラクトが別のコントラクトを呼び出すのと同様です。EVMとは3つのルールが異なります。
+
+- トランザクションは、実行開始前に、呼び出しチェーン全体が触れるすべてのアカウントを列挙する必要があります。
+- 呼び出し先が受け取るのは、呼び出し元が持つ署名者権限と書き込み権限のみで、同じcompute budgetから消費します。
+- 元の署名者が呼び出しをカバーする場合は`invoke`を使います。プログラムが自身のPDAに代わって署名する場合は`invoke_signed`を使います。
+
+## 手数料とローカルフィーマーケット [#fees]
+
+Solanaのトランザクションは、最大3種類のコストを支払います。金額はlamports単位で、1 SOLは1,000,000,000 lamportsです。コンピュートユニットはgasの役割を果たします。
+
+<Columns cols={3}>
+<Card title="基本手数料">
+
+**5,000 lamports。** 署名ごとに課金されます。半分はバーンされ、半分はvalidatorに支払われます。
+
+</Card>
+<Card title="優先手数料">
+
+**任意。** コンピュートユニット上限に、設定したコンピュートユニット価格(コンピュートユニットあたりのmicro-lamports)を掛けた額です。全額が、ブロックを生成したvalidatorに支払われます。
+
+</Card>
+<Card title="Rent">
+
+**返金可能なデポジット。** アカウントが保存するバイト数に応じて決まります。アカウントを閉じると返還されます。
+
+</Card>
+</Columns>
+
+### ローカルフィーマーケット
+
+各トランザクションは書き込むアカウントを宣言するため、Solanaは競合をアカウントごとに価格付けします。人気のNFTミントでは、そのミントのアカウントに書き込むトランザクションの優先手数料が上がります。同じブロックで他のアカウントに触れるUSDCの転送は、通常の手数料のままです。Ethereumでは、混雑した1つのコントラクトが、ブロック内のすべてのトランザクションのベースフィーを押し上げることがあります。
+
+コンピュートユニットの上限と価格の設定方法については、[手数料](/developers/docs/core/fees)を参照してください。
+
+## 設計時に考慮すべき制限 [#limits]
+
+Solanaは、1つのトランザクションと1つのブロックでできることに上限を設けています。移行した設計は、コードを書く前にこれらの数値と照らし合わせてください。ブロックの制限はフィーチャーゲートされているため、現在の値は[compute budget](/developers/docs/core/fees/compute-budget)のリファレンスで確認してください。
+
+<Columns cols={3}>
+<Card title="トランザクションサイズ">
+
+**1,232バイト。** v1トランザクション形式では4,096バイト。
+
+</Card>
+<Card title="トランザクションあたりのcompute">
+
+**1.4Mコンピュートユニット。** さらに要求しない限り、デフォルトはinstructionあたり200,000です。
+
+</Card>
+<Card title="ブロックあたりのcompute">
+
+**50Mコンピュートユニット。** ブロック内のすべてのトランザクションで共有されます。この上限はslot時間に応じて変動します。
+
+</Card>
+<Card title="アカウントあたりのcompute">
+
+**20Mコンピュートユニット。** 同じアカウントに書き込むトランザクションに対する、ブロックごとの上限です。この上限はslot時間に応じて変動します。
+
+</Card>
+<Card title="instructionスタックの深さ">
+
+**5。** 最上位のinstructionと、ネストした4つのCPI。SIMD-0268が有効化されると、上限は9に引き上げられます。
+
+</Card>
+<Card title="ブロックハッシュの有効期間">
+
+**150ブロック。** 約30秒。その後、トランザクションは取り込まれなくなります。
+
+</Card>
+</Columns>
+
+### リエントランシー
+
+ランタイムは、一般的な`A -> B -> A`のリエントランシー経路を`ReentrancyNotAllowed`エラーでブロックするため、そのための`nonReentrant`ガードは不要です。プログラムは、スタックの深さとcomputeの制限内であれば、自分自身を直接呼び出すことができます。リスクは別の場所に移ります。呼び出し元は、プログラムに渡すアカウントとinstruction dataを自分で選べるため、すべてのアカウントとすべてのCPIターゲットを検証してください。[プログラムの制限事項](/developers/docs/programs/limitations)の全一覧を参照してください。
+
+## 言語とツール [#tooling]
+
+EVMのツールの大半には、Solanaの直接の対応物があります。
+
+| EVMツール | Solanaの対応物 | 用途 |
+| --- | --- | --- |
+| Hardhat node、Anvil | [Solana Test Validator](https://docs.anza.xyz/cli/examples/test-validator)、[Surfpool](https://github.com/txtx/surfpool) | ローカルネットワーク。Surfpoolはメインネットのステートをフォークできます。 |
+| Foundryテスト | [LiteSVM](https://github.com/LiteSVM/litesvm)、[Mollusk](https://github.com/anza-xyz/mollusk) | 高速なプロセス内プログラムテスト。 |
+| Ethers、viem | [@solana/kit](https://github.com/anza-xyz/kit) | JavaScriptからのトランザクションの構築、署名、送信。 |
+| Remix | [Solana Playground](https://playground.solana.com) | ブラウザ上でのプログラムの作成とデプロイ。 |
+| ABI | Anchor IDL | クライアントの生成に使用される、プログラムのinstructionsとアカウントのJSON記述。 |
+| Etherscan | [Solana Explorer](https://explorer.solana.com/)、[Solscan](https://solscan.io/)、[Orb](https://orbmarkets.io/) | トランザクション、アカウント、プログラムの確認。 |
+| scaffold-eth | [create-solana-dapp](https://github.com/solana-foundation/create-solana-dapp) | フルスタックアプリのスキャフォールディング。 |
+
+### プログラミング言語
+
+Solanaのプログラムの大半はRustで書かれ、通常はアカウントの検証とシリアライズを処理する[Anchorフレームワーク](https://www.anchor-lang.com/)を使います。
+
+クライアント側では、ほとんどの言語向けにSDKがあります。
+
+| 言語 | SDK |
+| --- | --- |
+| JavaScriptとTypeScript | [@solana/kit](https://github.com/anza-xyz/kit)(レガシー:[@solana/web3.js](https://github.com/solana-foundation/solana-web3.js)) |
+| Rust | [solana_sdk](https://docs.rs/solana-sdk/latest/solana_sdk/) |
+| Python | [solana-py](https://github.com/michaelhly/solana-py) |
+| Go | [solana-go](https://github.com/solana-foundation/solana-go) |
+| Java | [solanaj](https://github.com/skynetcap/solanaj) |
+| C# | [Solnet](https://github.com/bmresearch/Solnet) |
+| C++ | [solcpp](https://github.com/mschneider/solcpp) |
+
+### プログラムのソースを読む
+
+Ethereum では、デプロイヤーがコントラクトを検証すると、Etherscan でそのソースコードを読めます。Solana でこれに相当するのが[検証済みビルド](/developers/docs/programs/verified-builds)です。作成者はプログラムを決定論的にビルドし、リポジトリとコミットをオンチェーンに記録します。[OtterSec の検証サービス](https://github.com/otter-sec/solana-verified-programs-api)がそのリポジトリからビルドを再現し、エクスプローラーはその結果をプログラムのページに表示します。検証済みビルドのないプログラムには、バイトコードしか表示されません。未検証のコントラクトと同じように扱ってください。
+
+## Solana での Solidity パターン [#patterns]
+
+Solidity のイディオムの多くには Solana での対応物がありますが、1 行ずつそのまま置き換えられるものはほとんどありません。移植を予定しているコントラクトを読むときは、この対応表を使ってください。
+
+| Solidity | Solana | 対応の仕方 |
+| --- | --- | --- |
+| `mapping` | Program Derived Address | seed からキーごとに 1 つのアカウントアドレスを導出し、そのアカウントに値を保存します。 |
+| `msg.sender` | `Signer` アカウント | 1 つのトランザクションに複数の署名者を含めることができ、手数料の支払者は別の人の場合もあります。必要な署名者をそれぞれアカウントとして列挙し、検証します。 |
+| `constructor` | initialize instruction | プログラムのアカウントの作成と初期化を専用の instruction で行い、2 回実行されないようにブロックします。 |
+| `onlyOwner` | 署名者とアドレスのチェック | authority のアドレスをアカウントまたは定数に保存し、そのアドレスの署名を必須にします。 |
+| `view` 関数 | クライアント側でのアカウント読み取り | アカウントデータは公開されています。プログラムを呼び出さずに、RPC 経由で取得してデコードします。 |
+| プロキシによるアップグレード | アップグレード authority | プログラムはデフォルトでアップグレード可能です。同じプログラム ID に再デプロイするか、authority を削除してプログラムを不変にします。 |
+| `nonReentrant` | アカウントと CPI の検証 | ランタイムは間接的なリエントランシーをブロックします。アカウントの owner、PDA の seed、呼び出すプログラム ID を検証してください。 |
+| ERC20 コントラクト | mint account | トークンのコードをデプロイする代わりに、Token Program で mint を作成します。 |
+
+### mapping は PDA になる
+
+[Program Derived Address (PDA)](/developers/docs/core/pda) を使うと、`mapping` が提供するキーから値への参照と同じことができます。seed がキーとなり、導出されたアドレスのアカウントが値を保持します。この例では、文字列 `balance` と署名者の公開鍵から、ユーザーごとに 1 つの残高アカウントを導出します:
+
+```solidity Solidity
+mapping(address => uint256) public balances;
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+## Solidity コントラクトを移植する [#port-a-contract]
+
+このウォークスルーでは、小さな投票コントラクトを移植します。Solidity 版では、候補者ごとの得票数を mapping に保存し、コンストラクタで候補者リストを設定し、投票用の関数を 1 つ公開します:
+
+```solidity
+contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}
+```
+
+<Steps>
+<Step title="関数を instructions にマッピングする">
+
+コンストラクタは `init_candidate` に、`voteForCandidate` は `vote_for_candidate` になります。各 instruction は、必要なアカウントを列挙するコンテキストを受け取ります。
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="得票を保存するアカウントを定義する">
+
+`votesReceived` mapping を `Candidate` アカウント型に置き換えます。`InitSpace` が、アカウントに必要なバイト数を計算します。
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}
+```
+
+</Step>
+<Step title="候補者ごとに 1 つのアカウントを導出する">
+
+候補者名を PDA の seed として使います。`init` がアカウントを作成し、`payer` が rent のデポジットを支払い、`space` はディスクリミネータ用に 8 バイトを追加します。ディスクリミネータとは、Anchor が各アカウントの先頭に書き込み、その型を識別するタグです。seed は最大 32 バイトなので、それより長い名前はハッシュ化します。ここでは示していない `VoteCandidate` コンテキストは、`init` の代わりに `mut` を使い、同じ seed を使用します。
+
+```rust
+#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="候補者を追加できる人を制限する">
+
+Solidity のコンストラクタは、デプロイヤーのために 1 回だけ実行されます。Solana の instruction は誰でも呼び出せるため、`init_candidate` は署名者が owner であることを確認します。このチェックが、コンストラクタと `onlyOwner` の両方の代わりになります。`OnlyOwnerError` はカスタムのエラー enum で、ここでは示していません。
+
+```rust
+const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}
+```
+
+</Step>
+<Step title="デプロイして投票する">
+
+`anchor init` でプロジェクトを作成し、プログラムコードを追加して、`OWNER` 定数をテストを実行するウォレットのアドレスに設定します。`anchor build` を実行し、続いて `anchor test` でローカルの validator にデプロイし、テストから `init_candidate` と `vote_for_candidate` を呼び出します。この流れは、[最初のプログラムをビルドする](/developers/docs/programs/build-first-program)で順を追って説明しています。
+
+</Step>
+<Step title="結果を読み取る">
+
+クライアントから `Candidate` アカウントを取得します。Anchor のテストでは、`program.account.candidate.all()` が各候補者とその得票数を返します。
+
+</Step>
+</Steps>
+
+<Note>
+
+**view 関数はどうなったのか?**
+
+`validCandidate` はもう不要です。候補者アカウントが存在しない場合、`vote_for_candidate` が失敗するためです。`votesReceived` のゲッターはクライアント側に移り、クライアントが `Candidate` アカウントを直接読み取ります。
+
+</Note>
+
+## セキュリティチェックリスト [#security]
+
+リエントランシーは、EVM のセキュリティレビューにおける定番の項目です。Solana では、呼び出し側が渡すアカウントと instruction data を制御できるため、主な項目はアカウントと CPI の検証です。移行したプログラムをデプロイする前に、各項目を確認してください。
+
+- すべてのアカウントについて、owner、アドレスまたは PDA の seed、ディスクリミネータ、データ長、そして instruction 内の他のアカウントとの関係を検証します。
+- 各 authority を、明示的な署名者または検証済みの PDA として要求します。暗黙の `msg.sender` は存在しません。
+- instruction が別々の残高、vault、設定アカウントを想定している場合は、重複した変更可能アカウントを拒否します。
+- 呼び出し側がプログラムやアカウントを差し替えられないよう、CPI の呼び出し先を想定されるプログラム ID に固定します。
+- 特に `init_if_needed` などのヘルパーを使う場合は、初期化が 2 回実行されないよう保護します。
+- アカウントを閉じるときは、lamport を引き出し、状態を closed にマークして、同じトランザクション内で復活できないようにします。
+- checked math を使用し、トークンの decimals、mint のアドレス、Token Program が Solidity での前提と一致していることを確認します。
+- アカウントの差し替え、署名者のなりすまし、任意の CPI プログラム ID、重複した書き込み可能アカウント、再初期化、アカウントのクローズ、CPI 後の古い読み取りをテストします。
+
+## コンセンサスとファイナリティ [#consensus]
+
+Ethereum と Solana はどちらも Proof of Stake (PoS) を使用しています。validator はトークンをステークして、ブロックを生成し、それに投票する権利を得ます。両チェーンは、validator が合意に至る方法と、ブロックがファイナルになるまでの時間が異なります。
+
+<Columns cols={2}>
+<Card title="Ethereum のファイナリティ">
+
+**約 13 分。** Gasper における 2 epoch 分のアテステーション。
+
+</Card>
+<Card title="Solana のファイナリティ">
+
+**約 150 ミリ秒。** Alpenglow における Votor の投票 1〜2 ラウンド。
+
+</Card>
+</Columns>
+
+### Ethereum: Gasper
+
+Ethereum は Proof of Work で開始し、2022 年 9 月の Merge で Proof of Stake に移行しました。そのコンセンサスアルゴリズムである Gasper は、2 つの要素で構成されています:
+
+- **LMD-GHOST** はフォーク選択ルールです。複数のブロックが競合すると、validator がアテステーションを公開し、チェーンは各 validator の最新のアテステーションを数えて、最も多くのステークが支持するブランチをたどります。
+- **Casper-FFG** はファイナリティガジェットです。チェックポイントブロックを justified とし、2 つの epoch にわたってステークの 3 分の 2 がアテステーションを行った時点で finalized とします。
+
+### Solana: Alpenglow
+
+Alpenglow は Solana のコンセンサスプロトコルです。その投票コンポーネントである **Votor** は、1〜2 ラウンドの投票でブロックをファイナライズします:
+
+<Steps>
+<Step title="リーダーがブロックを生成する">
+
+その slot に割り当てられた validator がブロックを構築し、Turbine でブロードキャストします。
+
+</Step>
+<Step title="validator が投票する">
+
+validator は互いに直接投票を送信します。投票はブロック内のトランザクションではありません。
+
+</Step>
+<Step title="投票が証明書になる">
+
+投票は、ステーク加重の証明書に集約されます。1 ラウンドでステークの 80%、または 2 ラウンドそれぞれでステークの 60% が必要です。
+
+</Step>
+<Step title="ブロックがファイナルになる">
+
+ファイナライズ証明書を持つブロックはファイナルです。これを覆すには、ステークの 20% 超がプロトコルに反して行動する必要があります。
+
+</Step>
+</Steps>
+
+Alpenglow は 2026 年 10 月に Mainnet で Tower BFT を置き換えました。Tower BFT は Practical Byzantine Fault Tolerance (PBFT) の派生で、Proof of History (PoH) を共有クロックとして使用し、投票をオンチェーンのトランザクションとして記録していました。Votor がその投票レイヤーを置き換え、Proof of History は validator が合意に至る仕組みの一部ではなくなりました。
+
+Alpenglow にはもう 1 つのコンポーネント **Rotor** がありますが、計画段階でまだ稼働していません。Solana は現在も、ツリー型のブロードキャストプロトコルである Turbine でブロックを伝播しています。Rotor は、これを単一のリレーレイヤーで置き換え、リーダーと他の validator の間のネットワークホップを削減します。
+
+<Note>
+
+**アプリへの影響**
+
+署名、送信、トランザクションの読み取りは従来どおりに動作し、ファイナリティはより早く到達します。どのレベルを待つべきかについては、[コミットメントレベル](#transactions)を参照してください。
+
+</Note>
+
+| 役割 | Ethereum | Solana |
+| --- | --- | --- |
+| シビル耐性 | Proof of Stake (2022 年以前は Proof of Work) | Proof of Stake |
+| ファイナリティ | Casper-FFG チェックポイント | Votor 証明書 |
+| 投票とフォーク選択 | LMD-GHOST アテステーション | Votor の投票 (Alpenglow 以前は PoH を用いた Tower BFT) |
+| ブロック伝播 | Gossip | Turbine (Rotor は計画中) |
+
+## クライアントとノード [#clients-and-nodes]
+
+どちらのネットワークにも複数の validator クライアントがあり、1 つの実装にバグがあっても被害を抑えられます。ソフトウェアの分割方法は両者で異なります。
+
+<Columns cols={2}>
+<Card title="Ethereum: validator ごとに 2 つのクライアント">
+
+- 実行クライアントは、トランザクションを受信して EVM で実行し、ステートを保持します。
+- コンセンサスクライアントは Proof of Stake を実行し、実行クライアントが検証したブロックについて合意します。
+
+</Card>
+<Card title="Solana: validator ごとに 1 つのクライアント">
+
+- 単一の validator クライアントが、トランザクションの実行、ブロックの生成、投票を行います。
+
+</Card>
+</Columns>
+
+### validator クライアント
+
+各クライアントを実行している Ethereum の validator の割合は、[clientdiversity.org](https://clientdiversity.org/#distribution) で追跡されています。
+
+| ネットワークと役割 | クライアント |
+| --- | --- |
+| Ethereum 実行 | Geth (Go)、Nethermind (C#)、Besu (Java)、Erigon (Go)、Reth (Rust) |
+| Ethereum コンセンサス | Lighthouse (Rust)、Prysm (Go)、Teku (Java)、Nimbus (Nim)、Lodestar (TypeScript) |
+| Solana validator | Agave (Rust)、Jito-Solana (Rust、Agave のフォーク)、Firedancer (C)、Sig (Zig) |
+
+### ノードの種類
+
+Ethereum は、保存する履歴の量に応じてノードを full、archive、light に分類します。Solana は、投票するかどうかで分類します。トランザクション量が多いため、すべてのノードが完全なレジャーを保持するのは現実的ではなく、履歴は外部アーカイブから提供されます。
+
+| 役割 | Ethereum | Solana |
+| --- | --- | --- |
+| コンセンサスで投票する | full node を実行する validator | 投票する validator |
+| アプリの読み取りに応答し、トランザクションを送信する | RPC エンドポイントの背後にある full node または archive node | RPC node: すべてのブロックを検証し、投票は行わない |
+| 完全な履歴を保持する | Archive node | Bigtable ベースのウェアハウスや Old Faithful などの外部アーカイブ |
+| ブロックヘッダーのみを検証する | Light node | 広く展開されている同等のものはない |
+
+どちらのチェーンのアプリケーションも、通常は RPC プロバイダー経由で読み書きします。Ethereum と Solana の両方に対応しているプロバイダーもあります。[Solana RPC プロバイダーの一覧](https://solana.com/rpc)を参照してください。
+
+## 次のステップ [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC 標準" href="/developers/docs/migrate-to-solana/ethereum/standards">
+
+移植しようとしている標準に相当する Solana の標準を探します。
+
+</Card>
+<Card title="Solana の ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Token Program でトークンを作成し、転送します。
+
+</Card>
+<Card title="クイックスタート" href="/developers/docs/quickstart" arrow>
+
+Solana で最初のトランザクションを送信します。
+
+</Card>
+</Columns>

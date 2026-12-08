@@ -1,0 +1,96 @@
+---
+title: Rilis Dana
+description:
+  Merilis token dari escrow ke wallet pengguna setelah memverifikasi bukti eksklusi SMT
+---
+
+Dipanggil oleh operator yang telah di-provision untuk merilis token escrow ke wallet Mainnet pengguna, dengan syarat adanya bukti eksklusi Sparse Merkle Tree yang valid untuk
+nonce penarikan.
+
+<Info>
+  Halaman ini mendokumentasikan desain Sparse Merkle Tree pada commit `c9e2240` solana-private-channels,
+  yaitu sumber program yang di-deploy ke devnet (lihat
+  [Instalasi](/developers/docs/tools/private-channels/quickstart/installation)).
+  Sejak commit `46a8e24` (2026-09-09), `main` upstream menggunakan bitmap
+  penarikan onchain, dan klien yang dihasilkan dari `main` tidak menyertakan
+  parameter SMT maupun `ResetSmtRoot`.
+</Info>
+
+## Akun
+
+| Akun                          | Writable | Signer | Deskripsi                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | Pembayar biaya                                                          |
+| `operator`                       |          | ✓      | Signer operator                                                    |
+| `instance`                       | ✓        |        | PDA instance escrow (root diperbarui onchain)                        |
+| `operator_pda`                   |          |        | PDA operator yang membuktikan bahwa signer telah di-provision                     |
+| `mint`                           |          |        | Mint token SPL                                                     |
+| `allowed_mint`                   |          |        | PDA AllowedMint - memvalidasi bahwa mint diizinkan pada instance ini |
+| `user_ata`                       | ✓        |        | associated token account milik penerima (tujuan)                 |
+| `instance_ata`                   | ✓        |        | associated token account milik escrow (sumber)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | PDA event authority untuk CPI `EmitEvent`                            |
+| `private_channel_escrow_program` |          |        | Escrow Program (referensi diri untuk CPI)                            |
+
+## Parameter
+
+| Parameter             | Tipe        | Deskripsi                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | Jumlah token yang akan dirilis                                   |
+| `user`                | `Pubkey`    | Wallet penerima di Mainnet                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | Root SMT yang diperbarui setelah menyertakan nonce penarikan ini      |
+| `transaction_nonce`   | `u64`       | Nonce unik yang mengidentifikasi leaf penarikan ini di SMT      |
+| `sibling_proofs`      | `[u8; 512]` | 16 hash sibling (masing-masing 32 byte) untuk bukti eksklusi SMT |
+
+## Nilai Kembali
+
+Mengembalikan `TransactionBuilder` yang dapat digunakan untuk membangun dan mengirim
+transaksi.
+
+## Contoh
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## Catatan Penting
+
+- Pemanggil harus berupa operator yang telah di-provision: `operator_pda` harus ada (dibuat oleh
+  `AddOperator`); PDA yang tidak valid akan memicu `InvalidOperatorPda`
+- `sibling_proofs` berukuran tepat 512 byte (16 × hash 32 byte, sesuai dengan tinggi
+  pohon SMT yaitu 16). Tipe klien yang dihasilkan menetapkan `siblingProofs` dan
+  `newWithdrawalRoot` sebagai `number[]`, jadi konversikan `Uint8Array` dengan
+  `Array.from(...)`
+- `new_withdrawal_root` adalah root SMT yang diperbarui setelah menyertakan nonce
+  penarikan ini. Hitung secara offchain sebelum memanggil
+- `transaction_nonce` harus valid untuk `Instance.current_tree_index`; nonce
+  yang tidak valid akan memicu `InvalidTransactionNonceForCurrentTreeIndex`
+- Program terlebih dahulu menjalankan `verify_smt_exclusion_proof`, yang membuktikan bahwa nonce
+  BELUM ada pada root saat ini, lalu menjalankan
+  `verify_smt_inclusion_proof` secara terpisah untuk membuktikan bahwa nonce SUDAH ada di
+  `new_withdrawal_root` yang diberikan pemanggil. Jika salah satu pemeriksaan gagal, akan memicu
+  `InvalidSmtProof`
+- Hanya setelah kedua pemeriksaan lolos, `Instance.withdrawal_transactions_root` diperbarui
+  secara atomik; nonce tidak dapat digunakan kembali
+- Memancarkan event melalui CPI `EmitEvent`

@@ -8,9 +8,9 @@ import { isPublishedUpgrade } from "@/lib/keystatic/upgrade-status";
 import { isUpgradeStage } from "@/lib/upgrades/stage";
 import {
   groupUpgradesByRelease,
-  type ReleaseInput,
   type UpgradeListItem,
 } from "@/lib/upgrades/group-by-release";
+import { getReleases } from "@/lib/upgrades/releases";
 import UpgradesClientPage from "./client-page";
 
 export const revalidate = 300;
@@ -46,6 +46,32 @@ function normalizeMetrics(value: unknown): UpgradeListItem["metrics"] {
     );
 }
 
+function normalizePhases(value: unknown): UpgradeListItem["phases"] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .map((item) => {
+      if (!isRecord(item)) {
+        return null;
+      }
+
+      const release = toStringValue(item.release);
+      if (!release || !isUpgradeStage(item.stage)) {
+        return null;
+      }
+
+      return {
+        release,
+        stage: item.stage,
+        subtitle: toStringValue(item.subtitle),
+        metric: normalizeMetrics([item.metric])[0] ?? null,
+      };
+    })
+    .filter((item): item is UpgradeListItem["phases"][number] => item !== null);
+}
+
 async function getPublishedUpgrades(): Promise<UpgradeListItem[]> {
   const slugs = await reader.collections.upgrades.list();
   const upgrades = await Promise.all(
@@ -69,40 +95,13 @@ async function getPublishedUpgrades(): Promise<UpgradeListItem[]> {
         metrics: normalizeMetrics(entry.metrics),
         release: toStringValue(entry.release) || null,
         order: typeof entry.order === "number" ? entry.order : null,
+        phases: normalizePhases(entry.phases),
       } satisfies UpgradeListItem;
     }),
   );
 
   return upgrades.filter(
     (upgrade): upgrade is UpgradeListItem => upgrade !== null,
-  );
-}
-
-async function getReleases(): Promise<ReleaseInput[]> {
-  const slugs = await reader.collections.releases.list();
-  const releases = await Promise.all(
-    slugs.map(async (slug: string) => {
-      const entry = (await reader.collections.releases.read(slug)) as Record<
-        string,
-        unknown
-      > | null;
-
-      if (!entry) {
-        return null;
-      }
-
-      return {
-        slug,
-        name: toStringValue(entry.name) || slug,
-        status: entry.status === "shipped" ? "shipped" : "planned",
-        expectedDate: toStringValue(entry.expectedDate) || null,
-        overview: toStringValue(entry.overview) || null,
-      } satisfies ReleaseInput;
-    }),
-  );
-
-  return releases.filter(
-    (release): release is ReleaseInput => release !== null,
   );
 }
 

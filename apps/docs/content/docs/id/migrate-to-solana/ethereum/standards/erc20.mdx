@@ -1,0 +1,362 @@
+---
+title: "ERC20 di Solana: Token Program"
+sidebarTitle: "ERC20: Token fungible"
+description: "Petakan ERC20 ke Token Program Solana: mint account, token account, transfer, persetujuan, dan Token Extensions, dengan contoh @solana/kit."
+type: guide
+---
+
+Di Ethereum, setiap token ERC20 adalah kontraknya sendiri. Di Solana, satu
+token program bersama menjalankan setiap token fungible, dan token baru berarti
+akun baru. Panduan ini memetakan setiap fungsi ERC20 ke padanannya di Solana.
+
+## Cara kerja token di Solana [#how-tokens-work]
+
+ERC20 adalah sebuah antarmuka. Setiap token men-deploy kontrak yang
+mengimplementasikannya dan menyimpan saldo setiap pemegang di dalam kontrak
+tersebut. Solana mengambil pendekatan sebaliknya: [Token Program](/developers/docs/tokens) di-deploy sekali saja, dan menyimpan setiap token serta
+setiap saldo di akun-akun terpisah.
+
+```mermaid
+flowchart TD
+    C["ERC20 contract<br/>One contract per token."]
+    C -->|holds| C0["Code<br/>transfer, approve, transferFrom"]
+    C -->|holds| C1["Storage<br/>Name, symbol, decimals, balances, allowances"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="18efa40e311d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+</div>
+
+<p className="sol-caption">Di Ethereum, satu kontrak ERC20 menyimpan semua saldo.</p>
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once, shared by every token"]
+    P -->|owns| P0["Mint account<br/>Supply, decimals, authorities"]
+    P -->|owns| P1["Token account<br/>Alice's balance"]
+    P -->|owns| P2["Token account<br/>Bob's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="36ca8c5b158d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+</div>
+
+<p className="sol-caption">Di Solana, Token Program menyimpan setiap saldo di akunnya sendiri.</p>
+
+Tiga jenis akun menggantikan kontrak tersebut:
+
+- Sebuah **mint account** merepresentasikan satu token. Alamatnya, yaitu alamat
+  mint, mengidentifikasi token seperti halnya alamat kontrak di Ethereum. Akun
+  ini menyimpan suplai, desimal, serta otoritas mint dan otoritas pembekuan.
+- Sebuah **token account** menyimpan saldo satu pemilik untuk satu mint.
+- Sebuah **associated token account (ATA)** adalah token account pada alamat yang
+  diturunkan dari pemilik, mint, dan token program milik mint tersebut, sehingga
+  siapa pun dapat menghitung di mana sebuah dompet menyimpan token tertentu.
+
+Solana memiliki dua token program. Token Program yang asli mencakup minting,
+transfer, dan delegasi. Token Extensions Program, yang juga disebut Token-2022,
+menyertakan instruksi yang sama dan menambahkan fitur opsional per mint.
+
+## Membuat token [#create-a-token]
+
+Anda membuat token dengan mengirim transaksi ke Token Program. Anda tidak perlu
+menulis kontrak dan tidak men-deploy apa pun. Dengan CLI `spl-token`, tiga
+perintah membuat mint, membuat token account Anda, dan melakukan mint 100
+token:
+
+```bash Terminal
+spl-token create-token
+spl-token create-account <MINT_ADDRESS>
+spl-token mint <MINT_ADDRESS> 100
+```
+
+| Langkah | Ethereum (ERC20) | Solana (Token Program) |
+| --- | --- | --- |
+| Menulis token | Menulis atau mengimpor kontrak Solidity, sering kali dari OpenZeppelin. | Tidak ada yang perlu ditulis. Token Program sudah ter-deploy. |
+| Deploy | Kompilasi dan deploy kontrak. Alamat kontrak mengidentifikasi token. | Buat mint account. Alamat mint mengidentifikasi token. |
+| Mint suplai | Panggil konstruktor atau fungsi `mint`. | Otoritas mint mengirim instruksi mint ke sebuah token account. |
+| Menerima | Alamat mana pun dapat memiliki saldo di penyimpanan kontrak. | Penerima membutuhkan token account untuk mint tersebut. Pengirim dapat membuatnya dalam transaksi yang sama. |
+| Mengubah perilaku | Upgrade melalui proxy atau deploy kontrak baru. | Aktifkan ekstensi saat membuat mint, atau tulis program terpisah. |
+| Audit | Setiap kontrak token memerlukan peninjauannya sendiri. | Setiap token menjalankan salah satu dari dua token program yang telah diaudit. Program transfer hook adalah kode kustom dan memerlukan peninjauannya sendiri. |
+
+## Fungsi ERC20 di Solana [#function-map]
+
+Setiap fungsi ERC20 dipetakan ke sebuah field yang Anda baca dari akun atau
+sebuah instruksi yang Anda kirim ke Token Program.
+
+| ERC20 | Solana | Cara pemetaan |
+| --- | --- | --- |
+| `name()`, `symbol()` | Metadata token | Baca nama dan simbol dari metadata token, yang disimpan di akun metadata Metaplex atau di mint dengan ekstensi metadata. |
+| `decimals()` | Field mint account | Baca `decimals` dari mint account. |
+| `totalSupply()` | Field mint account | Baca `supply` dari mint account. |
+| `balanceOf()` | Jumlah di token account | Turunkan associated token account milik pemilik untuk mint tersebut dan baca jumlahnya. Akun yang tidak ada berarti saldo 0. Untuk menyertakan token account lain yang dimiliki pemilik, gunakan `getTokenAccountsByOwner`. |
+| `transfer()` | `TransferChecked` | Pindahkan token antara dua token account dari mint yang sama. Pemilik menandatangani. |
+| `approve()` | `ApproveChecked` | Tetapkan satu delegasi dan jumlah yang didelegasikan pada sebuah token account. |
+| `transferFrom()` | `TransferChecked` yang ditandatangani oleh delegasi | Delegasi menandatangani instruksi transfer yang sama dan membelanjakan dari jumlah yang didelegasikan kepadanya. |
+| `allowance()` | Field token account | Baca `delegate` dan `delegated_amount` dari token account. |
+
+## Membaca data token [#read-token-data]
+
+Fungsi view ERC20 menjadi pembacaan akun. Ambil mint account untuk mendapatkan
+desimal dan suplai, lalu ambil associated token account milik pemilik untuk
+mendapatkan saldo. Contoh ini menggunakan `@solana/kit` dan
+`@solana-program/token` dengan mint di bawah Token Program yang asli. Untuk mint
+Token Extensions, berikan alamat program tersebut sebagai `tokenProgram`. Pemilik
+mint account menunjukkan program mana yang digunakannya.
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import {
+  fetchMint,
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("<MINT_ADDRESS>");
+const owner = address("<WALLET_ADDRESS>");
+
+// decimals() and totalSupply()
+const { data } = await fetchMint(rpc, mint);
+console.log(data.decimals, data.supply);
+
+// balanceOf(owner)
+const [tokenAccount] = await findAssociatedTokenPda({
+  owner,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const { value } = await rpc.getTokenAccountBalance(tokenAccount).send();
+console.log(value.amount);
+```
+
+Nama dan simbol bukan field dari mint. Sebuah token menyimpannya di salah satu
+dari dua tempat: akun [Metaplex Token Metadata](/developers/docs/tokens/metaplex) yang terhubung ke mint, atau [ekstensi
+metadata](/developers/docs/tokens/extensions/metadata) pada mint Token Extensions. Untuk mint yang menggunakan metadata Metaplex:
+
+```ts
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+// name() and symbol()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol);
+```
+
+## Mentransfer token [#transfer]
+
+Transfer memindahkan token dari token account pengirim ke token account
+penerima. Kedua akun harus ada, sehingga transfer ke pemegang baru biasanya
+membawa dua instruksi dalam satu transaksi.
+
+<Steps>
+<Step title="Turunkan token account">
+
+Hitung associated token account milik pengirim dan penerima dari masing-masing
+pemilik dan mint.
+
+</Step>
+<Step title="Buat akun penerima">
+
+Tambahkan instruksi create yang idempoten. Instruksi ini tidak melakukan apa
+pun jika akun sudah ada. Jika belum ada, pembayar mendanai deposit rent, yaitu saldo SOL yang dapat
+dikembalikan dan membayar penyimpanan akun tersebut.
+
+</Step>
+<Step title="Transfer">
+
+Tambahkan `TransferChecked`, yang memverifikasi mint dan desimal sebelum
+memindahkan token.
+
+</Step>
+<Step title="Kirim satu transaksi">
+
+Kedua instruksi berhasil atau gagal bersamaan.
+
+</Step>
+</Steps>
+
+```ts
+const [source] = await findAssociatedTokenPda({
+  owner: sender.address,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [destination] = await findAssociatedTokenPda({
+  owner: recipient,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+const instructions = [
+  // Creates the recipient's token account only if it does not exist yet.
+  getCreateAssociatedTokenIdempotentInstruction({
+    payer: sender,
+    ata: destination,
+    owner: recipient,
+    mint,
+  }),
+  getTransferCheckedInstruction({
+    source,
+    mint,
+    destination,
+    authority: sender,
+    amount: 1_000_000n, // 1 token with 6 decimals
+    decimals: 6,
+  }),
+];
+```
+
+<Note>
+
+**Jumlah dalam satuan dasar**
+
+Instruksi menerima jumlah berupa bilangan bulat dalam satuan terkecil token.
+Untuk mint dengan 6 desimal, 1 token adalah `1_000_000n`. Lihat [Mentransfer token](/developers/docs/tokens/basics/transfer-tokens) untuk kode yang menandatangani dan mengirim transaksi.
+
+</Note>
+
+## Persetujuan dan delegasi [#approvals]
+
+Solana memiliki model persetujuan, tetapi Anda lebih jarang membutuhkannya.
+Alur ERC20 seperti swap memerlukan transaksi `approve` yang diikuti panggilan
+yang menjalankan `transferFrom`. Di Solana, pengguna menandatangani transaksi
+yang memanggil program, dan tanda tangan itu memungkinkan program mentransfer
+dari token account pengguna dalam transaksi yang sama, sehingga sebagian besar
+alur tidak memerlukan allowance yang berlaku terus-menerus.
+
+Ketika alamat lain harus membelanjakan di kemudian hari, misalnya untuk
+langganan atau escrow, setujui alamat tersebut sebagai [delegasi](/developers/docs/tokens/basics/approve-delegate):
+
+<Columns cols={2}>
+<Card title="Allowance ERC20">
+
+- Satu allowance per pemilik dan spender, dengan jumlah spender yang tidak dibatasi.
+- Disimpan di kontrak token.
+- Persetujuan tanpa batas umum dilakukan dan tetap aktif hingga dicabut.
+
+</Card>
+<Card title="Delegasi Solana">
+
+- Satu delegasi dan satu jumlah yang didelegasikan per token account.
+- Disimpan di token account.
+- Persetujuan baru menggantikan delegasi dan jumlah sebelumnya.
+
+</Card>
+</Columns>
+
+```ts
+const approve = getApproveCheckedInstruction({
+  source, // the sender's token account
+  mint,
+  delegate, // address allowed to spend
+  owner: sender, // the token account owner signs the approval
+  amount: 1_000_000n,
+  decimals: 6,
+});
+```
+
+Pemilik, atau delegasi itu sendiri, menghapus delegasi dengan instruksi
+[`Revoke`](/developers/docs/tokens/basics/revoke-delegate). Jika sebuah program membutuhkan kustodi atas beberapa
+pengguna, simpan token di token account yang dimiliki oleh Program Derived Address (PDA), yaitu alamat yang hanya dapat
+ditandatangani oleh program, alih-alih mengumpulkan delegasi.
+
+## Melampaui ERC20: Token Extensions [#token-extensions]
+
+Proyek ERC20 menambahkan fitur dengan mengubah kontrak. Di Solana, [Token Extensions Program](/developers/docs/tokens/extensions) menyediakan fitur-fitur umum sebagai opsi yang dapat Anda aktifkan pada mint:
+
+<Columns cols={3}>
+<Card title="Metadata" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+Simpan nama, simbol, dan URI langsung di mint.
+
+</Card>
+<Card title="Biaya transfer" href="/developers/docs/tokens/extensions/transfer-fees" arrow>
+
+Tahan sejumlah biaya pada setiap transfer.
+
+</Card>
+<Card title="Transfer hook" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+Panggil program Anda sendiri pada setiap transfer untuk menerapkan aturan kustom.
+
+</Card>
+<Card title="Delegasi permanen" href="/developers/docs/tokens/extensions/permanent-delegate" arrow>
+
+Beri satu otoritas hak untuk mentransfer atau membakar token dari akun mana pun milik mint tersebut.
+
+</Card>
+<Card title="Dapat dijeda" href="/developers/docs/tokens/extensions/pausable" arrow>
+
+Izinkan sebuah otoritas menjeda transfer, minting, dan pembakaran untuk mint tersebut.
+
+</Card>
+<Card title="Tidak dapat ditransfer" href="/developers/docs/tokens/extensions/non-transferrable-tokens" arrow>
+
+Terbitkan token yang tidak dapat dipindahkan oleh pemegangnya.
+
+</Card>
+</Columns>
+
+<Warning>
+
+**Pilih ekstensi sebelum membuat mint**
+
+Sebagian besar ekstensi tidak dapat ditambahkan setelah akun diinisialisasi.
+Tentukan sejak awal ekstensi mana yang dibutuhkan token.
+
+</Warning>
+
+## Pertimbangan [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC20: Satu kontrak per token">
+
+- Setiap token dapat mengubah perilaku apa pun melalui kodenya sendiri.
+- Integrator harus memeriksa bahwa setiap kontrak mengikuti antarmuka.
+- Setiap token baru berarti satu deployment, dan logika kustom memerlukan audit.
+- Mengindeks semua token berarti melacak banyak kontrak.
+
+</Card>
+<Card title="Token Program: Program bersama untuk setiap token">
+
+- Token berbagi satu set instruksi, sehingga integrasi dasar berfungsi dengan mint apa pun.
+- Token baru adalah sebuah transaksi, bukan deployment.
+- Perilaku kustom terbatas pada ekstensi atau program terpisah. Integrator
+  memeriksa ekstensi apa yang digunakan sebuah mint, karena biaya transfer,
+  transfer hook, dan delegasi permanen mengubah perilaku transfer.
+- Setiap pemegang membutuhkan satu token account per mint, yang didanai dengan deposit rent.
+
+</Card>
+</Columns>
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="Panduan cepat token" href="/developers/docs/tokens/quickstart" arrow>
+
+Buat dan transfer token di Devnet.
+
+</Card>
+<Card title="ERC721 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Petakan koleksi NFT ke mint dan metadata.
+
+</Card>
+<Card title="ERC3643 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc3643">
+
+Terbitkan token dengan izin menggunakan Token Extensions.
+
+</Card>
+</Columns>

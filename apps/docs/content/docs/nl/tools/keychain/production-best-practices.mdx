@@ -1,68 +1,106 @@
 ---
 title: Best practices voor productie
 description:
-  Beheer Keychain-ondertekeningsbackends veilig in productie — scheiding van
-  verantwoordelijkheden, sleutelrotatie, minimale toegangsrechten,
-  beschikbaarheid, transportbeveiliging, monitoring en audit.
+  Beheer Keychain-signing-backends veilig in productie, met aandacht voor functiescheiding, sleutelrotatie, toegang met minimale rechten, beschikbaarheid, transportbeveiliging, monitoring en audit.
 related:
-  - /docs/tools/keychain/choosing-a-backend
-  - /docs/payments/production-readiness
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
 ---
 
-Keychain abstraheert de ondertekeningsbackend, maar het beheren van een
-ondertekenaar in productie blijft uw verantwoordelijkheid. Deze praktijken zijn
-van toepassing op alle backends; zie
-[Een backend kiezen](/docs/tools/keychain/choosing-a-backend) voor het
-selecteren van een backend.
+Keychain abstraheert de signing-backend, maar het beheren van een signer in productie
+blijft de verantwoordelijkheid van de operator. Deze werkwijzen gelden voor alle backends;
+zie [Een backend kiezen](/developers/docs/tools/keychain/choosing-a-backend) voor
+het kiezen van een backend.
 
-## Scheid hete en koude ondertekenaars
+## Scheid hot en cold signers
 
-Gebruik een operationele ondertekenaar met laag saldo ("hot") voor frequente,
-geautomatiseerde transacties, en een afzonderlijke ondertekenaar met hoge waarde
-("cold") voor schatkistbewegingen. Ondersteun de koude ondertekenaar met
-MPC-bewaring of een cloud-HSM en vereist goedkeuringsbeleid voordat deze
-ondertekent. Omdat de interface identiek is, kan elke rol een andere backend
-gebruiken zonder de aanroeplocaties te wijzigen.
+Gebruik een operationele ("hot") signer met een laag saldo voor frequente, geautomatiseerde
+transacties, en een aparte ("cold") signer met hoge waarde voor treasury-transacties.
+Ondersteun de cold signer met MPC-custody of een cloud-HSM en vereis goedkeuringsbeleid
+voordat deze tekent. Omdat de interface identiek is, kan elke rol een
+andere backend gebruiken zonder dat de aanroepplekken wijzigen.
 
-## Roteer sleutels doelbewust
+## Roteer sleutels weloverwogen
 
-Op Solana is de ondertekeningssleutel _het_ accountadres, dus het roteren van
-een sleutel levert een nieuw adres op. Plan rotatie als een migratie: voorzie
-een nieuwe sleutel, wijs de relevante bevoegdheden (of verplaats fondsen) toe
-aan het nieuwe adres en zet de oude vervolgens buiten gebruik. Gebruik
-afzonderlijke sleutels per omgeving zodat devnet-sleutels nooit opnieuw worden
-gebruikt op mainnet.
+Bij een keypair-account is het adres de publieke sleutel, dus leidt het roteren van de sleutel
+tot een nieuw adres. Plan rotatie als een migratie: richt een nieuwe sleutel in, wijs de
+relevante autoriteiten toe aan het nieuwe adres (of verplaats de tegoeden) en zet daarna de oude
+sleutel buiten gebruik. Gebruik aparte sleutels per omgeving, zodat devnet-sleutels nooit op
+mainnet worden hergebruikt.
 
-## Verleen minimale toegangsrechten
+## Verleen toegang met minimale rechten
 
-Beperk de inloggegevens van elke backend tot het minimum dat nodig is om te
-ondertekenen. Voor AWS KMS zijn dat `kms:Sign` en `kms:DescribeKey` op de
-specifieke sleutel; geef de voorkeur aan IAM-rollen boven statische
-inloggegevens. Pas hetzelfde principe toe op Vault-beleid en beheerde
-wallet-API-sleutels.
+Beperk de inloggegevens van elke backend tot het minimum dat nodig is om te tekenen. Voor AWS KMS
+zijn dat `kms:Sign`, `kms:DescribeKey` en `kms:GetPublicKey` op de specifieke sleutel
+(de beschikbaarheidscontrole gebruikt de laatste twee); geef de voorkeur aan IAM-rollen boven statische
+inloggegevens. Pas hetzelfde principe toe op Vault-beleid en API-sleutels van beheerde
+wallets.
 
 ## Plan voor beschikbaarheid
 
-Externe backends zijn afhankelijk van een netwerkdienst. Roep `isAvailable()`
-aan voordat u vertrouwt op een ondertekenaar, pas nieuwe pogingen toe met
-terugval bij tijdelijke fouten en definieer een alternatief pad voor storingen.
-Keychain dwingt HTTPS af voor externe backends en past een standaard time-out
-voor verzoeken toe.
+Remote backends zijn afhankelijk van een netwerkservice. Controleer de beschikbaarheid voordat je op
+een signer vertrouwt (`isAvailable()` in TypeScript, `is_available()` in Rust en
+Python, en `IsAvailable(ctx)` in Go), probeer mislukte aanvragen die alleen tekenen opnieuw met backoff,
+en definieer een terugvalpad voor storingen. Probeer een backend die ook uitzendt (Crossmint,
+Fordefi native auto-modus) niet blindelings opnieuw: zie
+[Onbevestigde broadcasts afhandelen](#handle-unconfirmed-broadcasts).
+
+## Onbevestigde broadcasts afhandelen
+
+Crossmint en de native auto-modus van Fordefi tekenen en zenden server-side uit, dus een
+mislukte aanroep betekent niet dat er niets is aangekomen. Wanneer de provider de
+transactie mogelijk heeft geaccepteerd, meldt Keychain `BROADCAST_UNCONFIRMED`
+(`SignerError::BroadcastUnconfirmed` in Rust). De fout bevat de transactie-id van de provider
+wanneer het aanmaken is geaccepteerd, en bevat altijd de idempotency-sleutel
+waaronder de aanmaakaanvraag is verstuurd, afgeleid van het bericht.
+
+- Stem eerst af met de provider aan de hand van de transactie-id voordat je iets
+  anders doet.
+- Het opnieuw versturen van de byte-identieke transactie is veilig: de idempotency-sleutel
+  dedupliceert deze.
+- Het opnieuw opbouwen van de transactie (bijvoorbeeld met een nieuwe blockhash) levert een nieuwe sleutel
+  op en dus een nieuwe overdracht.
 
 ## Bescherm geheimen en transport
 
-- Alle externe backends communiceren via HTTPS; niet-HTTPS-eindpunten worden
-  geweigerd.
-- Geef API-sleutels, tokens en inloggegevens op vanuit een secret manager of
-  omgevingsvariabelen — codeer ze nooit hard of sla ze op in versiebeheer.
-- Keychain zuivert foutmeldingen om te voorkomen dat geheimen in logs
-  terechtkomen; houd uw eigen logging vrij van onbewerkte inloggegevens en
-  sleutelmateriaal.
+- Remote backends dwingen HTTPS af op geconfigureerde basis-URL's, weigeren redirects en
+  passen een standaard time-out voor aanvragen toe. Vault is geen uitzondering: elke taal weigert
+  standaard een plain-HTTP-adres, ook een loopback `vault server -dev`. Voor
+  lokale ontwikkeling voer je `vault server -dev-tls` uit en vertrouw je het CA-certificaat dat het
+  afdrukt als `VAULT_CACERT`. Alleen Rust en Go kunnen kiezen voor plain HTTP:
+  - Rust: bouw de signer met `VaultSigner::with_client_builder`. Dit behoudt het
+    no-redirect-beleid en laat TLS over aan de builder die je meegeeft.
+  - Go: stel `HTTPClient` in in `vault.Config`. Een client die je zelf aanlevert slaat de HTTPS-
+    en redirectcontroles over, dus weiger redirects in de `CheckRedirect` ervan.
+  - TypeScript en Python hebben geen plain-HTTP-optie. Gebruik `vault server -dev-tls`.
+- Lever API-sleutels, tokens en inloggegevens aan vanuit een secret manager of omgevingsvariabelen.
+  Hardcode ze nooit en commit ze nooit naar versiebeheer.
+- Keychain saneert foutreacties om te voorkomen dat geheimen in logs lekken; houd
+  je eigen logging vrij van onbewerkte inloggegevens en sleutelmateriaal.
 
-## Ondertekening monitoren en controleren
+## Bewaak en audit het tekenen
 
-Volg het succespercentage, de latentie en het aantal mislukkingen bij het
-ondertekenen, en stel meldingen in voor pieken — zie de statistieken in
-[Productiegereedheid](/docs/payments/production-readiness#monitoring). Schakel
-provider-side auditlogboeken in (KMS, Vault of bewaarder) en vergelijk deze met
-de transacties die uw applicatie indient.
+Volg het slagingspercentage, de latentie en het aantal fouten van het tekenen, en stel waarschuwingen in voor pieken.
+Zie de metrics in
+[Productiegereedheid](/developers/docs/tools/security#monitoring).
+Schakel auditlogs aan de kant van de provider in (KMS, Vault of custodian) en stem ze af
+met de transacties die je applicatie indient.
+
+## Weet wat Keychain controleert
+
+- Keychain valideert de signing-hop, niet je transactie: er is geen
+  simulatie, geen controle van de transactie-inhoud en geen policy-engine. Dwing dit af
+  in je applicatie of in de beleidsinstellingen van de provider.
+- De native handmatige modus van Fordefi herschrijft de transactie (blockhash, Compute Budget-
+  feeinstructies) voordat deze wordt getekend. Ga verder met de transactie die wordt teruggegeven,
+  nooit met degene die je hebt ingediend, en laat die vóór elke andere signer lopen.
+- Rust zet tussenliggende sleutelbuffers op nul (zeroize); Python en Go kunnen dat niet. Behandel bij de Memory-
+  backend in die talen het volledige procesgeheugen als gevoelig.
+- Bij Ledger is het scherm van het apparaat de enige betrouwbare beschrijving van wat er
+  wordt getekend. Schakel de feature `unsafe-debug` of `TRACE`-logging voor
+  `solana_remote_wallet` in productie niet in, aangezien beide details van apparaat en transactie
+  loggen.
+
+Zie het
+[beveiligingsmodel](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)
+voor het volledige plaatje.

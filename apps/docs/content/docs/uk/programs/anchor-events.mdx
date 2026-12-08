@@ -1,0 +1,252 @@
+---
+title: Події Anchor
+sidebarTitle: "Події Anchor"
+description:
+  Визначення, генерація, декодування, підписка, версіювання та тестування подій Anchor, а також рекомендації щодо усічення журналів і CPI-подій.
+type: guide
+prerequisites:
+  - /developers/docs/programs
+  - /developers/docs/programs/idls
+related:
+  - /developers/docs/core/transactions/transaction-introspection
+---
+
+Події Anchor — це типізовані записи, серіалізовані за допомогою Borsh, які входять до IDL програми.
+Вони дають змогу клієнтам інтерпретувати активність програми без розбору зрозумілих людині
+повідомлень журналу.
+
+Події корисні для індексації та сповіщень, але вони не є станом програми. Зберігайте в акаунті
+будь-яке значення, яке програма має прочитати знову, а події розглядайте як запис,
+похідний від успішної транзакції.
+
+## Визначення та генерація події
+
+Додайте `#[event]` до структури та викличте `emit!` після успішної зміни стану.
+
+```rust lib.rs
+use anchor_lang::prelude::*;
+
+// Replace with your program ID (`anchor keys sync` sets it for you)
+declare_id!("11111111111111111111111111111111");
+
+#[program]
+pub mod payments {
+    use super::*;
+
+    pub fn record_payment(ctx: Context<RecordPayment>, amount: u64) -> Result<()> {
+        emit!(PaymentRecorded {
+            authority: ctx.accounts.authority.key(),
+            amount,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct RecordPayment<'info> {
+    pub authority: Signer<'info>,
+}
+
+#[event]
+pub struct PaymentRecorded {
+    pub authority: Pubkey,
+    pub amount: u64,
+}
+```
+
+`emit!` записує байти події за допомогою системного виклику Solana `sol_log_data`. Журнали
+транзакції показують результат як `Program data: <base64>`. Закодоване значення починається з
+дискримінатора події, за яким ідуть її поля, серіалізовані за допомогою Borsh.
+
+Робіть події компактними. Великі рядки та вектори споживають обчислювальні ресурси, збільшують
+метадані транзакції та з більшою ймовірністю постраждають від усічення журналів.
+
+## Вибір між подіями в журналі та CPI-подіями
+
+Anchor підтримує два шляхи генерації:
+
+| Шлях        | Місце зберігання                  | Компроміс                                               |
+| ----------- | --------------------------------- | ------------------------------------------------------ |
+| `emit!`     | Журнали даних програми                 | Простіше й дешевше, але журнали можуть бути усічені         |
+| `emit_cpi!` | Внутрішні instruction data із CPI | Надійніші метадані, але з додатковими акаунтами та обчисленнями |
+
+Щоб використовувати CPI-події, увімкніть функцію `event-cpi` в Anchor:
+
+```toml Cargo.toml
+[dependencies]
+anchor-lang = { version = "1.1.2", features = ["event-cpi"] }
+```
+
+Потім позначте структуру акаунтів інструкції атрибутом `#[event_cpi]` і генеруйте подію
+з обробника, змінна контексту якого має назву `ctx`:
+
+```rust lib.rs
+pub fn record_payment(ctx: Context<RecordPayment>, amount: u64) -> Result<()> {
+    emit_cpi!(PaymentRecorded {
+        authority: ctx.accounts.authority.key(),
+        amount,
+    });
+    Ok(())
+}
+
+#[event_cpi]
+#[derive(Accounts)]
+pub struct RecordPayment<'info> {
+    pub authority: Signer<'info>,
+}
+```
+
+`#[event_cpi]` додає акаунти event authority та поточної програми, потрібні для підписаного
+self-CPI. CPI-події не можна отримувати через підписку Anchor на події журналу; натомість
+отримайте транзакцію та декодуйте відповідну внутрішню інструкцію.
+
+<Info>
+  **Використовуйте реєстр блокчейну як джерело істини**
+
+  Провайдери RPC можуть усікати журнали програм. Якщо пропуск події вплине на
+  баланси, дозволи чи інший критичний для коректності процес, виводьте
+  результат з акаунтів програми або з instruction data транзакції. Використовуйте події, щоб
+  зробити індексацію ефективною, а не як єдиний запис стану.
+</Info>
+
+## Підписка з TypeScript
+
+Поточний клієнт Anchor для TypeScript — `@anchor-lang/core`. Екземпляр `Program`,
+створений на основі IDL програми, може декодувати відповідні події журналу та доставляти
+їх через підписку RPC на журнали:
+
+```ts
+const listenerId = program.addEventListener(
+  "paymentRecorded",
+  (event, slot, signature) => {
+    console.log({ event, slot, signature });
+  },
+  "confirmed"
+);
+
+// Remove the websocket subscription when it is no longer needed.
+await program.removeEventListener(listenerId);
+```
+
+Передайте назву події в camelCase (`"paymentRecorded"`), оскільки клієнт TypeScript
+нормалізує назви з IDL. Назва в PascalCase ніколи не збігається й не спрацьовує без жодного повідомлення про помилку.
+Декодоване `event.name` теж у camelCase. Колбек отримує декодовані дані події,
+slot і підпис транзакції. Підписки охоплюють лише журнали, доставлені, поки з’єднання
+активне. Зберігайте оброблені підписи та донаповнюйте пропущені транзакції після розриву
+з’єднання, якщо споживачу потрібна повна історія.
+
+## Декодування журналів отриманої транзакції
+
+Для заповнення пропусків і разового аналізу отримайте транзакцію та передайте кожне
+корисне навантаження `Program data:` кодеру подій:
+
+```ts
+const transaction = await connection.getTransaction(signature, {
+  commitment: "confirmed",
+  maxSupportedTransactionVersion: 1
+});
+
+if (!transaction?.meta || transaction.meta.err) {
+  throw new Error("Transaction was not found or did not succeed");
+}
+
+for (const log of transaction.meta.logMessages ?? []) {
+  const prefix = "Program data: ";
+  if (!log.startsWith(prefix)) continue;
+
+  const decoded = program.coder.events.decode(log.slice(prefix.length));
+  if (decoded) console.log(decoded.name, decoded.data);
+}
+```
+
+`maxSupportedTransactionVersion: 1` дозволяє RPC повертати застарілі транзакції, а також
+транзакції версії 0 і версії 1. За нижчого значення отримання транзакції версії 1
+завершується помилкою `-32015` (версія транзакції не підтримується).
+
+Транзакція може викликати кілька програм. Для промислового парсера відстежуйте межі
+журналів `Program <address> invoke` та `success` або використовуйте парсер подій Anchor,
+щоб запис `Program data:` іншої програми не декодувався як ваш.
+Невдалі транзакції можуть зберігати журнали та внутрішні інструкції від роботи, виконаної
+до помилки, тому завжди відхиляйте метадані транзакції з ненульовим `err`
+перед індексацією будь-якої форми події. Підписка Anchor на журнали виконує цю перевірку
+перед викликом колбека події.
+
+Для події `emit_cpi!` знайдіть self-CPI у `meta.innerInstructions`,
+переконайтеся, що його ID програми — це ваша програма, і декодуйте з base58 його instruction
+data. Перш ніж відкидати будь-які байти, перевірте
+[`EVENT_IX_TAG_LE`](https://github.com/solana-foundation/anchor/blob/v1.1.2/lang/src/event.rs#L1-L3) з Anchor:
+
+```ts
+import bs58 from "bs58";
+
+const EVENT_IX_TAG_LE = Buffer.from("e445a52e51cb9a1d", "hex");
+const instructionData = Buffer.from(bs58.decode(innerInstruction.data));
+
+if (!instructionData.subarray(0, 8).equals(EVENT_IX_TAG_LE)) {
+  // This is an ordinary self-CPI, not an emit_cpi! event.
+  continue;
+}
+
+const eventData = instructionData.subarray(8).toString("base64");
+const decoded = program.coder.events.decode(eventData);
+```
+
+Перевірка і ID програми, і тега запобігає тому, щоб звичайний self-CPI
+був помилково сприйнятий як подія.
+
+## Версіювання схем подій
+
+За замовчуванням Anchor виводить 8-байтовий дискримінатор події з її назви.
+Anchor також підтримує явний дискримінатор через
+`#[event(discriminator = ...)]`. Дискримінатори мають залишатися унікальними в межах
+програми та стабільними для кожного клієнта, що декодує подію.
+
+Зміна полів згенерованої структури змінює її розташування Borsh. Для несумісної зміни
+схеми визначайте нову подію, наприклад `PaymentRecordedV2`, замість того щоб
+непомітно змінювати `PaymentRecorded`. Продовжуйте генерувати стару подію протягом
+періоду міграції, якщо наявні індексатори досі від неї залежать.
+
+Для даних, що еволюціонують, віддавайте перевагу полям фіксованої ширини та ідентифікаторам,
+які дають індексатору змогу окремо отримувати розширені дані акаунта. Публікуйте оновлений
+IDL до або разом з оновленням програми, щоб споживачі могли одразу декодувати нову подію.
+
+## Тестування подій
+
+Тестуйте декодований контракт, а не рядок base64. Зареєструйте слухача до надсилання
+інструкції, перевірте декодовані поля та підпис транзакції і завжди видаляйте слухача:
+
+```ts
+let listenerId = 0;
+const received = new Promise<{
+  event: { authority: PublicKey; amount: BN };
+  signature: string;
+}>((resolve) => {
+  listenerId = program.addEventListener(
+    "paymentRecorded",
+    (event, _slot, signature) => resolve({ event, signature }),
+    "confirmed"
+  );
+});
+
+try {
+  const signature = await program.methods.recordPayment(new BN(500)).rpc();
+  const result = await received;
+
+  assert.equal(result.signature, signature);
+  assert.equal(result.event.amount.toString(), "500");
+} finally {
+  await program.removeEventListener(listenerId);
+}
+```
+
+Також перевірте, що індексатор ігнорує байти подій, збережені в метаданих невдалих
+транзакцій, і додайте фікстуру для кожної підтримуваної версії події. Якщо ви використовуєте
+`emit_cpi!`, тестуйте декодування з `innerInstructions`, оскільки слухачі журналів не
+отримують ці події напряму.
+
+## Додаткові матеріали
+
+- [Документація Anchor щодо подій](https://www.anchor-lang.com/docs/features/events)
+- [Клієнт Anchor для TypeScript](https://www.anchor-lang.com/docs/clients/typescript)
+- [Вихідний код макросу подій Anchor](https://github.com/solana-foundation/anchor/blob/master/lang/attribute/event/src/lib.rs)
+- [Надсилання сповіщень у Telegram на основі подій Anchor](https://youtu.be/B9IFkFjB5qI) (відео, 5:49)
