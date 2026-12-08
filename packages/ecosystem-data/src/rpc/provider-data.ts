@@ -357,7 +357,8 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
       },
     },
     companyId: "orbitflare",
-{
+  },
+  {
     id: "publicnode",
     name: "PublicNode",
     url: "https://solana.publicnode.com/",
@@ -381,6 +382,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     },
     companyId: "allnodes",
   },
+  {
     id: "quicknode",
     name: "Quicknode",
     url: "https://www.quicknode.com/chains/solana",
