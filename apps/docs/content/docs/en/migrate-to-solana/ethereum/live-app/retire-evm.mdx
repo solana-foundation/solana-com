@@ -19,7 +19,8 @@ chains. Every step in this runbook exists to rule out both.
 <Card title="Freeze before you snapshot">
 
 Stopping your app does not stop onchain transfers. Pause transfers in the
-contract if you can, or check each item's owner again before you move it.
+contract if you can. Otherwise, burn each item first and mint it to whoever
+owned it at that moment.
 
 </Card>
 <Card title="Map addresses before you mint">
@@ -46,33 +47,38 @@ What the contract lets you burn decides who has to act:
 | --- | --- | --- |
 | The owner or an admin burn any token | Operator-run burn | Nothing |
 | Only holders burn, or approve a burner | Holder-run burn | Each holder signs a burn or an approval, usually on a migration page. Expect a long tail. |
-| Nobody burn | Void and remint | Nothing. The EVM tokens keep existing and can still trade elsewhere, so mark them void in your app and metadata, and state clearly that the app no longer honors them. |
+| Nobody burn | Void and remint | Nothing. Whoever owns an item at the snapshot block you announce gets it on Solana. The EVM tokens keep existing and can still trade elsewhere, so mark them void in your app and metadata, and state clearly that the app no longer honors them. |
 
 Test the burn path against a fork of mainnet before you announce dates. An
 owner burn that still checks token approval reverts on every token the owner
 does not hold.
 
 Check whether the contract can pause transfers, for example with a `pause`
-function. If it cannot, holders can still transfer or sell items after the
-snapshot, and you must check each item's owner again before you move it.
+function, and whether burns still work while it is paused. OpenZeppelin's
+`ERC721Pausable`, for example, blocks burns too. If you cannot burn while
+transfers are paused, an item can be sold right up to its burn, so burn each
+item before you mint it.
 
 ### Decide the order of mint and burn
 
 | Order | If it stops halfway | Use it when |
 | --- | --- | --- |
-| Mint, then burn | The item exists on both chains until the burn lands. Small batches keep the overlap to minutes, but unless transfers are paused onchain, the EVM copy can still be transferred or sold in that time. | Transfers are paused onchain, or you check each item's owner again just before you mint and before you burn. |
-| Burn, then mint | The holder has nothing until the mint succeeds. Retry the mint. | The EVM side cannot be frozen, so a second live copy is not acceptable even for minutes. |
+| Mint, then burn | The item exists on both chains until the burn lands. Small batches keep the overlap to minutes. | Transfers stay paused onchain until every burn lands. |
+| Burn, then mint | The holder has nothing until the mint succeeds. Retry the mint. | Transfers are not paused, or holders run their own burns. Mint to the `from` address in the burn's `Transfer` event, as [Choose who receives each item](#recipients) explains. |
 
 ## Phase 1: Announce and freeze [#freeze]
 
 1. Announce the dates in the app and in your usual channels, with enough notice
    for holders to act if they must. If holders run their own burns, include
-   the last day they can migrate and what happens to items left after it.
+   the last day they can migrate and what happens to items left after it. If
+   nobody can burn, include the snapshot block, and say that items bought after
+   it do not move to Solana with the buyer.
 2. Stop new activity on EVM in both the backend and the frontend: mints,
    listings, offers, swaps, and any other onchain actions.
-3. Pause transfers in the contract if it supports it. Stopping your app does
-   not stop holders transferring items directly or selling them on other
-   marketplaces, and signed orders made before the freeze can still fill.
+3. Pause transfers in the contract if it supports it, unless that also blocks
+   the burns you need. Stopping your app does not stop holders transferring
+   items directly or selling them on other marketplaces, and signed orders made
+   before the freeze can still fill.
 4. Finish everything in flight: pending reveals, unclaimed rewards, and pending
    payouts.
 5. Clear open marketplace orders from your database and UI. Signed orders on
@@ -94,14 +100,6 @@ classify every holder:
 Compare the snapshot with your database and resolve every difference before the
 first batch.
 
-If transfers are not paused onchain, an item can change owners after the
-snapshot. Read each item's owner again just before you mint it, and map the
-current owner instead if it has changed. Read it once more before you burn: if
-the item moved after you minted it, stop and resolve that item by hand, or you
-burn a token that belongs to someone who receives nothing on Solana. A
-holder-run burn avoids this, because it records the owner at the moment they
-burn or approve.
-
 <Note>
 
 **Tokens that represent offchain items**
@@ -113,6 +111,27 @@ Solana asset instead of creating a new record.
 
 </Note>
 
+### Choose who receives each item [#recipients]
+
+Unless transfers are paused onchain, an item can change owners after the
+snapshot. Your path decides which owner receives it on Solana:
+
+| Path | Who receives the item |
+| --- | --- |
+| Any burn, transfers paused | The owner in the snapshot. |
+| Any burn, transfers not paused | The owner when the item is burned: the `from` address in the burn's `Transfer(from, 0x0, tokenId)` event. Use the snapshot to plan and reconcile. |
+| Void and remint | The owner at the snapshot block you announced. |
+
+Checking `ownerOf` before an operator burn is not enough. The item can be sold
+between the check and the burn, and then you burn the buyer's token and the
+seller gets the Solana item. An approval to burn leaves the same gap, because
+the item can be sold after the holder approves.
+
+When you burn first, wait until the burn is final on the EVM chain before you
+mint, so a chain reorganization cannot undo it. If the owner at the burn is not
+the one in your snapshot, map the new owner to a Solana address, or mint to
+custody if you cannot.
+
 ## Phase 3: Map holders to Solana addresses [#address-mapping]
 
 EVM and Solana addresses are unrelated: neither can be derived from the other.
@@ -122,17 +141,26 @@ Use one of these mappings for every holder:
   provider that creates a Solana wallet for the same login, read it from the
   account. Create one for any user who does not have one before you mint.
 - **A signed claim.** The holder signs a message with their EVM key that names
-  the Solana address. Put the source address, the destination address, and both
-  chain names in the message, verify the signature on the server, and store it.
+  the Solana address. Put both addresses, both chain names, and a nonce from
+  your server in the message. Verify the signature on the server, accept each
+  nonce only once, and store the claim. Without a nonce, someone can resubmit an
+  old signature to send items to an address the holder has since replaced.
 - **Custody.** For holders you cannot map, mint to a custody wallet you control
   and release each item when its holder claims it.
 
-```text
-I authorize the migration of my collectibles to Solana.
+A signed claim can look like this:
 
+```text
+I authorize the migration of my items from Base to Solana.
+
+EVM chain: Base (chain ID 8453)
 EVM address: 0x...
 Solana recipient: <base58 address>
+Nonce: <single-use value from your server>
 ```
+
+You can also sign the same fields as EIP-712 typed data, which includes the
+chain ID in its domain.
 
 Validate every destination before you mint to it. It must be a valid base58
 address of 32 bytes and on the Ed25519 curve, because a PDA cannot sign and
@@ -145,8 +173,8 @@ chain-specific account type; send the user's items to their own wallet instead.
 ### Track every item
 
 Keep a row per item with its state, for example `pending`, `minted`, `burned`
-with the EVM transaction hash, and `verified`. Every job reads the state first
-and skips work already done.
+with the EVM transaction hash and the owner it was burned from, and `verified`.
+Every job reads the state first and skips work already done.
 
 A saved state alone does not make retries safe. A mint can land onchain after
 the job that sent it stops, before the job records it, and the next run would
@@ -240,10 +268,10 @@ so in the announcement. Then decommission:
 
 - Confirm the Solana app runs in production.
 - Check the EVM contract's burn rules and test the burn on a mainnet fork.
-- Check whether the contract can pause transfers.
+- Check whether the contract can pause transfers, and still burn while paused.
 - Choose the order of mint and burn.
-- Announce dates, freeze new EVM activity, and pause transfers onchain if you
-  can.
+- Announce dates, and the snapshot block if nobody can burn.
+- Freeze new EVM activity, and pause transfers onchain if you can.
 - Snapshot holders onchain at a fixed block and reconcile with the database.
 - Map every holder to a validated Solana wallet, or to custody.
 
@@ -254,8 +282,8 @@ so in the announcement. Then decommission:
   time.
 - Save each item's planned asset address before you send its mint, and check
   it onchain when a job resumes.
-- If transfers are not paused, check each item's owner again before you mint
-  and before you burn.
+- If you burn and transfers are not paused, burn each item first, wait until the
+  burn is final, and mint to the owner in the burn event.
 - Fund the mint payer for every asset.
 - Copy media and carry metadata, royalties, and provenance.
 - Re-point records keyed by token ID, and fix duplicate checks.
