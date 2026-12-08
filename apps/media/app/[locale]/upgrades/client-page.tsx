@@ -211,9 +211,14 @@ function UpgradeRows({ group }: { group: ReleaseGroup }) {
                       href={upgrade.externalUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="block w-fit text-[15px] font-semibold text-white/80 after:absolute after:inset-0 group-hover:underline"
+                      className="inline-flex w-fit items-center gap-1 text-[15px] font-semibold text-white/80 after:absolute after:inset-0 group-hover:underline"
                     >
                       {upgrade.title}
+                      <ArrowUpRight
+                        aria-hidden
+                        className="size-3.5 shrink-0 text-white/50 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5"
+                      />
+                      <span className="sr-only">{t("opensInNewTab")}</span>
                     </a>
                   ) : (
                     <span className="block w-fit text-[15px] font-semibold text-white/80">
