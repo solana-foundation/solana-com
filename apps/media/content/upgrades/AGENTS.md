@@ -347,7 +347,8 @@ A change that is planned for a version but has no article yet goes in
 Each item is a short YAML file: `title`, `simd` (such as `SIMD-0504`, blank
 while none is assigned), `url` (the proposal or its pull request), and
 `release`. `/upgrades` lists it under its version, after the articles, with a
-"Guide in progress" badge. It has no page; the row links to `url`.
+"Planned" badge. It has no page; the row links to `url`. Not every roadmap item
+gets an article.
 
 When the article for a roadmap item is published, delete the roadmap item in the
 same change, or the version lists the change twice.

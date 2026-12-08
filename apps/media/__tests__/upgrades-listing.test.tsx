@@ -173,7 +173,7 @@ describe("upgrade listing", () => {
       },
     ]);
 
-    expect(markup).toContain("Guide in progress");
+    expect(markup).toContain(">Planned<");
     expect(markup).toContain('href="https://github.com/example/simd/pull/504"');
     expect(markup).not.toContain('href="/upgrades/roadmap-');
     expect(markup).toContain("No Proposal Yet");
@@ -190,7 +190,6 @@ describe("upgrade listing", () => {
     ]);
 
     expect(markup).toContain("To be decided");
-    expect(markup).not.toContain("Guide in progress");
     expect(markup).not.toContain(">Planned<");
     expect(markup).toContain("opacity-60");
   });

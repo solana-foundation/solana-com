@@ -422,7 +422,7 @@ export default config({
           name: {
             label: "Title",
             description:
-              "A planned change that has no upgrade article yet. It is listed on /upgrades under its protocol version with a Guide in progress badge. Delete it once the article is published.",
+              "A planned change that has no upgrade article yet. It is listed on /upgrades under its protocol version with a Planned badge. Delete it once the article is published.",
             validation: { isRequired: true },
           },
         }),

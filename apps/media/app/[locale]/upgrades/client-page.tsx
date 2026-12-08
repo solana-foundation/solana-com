@@ -59,15 +59,14 @@ function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
 
 /**
  * Roadmap items have no article yet. In a version whose scope is still
- * undecided they read "To be decided"; elsewhere, "Guide in progress".
+ * undecided they read "To be decided"; elsewhere, "Planned".
  */
 function WipBadge({ tentative }: { tentative: boolean }) {
-  const t = useTranslations("upgrades.listing");
   const tStatus = useTranslations("upgrades.releaseStatus");
 
   return (
     <span className="inline-block max-w-full rounded-full border border-dashed border-white/25 px-2.5 py-0.5 text-xs font-medium text-white/60">
-      {tentative ? tStatus("tentative") : t("guideInProgress")}
+      {tentative ? tStatus("tentative") : tStatus("planned")}
     </span>
   );
 }
