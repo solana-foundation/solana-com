@@ -395,6 +395,12 @@ export default config({
           ],
           defaultValue: "planned",
         }),
+        tentative: fields.checkbox({
+          label: "To Be Decided",
+          description:
+            "Check while the version's scope is still undecided. /upgrades dims the whole version and labels it To be decided.",
+          defaultValue: false,
+        }),
         overview: fields.relationship({
           label: "Overview Article",
           collection: "upgrades",
@@ -402,6 +408,44 @@ export default config({
             "The upgrade article featured as this protocol version's overview.",
         }),
         description: fields.mdx({ label: "Description" }),
+      },
+    }),
+
+    roadmap: collection({
+      label: "Roadmap Items",
+      slugField: "title",
+      path: "content/roadmap/*",
+      format: { data: "yaml" },
+      columns: ["title", "simd"],
+      schema: {
+        title: fields.slug({
+          name: {
+            label: "Title",
+            description:
+              "A planned change that has no upgrade article yet. It is listed on /upgrades under its protocol version with a Guide in progress badge. Delete it once the article is published.",
+            validation: { isRequired: true },
+          },
+        }),
+        simd: fields.text({
+          label: "SIMD",
+          description:
+            'The proposal number, e.g. "SIMD-0504". Leave blank while none is assigned.',
+        }),
+        url: fields.text({
+          label: "Proposal URL",
+          description:
+            "The SIMD or its pull request. The row links here; leave blank for no link.",
+        }),
+        release: fields.relationship({
+          label: "Protocol Version",
+          collection: "releases",
+          validation: { isRequired: true },
+        }),
+        order: fields.integer({
+          label: "Order",
+          description:
+            "Manual sort position within the version. Lower numbers appear first.",
+        }),
       },
     }),
 

@@ -33,6 +33,7 @@ function group(overrides: Partial<ReleaseGroup>): ReleaseGroup {
     expectedDate: null,
     overview: null,
     clients: [],
+    tentative: false,
     upgrades: [],
     ...overrides,
   };

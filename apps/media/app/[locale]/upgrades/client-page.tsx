@@ -57,6 +57,21 @@ function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
   );
 }
 
+/**
+ * Roadmap items have no article yet. In a version whose scope is still
+ * undecided they read "To be decided"; elsewhere, "Guide in progress".
+ */
+function WipBadge({ tentative }: { tentative: boolean }) {
+  const t = useTranslations("upgrades.listing");
+  const tStatus = useTranslations("upgrades.releaseStatus");
+
+  return (
+    <span className="inline-block max-w-full rounded-full border border-dashed border-white/25 px-2.5 py-0.5 text-xs font-medium text-white/60">
+      {tentative ? tStatus("tentative") : t("guideInProgress")}
+    </span>
+  );
+}
+
 function StageFilter({
   stages,
   selected,
@@ -119,18 +134,23 @@ function ReleaseHeader({
       <Heading className="m-0 text-lg font-semibold tracking-[-0.3px] md:text-xl">
         {group.status === null ? t("unscheduled") : group.name}
       </Heading>
-      {group.status && (
-        <span
-          className={cn(
-            "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
-            group.status === "planned"
-              ? "border-[#14F195]/35 bg-[#14F195]/[0.08] text-[#14F195]"
-              : "border-white/10 bg-white/[0.04] text-white/70",
-          )}
-        >
-          {t(group.status)}
-        </span>
-      )}
+      {group.status &&
+        (group.tentative ? (
+          <span className="rounded-full border border-dashed border-white/25 px-2 py-0.5 text-[11px] font-semibold text-white/60">
+            {t("tentative")}
+          </span>
+        ) : (
+          <span
+            className={cn(
+              "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
+              group.status === "planned"
+                ? "border-[#14F195]/35 bg-[#14F195]/[0.08] text-[#14F195]"
+                : "border-white/10 bg-white/[0.04] text-white/70",
+            )}
+          >
+            {t(group.status)}
+          </span>
+        ))}
       {dateLabel && <span className="text-sm text-white/50">{dateLabel}</span>}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 md:ms-auto">
         {group.kind === "protocol" &&
@@ -179,12 +199,27 @@ function UpgradeRows({ group }: { group: ReleaseGroup }) {
                 className="group relative grid gap-x-6 gap-y-2 px-5 py-4 transition-colors hover:bg-white/[0.04] md:grid-cols-[minmax(0,1fr)_minmax(0,13rem)_minmax(0,13rem)] md:items-start"
               >
                 <div className="min-w-0">
-                  <Link
-                    href={`/upgrades/${upgrade.slug}`}
-                    className="block w-fit text-[15px] font-semibold after:absolute after:inset-0 group-hover:underline"
-                  >
-                    {upgrade.title}
-                  </Link>
+                  {!upgrade.wip ? (
+                    <Link
+                      href={`/upgrades/${upgrade.slug}`}
+                      className="block w-fit text-[15px] font-semibold after:absolute after:inset-0 group-hover:underline"
+                    >
+                      {upgrade.title}
+                    </Link>
+                  ) : upgrade.externalUrl ? (
+                    <a
+                      href={upgrade.externalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="block w-fit text-[15px] font-semibold text-white/80 after:absolute after:inset-0 group-hover:underline"
+                    >
+                      {upgrade.title}
+                    </a>
+                  ) : (
+                    <span className="block w-fit text-[15px] font-semibold text-white/80">
+                      {upgrade.title}
+                    </span>
+                  )}
                   {(upgrade.subtitle || upgrade.description) && (
                     <p className="m-0 mt-1 text-[13px] leading-5 text-[#ABABBA]">
                       {upgrade.subtitle || upgrade.description}
@@ -204,7 +239,11 @@ function UpgradeRows({ group }: { group: ReleaseGroup }) {
                   )}
                 </div>
                 <div className="md:text-end">
-                  <StageBadge stage={upgrade.stage} />
+                  {upgrade.wip ? (
+                    <WipBadge tentative={group.tentative} />
+                  ) : (
+                    <StageBadge stage={upgrade.stage} />
+                  )}
                 </div>
               </li>
             );
@@ -236,7 +275,12 @@ function ReleaseCard({
 
   if (!group.isCompleted) {
     return (
-      <section className={FRAME_CLASSES}>
+      <section
+        className={cn(
+          FRAME_CLASSES,
+          group.tentative && "border-dashed border-white/20 opacity-60",
+        )}
+      >
         <div className={cn(HEADER_CLASSES, "border-b border-white/10")}>
           <ReleaseHeader group={group} headingLevel="h2" />
         </div>

@@ -48,6 +48,7 @@ const protocol: ReleaseGroup = {
   expectedDate: null,
   overview: null,
   clients: [{ name: "New validator", version: "", url: null }],
+  tentative: false,
   upgrades: [],
 };
 
@@ -148,6 +149,50 @@ describe("upgrade listing", () => {
     ].map((text) => markup.indexOf(text));
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("lists a roadmap item without a page, linking out to its proposal", () => {
+    const markup = render([
+      {
+        ...protocol,
+        upgrades: [
+          {
+            ...upgrade("roadmap-shreds", "planned"),
+            title: "Stricter Shred Validation",
+            subtitle: "SIMD-0504",
+            wip: true,
+            externalUrl: "https://github.com/example/simd/pull/504",
+          },
+          {
+            ...upgrade("roadmap-unnamed", "planned"),
+            title: "No Proposal Yet",
+            wip: true,
+            externalUrl: null,
+          },
+        ],
+      },
+    ]);
+
+    expect(markup).toContain("Guide in progress");
+    expect(markup).toContain('href="https://github.com/example/simd/pull/504"');
+    expect(markup).not.toContain('href="/upgrades/roadmap-');
+    expect(markup).toContain("No Proposal Yet");
+  });
+
+  it("dims a version whose scope is still to be decided", () => {
+    const markup = render([
+      {
+        ...protocol,
+        status: "planned",
+        tentative: true,
+        upgrades: [{ ...upgrade("roadmap-later", "planned"), wip: true }],
+      },
+    ]);
+
+    expect(markup).toContain("To be decided");
+    expect(markup).not.toContain("Guide in progress");
+    expect(markup).not.toContain(">Planned<");
+    expect(markup).toContain("opacity-60");
   });
 
   it("hides the stage filter when every upgrade is in the same stage", () => {

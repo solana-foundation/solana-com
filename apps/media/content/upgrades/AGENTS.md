@@ -340,6 +340,22 @@ Name a version's overview after the protocol version, not a client:
 in the body; they come from the protocol version record and render above it.
 `agave-4-2-release-overview.mdx` predates protocol versions and keeps its name.
 
+### Roadmap Items and Undecided Versions
+
+A change that is planned for a version but has no article yet goes in
+`content/roadmap/` (labelled "Roadmap Items" in Keystatic), not in this folder.
+Each item is a short YAML file: `title`, `simd` (such as `SIMD-0504`, blank
+while none is assigned), `url` (the proposal or its pull request), and
+`release`. `/upgrades` lists it under its version, after the articles, with a
+"Guide in progress" badge. It has no page; the row links to `url`.
+
+When the article for a roadmap item is published, delete the roadmap item in the
+same change, or the version lists the change twice.
+
+Set `tentative: true` on a protocol version record while its scope is still
+undecided. `/upgrades` dims the whole version, replaces its Planned badge with
+"To be decided", and shows its roadmap items as "To be decided" as well.
+
 ## Keeping an Article Current
 
 These articles are revised as a feature moves toward activation, not rewritten.

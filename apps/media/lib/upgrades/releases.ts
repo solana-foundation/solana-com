@@ -61,6 +61,7 @@ export async function getReleases(): Promise<ReleaseInput[]> {
         expectedDate: toStringValue(entry.expectedDate) || null,
         overview: toStringValue(entry.overview) || null,
         clients: normalizeClients(entry.clients),
+        tentative: entry.tentative === true,
       } satisfies ReleaseInput;
     }),
   );

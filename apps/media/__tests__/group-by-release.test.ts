@@ -32,6 +32,7 @@ function release(overrides: Partial<ReleaseInput>): ReleaseInput {
     expectedDate: null,
     overview: null,
     clients: [],
+    tentative: false,
     ...overrides,
   };
 }
@@ -318,6 +319,23 @@ describe("groupUpgradesByRelease", () => {
   });
 });
 
+describe("tentative releases", () => {
+  it("carries the to-be-decided flag through to the group", () => {
+    const groups = groupUpgradesByRelease(
+      [upgrade({ slug: "later", release: "next", wip: true })],
+      [release({ slug: "next", tentative: true })],
+    );
+
+    expect(groups).toMatchObject([
+      {
+        key: "next",
+        tentative: true,
+        upgrades: [{ slug: "later", wip: true }],
+      },
+    ]);
+  });
+});
+
 describe("isReleaseFullyLive", () => {
   function group(overrides: Partial<ReleaseGroup>): ReleaseGroup {
     return {
@@ -328,6 +346,7 @@ describe("isReleaseFullyLive", () => {
       expectedDate: null,
       overview: null,
       clients: [],
+      tentative: false,
       upgrades: [],
       ...overrides,
     };

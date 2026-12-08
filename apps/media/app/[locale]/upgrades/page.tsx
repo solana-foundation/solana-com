@@ -11,6 +11,7 @@ import {
   type UpgradeListItem,
 } from "@/lib/upgrades/group-by-release";
 import { getReleases } from "@/lib/upgrades/releases";
+import { getRoadmapItems } from "@/lib/upgrades/roadmap";
 import UpgradesClientPage from "./client-page";
 
 export const revalidate = 300;
@@ -120,11 +121,17 @@ export default async function UpgradesPage({
 }) {
   const { locale } = await params;
   const t = await getTranslations({ locale, namespace: "upgrades" });
-  const [upgrades, releases] = await Promise.all([
+  const [upgrades, roadmapItems, releases] = await Promise.all([
     getPublishedUpgrades(),
+    getRoadmapItems(),
     getReleases(),
   ]);
-  const groups = groupUpgradesByRelease(upgrades, releases);
+  // Roadmap items have no page, so they join the listing but stay out of the
+  // structured data below.
+  const groups = groupUpgradesByRelease(
+    [...upgrades, ...roadmapItems],
+    releases,
+  );
 
   const structuredData = buildUpgradeCollectionJsonLd({
     upgrades: [...upgrades]

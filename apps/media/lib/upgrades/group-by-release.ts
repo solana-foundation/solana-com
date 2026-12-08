@@ -28,6 +28,12 @@ export type UpgradeListItem = {
   release: string | null;
   order: number | null;
   phases: UpgradePhase[];
+  /**
+   * A roadmap item: a planned change with no article yet. It has no page, so
+   * its row links to `externalUrl` (the proposal) instead, or to nothing.
+   */
+  wip?: boolean;
+  externalUrl?: string | null;
 };
 
 /**
@@ -53,6 +59,8 @@ export type ReleaseInput = {
   expectedDate: string | null;
   overview: string | null;
   clients: SupportedClient[];
+  /** Scope still undecided: the listing dims the version. */
+  tentative: boolean;
 };
 
 export type ReleaseGroup = {
@@ -63,6 +71,7 @@ export type ReleaseGroup = {
   expectedDate: string | null;
   overview: UpgradeListItem | null;
   clients: SupportedClient[];
+  tentative: boolean;
   upgrades: UpgradeListItem[];
 };
 
@@ -146,6 +155,7 @@ export function groupUpgradesByRelease(
       expectedDate: release.expectedDate,
       overview,
       clients: release.clients,
+      tentative: release.tentative,
       upgrades: groupUpgrades,
     };
   });
@@ -166,6 +176,7 @@ export function groupUpgradesByRelease(
       expectedDate: null,
       overview: null,
       clients: [],
+      tentative: false,
       upgrades: unscheduledUpgrades,
     });
   }
