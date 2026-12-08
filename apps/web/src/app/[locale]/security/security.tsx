@@ -247,7 +247,16 @@ type Stat = {
 };
 
 /** Large light figures over quiet labels, each under a hairline. */
-function Stats({ items, className }: { items: Stat[]; className?: string }) {
+function Stats({
+  items,
+  plain,
+  className,
+}: {
+  items: Stat[];
+  /** Drop the hairline above each figure. */
+  plain?: boolean;
+  className?: string;
+}) {
   const sources = items.flatMap(({ label, source }) =>
     source ? [{ label, source }] : [],
   );
@@ -262,7 +271,9 @@ function Stats({ items, className }: { items: Stat[]; className?: string }) {
         {items.map((item) => (
           <li
             key={item.label}
-            className="border-t border-nd-border-light pt-5 md:pt-7"
+            className={cn(
+              !plain && "border-t border-nd-border-light pt-5 md:pt-7",
+            )}
           >
             <p className="m-0 text-[40px] font-light leading-none tracking-[-0.04em] text-white md:text-[56px] xl:text-[72px]">
               {item.value}
@@ -383,46 +394,58 @@ export function SecurityPage({
           aria-hidden
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_70%_60%_at_90%_0%,rgba(202,159,245,0.22),transparent_60%),radial-gradient(ellipse_60%_50%_at_0%_100%,rgba(85,233,171,0.12),transparent_60%)]"
         />
-        <Container className="relative pb-10 pt-12 md:pb-14 md:pt-24 xl:pt-[140px]">
-          <h1 id="security-hero" className="nd-heading-2xl max-w-5xl">
-            {t.rich("hero.title", { light })}
-          </h1>
-          <p className={`nd-body-xl !mt-5 max-w-2xl md:!mt-6 ${muted}`}>
-            {t("hero.subtitle")}
-          </p>
-          <div className="mt-8 flex flex-wrap items-center gap-3 md:mt-[52px]">
-            <Button
-              variant="cta"
-              size="l"
-              showRightIcon
-              to={LINKS.assessment}
-              className={button}
-            >
-              {t("hero.cta")}
-            </Button>
-            <Button
-              variant="tertiary"
-              size="l"
-              to="#programs"
-              className={button}
-            >
-              {t("hero.secondaryCta")}
-            </Button>
+        {/* Copy on the left; on wide screens the scene fills the right side. */}
+        <div className="relative border-nd-border-light xl:border-b">
+          <Container className="relative z-10 pb-10 pt-12 md:pb-14 md:pt-24 xl:pointer-events-none xl:pb-24 xl:pt-[120px]">
+            <div className="xl:pointer-events-auto xl:w-[58%]">
+              <h1 id="security-hero" className="nd-heading-2xl max-w-5xl">
+                {t.rich("hero.title", { light })}
+              </h1>
+              <p className={`nd-body-xl !mt-5 max-w-2xl md:!mt-6 ${muted}`}>
+                {t("hero.subtitle")}
+              </p>
+              <div className="mt-8 flex flex-wrap items-center gap-3 md:mt-[52px]">
+                <Button
+                  variant="cta"
+                  size="l"
+                  showRightIcon
+                  to={LINKS.assessment}
+                  className={button}
+                >
+                  {t("hero.cta")}
+                </Button>
+                <Button
+                  variant="tertiary"
+                  size="l"
+                  to="#programs"
+                  className={button}
+                >
+                  {t("hero.secondaryCta")}
+                </Button>
+              </div>
+              <div
+                className={`${rule} !mt-10 max-w-2xl pl-5 md:!mt-14 md:pl-6`}
+              >
+                <p className="nd-body-l m-0 font-medium text-white">
+                  {t("hero.open.title")}
+                </p>
+                <p className={`nd-body-m !mt-1 ${muted}`}>
+                  {t("hero.open.body")}
+                </p>
+              </div>
+            </div>
+          </Container>
+          {/* The wrapper holds the scene's size while its script loads: a band
+              under the copy, or the right side of the hero on wide screens,
+              fading out towards the copy. */}
+          <div className="relative h-[200px] w-full overflow-hidden border-y border-nd-border-light md:h-[300px] xl:absolute xl:inset-y-0 xl:left-[60%] xl:right-0 xl:h-auto xl:w-auto xl:border-y-0 xl:[mask-image:linear-gradient(to_right,transparent,black_22%)]">
+            <AttackScene className="h-full w-full cursor-crosshair" />
           </div>
-          <div className={`${rule} !mt-10 max-w-2xl pl-5 md:!mt-14 md:pl-6`}>
-            <p className="nd-body-l m-0 font-medium text-white">
-              {t("hero.open.title")}
-            </p>
-            <p className={`nd-body-m !mt-1 ${muted}`}>{t("hero.open.body")}</p>
-          </div>
-        </Container>
-        {/* The wrapper holds the band's height while the scene's script loads. */}
-        <div className="relative h-[200px] w-full overflow-hidden border-y border-nd-border-light md:h-[300px] xl:h-[360px]">
-          <AttackScene className="h-full w-full cursor-crosshair" />
         </div>
         <Container className="relative pb-12 md:pb-20">
           <Stats
-            className="mt-10 md:mt-14 xl:mt-20"
+            plain
+            className="mt-10 md:mt-14 xl:mt-16"
             items={[
               stat("security.stride-defi-tvl-share", t("hero.stats.tvlShare")),
               stat("security.stride-top-11-assessed", t("hero.stats.top11")),
@@ -924,7 +947,7 @@ export function SecurityPage({
         <Container className="py-10 md:py-14">
           <h2
             id="security-sources"
-            className="m-0 font-brand-mono text-xs font-normal uppercase tracking-[0.2em] text-nd-mid-em-text"
+            className="nd-body-s m-0 font-medium text-white"
           >
             {t("sources.title")}
           </h2>
