@@ -2686,3 +2686,292 @@ export function DmAccountAccess() {
     </Figure>
   );
 }
+
+export function FlhHandover() {
+  const mono = "ui-monospace, monospace";
+  const laterSlots = [
+    { x: 404, label: "slot 102" },
+    { x: 584, label: "slot 103" },
+    { x: 764, label: "slot 104" },
+  ];
+  const events = [
+    { label: "11 · tx 4vJ9…", abandoned: true },
+    { label: "11 · tx c1Ld…", abandoned: true },
+    { label: "UpdateParent", marker: true },
+    { label: "12 · tx 4vJ9…" },
+    { label: "12 · tx 8pQ2…" },
+    { label: "12 · block meta" },
+    { label: "12 · Confirmed", confirmed: true },
+  ];
+
+  return (
+    <Figure
+      caption={
+        <>
+          With fast leader handover, the leader of slots 101 to 104 starts
+          building on slot 100 before slot 100 is certified. When the network
+          skips slot 100, the leader emits an UpdateParent marker and rebuilds
+          on slot 99, so slot 101 gets two banks. Notarized is the consensus
+          vote on a block; Confirmed is the slot status a Geyser stream reports.
+          Plugins receive UpdateParent through{" "}
+          <Mono>notify_entry_update_parent</Mono>, but Yellowstone does not
+          forward it, so don&apos;t rely on seeing it, or on this order of
+          events. Slot, bank and transaction numbers are illustrative.
+        </>
+      }
+      minWidth={720}
+    >
+      <svg
+        viewBox="0 0 900 354"
+        role="img"
+        aria-label="Fast leader handover. Slot 99 is notarized. The previous leader's slot 100 is still waiting for votes when the next leader starts slot 101 on top of it, as bank_id 11. The network then skips slot 100. The leader emits an UpdateParent marker and builds slot 101 again on slot 99, as bank_id 12, and continues with slots 102 to 104. Bank 11 is never confirmed and bank 12 reaches Confirmed. Illustrative Geyser plugin events for slot 101: two transactions from bank 11, the UpdateParent marker, two transactions and block metadata from bank 12, then a Confirmed status for bank 12. Keying on slot alone merges transactions from both banks into one block. Keying on slot and bank_id keeps bank 12 and drops bank 11. bank_id is local to one validator, so buffer per connection and reconcile providers on the blockhash."
+      >
+        <defs>
+          <marker
+            id="flhArrow"
+            markerWidth="7"
+            markerHeight="7"
+            refX="6"
+            refY="3.5"
+            orient="auto"
+          >
+            <polygon points="0,0 7,3.5 0,7" fill="currentColor" />
+          </marker>
+        </defs>
+
+        {/* the leader window */}
+        <text x="204" y="14" fontFamily={mono} fontSize="10" fill="#79828F">
+          leader window
+        </text>
+        <path
+          d="M 204 26 L 204 20 L 892 20 L 892 26"
+          fill="none"
+          stroke="#79828F"
+          strokeWidth="1"
+        />
+
+        <g fontFamily={mono}>
+          {/* first try: slot 101 on slot 100 */}
+          <rect
+            x="8"
+            y="36"
+            width="150"
+            height="44"
+            rx="4"
+            fill="#161A20"
+            stroke="#FF8080"
+            strokeDasharray="3 3"
+          />
+          <text
+            x="20"
+            y="54"
+            fontSize="11"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            slot 100
+          </text>
+          <text x="20" y="70" fontSize="10" fill="#FF8080">
+            skipped by the network
+          </text>
+          <path
+            d="M 158 58 L 198 58"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            markerEnd="url(#flhArrow)"
+            opacity=".45"
+          />
+          <g opacity=".45">
+            <rect
+              x="204"
+              y="36"
+              width="166"
+              height="44"
+              rx="4"
+              fill="#1D222A"
+              stroke="#272D36"
+              strokeDasharray="3 3"
+            />
+            <text
+              x="216"
+              y="54"
+              fontSize="11"
+              fontWeight="600"
+              fill="currentColor"
+            >
+              slot 101
+            </text>
+            <text x="216" y="70" fontSize="10" fill="currentColor">
+              bank_id 11
+            </text>
+          </g>
+          <text x="388" y="62" fontSize="10.5" fill="#79828F">
+            abandoned, never confirmed
+          </text>
+
+          {/* the switch */}
+          <path
+            d="M 287 80 L 287 122"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            strokeDasharray="4 3"
+            markerEnd="url(#flhArrow)"
+          />
+          <text x="298" y="106" fontSize="10.5" fill="currentColor">
+            UpdateParent marker: switch to slot 99
+          </text>
+
+          {/* second try: slot 101 on slot 99, then the rest of the window */}
+          <rect
+            x="8"
+            y="128"
+            width="150"
+            height="44"
+            rx="4"
+            fill="#161A20"
+            stroke="#272D36"
+          />
+          <text
+            x="20"
+            y="146"
+            fontSize="11"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            slot 99
+          </text>
+          <text x="20" y="162" fontSize="10" fill="#79828F">
+            notarized
+          </text>
+          <path
+            d="M 158 150 L 198 150"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            markerEnd="url(#flhArrow)"
+          />
+          <rect
+            x="204"
+            y="128"
+            width="166"
+            height="44"
+            rx="4"
+            fill="#0F2E24"
+            stroke="#14F195"
+          />
+          <text
+            x="216"
+            y="146"
+            fontSize="11"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            slot 101
+          </text>
+          <text x="216" y="162" fontSize="10" fill="#14F195">
+            bank_id 12, Confirmed
+          </text>
+
+          {laterSlots.map((slot) => (
+            <g key={slot.label}>
+              <path
+                d={`M ${slot.x - 34} 150 L ${slot.x - 6} 150`}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                markerEnd="url(#flhArrow)"
+              />
+              <rect
+                x={slot.x}
+                y="128"
+                width="128"
+                height="44"
+                rx="4"
+                fill="#1D222A"
+                stroke="#272D36"
+              />
+              <text
+                x={slot.x + 64}
+                y="154"
+                fontSize="11"
+                textAnchor="middle"
+                fill="currentColor"
+              >
+                {slot.label}
+              </text>
+            </g>
+          ))}
+        </g>
+
+        {/* what a stream sees */}
+        <rect
+          x="8"
+          y="196"
+          width="884"
+          height="150"
+          rx="6"
+          fill="#161A20"
+          stroke="#272D36"
+        />
+        <g fontFamily={mono}>
+          <text
+            x="26"
+            y="220"
+            fontSize="11"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            slot 101: illustrative Geyser plugin events
+          </text>
+          {events.map((event, i) => (
+            <g key={event.label} opacity={event.abandoned ? 0.45 : 1}>
+              <rect
+                x={26 + i * 122}
+                y="234"
+                width="116"
+                height="30"
+                rx="4"
+                fill={
+                  event.confirmed
+                    ? "#0F2E24"
+                    : event.marker
+                      ? "#1D222A"
+                      : "#161A20"
+                }
+                stroke={
+                  event.confirmed
+                    ? "#14F195"
+                    : event.marker
+                      ? "currentColor"
+                      : "#272D36"
+                }
+                strokeDasharray={event.abandoned ? "3 3" : undefined}
+              />
+              <text
+                x={84 + i * 122}
+                y="253"
+                fontSize="10"
+                textAnchor="middle"
+                fill={event.confirmed ? "#14F195" : "currentColor"}
+              >
+                {event.label}
+              </text>
+            </g>
+          ))}
+          <text x="26" y="290" fontSize="10.5" fill="#FF8080">
+            key = slot: transactions from both banks are merged into one block
+          </text>
+          <text x="26" y="308" fontSize="10.5" fill="#14F195">
+            key = (slot, bank_id): keep bank 12 once Confirmed, drop bank 11
+          </text>
+          <text x="26" y="330" fontSize="10" fill="#79828F">
+            bank_id is local to one validator: buffer per connection and
+            reconcile providers on the blockhash
+          </text>
+        </g>
+      </svg>
+    </Figure>
+  );
+}
