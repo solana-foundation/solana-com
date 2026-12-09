@@ -14,7 +14,6 @@ import {
   STAGE_ORDER,
   STAGE_SHORT_LABELS,
   getActivationState,
-  getDaysToTarget,
   getFreshness,
   getStageEvidence,
   type CoverageStatus,
@@ -74,14 +73,13 @@ function ActivationStatus({
   return <Status tone="pending">Not yet live on mainnet</Status>;
 }
 
-/* ── Countdown ─────────────────────────────────────────────────────────── */
+/* ── Dated target card ─────────────────────────────────────────────────── */
 
-function Countdown({ now }: { now: Date }) {
+function TargetCard({ now }: { now: Date }) {
   const assets = getMilestone("asset-security-mainnet");
   const consensus = getMilestone("quantumglow");
   if (assets.target.status !== "confirmed") return null;
   const target = assets.target.value;
-  const days = getDaysToTarget(target, now);
   return (
     <div
       role="group"
@@ -89,17 +87,10 @@ function Countdown({ now }: { now: Date }) {
       className="grid gap-10 rounded-xl bg-nd-border-light p-6 md:p-8 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16"
     >
       <div className="flex flex-col gap-3">
-        {days !== null ? (
-          <p className="flex items-baseline gap-4">
-            <span className="text-[clamp(4.5rem,12vw,9rem)] font-bold leading-none tracking-[-0.04em] text-white tabular-nums">
-              {days}
-            </span>
-            <span className="nd-body-xl text-nd-mid-em-text">
-              {days === 1 ? "day" : "days"}
-            </span>
-          </p>
-        ) : null}
-        <p className="nd-heading-s text-white">Target: {target.label}</p>
+        <p className="text-sm font-medium uppercase tracking-wide text-nd-highlight-lavendar">
+          Asset security target
+        </p>
+        <p className="nd-heading-m text-white">{target.label}</p>
         <p className="text-nd-mid-em-text">
           Post-quantum asset security on mainnet. A development target, not a
           guarantee and not a deadline for holders.
@@ -499,15 +490,6 @@ function Coverage() {
   );
 }
 
-function countdownTitle(now: Date) {
-  const target = getMilestone("asset-security-mainnet");
-  if (target.target.status !== "confirmed") return "Progress";
-  const { label } = target.target.value;
-  return getDaysToTarget(target.target.value, now) === null
-    ? `Target: ${label}`
-    : `Countdown to ${label}`;
-}
-
 /* ── Section ───────────────────────────────────────────────────────────── */
 
 export function QuantumDashboard({ now }: { now: Date }) {
@@ -519,8 +501,8 @@ export function QuantumDashboard({ now }: { now: Date }) {
     >
       <Container className="flex flex-col gap-16 md:gap-20">
         <div className="flex flex-col gap-10">
-          <SectionHeader id="milestones-title" title={countdownTitle(now)} />
-          <Countdown now={now} />
+          <SectionHeader id="milestones-title" title="Targets and progress" />
+          <TargetCard now={now} />
           <PlannedChanges />
         </div>
         <Progress now={now} />

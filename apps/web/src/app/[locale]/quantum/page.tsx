@@ -27,7 +27,8 @@ function getDirectoryLogos() {
   return logos;
 }
 
-export default async function Page() {
+export default async function Page({ params }: Props) {
+  const { locale } = await params;
   // Media posts and links carry the `quantum` tag.
   const [{ posts }, { links }] = await Promise.all([
     fetchLatestPosts({ tag: "quantum", limit: 6 }),
@@ -38,17 +39,25 @@ export default async function Page() {
       now={new Date()}
       logos={getDirectoryLogos()}
       news={{ posts, links }}
+      locale={locale}
     />
   );
 }
 
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  const { locale } = await params;
-  const t = await getTranslations({ locale, namespace: "quantum.metadata" });
+export async function generateMetadata(): Promise<Metadata> {
+  const t = await getTranslations({
+    locale: "en",
+    namespace: "quantum.metadata",
+  });
   const title = t("title");
   const description = t("description");
-  const alternates = getAlternates("/quantum", locale);
-  const base = getBaseMetadata(locale);
+  // Body guidance is maintained in English until security-sensitive copy is
+  // reviewed for each locale. Avoid advertising English as translated content.
+  const alternates = {
+    ...getAlternates("/quantum", "en"),
+    languages: { en: "/quantum", "x-default": "/quantum" },
+  };
+  const base = getBaseMetadata("en");
 
   return {
     ...base,

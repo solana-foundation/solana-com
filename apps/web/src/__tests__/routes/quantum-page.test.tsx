@@ -7,6 +7,8 @@ import {
   within,
 } from "@testing-library/react";
 import { QuantumPage } from "@/app/[locale]/quantum/quantum-page";
+import { mergeUpdateLinks } from "@/app/[locale]/quantum/quantum-learn";
+import { NextIntlClientProvider } from "next-intl";
 
 afterEach(cleanup);
 
@@ -20,17 +22,47 @@ vi.stubGlobal(
   },
 );
 
-const renderAt = (iso: string) =>
-  render(<QuantumPage now={new Date(`${iso}T12:00:00Z`)} logos={{}} />);
+const renderAt = (iso: string, locale = "en") =>
+  render(
+    <NextIntlClientProvider locale={locale} messages={{}}>
+      <QuantumPage
+        now={new Date(`${iso}T12:00:00Z`)}
+        logos={{}}
+        locale={locale}
+      />
+    </NextIntlClientProvider>,
+  );
 
 describe("/quantum", () => {
+  it("keeps dated corrections visible when Media has the same link", () => {
+    const url = "/news/solana-is-going-post-quantum";
+    const merged = mergeUpdateLinks(
+      [{ id: "media", title: "Original", url, date: "2026-12-03" }],
+      [],
+      [
+        {
+          id: "correction",
+          title: "Target date corrected",
+          url,
+          date: "2026-12-09",
+          correction: true,
+        },
+      ],
+    );
+    expect(merged.links).toHaveLength(1);
+    expect(merged.links[0]).toMatchObject({
+      title: "Target date corrected",
+      correction: true,
+    });
+  });
+
   it("puts current guidance before the milestone targets", () => {
     renderAt("2026-12-07");
     const today = screen.getByRole("heading", {
       name: "What should I do today?",
     });
     const milestones = screen.getByRole("heading", {
-      name: "Countdown to March 31, 2027",
+      name: "Targets and progress",
     });
     expect(
       today.compareDocumentPosition(milestones) &
@@ -104,36 +136,26 @@ describe("/quantum", () => {
     expect(screen.getByRole("heading", { name: /Squads/ })).toBeInTheDocument();
   });
 
-  it("counts days to the target without inventing a cutoff time", () => {
+  it("shows a dated target with verified progress, without a cutoff time", () => {
     renderAt("2027-03-30");
-    let countdown = screen.getByRole("group", {
+    const targetCard = screen.getByRole("group", {
       name: "Asset security target",
     });
-    expect(within(countdown).getByText("1")).toBeInTheDocument();
-    expect(within(countdown).getByText("day")).toBeInTheDocument();
+    expect(within(targetCard).getByText("March 31, 2027")).toBeInTheDocument();
     expect(
-      within(countdown).getByText("Not yet live on mainnet"),
+      within(targetCard).getByText("Not yet live on mainnet"),
     ).toBeInTheDocument();
-    cleanup();
-
-    renderAt("2027-03-31");
-    countdown = screen.getByRole("group", { name: "Asset security target" });
-    expect(within(countdown).getByText("0")).toBeInTheDocument();
   });
 
-  it("stops the countdown after the target and never shows success", () => {
+  it("keeps activation unconfirmed after the target date", () => {
     renderAt("2027-04-02");
-    expect(
-      screen.getByRole("heading", { name: "Target: March 31, 2027" }),
-    ).toBeInTheDocument();
-    const countdown = screen.getByRole("group", {
+    const targetCard = screen.getByRole("group", {
       name: "Asset security target",
     });
     expect(
-      within(countdown).getByText(/Target date passed/),
+      within(targetCard).getByText(/Target date passed/),
     ).toBeInTheDocument();
-    expect(within(countdown).queryByText(/^\d+$/)).toBeNull();
-    expect(within(countdown).queryByText(/Live on mainnet/)).toBeNull();
+    expect(within(targetCard).queryByText(/Live on mainnet/)).toBeNull();
   });
 
   it("shows stage dots only for stages with public evidence", () => {
@@ -175,37 +197,39 @@ describe("/quantum", () => {
 
   it("shows Media posts and links tagged quantum in the updates section", () => {
     render(
-      <QuantumPage
-        now={new Date("2026-12-07T12:00:00Z")}
-        logos={{}}
-        news={{
-          posts: [
-            {
-              id: "solana-is-going-post-quantum",
-              published: "December 3, 2026",
-              publishedAt: "2026-12-03T07:17:28.000Z",
-              title: "Solana Is Going Post-Quantum",
-              tags: ["Quantum"],
-              categories: ["Developers"],
-              url: "/news/solana-is-going-post-quantum",
-              description: "Core developers are targeting March 31, 2027.",
-              heroImage:
-                "/uploads/posts/solana-is-going-post-quantum/heroImage.webp",
-              author: { name: "Solana Foundation", avatar: null },
-            },
-          ],
-          links: [
-            {
-              id: "anza-publishes-quantumglow",
-              title: "Anza publishes Quantumglow",
-              url: "https://www.anza.xyz/blog/quantumglow",
-              date: "2026-07-30T12:00:00.000Z",
-              source: "Anza",
-              linkType: "article",
-            },
-          ],
-        }}
-      />,
+      <NextIntlClientProvider locale="en" messages={{}}>
+        <QuantumPage
+          now={new Date("2026-12-07T12:00:00Z")}
+          logos={{}}
+          news={{
+            posts: [
+              {
+                id: "solana-is-going-post-quantum",
+                published: "December 3, 2026",
+                publishedAt: "2026-12-03T07:17:28.000Z",
+                title: "Solana Is Going Post-Quantum",
+                tags: ["Quantum"],
+                categories: ["Developers"],
+                url: "/news/solana-is-going-post-quantum",
+                description: "Core developers are targeting March 31, 2027.",
+                heroImage:
+                  "/uploads/posts/solana-is-going-post-quantum/heroImage.webp",
+                author: { name: "Solana Foundation", avatar: null },
+              },
+            ],
+            links: [
+              {
+                id: "anza-publishes-quantumglow",
+                title: "Anza publishes Quantumglow",
+                url: "https://www.anza.xyz/blog/quantumglow",
+                date: "2026-07-30T12:00:00.000Z",
+                source: "Anza",
+                linkType: "article",
+              },
+            ],
+          }}
+        />
+      </NextIntlClientProvider>,
     );
     const updates = screen.getByRole("region", {
       name: "Latest work on post-quantum Solana",
@@ -219,8 +243,25 @@ describe("/quantum", () => {
       within(updates).getByRole("link", { name: /Anza publishes Quantumglow/ }),
     ).toHaveAttribute("href", "https://www.anza.xyz/blog/quantumglow");
     expect(within(updates).getByText(/Anza, Jul 30, 2026/)).toBeInTheDocument();
-    // Recorded updates only stand in when Media returns no links.
+    // Ordinary recorded updates only stand in when Media returns no links.
     expect(within(updates).queryByText(/Ed25519-PoKoS/)).toBeNull();
+  });
+
+  it("preserves the selected locale in links to Media", () => {
+    renderAt("2026-12-07", "fr");
+    expect(
+      screen.getAllByRole("link", { name: /Get readiness updates/ })[0],
+    ).toHaveAttribute("href", "/fr/news");
+    const holders = screen.getByRole("tabpanel", { name: "Holders" });
+    fireEvent.click(within(holders).getByRole("button", { name: /Sources?/ }));
+    expect(
+      screen.getByRole("link", {
+        name: /Solana Is Going Post-Quantum: Lands on Mainnet by March 2027/,
+      }),
+    ).toHaveAttribute("href", "/fr/news/solana-is-going-post-quantum");
+    expect(
+      screen.getByText(/currently available in English/),
+    ).toBeInTheDocument();
   });
 
   it("falls back to the recorded updates when Media returns nothing", () => {

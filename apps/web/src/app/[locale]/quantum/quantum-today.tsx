@@ -1,6 +1,7 @@
 "use client";
 
 import * as Tabs from "@radix-ui/react-tabs";
+import { useLocale } from "next-intl";
 import { ArrowRight } from "@boxicons/react/ArrowRight";
 import {
   QUANTUM_AUDIENCE_GUIDANCE,
@@ -15,6 +16,7 @@ import {
   Status,
   fieldLabelClass,
   focusRingClass,
+  localizeInternalHref,
   sectionClass,
 } from "./quantum-shared";
 import { SourceLinks } from "./quantum-sources";
@@ -44,9 +46,10 @@ const ROLES: { id: string; label: string; members: Guidance[] }[] = [
 ];
 
 export function ReadinessUpdatesLink({ className }: { className?: string }) {
+  const locale = useLocale();
   return (
     <a
-      href={QUANTUM_UPDATE_CHANNELS.news}
+      href={localizeInternalHref(QUANTUM_UPDATE_CHANNELS.news, locale)}
       className={`inline-flex items-center gap-2 text-sm font-medium text-white underline decoration-nd-border-hovered underline-offset-4 transition-colors hover:text-nd-highlight-lavendar hover:decoration-nd-highlight-lavendar ${focusRingClass} ${className ?? ""}`}
     >
       Get readiness updates

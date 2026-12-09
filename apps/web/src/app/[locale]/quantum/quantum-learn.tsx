@@ -1,5 +1,6 @@
 import type { ComponentType, ReactNode, SVGProps } from "react";
 import Image from "next/image";
+import { useLocale } from "next-intl";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { FileDetail } from "@boxicons/react/FileDetail";
 import { Github } from "@boxicons/react/Github";
@@ -39,6 +40,7 @@ import {
   focusRingClass,
   formatDate,
   isExternal,
+  localizeInternalHref,
   sectionClass,
 } from "./quantum-shared";
 import { SourceLinks } from "./quantum-sources";
@@ -83,9 +85,11 @@ function inferLinkType(url: string) {
 
 /**
  * The dated updates kept with the page's records, shaped like Media links.
- * Shown only when the Media feed returns no links for the topic.
+ * Ordinary entries fill an empty Media feed; corrections always remain visible.
  */
-function recordedLinks(includeNews: boolean): LinkItem[] {
+type UpdateLink = LinkItem & { correction?: boolean };
+
+function recordedLinks(includeNews: boolean): UpdateLink[] {
   const updates: readonly UpdateItem<QuantumSourceId>[] = QUANTUM_UPDATES;
   return updates
     .map((update) => {
@@ -97,19 +101,65 @@ function recordedLinks(includeNews: boolean): LinkItem[] {
         date: update.date,
         source: KIND_LABELS[update.kind],
         linkType: inferLinkType(url),
+        correction: update.correction === true,
       };
     })
-    .filter((link) => includeNews || isExternal(link.url))
+    .filter((link) => link.correction || includeNews || isExternal(link.url))
     .sort((a, b) => b.date.localeCompare(a.date));
 }
 
-function NewsCard({ post, featured }: { post: PostItem; featured: boolean }) {
+/** Corrections remain visible even after Media has indexed ordinary updates. */
+export function mergeUpdateLinks(
+  mediaLinks: readonly LinkItem[],
+  posts: readonly PostItem[],
+  recorded: readonly UpdateLink[],
+): { links: UpdateLink[]; correctedPosts: Map<string, UpdateLink> } {
+  const postUrls = new Set(posts.map((post) => post.url));
+  const correctedPosts = new Map<string, UpdateLink>();
+  const byUrl = new Map<string, UpdateLink>();
+  for (const link of mediaLinks) {
+    if (!postUrls.has(link.url)) byUrl.set(link.url, link);
+  }
+  for (const link of recorded) {
+    if (mediaLinks.length > 0 && !link.correction) continue;
+    if (postUrls.has(link.url)) {
+      const previous = correctedPosts.get(link.url);
+      if (link.correction && (!previous || link.date > previous.date)) {
+        correctedPosts.set(link.url, link);
+      }
+      continue;
+    }
+    // A dated correction takes precedence over the original Media link.
+    const previous = byUrl.get(link.url);
+    if (
+      (!previous && !link.correction) ||
+      (link.correction && (!previous?.correction || link.date > previous.date))
+    ) {
+      byUrl.set(link.url, link);
+    }
+  }
+  return {
+    links: [...byUrl.values()].sort((a, b) => b.date.localeCompare(a.date)),
+    correctedPosts,
+  };
+}
+
+function NewsCard({
+  post,
+  featured,
+  correction,
+}: {
+  post: PostItem;
+  featured: boolean;
+  correction?: UpdateLink;
+}) {
+  const locale = useLocale();
   const published = post.publishedAt ?? undefined;
   const date = formatMediaDate(published);
   const image = getMediaImageProxyUrl(post.heroImage);
   return (
     <a
-      href={post.url}
+      href={localizeInternalHref(post.url, locale)}
       className={`group flex flex-col gap-5 rounded-xl text-white no-underline hover:text-white ${focusRingClass} ${
         featured ? "lg:flex-row lg:items-center lg:gap-12" : ""
       }`}
@@ -134,6 +184,12 @@ function NewsCard({ post, featured }: { post: PostItem; featured: boolean }) {
         </span>
       )}
       <span className="flex flex-col gap-2">
+        {correction && (
+          <span className="text-sm font-medium text-nd-highlight-gold">
+            Correction recorded {formatMediaDate(correction.date)}:{" "}
+            {correction.title}
+          </span>
+        )}
         {date && (
           <time
             dateTime={published}
@@ -157,7 +213,8 @@ function NewsCard({ post, featured }: { post: PostItem; featured: boolean }) {
   );
 }
 
-function LinkRow({ link }: { link: LinkItem }) {
+function LinkRow({ link }: { link: UpdateLink }) {
+  const locale = useLocale();
   const type = LINK_TYPES[link.linkType ?? "other"] ?? LINK_TYPES.other!;
   const TypeIcon = type.icon;
   const date = formatMediaDate(link.date);
@@ -165,7 +222,7 @@ function LinkRow({ link }: { link: LinkItem }) {
   return (
     <li className="border-t border-nd-border-light">
       <a
-        href={link.url}
+        href={localizeInternalHref(link.url, locale)}
         {...(external ? { target: "_blank", rel: "noreferrer" } : {})}
         className={`group grid grid-cols-[2.5rem_minmax(0,1fr)_1.25rem] items-start gap-4 py-5 text-white no-underline hover:text-white ${focusRingClass}`}
       >
@@ -176,6 +233,11 @@ function LinkRow({ link }: { link: LinkItem }) {
           <TypeIcon className="size-5" aria-hidden="true" />
         </span>
         <span className="flex flex-col gap-1">
+          {link.correction && (
+            <span className="text-sm font-medium text-nd-highlight-gold">
+              Correction recorded
+            </span>
+          )}
           <span className="text-base font-medium leading-snug text-white group-hover:underline group-hover:decoration-nd-border-hovered group-hover:underline-offset-4">
             {link.title}
           </span>
@@ -196,7 +258,7 @@ function LinkRow({ link }: { link: LinkItem }) {
   );
 }
 
-function LinkGrid({ links }: { links: readonly LinkItem[] }) {
+function LinkGrid({ links }: { links: readonly UpdateLink[] }) {
   return (
     <ul className={`${hairlineListClass} grid gap-x-12 lg:grid-cols-2`}>
       {links.map((link) => (
@@ -211,9 +273,11 @@ export type QuantumNews = { posts: PostItem[]; links: LinkItem[] };
 
 export function QuantumUpdates({ news }: { news?: QuantumNews }) {
   const posts = news?.posts ?? [];
-  const links = news?.links.length
-    ? news.links
-    : recordedLinks(posts.length === 0);
+  const { links, correctedPosts } = mergeUpdateLinks(
+    news?.links ?? [],
+    posts,
+    recordedLinks(posts.length === 0),
+  );
   const latest = links.slice(0, LATEST_LINK_COUNT);
   const earlier = links.slice(LATEST_LINK_COUNT);
   return (
@@ -252,7 +316,11 @@ export function QuantumUpdates({ news }: { news?: QuantumNews }) {
                   key={post.id}
                   className={featured ? "md:col-span-2" : undefined}
                 >
-                  <NewsCard post={post} featured={featured} />
+                  <NewsCard
+                    post={post}
+                    featured={featured}
+                    correction={correctedPosts.get(post.url)}
+                  />
                 </div>
               );
             })}
@@ -290,11 +358,12 @@ function ResourceRow({
   title: string;
   meta: string;
 }) {
+  const locale = useLocale();
   const external = isExternal(href);
   return (
     <li className="border-t border-nd-border-light">
       <a
-        href={href}
+        href={localizeInternalHref(href, locale)}
         {...(external ? { target: "_blank", rel: "noreferrer" } : {})}
         className={`group flex items-start justify-between gap-4 py-4 text-white no-underline hover:text-white ${focusRingClass}`}
       >

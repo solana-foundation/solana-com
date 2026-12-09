@@ -31,6 +31,15 @@ Page code lives in `apps/web/src/app/[locale]/quantum/`. Tests live in
 Josh Winer supplies the page brief. He is not assumed to be the maintainer or
 reviewer unless he confirms it.
 
+## Language scope
+
+The security-sensitive guidance and readiness records are maintained in English.
+Localized routes show an English-language notice, mark the page body as English,
+and point their canonical metadata to `/quantum`. Internal links preserve the
+visitor's locale when the destination supports it. Translating this page needs
+review of the complete guidance and record labels for each locale; metadata
+translation alone does not establish translated guidance.
+
 ## Updating a record
 
 1. Add or update the primary source in `sources.ts`. Set `lastVerified` to the
@@ -96,14 +105,15 @@ feature. Readiness belongs to a capability in an environment, not to a company.
 Set `companyId` when the team exists in `@workspace/ecosystem-data` so the
 shared logo is used.
 
-## Progress dots, countdown, videos and campaigns
+## Progress dots, targets, videos and campaigns
 
 - Each progress row fills a stage dot only when that stage has public evidence:
   `specification` (research), `code`, a passing `testResult`, a `securityReview`
   with scope, or dated mainnet `activation`. A later stage never fills an
   earlier one.
-- The countdown counts whole days to `ASSET_SECURITY_TARGET.lastDay` (UTC). It
-  stops after that day and shows the verified status instead. Change the target
-  in `records.ts`, with a dated `QUANTUM_UPDATES` entry.
+- The dashboard shows `ASSET_SECURITY_TARGET` as a dated target with its
+  independently verified activation state. A date passing never changes the
+  holder guidance or confirms activation. Change the target in `records.ts` with
+  a dated `QUANTUM_UPDATES` correction entry.
 - Add published videos to `QUANTUM_VIDEOS` and live hackathons or campaigns to
   `QUANTUM_CAMPAIGNS`. Each list only appears once it has an entry.

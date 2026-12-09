@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { useLocale } from "next-intl";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { ChevronDown } from "@boxicons/react/ChevronDown";
 import type { IsoDate } from "@/data/quantum";
@@ -28,6 +29,15 @@ export function isExternal(href: string) {
   return /^https?:\/\//.test(href);
 }
 
+/** Preserve the visitor's chosen language across a full load into Media. */
+export function localizeInternalHref(href: string, locale: string) {
+  if (locale === "en" || !href.startsWith("/") || href.startsWith("//")) {
+    return href;
+  }
+  if (href === `/${locale}` || href.startsWith(`/${locale}/`)) return href;
+  return `/${locale}${href}`;
+}
+
 export function SmartLink({
   href,
   children,
@@ -37,9 +47,10 @@ export function SmartLink({
   children: ReactNode;
   className?: string;
 }) {
+  const locale = useLocale();
   if (!isExternal(href)) {
     return (
-      <a href={href} className={className}>
+      <a href={localizeInternalHref(href, locale)} className={className}>
         {children}
       </a>
     );
@@ -60,10 +71,11 @@ export function LinkPill({
   href: string;
   children: ReactNode;
 }) {
+  const locale = useLocale();
   const external = isExternal(href);
   return (
     <a
-      href={href}
+      href={localizeInternalHref(href, locale)}
       {...(external ? { target: "_blank", rel: "noreferrer" } : {})}
       className={`group inline-flex min-h-10 max-w-full items-center gap-2 rounded-full border border-nd-border-prominent px-4 py-2 text-left text-sm font-medium leading-snug text-white no-underline transition-colors hover:border-nd-border-hovered hover:bg-nd-border-light hover:text-white ${focusRingClass}`}
     >
