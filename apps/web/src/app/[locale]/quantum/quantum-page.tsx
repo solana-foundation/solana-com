@@ -12,6 +12,7 @@ import {
 } from "@/data/quantum";
 import { QuantumDashboard } from "./quantum-dashboard";
 import { QuantumDirectory } from "./quantum-directory";
+import { QuantumHeroCountdown } from "./quantum-hero-countdown";
 import {
   QuantumLearn,
   QuantumUpdates,
@@ -22,7 +23,7 @@ import { QuantumToday } from "./quantum-today";
 
 const SECTIONS = [
   { href: "#today", label: "What to do today" },
-  { href: "#milestones", label: "Targets and progress" },
+  { href: "#milestones", label: "Countdown and progress" },
   { href: "#coverage", label: "Coverage" },
   { href: "#directory", label: "Ecosystem readiness" },
   { href: "#updates", label: "Latest work" },
@@ -36,7 +37,7 @@ function Hero() {
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_70%_60%_at_90%_0%,rgba(202,159,245,0.22),transparent_60%),radial-gradient(ellipse_60%_50%_at_0%_100%,rgba(85,233,171,0.12),transparent_60%)]"
       />
-      <Container className="relative pb-12 pt-12 md:pb-20 md:pt-24 xl:py-[120px]">
+      <Container className="relative grid gap-10 pb-12 pt-12 md:gap-16 md:pb-20 md:pt-24 xl:min-h-[640px] xl:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] xl:items-center xl:gap-8 xl:py-[120px]">
         <div className="relative z-10 max-w-4xl">
           <h1 className="nd-heading-2xl">Solana is going post-quantum</h1>
           <p className="nd-body-xl !mt-5 max-w-2xl text-nd-mid-em-text md:!mt-6">
@@ -57,6 +58,14 @@ function Hero() {
             </Button>
           </div>
         </div>
+        <QuantumHeroCountdown
+          date={ASSET_SECURITY_TARGET.lastDay}
+          time="23:59:59"
+          timeZone="UTC"
+          label={`Target: end of ${ASSET_SECURITY_TARGET.label} (UTC)`}
+          reachedLabel={`Target date reached: ${ASSET_SECURITY_TARGET.label}. Activation is confirmed separately.`}
+          className="mx-auto w-full max-w-[640px] xl:max-w-none"
+        />
       </Container>
     </section>
   );

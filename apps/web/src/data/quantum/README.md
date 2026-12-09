@@ -115,5 +115,9 @@ shared logo is used.
   independently verified activation state. A date passing never changes the
   holder guidance or confirms activation. Change the target in `records.ts` with
   a dated `QUANTUM_UPDATES` correction entry.
+- The hero's three.js countdown uses the same asset-security target date. Its
+  visual clock stops at zero and says activation is confirmed separately. The
+  23:59:59 UTC cutoff and hero placement need product confirmation; neither
+  changes the canonical status or holder instructions.
 - Add published videos to `QUANTUM_VIDEOS` and live hackathons or campaigns to
   `QUANTUM_CAMPAIGNS`. Each list only appears once it has an entry.
