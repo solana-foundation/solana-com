@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import enNav from "@@/content/navigation/en.json";
 import enLabels from "@@/content/navigation/en/labels.json";
 
+// A supported locale whose labels have yet to be translated.
+vi.mock("@@/content/navigation/de/labels.json", () => ({ default: {} }));
+
 // Japanese labels as Lingo would write them (only some translated yet).
 vi.mock("@@/content/navigation/ja/labels.json", () => ({
   default: {
@@ -10,10 +13,6 @@ vi.mock("@@/content/navigation/ja/labels.json", () => ({
     tags: { "30-min": "約30分" },
   },
 }));
-
-// German as Lingo writes it before translating anything, so the test does not
-// change meaning when the real file is translated.
-vi.mock("@@/content/navigation/de/labels.json", () => ({ default: {} }));
 
 // Every nav path is an English page titled after its last segment.
 vi.mock("@/lib/docs/source", () => ({

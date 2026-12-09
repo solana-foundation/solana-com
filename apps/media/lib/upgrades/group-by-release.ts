@@ -15,6 +15,8 @@ export type UpgradePhase = {
   release: string;
   stage: UpgradeStage;
   subtitle: string;
+  /** The number shown in this phase's row. Null shows none. */
+  metric: UpgradeMetric | null;
 };
 
 export type UpgradeListItem = {
@@ -99,7 +101,8 @@ function compareUpgradeOrder(a: UpgradeListItem, b: UpgradeListItem): number {
  * An upgrade with phases is listed once per phase, under that phase's version
  * with its own stage and subtitle, so a finished version can collapse while
  * the remaining work stays visible where it ships. Every row links to the
- * same article. Metrics describe the whole rollout, so rows omit them.
+ * same article. The upgrade's metrics describe the whole rollout, so a row
+ * shows only its own phase metric, if it has one.
  */
 function toListingRows(upgrade: UpgradeListItem): UpgradeListItem[] {
   if (upgrade.phases.length === 0) {
@@ -108,7 +111,7 @@ function toListingRows(upgrade: UpgradeListItem): UpgradeListItem[] {
 
   return upgrade.phases.map((phase) => ({
     ...upgrade,
-    metrics: [],
+    metrics: phase.metric ? [phase.metric] : [],
     release: phase.release,
     stage: phase.stage,
     subtitle: phase.subtitle || upgrade.subtitle,

@@ -94,6 +94,7 @@ export type { KpiAggregation } from "./dashboard-types";
 
 const emptyRows: MetricRow[] = [];
 const emptyCoverageRows: StablecoinCoverageRow[] = [];
+const emptyCoverageProviders: string[] = [];
 
 export function SolanaDataDashboard() {
   const locale = useLocale();
@@ -201,8 +202,13 @@ export function SolanaDataDashboard() {
     [availableProviders, selectedProviders],
   );
   const coverageProviders = useMemo(
-    () => getVisibleCoverageProviders(selectedProviders, availableProviders),
-    [availableProviders, selectedProviders],
+    () =>
+      getVisibleCoverageProviders(
+        stablecoinCoverage?.providers ?? emptyCoverageProviders,
+        selectedProviders,
+        availableProviders,
+      ),
+    [availableProviders, selectedProviders, stablecoinCoverage?.providers],
   );
   const updateQuery = useDashboardQueryUpdater(
     availableProviders,

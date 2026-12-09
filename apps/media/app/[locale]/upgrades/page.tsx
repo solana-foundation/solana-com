@@ -67,6 +67,7 @@ function normalizePhases(value: unknown): UpgradeListItem["phases"] {
         release,
         stage: item.stage,
         subtitle: toStringValue(item.subtitle),
+        metric: normalizeMetrics([item.metric])[0] ?? null,
       };
     })
     .filter((item): item is UpgradeListItem["phases"][number] => item !== null);

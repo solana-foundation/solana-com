@@ -96,21 +96,37 @@ describe("groupUpgradesByRelease", () => {
       release: "old",
       stage: "partially_active",
       phases: [
-        { release: "old", stage: "live", subtitle: "Steps 1-2" },
-        { release: "next", stage: "in_development", subtitle: "" },
+        {
+          release: "old",
+          stage: "live",
+          subtitle: "Steps 1-2",
+          metric: { value: "27%", label: "Steps 1-2" },
+        },
+        {
+          release: "next",
+          stage: "in_development",
+          subtitle: "",
+          metric: null,
+        },
       ],
     });
 
     const groups = groupUpgradesByRelease([phased], releases);
 
     expect(groups.find((g) => g.key === "old")?.upgrades).toMatchObject([
-      { slug: "phased", stage: "live", subtitle: "Steps 1-2", metrics: [] },
+      {
+        slug: "phased",
+        stage: "live",
+        subtitle: "Steps 1-2",
+        metrics: [{ value: "27%", label: "Steps 1-2" }],
+      },
     ]);
     expect(groups.find((g) => g.key === "next")?.upgrades).toMatchObject([
       {
         slug: "phased",
         stage: "in_development",
         subtitle: "The whole rollout",
+        metrics: [],
       },
     ]);
   });
@@ -125,8 +141,13 @@ describe("groupUpgradesByRelease", () => {
       release: "old",
       stage: "partially_active",
       phases: [
-        { release: "old", stage: "live", subtitle: "" },
-        { release: "next", stage: "in_development", subtitle: "" },
+        { release: "old", stage: "live", subtitle: "", metric: null },
+        {
+          release: "next",
+          stage: "in_development",
+          subtitle: "",
+          metric: null,
+        },
       ],
     });
 
