@@ -2686,3 +2686,731 @@ export function DmAccountAccess() {
     </Figure>
   );
 }
+
+export function RpcRequestRouting() {
+  const services = [
+    {
+      y: 154,
+      name: "Cloudbreak",
+      role: "Account state · PostgreSQL",
+      count: "14 methods",
+      tone: "green",
+      lines: [
+        "e.g. getAccountInfo, getBalance, getProgramAccounts,",
+        "getTokenAccountsByOwner, + optional modules (getSupply, getVoteAccounts…)",
+      ],
+    },
+    {
+      y: 242,
+      name: "Superbank",
+      role: "Ledger history · ClickHouse",
+      count: "15 methods",
+      tone: "green",
+      lines: [
+        "e.g. getTransaction, getSignaturesForAddress,",
+        "getSignatureStatuses, getLatestBlockhash, getBlock",
+      ],
+    },
+    {
+      y: 330,
+      name: "Agave v5.0",
+      role: "Live node",
+      count: "keeps 23 methods",
+      tone: "plain",
+      lines: [
+        "e.g. sendTransaction, simulateTransaction, getFeeForMessage,",
+        "getLeaderSchedule, + WebSocket subscriptions",
+      ],
+    },
+  ] as const;
+
+  const routerY = 253;
+  const routerMid = routerY + 27;
+
+  return (
+    <Figure
+      caption={
+        <>
+          Agave v5.0 stops answering reads. A router sends each method to
+          Cloudbreak, Superbank, or Agave.
+        </>
+      }
+      minWidth={720}
+    >
+      <svg
+        viewBox="0 0 900 442"
+        role="img"
+        aria-label="Who answers JSON-RPC requests, today and in Agave v5.0. Today, an app sends every request to one Agave RPC node, which answers all 54 standard HTTP methods: reads, scans, history and sendTransaction. In Agave v5.0, the app sends requests to a router, which is your RPC endpoint, and the router sends each method to one of three services. Cloudbreak serves account state from PostgreSQL, 14 methods including getAccountInfo, getBalance, getProgramAccounts and getTokenAccountsByOwner, plus optional modules. Superbank serves ledger history from ClickHouse, 15 methods including getTransaction, getSignaturesForAddress, getSignatureStatuses, getLatestBlockhash and getBlock. Agave v5.0 stays the live node and keeps 23 methods including sendTransaction, simulateTransaction, getFeeForMessage, getLeaderSchedule and WebSocket subscriptions. getSlot and getHealth are served by both Cloudbreak and Superbank."
+      >
+        <defs>
+          <marker
+            id="rrFlow"
+            markerWidth="7"
+            markerHeight="7"
+            refX="6"
+            refY="3.5"
+            orient="auto"
+          >
+            <polygon points="0,0 7,3.5 0,7" fill="currentColor" />
+          </marker>
+        </defs>
+
+        <g fontFamily="ui-monospace, monospace">
+          {/* ============ TODAY ============ */}
+          <text x="8" y="20" fontSize="10.5" fontWeight="600" fill="#79828F">
+            today: one node answers everything
+          </text>
+          <g textAnchor="middle">
+            <rect
+              x="8"
+              y="46"
+              width="120"
+              height="54"
+              rx="4"
+              fill="#161A20"
+              stroke="#272D36"
+            />
+            <text
+              x="68"
+              y="78"
+              fontSize="10.5"
+              fontWeight="600"
+              fill="currentColor"
+            >
+              App
+            </text>
+            <path
+              d="M 128 73 L 166 73"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.3"
+              markerEnd="url(#rrFlow)"
+            />
+            <rect
+              x="170"
+              y="38"
+              width="330"
+              height="70"
+              rx="4"
+              fill="#161A20"
+              stroke="#272D36"
+            />
+            <text
+              x="335"
+              y="60"
+              fontSize="10.5"
+              fontWeight="600"
+              fill="currentColor"
+            >
+              Agave RPC node
+            </text>
+            <text x="335" y="78" fontSize="9.5" fill="#79828F">
+              answers all 54 standard HTTP methods
+            </text>
+            <text x="335" y="94" fontSize="9.5" fill="#79828F">
+              reads, scans, history, sendTransaction
+            </text>
+          </g>
+
+          <line
+            x1="8"
+            y1="126"
+            x2="892"
+            y2="126"
+            stroke="#272D36"
+            strokeWidth="1"
+            strokeDasharray="3 4"
+          />
+
+          {/* ============ AGAVE v5.0 ============ */}
+          <text x="8" y="146" fontSize="10.5" fontWeight="600" fill="#14F195">
+            Agave v5.0: a router splits the work
+          </text>
+
+          <g textAnchor="middle">
+            <rect
+              x="8"
+              y={routerY}
+              width="120"
+              height="54"
+              rx="4"
+              fill="#161A20"
+              stroke="#272D36"
+            />
+            <text
+              x="68"
+              y={routerMid + 4}
+              fontSize="10.5"
+              fontWeight="600"
+              fill="currentColor"
+            >
+              App
+            </text>
+            <path
+              d={`M 128 ${routerMid} L 166 ${routerMid}`}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.3"
+              markerEnd="url(#rrFlow)"
+            />
+            <rect
+              x="170"
+              y={routerY}
+              width="150"
+              height="54"
+              rx="4"
+              fill="#0F2E24"
+              stroke="#14F195"
+              strokeWidth="1.4"
+            />
+            <text
+              x="245"
+              y={routerMid - 3}
+              fontSize="10.5"
+              fontWeight="600"
+              fill="#14F195"
+            >
+              Router
+            </text>
+            <text x="245" y={routerMid + 13} fontSize="9.5" fill="#79828F">
+              your RPC endpoint
+            </text>
+          </g>
+
+          {services.map((svc) => {
+            const green = svc.tone === "green";
+            const mid = svc.y + 38;
+            return (
+              <g key={svc.name}>
+                <path
+                  d={
+                    mid === routerMid
+                      ? `M 320 ${routerMid} L 396 ${mid}`
+                      : `M 320 ${routerMid} L 360 ${routerMid} L 360 ${mid} L 396 ${mid}`
+                  }
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                  markerEnd="url(#rrFlow)"
+                />
+                <rect
+                  x="400"
+                  y={svc.y}
+                  width="492"
+                  height="76"
+                  rx="4"
+                  fill={green ? "#0F2E24" : "#161A20"}
+                  stroke={green ? "#14F195" : "#272D36"}
+                  strokeWidth={green ? 1.4 : 1}
+                />
+                <text
+                  x="414"
+                  y={svc.y + 20}
+                  fontSize="10.5"
+                  fontWeight="600"
+                  fill={green ? "#14F195" : "currentColor"}
+                >
+                  {svc.name}
+                </text>
+                <text
+                  x="878"
+                  y={svc.y + 20}
+                  fontSize="9.5"
+                  textAnchor="end"
+                  fill={green ? "#14F195" : "#79828F"}
+                >
+                  {svc.count}
+                </text>
+                <text x="414" y={svc.y + 36} fontSize="9.5" fill="#79828F">
+                  {svc.role}
+                </text>
+                {svc.lines.map((line, i) => (
+                  <text
+                    key={line}
+                    x="414"
+                    y={svc.y + 54 + i * 14}
+                    fontSize="9.5"
+                    fill="#79828F"
+                  >
+                    {line}
+                  </text>
+                ))}
+              </g>
+            );
+          })}
+
+          <text x="8" y="432" fontSize="10" fill="#79828F">
+            getSlot and getHealth are served by both Cloudbreak and Superbank:
+            14 + 15 + these 2 = the 31 methods that move
+          </text>
+        </g>
+      </svg>
+    </Figure>
+  );
+}
+
+export function RpcDataFlow() {
+  const sources = [
+    "Yellowstone Fumarole",
+    "Yellowstone gRPC",
+    "JSON-RPC getBlock",
+    "Bigtable",
+  ] as const;
+
+  const box = (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    title: string,
+    sub: string | null,
+    opts: { green?: boolean; dashed?: boolean } = {},
+  ) => (
+    <g key={title} textAnchor="middle">
+      <rect
+        x={x}
+        y={y}
+        width={w}
+        height={h}
+        rx="4"
+        fill={opts.green ? "#0F2E24" : "#161A20"}
+        stroke={opts.green ? "#14F195" : "#272D36"}
+        strokeWidth={opts.green ? 1.4 : 1}
+        strokeDasharray={opts.dashed ? "4 3" : undefined}
+      />
+      <text
+        x={x + w / 2}
+        y={sub ? y + h / 2 - 3 : y + h / 2 + 4}
+        fontSize="10.5"
+        fontWeight="600"
+        fill={opts.green ? "#14F195" : opts.dashed ? "#79828F" : "currentColor"}
+      >
+        {title}
+      </text>
+      {sub ? (
+        <text x={x + w / 2} y={y + h / 2 + 13} fontSize="9.5" fill="#79828F">
+          {sub}
+        </text>
+      ) : null}
+    </g>
+  );
+
+  const arrow = (d: string, dashed = false) => (
+    <path
+      d={d}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeDasharray={dashed ? "4 3" : undefined}
+      markerEnd="url(#dfFlow)"
+    />
+  );
+
+  return (
+    <Figure
+      caption={
+        <>
+          Cloudbreak and Superbank keep their own copies of chain data, fed from
+          a validator&apos;s Yellowstone gRPC stream or another ledger source.
+        </>
+      }
+      minWidth={720}
+    >
+      <svg
+        viewBox="0 0 900 500"
+        role="img"
+        aria-label="How data reaches Cloudbreak and Superbank. For Cloudbreak, a validator running Agave with the Yellowstone gRPC Geyser plugin streams to the Cloudbreak indexer, which writes to PostgreSQL filtered by program owner, and the Cloudbreak API server answers JSON-RPC from it. An optional snapshot seeds the indexer, and is required for the getSupply, getLargestAccounts and getTokenLargestAccounts modules. For Superbank, an ingester reads from Yellowstone Fumarole, Yellowstone gRPC, JSON-RPC getBlock or Bigtable and writes to ClickHouse, and the stateless Superbank RPC server answers from it. An optional head cache, off by default and fed by a Yellowstone gRPC stream, serves recent slots and is needed for getSignatureStatuses without searchTransactionHistory and for processed commitment."
+      >
+        <defs>
+          <marker
+            id="dfFlow"
+            markerWidth="7"
+            markerHeight="7"
+            refX="6"
+            refY="3.5"
+            orient="auto"
+          >
+            <polygon points="0,0 7,3.5 0,7" fill="currentColor" />
+          </marker>
+        </defs>
+
+        <g fontFamily="ui-monospace, monospace">
+          {/* ============ CLOUDBREAK ============ */}
+          <text x="8" y="20" fontSize="10.5" fontWeight="600" fill="#14F195">
+            Cloudbreak: account state
+          </text>
+          {box(
+            8,
+            36,
+            190,
+            56,
+            "Validator (Agave)",
+            "Yellowstone gRPC Geyser plugin",
+          )}
+          {arrow("M 198 64 L 266 64")}
+          <text
+            x="232"
+            y="56"
+            fontSize="9.5"
+            textAnchor="middle"
+            fill="#79828F"
+          >
+            stream
+          </text>
+          {box(270, 36, 150, 56, "Cloudbreak indexer", null, { green: true })}
+          {arrow("M 420 64 L 486 64")}
+          {box(490, 36, 160, 56, "PostgreSQL", "filtered by program owner")}
+          {arrow("M 650 64 L 686 64")}
+          {box(690, 36, 202, 56, "Cloudbreak API server", "JSON-RPC", {
+            green: true,
+          })}
+
+          {box(270, 122, 150, 38, "Snapshot", "optional", { dashed: true })}
+          {arrow("M 345 122 L 345 96", true)}
+          <text x="270" y="180" fontSize="9.5" fill="#79828F">
+            required for the getSupply, getLargestAccounts and
+          </text>
+          <text x="270" y="194" fontSize="9.5" fill="#79828F">
+            getTokenLargestAccounts modules
+          </text>
+
+          <line
+            x1="8"
+            y1="216"
+            x2="892"
+            y2="216"
+            stroke="#272D36"
+            strokeWidth="1"
+            strokeDasharray="3 4"
+          />
+
+          {/* ============ SUPERBANK ============ */}
+          <text x="8" y="240" fontSize="10.5" fontWeight="600" fill="#14F195">
+            Superbank: ledger history
+          </text>
+          {sources.map((label, i) =>
+            box(8, 256 + i * 38, 190, 30, label, null),
+          )}
+          {sources.map((label, i) =>
+            arrow(
+              `M 198 ${271 + i * 38} L 234 ${271 + i * 38} L 234 ${328} L 266 ${328}`,
+            ),
+          )}
+          {box(270, 300, 150, 56, "Superbank ingester", "ingests the ledger", {
+            green: true,
+          })}
+          {arrow("M 420 328 L 486 328")}
+          {box(490, 300, 160, 56, "ClickHouse", null)}
+          {arrow("M 650 328 L 686 328")}
+          {box(690, 300, 202, 56, "Superbank RPC server", "stateless", {
+            green: true,
+          })}
+
+          {box(270, 408, 150, 40, "Yellowstone gRPC", "stream", {
+            dashed: true,
+          })}
+          {arrow("M 420 428 L 486 428", true)}
+          {box(490, 408, 160, 40, "Head cache", "off by default", {
+            dashed: true,
+          })}
+          {arrow("M 650 428 L 791 428 L 791 360", true)}
+          <text x="270" y="474" fontSize="9.5" fill="#79828F">
+            serves recent slots: needed for getSignatureStatuses without
+          </text>
+          <text x="270" y="488" fontSize="9.5" fill="#79828F">
+            searchTransactionHistory, and for processed
+          </text>
+        </g>
+      </svg>
+    </Figure>
+  );
+}
+
+export function FlhHandover() {
+  const mono = "ui-monospace, monospace";
+  const laterSlots = [
+    { x: 404, label: "slot 102" },
+    { x: 584, label: "slot 103" },
+    { x: 764, label: "slot 104" },
+  ];
+  const events = [
+    { label: "11 · tx 4vJ9…", abandoned: true },
+    { label: "11 · tx c1Ld…", abandoned: true },
+    { label: "UpdateParent", marker: true },
+    { label: "12 · tx 4vJ9…" },
+    { label: "12 · tx 8pQ2…" },
+    { label: "12 · block meta" },
+    { label: "12 · Confirmed", confirmed: true },
+  ];
+
+  return (
+    <Figure
+      caption={
+        <>
+          With fast leader handover, the leader of slots 101 to 104 starts
+          building on slot 100 before slot 100 is certified. When the network
+          skips slot 100, the leader emits an UpdateParent marker and rebuilds
+          on slot 99, so slot 101 gets two banks. Notarized is the consensus
+          vote on a block; Confirmed is the slot status a Geyser stream reports.
+          Plugins receive UpdateParent through{" "}
+          <Mono>notify_entry_update_parent</Mono>, but Yellowstone does not
+          forward it, so don&apos;t rely on seeing it, or on this order of
+          events. Slot, bank and transaction numbers are illustrative.
+        </>
+      }
+      minWidth={720}
+    >
+      <svg
+        viewBox="0 0 900 354"
+        role="img"
+        aria-label="Fast leader handover. Slot 99 is notarized. The previous leader's slot 100 is still waiting for votes when the next leader starts slot 101 on top of it, as bank_id 11. The network then skips slot 100. The leader emits an UpdateParent marker and builds slot 101 again on slot 99, as bank_id 12, and continues with slots 102 to 104. Bank 11 is never confirmed and bank 12 reaches Confirmed. Illustrative Geyser plugin events for slot 101: two transactions from bank 11, the UpdateParent marker, two transactions and block metadata from bank 12, then a Confirmed status for bank 12. Keying on slot alone merges transactions from both banks into one block. Keying on slot and bank_id keeps bank 12 and drops bank 11. bank_id is local to one validator, so buffer per connection and reconcile providers on the blockhash."
+      >
+        <defs>
+          <marker
+            id="flhArrow"
+            markerWidth="7"
+            markerHeight="7"
+            refX="6"
+            refY="3.5"
+            orient="auto"
+          >
+            <polygon points="0,0 7,3.5 0,7" fill="currentColor" />
+          </marker>
+        </defs>
+
+        {/* the leader window */}
+        <text x="204" y="14" fontFamily={mono} fontSize="10" fill="#79828F">
+          leader window
+        </text>
+        <path
+          d="M 204 26 L 204 20 L 892 20 L 892 26"
+          fill="none"
+          stroke="#79828F"
+          strokeWidth="1"
+        />
+
+        <g fontFamily={mono}>
+          {/* first try: slot 101 on slot 100 */}
+          <rect
+            x="8"
+            y="36"
+            width="150"
+            height="44"
+            rx="4"
+            fill="#161A20"
+            stroke="#FF8080"
+            strokeDasharray="3 3"
+          />
+          <text
+            x="20"
+            y="54"
+            fontSize="11"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            slot 100
+          </text>
+          <text x="20" y="70" fontSize="10" fill="#FF8080">
+            skipped by the network
+          </text>
+          <path
+            d="M 158 58 L 198 58"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            markerEnd="url(#flhArrow)"
+            opacity=".45"
+          />
+          <g opacity=".45">
+            <rect
+              x="204"
+              y="36"
+              width="166"
+              height="44"
+              rx="4"
+              fill="#1D222A"
+              stroke="#272D36"
+              strokeDasharray="3 3"
+            />
+            <text
+              x="216"
+              y="54"
+              fontSize="11"
+              fontWeight="600"
+              fill="currentColor"
+            >
+              slot 101
+            </text>
+            <text x="216" y="70" fontSize="10" fill="currentColor">
+              bank_id 11
+            </text>
+          </g>
+          <text x="388" y="62" fontSize="10.5" fill="#79828F">
+            abandoned, never confirmed
+          </text>
+
+          {/* the switch */}
+          <path
+            d="M 287 80 L 287 122"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            strokeDasharray="4 3"
+            markerEnd="url(#flhArrow)"
+          />
+          <text x="298" y="106" fontSize="10.5" fill="currentColor">
+            UpdateParent marker: switch to slot 99
+          </text>
+
+          {/* second try: slot 101 on slot 99, then the rest of the window */}
+          <rect
+            x="8"
+            y="128"
+            width="150"
+            height="44"
+            rx="4"
+            fill="#161A20"
+            stroke="#272D36"
+          />
+          <text
+            x="20"
+            y="146"
+            fontSize="11"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            slot 99
+          </text>
+          <text x="20" y="162" fontSize="10" fill="#79828F">
+            notarized
+          </text>
+          <path
+            d="M 158 150 L 198 150"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            markerEnd="url(#flhArrow)"
+          />
+          <rect
+            x="204"
+            y="128"
+            width="166"
+            height="44"
+            rx="4"
+            fill="#0F2E24"
+            stroke="#14F195"
+          />
+          <text
+            x="216"
+            y="146"
+            fontSize="11"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            slot 101
+          </text>
+          <text x="216" y="162" fontSize="10" fill="#14F195">
+            bank_id 12, Confirmed
+          </text>
+
+          {laterSlots.map((slot) => (
+            <g key={slot.label}>
+              <path
+                d={`M ${slot.x - 34} 150 L ${slot.x - 6} 150`}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                markerEnd="url(#flhArrow)"
+              />
+              <rect
+                x={slot.x}
+                y="128"
+                width="128"
+                height="44"
+                rx="4"
+                fill="#1D222A"
+                stroke="#272D36"
+              />
+              <text
+                x={slot.x + 64}
+                y="154"
+                fontSize="11"
+                textAnchor="middle"
+                fill="currentColor"
+              >
+                {slot.label}
+              </text>
+            </g>
+          ))}
+        </g>
+
+        {/* what a stream sees */}
+        <rect
+          x="8"
+          y="196"
+          width="884"
+          height="150"
+          rx="6"
+          fill="#161A20"
+          stroke="#272D36"
+        />
+        <g fontFamily={mono}>
+          <text
+            x="26"
+            y="220"
+            fontSize="11"
+            fontWeight="600"
+            fill="currentColor"
+          >
+            slot 101: illustrative Geyser plugin events
+          </text>
+          {events.map((event, i) => (
+            <g key={event.label} opacity={event.abandoned ? 0.45 : 1}>
+              <rect
+                x={26 + i * 122}
+                y="234"
+                width="116"
+                height="30"
+                rx="4"
+                fill={
+                  event.confirmed
+                    ? "#0F2E24"
+                    : event.marker
+                      ? "#1D222A"
+                      : "#161A20"
+                }
+                stroke={
+                  event.confirmed
+                    ? "#14F195"
+                    : event.marker
+                      ? "currentColor"
+                      : "#272D36"
+                }
+                strokeDasharray={event.abandoned ? "3 3" : undefined}
+              />
+              <text
+                x={84 + i * 122}
+                y="253"
+                fontSize="10"
+                textAnchor="middle"
+                fill={event.confirmed ? "#14F195" : "currentColor"}
+              >
+                {event.label}
+              </text>
+            </g>
+          ))}
+          <text x="26" y="290" fontSize="10.5" fill="#FF8080">
+            key = slot: transactions from both banks are merged into one block
+          </text>
+          <text x="26" y="308" fontSize="10.5" fill="#14F195">
+            key = (slot, bank_id): keep bank 12 once Confirmed, drop bank 11
+          </text>
+          <text x="26" y="330" fontSize="10" fill="#79828F">
+            bank_id is local to one validator: buffer per connection and
+            reconcile providers on the blockhash
+          </text>
+        </g>
+      </svg>
+    </Figure>
+  );
+}
