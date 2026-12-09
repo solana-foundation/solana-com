@@ -204,15 +204,20 @@ describe("gRPC provider experience", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("shows all slot statuses without a commitment selector when viewing slots", () => {
+  it("keeps the commitment selector enabled when viewing slots and explains slot classification", () => {
     renderExperience(undefined, { stream: "slot", commitment: "finalized" });
     expect(
       screen.getByRole("combobox", { name: "gRPC stream" }),
     ).toHaveTextContent("Slot");
     expect(
-      screen.queryByRole("combobox", { name: "gRPC commitment" }),
-    ).not.toBeInTheDocument();
-    expect(screen.getByText("All slot statuses")).toBeInTheDocument();
+      screen.getByRole("combobox", { name: "gRPC commitment" }),
+    ).toHaveTextContent("Finalized");
+    expect(screen.getByText("Slot updates")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Each provider's single slot stream emits every status. Shred and execution updates (FirstShredReceived, CreatedBank, Completed, Processed, and Dead) count under Processed; Confirmed and Finalized count under Finalized.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("lets table buttons select providers", () => {

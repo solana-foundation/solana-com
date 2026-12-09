@@ -93,10 +93,14 @@ export function getGrpcRegionParam(region: string) {
 const grpcCloudFilter =
   "({cloudProvider:String} = 'all' OR cloud_provider = {cloudProvider:String})";
 
-// Slots have one stream for all lifecycle statuses, stored as processed.
-// Apply the selected commitment only to account and transaction streams;
-// retired finalized slot duplicates must never enter metrics or outages.
-const grpcCommitmentFilter =
+// Slot updates are classified into processed (shred/execution lifecycle) and
+// finalized (Confirmed and Finalized consensus statuses) when stored.
+const grpcCommitmentFilter = "commitment = {commitment:String}";
+
+// Slots still use one physical gRPC subscription whose connection transitions
+// are stored under processed, so apply that single stream's outages and
+// reconnects in either commitment view.
+const grpcConnectionCommitmentFilter =
   "((data_type = 'slot' AND commitment = 'processed') OR (data_type != 'slot' AND commitment = {commitment:String}))";
 
 export function buildGrpcDataQuery() {
@@ -313,7 +317,7 @@ export function buildGrpcConnectionQuery() {
   const filters = `${grpcRegionFilter}
         AND ${grpcCloudFilter}
         AND ({stream:String} = 'all' OR data_type = {stream:String})
-        AND ${grpcCommitmentFilter}`;
+        AND ${grpcConnectionCommitmentFilter}`;
   return `WITH
     toDateTime64({start:UInt32}, 9, 'UTC') AS range_start,
     toDateTime64({end:UInt32}, 9, 'UTC') AS range_end,
@@ -441,7 +445,6 @@ export async function getGrpcFilters(
     config,
     `SELECT DISTINCT region, cloud_provider, provider, data_type, commitment FROM benchmark_minute_rollups
      WHERE ${timeFilter} AND kind = 'provider'
-       AND (data_type != 'slot' OR commitment = 'processed')
        AND (region, cloud_provider, bucket, generation)
        IN (${committedGrpcMinutes(timeFilter, "1")})`,
   );
