@@ -94,6 +94,7 @@ export type { KpiAggregation } from "./dashboard-types";
 
 const emptyRows: MetricRow[] = [];
 const emptyCoverageRows: StablecoinCoverageRow[] = [];
+const emptyCoverageProviders: string[] = [];
 
 export function SolanaDataDashboard() {
   const locale = useLocale();
@@ -201,8 +202,13 @@ export function SolanaDataDashboard() {
     [availableProviders, selectedProviders],
   );
   const coverageProviders = useMemo(
-    () => getVisibleCoverageProviders(selectedProviders, availableProviders),
-    [availableProviders, selectedProviders],
+    () =>
+      getVisibleCoverageProviders(
+        stablecoinCoverage?.providers ?? emptyCoverageProviders,
+        selectedProviders,
+        availableProviders,
+      ),
+    [availableProviders, selectedProviders, stablecoinCoverage?.providers],
   );
   const updateQuery = useDashboardQueryUpdater(
     availableProviders,
@@ -364,18 +370,18 @@ export function SolanaDataDashboard() {
           aria-label={t("summaryAriaLabel", {
             tab: activeTabContent.label,
           })}
-          className="mt-8 max-w-[720px]"
+          className="mt-8"
         >
           <h2 className="sr-only">{activeTabContent.label}</h2>
           {/* Only RPC and Tx Senders show the tab description; the data tabs
               lead with the provider links instead. */}
           {isLiveInfrastructureTab ? (
             <>
-              <p className="nd-body-m text-nd-mid-em-text">
+              <p className="nd-body-m text-nd-mid-em-text max-w-[720px]">
                 {activeTabContent.description}
               </p>
               {activeTabContent.clarification ? (
-                <p className="mt-3 nd-body-s text-nd-mid-em-text/80">
+                <p className="mt-3 nd-body-s text-nd-mid-em-text/80 max-w-[720px]">
                   {activeTabContent.clarification}
                 </p>
               ) : null}

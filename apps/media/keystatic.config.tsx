@@ -284,6 +284,17 @@ export default config({
               description:
                 "What this phase delivers, shown in its row. Leave blank to use the upgrade's subtitle.",
             }),
+            metric: fields.object(
+              {
+                value: fields.text({ label: "Value" }),
+                label: fields.text({ label: "Label" }),
+              },
+              {
+                label: "Metric",
+                description:
+                  "The number shown in this phase's row, for this phase only. Leave blank to show none: the upgrade's own metrics describe the whole rollout.",
+              },
+            ),
           }),
           {
             label: "Rollout Phases",
