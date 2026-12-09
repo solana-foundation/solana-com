@@ -4,7 +4,7 @@ import { locales } from "@workspace/i18n/config";
 import { getTranslations } from "next-intl/server";
 import { MDXRemote } from "next-mdx-remote/rsc";
 import remarkGfm from "remark-gfm";
-import { getLearnPage, getLearnSlugs } from "@/lib/learn";
+import { getLearnPage, getLearnPageLocales, getLearnSlugs } from "@/lib/learn";
 import { tutorialOrder, learnTutorials } from "@/utils/learn-tutorials";
 import ChapterIndicator from "@/components/learn/chapter-indicator";
 import ChapterNavigation from "@/components/learn/chapter-navigation";
@@ -35,7 +35,11 @@ export async function generateMetadata(props: Props) {
   return {
     title: data.seoTitle || data.title,
     description: data.description,
-    alternates: getAlternates(`/learn/${slug.join("/")}`, locale),
+    alternates: getAlternates(
+      `/learn/${slug[0]}`,
+      page.contentLocale,
+      getLearnPageLocales(slug[0]),
+    ),
   };
 }
 
@@ -93,7 +97,7 @@ export default async function LearnContentPage(props: Props) {
       <div className="container">
         <div className="relative flex justify-center">
           <main className="w-full max-w-4xl px-4">
-            <article role="article" aria-labelledby="article-title">
+            <article lang={page.contentLocale} aria-labelledby="article-title">
               <ChapterIndicator
                 currentIndex={currentIndex}
                 nextSlug={nextSlug}
