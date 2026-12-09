@@ -18,7 +18,10 @@ function getDirectoryLogos() {
   const logos: Record<string, string> = {};
   for (const entry of QUANTUM_DIRECTORY) {
     if (!("companyId" in entry)) continue;
-    const src = getCompanyLogoSrc(entry.companyId as CompanyId);
+    // The tile is a small square, so use the mark when a company has one.
+    const src = getCompanyLogoSrc(entry.companyId as CompanyId, {
+      kind: "mark",
+    });
     if (src) logos[entry.id] = src;
   }
   return logos;

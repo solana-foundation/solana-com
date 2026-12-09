@@ -135,7 +135,7 @@ export function QuantumHeroCountdown({
         </p>
       )}
       {(label || reachedLabel) && (
-        <p className="m-0 max-w-sm text-center text-sm leading-relaxed text-nd-mid-em-text">
+        <p className="m-0 max-w-sm text-center text-xs text-nd-mid-em-text opacity-70">
           {reached ? (reachedLabel ?? label) : label}
         </p>
       )}

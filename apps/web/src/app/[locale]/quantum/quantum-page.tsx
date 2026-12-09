@@ -62,8 +62,8 @@ function Hero() {
           date={ASSET_SECURITY_TARGET.lastDay}
           time="23:59:59"
           timeZone="UTC"
-          label={`Time to the end of ${ASSET_SECURITY_TARGET.label} (UTC), the target for post-quantum asset security on mainnet.`}
-          reachedLabel={`${ASSET_SECURITY_TARGET.label}, the target date for post-quantum asset security on mainnet, has arrived. Activation is confirmed separately.`}
+          label={`Target: end of ${ASSET_SECURITY_TARGET.label} (UTC)`}
+          reachedLabel={`Target date reached: ${ASSET_SECURITY_TARGET.label}. Activation is confirmed separately.`}
           className="mx-auto w-full max-w-[640px] xl:max-w-none"
         />
       </Container>
