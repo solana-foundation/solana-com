@@ -25,7 +25,7 @@ export async function generateMetadata({
   const template = templates.find((t) => t.name === id);
 
   if (!template) {
-    notFound();
+    return { title: "Template Not Found" };
   }
 
   const displayName = template.displayName || template.name;

@@ -228,8 +228,11 @@ function getMediaPodcastEntries() {
   ];
 
   const podcastEntries = readContentEntries("podcasts", {
-    filter: ({ data }) =>
-      data.status === "active" || data.status === "archived",
+    filter: ({ data }) => {
+      // Match the Keystatic podcast reader for entries without a status.
+      const status = data.status || "active";
+      return status === "active" || status === "archived";
+    },
     mapEntry: ({ data, fileName }) => {
       const slug = String(data.slug || fileName.replace(/\.(mdx|yaml)$/, ""));
       const lastModified = data.firstEpisodeDate
