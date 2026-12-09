@@ -20,6 +20,7 @@ function upgrade(overrides: Partial<UpgradeListItem>): UpgradeListItem {
     release: null,
     order: null,
     phases: [],
+    simds: [],
     ...overrides,
   };
 }
@@ -35,6 +36,7 @@ function group(overrides: Partial<ReleaseGroup>): ReleaseGroup {
     clients: [],
     tentative: false,
     upgrades: [],
+    simds: [],
     ...overrides,
   };
 }

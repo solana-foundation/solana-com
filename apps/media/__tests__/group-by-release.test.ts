@@ -19,6 +19,7 @@ function upgrade(overrides: Partial<UpgradeListItem>): UpgradeListItem {
     release: null,
     order: null,
     phases: [],
+    simds: [],
     ...overrides,
   };
 }
@@ -33,6 +34,7 @@ function release(overrides: Partial<ReleaseInput>): ReleaseInput {
     overview: null,
     clients: [],
     tentative: false,
+    simds: [],
     ...overrides,
   };
 }
@@ -343,16 +345,76 @@ describe("groupUpgradesByRelease", () => {
 describe("tentative releases", () => {
   it("carries the to-be-decided flag through to the group", () => {
     const groups = groupUpgradesByRelease(
-      [upgrade({ slug: "later", release: "next", wip: true })],
+      [upgrade({ slug: "later", release: "next" })],
       [release({ slug: "next", tentative: true })],
     );
 
     expect(groups).toMatchObject([
+      { key: "next", tentative: true, upgrades: [{ slug: "later" }] },
+    ]);
+  });
+});
+
+describe("release SIMDs", () => {
+  const simd = (number: string, title = number) => ({
+    number,
+    title,
+    url: null,
+  });
+
+  it("lists the articles' SIMDs and the version's own, by number", () => {
+    const groups = groupUpgradesByRelease(
+      [
+        upgrade({
+          slug: "deploys",
+          title: "Simpler deploys",
+          release: "next",
+          simds: [simd("SIMD-0685"), simd("SIMD-0648")],
+        }),
+      ],
+      [
+        release({
+          slug: "next",
+          // SIMD-0648 is also on the article: the article wins.
+          simds: [simd("SIMD-0504"), simd("SIMD-0648", "duplicate")],
+        }),
+      ],
+    );
+
+    expect(groups[0]!.simds).toEqual([
+      { ...simd("SIMD-0504"), guide: null },
       {
-        key: "next",
-        tentative: true,
-        upgrades: [{ slug: "later", wip: true }],
+        ...simd("SIMD-0648"),
+        guide: { slug: "deploys", title: "Simpler deploys" },
       },
+      {
+        ...simd("SIMD-0685"),
+        guide: { slug: "deploys", title: "Simpler deploys" },
+      },
+    ]);
+  });
+
+  it("gives every phase row of an upgrade its SIMDs", () => {
+    const groups = groupUpgradesByRelease(
+      [
+        upgrade({
+          slug: "rent",
+          simds: [simd("SIMD-0437")],
+          phases: [
+            { release: "a", stage: "live", subtitle: "", metric: null },
+            { release: "b", stage: "planned", subtitle: "", metric: null },
+          ],
+        }),
+      ],
+      [
+        release({ slug: "a", expectedDate: "2026-01-01" }),
+        release({ slug: "b", expectedDate: "2026-02-01" }),
+      ],
+    );
+
+    expect(groups.map((group) => group.simds.map((s) => s.number))).toEqual([
+      ["SIMD-0437"],
+      ["SIMD-0437"],
     ]);
   });
 });
@@ -369,6 +431,7 @@ describe("isReleaseFullyLive", () => {
       clients: [],
       tentative: false,
       upgrades: [],
+      simds: [],
       ...overrides,
     };
   }

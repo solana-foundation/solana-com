@@ -10,7 +10,9 @@ import { STAGE_BADGE_CLASSES } from "@/lib/upgrades/stage";
 import { SupportedClients } from "@/components/upgrades/supported-clients";
 import type {
   ReleaseGroup,
+  ReleaseSimd,
   UpgradeListItem,
+  UpgradeSimd,
   UpgradeStage,
 } from "@/lib/upgrades/group-by-release";
 import {
@@ -57,17 +59,112 @@ function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
   );
 }
 
-/**
- * Roadmap items have no article yet. In a version whose scope is still
- * undecided they read "To be decided"; elsewhere, "Planned".
- */
-function WipBadge({ tentative }: { tentative: boolean }) {
-  const tStatus = useTranslations("upgrades.releaseStatus");
+const SUMMARY_CLASSES =
+  "inline-flex cursor-pointer list-none items-center gap-1 rounded text-xs font-medium text-white/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#14F195] [&::-webkit-details-marker]:hidden";
+
+/** A SIMD's number, linking to the proposal in a new tab when it has one. */
+function SimdLink({ simd }: { simd: UpgradeSimd }) {
+  const t = useTranslations("upgrades.listing");
+
+  if (!simd.url) {
+    return <span className="font-mono text-white/70">{simd.number}</span>;
+  }
 
   return (
-    <span className="inline-block max-w-full rounded-full border border-dashed border-white/25 px-2.5 py-0.5 text-xs font-medium text-white/60">
-      {tentative ? tStatus("tentative") : tStatus("planned")}
-    </span>
+    <a
+      href={simd.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="group/simd inline-flex w-fit items-center gap-0.5 font-mono text-white/70 hover:text-white hover:underline"
+    >
+      {simd.number}
+      <ArrowUpRight
+        aria-hidden
+        className="size-3 shrink-0 transition-transform group-hover/simd:-translate-y-0.5 group-hover/simd:translate-x-0.5"
+      />
+      <span className="sr-only">{t("opensInNewTab")}</span>
+    </a>
+  );
+}
+
+/**
+ * The proposals behind one article, folded away so the row reads in plain
+ * language. It sits above the row's full-size link so it stays clickable.
+ */
+function UpgradeSimds({ simds }: { simds: UpgradeSimd[] }) {
+  const t = useTranslations("upgrades.listing");
+
+  if (simds.length === 0) {
+    return null;
+  }
+
+  return (
+    <details className="group/simds relative z-10 mt-2 w-fit">
+      <summary className={SUMMARY_CLASSES}>
+        {t("includesSimds", { count: simds.length })}
+        <ChevronDown
+          aria-hidden="true"
+          className="size-3.5 transition-transform group-open/simds:rotate-180"
+        />
+      </summary>
+      <ul className="m-0 mt-2 flex list-none flex-col gap-1 p-0 text-xs">
+        {simds.map((simd) => (
+          <li key={simd.number} className="flex flex-wrap gap-x-2">
+            <SimdLink simd={simd} />
+            <span className="text-[#ABABBA]">{simd.title}</span>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+/**
+ * Every SIMD in the version, including the ones no article covers, at the
+ * end of the version's frame.
+ */
+function ReleaseSimds({ name, simds }: { name: string; simds: ReleaseSimd[] }) {
+  const t = useTranslations("upgrades.listing");
+
+  if (simds.length === 0) {
+    return null;
+  }
+
+  return (
+    <details className="group/all border-t border-white/10 px-5 py-3">
+      <summary className={SUMMARY_CLASSES}>
+        {t("allSimds", { version: name, count: simds.length })}
+        <ChevronDown
+          aria-hidden="true"
+          className="size-3.5 transition-transform group-open/all:rotate-180"
+        />
+      </summary>
+      <ul className="m-0 mt-3 flex list-none flex-col gap-1.5 p-0 text-xs">
+        {simds.map(({ guide, ...simd }) => (
+          <li
+            key={simd.number}
+            className="flex flex-wrap gap-x-2 md:grid md:grid-cols-[6.5rem_minmax(0,1fr)_minmax(0,1fr)]"
+          >
+            <SimdLink simd={simd} />
+            <span className="text-[#ABABBA]">{simd.title}</span>
+            <span className="text-white/50">
+              {guide &&
+                t.rich("coveredIn", {
+                  title: guide.title,
+                  guide: (chunks) => (
+                    <Link
+                      href={`/upgrades/${guide.slug}`}
+                      className="text-white/70 hover:text-white hover:underline"
+                    >
+                      {chunks}
+                    </Link>
+                  ),
+                })}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
@@ -198,37 +295,18 @@ function UpgradeRows({ group }: { group: ReleaseGroup }) {
                 className="group relative grid gap-x-6 gap-y-2 px-5 py-4 transition-colors hover:bg-white/[0.04] md:grid-cols-[minmax(0,1fr)_minmax(0,13rem)_minmax(0,13rem)] md:items-start"
               >
                 <div className="min-w-0">
-                  {!upgrade.wip ? (
-                    <Link
-                      href={`/upgrades/${upgrade.slug}`}
-                      className="block w-fit text-[15px] font-semibold after:absolute after:inset-0 group-hover:underline"
-                    >
-                      {upgrade.title}
-                    </Link>
-                  ) : upgrade.externalUrl ? (
-                    <a
-                      href={upgrade.externalUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex w-fit items-center gap-1 text-[15px] font-semibold text-white/80 after:absolute after:inset-0 group-hover:underline"
-                    >
-                      {upgrade.title}
-                      <ArrowUpRight
-                        aria-hidden
-                        className="size-3.5 shrink-0 text-white/50 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5"
-                      />
-                      <span className="sr-only">{t("opensInNewTab")}</span>
-                    </a>
-                  ) : (
-                    <span className="block w-fit text-[15px] font-semibold text-white/80">
-                      {upgrade.title}
-                    </span>
-                  )}
+                  <Link
+                    href={`/upgrades/${upgrade.slug}`}
+                    className="block w-fit text-[15px] font-semibold after:absolute after:inset-0 group-hover:underline"
+                  >
+                    {upgrade.title}
+                  </Link>
                   {(upgrade.subtitle || upgrade.description) && (
                     <p className="m-0 mt-1 text-[13px] leading-5 text-[#ABABBA]">
                       {upgrade.subtitle || upgrade.description}
                     </p>
                   )}
+                  <UpgradeSimds simds={upgrade.simds} />
                 </div>
                 <div className="flex items-baseline gap-2 text-sm max-md:empty:hidden md:block">
                   {metric && (
@@ -243,17 +321,14 @@ function UpgradeRows({ group }: { group: ReleaseGroup }) {
                   )}
                 </div>
                 <div className="md:text-end">
-                  {upgrade.wip ? (
-                    <WipBadge tentative={group.tentative} />
-                  ) : (
-                    <StageBadge stage={upgrade.stage} />
-                  )}
+                  <StageBadge stage={upgrade.stage} />
                 </div>
               </li>
             );
           })}
         </ul>
       )}
+      <ReleaseSimds name={group.name} simds={group.simds} />
     </>
   );
 }

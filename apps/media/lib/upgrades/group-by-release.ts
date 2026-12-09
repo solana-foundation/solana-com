@@ -10,6 +10,19 @@ export type UpgradeMetric = {
   label: string;
 };
 
+/** A proposal behind an upgrade, listed behind a disclosure on /upgrades. */
+export type UpgradeSimd = {
+  /** Zero-padded, e.g. "SIMD-0326". */
+  number: string;
+  title: string;
+  url: string | null;
+};
+
+/** A SIMD in a version's full list, with the article that covers it, if any. */
+export type ReleaseSimd = UpgradeSimd & {
+  guide: { slug: string; title: string } | null;
+};
+
 /** One protocol version's share of an upgrade that rolls out across several. */
 export type UpgradePhase = {
   release: string;
@@ -30,12 +43,7 @@ export type UpgradeListItem = {
   release: string | null;
   order: number | null;
   phases: UpgradePhase[];
-  /**
-   * A roadmap item: a planned change with no article yet. It has no page, so
-   * its row links to `externalUrl` (the proposal) instead, or to nothing.
-   */
-  wip?: boolean;
-  externalUrl?: string | null;
+  simds: UpgradeSimd[];
 };
 
 /**
@@ -63,6 +71,8 @@ export type ReleaseInput = {
   clients: SupportedClient[];
   /** Scope still undecided: the listing dims the version. */
   tentative: boolean;
+  /** SIMDs in this version that no upgrade article covers. */
+  simds: UpgradeSimd[];
 };
 
 export type ReleaseGroup = {
@@ -75,9 +85,44 @@ export type ReleaseGroup = {
   clients: SupportedClient[];
   tentative: boolean;
   upgrades: UpgradeListItem[];
+  /** Every SIMD in the version: its articles' and its own, by number. */
+  simds: ReleaseSimd[];
 };
 
 const UNSCHEDULED_KEY = "unscheduled";
+
+function simdNumber(simd: UpgradeSimd): number {
+  return Number(simd.number.replace(/\D/g, "")) || 0;
+}
+
+/**
+ * The version's full SIMD list. A SIMD that an article covers links to that
+ * article; one listed both on an article and on the version keeps the
+ * article. Sorted by number.
+ */
+function collectReleaseSimds(
+  upgrades: UpgradeListItem[],
+  own: UpgradeSimd[],
+): ReleaseSimd[] {
+  const byNumber = new Map<string, ReleaseSimd>();
+  for (const upgrade of upgrades) {
+    for (const simd of upgrade.simds) {
+      if (!byNumber.has(simd.number)) {
+        byNumber.set(simd.number, {
+          ...simd,
+          guide: { slug: upgrade.slug, title: upgrade.title },
+        });
+      }
+    }
+  }
+  for (const simd of own) {
+    if (!byNumber.has(simd.number)) {
+      byNumber.set(simd.number, { ...simd, guide: null });
+    }
+  }
+
+  return [...byNumber.values()].sort((a, b) => simdNumber(a) - simdNumber(b));
+}
 
 function dateValue(value: string | null): number {
   return value ? new Date(value).getTime() : 0;
@@ -160,6 +205,10 @@ export function groupUpgradesByRelease(
       clients: release.clients,
       tentative: release.tentative,
       upgrades: groupUpgrades,
+      simds: collectReleaseSimds(
+        overview ? [overview, ...groupUpgrades] : groupUpgrades,
+        release.simds,
+      ),
     };
   });
   const unscheduledUpgrades = rows
@@ -181,6 +230,7 @@ export function groupUpgradesByRelease(
       clients: [],
       tentative: false,
       upgrades: unscheduledUpgrades,
+      simds: [],
     });
   }
 

@@ -179,6 +179,10 @@ order: <integer, e.g. 1> # optional, manual sort within the protocol version
 metrics:
   - value: <e.g. "150ms">
     label: <e.g. "Target finality">
+simds: # the proposals this article covers, shown behind a button on /upgrades
+  - number: <e.g. SIMD-0648>
+    title: <e.g. Unbound LoaderV3 instruction data>
+    url: <proposal path, or its pull request while open>
 additionalResources: # optional, renders as link cards in the hero
   - label: <e.g. "SIMD-0500 — Disable Deployment of sBPF v0, v1, and v2">
     url: <relative solana.com path or absolute URL>
@@ -371,22 +375,28 @@ Name a version's overview after the protocol version, not a client:
 in the body; they come from the protocol version record and render above it.
 `agave-4-2-release-overview.mdx` predates protocol versions and keeps its name.
 
-### Roadmap Items and Undecided Versions
+### SIMDs and Undecided Versions
 
-A change that is planned for a version but has no article yet goes in
-`content/roadmap/` (labelled "Roadmap Items" in Keystatic), not in this folder.
-Each item is a short YAML file: `title`, `simd` (such as `SIMD-0504`, blank
-while none is assigned), `url` (the proposal or its pull request), and
-`release`. `/upgrades` lists it under its version, after the articles, with a
-"Planned" badge. It has no page; the row links to `url`. Not every roadmap item
-gets an article.
+`/upgrades` is written for people who are not protocol engineers, so it never
+lists a SIMD as a row of its own. One article can cover several related SIMDs
+when they add up to one change a reader would care about (cheaper program
+deploys, faster disinflation). Give the article a plain-language title and
+subtitle, and lead with what changes for the reader, not with the proposals.
 
-When the article for a roadmap item is published, delete the roadmap item in the
-same change, or the version lists the change twice.
+List the SIMDs an article covers in its `simds` frontmatter: `number`
+(`SIMD-0648`), a short `title`, and `url`, following the linking rules under
+[Accuracy](#accuracy). Quote a title that contains a colon. The article's row on
+`/upgrades` shows them behind an "Includes N SIMDs" button.
+
+A SIMD in a version that no article covers goes in the protocol version record's
+`simds` (labelled "Other SIMDs" in Keystatic). Every version ends with an "All
+SIMDs in <version>" list: its articles' SIMDs, each linking to its article, and
+the version's own. When an article picks up a SIMD from that list, remove it
+from the version record in the same change.
 
 Set `tentative: true` on a protocol version record while its scope is still
-undecided. `/upgrades` dims the whole version, replaces its Planned badge with
-"To be decided", and shows its roadmap items as "To be decided" as well.
+undecided. `/upgrades` dims the whole version and replaces its Planned badge
+with "To be decided".
 
 ## Keeping an Article Current
 

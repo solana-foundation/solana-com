@@ -37,6 +37,7 @@ function upgrade(
     release: null,
     order: null,
     phases: [],
+    simds: [],
   };
 }
 
@@ -50,6 +51,7 @@ const protocol: ReleaseGroup = {
   clients: [{ name: "New validator", version: "", url: null }],
   tentative: false,
   upgrades: [],
+  simds: [],
 };
 
 describe("upgrade listing", () => {
@@ -151,32 +153,57 @@ describe("upgrade listing", () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
-  it("lists a roadmap item without a page, linking out to its proposal", () => {
+  it("folds an article's SIMDs behind a button on its row", () => {
     const markup = render([
       {
         ...protocol,
         upgrades: [
           {
-            ...upgrade("roadmap-shreds", "planned"),
-            title: "Stricter Shred Validation",
-            subtitle: "SIMD-0504",
-            wip: true,
-            externalUrl: "https://github.com/example/simd/pull/504",
-          },
-          {
-            ...upgrade("roadmap-unnamed", "planned"),
-            title: "No Proposal Yet",
-            wip: true,
-            externalUrl: null,
+            ...upgrade("simpler-deploys", "planned"),
+            simds: [
+              {
+                number: "SIMD-0648",
+                title: "Unbound LoaderV3 instruction data",
+                url: "https://github.com/example/simd/pull/648",
+              },
+              { number: "SIMD-0685", title: "Remove ExtendProgram", url: null },
+            ],
           },
         ],
       },
     ]);
 
-    expect(markup).toContain(">Planned<");
-    expect(markup).toContain('href="https://github.com/example/simd/pull/504"');
-    expect(markup).not.toContain('href="/upgrades/roadmap-');
-    expect(markup).toContain("No Proposal Yet");
+    expect(markup).toContain("Includes 2 SIMDs");
+    expect(markup).toContain('href="https://github.com/example/simd/pull/648"');
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain("(opens in a new tab)");
+  });
+
+  it("lists every SIMD in the version, linking covered ones to their guide", () => {
+    const markup = render([
+      {
+        ...protocol,
+        name: "Solana 2.0",
+        simds: [
+          {
+            number: "SIMD-0504",
+            title: "Stricter shred validation",
+            url: null,
+            guide: null,
+          },
+          {
+            number: "SIMD-0648",
+            title: "Unbound LoaderV3 instruction data",
+            url: null,
+            guide: { slug: "simpler-deploys", title: "Simpler deploys" },
+          },
+        ],
+      },
+    ]);
+
+    expect(markup).toContain("All SIMDs in Solana 2.0 (2)");
+    expect(markup).toContain("Stricter shred validation");
+    expect(markup).toContain('Covered in <a href="/upgrades/simpler-deploys"');
   });
 
   it("dims a version whose scope is still to be decided", () => {
@@ -185,12 +212,11 @@ describe("upgrade listing", () => {
         ...protocol,
         status: "planned",
         tentative: true,
-        upgrades: [{ ...upgrade("roadmap-later", "planned"), wip: true }],
+        upgrades: [upgrade("later", "planned")],
       },
     ]);
 
     expect(markup).toContain("To be decided");
-    expect(markup).not.toContain(">Planned<");
     expect(markup).toContain("opacity-60");
   });
 
