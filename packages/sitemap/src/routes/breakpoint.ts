@@ -4,11 +4,14 @@ import { createLocalizedEntries } from "../utils";
 export const breakpointRoutes: RouteGenerator = () => {
   try {
     const options = {
-      lastModified: new Date(),
       changeFrequency: "daily" as const,
     };
     return [
       ...createLocalizedEntries("/breakpoint", { ...options, priority: 1 }),
+      ...createLocalizedEntries("/breakpoint/registration", {
+        ...options,
+        priority: 0.8,
+      }),
       ...createLocalizedEntries("/breakpoint/mutuals", {
         ...options,
         priority: 0.7,

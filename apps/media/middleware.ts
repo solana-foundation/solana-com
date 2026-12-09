@@ -14,9 +14,11 @@ function matchesMarkdownPrefix(path: string): boolean {
   );
 }
 
-const handleI18nRouting = createMiddleware(routingWithoutDetection, {
-  preserveProxiedLocaleCookie: true,
-});
+// Page metadata lists language alternates only for translated pages.
+const handleI18nRouting = createMiddleware(
+  { ...routingWithoutDetection, alternateLinks: false },
+  { preserveProxiedLocaleCookie: true },
+);
 
 export default async function middleware(req: NextRequest) {
   const pathname = req.nextUrl.pathname;

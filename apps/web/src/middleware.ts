@@ -27,6 +27,10 @@ function withAgentsDiscovery(response: Response, markdown = false) {
 // The main web app uses routing with locale detection enabled
 // and doesn't need preserveProxiedLocaleCookie since it's the source of truth
 const handleI18nRouting = createMiddleware(routing);
+const handleLearnArticleRouting = createMiddleware({
+  ...routing,
+  alternateLinks: false,
+});
 
 function matchesLearnMarkdownPath(path: string) {
   const pathWithoutExtension = path.endsWith(".md") ? path.slice(0, -3) : path;
@@ -37,10 +41,16 @@ function matchesLearnMarkdownPath(path: string) {
   );
 }
 
-function rewriteToLearnMarkdownApi(req: NextRequest, segments: string[]) {
+function rewriteToLearnMarkdownApi(
+  req: NextRequest,
+  segments: string[],
+  locale: string | undefined,
+) {
   const url = req.nextUrl.clone();
-  url.pathname = `/api/markdown/${segments.join("/")}`;
-  return NextResponse.rewrite(url);
+  url.pathname = `/api/markdown/${[locale, ...segments].filter(Boolean).join("/")}`;
+  const response = NextResponse.rewrite(url);
+  response.headers.append("Vary", "Accept");
+  return response;
 }
 
 export function isProxiedPath(normalizedPathname: string) {
@@ -120,6 +130,7 @@ export default async function middleware(req: NextRequest) {
   }
 
   const hasLocalePrefix = locales.includes(pathSegments[0]);
+  const locale = hasLocalePrefix ? pathSegments[0] : undefined;
   const normalizedSegments = hasLocalePrefix
     ? pathSegments.slice(1)
     : pathSegments;
@@ -152,7 +163,7 @@ export default async function middleware(req: NextRequest) {
     !normalizedPath.endsWith(".md") &&
     matchesLearnMarkdownPath(normalizedPath)
   ) {
-    return rewriteToLearnMarkdownApi(req, normalizedSegments);
+    return rewriteToLearnMarkdownApi(req, normalizedSegments, locale);
   }
 
   if (
@@ -161,7 +172,7 @@ export default async function middleware(req: NextRequest) {
   ) {
     const segments = [...normalizedSegments];
     segments[segments.length - 1] = segments[segments.length - 1].slice(0, -3);
-    return rewriteToLearnMarkdownApi(req, segments);
+    return rewriteToLearnMarkdownApi(req, segments, locale);
   }
 
   const localeParam = req.nextUrl?.searchParams?.get("locale");
@@ -174,7 +185,13 @@ export default async function middleware(req: NextRequest) {
     req.nextUrl.searchParams.delete("slug");
   }
 
-  const response = await handleI18nRouting(req);
+  const response = await (normalizedPath.startsWith("/learn/")
+    ? handleLearnArticleRouting(req)
+    : handleI18nRouting(req));
+
+  if (matchesLearnMarkdownPath(normalizedPath)) {
+    response.headers.append("Vary", "Accept");
+  }
 
   return response;
 }
