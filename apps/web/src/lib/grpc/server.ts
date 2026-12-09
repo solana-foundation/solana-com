@@ -130,6 +130,149 @@ export function buildGrpcDataQuery() {
     ORDER BY entire_period, timestamp, provider`;
 }
 
+// One row per provider, location, benchmark configuration and time bucket, so
+// win rates compare a provider only with the providers in the same location.
+export function buildGrpcWinQuery() {
+  const timeFilter =
+    "bucket >= toDateTime({start:UInt32}, 'UTC') AND bucket < toDateTime({end:UInt32}, 'UTC')";
+  const locationFilter = `${grpcRegionFilter} AND ${grpcCloudFilter}`;
+  return `WITH
+    (SELECT groupArray(tuple(region, cloud_provider, bucket, generation))
+     FROM (${committedGrpcMinutes(timeFilter, locationFilter)})) AS committed,
+    selected AS (
+      SELECT bucket, region, cloud_provider, subscription_id, data_type, commitment,
+        provider, delivered, missed, wins FROM benchmark_minute_rollups
+      WHERE ${timeFilter} AND ${locationFilter} AND kind = 'provider'
+        AND ({stream:String} = 'all' OR data_type = {stream:String})
+        AND ${grpcCommitmentFilter}
+        AND (region, cloud_provider, bucket, generation) IN
+          (SELECT arrayJoin(committed))
+    )
+    SELECT provider, toUnixTimestamp(bucket) AS timestamp,
+      region, cloud_provider, subscription_id, data_type, commitment,
+      sum(wins) AS wins
+    FROM (SELECT toStartOfInterval(bucket, INTERVAL {step:UInt32} SECOND) AS bucket,
+      region, cloud_provider, subscription_id, data_type, commitment,
+      provider, delivered, missed, wins FROM selected)
+    GROUP BY bucket, region, cloud_provider, subscription_id, data_type, commitment, provider
+    HAVING sum(delivered) + sum(missed) > 0
+    ORDER BY timestamp, provider`;
+}
+
+type GrpcWinResult = {
+  provider: string;
+  timestamp: number;
+  region: string;
+  cloud_provider: string;
+  subscription_id: string;
+  data_type: string;
+  commitment: string;
+  wins: number;
+};
+
+// A comparison is decided when exactly one of at least two competing providers
+// delivered the update first and on time, so the wins in a comparison group add
+// up to its decided comparisons. A provider's win rate is its wins over the
+// decided comparisons of the groups it competed in, per bucket and in total.
+export function getGrpcWinRows(
+  results: readonly GrpcWinResult[],
+  end: number,
+): MetricRow[] {
+  if (
+    results.some(
+      (row) =>
+        typeof row.provider !== "string" ||
+        !Number.isFinite(row.timestamp) ||
+        !Number.isInteger(row.wins) ||
+        row.wins < 0 ||
+        [
+          row.region,
+          row.cloud_provider,
+          row.subscription_id,
+          row.data_type,
+          row.commitment,
+        ].some((value) => typeof value !== "string"),
+    )
+  )
+    // A partial set would shift every other provider's share: show none.
+    return [];
+  const groupOf = (row: GrpcWinResult) =>
+    JSON.stringify([
+      row.timestamp,
+      row.region,
+      row.cloud_provider,
+      row.subscription_id,
+      row.data_type,
+      row.commitment,
+    ]);
+  const decided = new Map<string, number>();
+  for (const row of results)
+    decided.set(groupOf(row), (decided.get(groupOf(row)) ?? 0) + row.wins);
+  // Provider aliases share one display name: merge them before dividing.
+  const perGroup = new Map<
+    string,
+    { provider: string; timestamp: number; wins: number; decided: number }
+  >();
+  for (const row of results) {
+    const provider = normalizeProviderName(row.provider);
+    const key = JSON.stringify([provider, groupOf(row)]);
+    const entry = perGroup.get(key) ?? {
+      provider,
+      timestamp: row.timestamp,
+      wins: 0,
+      decided: decided.get(groupOf(row)) ?? 0,
+    };
+    entry.wins += row.wins;
+    perGroup.set(key, entry);
+  }
+  const buckets = new Map<string, { wins: number; decided: number }>();
+  const totals = new Map<string, { wins: number; decided: number }>();
+  for (const entry of perGroup.values()) {
+    for (const [map, key] of [
+      [buckets, JSON.stringify([entry.provider, entry.timestamp])],
+      [totals, entry.provider],
+    ] as const) {
+      const sum = map.get(key) ?? { wins: 0, decided: 0 };
+      sum.wins += entry.wins;
+      sum.decided += entry.decided;
+      map.set(key, sum);
+    }
+  }
+  const endDate = new Date(end * 1000).toISOString();
+  const rows: MetricRow[] = [];
+  for (const [key, sum] of buckets) {
+    if (sum.decided === 0) continue;
+    const [providerName, timestamp] = JSON.parse(key) as [string, number];
+    rows.push({
+      date: new Date(timestamp * 1000).toISOString(),
+      providerName,
+      metricName: "gRPC Win Rate Trend",
+      unit: "Percent",
+      value: (sum.wins / sum.decided) * 100,
+    });
+  }
+  for (const [providerName, sum] of totals) {
+    if (sum.decided === 0) continue;
+    rows.push(
+      {
+        date: endDate,
+        providerName,
+        metricName: "gRPC Win Rate",
+        unit: "Percent",
+        value: (sum.wins / sum.decided) * 100,
+      },
+      {
+        date: endDate,
+        providerName,
+        metricName: "gRPC Decided Comparisons",
+        unit: "Count",
+        value: sum.decided,
+      },
+    );
+  }
+  return rows;
+}
+
 type GrpcResult = {
   provider: string;
   timestamp: number;
@@ -158,16 +301,18 @@ export async function getGrpcMetricRows(
 ): Promise<DataApiResponse> {
   const timeframe = getRpcTimeframeOption(options.timeframe);
   const end = Math.floor(now / 60_000) * 60;
-  const [results, connections] = await Promise.all([
-    queryClickHouse<GrpcResult>(config, buildGrpcDataQuery(), {
-      start: end - timeframe.durationSeconds,
-      end,
-      step: timeframe.stepSeconds,
-      regions: getGrpcRegionParam(options.region),
-      cloudProvider: options.cloudProvider,
-      stream: options.stream,
-      commitment: options.commitment,
-    }),
+  const params = {
+    start: end - timeframe.durationSeconds,
+    end,
+    step: timeframe.stepSeconds,
+    regions: getGrpcRegionParam(options.region),
+    cloudProvider: options.cloudProvider,
+    stream: options.stream,
+    commitment: options.commitment,
+  };
+  const [results, winResults, connections] = await Promise.all([
+    queryClickHouse<GrpcResult>(config, buildGrpcDataQuery(), params),
+    queryClickHouse<GrpcWinResult>(config, buildGrpcWinQuery(), params),
     includeConnections
       ? getGrpcConnectionMetrics(config, options, now)
       : Promise.resolve([]),
@@ -213,6 +358,7 @@ export async function getGrpcMetricRows(
     }
     return metricRows;
   });
+  rows.push(...getGrpcWinRows(winResults, end));
   if (includeConnections) {
     // Match the benchmark: observed providers without recorded outages get zero;
     // connection-only providers remain visible even if they delivered no events.

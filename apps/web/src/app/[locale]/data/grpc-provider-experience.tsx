@@ -45,6 +45,7 @@ import {
   type GrpcProviderItem,
   type GrpcTableMetric,
   formatGrpcDowntime,
+  getGrpcSortDirection,
 } from "./grpc-provider-metrics";
 import { ProviderSparkline } from "./provider-sparkline";
 import { GrpcUptimeTimeline } from "./grpc-uptime-timeline";
@@ -128,7 +129,7 @@ export function GrpcProviderExperience({
       );
     else {
       setSortKey(key);
-      setDirection("ascending");
+      setDirection(getGrpcSortDirection(key));
     }
   }
 
@@ -166,7 +167,11 @@ export function GrpcProviderExperience({
     );
   }
 
-  function metricValue(value: number | null, metric: GrpcTableMetric) {
+  function metricValue(
+    value: number | null,
+    metric: GrpcTableMetric,
+    winSample: number | null = null,
+  ) {
     if (value === null) return "—";
     if (metric === "Downtime" || metric === "Miss Rate") {
       const formatted =
@@ -179,6 +184,17 @@ export function GrpcProviderExperience({
         <span className="text-emerald-400">{formatted}</span>
       );
     }
+    if (metric === "Win Rate")
+      return (
+        <>
+          {formatValue(value, "Rate", locale)}
+          {winSample === null ? null : (
+            <span className="block text-[11px] text-nd-mid-em-text">
+              {t("grpcExperience.winSample", { count: winSample })}
+            </span>
+          )}
+        </>
+      );
     return metric === "Reconnects"
       ? new Intl.NumberFormat(locale).format(value)
       : `${formatValue(value, "Milliseconds", locale)} ms`;
@@ -191,9 +207,11 @@ export function GrpcProviderExperience({
         ? t("grpcExperience.reconnects")
         : metric === "Miss Rate"
           ? t("grpcExperience.missRate")
-          : metric === "Avg"
-            ? t("grpcExperience.avgLag")
-            : metric;
+          : metric === "Win Rate"
+            ? t("grpcExperience.winRate")
+            : metric === "Avg"
+              ? t("grpcExperience.avgLag")
+              : metric;
   }
 
   function metricDescription(metric: GrpcSortKey | "trend") {
@@ -330,7 +348,7 @@ export function GrpcProviderExperience({
           </div>
 
           <div className="hidden overflow-x-auto md:block">
-            <table className="w-full min-w-[1280px] table-fixed border-collapse">
+            <table className="w-full min-w-[1400px] table-fixed border-collapse">
               <caption className="sr-only">
                 {t("grpcExperience.tableCaption")}
               </caption>
@@ -453,7 +471,11 @@ export function GrpcProviderExperience({
                             className="px-4 py-3 text-right tabular-nums"
                             key={metric}
                           >
-                            {metricValue(item.values[metric], metric)}
+                            {metricValue(
+                              item.values[metric],
+                              metric,
+                              item.winSample,
+                            )}
                           </td>
                         ))}
                       </tr>
@@ -491,7 +513,11 @@ export function GrpcProviderExperience({
                           {metricLabel(metric)}
                         </dt>
                         <dd className="mt-1 font-brand-mono text-[12px] font-bold tabular-nums">
-                          {metricValue(item.values[metric], metric)}
+                          {metricValue(
+                            item.values[metric],
+                            metric,
+                            item.winSample,
+                          )}
                         </dd>
                       </div>
                     ))}
@@ -522,7 +548,9 @@ export function GrpcProviderExperience({
                     ? t("grpcExperience.uptimeChartTitle")
                     : percentile === "Miss Rate"
                       ? t("grpcExperience.missRateChartTitle")
-                      : t("grpcExperience.chartTitle", { percentile })}
+                      : percentile === "Win Rate"
+                        ? t("grpcExperience.winRateChartTitle")
+                        : t("grpcExperience.chartTitle", { percentile })}
                 </h2>
                 <Tooltip disableHoverableContent>
                   <TooltipTrigger asChild>
@@ -546,7 +574,9 @@ export function GrpcProviderExperience({
                           ? "grpcExperience.uptimeChartDescription"
                           : percentile === "Miss Rate"
                             ? "grpcExperience.missRateChartDescription"
-                            : "grpcExperience.chartDescription",
+                            : percentile === "Win Rate"
+                              ? "grpcExperience.winRateChartDescription"
+                              : "grpcExperience.chartDescription",
                       )}
                       {percentile === "Uptime" ? (
                         <span className="mt-2 block border-t border-nd-border-light pt-2">
@@ -562,7 +592,9 @@ export function GrpcProviderExperience({
                   {t(
                     percentile === "Miss Rate"
                       ? "grpcExperience.missRateChartCaption"
-                      : "grpcExperience.chartCaption",
+                      : percentile === "Win Rate"
+                        ? "grpcExperience.winRateChartCaption"
+                        : "grpcExperience.chartCaption",
                   )}
                 </p>
               )}
@@ -589,7 +621,9 @@ export function GrpcProviderExperience({
                     ? t("grpcExperience.uptime")
                     : option === "Miss Rate"
                       ? t("grpcExperience.missRate")
-                      : option}
+                      : option === "Win Rate"
+                        ? t("grpcExperience.winRate")
+                        : option}
                 </button>
               ))}
             </div>
@@ -611,20 +645,24 @@ export function GrpcProviderExperience({
                 ariaLabel={
                   percentile === "Miss Rate"
                     ? t("grpcExperience.missRateChartTitle")
-                    : t("grpcExperience.chartAriaLabel", {
-                        percentile,
-                        region:
-                          region === "all"
-                            ? t("controls.grpcAllRegions")
-                            : getGrpcRegionLabel(region),
-                      })
+                    : percentile === "Win Rate"
+                      ? t("grpcExperience.winRateChartTitle")
+                      : t("grpcExperience.chartAriaLabel", {
+                          percentile,
+                          region:
+                            region === "all"
+                              ? t("controls.grpcAllRegions")
+                              : getGrpcRegionLabel(region),
+                        })
                 }
                 height={360}
                 interactiveLegend={false}
                 series={chartSeries}
                 timeGranularity="hour"
                 valueLabel={
-                  percentile === "Miss Rate" ? "Rate" : "Milliseconds"
+                  percentile === "Miss Rate" || percentile === "Win Rate"
+                    ? "Rate"
+                    : "Milliseconds"
                 }
               />
             ) : (
@@ -676,6 +714,7 @@ export function GrpcProviderExperience({
 const grpcColumnMessageKeys = {
   trend: "trend",
   "Miss Rate": "missRate",
+  "Win Rate": "winRate",
   Avg: "avg",
   P50: "p50",
   P95: "p95",
@@ -688,6 +727,7 @@ const grpcMethodologyItems = [
   "setup",
   "lag",
   "missRate",
+  "winRate",
   "ranking",
   "availability",
   "freshness",
