@@ -1,10 +1,7 @@
 import type { ReactNode } from "react";
+import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { ChevronDown } from "@boxicons/react/ChevronDown";
-import {
-  QUANTUM_SOURCES,
-  type IsoDate,
-  type QuantumSourceId,
-} from "@/data/quantum";
+import type { IsoDate } from "@/data/quantum";
 
 export const sectionClass = "scroll-mt-24 py-16 md:py-24 xl:py-32";
 
@@ -55,32 +52,51 @@ export function SmartLink({
   );
 }
 
-export function SourceLinks({
-  ids,
-  label = "Source",
+/** A link as a discrete, tappable pill. External links carry an arrow. */
+export function LinkPill({
+  href,
+  children,
 }: {
-  ids: readonly QuantumSourceId[];
+  href: string;
+  children: ReactNode;
+}) {
+  const external = isExternal(href);
+  return (
+    <a
+      href={href}
+      {...(external ? { target: "_blank", rel: "noreferrer" } : {})}
+      className={`group inline-flex min-h-10 max-w-full items-center gap-2 rounded-full border border-nd-border-prominent px-4 py-2 text-left text-sm font-medium leading-snug text-white no-underline transition-colors hover:border-nd-border-hovered hover:bg-nd-border-light hover:text-white ${focusRingClass}`}
+    >
+      <span className="min-w-0 [overflow-wrap:anywhere]">{children}</span>
+      {external && (
+        <>
+          <ArrowUpRight
+            className="size-4 shrink-0 text-nd-mid-em-text transition-colors group-hover:text-white"
+            aria-hidden="true"
+          />
+          <span className="sr-only"> (opens in a new tab)</span>
+        </>
+      )}
+    </a>
+  );
+}
+
+/** A wrapping row of link pills, in place of a comma-separated sentence. */
+export function LinkPillList({
+  links,
+  label,
+}: {
+  links: readonly { label: string; url: string }[];
   label?: string;
 }) {
-  if (!ids.length) return null;
   return (
-    <p className="text-xs leading-relaxed text-nd-mid-em-text">
-      {ids.length > 1 ? `${label}s` : label}:{" "}
-      {ids.map((id, index) => {
-        const source = QUANTUM_SOURCES[id];
-        const published =
-          "published" in source ? `, ${formatDate(source.published)}` : "";
-        return (
-          <span key={id}>
-            {index > 0 && "; "}
-            <SmartLink href={source.url}>
-              {source.publisher}
-              {published}
-            </SmartLink>
-          </span>
-        );
-      })}
-    </p>
+    <ul aria-label={label} className="m-0 flex list-none flex-wrap gap-2 p-0">
+      {links.map((link) => (
+        <li key={link.url} className="max-w-full">
+          <LinkPill href={link.url}>{link.label}</LinkPill>
+        </li>
+      ))}
+    </ul>
   );
 }
 

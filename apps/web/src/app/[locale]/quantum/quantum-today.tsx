@@ -11,13 +11,13 @@ import {
 import { Container } from "@/component-library/container";
 import {
   SectionHeader,
-  SmartLink,
-  SourceLinks,
+  LinkPillList,
   Status,
   fieldLabelClass,
   focusRingClass,
   sectionClass,
 } from "./quantum-shared";
+import { SourceLinks } from "./quantum-sources";
 
 type Guidance = AudienceGuidance<QuantumSourceId>;
 
@@ -59,13 +59,7 @@ function Instructions({ guidance }: { guidance: Guidance }) {
   const { instructions } = guidance;
   if (instructions.status === "published") {
     return (
-      <ul className="flex flex-col gap-1">
-        {instructions.links.map((link) => (
-          <li key={link.url}>
-            <SmartLink href={link.url}>{link.label}</SmartLink>
-          </li>
-        ))}
-      </ul>
+      <LinkPillList links={instructions.links} label="Official instructions" />
     );
   }
   return (
@@ -99,15 +93,10 @@ function GuidanceColumns({ guidance }: { guidance: Guidance }) {
         </div>
       </dl>
       {guidance.resources && (
-        <p className="text-sm text-nd-mid-em-text">
-          Useful now:{" "}
-          {guidance.resources.map((resource, index) => (
-            <span key={resource.url}>
-              {index > 0 && ", "}
-              <SmartLink href={resource.url}>{resource.label}</SmartLink>
-            </span>
-          ))}
-        </p>
+        <div className="flex flex-col gap-3 border-t border-nd-border-light pt-6">
+          <p className={`!mb-0 ${fieldLabelClass}`}>Useful now</p>
+          <LinkPillList links={guidance.resources} label="Useful now" />
+        </div>
       )}
       <SourceLinks
         ids={[

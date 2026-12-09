@@ -13,7 +13,11 @@ import {
 import { QuantumDashboard } from "./quantum-dashboard";
 import { QuantumDirectory } from "./quantum-directory";
 import { QuantumHeroCountdown } from "./quantum-hero-countdown";
-import { QuantumLearn, QuantumUpdates } from "./quantum-learn";
+import {
+  QuantumLearn,
+  QuantumUpdates,
+  type QuantumNews,
+} from "./quantum-learn";
 import { SectionHeader, focusRingClass, sectionClass } from "./quantum-shared";
 import { QuantumToday } from "./quantum-today";
 
@@ -47,17 +51,6 @@ function Hero() {
               asChild
               size="lg"
               className="h-12 rounded-full bg-nd-cta px-5 text-nd-inverse hover:bg-nd-primary/90"
-            >
-              <a href="#today">
-                What to do today
-                <ArrowDown className="!size-4" aria-hidden="true" />
-              </a>
-            </Button>
-            <Button
-              asChild
-              size="lg"
-              variant="secondary-outline"
-              className="h-12 rounded-full px-5 text-white"
             >
               <a href={QUANTUM_SOURCES.foundationPostQuantum.url}>
                 Read Solana’s post-quantum plan
@@ -156,9 +149,12 @@ function EcosystemSpotlight() {
 export function QuantumPage({
   now,
   logos,
+  news,
 }: {
   now: Date;
   logos: Readonly<Record<string, string>>;
+  /** Posts and links from Media. Recorded updates stand in when absent. */
+  news?: QuantumNews;
 }) {
   return (
     <main className="overflow-x-clip bg-nd-bg font-brand text-nd-high-em-text">
@@ -186,7 +182,7 @@ export function QuantumPage({
         </Container>
       </section>
       <EcosystemSpotlight />
-      <QuantumUpdates />
+      <QuantumUpdates news={news} />
       <QuantumLearn />
     </main>
   );

@@ -4,6 +4,8 @@ import { getAlternates } from "@workspace/i18n/routing";
 import { getTranslations } from "@workspace/i18n/server";
 import { getBaseMetadata } from "@/app/metadata";
 import { QUANTUM_DIRECTORY } from "@/data/quantum";
+import { fetchLatestLinks } from "@/lib/media/link";
+import { fetchLatestPosts } from "@/lib/media/post";
 import { QuantumPage } from "./quantum-page";
 
 type Props = { params: Promise<{ locale: string }> };
@@ -22,8 +24,19 @@ function getDirectoryLogos() {
   return logos;
 }
 
-export default function Page() {
-  return <QuantumPage now={new Date()} logos={getDirectoryLogos()} />;
+export default async function Page() {
+  // Media posts and links carry the `quantum` tag.
+  const [{ posts }, { links }] = await Promise.all([
+    fetchLatestPosts({ tag: "quantum", limit: 6 }),
+    fetchLatestLinks({ tag: "quantum", limit: 50 }),
+  ]);
+  return (
+    <QuantumPage
+      now={new Date()}
+      logos={getDirectoryLogos()}
+      news={{ posts, links }}
+    />
+  );
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {

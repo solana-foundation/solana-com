@@ -21,13 +21,14 @@ import {
 } from "@/data/quantum";
 import {
   Disclosure,
+  LinkPill,
   SmartLink,
-  SourceLinks,
   Status,
   fieldLabelClass,
   focusRingClass,
   formatDate,
 } from "./quantum-shared";
+import { SourceLinks } from "./quantum-sources";
 
 type Entry = DirectoryEntry<QuantumSourceId>;
 type QuantumCapability = Capability<QuantumSourceId>;
@@ -131,25 +132,28 @@ function CapabilityRow({
           </Detail>
           {verification && (
             <Detail label="Verification">
-              {verification.verifier}, {formatDate(verification.date)}:{" "}
-              <SmartLink href={verification.url}>
-                {verification.check}
-              </SmartLink>
+              <span className="flex flex-col items-start gap-1.5">
+                <LinkPill href={verification.url}>
+                  {verification.check}
+                </LinkPill>
+                <span className="text-nd-mid-em-text">
+                  {verification.verifier}, {formatDate(verification.date)}
+                </span>
+              </span>
             </Detail>
           )}
           <Detail label="Evidence">
-            <ul className="flex flex-col gap-2">
+            <ul className="m-0 flex list-none flex-col gap-4 p-0">
               {capability.evidence.map((item) => (
-                <li key={item.url} className="flex flex-col">
-                  <span>
-                    {EVIDENCE_TYPE_LABELS[item.type]}:{" "}
-                    <SmartLink href={item.url}>{item.label}</SmartLink>
+                <li
+                  key={item.url}
+                  className="flex flex-col items-start gap-1.5"
+                >
+                  <LinkPill href={item.url}>{item.label}</LinkPill>
+                  <span className="text-nd-mid-em-text">
+                    {EVIDENCE_TYPE_LABELS[item.type]}
+                    {item.limitations && `. ${item.limitations}`}
                   </span>
-                  {item.limitations && (
-                    <span className="text-nd-mid-em-text">
-                      {item.limitations}
-                    </span>
-                  )}
                 </li>
               ))}
             </ul>

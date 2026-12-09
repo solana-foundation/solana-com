@@ -515,6 +515,7 @@ export const QUANTUM_DIRECTORY = [
   {
     id: "blueshift",
     name: "Blueshift",
+    companyId: "blueshift",
     category: "infrastructure",
     url: "https://blueshift.gg/",
     capabilities: [

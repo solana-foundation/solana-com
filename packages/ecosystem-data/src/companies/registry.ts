@@ -24,6 +24,7 @@ import { blackrock } from "./records/blackrock";
 import { blockdaemon } from "./records/blockdaemon";
 import { blockzero } from "./records/blockzero";
 import { bloombergMedia } from "./records/bloomberg-media";
+import { blueshift } from "./records/blueshift";
 import { bonk } from "./records/bonk";
 import { brevanHoward } from "./records/brevan-howard";
 import { brave } from "./records/brave";
@@ -198,6 +199,7 @@ export const companies = [
   blockdaemon,
   blockzero,
   bloombergMedia,
+  blueshift,
   bonk,
   brevanHoward,
   brave,

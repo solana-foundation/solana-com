@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Check } from "@boxicons/react/Check";
 import { Plus } from "@boxicons/react/Plus";
 import {
   COVERAGE_LABELS,
@@ -28,8 +29,7 @@ import { Container } from "@/component-library/container";
 import {
   Disclosure,
   SectionHeader,
-  SmartLink,
-  SourceLinks,
+  LinkPill,
   Status,
   fieldLabelClass,
   focusRingClass,
@@ -38,6 +38,7 @@ import {
   sectionClass,
   type StatusTone,
 } from "./quantum-shared";
+import { SourceLinks } from "./quantum-sources";
 
 type QuantumMilestone = Milestone<QuantumSourceId>;
 
@@ -90,7 +91,7 @@ function Countdown({ now }: { now: Date }) {
       <div className="flex flex-col gap-3">
         {days !== null ? (
           <p className="flex items-baseline gap-4">
-            <span className="text-[clamp(4.5rem,12vw,9rem)] font-light leading-none tracking-[-0.04em] text-white tabular-nums">
+            <span className="text-[clamp(4.5rem,12vw,9rem)] font-bold leading-none tracking-[-0.04em] text-white tabular-nums">
               {days}
             </span>
             <span className="nd-body-xl text-nd-mid-em-text">
@@ -169,7 +170,8 @@ function PlannedChanges() {
 
 /* ── Progress rows ─────────────────────────────────────────────────────── */
 
-const DOTS_GRID = "grid grid-cols-5";
+const ROW_GRID =
+  "md:grid-cols-[minmax(0,1fr)_minmax(0,26rem)_1.5rem] md:items-center md:gap-10";
 
 /** One-line status from the furthest stage with public evidence. */
 function evidencedStatus(milestone: QuantumMilestone, now: Date): ReactNode {
@@ -192,35 +194,45 @@ function evidencedStatus(milestone: QuantumMilestone, now: Date): ReactNode {
   return "No public evidence yet";
 }
 
-function StageDots({ stages }: { stages: Record<Stage, boolean> }) {
+/**
+ * Five segments, one per stage. A segment fills only when that stage has
+ * public evidence, so a gap in the sequence stays visible as a gap.
+ */
+function StageTrack({ stages }: { stages: Record<Stage, boolean> }) {
   return (
-    <div className="relative">
-      <span
-        aria-hidden="true"
-        className="absolute left-[10%] right-[10%] top-1/2 h-px bg-nd-border-prominent"
-      />
-      <ol
-        aria-label="Stages with public evidence"
-        className={`relative ${DOTS_GRID}`}
-      >
-        {STAGE_ORDER.map((stage) => (
-          <li key={stage} className="flex flex-col items-center gap-1.5">
+    <ol
+      aria-label="Stages with public evidence"
+      className="m-0 grid list-none grid-cols-5 gap-1 p-0"
+    >
+      {STAGE_ORDER.map((stage) => {
+        const evidenced = stages[stage];
+        const fill =
+          stage === "mainnetActivation"
+            ? "bg-nd-highlight-green"
+            : "bg-nd-highlight-lavendar";
+        return (
+          <li key={stage} className="flex flex-col gap-2">
             <span
               aria-hidden="true"
-              className={`size-3 rounded-full ${
-                stages[stage]
-                  ? "bg-nd-highlight-lavendar"
-                  : "border border-nd-mid-em-text bg-nd-bg"
-              }`}
+              className={`h-1.5 rounded-full ${evidenced ? fill : "bg-nd-border-prominent"}`}
             />
+            <span
+              aria-hidden="true"
+              className={`flex items-center gap-1 text-xs leading-none ${
+                evidenced ? "text-white" : "text-nd-mid-em-text"
+              }`}
+            >
+              {evidenced && <Check className="size-3.5 shrink-0" />}
+              {STAGE_SHORT_LABELS[stage]}
+            </span>
             <span className="sr-only">
               {STAGE_LABELS[stage]}:{" "}
-              {stages[stage] ? "evidence published" : "no public evidence"}
+              {evidenced ? "evidence published" : "no public evidence"}
             </span>
           </li>
-        ))}
-      </ol>
-    </div>
+        );
+      })}
+    </ol>
   );
 }
 
@@ -258,10 +270,13 @@ function EvidenceList({ evidence }: { evidence: readonly Evidence[] }) {
     return <Status tone="unknown">No public evidence yet</Status>;
   }
   return (
-    <ul className="flex flex-col gap-4">
+    <ul className="m-0 flex list-none flex-col gap-5 p-0">
       {evidence.map((item) => (
-        <li key={item.url + item.label} className="flex flex-col gap-1">
-          <SmartLink href={item.url}>{item.label}</SmartLink>
+        <li
+          key={item.url + item.label}
+          className="flex flex-col items-start gap-1.5"
+        >
+          <LinkPill href={item.url}>{item.label}</LinkPill>
           <span className="text-nd-mid-em-text">
             {EVIDENCE_TYPE_LABELS[item.type]}
             {item.environment && `, ${ENVIRONMENT_LABELS[item.environment]}`}
@@ -299,7 +314,7 @@ function ProgressRow({
     >
       <details className="group">
         <summary
-          className={`grid cursor-pointer list-none gap-4 py-6 md:grid-cols-[minmax(0,1fr)_minmax(0,22rem)_1.5rem] md:items-center md:gap-8 [&::-webkit-details-marker]:hidden ${focusRingClass}`}
+          className={`grid cursor-pointer list-none gap-5 py-6 md:py-7 ${ROW_GRID} [&::-webkit-details-marker]:hidden ${focusRingClass}`}
         >
           <div className="flex flex-col gap-1">
             <h3 id={titleId} className="nd-heading-xs text-white">
@@ -334,7 +349,7 @@ function ProgressRow({
           {isEcosystem ? (
             <span aria-hidden="true" />
           ) : (
-            <StageDots stages={getStageEvidence(milestone.evidence)} />
+            <StageTrack stages={getStageEvidence(milestone.evidence)} />
           )}
           <Plus
             aria-hidden="true"
@@ -409,26 +424,12 @@ function Progress({ now }: { now: Date }) {
       <div className="flex flex-col gap-3">
         <h3 className="nd-heading-m text-white">Progress</h3>
         <p className="max-w-[720px] text-nd-mid-em-text">
-          Each workstream moves through five stages. A stage counts only once
-          its evidence is public, and a later stage never fills in an earlier
-          one. Open a row for owner, next step and evidence.
+          Each workstream moves through five stages. A segment fills only once
+          that stage has public evidence, and a later stage never fills in an
+          earlier one. Open a row for owner, next step and evidence.
         </p>
       </div>
       <div>
-        <div
-          aria-hidden="true"
-          className="hidden gap-8 pb-3 text-xs text-nd-mid-em-text md:grid md:grid-cols-[minmax(0,1fr)_minmax(0,22rem)_1.5rem]"
-        >
-          <span>Workstream</span>
-          <span className={DOTS_GRID}>
-            {STAGE_ORDER.map((stage) => (
-              <span key={stage} className="text-center">
-                {STAGE_SHORT_LABELS[stage]}
-              </span>
-            ))}
-          </span>
-          <span />
-        </div>
         {milestones.map((milestone) => (
           <ProgressRow key={milestone.id} milestone={milestone} now={now} />
         ))}

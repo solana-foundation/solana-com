@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanup,
   fireEvent,
@@ -9,6 +9,16 @@ import {
 import { QuantumPage } from "@/app/[locale]/quantum/quantum-page";
 
 afterEach(cleanup);
+
+// Radix Popover measures its arrow; jsdom has no ResizeObserver.
+vi.stubGlobal(
+  "ResizeObserver",
+  class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  },
+);
 
 const renderAt = (iso: string) =>
   render(<QuantumPage now={new Date(`${iso}T12:00:00Z`)} logos={{}} />);
@@ -147,5 +157,79 @@ describe("/quantum", () => {
       screen.getByRole("heading", { name: "Quantumglow" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Target: End of 2027")).toBeInTheDocument();
+  });
+
+  it("lists each claim's sources in a popover behind an info button", () => {
+    renderAt("2026-12-07");
+    const holders = screen.getByRole("tabpanel", { name: "Holders" });
+    expect(within(holders).queryByRole("link", { name: /Dec 3, 2026/ })).toBe(
+      null,
+    );
+    fireEvent.click(within(holders).getByRole("button", { name: /Sources?/ }));
+    expect(
+      screen.getByRole("link", {
+        name: /Solana Is Going Post-Quantum: Lands on Mainnet by March 2027/,
+      }),
+    ).toHaveAttribute("href", "/news/solana-is-going-post-quantum");
+  });
+
+  it("shows Media posts and links tagged quantum in the updates section", () => {
+    render(
+      <QuantumPage
+        now={new Date("2026-12-07T12:00:00Z")}
+        logos={{}}
+        news={{
+          posts: [
+            {
+              id: "solana-is-going-post-quantum",
+              published: "December 3, 2026",
+              publishedAt: "2026-12-03T07:17:28.000Z",
+              title: "Solana Is Going Post-Quantum",
+              tags: ["Quantum"],
+              categories: ["Developers"],
+              url: "/news/solana-is-going-post-quantum",
+              description: "Core developers are targeting March 31, 2027.",
+              heroImage:
+                "/uploads/posts/solana-is-going-post-quantum/heroImage.webp",
+              author: { name: "Solana Foundation", avatar: null },
+            },
+          ],
+          links: [
+            {
+              id: "anza-publishes-quantumglow",
+              title: "Anza publishes Quantumglow",
+              url: "https://www.anza.xyz/blog/quantumglow",
+              date: "2026-07-30T12:00:00.000Z",
+              source: "Anza",
+              linkType: "article",
+            },
+          ],
+        }}
+      />,
+    );
+    const updates = screen.getByRole("region", {
+      name: "Latest work on post-quantum Solana",
+    });
+    expect(
+      within(updates).getByRole("link", {
+        name: /Solana Is Going Post-Quantum/,
+      }),
+    ).toHaveAttribute("href", "/news/solana-is-going-post-quantum");
+    expect(
+      within(updates).getByRole("link", { name: /Anza publishes Quantumglow/ }),
+    ).toHaveAttribute("href", "https://www.anza.xyz/blog/quantumglow");
+    expect(within(updates).getByText(/Anza, Jul 30, 2026/)).toBeInTheDocument();
+    // Recorded updates only stand in when Media returns no links.
+    expect(within(updates).queryByText(/Ed25519-PoKoS/)).toBeNull();
+  });
+
+  it("falls back to the recorded updates when Media returns nothing", () => {
+    renderAt("2026-12-07");
+    const updates = screen.getByRole("region", {
+      name: "Latest work on post-quantum Solana",
+    });
+    expect(
+      within(updates).getByRole("link", { name: /Ed25519-PoKoS/ }),
+    ).toBeInTheDocument();
   });
 });
