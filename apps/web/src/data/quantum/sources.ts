@@ -109,7 +109,7 @@ export const QUANTUM_SOURCES = {
     publisher: "Blueshift on GitHub",
     url: "https://github.com/blueshift-gg/vector/pull/13",
     published: "2026-10-09",
-    lastVerified: "2026-12-07",
+    lastVerified: "2026-12-09",
   },
   blueshiftQday: {
     title: "qday: Is Solana quantum yet?",

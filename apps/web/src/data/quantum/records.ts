@@ -613,8 +613,9 @@ export const QUANTUM_DIRECTORY = [
         protects:
           "Accounts controlled through Vector by an ML-DSA-44 or Winternitz/XMSS key.",
         reportedBy: {
-          sourceId: "foundationPostQuantum",
-          statement: "Blueshift added ML-DSA to Vector on September 13, 2026.",
+          sourceId: "vectorPqPr",
+          statement:
+            "Blueshift committed ML-DSA-44 support to Vector on September 13, 2026. The pull request merged on October 9, 2026.",
         },
         evidence: [
           {
@@ -623,16 +624,13 @@ export const QUANTUM_DIRECTORY = [
             url: "https://github.com/blueshift-gg/vector/pull/13",
             sourceId: "vectorPqPr",
             published: "2026-10-09",
-            lastVerified: "2026-12-07",
-            scope: "Adds Winternitz/XMSS rotation and ML-DSA-44 signers.",
+            lastVerified: "2026-12-09",
+            scope:
+              "Adds Winternitz/XMSS rotation and ML-DSA-44 signers. Opened September 11, 2026; the ML-DSA-44 commit is dated September 13; merged October 9.",
           },
         ],
-        lastUpdated: "2026-12-07",
-        lastVerified: "2026-12-07",
-        conflict: {
-          note: "The Foundation post dates this work September 13, 2026. GitHub shows the pull request opened September 11 and merged October 9.",
-          sourceIds: ["foundationPostQuantum", "vectorPqPr"],
-        },
+        lastUpdated: "2026-12-09",
+        lastVerified: "2026-12-09",
       },
     ],
   },
