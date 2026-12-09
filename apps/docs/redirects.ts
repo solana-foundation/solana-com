@@ -193,6 +193,18 @@ const movedDocsRedirects: Redirect[] = [
   },
 ];
 
+/** English routes renamed after translations were published at the old path. */
+const englishOnlyRedirects: Redirect[] = [
+  {
+    source: "/docs/core/transactions/versioned-transactions",
+    destination: "/developers/docs/core/transactions/transaction-versions",
+  },
+  {
+    source: "/developers/docs/core/transactions/versioned-transactions",
+    destination: "/developers/docs/core/transactions/transaction-versions",
+  },
+];
+
 /**
  * The Developer Bootcamp lives in Video tutorials. The old lesson pages go
  * to the matching video page, and their Markdown twins (`.md`) to its
@@ -298,8 +310,16 @@ function localeTwin({ source, destination }: Redirect): Redirect {
 }
 
 export function docsRedirects() {
-  return [...movedDocsRedirects, ...bootcampRedirects, ...docsPrefixRedirects]
+  const localizedRedirects = [
+    ...movedDocsRedirects,
+    ...bootcampRedirects,
+    ...docsPrefixRedirects,
+  ]
     .flatMap((rule) => [rule, ...markdownTwin(rule)])
-    .flatMap((rule) => [rule, localeTwin(rule)])
-    .map((rule) => ({ ...rule, permanent: true }));
+    .flatMap((rule) => [rule, localeTwin(rule)]);
+
+  return [
+    ...englishOnlyRedirects.flatMap((rule) => [rule, ...markdownTwin(rule)]),
+    ...localizedRedirects,
+  ].map((rule) => ({ ...rule, permanent: true }));
 }
