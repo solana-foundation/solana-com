@@ -12,6 +12,7 @@ import {
 } from "@/data/quantum";
 import { QuantumDashboard } from "./quantum-dashboard";
 import { QuantumDirectory } from "./quantum-directory";
+import { QuantumHeroCountdown } from "./quantum-hero-countdown";
 import { QuantumLearn, QuantumUpdates } from "./quantum-learn";
 import { SectionHeader, focusRingClass, sectionClass } from "./quantum-shared";
 import { QuantumToday } from "./quantum-today";
@@ -64,17 +65,14 @@ function Hero() {
             </Button>
           </div>
         </div>
-        <div
-          aria-hidden="true"
-          className="pointer-events-none relative mx-auto aspect-square w-full max-w-[260px] overflow-hidden rounded-full [mask-image:radial-gradient(circle,black_52%,transparent_73%)] md:max-w-[400px] xl:max-w-[480px]"
-        >
-          <div className="absolute inset-[8%] rounded-full border border-nd-highlight-lavendar/40 shadow-[0_0_90px_rgba(202,159,245,0.18)]" />
-          <div className="absolute inset-[19%] rounded-full border border-nd-highlight-green/50" />
-          <div className="absolute inset-[30%] rounded-full border border-nd-highlight-lavendar/60" />
-          <div className="absolute inset-[40%] rounded-full bg-[radial-gradient(circle,rgba(202,159,245,0.7),rgba(85,233,171,0.3)_35%,transparent_70%)] blur-lg" />
-          <div className="absolute inset-x-0 top-1/2 h-px -rotate-[28deg] bg-gradient-to-r from-transparent via-nd-highlight-green/70 to-transparent" />
-          <div className="absolute inset-y-0 left-1/2 w-px rotate-[28deg] bg-gradient-to-b from-transparent via-nd-highlight-lavendar/70 to-transparent" />
-        </div>
+        <QuantumHeroCountdown
+          date={ASSET_SECURITY_TARGET.lastDay}
+          time="23:59:59"
+          timeZone="UTC"
+          label={`Time to the end of ${ASSET_SECURITY_TARGET.label} (UTC), the target for post-quantum asset security on mainnet.`}
+          reachedLabel={`${ASSET_SECURITY_TARGET.label}, the target date for post-quantum asset security on mainnet, has arrived. Activation is confirmed separately.`}
+          className="mx-auto w-full max-w-[640px] xl:max-w-none"
+        />
       </Container>
     </section>
   );
