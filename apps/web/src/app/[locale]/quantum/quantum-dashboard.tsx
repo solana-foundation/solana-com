@@ -14,6 +14,7 @@ import {
   STAGE_ORDER,
   STAGE_SHORT_LABELS,
   getActivationState,
+  getDaysToTarget,
   getFreshness,
   getStageEvidence,
   type CoverageStatus,
@@ -80,6 +81,7 @@ function TargetCard({ now }: { now: Date }) {
   const consensus = getMilestone("quantumglow");
   if (assets.target.status !== "confirmed") return null;
   const target = assets.target.value;
+  const days = getDaysToTarget(target, now);
   return (
     <div
       role="group"
@@ -90,6 +92,16 @@ function TargetCard({ now }: { now: Date }) {
         <p className="text-sm font-medium uppercase tracking-wide text-nd-highlight-lavendar">
           Asset security target
         </p>
+        {days !== null && (
+          <p className="flex items-baseline gap-4">
+            <span className="text-[clamp(4.5rem,12vw,9rem)] font-bold leading-none tracking-[-0.04em] text-white tabular-nums">
+              {days}
+            </span>
+            <span className="nd-body-xl text-nd-mid-em-text">
+              {days === 1 ? "day" : "days"}
+            </span>
+          </p>
+        )}
         <p className="nd-heading-m text-white">{target.label}</p>
         <p className="text-nd-mid-em-text">
           Post-quantum asset security on mainnet. A development target, not a

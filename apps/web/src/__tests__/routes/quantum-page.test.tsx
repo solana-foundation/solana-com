@@ -136,16 +136,26 @@ describe("/quantum", () => {
     expect(screen.getByRole("heading", { name: /Squads/ })).toBeInTheDocument();
   });
 
-  it("shows a dated target with verified progress, without a cutoff time", () => {
-    renderAt("2027-03-30");
-    const targetCard = screen.getByRole("group", {
-      name: "Asset security target",
-    });
-    expect(within(targetCard).getByText("March 31, 2027")).toBeInTheDocument();
-    expect(
-      within(targetCard).getByText("Not yet live on mainnet"),
-    ).toBeInTheDocument();
-  });
+  it.each([
+    ["2027-03-30", "1", "day"],
+    ["2027-03-31", "0", "days"],
+  ])(
+    "shows the day countdown and verified progress on %s",
+    (date, count, unit) => {
+      renderAt(date);
+      const targetCard = screen.getByRole("group", {
+        name: "Asset security target",
+      });
+      expect(
+        within(targetCard).getByText("March 31, 2027"),
+      ).toBeInTheDocument();
+      expect(within(targetCard).getByText(count)).toBeInTheDocument();
+      expect(within(targetCard).getByText(unit)).toBeInTheDocument();
+      expect(
+        within(targetCard).getByText("Not yet live on mainnet"),
+      ).toBeInTheDocument();
+    },
+  );
 
   it("keeps activation unconfirmed after the target date", () => {
     renderAt("2027-04-02");
@@ -156,6 +166,7 @@ describe("/quantum", () => {
       within(targetCard).getByText(/Target date passed/),
     ).toBeInTheDocument();
     expect(within(targetCard).queryByText(/Live on mainnet/)).toBeNull();
+    expect(within(targetCard).queryByText(/^\d+$/)).toBeNull();
   });
 
   it("shows stage dots only for stages with public evidence", () => {
