@@ -1,16 +1,20 @@
 import * as THREE from "three";
 
 /**
- * The /quantum hero scene: a field of interfering light waves that lines up
- * to spell a countdown, holds it, then drifts apart again.
+ * The /quantum hero scene: a lattice maze.
  *
- * One full-screen quad. Each pixel sums a phasor per wave source; the squared
- * length of the sum is the brightness, so sources that agree make bright
- * ridges and sources that disagree go dark. The numerals come from a mask
- * drawn on a 2D canvas: inside it the sources are pulled into phase, which is
- * what makes the digits read as part of the field rather than text on top.
+ * A large crystalline grid of points and connections. The camera chases a lit
+ * path through it, then pulls back until that path is almost impossible to
+ * pick out of the structure around it. Once the whole crystal is in view, the
+ * lattice points that sit behind the numerals light up, so the countdown is
+ * spelled by the lattice itself. Then it fades and a new path begins.
  *
- * Quantum-inspired artwork, not a simulation.
+ * The numerals come from a mask drawn on a 2D canvas. Every lattice point
+ * projects itself to the screen and reads the mask there, which keeps the
+ * digits upright and legible while the crystal turns behind them.
+ *
+ * Artwork inspired by lattice-based cryptography (the structure is easy to
+ * show, one particular path is hard to find), not a simulation.
  */
 
 export type CountdownFieldState = {
@@ -24,8 +28,10 @@ export type CountdownFieldState = {
 
 export type CountdownField = { dispose: () => void };
 
-/** Length of one emergence-to-dissolution loop, in seconds. */
-const LOOP = 18;
+/** Length of one flight, pull-back and reveal loop, in seconds. */
+const LOOP = 24;
+/** Seconds the camera spends following the path. */
+const FLIGHT = 10.5;
 const MAX_SLOTS = 16;
 /** Seconds a changing digit takes to scatter, and then to reform. */
 const SCATTER_OUT = 0.1;
@@ -33,8 +39,174 @@ const SCATTER_IN = 0.3;
 /** A frame gap longer than this counts as the page having been inactive. */
 const RESUME_GAP = 1.5;
 const MESSAGE_DELAY = 3.5;
+const FOV = 50;
+/** Lattice edges in one path. */
+const PATH_EDGES = 34;
 
-const VERTEX = /* glsl */ `
+const SHARED = /* glsl */ `
+  uniform float uAspect;
+  uniform float uGain;
+  uniform vec2 uFog; // start distance, density
+
+  const vec3 VIOLET = vec3(0.62, 0.45, 0.98);
+  const vec3 CYAN = vec3(0.33, 0.80, 0.92);
+
+  float fogAt(float d) {
+    return exp(-max(d - uFog.x, 0.0) * uFog.y) * smoothstep(0.15, 1.1, d);
+  }
+  // Fade to nothing toward the edges so the canvas has no visible frame.
+  float edgeAt(vec2 ndc) {
+    vec2 e = abs(ndc);
+    return (1.0 - smoothstep(0.8, 1.0, e.x)) * (1.0 - smoothstep(0.6, 1.0, e.y));
+  }
+`;
+
+/** Lattice points and connections. `IS_POINTS` selects the point variant. */
+const LATTICE_VERTEX = /* glsl */ `
+  ${SHARED}
+  uniform sampler2D uMask;
+  uniform float uTime;
+  uniform float uAlign;
+  uniform vec4 uRect; // digit block: center.xy, half size.zw
+  uniform int uSlots;
+  uniform float uSlotEdge[${MAX_SLOTS + 1}];
+  uniform float uScatter[${MAX_SLOTS}];
+  uniform float uPointScale;
+  uniform float uPulse; // radius of the completion pulse
+  uniform float uPulseAmt;
+  varying float vB;
+  varying float vLit;
+  varying float vHue;
+
+  void main() {
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float d = -mv.z;
+    vec2 ndc = gl_Position.xy / max(gl_Position.w, 0.0001);
+    vec2 p = ndc * 0.5 * vec2(uAspect, 1.0);
+
+    vec2 muv = (p - uRect.xy) / (2.0 * uRect.zw) + 0.5;
+    float inside = step(0.0, muv.x) * step(muv.x, 1.0) *
+      step(0.0, muv.y) * step(muv.y, 1.0) * step(0.0, d);
+    float scatter = 0.0;
+    for (int i = 0; i < ${MAX_SLOTS}; i++) {
+      if (i >= uSlots) break;
+      scatter += uScatter[i] *
+        step(uSlotEdge[i], muv.x) * step(muv.x, uSlotEdge[i + 1]);
+    }
+    float m = inside *
+      textureLod(uMask, clamp(muv, 0.0, 1.0), 1.0 + 3.0 * scatter).r;
+    // How firmly this point belongs to a numeral.
+    float lit = uAlign * (1.0 - 0.85 * scatter) * smoothstep(0.3, 0.6, m);
+
+    float fog = fogAt(d);
+    float edge = edgeAt(ndc) * uGain;
+    // The lattice recedes around the digits while they are held.
+    float b = fog * (1.0 - 0.55 * uAlign * (1.0 - lit));
+    float ring = length(p - uRect.xy) - uPulse;
+    b += uPulseAmt * exp(-ring * ring / 0.004) * fog;
+
+    vB = b * edge;
+    vLit = lit * mix(1.0, fog, 0.45) * edge;
+    vHue = 0.5 + 0.5 * sin(position.x * 0.23 + position.y * 0.31 + uTime * 0.05);
+
+    #ifdef IS_POINTS
+      float size = uPointScale * (1.0 + 0.8 * lit) / max(d, 0.05);
+      // Points smaller than a pixel dim instead of shrinking further.
+      float shrink = min(1.0, size / 1.6);
+      vB *= shrink * shrink;
+      gl_PointSize = clamp(size, 1.6, 48.0);
+    #endif
+  }
+`;
+
+const LATTICE_FRAGMENT = /* glsl */ `
+  precision highp float;
+  uniform float uBase;
+  uniform float uLitGain;
+  varying float vB;
+  varying float vLit;
+  varying float vHue;
+
+  const vec3 VIOLET = vec3(0.62, 0.45, 0.98);
+  const vec3 CYAN = vec3(0.33, 0.80, 0.92);
+
+  void main() {
+    float a = 1.0;
+    #ifdef IS_POINTS
+      float r = length(gl_PointCoord - 0.5) * 2.0;
+      a = smoothstep(1.0, 0.15, r);
+    #endif
+    vec3 color = mix(VIOLET, CYAN, vHue) * vB * uBase +
+      vec3(0.9, 0.96, 1.0) * vLit * uLitGain;
+    color *= a;
+    gl_FragColor = vec4(color, min(1.0, max(color.r, max(color.g, color.b))));
+  }
+`;
+
+/** The path: lit from its start up to the travelling head. */
+const PATH_VERTEX = /* glsl */ `
+  ${SHARED}
+  attribute float aU; // distance along the path, 0 to 1
+  uniform float uHead;
+  uniform float uEdges;
+  uniform float uSteady;
+  uniform float uTrail;
+  varying float vB;
+
+  void main() {
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float d = -mv.z;
+    vec2 ndc = gl_Position.xy / max(gl_Position.w, 0.0001);
+    float behind = (uHead - aU) * uEdges;
+    float lit = smoothstep(-0.15, 0.0, behind);
+    float trail = exp(-max(behind, 0.0) * 0.45);
+    // Dimmed close to the lens, where the camera runs alongside it.
+    float near = smoothstep(0.5, 3.0, d);
+    vB = lit * (uSteady + uTrail * trail) * near * fogAt(d) * edgeAt(ndc) * uGain;
+  }
+`;
+
+const PATH_FRAGMENT = /* glsl */ `
+  precision highp float;
+  varying float vB;
+  void main() {
+    vec3 color = vec3(0.72, 0.93, 1.0) * vB;
+    gl_FragColor = vec4(color, min(1.0, color.b));
+  }
+`;
+
+/** The glowing head the camera chases. */
+const HEAD_VERTEX = /* glsl */ `
+  ${SHARED}
+  uniform float uPointScale;
+  uniform float uAmt;
+  varying float vB;
+
+  void main() {
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float d = -mv.z;
+    vec2 ndc = gl_Position.xy / max(gl_Position.w, 0.0001);
+    vB = uAmt * fogAt(d) * edgeAt(ndc) * uGain;
+    gl_PointSize = clamp(uPointScale * 9.0 / max(d, 0.05), 2.0, 96.0);
+  }
+`;
+
+const HEAD_FRAGMENT = /* glsl */ `
+  precision highp float;
+  varying float vB;
+  void main() {
+    float r = length(gl_PointCoord - 0.5) * 2.0;
+    float a = pow(max(0.0, 1.0 - r), 2.4);
+    vec3 color = vec3(0.8, 0.95, 1.0) * vB * a;
+    gl_FragColor = vec4(color, min(1.0, color.b));
+  }
+`;
+
+/** A soft halo behind the numerals, so they read on any lattice density. */
+const GLOW_VERTEX = /* glsl */ `
   varying vec2 vUv;
   void main() {
     vUv = uv;
@@ -42,129 +214,25 @@ const VERTEX = /* glsl */ `
   }
 `;
 
-const FRAGMENT = /* glsl */ `
+const GLOW_FRAGMENT = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
   uniform sampler2D uMask;
-  uniform float uTime;
   uniform float uAspect;
   uniform float uAlign;
   uniform float uGain;
-  uniform vec4 uRect; // digit block: center.xy, half size.zw
-  uniform int uSlots;
-  uniform float uSlotEdge[${MAX_SLOTS + 1}];
-  uniform float uScatter[${MAX_SLOTS}];
-  uniform vec2 uPointer;
-  uniform float uPointerAmt;
-  uniform float uPulse; // radius of the completion pulse
-  uniform float uPulseAmt;
-
-  const vec3 VIOLET = vec3(0.62, 0.45, 0.98);
-  const vec3 CYAN = vec3(0.33, 0.80, 0.92);
-
-  float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-  }
-  float noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(
-      mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-      mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
-      f.y
-    );
-  }
+  uniform vec4 uRect;
 
   void main() {
     vec2 p = (vUv - 0.5) * vec2(uAspect, 1.0);
-    // Very slow camera drift; the digits move less than the field.
-    vec2 drift = 0.014 * vec2(sin(uTime * 0.05), cos(uTime * 0.041));
-    vec2 q = p + drift;
-    vec2 mp = p + drift * 0.35;
-
-    vec2 muv = (mp - uRect.xy) / (2.0 * uRect.zw) + 0.5;
+    vec2 muv = (p - uRect.xy) / (2.0 * uRect.zw) + 0.5;
     float inside = step(0.0, muv.x) * step(muv.x, 1.0) *
       step(0.0, muv.y) * step(muv.y, 1.0);
-
-    float scatter = 0.0;
-    for (int i = 0; i < ${MAX_SLOTS}; i++) {
-      if (i >= uSlots) break;
-      scatter += uScatter[i] *
-        step(uSlotEdge[i], muv.x) * step(muv.x, uSlotEdge[i + 1]);
-    }
-    scatter *= inside;
-
-    float pr = length(p - uPointer);
-    float disturb = uPointerAmt * exp(-pr * pr / 0.018);
-
-    float align = uAlign * (1.0 - 0.8 * scatter) * (1.0 - 0.9 * disturb);
-
-    // Before alignment the mask is read blurred, displaced and broken up, so
-    // the bright regions only hint at the digits.
-    vec2 jitter = vec2(
-      noise(q * 8.0 + uTime * 0.13),
-      noise(q * 8.0 - uTime * 0.11 + 17.3)
-    ) - 0.5;
-    float loose = 1.0 - smoothstep(0.15, 0.95, align);
-    vec2 suv = muv + jitter * (0.05 * loose + 0.07 * scatter) / (2.0 * uRect.zw);
-    float lod = 4.2 * loose + 2.5 * scatter;
-    float m = inside * textureLod(uMask, suv, lod).r;
-    float fragments = smoothstep(0.38, 0.62, noise(q * 13.0 + uTime * 0.22));
-    m *= mix(fragments, 1.0, smoothstep(0.35, 0.9, align));
-    float near = inside * textureLod(uMask, muv, 5.0).r;
-
-    // How firmly this pixel's sources are locked in phase.
-    float lock = align * smoothstep(0.22 - 0.14 * loose, 0.6 - 0.3 * loose, m);
-
-    vec2 sum = vec2(0.0);
-    float total = 0.0;
-    for (int i = 0; i < SOURCES; i++) {
-      float fi = float(i);
-      // Sources sit along one side, so their fronts cross at shallow angles
-      // and reinforce in long ridges rather than a lattice of dots.
-      float angle = 3.3 + 1.7 * fi / float(SOURCES - 1) +
-        0.22 * sin(uTime * 0.031 * (1.0 + 0.3 * fi) + fi * 1.7);
-      vec2 source = vec2(cos(angle) * 0.8 * uAspect, sin(angle) * 0.95);
-      float d = length(q - source);
-      float k = 38.0 + 6.0 * fi;
-      float phase = k * d + 1.7 * fi + 0.6 * sin(uTime * 0.11 + fi * 2.1);
-      phase += disturb * 5.0 * sin(pr * 38.0 - uTime * 4.0 + fi * 1.9);
-      // Slow pulses travelling out from each source.
-      float amp = (0.72 + 0.28 * sin(d * 7.0 - uTime * 0.8 + fi * 1.3)) /
-        (1.0 + 0.9 * d);
-      // Two lead sources draw long ridges; the rest add fine detail.
-      amp *= i < 2 ? 1.0 : 0.42;
-      // Locked sources swing into phase and reinforce each other.
-      sum += amp * mix(vec2(cos(phase), sin(phase)), vec2(1.0, 0.0), lock);
-      total += amp;
-    }
-
-    float intensity = dot(sum, sum) / (total * total);
-    // Travelling crests: fine in the open field, broad inside the numerals.
-    float carrier = uTime * 1.5 - mix(0.0, 15.0 * length(q + vec2(0.9 * uAspect, -0.3)), lock);
-    float crest = sum.x * cos(carrier) + sum.y * sin(carrier);
-    crest = crest * crest / (total * total);
-    float b = mix(intensity, crest * 1.7, mix(0.28, 0.16, lock));
-
-    // The field recedes around the digits while they are held.
-    b *= uGain * (1.0 - smoothstep(0.45, 1.0, uAlign) * (0.45 + 0.4 * near) * (1.0 - lock));
-    b += lock * 0.3;
-    b += near * align * 0.1; // bloom, kept low so counters stay open
-
-    float ring = length(mp - uRect.xy) - uPulse;
-    b += uPulseAmt * exp(-ring * ring / 0.004) * (0.25 + 0.5 * intensity);
-
-    // Fade to nothing toward the edges so the canvas has no visible frame.
-    vec2 e = abs(vUv - 0.5) * 2.0;
-    b *= (1.0 - smoothstep(0.8, 1.0, e.x)) * (1.0 - smoothstep(0.55, 1.0, e.y));
-
-    float hue = 0.5 + 0.5 * sin(atan(sum.y, sum.x) + q.x * 2.2 + uTime * 0.05);
-    vec3 color = mix(VIOLET, CYAN, hue) * b;
-    color += vec3(0.95, 0.97, 1.0) * pow(clamp(b - 0.5, 0.0, 1.0), 1.4) * 1.5;
-    color = 1.0 - exp(-color * 1.35);
-    float alpha = clamp(max(color.r, max(color.g, color.b)), 0.0, 1.0);
-    gl_FragColor = vec4(color, alpha);
+    float halo = textureLod(uMask, muv, 4.5).r;
+    float core = textureLod(uMask, muv, 1.5).r;
+    float b = inside * uAlign * uGain * (0.2 * halo + 0.34 * core);
+    vec3 color = vec3(0.56, 0.7, 0.98) * b;
+    gl_FragColor = vec4(color, min(1.0, color.b));
   }
 `;
 
@@ -306,14 +374,178 @@ const ease = (t: number) => t * t * (3 - 2 * t);
 const ramp = (t: number, from: number, to: number) =>
   ease(Math.min(1, Math.max(0, (t - from) / (to - from))));
 
-/** Alignment and field gain over one loop. Both end where they begin. */
+/**
+ * One loop: the head travels the path, the camera pulls back, the numerals
+ * light up and are held, and everything fades before the next path.
+ */
 function timeline(t: number) {
-  const align =
-    0.72 * ramp(t, 3.5, 8) + // sources synchronize, fragments appear
-    0.28 * ramp(t, 8, 10) - // reveal; held until 15
-    ramp(t, 15, LOOP); // dissolution
-  const gain = 0.62 + 0.38 * (ramp(t, 0, 4) - ramp(t, 16, LOOP));
-  return { align, gain };
+  return {
+    head: ramp(t, 0.4, FLIGHT),
+    far: ramp(t, FLIGHT - 0.8, 15),
+    align: ramp(t, 14, 16.5) - ramp(t, 21, 22.6),
+    gain: ramp(t, 0, 1.6) - ramp(t, 22.2, LOOP - 0.2),
+  };
+}
+
+/* ── Lattice and path ──────────────────────────────────────────────────── */
+
+type Size = { nx: number; ny: number; nz: number };
+
+/** Lattice coordinates to world space. The basis is slightly sheared. */
+function toWorld(
+  i: number,
+  j: number,
+  k: number,
+  { nx, ny, nz }: Size,
+  out: THREE.Vector3,
+) {
+  const x = i - (nx - 1) / 2;
+  const y = j - (ny - 1) / 2;
+  const z = k - (nz - 1) / 2;
+  return out.set(x + 0.12 * y + 0.08 * z, y, z + 0.06 * y);
+}
+
+function buildLattice(size: Size) {
+  const { nx, ny, nz } = size;
+  const positions = new Float32Array(nx * ny * nz * 3);
+  const indices: number[] = [];
+  const point = new THREE.Vector3();
+  const at = (i: number, j: number, k: number) => (k * ny + j) * nx + i;
+  for (let k = 0; k < nz; k++) {
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        const index = at(i, j, k);
+        toWorld(i, j, k, size, point).toArray(positions, index * 3);
+        if (i + 1 < nx) indices.push(index, at(i + 1, j, k));
+        if (j + 1 < ny) indices.push(index, at(i, j + 1, k));
+        if (k + 1 < nz) indices.push(index, at(i, j, k + 1));
+      }
+    }
+  }
+  const position = new THREE.BufferAttribute(positions, 3);
+  const points = new THREE.BufferGeometry();
+  points.setAttribute("position", position);
+  const lines = new THREE.BufferGeometry();
+  lines.setAttribute("position", position);
+  lines.setIndex(indices);
+  return { points, lines };
+}
+
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const DIRECTIONS = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+] as const;
+
+/**
+ * A self-avoiding walk along lattice edges near the middle of the crystal:
+ * short straight runs joined by right-angle turns.
+ */
+function walkPath(seed: number, size: Size): THREE.Vector3[] {
+  const center = [size.nx >> 1, size.ny >> 1, size.nz >> 1] as const;
+  const reach = [5, 3, 5] as const;
+  let best: number[][] = [];
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const rand = mulberry32(seed * 7919 + attempt * 104729 + 17);
+    const pick = (n: number) => Math.floor(rand() * n);
+    let pos = [
+      center[0] - 4 + pick(3),
+      center[1] - 1 + pick(3),
+      center[2] - 4 + pick(3),
+    ];
+    const nodes = [pos];
+    const visited = new Set([pos.join()]);
+    let axis = -1;
+    while (nodes.length <= PATH_EDGES) {
+      const options = DIRECTIONS.map((_, index) => index)
+        .filter((index) => index >> 1 !== axis)
+        .sort(() => rand() - 0.5);
+      let moved = false;
+      for (const option of options) {
+        const direction = DIRECTIONS[option]!;
+        const run = 2 + pick(3);
+        const steps: number[][] = [];
+        let next = pos;
+        for (let step = 0; step < run; step++) {
+          next = next.map((value, index) => value + direction[index]!);
+          const open =
+            next.every(
+              (value, index) =>
+                Math.abs(value - center[index]!) <= reach[index]!,
+            ) && !visited.has(next.join());
+          if (!open) break;
+          steps.push(next);
+        }
+        if (steps.length === 0) continue;
+        for (const step of steps) {
+          nodes.push(step);
+          visited.add(step.join());
+        }
+        pos = steps[steps.length - 1]!;
+        axis = option >> 1;
+        moved = true;
+        break;
+      }
+      if (!moved) break;
+    }
+    if (nodes.length > best.length) best = nodes;
+    if (best.length > PATH_EDGES * 0.7) break;
+  }
+  return best.map(([i, j, k]) =>
+    toWorld(i!, j!, k!, size, new THREE.Vector3()),
+  );
+}
+
+/** The path as a curve, parameterized by distance travelled. */
+class PathCurve extends THREE.Curve<THREE.Vector3> {
+  readonly nodes: readonly THREE.Vector3[];
+  private readonly lengths: number[] = [0];
+
+  constructor(nodes: readonly THREE.Vector3[]) {
+    super();
+    this.nodes = nodes;
+    for (let i = 1; i < nodes.length; i++) {
+      this.lengths.push(
+        this.lengths[i - 1]! + nodes[i]!.distanceTo(nodes[i - 1]!),
+      );
+    }
+    this.arcLengthDivisions = nodes.length * 8;
+  }
+
+  get edges() {
+    return this.nodes.length - 1;
+  }
+
+  /** Distance to node `index`, as a fraction of the whole path. */
+  fractionAt(index: number) {
+    return this.lengths[index]! / this.lengths[this.lengths.length - 1]!;
+  }
+
+  override getPoint(t: number, target = new THREE.Vector3()) {
+    const total = this.lengths[this.lengths.length - 1]!;
+    const distance = Math.min(1, Math.max(0, t)) * total;
+    let i = 1;
+    while (i < this.lengths.length - 1 && this.lengths[i]! < distance) i++;
+    const from = this.lengths[i - 1]!;
+    const span = this.lengths[i]! - from || 1;
+    return target
+      .copy(this.nodes[i - 1]!)
+      .lerp(this.nodes[i]!, (distance - from) / span);
+  }
 }
 
 /* ── Scene ─────────────────────────────────────────────────────────────── */
@@ -332,17 +564,17 @@ export function createCountdownField(
   const ctx = maskCanvas.getContext("2d");
   if (!ctx) return null;
 
+  const coarse = window.matchMedia("(pointer: coarse)").matches;
   let renderer: THREE.WebGLRenderer;
   try {
     renderer = new THREE.WebGLRenderer({
-      antialias: false,
+      antialias: !coarse,
       alpha: true,
       powerPreference: "high-performance",
     });
   } catch {
     return null;
   }
-  const coarse = window.matchMedia("(pointer: coarse)").matches;
   // Rendering resolution: capped up front, then lowered if frames run slow.
   let pixelRatio = Math.min(window.devicePixelRatio || 1, coarse ? 1.5 : 2);
   renderer.setPixelRatio(pixelRatio);
@@ -377,37 +609,181 @@ export function createCountdownField(
   digitEdges[0] = 0;
   const scatter = new Array<number>(MAX_SLOTS).fill(0);
 
+  // Shared by every material, so one write updates the whole scene.
   const uniforms = {
     uMask: { value: mask },
     uTime: { value: 0 },
     uAspect: { value: 1 },
     uAlign: { value: 0 },
     uGain: { value: 0 },
+    uFog: { value: new THREE.Vector2(0, 0.2) },
     uRect: { value: new THREE.Vector4(0, 0, 0.4, 0.1) },
     uSlots: { value: slotCount },
     uSlotEdge: { value: digitEdges },
     uScatter: { value: scatter },
-    uPointer: { value: new THREE.Vector2(9, 9) },
-    uPointerAmt: { value: 0 },
+    uPointScale: { value: 40 },
     uPulse: { value: 0 },
     uPulseAmt: { value: 0 },
+    uHead: { value: 0 },
+    uEdges: { value: PATH_EDGES },
   };
-  const material = new THREE.ShaderMaterial({
-    vertexShader: VERTEX,
-    fragmentShader: FRAGMENT,
-    uniforms,
-    defines: { SOURCES: coarse ? 4 : 5 },
+  const tubeLevel = { uSteady: { value: 0 }, uTrail: { value: 0 } };
+  const lineLevel = { uSteady: { value: 0 }, uTrail: { value: 0 } };
+  const headLevel = { uAmt: { value: 0 } };
+
+  const additive = {
     transparent: true,
     premultipliedAlpha: true,
+    blending: THREE.AdditiveBlending,
     depthTest: false,
     depthWrite: false,
-  });
-  const geometry = new THREE.PlaneGeometry(2, 2);
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.frustumCulled = false;
+  } as const;
+  const latticeMaterial = (points: boolean) =>
+    new THREE.ShaderMaterial({
+      ...additive,
+      vertexShader: LATTICE_VERTEX,
+      fragmentShader: LATTICE_FRAGMENT,
+      uniforms: {
+        ...uniforms,
+        uBase: { value: points ? 0.85 : 0.22 },
+        uLitGain: { value: points ? 1.1 : 0.08 },
+      },
+      defines: points ? { IS_POINTS: 1 } : {},
+    });
+  const pathMaterial = (level: typeof tubeLevel) =>
+    new THREE.ShaderMaterial({
+      ...additive,
+      vertexShader: PATH_VERTEX,
+      fragmentShader: PATH_FRAGMENT,
+      uniforms: { ...uniforms, ...level },
+    });
+  const materials = {
+    points: latticeMaterial(true),
+    lines: latticeMaterial(false),
+    tube: pathMaterial(tubeLevel),
+    line: pathMaterial(lineLevel),
+    head: new THREE.ShaderMaterial({
+      ...additive,
+      vertexShader: HEAD_VERTEX,
+      fragmentShader: HEAD_FRAGMENT,
+      uniforms: { ...uniforms, ...headLevel },
+    }),
+    glow: new THREE.ShaderMaterial({
+      ...additive,
+      vertexShader: GLOW_VERTEX,
+      fragmentShader: GLOW_FRAGMENT,
+      uniforms,
+    }),
+  };
+
+  const size: Size = coarse
+    ? { nx: 26, ny: 16, nz: 26 }
+    : { nx: 36, ny: 22, nz: 36 };
+  const lattice = buildLattice(size);
+  const headGeometry = new THREE.BufferGeometry();
+  headGeometry.setAttribute(
+    "position",
+    new THREE.BufferAttribute(new Float32Array(3), 3),
+  );
+  const glowGeometry = new THREE.PlaneGeometry(2, 2);
+
   const scene = new THREE.Scene();
-  scene.add(mesh);
-  const camera = new THREE.Camera();
+  const head = new THREE.Points(headGeometry, materials.head);
+  const tube = new THREE.Mesh(new THREE.BufferGeometry(), materials.tube);
+  const line = new THREE.Line(new THREE.BufferGeometry(), materials.line);
+  const objects = [
+    new THREE.Mesh(glowGeometry, materials.glow),
+    new THREE.LineSegments(lattice.lines, materials.lines),
+    new THREE.Points(lattice.points, materials.points),
+    tube,
+    line,
+    head,
+  ];
+  for (const object of objects) {
+    object.frustumCulled = false;
+    scene.add(object);
+  }
+  const camera = new THREE.PerspectiveCamera(FOV, 1, 0.05, 400);
+
+  /* Camera: chases the head along the path, then eases out to a far view. */
+  const farDistance = size.nz * 1.1;
+  const chaseOffset = new THREE.Vector3(0.34, 0.4, 0.3);
+  const chase = new THREE.Vector3();
+  const look = new THREE.Vector3();
+  const scratch = new THREE.Vector3();
+  const scratchLook = new THREE.Vector3();
+  const pointer = new THREE.Vector2();
+  const pointerTarget = new THREE.Vector2();
+  let curve = new PathCurve([new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]);
+
+  const setPath = (seed: number) => {
+    curve = new PathCurve(walkPath(seed, size));
+    const edges = curve.edges;
+    uniforms.uEdges.value = edges;
+
+    tube.geometry.dispose();
+    const tubeGeometry = new THREE.TubeGeometry(curve, edges * 6, 0.014, 5);
+    const uv = tubeGeometry.getAttribute("uv");
+    const along = new Float32Array(uv.count);
+    for (let i = 0; i < uv.count; i++) along[i] = uv.getX(i);
+    tubeGeometry.setAttribute("aU", new THREE.BufferAttribute(along, 1));
+    tube.geometry = tubeGeometry;
+
+    line.geometry.dispose();
+    const lineGeometry = new THREE.BufferGeometry().setFromPoints([
+      ...curve.nodes,
+    ]);
+    lineGeometry.setAttribute(
+      "aU",
+      new THREE.BufferAttribute(
+        Float32Array.from(curve.nodes, (_, index) => curve.fractionAt(index)),
+        1,
+      ),
+    );
+    line.geometry = lineGeometry;
+
+    // Start the chase camera in place rather than easing in from the last path.
+    chase.copy(curve.nodes[0]!).add(chaseOffset);
+    curve.getPoint(1.5 / edges, look);
+  };
+
+  /** Positions the camera and sets fog and path brightness for one frame. */
+  const setView = (u: number, far: number, time: number, dt: number) => {
+    const edges = curve.edges;
+    uniforms.uHead.value = u;
+    curve.getPoint(u, head.position);
+
+    curve.getPoint(u - 1.7 / edges, scratch).add(chaseOffset);
+    chase.lerp(scratch, 1 - Math.exp(-dt / 0.28));
+    curve.getPoint(u + 0.6 / edges, scratch);
+    look.lerp(scratch, 1 - Math.exp(-dt / 0.4));
+
+    const angle = 0.62 + 0.12 * Math.sin(time * 0.09);
+    scratch
+      .set(Math.sin(angle), 0.44, Math.cos(angle))
+      .normalize()
+      .multiplyScalar(farDistance);
+    const out = ease(far);
+    camera.position.copy(chase).lerp(scratch, out);
+    scratchLook.copy(look).multiplyScalar(1 - out);
+    camera.lookAt(scratchLook);
+    // The pointer shifts the viewpoint a little, for parallax.
+    camera.translateX(pointer.x * (0.25 + 5 * out));
+    camera.translateY(pointer.y * (0.25 + 5 * out));
+    camera.lookAt(scratchLook);
+
+    uniforms.uFog.value.set(
+      out * (farDistance - size.nz * 0.6),
+      0.2 + (0.04 - 0.2) * out,
+    );
+    // The highlight drains out of the path as the camera leaves it, until it
+    // is only slightly brighter than any other run of lattice edges.
+    const highlight = 1 - ramp(far, 0.1, 0.8);
+    tubeLevel.uSteady.value = 0.45 * highlight;
+    tubeLevel.uTrail.value = 1.4 * highlight;
+    lineLevel.uSteady.value = 0.34 + 0.6 * highlight;
+    headLevel.uAmt.value = highlight * (0.75 + 0.25 * Math.sin(time * 5));
+  };
 
   const resize = () => {
     const width = mount.clientWidth;
@@ -415,7 +791,13 @@ export function createCountdownField(
     if (width === 0 || height === 0) return;
     renderer.setSize(width, height, false);
     const aspect = width / height;
+    camera.aspect = aspect;
+    camera.updateProjectionMatrix();
     uniforms.uAspect.value = aspect;
+    // Size in pixels of a 0.1-unit lattice point at distance 1.
+    uniforms.uPointScale.value =
+      (0.1 * height * pixelRatio) /
+      (2 * Math.tan(THREE.MathUtils.degToRad(FOV / 2)));
     // As wide as the field allows, without growing tall on short strings.
     const halfHeight = Math.min((0.41 * aspect) / maskAspect, 0.19);
     uniforms.uRect.value.set(0, 0, halfHeight * maskAspect, halfHeight);
@@ -501,12 +883,12 @@ export function createCountdownField(
   let frame = 0;
   let last = performance.now();
   let clock = 0; // seconds of visible animation
+  let pathLoop = 0;
   let completeAt: number | null = null;
-  let settle = 0; // eases alignment to full once the target is reached
-  let pointerAmt = 0;
-  let pointerTarget = 0;
+  let settle = 0; // eases to the far view for good once the target is reached
   let slowFrames = 0;
   let frameAvg = 16;
+  setPath(pathLoop);
 
   const tick = (now: number) => {
     frame = requestAnimationFrame(tick);
@@ -518,7 +900,8 @@ export function createCountdownField(
     if (state.complete && completeAt === null) completeAt = clock;
 
     if (reducedMotion) {
-      // One still, softly lit frame; redrawn only when a digit changes.
+      // One still frame of the whole crystal with the numerals lit; redrawn
+      // only when a digit changes.
       syncDigits(state.text, clock, false);
       if (state.complete && state.completionMessage) {
         clock += dt;
@@ -528,16 +911,24 @@ export function createCountdownField(
       uniforms.uTime.value = 11;
       uniforms.uAlign.value = 1;
       uniforms.uGain.value = 0.8;
+      setView(1, 1, 11, 0);
       renderer.render(scene, camera);
       dirty = false;
       return;
     }
 
     clock += dt;
+    // Each loop follows a new path, until the countdown has settled.
+    const loopIndex = Math.floor(clock / LOOP);
+    if (loopIndex !== pathLoop && settle === 0) {
+      pathLoop = loopIndex;
+      setPath(pathLoop);
+    }
     const loop = timeline(clock % LOOP);
     if (state.complete) settle = Math.min(1, settle + dt * 0.6);
-    const align = Math.max(loop.align, ease(settle));
-    const gain = Math.max(loop.gain, ease(settle)) * ramp(clock, 0, 2.5);
+    const held = ease(settle);
+    const align = Math.max(loop.align, held);
+    const gain = Math.max(loop.gain, held) * ramp(clock, 0, 1.5);
 
     // Hidden digits and a resumed page take the new value without a scatter.
     syncDigits(state.text, clock, gap < RESUME_GAP && align > 0.05);
@@ -545,18 +936,18 @@ export function createCountdownField(
       syncMessage(state.completionMessage, clock, completeAt!);
     }
 
-    pointerTarget *= Math.exp(-dt / 0.35);
-    pointerAmt += (pointerTarget - pointerAmt) * Math.min(1, dt * 6);
+    pointerTarget.multiplyScalar(Math.exp(-dt / 2.5));
+    pointer.lerp(pointerTarget, Math.min(1, dt * 3));
 
     uniforms.uTime.value = clock;
     uniforms.uAlign.value = align;
     uniforms.uGain.value = gain;
-    uniforms.uPointerAmt.value = pointerAmt;
     if (completeAt !== null) {
       const age = clock - completeAt;
       uniforms.uPulse.value = age * 0.32;
       uniforms.uPulseAmt.value = ramp(age, 0, 0.4) * (1 - ramp(age, 1.2, 4.5));
     }
+    setView(Math.max(loop.head, held), Math.max(loop.far, held), clock, dt);
     renderer.render(scene, camera);
 
     // Drop resolution a step when frames stay slow.
@@ -587,8 +978,7 @@ export function createCountdownField(
     const x = (event.clientX - bounds.left) / bounds.width - 0.5;
     const y = 0.5 - (event.clientY - bounds.top) / bounds.height;
     if (Math.abs(x) > 0.6 || Math.abs(y) > 0.6) return;
-    uniforms.uPointer.value.set(x * uniforms.uAspect.value, y);
-    pointerTarget = 1;
+    pointerTarget.set(x, y);
   };
   const onVisibility = () => {
     if (document.hidden) {
@@ -621,8 +1011,13 @@ export function createCountdownField(
       intersectionObserver.disconnect();
       window.removeEventListener("pointermove", onPointerMove);
       document.removeEventListener("visibilitychange", onVisibility);
-      geometry.dispose();
-      material.dispose();
+      lattice.points.dispose();
+      lattice.lines.dispose();
+      headGeometry.dispose();
+      glowGeometry.dispose();
+      tube.geometry.dispose();
+      line.geometry.dispose();
+      for (const material of Object.values(materials)) material.dispose();
       mask.dispose();
       renderer.dispose();
       renderer.domElement.remove();
