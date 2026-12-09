@@ -16,7 +16,7 @@ export const providerLinkNames = [
 ] as const;
 
 export type ProviderLinkName = (typeof providerLinkNames)[number];
-type WarehouseTab = Exclude<DashboardTab, "rpc" | "senders">;
+type WarehouseTab = Exclude<DashboardTab, "rpc" | "senders" | "grpc">;
 
 // Base URLs shared by several links below.
 const alliumSolanaDocs =
@@ -85,9 +85,9 @@ export const providerLinks: Record<
   },
 };
 
-/** The providers to link for a tab, in display order; RPC and Tx Senders have none. */
+/** The providers to link for a tab, in display order; RPC, gRPC, and Tx Senders have none. */
 export function getProviderLinks(tab: DashboardTab) {
-  if (tab === "rpc" || tab === "senders") {
+  if (tab === "rpc" || tab === "senders" || tab === "grpc") {
     return [];
   }
 
