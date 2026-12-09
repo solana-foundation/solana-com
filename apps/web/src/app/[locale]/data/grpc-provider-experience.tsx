@@ -294,22 +294,16 @@ export function GrpcProviderExperience({
                 value={stream}
                 onChange={onStreamChange}
               />
-              {stream === "slot" ? (
-                <span className="font-brand-mono text-[11px] text-nd-mid-em-text">
-                  {t("controls.grpcAllSlotStatuses")}
-                </span>
-              ) : (
-                <FilterSelect
-                  ariaLabel={t("controls.grpcCommitmentAriaLabel")}
-                  label={t("controls.grpcCommitmentLabel")}
-                  options={grpcCommitmentOptions.filter(
-                    (option) =>
-                      !filters || filters.commitments.includes(option.value),
-                  )}
-                  value={commitment}
-                  onChange={onCommitmentChange}
-                />
-              )}
+              <FilterSelect
+                ariaLabel={t("controls.grpcCommitmentAriaLabel")}
+                label={t("controls.grpcCommitmentLabel")}
+                options={grpcCommitmentOptions.filter(
+                  (option) =>
+                    !filters || filters.commitments.includes(option.value),
+                )}
+                value={commitment}
+                onChange={onCommitmentChange}
+              />
               <span className="font-brand-mono text-[11px] uppercase text-nd-mid-em-text">
                 {t("grpcExperience.tableScope", { timeframe })}
               </span>
@@ -686,6 +680,7 @@ const grpcColumnMessageKeys = {
 
 const grpcMethodologyItems = [
   "setup",
+  "slots",
   "lag",
   "missRate",
   "ranking",

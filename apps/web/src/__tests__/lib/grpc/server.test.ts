@@ -561,7 +561,7 @@ describe("gRPC benchmark", () => {
   });
 
   it.each(["slot", "all"])(
-    "uses the single slot stream in the finalized %s view",
+    "filters slot rollups by commitment while keeping shared slot connection history in the finalized %s view",
     async (stream) => {
       const fetchMock = vi
         .fn()
@@ -574,13 +574,24 @@ describe("gRPC benchmark", () => {
       );
       await getGrpcMetricRows(config, options, now, true);
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      for (const [url, init] of fetchMock.mock.calls) {
-        expect(url.searchParams.get("param_stream")).toBe(stream);
-        expect(url.searchParams.get("param_commitment")).toBe("finalized");
-        expect(init.body).toContain(
-          "((data_type = 'slot' AND commitment = 'processed') OR (data_type != 'slot' AND commitment = {commitment:String}))",
-        );
-      }
+      const [rollupCall, connectionCall] = fetchMock.mock.calls;
+      expect(rollupCall[0].searchParams.get("param_stream")).toBe(stream);
+      expect(rollupCall[0].searchParams.get("param_commitment")).toBe(
+        "finalized",
+      );
+      expect(rollupCall[1].body).toContain(
+        "AND commitment = {commitment:String}",
+      );
+      expect(rollupCall[1].body).not.toContain(
+        "(data_type = 'slot' AND commitment = 'processed')",
+      );
+      expect(connectionCall[0].searchParams.get("param_stream")).toBe(stream);
+      expect(connectionCall[0].searchParams.get("param_commitment")).toBe(
+        "finalized",
+      );
+      expect(connectionCall[1].body).toContain(
+        "((data_type = 'slot' AND commitment = 'processed') OR (data_type != 'slot' AND commitment = {commitment:String}))",
+      );
     },
   );
 
