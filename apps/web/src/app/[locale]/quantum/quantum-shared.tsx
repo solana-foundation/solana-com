@@ -6,7 +6,7 @@ import {
   type QuantumSourceId,
 } from "@/data/quantum";
 
-export const sectionClass = "scroll-mt-24 py-16 md:py-24";
+export const sectionClass = "scroll-mt-24 py-16 md:py-24 xl:py-32";
 
 /** Small sentence-case label for a field. */
 export const fieldLabelClass = "text-sm text-nd-mid-em-text";
@@ -122,14 +122,16 @@ export function SectionHeader({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex max-w-[720px] flex-col gap-4">
+    <header className="max-w-3xl">
       <h2 id={id} className="nd-heading-l">
         {title}
       </h2>
       {children && (
-        <div className="nd-body-l text-nd-mid-em-text">{children}</div>
+        <div className="nd-body-xl !mt-5 text-nd-mid-em-text md:!mt-6">
+          {children}
+        </div>
       )}
-    </div>
+    </header>
   );
 }
 

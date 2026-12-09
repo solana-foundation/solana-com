@@ -62,7 +62,7 @@ function CapabilityRow({
   const freshness = getFreshness(capability, QUANTUM_REVIEW_POLICY, now);
   const verification = capability.independentVerification;
   return (
-    <li className="flex flex-col gap-3 border-t border-nd-border-light py-5">
+    <li className="flex flex-col gap-3 border-t border-white/10 py-5">
       <div className="flex flex-col gap-1">
         <h4 className="font-medium text-white">{capability.name}</h4>
         <p className="text-sm leading-relaxed text-nd-mid-em-text">
@@ -274,7 +274,7 @@ export function QuantumDirectory({
             <li key={entry.id}>
               <article
                 aria-labelledby={`directory-${entry.id}`}
-                className="grid gap-4 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12"
+                className="grid gap-4 rounded-xl bg-nd-border-light p-6 md:p-8 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12"
               >
                 <header className="flex items-center gap-4 self-start lg:pt-5">
                   {logos[entry.id] ? (

@@ -126,23 +126,23 @@ export function QuantumToday() {
     <section
       id="today"
       aria-labelledby="today-title"
-      className={`${sectionClass} border-y border-nd-border-light bg-white/[0.02]`}
+      className={`${sectionClass} border-b border-nd-border-light`}
     >
-      <Container className="flex flex-col gap-10">
+      <Container className="flex flex-col gap-10 md:gap-14">
         <SectionHeader id="today-title" title="What should I do today?">
           <p>Choose your role to see what applies to you now.</p>
         </SectionHeader>
 
-        <Tabs.Root defaultValue="holders" className="flex flex-col gap-10">
+        <Tabs.Root defaultValue="holders" className="flex flex-col gap-6">
           <Tabs.List
             aria-label="Your role"
-            className="-mx-5 flex gap-1 overflow-x-auto px-5 md:mx-0 md:flex-wrap md:px-0"
+            className="-mx-1 flex gap-1 overflow-x-auto p-1 md:flex-wrap"
           >
             {ROLES.map((role) => (
               <Tabs.Trigger
                 key={role.id}
                 value={role.id}
-                className={`shrink-0 rounded-full border border-transparent px-4 py-2 text-sm text-nd-mid-em-text transition-colors hover:text-white data-[state=active]:border-nd-border-hovered data-[state=active]:bg-white/5 data-[state=active]:text-white ${focusRingClass}`}
+                className={`min-h-11 shrink-0 rounded-full border border-nd-border-light px-4 py-2 text-sm font-medium text-nd-mid-em-text transition-colors hover:border-nd-border-hovered hover:text-white data-[state=active]:border-nd-highlight-green data-[state=active]:bg-nd-border-light data-[state=active]:text-white ${focusRingClass}`}
               >
                 {role.label}
               </Tabs.Trigger>
@@ -154,7 +154,7 @@ export function QuantumToday() {
               key={role.id}
               value={role.id}
               forceMount
-              className={`flex flex-col gap-10 data-[state=inactive]:hidden ${focusRingClass}`}
+              className={`flex flex-col gap-10 rounded-xl bg-nd-border-light p-6 data-[state=inactive]:hidden md:p-8 ${focusRingClass}`}
             >
               {role.members.map((guidance) => (
                 <div key={guidance.audience} className="flex flex-col gap-6">
@@ -170,7 +170,7 @@ export function QuantumToday() {
           ))}
         </Tabs.Root>
 
-        <div className="flex flex-col gap-4 border-t border-nd-border-light pt-6 md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-col gap-4 border-l border-nd-highlight-lavendar pl-5 md:flex-row md:items-center md:justify-between md:pl-6">
           <p className="max-w-[640px] text-sm leading-relaxed text-nd-mid-em-text">
             <strong className="font-medium text-white">
               Never share your seed phrase or private key.

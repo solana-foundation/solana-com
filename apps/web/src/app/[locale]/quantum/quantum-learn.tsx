@@ -79,7 +79,7 @@ export function QuantumUpdates() {
       aria-labelledby="updates-title"
       className={`${sectionClass} border-t border-nd-border-light`}
     >
-      <Container className="grid gap-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-16">
+      <Container className="flex flex-col gap-10 md:gap-14">
         <div className="flex flex-col gap-6">
           <SectionHeader
             id="updates-title"
@@ -99,7 +99,7 @@ export function QuantumUpdates() {
           </SectionHeader>
           <ReadinessUpdatesLink className="self-start" />
         </div>
-        <div className="flex flex-col gap-4">
+        <div className="flex max-w-5xl flex-col gap-4">
           <ol>
             {latest.map((update) => (
               <UpdateRow
@@ -162,69 +162,71 @@ export function QuantumLearn() {
       aria-labelledby="faq-title"
       className={`${sectionClass} border-t border-nd-border-light`}
     >
-      <Container className="grid gap-12 lg:grid-cols-[minmax(0,8fr)_minmax(0,4fr)] lg:gap-16">
-        <div className="flex flex-col gap-8">
-          <SectionHeader id="faq-title" title="Learn and take part" />
-          <Accordion type="multiple">
-            {QUANTUM_FAQ.map((item) => (
-              <AccordionItem
-                key={item.id}
-                value={item.id}
-                className="border-b-0 border-t border-nd-border-light"
-              >
-                <AccordionTrigger
-                  className={`py-5 text-base font-medium text-white hover:no-underline ${focusRingClass}`}
+      <Container className="flex flex-col gap-10 md:gap-14">
+        <SectionHeader id="faq-title" title="Learn and take part" />
+        <div className="grid gap-12 lg:grid-cols-[minmax(0,8fr)_minmax(0,4fr)] lg:gap-16">
+          <div className="flex flex-col gap-8">
+            <Accordion type="multiple">
+              {QUANTUM_FAQ.map((item) => (
+                <AccordionItem
+                  key={item.id}
+                  value={item.id}
+                  className="border-b-0 border-t border-nd-border-light"
                 >
-                  {item.question}
-                </AccordionTrigger>
-                <AccordionContent className="flex max-w-[680px] flex-col gap-3 text-base leading-relaxed text-nd-mid-em-text">
-                  <p>{item.answer}</p>
-                  {"underDevelopment" in item && item.underDevelopment && (
-                    <p className="text-sm text-white">
-                      <Status tone="unknown">
-                        Guidance is still under development
-                      </Status>
-                    </p>
-                  )}
-                  <SourceLinks ids={item.sourceIds} />
-                </AccordionContent>
-              </AccordionItem>
-            ))}
-          </Accordion>
-        </div>
-
-        <aside
-          id="resources"
-          aria-labelledby="resources-title"
-          className="flex scroll-mt-24 flex-col gap-10 lg:pt-2"
-        >
-          <LinkList
-            title="Hackathons and campaigns"
-            links={QUANTUM_CAMPAIGNS}
-          />
-          <LinkList title="Videos" links={QUANTUM_VIDEOS} />
-          <div className="flex flex-col gap-6">
-            <h3 id="resources-title" className="nd-heading-xs text-white">
-              Technical resources
-            </h3>
-            <ul className="flex flex-col">
-              {QUANTUM_TECHNICAL_RESOURCES.map((id) => {
-                const source = QUANTUM_SOURCES[id];
-                return (
-                  <li
-                    key={id}
-                    className="flex flex-col gap-0.5 border-t border-nd-border-light py-3"
+                  <AccordionTrigger
+                    className={`py-5 text-base font-medium text-white hover:no-underline ${focusRingClass}`}
                   >
-                    <SmartLink href={source.url}>{source.title}</SmartLink>
-                    <span className="text-sm text-nd-mid-em-text">
-                      {source.publisher}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
+                    {item.question}
+                  </AccordionTrigger>
+                  <AccordionContent className="flex max-w-[680px] flex-col gap-3 text-base leading-relaxed text-nd-mid-em-text">
+                    <p>{item.answer}</p>
+                    {"underDevelopment" in item && item.underDevelopment && (
+                      <p className="text-sm text-white">
+                        <Status tone="unknown">
+                          Guidance is still under development
+                        </Status>
+                      </p>
+                    )}
+                    <SourceLinks ids={item.sourceIds} />
+                  </AccordionContent>
+                </AccordionItem>
+              ))}
+            </Accordion>
           </div>
-        </aside>
+
+          <aside
+            id="resources"
+            aria-labelledby="resources-title"
+            className="flex scroll-mt-24 flex-col gap-10 rounded-xl bg-nd-border-light p-6 md:p-8"
+          >
+            <LinkList
+              title="Hackathons and campaigns"
+              links={QUANTUM_CAMPAIGNS}
+            />
+            <LinkList title="Videos" links={QUANTUM_VIDEOS} />
+            <div className="flex flex-col gap-6">
+              <h3 id="resources-title" className="nd-heading-xs text-white">
+                Technical resources
+              </h3>
+              <ul className="flex flex-col">
+                {QUANTUM_TECHNICAL_RESOURCES.map((id) => {
+                  const source = QUANTUM_SOURCES[id];
+                  return (
+                    <li
+                      key={id}
+                      className="flex flex-col gap-0.5 border-t border-nd-border-light py-3"
+                    >
+                      <SmartLink href={source.url}>{source.title}</SmartLink>
+                      <span className="text-sm text-nd-mid-em-text">
+                        {source.publisher}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          </aside>
+        </div>
       </Container>
     </section>
   );

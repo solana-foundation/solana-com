@@ -85,12 +85,12 @@ function Countdown({ now }: { now: Date }) {
     <div
       role="group"
       aria-label="Asset security target"
-      className="grid gap-10 border-y border-nd-border-light py-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16"
+      className="grid gap-10 rounded-xl bg-nd-border-light p-6 md:p-8 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-16"
     >
       <div className="flex flex-col gap-3">
         {days !== null ? (
           <p className="flex items-baseline gap-4">
-            <span className="text-[clamp(4.5rem,12vw,9rem)] font-medium leading-none tracking-tight text-white tabular-nums">
+            <span className="text-[clamp(4.5rem,12vw,9rem)] font-light leading-none tracking-[-0.04em] text-white tabular-nums">
               {days}
             </span>
             <span className="nd-body-xl text-nd-mid-em-text">
@@ -142,13 +142,13 @@ function PlannedChanges() {
         Core developers are upgrading Solana’s cryptography to protect assets
         and consensus against future quantum threats. They plan two changes:
       </p>
-      <ul className="grid gap-x-12 md:grid-cols-2">
+      <ul className="grid gap-1 md:grid-cols-2">
         {QUANTUM_PLANNED_CHANGES.map((change) => {
           const milestone = getMilestone(change.milestoneId);
           return (
             <li
               key={change.title}
-              className="flex flex-col gap-2 border-t border-nd-border-light py-5"
+              className="flex flex-col gap-3 rounded-xl bg-nd-border-light p-6 md:p-8"
             >
               <h3 className="nd-heading-xs text-white">{change.title}</h3>
               <p className="leading-relaxed text-nd-mid-em-text">
@@ -475,11 +475,11 @@ function Coverage() {
           published design” describes the plan, not a live feature.
         </p>
       </div>
-      <ul className="grid gap-x-12 md:grid-cols-2">
+      <ul className="grid gap-1 md:grid-cols-2">
         {QUANTUM_COVERAGE.map((item) => (
           <li
             key={item.id}
-            className="flex flex-col gap-2 border-t border-nd-border-light py-5"
+            className="flex flex-col gap-3 rounded-xl bg-nd-border-light p-6 md:p-8"
           >
             <h4 className="font-medium text-white">{item.title}</h4>
             <p className="text-sm text-white">
@@ -514,7 +514,7 @@ export function QuantumDashboard({ now }: { now: Date }) {
     <section
       id="milestones"
       aria-labelledby="milestones-title"
-      className={sectionClass}
+      className={`${sectionClass} border-b border-nd-border-light`}
     >
       <Container className="flex flex-col gap-16 md:gap-20">
         <div className="flex flex-col gap-10">
