@@ -5,9 +5,12 @@ description:
   "How to get transactions included on mainnet: RPC providers, send settings,
   priority fees, compute limits, retries, confirmation levels, and error
   handling."
+related:
+  - /developers/docs/tools/interacting-with-mainnet
+  - /developers/docs/tools/production-readiness
 ---
 
-## RPC Infrastructure
+## Production RPCs
 
 [Public endpoints](/developers/docs/references/clusters#solana-public-rpc-endpoints)
 (`api.mainnet.solana.com`) are rate-limited and carry no SLA. They suit
@@ -25,8 +28,14 @@ When choosing an RPC provider, compare:
 - **Credential handling**: separate keys per environment, and a way to rotate
   them
 
-For a full list of RPC providers, see the
-[RPC Infrastructure Providers](https://solana.com/rpc) guide.
+Review the [RPC Infrastructure Providers](https://solana.com/rpc) guide and
+compare provider performance using the
+[Solana data dashboard](https://solana.com/data?tab=rpc).
+
+<Callout type="caution" title="Never use public RPC for production">
+  Use a private RPC provider for production workloads that need reliable,
+  low-latency access.
+</Callout>
 
 ### Redundant RPC Configuration
 
@@ -66,7 +75,7 @@ If you prefer not to build your own routing tools, you can use a third
 party service like [Iron Forge](https://www.ironforge.sanctum.so/) to handle the
 routing for you.
 
-## Transaction Landing
+## Preparing transactions
 
 On Devnet, transactions land fairly easily. On Mainnet, you're competing for
 block space. To increase the chances of having your transaction included in a
@@ -74,16 +83,20 @@ block, you should ensure you have properly assembled your transaction. This
 means:
 
 - including a fresh blockhash before sending the transaction
-- including a priority fee instruction in the transaction with a competitive
-  priority fee
+- including a competitive priority fee
 - setting a compute unit limit based on the estimated compute units required for
   the transaction
 
-Additionally, you should consider other tools like Jito Bundles to increase the
-chances of your transaction being included in a block. Let's explore these tools
-in more detail.
-
 ### v1 transactions
+
+Use the
+[v1 format](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md).
+Most current Solana SDKs support building v1 transactions. See [Production
+Application Clients](/developers/docs/tools/interacting-with-mainnet) for SDK
+and program client options.
+
+Follow the [v1 migration guide](https://solana.com/upgrades/larger-transaction-sizes)
+to add support to an existing application.
 
 For v1 transactions, resource limits live in the transaction message config
 rather than Compute Budget instructions. You must explicitly set the compute
@@ -104,7 +117,8 @@ import {
   fillTransactionMessageProvisoryResourceLimits,
   pipe,
   setTransactionMessageFeePayerSigner,
-  setTransactionMessageLifetimeUsingBlockhash
+  setTransactionMessageLifetimeUsingBlockhash,
+  setTransactionMessagePriorityFeeLamports
 } from "@solana/kit";
 
 const draftMessage = pipe(
@@ -112,6 +126,7 @@ const draftMessage = pipe(
   (m) => setTransactionMessageFeePayerSigner(payer, m),
   (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
   (m) => appendTransactionMessageInstructions(instructions, m),
+  (m) => setTransactionMessagePriorityFeeLamports(5_000n, m),
   fillTransactionMessageProvisoryResourceLimits
 );
 
@@ -130,7 +145,7 @@ If you need to support v0 or legacy transactions, see the appropriate sections
 in [Transaction Structure](/developers/docs/core/transactions/transaction-structure) and
 [Transaction Versions](/developers/docs/core/transactions/transaction-versions).
 
-### Transaction Send Configuration
+### Blockhash expiry
 
 When sending transactions on Mainnet, configure these parameters for optimal
 landing rates:
@@ -181,48 +196,44 @@ const { lastValidBlockHeight } = latestBlockhash;
 // Stop retrying when current block height exceeds lastValidBlockHeight
 ```
 
-### Use Priority Fees
+### Priority fees
 
 Every Solana transaction requires a transaction fee, paid in SOL. Transaction
-fees are split into two parts: the base fee and the priority fee. Half of the
-base fee is burned and half goes to the validator that processes the
-transaction. The priority fee is an optional fee that increases the chance the
-current leader will process your transaction.
+fees are split into two parts: the base fee and the priority fee. The base fee
+compensates validators for processing the transaction. The priority fee is an
+optional fee that increases the chance that the current leader will process your
+transaction.
 
-**How fees work:**
+For v1 transactions, set the priority fee as an absolute total in lamports in
+the transaction message config. Do not add a `SetComputeUnitPrice` instruction:
+Compute Budget instructions are no-ops in v1 transactions.
 
 ```
 Total fee = Base fee (5,000 lamports per signature) + Priority fee
-Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
-Priority fee (v1 only) = Absolute total in lamports set in the message config
+v1 priority fee = Absolute total in lamports set in the message config
 ```
 
-The base fee is a protocol constant; see
-[transaction fees](/developers/docs/core/fees). Priority fee levels move with
-demand, so read the current distribution from
-[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)
-or a provider's fee API rather than from documentation.
+Use `setTransactionMessagePriorityFeeLamports` from `@solana/kit` to set or
+replace the total priority fee:
 
-**Sample Implementation:**
-
-The
-[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)
-package provides a helper function to easily update or append the compute unit
-price (in micro-lamports) instruction to a transaction.
-
-```typescript
-import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
-
-const tx = pipe(
-  createTransactionMessage({ version: 0 }),
-  (m) => setTransactionMessageFeePayerSigner(payer, m),
-  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
-  (m) => appendTransactionMessageInstructions([myInstructions], m),
-  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+```ts
+const messageWithPriorityFee = setTransactionMessagePriorityFeeLamports(
+  5_000n,
+  transactionMessage
 );
 ```
 
-**Getting fee estimates:** Most RPC providers offer priority fee APIs:
+Some priority fee APIs return a price in micro-lamports per compute unit rather
+than a total in lamports. Convert those quotes before setting a v1 priority fee:
+
+```ts
+const priorityFeeLamports =
+  (microLamportsPerComputeUnit * BigInt(computeUnitLimit) + 999_999n) /
+  1_000_000n;
+```
+
+Check the units returned by your provider before using its estimate. Priority
+fee APIs include:
 
 - [Carbium Priority Fee API](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
 - [Helius Priority Fee API](https://docs.helius.dev/solana-apis/priority-fee-api)
@@ -233,18 +244,35 @@ For the full fee mechanics, see [Transaction Fees](/developers/docs/core/fees) a
 guide:
 [How to Add Priority Fees to a Transaction](/developers/cookbook/transactions/add-priority-fees).
 
-### Jito Bundles
+### Bundles
 
-Jito bundles group several transactions so that they execute atomically and in
-order when a Jito-connected leader includes them. Bundles are submitted to the
-Jito network with a tip, which is an incentive for inclusion rather than a
-guarantee of it.
+Bundles submit multiple signed transactions as an ordered unit. Use them when
+the transactions must execute atomically, such as for arbitrage, liquidations,
+or just-in-time liquidity. Use the standard transaction path when you do not
+need atomic execution.
 
-**Resources:**
+Bundle providers can offer revert protection, so the entire bundle is dropped
+if one transaction fails. This protects against partial execution but does not
+guarantee inclusion. Simulate against current state and perform profitability
+checks before submission. Filter stale or unprofitable attempts in your client;
+providers may restrict access for flow that consistently reverts.
 
-- [Jito documentation](https://docs.jito.wtf/lowlatencytxnsend/)
-- [🎥 Video: Jito Bundles](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
-- [QuickNode guide on Jito bundles](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+Provider guidance:
+
+- [Jito bundles](https://docs.jito.wtf/lowlatencytxnsend/) use a tip to compete
+  for inclusion through the Jito block engine.
+- [Harmonic Bundles](https://docs.harmonic.gg/searchers/harmonic-bundles) support
+  authenticated gRPC submission and lower-rate public submission over gRPC or
+  JSON-RPC. Harmonic automatically forwards bundles across its regions, so send
+  to the closest regional endpoint instead of submitting to every region.
+
+Harmonic's searcher interfaces are compatible with Jito's searcher protos, but
+the endpoint, proto imports, and authentication role differ. Follow the
+provider's integration guide when adapting an existing client.
+
+For implementation examples, see the [QuickNode guide to Jito
+bundles](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+and the [Jito bundles video](https://www.youtube.com/watch?v=HZ1pK9i6zx4).
 
 ### Retry Strategies
 
@@ -417,4 +445,6 @@ Users expect to pay in stablecoins, not acquire SOL for network fees. Gasless
 transactions solve this—similar to how Venmo users don't think about ACH fees.
 See
 [Fee Abstraction](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)
-for complete implementation.
+for complete implementation. See the
+[Kora documentation](/developers/docs/tools/kora) to build gasless transaction
+flows with a paymaster.
