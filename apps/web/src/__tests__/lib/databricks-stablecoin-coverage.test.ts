@@ -33,6 +33,7 @@ describe("data-api stablecoin coverage client", () => {
             "Blockworks",
             "DefiLlama",
             "Dune",
+            "Token Terminal",
             "Top Ledger",
           ],
           rows: [
@@ -44,6 +45,7 @@ describe("data-api stablecoin coverage client", () => {
                 Blockworks: true,
                 DefiLlama: true,
                 Dune: false,
+                "Token Terminal": true,
                 "Top Ledger": true,
               },
             },
@@ -67,16 +69,25 @@ describe("data-api stablecoin coverage client", () => {
     );
     expect(result).toEqual({
       generatedAt: "2026-11-20T10:00:00+00:00",
+      // data-api's list and order; "DefiLlama" becomes the dashboard's "DeFiLlama"
+      providers: [
+        "Allium",
+        "Blockworks",
+        "DeFiLlama",
+        "Dune",
+        "Token Terminal",
+        "Top Ledger",
+      ],
       rows: [
         {
           token: "USDC",
           mintAddress: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-          // data-api's "DefiLlama" becomes the dashboard's "DeFiLlama"
           coverage: {
             Allium: true,
             Blockworks: true,
             DeFiLlama: true,
             Dune: false,
+            "Token Terminal": true,
             "Top Ledger": true,
           },
         },
@@ -89,10 +100,70 @@ describe("data-api stablecoin coverage client", () => {
             Blockworks: false,
             DeFiLlama: false,
             Dune: true,
+            "Token Terminal": false,
             "Top Ledger": false,
           },
         },
       ],
+    });
+  });
+
+  it("shows a provider data-api adds without a dashboard change", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        jsonResponse(200, {
+          data: {
+            providers: ["Allium", "New Provider"],
+            rows: [
+              {
+                token: "USDC",
+                mint_address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                coverage: { Allium: false, "New Provider": true },
+              },
+            ],
+          },
+        }),
+      ),
+    );
+
+    const result = await getStablecoinCoverage(config);
+
+    expect(result.providers).toEqual(["Allium", "New Provider"]);
+    expect(result.rows[0].coverage).toEqual({
+      Allium: false,
+      "New Provider": true,
+    });
+  });
+
+  it("falls back to the rows' providers when data-api leaves the list out", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        jsonResponse(200, {
+          data: {
+            rows: [
+              {
+                mint_address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                coverage: { Dune: true, DefiLlama: false },
+              },
+              {
+                mint_address: "52GzcLDMfBveMRnWXKX7U3Pa5Lf7QLkWWvsJRDjWDBSk",
+                coverage: { Allium: true, Dune: false },
+              },
+            ],
+          },
+        }),
+      ),
+    );
+
+    const result = await getStablecoinCoverage(config);
+
+    expect(result.providers).toEqual(["Dune", "DeFiLlama", "Allium"]);
+    expect(result.rows[1].coverage).toEqual({
+      Dune: false,
+      DeFiLlama: false,
+      Allium: true,
     });
   });
 

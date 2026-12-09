@@ -1,16 +1,16 @@
 import "server-only";
 
 import { normalizeProviderName } from "@/app/[locale]/data/data-config";
-import {
-  stablecoinCoverageProviders,
-  type StablecoinCoverageResponse,
-  type StablecoinCoverageRow,
+import type {
+  StablecoinCoverageResponse,
+  StablecoinCoverageRow,
 } from "@/app/[locale]/data/stablecoin-coverage-data";
 import { type DataApiConfig, DataApiResponseError } from "./server";
 
 type CoverageResponse = {
   data?: {
     generatedAt?: string;
+    providers?: unknown;
     rows?: unknown[];
   };
 };
@@ -47,21 +47,51 @@ export async function getStablecoinCoverage(
   }
 
   const { generatedAt, rows } = payload.data;
+  const providers = getProviders(payload.data.providers, rows);
 
   return {
     generatedAt:
       generatedAt && !Number.isNaN(Date.parse(generatedAt))
         ? generatedAt
         : new Date().toISOString(),
+    providers,
     rows: rows.flatMap((record) => {
-      const row = toCoverageRow(record);
+      const row = toCoverageRow(record, providers);
 
       return row ? [row] : [];
     }),
   };
 }
 
-function toCoverageRow(record: unknown): StablecoinCoverageRow | null {
+/**
+ * Provider columns in data-api's order, in the dashboard's spelling. Falls
+ * back to the providers named in the rows' coverage (first seen first) if
+ * data-api leaves the list out.
+ */
+function getProviders(providers: unknown, rows: unknown[]): string[] {
+  const names = Array.isArray(providers)
+    ? providers
+    : rows.flatMap((record) => {
+        const { coverage } = (record ?? {}) as Record<string, unknown>;
+
+        return coverage && typeof coverage === "object"
+          ? Object.keys(coverage)
+          : [];
+      });
+
+  return [
+    ...new Set(
+      names
+        .filter((name): name is string => typeof name === "string" && !!name)
+        .map(normalizeProviderName),
+    ),
+  ];
+}
+
+function toCoverageRow(
+  record: unknown,
+  providers: readonly string[],
+): StablecoinCoverageRow | null {
   const { coverage, mint_address, token } = (record ?? {}) as Record<
     string,
     unknown
@@ -84,11 +114,8 @@ function toCoverageRow(record: unknown): StablecoinCoverageRow | null {
 
   return {
     coverage: Object.fromEntries(
-      stablecoinCoverageProviders.map((provider) => [
-        provider,
-        covered.has(provider),
-      ]),
-    ) as StablecoinCoverageRow["coverage"],
+      providers.map((provider) => [provider, covered.has(provider)]),
+    ),
     mintAddress: mint_address,
     token: typeof token === "string" && token.trim() ? token : null,
   };

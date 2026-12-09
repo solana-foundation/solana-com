@@ -82,7 +82,15 @@ const movedDocsRedirects: Redirect[] = [
   },
   {
     source: "/docs/advanced/actions",
-    destination: "/developers/docs/tools/actions",
+    destination: "/developers/docs/tools",
+  },
+  {
+    source: "/docs/tools/actions",
+    destination: "/developers/docs/tools",
+  },
+  {
+    source: "/developers/docs/tools/actions",
+    destination: "/developers/docs/tools",
   },
   {
     source: "/docs/payments/accept-payments/payment-button",
