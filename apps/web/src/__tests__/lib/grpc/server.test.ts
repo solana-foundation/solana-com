@@ -505,6 +505,39 @@ describe("gRPC benchmark", () => {
     ).toEqual([]);
   });
 
+  it("leaves retired cloud providers out of the filter choices", async () => {
+    const row = {
+      provider: "helius",
+      data_type: "transaction",
+      commitment: "processed",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            data: [
+              { ...row, region: "FRA", cloud_provider: "Teraswitch" },
+              { ...row, region: "FRA", cloud_provider: "Latitude" },
+              { ...row, region: "AMS", cloud_provider: "latitude" },
+              {
+                ...row,
+                region: "AMS",
+                cloud_provider: "Latitude",
+                provider: "triton",
+              },
+            ],
+          }),
+        ),
+      ),
+    );
+    const filters = await getGrpcFilters(config);
+    expect(filters.cloudProviders).toEqual(["Teraswitch"]);
+    expect(filters.regions).toEqual(["fra"]);
+    expect(filters.cloudProvidersByRegion).toEqual({ fra: ["Teraswitch"] });
+    expect(filters.providers).toEqual(["Helius"]);
+  });
+
   it("applies the cloud parameter to latency and connection metrics", async () => {
     const fetchMock = vi
       .fn()

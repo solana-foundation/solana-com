@@ -422,12 +422,16 @@ async function getGrpcConnectionMetrics(
   }));
 }
 
+// Cloud providers the benchmark no longer runs on. Their rollups stay in the
+// filter lookback for 30 days, so leave them out of the filter choices.
+const retiredGrpcCloudProviders = new Set(["latitude"]);
+
 export async function getGrpcFilters(
   config: GrpcConfig,
 ): Promise<GrpcFiltersResponse> {
   const timeFilter =
     "bucket >= now() - INTERVAL 30 DAY AND bucket < toStartOfMinute(now())";
-  const rows = await queryClickHouse<{
+  const allRows = await queryClickHouse<{
     region: string;
     cloud_provider: string;
     provider: string;
@@ -440,6 +444,9 @@ export async function getGrpcFilters(
        AND (data_type != 'slot' OR commitment = 'processed')
        AND (region, cloud_provider, bucket, generation)
        IN (${committedGrpcMinutes(timeFilter, "1")})`,
+  );
+  const rows = allRows.filter(
+    (row) => !retiredGrpcCloudProviders.has(row.cloud_provider.toLowerCase()),
   );
   const unique = (key: keyof (typeof rows)[number]) =>
     [...new Set(rows.map((row) => row[key]))].sort();
