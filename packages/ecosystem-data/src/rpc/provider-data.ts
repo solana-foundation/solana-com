@@ -376,7 +376,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-08",
       },
       dedicated: {
-        sourceUrl: "https://www.allnodes.com/sol/host/full-node",
+        sourceUrl: "https://www.allnodes.com/sol/host/fullnode",
         checkedOn: "2026-12-08",
       },
     },
