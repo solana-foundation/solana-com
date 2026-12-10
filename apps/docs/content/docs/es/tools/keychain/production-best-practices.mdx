@@ -1,0 +1,105 @@
+---
+title: Mejores prácticas para producción
+description:
+  Opera de forma segura los backends de firma de Keychain en producción, con separación de funciones, rotación de claves, acceso de mínimo privilegio, disponibilidad, seguridad del transporte, monitorización y auditoría.
+related:
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
+---
+
+Keychain abstrae el backend de firma, pero operar un firmante en producción
+sigue siendo responsabilidad del operador. Estas prácticas se aplican a todos los backends;
+consulta [Elegir un backend](/developers/docs/tools/keychain/choosing-a-backend) para
+seleccionar uno.
+
+## Separa los firmantes hot y cold
+
+Usa un firmante operativo ("hot") con saldo bajo para transacciones frecuentes y
+automatizadas, y un firmante independiente de alto valor ("cold") para los movimientos de tesorería.
+Respalda el firmante cold con custodia MPC o un HSM en la nube y exige políticas
+de aprobación antes de que firme. Como la interfaz es idéntica, cada rol puede usar
+un backend distinto sin cambiar los puntos de llamada.
+
+## Rota las claves de forma deliberada
+
+En una cuenta keypair, la dirección es la clave pública, por lo que rotar la clave
+genera una nueva dirección. Planifica la rotación como una migración: aprovisiona una nueva clave, reasigna las
+autoridades correspondientes (o mueve los fondos) a la nueva dirección y, después, retira la
+anterior. Usa claves distintas para cada entorno, de modo que las claves de devnet nunca se reutilicen en
+mainnet.
+
+## Concede acceso de mínimo privilegio
+
+Limita las credenciales de cada backend al mínimo necesario para firmar. En AWS KMS,
+son `kms:Sign`, `kms:DescribeKey` y `kms:GetPublicKey` sobre la clave específica
+(la comprobación de disponibilidad usa las dos últimas); prefiere los roles de IAM a las
+credenciales estáticas. Aplica el mismo principio a las políticas de Vault y a las claves de API
+de las wallets gestionadas.
+
+## Planifica la disponibilidad
+
+Los backends remotos dependen de un servicio de red. Comprueba la disponibilidad antes de confiar
+en un firmante (`isAvailable()` en TypeScript, `is_available()` en Rust y
+Python, e `IsAvailable(ctx)` en Go), reintenta con backoff los fallos de los backends que solo firman
+y define una ruta alternativa para las interrupciones. No reintentes a ciegas con un backend
+que transmite (Crossmint, modo automático nativo de Fordefi): consulta
+[Gestionar transmisiones sin confirmar](#handle-unconfirmed-broadcasts).
+
+## Gestiona las transmisiones sin confirmar
+
+Crossmint y el modo automático nativo de Fordefi firman y transmiten en el servidor, por lo que una
+llamada fallida no significa que no haya llegado nada. Cuando el proveedor pueda haber aceptado
+la transacción, Keychain informa `BROADCAST_UNCONFIRMED`
+(`SignerError::BroadcastUnconfirmed` en Rust). El error incluye el id de transacción del proveedor
+cuando se aceptó la creación, y siempre incluye la clave de idempotencia
+bajo la que se envió la creación, derivada del mensaje.
+
+- Concilia con el proveedor usando el id de transacción antes de hacer cualquier otra
+  cosa.
+- Reenviar la transacción idéntica byte a byte es seguro: la clave de idempotencia
+  la deduplica.
+- Reconstruir la transacción (por ejemplo, con un nuevo blockhash) genera una nueva clave
+  y, por tanto, una nueva transferencia.
+
+## Protege los secretos y el transporte
+
+- Los backends remotos exigen HTTPS en las URL base configuradas, rechazan las redirecciones y
+  aplican un tiempo de espera predeterminado a las solicitudes. Vault no es una excepción: todos los lenguajes rechazan
+  de forma predeterminada una dirección HTTP sin cifrar, incluido un `vault server -dev` en loopback. Para
+  el desarrollo local, ejecuta `vault server -dev-tls` y confía en el certificado de la CA que
+  imprime como `VAULT_CACERT`. Solo Rust y Go pueden optar por HTTP sin cifrar:
+  - Rust: crea el firmante con `VaultSigner::with_client_builder`. Mantiene la
+    política de no redirección y deja TLS en manos del builder que le pases.
+  - Go: define `HTTPClient` en `vault.Config`. Un cliente que proporciones omite las comprobaciones de HTTPS
+    y de redirección, así que rechaza las redirecciones en su `CheckRedirect`.
+  - TypeScript y Python no tienen opción de HTTP sin cifrar. Usa `vault server -dev-tls`.
+- Proporciona las claves de API, los tokens y las credenciales desde un gestor de secretos o variables
+  de entorno. Nunca los incluyas directamente en el código ni los subas al control de código fuente.
+- Keychain sanea las respuestas de error para evitar que se filtren secretos en los registros; mantén
+  tus propios registros libres de credenciales sin procesar y de material de claves.
+
+## Monitoriza y audita la firma
+
+Haz seguimiento de la tasa de éxito de firma, la latencia y el número de fallos, y configura alertas ante picos.
+Consulta las métricas en
+[Preparación para producción](/developers/docs/tools/security#monitoring).
+Activa los registros de auditoría del proveedor (KMS, Vault o custodio) y concílialos
+con las transacciones que envía tu aplicación.
+
+## Conoce lo que comprueba Keychain
+
+- Keychain valida el salto de firma, no tu transacción: no hay
+  simulación, ni comprobación del contenido de la transacción, ni motor de políticas. Aplica esos controles
+  en tu aplicación o en los controles de políticas del proveedor.
+- El modo manual nativo de Fordefi reescribe la transacción (blockhash, instrucciones de comisión de
+  Compute Budget) antes de firmarla. Continúa desde la transacción que devuelve,
+  nunca desde la que enviaste, y ejecútala antes que cualquier otro firmante.
+- Rust pone a cero los búferes intermedios de claves; Python y Go no pueden. Con el backend
+  Memory en esos lenguajes, trata toda la memoria del proceso como sensible.
+- Con Ledger, la pantalla del dispositivo es la única descripción fiable de lo que se
+  está firmando. No actives la característica `unsafe-debug` ni el registro `TRACE` para
+  `solana_remote_wallet` en producción, ya que ambos registran detalles del dispositivo y de la transacción.
+
+Consulta el
+[modelo de seguridad](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)
+para ver el panorama completo.

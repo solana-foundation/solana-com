@@ -1,0 +1,108 @@
+---
+title: Долговременные nonce
+sidebarTitle: "Долговременные nonce"
+description:
+  "Как работают долговременные nonce в Solana для офлайн-подписи и отложенной отправки транзакций: жизненный цикл nonce, обнаружение, валидация и поведение при сбоях."
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **Кратко**
+
+  Транзакции с долговременным nonce заменяют недавний blockhash сохранённым значением nonce,
+  благодаря чему у транзакции больше нет окна истечения в 150 slot. Это позволяет
+  подписывать транзакции офлайн и отправлять их с задержкой.
+</Info>
+
+<Warning>
+  Долговременные nonce могут быть объявлены устаревшими в одном из будущих релизов. Подробности см. в [обсуждении
+  SIMD](https://github.com/solana-foundation/solana-improvement-documents/discussions/415).
+</Warning>
+
+## Долговременные nonce
+
+Транзакция с долговременным nonce заменяет недавний blockhash сохранённым значением
+nonce, убирая окно истечения в 150 slot. Это позволяет подписывать транзакции офлайн и
+отправлять их с задержкой.
+
+### Как работают транзакции с nonce
+
+Аккаунт nonce — это аккаунт, принадлежащий System Program, в котором хранится
+значение `State::Initialized` с тремя полями: pubkey **authority** (того, кто может
+обновлять nonce), значение **durable nonce** (хеш, полученный из недавнего
+blockhash) и **lamports per signature** (размер комиссии на момент последнего
+обновления nonce).
+
+Чтобы использовать долговременный nonce:
+
+1. Создайте и инициализируйте аккаунт nonce с помощью `CreateAccount` +
+   `InitializeNonceAccount`
+2. Соберите транзакцию, поставив `AdvanceNonceAccount` **первой
+   инструкцией**, а значение nonce указав в качестве `recent_blockhash`
+3. Подпишите транзакцию (это можно сделать офлайн, так как срок действия nonce не истекает)
+4. Отправьте, когда будете готовы
+
+### Создание и использование аккаунта nonce
+
+В этом примере создаётся аккаунт nonce, считывается сохранённый в нём nonce и с его
+помощью отправляется перевод SOL. Пример использует локальный validator, поэтому
+плательщика можно пополнить автоматически.
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce` задаёт сохранённый nonce в качестве
+срока жизни транзакции и добавляет в начало необходимую инструкцию
+`AdvanceNonceAccount`. Остальные инструкции транзакции добавляйте после применения
+срока жизни на основе долговременного nonce, чтобы инструкция обновления осталась первой.
+
+После обработки этой транзакции в аккаунте nonce появляется новое значение.
+Перезапросите аккаунт перед сборкой следующей транзакции: транзакцию, подписанную
+предыдущим nonce, повторно отправить нельзя.
+
+### Обнаружение nonce
+
+Runtime определяет транзакции с nonce по тому, является ли первая инструкция
+(индекс
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0) вызовом System Program с инструкцией `AdvanceNonceAccount`. Аккаунт nonce должен
+быть первым аккаунтом этой инструкции и должен быть доступен для записи. См.
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121).
+
+### Процесс валидации nonce
+
+Если `recent_blockhash` транзакции не найден в `BlockhashQueue`,
+validator проверяет, является ли она корректной транзакцией с nonce, с помощью
+[`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180):
+
+1. Сохранённый в nonce `durable_nonce` должен отличаться от следующего durable nonce
+   (полученного из текущего blockhash). Это гарантирует, что nonce ещё не
+   использовался в этом блоке
+2. Аккаунт nonce должен быть загружен и разобран как `State::Initialized`
+3. Сохранённый `durable_nonce` должен совпадать с `recent_blockhash` транзакции
+
+Проверка подписи authority для nonce выполняется позже
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)).
+
+Если все проверки пройдены, nonce обновляется до следующего значения durable nonce до
+начала выполнения. При сбое выполнения обновлённый nonce и аккаунт плательщика комиссии
+с уже списанной комиссией всё равно фиксируются (это предотвращает повторное воспроизведение
+транзакции, при этом комиссии взимаются).
+
+### Поведение nonce при сбоях
+
+Если транзакция с nonce **не проходит валидацию** (nonce уже использован, authority не
+подписал, аккаунт не найден), вся транзакция отбрасывается. Комиссии не
+взимаются, состояние не меняется.
+
+Если транзакция с nonce **проходит валидацию, но её выполнение завершается сбоем** (инструкция
+возвращает ошибку), nonce всё равно обновляется, а комиссии всё равно взимаются.
+Это предотвращает повторное воспроизведение транзакции и гарантирует, что validator
+получит вознаграждение.

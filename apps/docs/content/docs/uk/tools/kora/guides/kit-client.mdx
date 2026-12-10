@@ -1,0 +1,239 @@
+---
+title: Інтеграція клієнта Kit
+description:
+  Створюйте транзакції без комісій gas за допомогою createKitKoraClient та плагінної архітектури Kit для автоматичної обробки комісій.
+date: 2026-03-09
+---
+
+_Останнє оновлення: 2026-03-09_
+
+## Що ви створите
+
+Клієнт Kit (`createKitKoraClient`) — рекомендований спосіб інтегрувати Kora
+у застосунки на Solana. Він вбудовує абстракцію комісій Kora в плагінну
+архітектуру Kit і надає клієнт, який автоматично обробляє:
+
+- Керування blockhash
+- Оцінювання комісії та додавання інструкції платежу
+- Підписання транзакцій через Kora
+- Надсилання та підтвердження транзакцій
+- Оптимізацію обчислювального бюджету (оцінювання CU на основі симуляції)
+
+Це означає, що ви можете використовувати програмні плагіни Kit, як-от `tokenProgram()`, а Kora
+візьме на себе всю складність роботи з комісіями gas.
+
+## Передумови
+
+- Пройдено
+  [Короткий посібник із Kora](/developers/docs/tools/kora/getting-started/quick-start) —
+  запущено сервер Kora і локальний validator
+- Знайомство із [Solana Kit](https://www.solanakit.com/) та його системою
+  плагінів
+
+## Встановлення
+
+```bash
+npm install @solana/kora @solana/kit@^6.1 @solana-program/token@^0.12 \
+  @solana-program/compute-budget@^0.13 \
+  @solana/kit-plugin-instruction-plan@^0.6 @solana/kit-plugin-payer@^0.6 \
+  @solana/kit-plugin-rpc@^0.6
+```
+
+Закріпіть peer-залежності (`@solana/kit`, `@solana-program/token`,
+`@solana-program/compute-budget`, `@solana/kit-plugin-*`) на цих версіях.
+`@solana/kora` 0.2.x потребує Kit 6.1 або новішої версії в лінійці 6.x. **Kit 7 і
+новіші версії не підтримуються.** Проєкт, у якому вже є Kit 7 або новіший, не вдається
+встановити через конфлікт `ERESOLVE`, а встановлення, що пропускають перевірку peer-залежностей
+(`--legacy-peer-deps` або pnpm без закріплених версій), отримують найновіший Kit,
+який `@solana/kora` 0.2.x не може завантажити. Точні тексти помилок дивіться в розділі
+[Встановлення](/developers/docs/tools/kora/getting-started/installation#peer-dependencies).
+
+## Створення клієнта
+
+`createKitKoraClient` об'єднує кілька плагінів Kit в єдиний клієнт, що
+відповідає `ClientWithPayer`, `ClientWithTransactionPlanning` і
+`ClientWithTransactionSending`.
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080", // Kora RPC endpoint
+  rpcUrl: "http://127.0.0.1:8899", // Solana RPC for CU estimation
+  feeToken: address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), // USDC mint
+  feePayerWallet: userSigner, // TransactionSigner for fee payment
+});
+```
+
+`feePayerWallet` має бути `TransactionSigner` — це гаманець, який
+авторизує сплату комісії токенами SPL оператору Kora. Оператор Kora
+сплачує мережеві комісії в SOL.
+
+### Параметри конфігурації
+
+| Параметр             | Обов'язковий | Опис                                                                                                |
+| ------------------ | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `endpoint`         | Так      | URL кінцевої точки Kora RPC                                                                                      |
+| `rpcUrl`           | Так      | URL Solana RPC (не кінцева точка Kora) — використовується для симуляції обчислювальних одиниць і сумісності з програмними плагінами |
+| `feeToken`         | Так      | Адреса mint SPL для сплати комісії (наприклад, USDC)                                                              |
+| `feePayerWallet`   | Так      | `TransactionSigner`, що авторизує сплату комісії SPL                                                    |
+| `apiKey`           | Ні       | Ключ API для автентифікації в Kora                                                                            |
+| `hmacSecret`       | Ні       | Секрет HMAC для автентифікації на основі підпису                                                             |
+| `computeUnitLimit` | Ні       | Фіксований ліміт CU. Якщо не вказано, Kora симулює транзакцію, щоб оцінити оптимальне значення CU (рекомендовано)            |
+| `computeUnitPrice` | Ні       | Пріоритетна комісія в мікролампортах                                                                             |
+| `tokenProgramId`   | Ні       | За замовчуванням — Token Program. Встановіть `TOKEN_2022_PROGRAM_ADDRESS` для токенів комісії Token-2022                   |
+
+## Використання з програмними плагінами Kit
+
+Клієнт Kit можна комбінувати з програмними плагінами Kit. Наприклад, з
+`tokenProgram()`:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import {
+  findAssociatedTokenPda,
+  tokenProgram,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+import { address } from "@solana/kit";
+
+const usdcMint = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+const koraClient = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: usdcMint,
+  feePayerWallet: userSigner,
+});
+
+// Derive the sender's and recipient's associated token accounts
+const [senderAta] = await findAssociatedTokenPda({
+  owner: userSigner.address,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [recipientAta] = await findAssociatedTokenPda({
+  owner: recipientAddress,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+// Compose with the token program plugin
+const client = koraClient.use(tokenProgram());
+
+// Use token program methods — Kora handles all fee abstraction
+await client.token.instructions
+  .transferToATA({
+    source: senderAta,
+    destination: recipientAta, // the recipient's ATA, not their wallet address
+    recipient: recipientAddress, // wallet that owns the destination ATA
+    mint: usdcMint,
+    decimals: 6,
+    amount: 1_000_000n, // 1 USDC
+    authority: userSigner,
+  })
+  .sendTransaction();
+```
+
+`transferToATA` потребує `mint`, `decimals` і `recipient` на додачу до
+джерела, призначення, суми та authority. `destination` має бути
+associated token account отримувача (його буде створено ідемпотентно, якщо він відсутній),
+а не адресою гаманця отримувача.
+
+За лаштунками клієнт Kit:
+
+1. Планує транзакцію з blockhash, керованим Kora, та інструкціями
+   обчислювального бюджету
+2. Оцінює комісію та додає (або оновлює) інструкцію платежу SPL
+   оператору Kora
+3. Частково підписує транзакцію гаманцем користувача
+4. Надсилає транзакцію до Kora для співпідписання та відправлення в Solana
+
+## Доступ до методів Kora RPC
+
+Клієнт Kit також надає повний API Kora через простір імен `.kora` (з
+`koraPlugin`):
+
+```typescript
+// Get server configuration
+const config = await client.kora.getConfig();
+
+// Get supported fee tokens
+const { tokens } = await client.kora.getSupportedTokens();
+
+// Estimate fees for an arbitrary transaction
+const estimate = await client.kora.estimateTransactionFee({
+  transaction: base64EncodedTx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+});
+```
+
+Усі відповіді методів `.kora` використовують типізовані значення Kit (`Address`, `Blockhash`,
+`Signature`) замість необроблених рядків.
+
+## Підтримка Token-2022
+
+Щоб сплачувати комісії токеном Token-2022, передайте адресу програми Token-2022 як
+параметр `tokenProgramId`:
+
+```typescript
+import { createKitKoraClient } from "@solana/kora";
+import { address } from "@solana/kit";
+
+// Token-2022 program address
+const TOKEN_2022_PROGRAM_ADDRESS = address(
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+);
+
+const client = await createKitKoraClient({
+  endpoint: "http://localhost:8080",
+  rpcUrl: "http://127.0.0.1:8899",
+  feeToken: address("your-token-2022-mint"),
+  feePayerWallet: userSigner,
+  tokenProgramId: TOKEN_2022_PROGRAM_ADDRESS,
+});
+```
+
+У прикладі адресу задано напряму, а не імпортовано
+`TOKEN_2022_PROGRAM_ADDRESS` з `@solana-program/token-2022`: кожен випуск
+цього пакета, що працює з Kit 6, оголошує peer-залежність від
+`@solana/sysvars` 5, яка конфліктує з Kit 6 (`npm install` завершується помилкою
+`ERESOLVE`).
+
+## Обчислювальний бюджет
+
+За замовчуванням клієнт Kit симулює транзакцію через Solana RPC, щоб
+визначити оптимальний ліміт обчислювальних одиниць. Це забезпечує точніший розподіл CU
+та нижчі комісії.
+
+Щоб перевизначити фіксованим значенням:
+
+```typescript
+import type { MicroLamports } from "@solana/kit";
+
+const client = await createKitKoraClient({
+  // ...
+  computeUnitLimit: 200_000,
+  computeUnitPrice: 1_000_000n as MicroLamports, // priority fee in micro-lamports
+});
+```
+
+`computeUnitPrice` має брендований тип Kit `MicroLamports`, тому звичайний
+`bigint` не проходить перевірку типів; приведіть його через `as MicroLamports`.
+
+## Коли який клієнт використовувати
+
+| Клієнт                | Сценарій використання                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `createKitKoraClient` | **Рекомендовано.** Повна інтеграція з Kit з автоматичною обробкою комісій. Найкраще підходить для застосунків, що використовують програмні плагіни Kit. |
+| `KoraClient`          | Прямий доступ до RPC, коли потрібен повний контроль над побудовою, підписанням і надсиланням транзакцій.                |
+| `koraPlugin`          | Додавання методів Kora до наявного клієнта Kit, який ви вже скомпонували з іншими плагінами.                           |
+
+## Наступні кроки
+
+- [Повний процес транзакції](/developers/docs/tools/kora/guides/full-demo) — покроковий
+  розбір нижчого рівня з прямим використанням `KoraClient`
+- [Довідник API](/developers/docs/tools/kora/json-rpc-api) — усі доступні методи RPC
+- [Конфігурація Kora](/developers/docs/tools/kora/operators/configuration) — параметри
+  конфігурації на стороні сервера

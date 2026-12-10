@@ -59,6 +59,8 @@ export async function developersMarkdown(locale: string): Promise<string> {
         `- **${t(`why.reasons.${id}.title`)}**: ${t(`why.reasons.${id}.body`)}`,
     ),
     "",
+    `${t("why.migrate.body")} [${t("why.migrate.link")}](${link(locale, "/developers/docs/migrate-to-solana")})`,
+    "",
     `## ${t("routes.title")}`,
     "",
     t("routes.body"),

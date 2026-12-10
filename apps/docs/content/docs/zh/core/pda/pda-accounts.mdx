@@ -1,0 +1,180 @@
+---
+title: PDA 账户
+sidebarTitle: "PDA 账户"
+description:
+  使用 invoke_signed 和 Anchor 的 init 约束,在 Solana PDA 地址上创建链上账户。包含 invoke_signed 验证流程和 Anchor PDA 创建模式的代码示例。
+type: tutorial
+prerequisites:
+  - /developers/docs/core/pda
+  - /developers/docs/core/pda/pda-derivation
+  - /developers/docs/core/cpi
+related:
+  - /developers/docs/core/cpi/cpi-with-pda
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/program-deployment
+---
+
+{/* TOC: PDA Signing via invoke_signed, Create a PDA Account */}
+
+<Info>
+  **摘要**
+
+  通过 `invoke_signed` 并传入 PDA 的 seed 来创建 PDA 账户。只有所属程序才能为 PDA 签名。Anchor 的 `init` 约束可自动完成 PDA 账户的创建。
+</Info>
+
+## 通过 `invoke_signed` 进行 PDA 签名
+
+当程序需要在 CPI 期间代表 PDA 签名时,会使用 `invoke_signed` 并传入该 PDA 的 seed。运行时会使用**调用程序的 ID** 验证这些 seed 能否派生出预期的 PDA,从而确保只有所属程序才能签名。完整的验证流程请参阅 [PDA 签名](/developers/docs/core/cpi/cpi-cost-model#pda-signing)。
+
+<Security title="Control what a PDA signature authorizes">
+  运行时会检查您的程序是否拥有该 PDA,但不会检查签名的用途。在 `invoke_signed` 内部,被调用方可以执行该 PDA 签名所允许的任何操作,因此:
+
+  - 应根据已验证的账户和已存储的状态构建签名者 seed,切勿使用原始 instruction data。由调用方提供的 seed 会让调用方得以选择由您的哪个 PDA 来签名。
+  - 在签名前验证您要调用的程序 ID(参见 [CPI](/developers/docs/core/cpi))。
+  - 重新派生 PDA,并与传入的账户进行比对,确保签名覆盖的是您预期的账户。
+</Security>
+
+## 创建 PDA 账户
+
+派生 PDA 与在 PDA 上创建账户是两个独立的操作。派生出地址后,您必须显式创建该账户。
+
+要在 PDA 上创建账户,派生该地址的程序需通过 [`invoke_signed`](/developers/docs/core/cpi) 调用 System Program 的 `create_account` 指令,并传入该 PDA 的 seed,以便运行时验证该程序对该地址的权限。
+
+下面的示例使用 [Anchor 框架](https://www.anchor-lang.com/docs)创建一个带有 Program Derived Address 的新账户。该程序只包含一个 `initialize` 指令,用于创建新账户,新账户将存储用户地址以及派生该 PDA 所用的 bump seed。
+
+要使用 Anchor CLI 在本地运行此示例:
+
+1. 创建一个包含单文件程序和 Mocha 测试的项目:
+
+   ```bash Terminal
+   anchor init pda-account --template single --test-template mocha
+   cd pda-account
+   ```
+
+2. 将 `programs/pda-account/src/lib.rs` 替换为下面的程序,并将 `tests/pda-account.ts` 替换为对应的测试。
+3. 将程序的 `declare_id!` 指向您项目的程序 ID:
+
+   ```bash Terminal
+   anchor keys sync
+   ```
+
+   如果不执行此步骤,`anchor build` 只会给出警告 `Program ID mismatch detected`,而 `anchor test` 会失败,并报出诸如 `DeclaredProgramIdMismatch`(Anchor 1.1.2)或 `This program may not be used for executing instructions` 之类的错误。
+
+4. 构建程序并运行测试:
+
+   ```bash Terminal
+   anchor test
+   ```
+
+```rs Program highlight={12,14,27,29,40-41}
+use anchor_lang::prelude::*;
+
+declare_id!("75GJVCJNhaukaa2vCCqhreY31gaphv7XTScBChmr1ueR");
+
+#[program]
+pub mod pda_account {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let account_data = &mut ctx.accounts.pda_account;
+        // store the address of the `user`
+        account_data.user = *ctx.accounts.user.key;
+        // store the canonical bump
+        account_data.bump = ctx.bumps.pda_account;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        // define the seeds to derive the PDA
+        seeds = [b"data", user.key().as_ref()],
+        // use the canonical bump
+        bump,
+        payer = user,
+        space = 8 + DataAccount::INIT_SPACE // 8 bytes for Anchor account discriminator
+    )]
+    pub pda_account: Account<'info, DataAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct DataAccount {
+    pub user: Pubkey,
+    pub bump: u8,
+}
+```
+
+`init` 约束会告诉 Anchor [调用 System Program](/developers/docs/core/programs/builtin-programs#the-system-program),以 PDA 作为地址创建一个新账户。创建该 PDA 所用的 seed 为:
+
+- 固定字符串:"data"
+- 指令中提供的用户账户地址
+- 规范 bump seed
+
+在此示例中,bump 约束没有被赋值,因此 Anchor 将使用 `find_program_address` 来派生 PDA 并找出 bump。
+
+```rust pda_account
+#[account(
+    init,
+    seeds = [b"data", user.key().as_ref()],
+    bump,
+    payer = user,
+    space = 8 + DataAccount::INIT_SPACE // 8 bytes for Anchor account discriminator
+)]
+pub pda_account: Account<'info, DataAccount>,
+```
+
+下面的测试文件包含一笔交易,该交易调用 `initialize` 指令来创建一个带有 Program Derived Address 的新账户。文件中还包含派生该 PDA 的代码。
+
+该示例还演示了如何获取将要创建的新账户。
+
+```ts Test
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { PdaAccount } from "../target/types/pda_account";
+import { PublicKey } from "@solana/web3.js";
+
+describe("pda-account", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.PdaAccount as Program<PdaAccount>;
+  const user = provider.wallet as anchor.Wallet;
+
+  // Derive the PDA address using the seeds specified on the program
+  const [PDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("data"), user.publicKey.toBuffer()],
+    program.programId
+  );
+
+  it("Is initialized!", async () => {
+    const transactionSignature = await program.methods
+      .initialize()
+      .accounts({
+        user: user.publicKey
+      })
+      .rpc();
+
+    console.log("Transaction Signature:", transactionSignature);
+  });
+
+  it("Fetch Account", async () => {
+    const pdaAccount = await program.account.dataAccount.fetch(PDA);
+    console.log(JSON.stringify(pdaAccount, null, 2));
+  });
+});
+```
+
+<Warning>
+  如果使用相同的 `user` 地址 seed 再次调用 `initialize` 指令,交易将会失败。这是因为该派生地址上已经存在一个账户。
+</Warning>
+
+<Security title="Reinitialization with init_if_needed">
+  当账户已存在时,Anchor 的 `init` 会失败,这正是上述行为。而 `init_if_needed` 无论如何都会成功,并会在已有账户上运行您的处理函数。如果该处理函数无条件写入初始状态,调用方就可能重置一个正在使用的账户,例如覆盖其存储的 `user` 或将余额清零。请尽可能使用 `init`;如果使用 `init_if_needed`,请在写入之前检查账户是否已初始化。
+</Security>

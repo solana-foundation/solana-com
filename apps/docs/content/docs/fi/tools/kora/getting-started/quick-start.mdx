@@ -1,0 +1,298 @@
+---
+title: Koran pikaopas
+description: Luo ensimmäinen kaasuton transaktiosi viidessä minuutissa
+---
+
+_Viimeksi päivitetty: 3.11.2026_
+
+## Koran perusteet
+
+Kora on JSON-RPC-palvelin, joka tarjoaa transaktiomaksujen maksupalveluita Solana-
+transaktioille. Sen avulla käyttäjät voivat maksaa transaktiomaksut SPL-tokeneilla
+SOLin sijaan, mikä parantaa käyttökokemusta sovelluksissa, joissa käyttäjillä ei välttämättä ole SOLia.
+
+Kora RPC validoi asiakkaan pyynnöt konfiguraation (`kora.toml`) perusteella.
+Konfiguraatio määrittää sallitut ohjelmat, lompakot, tokenit ja muut vastaavat. Validoinnin jälkeen Kora-
+palvelin allekirjoittaa transaktion ja lähettää sen verkkoon (tai palauttaa
+serialisoidun allekirjoitetun transaktion asiakkaalle).
+
+```
+┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+│   Client App    │───▶│   Kora RPC      │───▶│   Solana RPC    │
+│                 │    │   Server        │    │                 │
+└─────────────────┘    └─────────────────┘    └─────────────────┘
+                              │
+                              ▼
+                       ┌──────────────────────┐
+                       │   Kora Private Key   │
+                       │ ( or Turnkey/Privy ) │
+                       └──────────────────────┘
+```
+
+Tässä pikaoppaassa käynnistetään paikallinen Kora RPC -palvelin ja esitellään asiakkaan
+integrointi maksutyönkulkujen testaamista varten.
+
+## Vaatimukset
+
+- [Solana CLI](/developers/docs/quickstart) v2.2.x tai uudempi
+- [Rust/Cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html)
+  (Kora RPC:n asennusta varten)
+- [Node.js 20.18+](https://nodejs.org/en/download) ja [pnpm](https://pnpm.io/)
+  (demoasiakkaassa on pnpm-lukitustiedosto)
+
+## Asenna Kora RPC
+
+Asenna Kora RPC -palvelin globaalisti:
+
+```bash
+cargo install kora-cli --locked
+```
+
+`--locked` rakentaa Koran niillä riippuvuusversioilla, joilla se julkaistiin.
+Ilman sitä asennus vaatii Rustin version 1.89 tai uudemman.
+
+> **Tärkeää:** Koran `main`-haara on integraatiohaara, ja se voi sisältää
+> julkaisemattomia tai beetavaiheen muutoksia. Käytä tuotannossa ja oppaissa aina uusinta
+> vakaata julkaisutunnistetta. Uusimman vakaan julkaisun löydät
+> [Koran julkaisusivulta](https://github.com/solana-foundation/kora/releases).
+
+## Luo projekti
+
+Kloonaa repositorio, siirry uusimpaan vakaaseen tagiin ja avaa
+aloitusdemon hakemisto:
+
+```bash
+git clone https://github.com/solana-foundation/kora
+cd kora
+git checkout v2.0.5
+cd examples/getting-started/demo
+```
+
+### Projektin rakenne
+
+Demo koostuu kolmesta pääosasta:
+
+**Asiakashakemisto (`client/src/`)**
+
+- `setup.ts` - Paikallisen ympäristön määritys (luo keypairs ja kirjoittaa ne .env-tiedostoon,
+  tekee SOL-airdropin, alustaa testitokenin)
+- `quick-start.ts` - Pikaoppaan esimerkkiskripti, joka näyttää, miten Kora-yhteys
+  muodostetaan ja miten Kora RPC -palvelimelle tehdään yksinkertainen kutsu
+- `full-demo.ts` - Täysi demoskripti, joka esittelee useita Kora RPC -metodeja
+
+**Palvelinhakemisto (`server/`)**
+
+- `kora.toml` - Kora RPC -konfiguraatio, joka määrittää validointisäännöt, sallitut
+  tokenit ja maksuparametrit
+- `signers.toml` - Allekirjoittajien konfiguraatio, joka määrittää Kora-palvelimen allekirjoittajat
+
+**Jaettu konfiguraatio**
+
+- `.env` - Ympäristömuuttujat keypairs-avaimille ja osoitteille (luo `.env`
+  juurihakemistoon - `demo/.env`). Asennusskripti luo ympäristömuuttujat.
+
+## Määritä ympäristö
+
+Luo ensin .env-tiedosto ympäristöäsi varten:
+
+```bash
+# Create .env file (will be populated by setup script)
+touch .env
+```
+
+### Määritä asiakas
+
+Asenna asiakkaan riippuvuudet:
+
+```bash
+# From examples/getting-started/demo
+cd client
+pnpm install --ignore-workspace # use --ignore-workspace to avoid pnpm workspace conflicts
+```
+
+### Määritä Kora RPC -palvelin
+
+Kora-palvelin tarvitsee konfiguraation, jossa määritetään, mitä tokeneita voidaan käyttää
+maksujen suorittamiseen. Avaa `server/kora.toml` ja katso validointiosio. Siinä
+voimme määrittää useita parametreja, jotka tarkistetaan ennen transaktion
+allekirjoittamista:
+
+- `max_allowed_lamports`: suurin transaktiomaksu, jonka olet valmis maksamaan
+  käyttäjän puolesta
+- `max_signatures`: transaktiossa sallittujen allekirjoitusten enimmäismäärä
+- `price_source`: oraakkeli tokenin hinnan määrittämiseen ("Mock" tai "Jupiter")
+- `allowed_programs`: sallittujen ohjelmatunnisteiden luettelo, joita voidaan suorittaa (esim.
+  System Program, Token Program)
+- `allowed_tokens`: sallittujen siirrettävien tokenien luettelo
+- `allowed_spl_paid_tokens`: taulukko mint-osoitteista, jotka ohjelmasi hyväksyy
+  maksuna
+- `disallowed_accounts`: estolista tileistä, joilla ei ole lupaa käyttää
+  Kora RPC:täsi
+
+Jätetään toistaiseksi oletusarvot paikoilleen – voit palata tähän ja muuttaa niitä
+myöhemmin (lisätietoja konfiguraatioasetuksista on
+[Kora-konfiguraation](/developers/docs/tools/kora/operators/configuration) dokumentaatiossa).
+
+### Määritä allekirjoittajat
+
+Avaa `server/signers.toml` ja katso allekirjoittajaosio. Siinä voimme määrittää,
+mitä allekirjoittajia käytetään transaktioiden allekirjoittamiseen ja (jos käytössä on useita allekirjoittajia)
+strategian siihen, minkä allekirjoittajan valitaan. Käytetään nyt yhtä allekirjoittajaa
+oletusarvoilla – voit palata tähän ja muuttaa niitä myöhemmin (lisätietoja
+allekirjoittajien konfiguraatiosta on
+[Allekirjoittajaoppaan](/developers/docs/tools/kora/operators/signers) dokumentaatiossa).
+
+## Testaa palvelin
+
+Avaa viisi terminaalia ja suorita seuraavat komennot:
+
+### Terminaali 1: Käynnistä paikallinen testi-validator
+
+```bash
+# From project root or anywhere
+solana-test-validator -r
+```
+
+### Terminaali 2: Alusta ympäristö
+
+```bash
+# From ./client directory
+pnpm init-env
+```
+
+Tämä skripti:
+
+- Luo keypairs ja tallentaa ne tiedostoon `.env`
+- Tekee SOL-airdropin testitileille
+- Luo ja alustaa paikallisen USDC-tokenin
+- Lisää testitileille tokeneita
+
+**Tärkeää:** Kopioi uuden USDC-testitokenin julkinen avain
+.env-tiedostostasi ja päivitä se kohtiin `allowed_tokens` ja `allowed_spl_paid_tokens`
+tiedostossa `./server/kora.toml`.
+
+```toml
+allowed_tokens = [
+    "YOUR_USDC_LOCAL_PUBLIC_KEY"    # Update this based on the USDC_LOCAL_KEY public key comment in your .env
+]
+allowed_spl_paid_tokens = [
+    "YOUR_USDC_LOCAL_PUBLIC_KEY"    # Update this based on the USDC_LOCAL_KEY public key comment in your .env
+]
+```
+
+### Terminaali 3: Alusta maksujen ATA-tilit (valinnainen)
+
+Maksujen vastaanottamiseksi sinun on alustettava maksutokeneillesi Associated Token
+Accounts (ATA) -tilit. Voit tehdä sen suorittamalla
+seuraavan komennon:
+
+```bash
+# From ./server directory
+kora rpc initialize-atas --signers-config signers.toml
+```
+
+Tämä komento:
+
+- Lukee maksuosoitteesi tiedostosta `kora.toml` (tai jos et ole määrittänyt
+  maksuosoitetta, kaikki tiedostossa `signers.toml` luetellut allekirjoittajat)
+- Luo ATA-tilit kaikille tokeneille, jotka on lueteltu kohdassa `allowed_spl_paid_tokens`
+- Ohittaa jo olemassa olevat ATA-tilit
+- Voit halutessasi määrittää ATA-tilien luontia varten oman maksajan avaimen käyttämällä
+  `--fee-payer-key`-lippua.
+
+### Terminaali 4: Käynnistä Kora RPC -palvelin
+
+```bash
+# From ./server directory
+kora rpc start --signers-config signers.toml
+```
+
+> **Huomio:** Jos käytät tuotantoympäristöissä asetusta `price_source = "Jupiter"`,
+> sinun on asetettava ympäristömuuttuja `JUPITER_API_KEY`. Palvelin ei
+> käynnisty ilman sitä:
+>
+> ```bash
+> JUPITER_API_KEY=your_api_key kora rpc start --signers-config signers.toml
+> ```
+
+Palvelin lukee konfiguraation tiedostoista `kora.toml` ja `signers.toml` ja käyttää
+jaetun `.env`-tiedoston ympäristömuuttujia. Jos käytät eri
+kansiorakennetta kuin tässä on määritetty, saatat joutua käyttämään valitsinta `--config`
+määrittämään `kora.toml`-tiedoston sijainti ja `--signers-config` määrittämään
+allekirjoittajakonfiguraatiosi hakemisto:
+
+```bash
+kora --config path/to/kora.toml rpc start --signers-config path/to/signers.toml
+```
+
+Komennolla `kora rpc -h` saat ohjeita RPC-palvelimen asetuksiin.
+
+### Terminaali 5: Suorita asiakasdemo
+
+```bash
+# From ./client directory
+pnpm start
+```
+
+Sinun pitäisi nähdä tulosteen, joka muistuttaa seuraavaa:
+
+```bash
+Kora Config: {
+  fee_payers: [ 'Df2UmGQH86TBDsub7XZoSAo7KZa1ZJZr2w1PL1APUjjU' ],
+  validation_config: {
+    max_allowed_lamports: 2500000,
+    max_signatures: 10,
+    allowed_programs: [
+      '11111111111111111111111111111111',
+      'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+      'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
+      'AddressLookupTab1e1111111111111111111111111',
+      'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr',
+      'ComputeBudget111111111111111111111111111111'
+    ],
+    allowed_tokens: [ 'usdCAEFbouFGxdkbHCRtMTcN7DJHd3aCmP9vqjLgmAp' ],
+    allowed_spl_paid_tokens: [ 'usdCAEFbouFGxdkbHCRtMTcN7DJHd3aCmP9vqjLgmAp' ],
+    disallowed_accounts: [ 'hndXZGK45hCxfBYvxejAXzCfCujoqkNf7rk4sTB8pek' ],
+    price_source: 'Mock',
+    fee_payer_policy: { system: [Object], spl_token: [Object], token_2022: [Object] },
+    price: { type: 'margin', margin: 0.1 },
+    token_2022: { blocked_mint_extensions: [], blocked_account_extensions: [] },
+    allow_durable_transactions: false
+  },
+  enabled_methods: {
+    liveness: false,
+    estimate_transaction_fee: true,
+    get_supported_tokens: true,
+    get_payer_signer: true,
+    sign_transaction: true,
+    sign_and_send_transaction: true,
+    transfer_transaction: true,
+    get_blockhash: true,
+    get_config: true
+  }
+}
+Blockhash:  C8W8d5w2H4jKXyFg5CEBoiaPvEpJ1am7xLxZ3fym4a2g
+```
+
+Tämä vahvistaa, että Kora-palvelimesi on käynnissä ja määritetty oikein.
+
+## Seuraavat askeleet
+
+Kun perusasetukset toimivat, tutustu täydelliseen Kora-työnkulun demoon:
+
+**[→ Koran täydellinen kaasuton transaktiotyönkulku](/developers/docs/tools/kora/guides/full-demo)**
+
+tutustu muihin Kora RPC -metodeihin:
+
+- `estimateTransactionFee` - Laskee transaktioiden maksut
+- `getPayerSigner` - Hakee maksajan allekirjoittajan ja maksun kohteen
+- `getSupportedTokens` - Palauttaa taulukon tuetuista maksutokeneista
+- `signTransaction` - Allekirjoittaa transaktiot ehdollisesti, kun maksut on katettu
+- `transferTransaction` - Luo SOL- tai SPL-token-siirtotransaktioita
+  (Koran maksajan allekirjoittamina)
+- `signAndSendTransaction` - Allekirjoittaa transaktion ehdollisesti Koran
+  maksajalla ja lähettää sen määritettyyn Solana RPC:hen
+- `getPaymentInstruction` - Hakee transaktion maksuohjeen
+
+**Onko kysyttävää?** Kysy kysymyksiä
+[Solana Stack Exchangessa](https://solana.stackexchange.com/) `Kora`-tunnisteella.

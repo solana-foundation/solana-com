@@ -1,0 +1,528 @@
+---
+title: Jito ve Kora ile Gasless İşlem Bundle'ları Nasıl Uygulanır
+description: Bu rehber, Kora kullanarak gasless Jito Bundle'larını nasıl uygulayacağınızı öğretir.
+date: 2025-01-09
+---
+
+_Son Güncelleme: 2025-01-09_
+
+## Ne İnşa Edeceksiniz
+
+[Tam İşlem Akışı Rehberi](/developers/docs/tools/kora/guides/full-demo)'nde Kora kullanarak gasless işlemlerin nasıl oluşturulacağını
+öğrendiniz. Ancak tek bir işlemin yetersiz kaldığı ya da tek bir işlemde Kora ödeme talimatını
+eklemek için yeterli alanın bulunmadığı birçok senaryo vardır. Bu rehberde, Solana Mainnet üzerinde
+atomik yürütme için bir işlem bundle'ını imzalamak ve Jito'nun block engine'ine göndermek üzere
+Kora'nın nasıl kullanılacağını gösteren bir demo oluşturacağız. Kora sunucusu, Jito bahşişini ve
+tüm işlem ücretlerini ödeyecek.
+
+Nihai sonuç, çalışan bir Jito bundle sistemi olacak:
+
+```shell
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KORA JITO BUNDLE DEMO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[1/4] Initializing clients
+  → Kora RPC: http://localhost:8080/
+  → Solana RPC: https://api.mainnet.solana.com
+
+[2/4] Setting up keypairs
+  → Sender: BYJVBqQ2xV9GECc84FeoPQy2DpgoonZQFQu97MMWTbBc
+  → Kora signer address: 3Z1Ef7YaxK8oUMoi6exf7wYZjZKWJJsrzJXSt1c3qrDE
+
+[3/4] Creating bundle transactions
+  → Blockhash: 7HZUaMqV...
+  → Tip account: 96gYZGLn...
+  → Transaction 1: Kora Memo "Bundle tx #1"
+  → Transaction 2: Kora Memo "Bundle tx #2"
+  → Transaction 3: Kora Memo "Bundle tx #3"
+  → Transaction 4: Kora Memo "Bundle tx #4" + Jito tip
+  ✓ 4 transactions created for bundle
+
+[4/4] Signing and sending bundle
+
+Bundle UUID:
+8f4a3b2c-1d5e-6f7a-8b9c-0d1e2f3a4b5c
+```
+
+Bundle UUID'si, Jito'nun bundle'ı kabul ettiği anlamına gelir; bundle'ın zincir üzerinde (onchain) işlendiği anlamına gelmez.
+Sonucu görmek için [Jito'nun bundle explorer'ını](https://explorer.jito.wtf/) kontrol edin.
+
+İşte bunu nasıl inşa ettiğimiz.
+
+## Ön Koşullar
+
+Bu eğitime başlamadan önce şunlara sahip olduğunuzdan emin olun:
+
+- [Kora Tam İşlem Akışı Rehberi](/developers/docs/tools/kora/guides/full-demo)'ni
+  tamamlamış olmak — bu kavramların üzerine
+  inşa ediyoruz
+- [**Node.js**](https://nodejs.org/en/download) (LTS veya üzeri)
+- [Solana işlemleri](/developers/docs/core/transactions) hakkında
+  **bilgi sahibi olmak**
+- [Jito Bundle'ları](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles) hakkında
+  **bilgi sahibi olmak**
+
+### Kora v2.2.0 Beta
+
+**Önemli**: Bu rehber Kora v2.2.0 beta sürümünü gerektirir ve
+[`v2.2.0-beta.8`](https://github.com/solana-foundation/kora/releases/tag/v2.2.0-beta.8) sürümünü kullanır.
+Bu bir ön sürümdür ve hatalar içerebilir. CLI'ı, eşleşen `kora-lib` sürümünü kullanması için `--locked` ile kurun:
+
+```bash
+cargo install kora-cli@2.2.0-beta.8 --locked
+```
+
+## Jito Bundle Temelleri
+
+Solana'da bir işlemdeki her talimat atomiktir; bir talimat başarısız olursa
+tüm işlem başarısız olur. Bundle'lar, en fazla 5 işlemi atomik ve sıralı olarak
+yürütmenizi sağlayan bir araçtır. Bundle'lar bir bahşişle teşvik edilir; bahşiş
+ne kadar yüksekse öncelik de o kadar yüksek olur.
+
+Bu rehber, [Jito Bundle'ları](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles/) hakkında temel bir anlayışa ve
+deneyime sahip olduğunuzu varsayar.
+
+## Proje Yapısı
+
+Bu demonun örnek kodunu
+[Kora örneklerinde](https://github.com/solana-foundation/kora/tree/v2.2.0-beta.8/examples/jito-bundles) bulabilirsiniz:
+
+```
+jito-bundles/
+├── client/
+│   ├── src/
+│   │   └── index.ts       # Bundle demo implementation
+│   └── package.json
+├── server/
+│   ├── kora.toml          # Kora configuration with bundles enabled
+│   └── signers.toml       # Signer configuration
+└── scripts/
+    └── start-kora.sh      # Server startup script
+```
+
+Kora deposunu klonlayın, `v2.2.0-beta.8` etiketini checkout edin ve
+jito-bundles dizinine gidin:
+
+```bash
+git clone https://github.com/solana-foundation/kora.git
+cd kora
+git checkout v2.2.0-beta.8
+cd examples/jito-bundles
+```
+
+Etiket önemlidir: örneğin `main` dalındaki ve önceki beta etiketlerindeki `server/kora.toml` dosyası
+`2.2.0-beta.8` CLI ile yüklenmez (`main` üzerinde `unknown field api_keys`,
+`v2.2.0-beta.7` üzerinde `unknown field max_transactions`).
+
+## Kora Sunucu Yapılandırması
+
+### kora.toml
+
+Bundle desteği için temel yapılandırma:
+
+```toml
+[kora]
+rate_limit = 100
+
+[kora.auth]
+api_key = "kora_facilitator_api_key_example"
+
+[kora.enabled_methods]
+sign_bundle = true
+sign_and_send_bundle = true
+estimate_bundle_fee = true
+get_blockhash = true
+get_config = true
+get_payer_signer = true
+
+[validation]
+max_allowed_lamports = 1000000
+max_signatures = 10
+price_source = "Mock"
+allowed_tokens = []
+allowed_spl_paid_tokens = []
+disallowed_accounts = []
+allowed_programs = [
+    "11111111111111111111111111111111",            # System Program
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", # Memo Program
+]
+
+[validation.fee_payer_policy.system]
+allow_transfer = true  # Required for Jito tip transfers
+
+[validation.price]
+type = "free"  # No payment required for this demo
+
+[kora.bundle]
+enabled = true
+
+[kora.bundle.jito]
+block_engine_url = "https://mainnet.block-engine.jito.wtf"
+simulate_bundle_url = "https://mainnet.rpc.jito.wtf"  # Jito-Solana RPC, required for bundles
+```
+
+Bundle desteği için **önemli** ayarlar:
+
+- **sign_bundle / sign_and_send_bundle** — Bundle RPC metotlarını etkinleştirir
+- **allow_transfer = true** — Jito bahşişini Kora'nın signer'ı ödediği için
+  transfer iznine ihtiyaç duyar
+- **bundle.enabled = true** — Bundle işlevselliği için ana anahtar
+- Bu demo için herkese açık mainnet block engine URL'sini kullanıyoruz. Üretim ortamında
+  özel block engine URL'sini kullanırsınız.
+
+### signers.toml
+
+```toml
+[signer_pool]
+strategy = "round_robin"
+
+[[signers]]
+name = "main_signer"
+type = "memory"
+private_key_env = "KORA_PRIVATE_KEY"
+```
+
+`.env.example` dosyasını `.env` olarak yeniden adlandırdığınızdan ve `KORA_PRIVATE_KEY`
+ortam değişkenini mainnet özel anahtarınıza ayarladığınızdan emin olun. Signer cüzdanının
+mainnet üzerinde şunları ödemek için SOL'a ihtiyacı vardır:
+
+1. Tüm bundle işlemleri için işlem ücretleri
+2. Jito bahşişi (minimum 1.000 lamport)
+
+**Önemli**: Bu rehber, Solana Mainnet üzerinde Jito bahşişlerinin kullanımını gösterir. Bahşişler
+iade edilmez.
+
+### Sunucuyu Başlatma
+
+`server/` dizininden:
+
+```bash
+kora --config kora.toml --rpc-url https://api.mainnet.solana.com rpc start --signers-config signers.toml
+```
+
+Veya sağlanan betiği kullanın. `server/` dizininden:
+
+```bash
+../scripts/start-kora.sh
+```
+
+## İstemci Uygulaması
+
+İstemci uygulamasını, import'larla başlayarak adım adım inceleyeceğiz.
+
+### Import'lar ve Yapılandırma
+
+```ts
+import { KoraClient } from "@solana/kora";
+import {
+  createNoopSigner,
+  address,
+  getBase64EncodedWireTransaction,
+  partiallySignTransactionMessageWithSigners,
+  Blockhash,
+  KeyPairSigner,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  generateKeyPairSigner,
+} from "@solana/kit";
+import { getAddMemoInstruction } from "@solana-program/memo";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const MINIMUM_JITO_TIP = 1_000n; // lamports
+
+const CONFIG = {
+  solanaRpcUrl: "https://api.mainnet.solana.com",
+  koraRpcUrl: "http://localhost:8080/",
+  jitoTipLamports: MINIMUM_JITO_TIP,
+  bundleSize: 4, // We'll create 4 transactions for this demo
+  pollIntervalMs: 6000,
+  pollTimeoutMs: 60000,
+};
+```
+
+Şunları kuruyoruz:
+
+- İşlemleri oluşturmak için **Solana Kit** import'ları
+- Demo işlemlerimiz için **Memo program** (gerçek işlemlerle
+  değiştirirsiniz)
+- Jito bahşiş transferi için **System Program**
+- RPC uç noktaları ve bundle parametreleri için **yapılandırma**
+
+### Jito Bahşiş Hesapları
+
+Jito'nun SOL gönderebileceğiniz
+[8 bahşiş hesabı](https://docs.jito.wtf/lowlatencytxnsend/#response-example-tips)
+vardır. Bu demo için rastgele birini seçiyoruz.
+
+```ts
+// Jito tip accounts - one is randomly selected by the block engine
+const JITO_TIP_ACCOUNTS = [
+  "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+  "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+  "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+  "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+  "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+  "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+  "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+  "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+];
+
+function getRandomTipAccount(): string {
+  return JITO_TIP_ACCOUNTS[
+    Math.floor(Math.random() * JITO_TIP_ACCOUNTS.length)
+  ];
+}
+```
+
+Bahşiş hesapları Jito tarafından işletilen adreslerdir. Bunlardan herhangi birine SOL göndermek,
+bahşiş tutarınızı validator'lara bildirir.
+
+### Adım 1: İstemcileri Başlatın
+
+Kora istemcisini, `kora.toml` içinde yapılandırılanla eşleşen API anahtarımızla başlatıyoruz.
+Üretim ortamında bunu bir ortam değişkeninden yüklersiniz.
+
+```ts
+async function initializeClients() {
+  console.log("\n[1/4] Initializing clients");
+  console.log("  → Kora RPC:", CONFIG.koraRpcUrl);
+  console.log("  → Solana RPC:", CONFIG.solanaRpcUrl);
+
+  const client = new KoraClient({
+    rpcUrl: CONFIG.koraRpcUrl,
+    apiKey: "kora_facilitator_api_key_example",
+  });
+
+  return { client };
+}
+```
+
+### Adım 2: Anahtarları Ayarlayın
+
+```ts
+async function setupKeys(client: KoraClient) {
+  console.log("\n[2/4] Setting up keypairs");
+
+  const senderKeypair = await generateKeyPairSigner();
+  console.log("  → Sender:", senderKeypair.address);
+
+  const { signer_address } = await client.getPayerSigner();
+  console.log("  → Kora signer address:", signer_address);
+
+  return { senderKeypair, signer_address };
+}
+```
+
+Demo için yeni bir keypair oluşturmak üzere `generateKeyPairSigner()` kullanıyoruz. Keypair yalnızca
+memo talimatlarını imzaladığı ve (yapılandırmamıza göre) herhangi bir Kora ücreti ödemesi gerekmediği için
+SOL veya başka bir token gerekmez. Kora'nın signer'ı (`getPayerSigner` ile alınır) tüm ücretleri ve
+Jito bahşişini öder.
+
+### Adım 3: Bundle İşlemlerini Oluşturun
+
+Şimdi bir işlem bundle'ı oluşturalım. Her biri kendine özgü talimatlara sahip birden fazla işlem oluşturuyoruz.
+İşlemlerimiz Solana Mainnet'e ulaştıktan sonra kolayca doğrulayabilmek için burada benzersiz memo talimatları kullanıyoruz.
+
+```ts
+async function createBundleTransactions(
+  client: KoraClient,
+  senderKeypair: KeyPairSigner,
+  signer_address: string,
+) {
+  console.log("\n[3/4] Creating bundle transactions");
+
+  const noopSigner = createNoopSigner(address(signer_address));
+  const latestBlockhash = await client.getBlockhash();
+  const tipAccount = getRandomTipAccount();
+
+  console.log("  → Blockhash:", latestBlockhash.blockhash.slice(0, 8) + "...");
+  console.log("  → Tip account:", tipAccount.slice(0, 8) + "...");
+
+  const transactions: string[] = [];
+
+  for (let i = 0; i < CONFIG.bundleSize; i++) {
+    const isLastTransaction = i === CONFIG.bundleSize - 1;
+    console.log(
+      `  → Transaction ${i + 1}: Kora Memo "Bundle tx #${i + 1}"${
+        isLastTransaction ? " + Jito tip" : ""
+      }`,
+    );
+
+    // Build transaction with memo
+    let transactionMessage = pipe(
+      createTransactionMessage({
+        version: 0,
+      }),
+      (tx) => setTransactionMessageFeePayerSigner(noopSigner, tx),
+      (tx) =>
+        setTransactionMessageLifetimeUsingBlockhash(
+          {
+            blockhash: latestBlockhash.blockhash as Blockhash,
+            lastValidBlockHeight: 0n,
+          },
+          tx,
+        ),
+      (tx) =>
+        appendTransactionMessageInstruction(
+          getAddMemoInstruction({
+            memo: `Kora Bundle tx #${i + 1} of ${CONFIG.bundleSize}`,
+            signers: [senderKeypair],
+          }),
+          tx,
+        ),
+      // Add Jito tip to the LAST transaction only
+      (tx) =>
+        isLastTransaction
+          ? appendTransactionMessageInstruction(
+              getTransferSolInstruction({
+                source: noopSigner,
+                destination: address(tipAccount),
+                amount: CONFIG.jitoTipLamports,
+              }),
+              tx,
+            )
+          : tx,
+    );
+
+    // Sign with sender keypair (required for memo instruction)
+    const signedTransaction =
+      await partiallySignTransactionMessageWithSigners(transactionMessage);
+    const base64Transaction =
+      getBase64EncodedWireTransaction(signedTransaction);
+    transactions.push(base64Transaction);
+  }
+
+  console.log(`  ✓ ${transactions.length} transactions created for bundle`);
+  return transactions;
+}
+```
+
+**Önemli: Bahşişi Kora signer'ı öder**: Jito bahşişimizi Kora düğümünün ödemesini istediğimizden,
+bahşiş transferinin kaynağı Kora'nın adresi olan bir "no-op" signer (`noopSigner`) kullanıyoruz.
+Kora, bundle'ı işlerken bunu imzalayacak.
+
+### Adım 4: Bundle'ı İmzalayın ve Gönderin
+
+Artık hepsini bir araya getirip bundle'ı imzalanması ve Jito'nun block engine'ine
+gönderilmesi için Kora'ya gönderebiliriz.
+
+```ts
+async function main() {
+  console.log("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("KORA JITO BUNDLE DEMO");
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+  try {
+    // Step 1: Initialize clients
+    const { client } = await initializeClients();
+
+    // Step 2: Setup keys
+    const { senderKeypair, signer_address } = await setupKeys(client);
+
+    // Step 3: Create bundle transactions
+    const transactions = await createBundleTransactions(
+      client,
+      senderKeypair,
+      signer_address,
+    );
+
+    // Step 4: Sign and send bundle
+    console.log("\n[4/4] Signing and sending bundle");
+    const { bundle_uuid } = await client.signAndSendBundle({
+      transactions,
+      signer_key: signer_address,
+    });
+
+    console.log("\nBundle UUID:");
+    console.log(bundle_uuid);
+  } catch (error) {
+    console.error("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("ERROR: Demo failed");
+    console.error("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("\nDetails:", error);
+    process.exit(1);
+  }
+}
+
+main().catch((e) => console.error("Error:", e));
+```
+
+## Demoyu Çalıştırma
+
+### 1. Kora Sunucusunu Başlatın
+
+```bash
+# From the kora repository root
+cd examples/jito-bundles/server
+kora --config kora.toml --rpc-url https://api.mainnet.solana.com rpc start --signers-config signers.toml
+```
+
+### 2. İstemciyi Çalıştırın
+
+Yeni bir terminalde `client/` dizinine gidin ve demoyu çalıştırın:
+
+```bash
+# From the kora repository root
+cd examples/jito-bundles/client
+
+# Install dependencies (the client has a pnpm lockfile)
+pnpm install
+
+# Run the demo
+pnpm start
+```
+
+### Beklenen Çıktı
+
+Sonunda başarılı bir bundle ile adım adım yürütmeyi görmelisiniz.
+Bundle şunları yapacak:
+
+- 4 memo işlemi oluşturma
+- Son işleme bir Jito bahşişi (1.000 lamport) ekleme
+- Tüm işlemlerin ücret ödeyen olarak Kora tarafından imzalanması
+- Jito'nun block engine'ine atomik olarak gönderme
+
+_Not:_
+
+- Jito'nun varsayılan yönlendiricisi hız sınırlarına takılabilir. 429 hatası alırsanız daha sonra
+  tekrar deneyebilir veya daha yüksek limitler talep edebilirsiniz. Daha fazla bilgi için Jito'nun
+  [hız sınırlama belgelerine](https://docs.jito.wtf/lowlatencytxnsend/#exceeding-limits)
+  göz atın.
+- Depodaki istemci, bundle UUID'sinden sonra ayrıca `SUCCESS: Bundle confirmed on Solana`
+  satırını yazdırır. Bu satırı bundle'ın durumunu kontrol etmeden yazdırır;
+  UUID yalnızca Jito'nun bundle'ı kabul ettiği anlamına gelir.
+- Demomuz çok küçük bir bahşiş kullandığından, bundle Solana
+  Mainnet'e ulaşmayabilir. Bundle'ı
+  [Jito'nun bundle explorer'ında](https://explorer.jito.wtf/) göremezseniz daha sonra
+  daha yüksek bir bahşişle tekrar deneyebilirsiniz.
+
+## Neler Olduğunu Anlama
+
+Tek işlemlerden farklı olarak şunlar oldu:
+
+1. **Birden Fazla İşlem** — Tek bir işlem yerine, birlikte yürütülmesi gereken 4 işlem
+   oluşturduk
+2. **Jito Bahşişi** — validator'ları teşvik etmek için bir bahşiş transferi ekledik
+   (Kora'nın signer'ı tarafından ödenir)
+3. **Bundle Doğrulaması** — Kora, tüm işlemlerin `kora.toml` içinde belirtilen
+   gereksinimleri karşıladığını doğruladı
+4. **Atomik Gönderim** — Tüm işlemler, tüm ücret ve bahşişler Kora'nın signer'ı tarafından
+   ödenerek Kora sunucumuz aracılığıyla Jito'ya tek bir birim olarak gönderildi
+
+Sonuç: ya 4 işlemin tamamı sırayla yürütülür ya da hiçbiri yürütülmez. Kısmi
+durumlar yoktur.
+
+## Ek Kaynaklar
+
+- **Yardıma mı ihtiyacınız var?** Sorularınızı
+  [Solana Stack Exchange](https://solana.stackexchange.com/)'de `Kora` etiketiyle sorun
+- [**Jito Belgeleri**](https://docs.jito.wtf/) — Resmi Jito MEV
+  belgeleri
+- [**Bundle RPC Metotları**](/developers/docs/tools/kora/beta/bundle-methods) — signBundle,
+  signAndSendBundle, estimateBundleFee
+- [**GitHub Deposu**](https://github.com/solana-foundation/kora) — Kaynak
+  kod ve örnekler

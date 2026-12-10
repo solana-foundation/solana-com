@@ -1,0 +1,531 @@
+---
+title: Як реалізувати пакети транзакцій без комісії (gasless) за допомогою Jito і Kora
+description: Цей посібник навчить вас реалізовувати gasless-пакети Jito за допомогою Kora.
+date: 2025-01-09
+---
+
+_Останнє оновлення: 2025-01-09_
+
+## Що ви створите
+
+У [посібнику з повного процесу транзакції](/developers/docs/tools/kora/guides/full-demo) ви
+дізналися, як створювати gasless-транзакції за допомогою Kora. Проте існує багато сценаріїв,
+коли однієї транзакції недостатньо або в ній немає вільного місця
+для інструкції платежу Kora. У цьому посібнику ми
+створимо демо, яке показує, як за допомогою Kora підписати та надіслати пакет
+транзакцій до block engine Jito для атомарного виконання в Solana Mainnet. Сервер
+Kora сплатить чайові Jito та всі комісії за транзакції.
+
+Підсумком буде робоча система пакетів Jito:
+
+```shell
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KORA JITO BUNDLE DEMO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[1/4] Initializing clients
+  → Kora RPC: http://localhost:8080/
+  → Solana RPC: https://api.mainnet.solana.com
+
+[2/4] Setting up keypairs
+  → Sender: BYJVBqQ2xV9GECc84FeoPQy2DpgoonZQFQu97MMWTbBc
+  → Kora signer address: 3Z1Ef7YaxK8oUMoi6exf7wYZjZKWJJsrzJXSt1c3qrDE
+
+[3/4] Creating bundle transactions
+  → Blockhash: 7HZUaMqV...
+  → Tip account: 96gYZGLn...
+  → Transaction 1: Kora Memo "Bundle tx #1"
+  → Transaction 2: Kora Memo "Bundle tx #2"
+  → Transaction 3: Kora Memo "Bundle tx #3"
+  → Transaction 4: Kora Memo "Bundle tx #4" + Jito tip
+  ✓ 4 transactions created for bundle
+
+[4/4] Signing and sending bundle
+
+Bundle UUID:
+8f4a3b2c-1d5e-6f7a-8b9c-0d1e2f3a4b5c
+```
+
+UUID пакета означає, що Jito прийняв пакет, а не те, що він потрапив у блокчейн.
+Перевірте результат в [оглядачі пакетів Jito](https://explorer.jito.wtf/).
+
+Ось як ми це створимо.
+
+## Передумови
+
+Перш ніж розпочати цей посібник, переконайтеся, що у вас є:
+
+- Пройдений
+  [посібник Kora з повного процесу транзакції](/developers/docs/tools/kora/guides/full-demo) — ми
+  спираємося на ці концепції
+- [**Node.js**](https://nodejs.org/en/download) (LTS або новіша версія)
+- **Знайомство** з
+  [транзакціями Solana](/developers/docs/core/transactions)
+- **Знайомство** з
+  [пакетами Jito](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles)
+
+### Kora v2.2.0 Beta
+
+**Важливо**: для цього посібника потрібна бета-версія Kora v2.2.0, використовується
+[`v2.2.0-beta.8`](https://github.com/solana-foundation/kora/releases/tag/v2.2.0-beta.8).
+Це попередній випуск, і він може містити помилки. Встановіть CLI з прапорцем `--locked`, щоб
+він використовував відповідний `kora-lib`:
+
+```bash
+cargo install kora-cli@2.2.0-beta.8 --locked
+```
+
+## Основи пакетів Jito
+
+У Solana кожна інструкція в транзакції атомарна: якщо одна інструкція
+завершується помилкою, уся транзакція не виконується. Пакети — це інструмент, який дає змогу
+виконувати до 5 транзакцій атомарно та послідовно. Пакети
+стимулюються чайовими: що вищі чайові, то вищий пріоритет.
+
+Цей посібник передбачає, що ви маєте базове розуміння та досвід роботи з
+[пакетами Jito](https://docs.jito.wtf/lowlatencytxnsend/#what-are-bundles/).
+
+## Структура проєкту
+
+Приклад коду для цього демо можна знайти в
+[прикладах Kora](https://github.com/solana-foundation/kora/tree/v2.2.0-beta.8/examples/jito-bundles):
+
+```
+jito-bundles/
+├── client/
+│   ├── src/
+│   │   └── index.ts       # Bundle demo implementation
+│   └── package.json
+├── server/
+│   ├── kora.toml          # Kora configuration with bundles enabled
+│   └── signers.toml       # Signer configuration
+└── scripts/
+    └── start-kora.sh      # Server startup script
+```
+
+Клонуйте репозиторій kora, перейдіть на тег `v2.2.0-beta.8` та відкрийте
+каталог jito-bundles:
+
+```bash
+git clone https://github.com/solana-foundation/kora.git
+cd kora
+git checkout v2.2.0-beta.8
+cd examples/jito-bundles
+```
+
+Тег має значення: файл `server/kora.toml` у прикладі на `main` та в ранніх
+бета-тегах не завантажується з CLI `2.2.0-beta.8` (`unknown field api_keys` на
+`main`, `unknown field max_transactions` на `v2.2.0-beta.7`).
+
+## Конфігурація сервера Kora
+
+### kora.toml
+
+Ключова конфігурація для підтримки пакетів:
+
+```toml
+[kora]
+rate_limit = 100
+
+[kora.auth]
+api_key = "kora_facilitator_api_key_example"
+
+[kora.enabled_methods]
+sign_bundle = true
+sign_and_send_bundle = true
+estimate_bundle_fee = true
+get_blockhash = true
+get_config = true
+get_payer_signer = true
+
+[validation]
+max_allowed_lamports = 1000000
+max_signatures = 10
+price_source = "Mock"
+allowed_tokens = []
+allowed_spl_paid_tokens = []
+disallowed_accounts = []
+allowed_programs = [
+    "11111111111111111111111111111111",            # System Program
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", # Memo Program
+]
+
+[validation.fee_payer_policy.system]
+allow_transfer = true  # Required for Jito tip transfers
+
+[validation.price]
+type = "free"  # No payment required for this demo
+
+[kora.bundle]
+enabled = true
+
+[kora.bundle.jito]
+block_engine_url = "https://mainnet.block-engine.jito.wtf"
+simulate_bundle_url = "https://mainnet.rpc.jito.wtf"  # Jito-Solana RPC, required for bundles
+```
+
+**Важливі** налаштування для підтримки пакетів:
+
+- **sign_bundle / sign_and_send_bundle** — вмикають RPC-методи для пакетів
+- **allow_transfer = true** — підписувач Kora сплачує чайові Jito, тому йому потрібен
+  дозвіл на перекази
+- **bundle.enabled = true** — головний перемикач функціональності пакетів
+- Для цього демо ми використовуємо публічну URL-адресу block engine в mainnet. У продакшені
+  слід використовувати приватну URL-адресу block engine.
+
+### signers.toml
+
+```toml
+[signer_pool]
+strategy = "round_robin"
+
+[[signers]]
+name = "main_signer"
+type = "memory"
+private_key_env = "KORA_PRIVATE_KEY"
+```
+
+Обов'язково перейменуйте `.env.example` на `.env` і задайте змінну середовища
+`KORA_PRIVATE_KEY` зі своїм приватним ключем для mainnet. На гаманці підписувача мають бути SOL
+у mainnet для оплати:
+
+1. Комісій за транзакції для всіх транзакцій пакета
+2. Чайових Jito (мінімум 1 000 lamports)
+
+**Важливо**: у цьому посібнику показано використання чайових Jito в Solana Mainnet. Чайові
+не повертаються.
+
+### Запуск сервера
+
+З каталогу `server/`:
+
+```bash
+kora --config kora.toml --rpc-url https://api.mainnet.solana.com rpc start --signers-config signers.toml
+```
+
+Або скористайтеся наданим скриптом. З каталогу `server/`:
+
+```bash
+../scripts/start-kora.sh
+```
+
+## Реалізація клієнта
+
+Ми розглянемо реалізацію клієнта крок за кроком, починаючи з
+імпортів.
+
+### Імпорти та конфігурація
+
+```ts
+import { KoraClient } from "@solana/kora";
+import {
+  createNoopSigner,
+  address,
+  getBase64EncodedWireTransaction,
+  partiallySignTransactionMessageWithSigners,
+  Blockhash,
+  KeyPairSigner,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  generateKeyPairSigner,
+} from "@solana/kit";
+import { getAddMemoInstruction } from "@solana-program/memo";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const MINIMUM_JITO_TIP = 1_000n; // lamports
+
+const CONFIG = {
+  solanaRpcUrl: "https://api.mainnet.solana.com",
+  koraRpcUrl: "http://localhost:8080/",
+  jitoTipLamports: MINIMUM_JITO_TIP,
+  bundleSize: 4, // We'll create 4 transactions for this demo
+  pollIntervalMs: 6000,
+  pollTimeoutMs: 60000,
+};
+```
+
+Ми налаштовуємо:
+
+- Імпорти **Solana Kit** для створення транзакцій
+- **Програма Memo** для наших демонстраційних транзакцій (у реальному проєкті ви замінили б її на справжні
+  операції)
+- **System Program** для переказу чайових Jito
+- **Конфігурацію** для кінцевих точок RPC та параметрів пакета
+
+### Облікові записи для чайових Jito
+
+У Jito є
+[8 облікових записів для чайових](https://docs.jito.wtf/lowlatencytxnsend/#response-example-tips),
+на які можна надсилати SOL. У цьому демо ми обираємо один випадковим чином.
+
+```ts
+// Jito tip accounts - one is randomly selected by the block engine
+const JITO_TIP_ACCOUNTS = [
+  "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+  "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+  "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+  "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+  "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+  "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+  "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+  "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+];
+
+function getRandomTipAccount(): string {
+  return JITO_TIP_ACCOUNTS[
+    Math.floor(Math.random() * JITO_TIP_ACCOUNTS.length)
+  ];
+}
+```
+
+Облікові записи для чайових — це адреси, якими керує Jito. Надсилання SOL на будь-який із них повідомляє
+validators про розмір ваших чайових.
+
+### Крок 1: Ініціалізація клієнтів
+
+Ми ініціалізуємо клієнт Kora з нашим ключем API, який збігається з тим, що налаштований
+у `kora.toml`. У продакшені ви завантажували б його зі змінної середовища.
+
+```ts
+async function initializeClients() {
+  console.log("\n[1/4] Initializing clients");
+  console.log("  → Kora RPC:", CONFIG.koraRpcUrl);
+  console.log("  → Solana RPC:", CONFIG.solanaRpcUrl);
+
+  const client = new KoraClient({
+    rpcUrl: CONFIG.koraRpcUrl,
+    apiKey: "kora_facilitator_api_key_example",
+  });
+
+  return { client };
+}
+```
+
+### Крок 2: Налаштування ключів
+
+```ts
+async function setupKeys(client: KoraClient) {
+  console.log("\n[2/4] Setting up keypairs");
+
+  const senderKeypair = await generateKeyPairSigner();
+  console.log("  → Sender:", senderKeypair.address);
+
+  const { signer_address } = await client.getPayerSigner();
+  console.log("  → Kora signer address:", signer_address);
+
+  return { senderKeypair, signer_address };
+}
+```
+
+Ми використовуємо `generateKeyPairSigner()`, щоб створити новий keypair для демо. Оскільки
+keypair лише підписує інструкції memo і не має сплачувати жодних
+комісій Kora (згідно з нашою конфігурацією), SOL чи інші токени не потрібні. Підписувач
+Kora (отриманий через `getPayerSigner`) сплачує всі комісії та чайові Jito.
+
+### Крок 3: Створення транзакцій пакета
+
+Тепер створімо пакет транзакцій. Ми створюємо кілька транзакцій, кожна
+з власними унікальними інструкціями. Тут ми використовуємо унікальні інструкції memo, щоб легко
+перевірити наші транзакції після того, як вони потраплять у Solana Mainnet.
+
+```ts
+async function createBundleTransactions(
+  client: KoraClient,
+  senderKeypair: KeyPairSigner,
+  signer_address: string,
+) {
+  console.log("\n[3/4] Creating bundle transactions");
+
+  const noopSigner = createNoopSigner(address(signer_address));
+  const latestBlockhash = await client.getBlockhash();
+  const tipAccount = getRandomTipAccount();
+
+  console.log("  → Blockhash:", latestBlockhash.blockhash.slice(0, 8) + "...");
+  console.log("  → Tip account:", tipAccount.slice(0, 8) + "...");
+
+  const transactions: string[] = [];
+
+  for (let i = 0; i < CONFIG.bundleSize; i++) {
+    const isLastTransaction = i === CONFIG.bundleSize - 1;
+    console.log(
+      `  → Transaction ${i + 1}: Kora Memo "Bundle tx #${i + 1}"${
+        isLastTransaction ? " + Jito tip" : ""
+      }`,
+    );
+
+    // Build transaction with memo
+    let transactionMessage = pipe(
+      createTransactionMessage({
+        version: 0,
+      }),
+      (tx) => setTransactionMessageFeePayerSigner(noopSigner, tx),
+      (tx) =>
+        setTransactionMessageLifetimeUsingBlockhash(
+          {
+            blockhash: latestBlockhash.blockhash as Blockhash,
+            lastValidBlockHeight: 0n,
+          },
+          tx,
+        ),
+      (tx) =>
+        appendTransactionMessageInstruction(
+          getAddMemoInstruction({
+            memo: `Kora Bundle tx #${i + 1} of ${CONFIG.bundleSize}`,
+            signers: [senderKeypair],
+          }),
+          tx,
+        ),
+      // Add Jito tip to the LAST transaction only
+      (tx) =>
+        isLastTransaction
+          ? appendTransactionMessageInstruction(
+              getTransferSolInstruction({
+                source: noopSigner,
+                destination: address(tipAccount),
+                amount: CONFIG.jitoTipLamports,
+              }),
+              tx,
+            )
+          : tx,
+    );
+
+    // Sign with sender keypair (required for memo instruction)
+    const signedTransaction =
+      await partiallySignTransactionMessageWithSigners(transactionMessage);
+    const base64Transaction =
+      getBase64EncodedWireTransaction(signedTransaction);
+    transactions.push(base64Transaction);
+  }
+
+  console.log(`  ✓ ${transactions.length} transactions created for bundle`);
+  return transactions;
+}
+```
+
+**Важливо: чайові сплачує підписувач Kora**: оскільки ми хочемо, щоб вузол Kora сплатив наші
+чайові Jito, ми використовуємо «порожній» підписувач (`noopSigner`), де адреса Kora є
+джерелом переказу чайових. Kora підпише це під час обробки пакета.
+
+### Крок 4: Підписання та надсилання пакета
+
+Тепер можна зібрати все разом і надіслати пакет до Kora для підписання та
+подання до block engine Jito.
+
+```ts
+async function main() {
+  console.log("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("KORA JITO BUNDLE DEMO");
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+  try {
+    // Step 1: Initialize clients
+    const { client } = await initializeClients();
+
+    // Step 2: Setup keys
+    const { senderKeypair, signer_address } = await setupKeys(client);
+
+    // Step 3: Create bundle transactions
+    const transactions = await createBundleTransactions(
+      client,
+      senderKeypair,
+      signer_address,
+    );
+
+    // Step 4: Sign and send bundle
+    console.log("\n[4/4] Signing and sending bundle");
+    const { bundle_uuid } = await client.signAndSendBundle({
+      transactions,
+      signer_key: signer_address,
+    });
+
+    console.log("\nBundle UUID:");
+    console.log(bundle_uuid);
+  } catch (error) {
+    console.error("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("ERROR: Demo failed");
+    console.error("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.error("\nDetails:", error);
+    process.exit(1);
+  }
+}
+
+main().catch((e) => console.error("Error:", e));
+```
+
+## Запуск демо
+
+### 1. Запустіть сервер Kora
+
+```bash
+# From the kora repository root
+cd examples/jito-bundles/server
+kora --config kora.toml --rpc-url https://api.mainnet.solana.com rpc start --signers-config signers.toml
+```
+
+### 2. Запустіть клієнт
+
+У новому терміналі перейдіть до каталогу `client/` і запустіть демо:
+
+```bash
+# From the kora repository root
+cd examples/jito-bundles/client
+
+# Install dependencies (the client has a pnpm lockfile)
+pnpm install
+
+# Run the demo
+pnpm start
+```
+
+### Очікуваний результат
+
+Ви побачите покрокове виконання з успішним пакетом наприкінці.
+Пакет:
+
+- Створить 4 транзакції memo
+- Додасть чайові Jito (1 000 lamports) до останньої транзакції
+- Усі транзакції буде підписано Kora як платником комісії
+- Буде атомарно надіслано до block engine Jito
+
+_Примітка_:
+
+- Стандартний маршрутизатор Jito може досягати обмежень частоти запитів. Якщо ви отримали помилку 429, можна спробувати
+  пізніше або запросити вищі ліміти. Докладніше дивіться в
+  [документації Jito про обмеження частоти запитів](https://docs.jito.wtf/lowlatencytxnsend/#exceeding-limits).
+- Клієнт у репозиторії також виводить `SUCCESS: Bundle confirmed on Solana`
+  після UUID пакета. Він виводить цей рядок без перевірки статусу
+  пакета; UUID лише означає, що Jito прийняв пакет.
+- Оскільки в нашому демо використовуються дуже малі чайові, пакет може не потрапити в Solana
+  Mainnet. Якщо ви не бачите пакет в
+  [оглядачі пакетів Jito](https://explorer.jito.wtf/), спробуйте пізніше
+  з вищими чайовими.
+
+## Розуміння того, що сталося
+
+Ось що відбувалося інакше, ніж з окремими транзакціями:
+
+1. **Кілька транзакцій** — замість однієї транзакції ми створили 4, які
+   мають виконатися разом
+2. **Чайові Jito** — ми додали переказ чайових (сплачений підписувачем Kora), щоб стимулювати
+   validators
+3. **Валідація пакета** — Kora перевірила, що всі транзакції відповідають вимогам,
+   зазначеним у `kora.toml`
+4. **Атомарне надсилання** — усі транзакції надіслано до Jito як єдине ціле
+   нашим сервером Kora, а всі комісії та чайові сплатив підписувач Kora
+
+Результат: або всі 4 транзакції виконуються послідовно, або жодна. Жодних
+проміжних станів.
+
+## Додаткові ресурси
+
+- **Потрібна допомога?** Ставте запитання на
+  [Solana Stack Exchange](https://solana.stackexchange.com/) з тегом `Kora`
+- [**Документація Jito**](https://docs.jito.wtf/) — офіційна документація
+  Jito MEV
+- [**RPC-методи для пакетів**](/developers/docs/tools/kora/beta/bundle-methods) — signBundle,
+  signAndSendBundle, estimateBundleFee
+- [**Репозиторій GitHub**](https://github.com/solana-foundation/kora) — вихідний
+  код і приклади

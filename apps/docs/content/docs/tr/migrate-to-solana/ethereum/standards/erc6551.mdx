@@ -1,0 +1,152 @@
+---
+title: "Solana'da ERC6551: Token Bound Accounts"
+sidebarTitle: "ERC6551: Token bound accounts"
+description: "NFT'nin mint adresinden türetilen bir PDA ve mevcut sahibi yetkilendiren bir program ile Solana'da bir NFT'ye kendi cüzdanını verin."
+type: guide
+---
+
+ERC6551, her NFT'ye sahibinin kontrol ettiği bir akıllı kontrat hesabı verir.
+Solana'da aynı sonucu, NFT'nin mint adresinden türetilen bir PDA ve mevcut
+sahibin onun adına işlem yapmasına izin veren bir program ile elde edersiniz.
+
+## ERC6551 neyi tanımlar [#what-erc6551-defines]
+
+ERC6551, herhangi bir ERC721 token'ı için bir hesap kontratı dağıtan bir registry kontratı ekler. Hesabın adresi deterministiktir ve kodu, NFT'nin sahibinin bu hesaptan çağrı yürütmesine izin verir. Hesabın tuttuğu varlıklar, NFT satıldığında NFT ile birlikte el değiştirir.
+
+<Steps>
+<Step title="Registry bir hesap oluşturur">
+
+Adres; implementasyon, zincir kimliği, NFT kontratı, token kimliği ve bir salt değerinden hesaplanır.
+
+</Step>
+<Step title="Hesap varlıkları tutar">
+
+Token'ları ve diğer NFT'leri alabilir.
+
+</Step>
+<Step title="Sahip işlemi yürütür">
+
+Hesap `ownerOf(tokenId)` değerini kontrol eder ve çağrıyı iletir.
+
+</Step>
+<Step title="NFT satılır">
+
+Yeni sahip, hesabı ve içindeki her şeyi kontrol eder.
+
+</Step>
+</Steps>
+
+## Her NFT için bir PDA [#pda-per-nft]
+
+[PDA](/developers/docs/core/pda), bir program ID'sinden ve seed'lerden türetilen bir adrestir. NFT'nin mint adresini seed olarak kullanırsanız her NFT deterministik tek bir adres alır. Registry işlemi gerekmez: adresi türetip hemen SOL gönderebilirsiniz. PDA'nın sahip olduğu token account'ların ise yine de oluşturulması ve fonlanması gerekir.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">Tek bir program, her NFT'ye bir cüzdan sağlar.</p>
+
+| ERC6551 | Solana |
+| --- | --- |
+| Registry kontratı | İşlem gerektirmeyen PDA türetme |
+| Hesap implementasyon kontratı | Bir kez dağıtılan cüzdan programınız |
+| `ownerOf(tokenId)` kontrolü | İmzalayanın token account'unun NFT'yi tuttuğunun kontrolü |
+| `execute()` | Bir CPI içinde PDA adına imzalayan bir talimat |
+
+## Mevcut sahibi yetkilendirin [#authorize-the-holder]
+
+Program, PDA adına işlem yapmadan önce imzalayanın NFT'yi tuttuğunu kanıtlamalıdır.
+Anchor'da hesap kısıtlamaları bu kontrolleri ifade eder: mint, arzı 1 ve ondalığı 0 olan bir NFT'dir, token account imzalayana aittir, bu mint'e aittir ve tek birimi tutar.
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+Kontroller geçildikten sonra talimat, `CpiContext::new_with_signer` ve PDA'nın seed'leri ile başka bir programı çağırır. Örneğin, PDA'nın sahip olduğu bir token account'tan token transfer edebilir. Transferin kendisi için [token
+CPI'ları](/developers/docs/tokens/advanced/cpi) bölümüne bakın.
+
+## Yan yana karşılaştırma [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- Bir registry, NFT başına bir hesap kontratı dağıtır.
+- Hesap, herhangi bir kontratı keyfi calldata ile çağırabilir.
+- Mevcut ERC721 koleksiyonlarıyla değişiklik gerekmeden çalışır.
+
+</Card>
+<Card title="Solana">
+
+- Tek bir program her NFT'ye hizmet eder ve PDA türetmek için işlem gerekmez.
+- Her CPI'da hesapların listelenmesi gerektiğinden, PDA'nın hangi eylemleri
+  yapabileceğini program belirler.
+- Mint adresi olan her NFT ile NFT'yi değiştirmeden çalışır.
+
+</Card>
+</Columns>
+
+## Kontrol edilmesi gereken tuzaklar [#pitfalls]
+
+Bir cüzdan programı dağıtmadan önce bunları gözden geçirin.
+
+- Mint'in bir NFT olduğunu kontrol edin: arz 1, ondalık 0 ve daha fazlasını basabilecek bir mint yetkisi olmamalı. Metaplex NFT'lerinde bu yetki master edition'da bulunur. Aksi halde aynı cüzdan için birden fazla sahip kontrolü geçebilir.
+- NFT token account'unun miktarını, mint'ini ve sahibini kontrol edin. Bakiyesi sıfır olan bir token account, NFT satıldıktan sonra da var olmaya devam eder.
+- Programda seed ön ekini sabitleyin; böylece çağıran taraf farklı bir amaç için PDA türetemez.
+- PDA'nın çağırabileceği programları sınırlayın veya her hedef program ID'sini doğrulayın. Sınırsız bir execute talimatı, cüzdan PDA'sının çağıranın ilettiği herhangi bir program adına imzalamasına izin verir; bu, bir ön yüz tarafından sağlanan kötü amaçlı bir program da olabilir.
+- Alıcıları, cüzdanın içeriğinin NFT ile birlikte el değiştirdiği konusunda uyarın. Satıcı, satıştan hemen önce cüzdanı boşaltabilir; bu yüzden içeriği alıcının işlemi kontrol etsin.
+- Metaplex Core veya sıkıştırılmış NFT'lerde token account bulunmadığından, sahipliği o standardın hesabı veya kanıtı üzerinden doğrulayın.
+
+## Sonraki adımlar [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Addresses" href="/developers/docs/core/pda" arrow>
+
+seed'lerin ve bump'ların bir adresi nasıl türettiğini öğrenin.
+
+</Card>
+<Card title="Solana'da ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Solana'daki NFT standartlarını karşılaştırın.
+
+</Card>
+<Card title="Solana'da ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Aynı PDA desenini kullanarak bir akıllı cüzdan oluşturun.
+
+</Card>
+</Columns>

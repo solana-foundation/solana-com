@@ -1,0 +1,214 @@
+---
+title: تمويل ساقَي الصفقة
+sidebarTitle: "تمويل ساقَي الصفقة"
+description:
+  تحقّق من الشروط المخزّنة لصفقة DvP، ثم موّل إحدى الساقين عبر TransferChecked عادي إلى حساب الضمان الخاص بها.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/create-a-trade
+related:
+  - /developers/docs/defi/dvp-program/settle-the-trade
+  - /developers/docs/defi/dvp-program/unwind-a-trade
+"og:title": Fund a DvP Trade on Solana
+"twitter:title": Fund a DvP Trade on Solana
+---
+
+التمويل هو `TransferChecked` عادي إلى حساب الضمان الخاص بالساق، لذا يمكن لأي محفظة أو نظام حفظ قادر على إرسال تحويل رمز أن يموّل الساق. وحدها قراءة سجل الصفقة قبل التمويل تتطلب عميل DvP. يتحقق البرنامج من أرصدة حسابات الضمان عند التسوية فقط؛ ولا شيء يتحقق من التحويل لحظة وصوله، لذلك يقرأ كل طرف سجل الصفقة قبل التحويل.
+
+تتابع هذه الصفحة من
+[إنشاء صفقة](/developers/docs/defi/dvp-program/create-a-trade)؛ ويستمر استخدام العميل والموقّعين أنفسهم.
+
+## التحقق من الشروط
+
+إنشاء السجل لا يتطلب إذنًا، وتُشتق عناوين حسابات الضمان من السجل والـ mint فقط، ولا تُشتق أبدًا من الشروط. لذلك قد يصل تحويل إلى حساب ضمان مقابل شروط لم توافق عليها قط، بما في ذلك وجهات تسوية تعيد توجيه عائدات الطرف المقابل إلى عنوان ثالث. قبل التمويل، اقرأ حساب `SwapDvp` وقارنه بالصفقة المتفق عليها.
+
+تؤكد `verifySwapDvp` في TypeScript و`verify::decode_swap_dvp_account` في Rust أن الحساب مملوك لبرنامج DvP، وأن حجمه 458 بايت بالضبط، وأنه موجود على العنوان الذي تشتقه حقوله نفسها (أما `fetchSwapDvpChecked` فتجري أول فحصين فقط). أما قارئا `fetchSwapDvp` و`decodeSwapDvp` العاديان فلا يجريان أيًّا من هذه الفحوصات. وتتولى الجهة المستدعية فحص الأطراف والمبالغ والأوقات والوجهات مقابل الصفقة المتفق عليها.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { unwrapOption } from "@solana/kit";
+    import { verifySwapDvp } from "./dvp";
+
+    const trade = await verifySwapDvp(client.rpc, swapDvp);
+    const t = trade.data;
+
+    const expectedAmountA = 1_000_000_000n;
+    const expectedAmountB = 998_500_000n;
+    const expectedEarliestSettlement: bigint | null = null; // as agreed
+    const expectedExpiry = agreedExpiry; // as agreed, unix seconds
+
+    if (
+      t.userA !== userA ||
+      t.userB !== userB ||
+      t.mintA !== mintA ||
+      t.mintB !== mintB ||
+      t.settlementAuthority !== settlementAuthority ||
+      t.tokenProgramA !== tokenProgramA ||
+      t.tokenProgramB !== tokenProgramB ||
+      t.amountA !== expectedAmountA ||
+      t.amountB !== expectedAmountB ||
+      unwrapOption(t.earliestSettlementTimestamp) !== expectedEarliestSettlement ||
+      t.expiryTimestamp !== expectedExpiry ||
+      t.userASettlementDestination !== userA ||
+      t.userBSettlementDestination !== userB
+    ) {
+      throw new Error("Stored terms do not match the agreed trade; do not fund");
+    }
+
+    if (t.expiryTimestamp <= BigInt(Math.floor(Date.now() / 1000)) + 60n) {
+      throw new Error("Trade expires too soon to fund safely");
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::verify::decode_swap_dvp_account;
+    use solana_client::rpc_client::RpcClient;
+    use solana_commitment_config::CommitmentConfig;
+
+    // Read at confirmed: a record created moments ago is not visible at finalized yet.
+    let rpc = RpcClient::new_with_commitment(
+        "https://api.devnet.solana.com".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+    let account = rpc.get_account(&swap_dvp)?;
+    let trade = decode_swap_dvp_account(&swap_dvp, &account)?;
+
+    let expected_amount_a: u64 = 1_000_000_000;
+    let expected_amount_b: u64 = 998_500_000;
+    let expected_earliest_settlement: Option<i64> = None; // as agreed
+    let expected_expiry: i64 = agreed_expiry; // as agreed, unix seconds
+
+    if trade.user_a != user_a
+        || trade.user_b != user_b
+        || trade.mint_a != mint_a
+        || trade.mint_b != mint_b
+        || trade.settlement_authority != settlement_authority
+        || trade.token_program_a != token_program_a
+        || trade.token_program_b != token_program_b
+        || trade.amount_a != expected_amount_a
+        || trade.amount_b != expected_amount_b
+        || trade.earliest_settlement_timestamp != expected_earliest_settlement
+        || trade.expiry_timestamp != expected_expiry
+        || trade.user_a_settlement_destination != user_a
+        || trade.user_b_settlement_destination != user_b
+    {
+        return Err("stored terms do not match the agreed trade; do not fund".into());
+    }
+
+    let now_seconds: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    if trade.expiry_timestamp <= now_seconds + 60 {
+        return Err("trade expires too soon to fund safely".into());
+    }
+    ```
+
+  </Tab>
+</Tabs>
+
+إذا أنشأتَ السجل بنفسك، فالقيم المتوقعة هي التي أرسلتَها في [إنشاء صفقة](/developers/docs/defi/dvp-program/create-a-trade)، بما فيها `agreedExpiry` (`agreed_expiry` في Rust)، وتؤكد هذه القراءة أن السجل وصل كما أُرسل. وإذا أنشأ السجل الطرف المقابل أو جهة التسوية، فاضبط كل قيمة متوقعة، بما فيها وقت الانتهاء بثوانٍ بتوقيت يونكس، وفق الشروط التي اتفقتم عليها خارج السلسلة.
+
+## التحويل إلى حساب الضمان
+
+موّل الساق بالمبلغ المتفق عليه بالضبط. يقيّد البرنامج التسوية عند `amount_x` ويعيد أي فائض إلى طرف الساق، فلا يضيع الفائض، لكنه يضيف تحويلًا ثانيًا عند التسوية وقد يفشل مع بعض خطافات التحويل (انظر الملاحظات أدناه).
+
+استخدم `TransferChecked` وليس `Transfer` غير المفحوص. فعملات Token-2022 ذات الإضافات التي تعتمد على mint account، مثل Pausable، ترفض أي تحويل لا يوفّره، وتحتاج العملة ذات خطاف التحويل إلى تحديد حسابات الخطاف وإلحاقها بالطريقة نفسها كما في أي تحويل آخر لذلك الرمز.
+
+<Tabs>
+  <Tab title="TypeScript">
+    طرف ساق الأصل، موقّعًا بصفته `userASigner`، يموّل حساب الضمان A:
+
+    ```ts
+    import {
+      findAssociatedTokenPda,
+      getTransferCheckedInstruction,
+    } from "@solana-program/token-2022";
+
+    const [userAAtaA] = await findAssociatedTokenPda({
+      mint: mintA,
+      owner: userA,
+      tokenProgram: tokenProgramA,
+    });
+    const [userBAtaB] = await findAssociatedTokenPda({
+      mint: mintB,
+      owner: userB,
+      tokenProgram: tokenProgramB,
+    });
+
+    const fundAssetLeg = getTransferCheckedInstruction({
+      source: userAAtaA,
+      mint: mintA,
+      destination: escrowA,
+      authority: userASigner,
+      amount: t.amountA,
+      decimals: 6,
+    }, { programAddress: tokenProgramA });
+
+    await client.sendTransaction([fundAssetLeg]);
+    ```
+
+    يفعل طرف ساق النقد الأمر نفسه لحساب الضمان B باستخدام `userBAtaB` و`mintB` و`userBSigner` و`t.amountB` و`{ programAddress: tokenProgramB }`.
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use spl_associated_token_account_client::address::get_associated_token_address_with_program_id;
+    use spl_token_2022_interface::instruction::transfer_checked;
+
+    let user_a_ata_a =
+        get_associated_token_address_with_program_id(&user_a, &mint_a, &token_program_a);
+
+    let fund_asset_leg = transfer_checked(
+        &token_program_a,
+        &user_a_ata_a,
+        &mint_a,
+        &escrow_a,
+        &user_a,
+        &[],
+        trade.amount_a,
+        6,
+    )?;
+    ```
+
+    يبني طرف ساق النقد التعليمة نفسها لحساب الضمان B باستخدام `mint_b` و`user_b` و`trade.amount_b`.
+
+  </Tab>
+</Tabs>
+
+قد يُسقَط تحويل التمويل الذي يظهر عند [`processed`](/developers/docs/rpc#configuring-state-commitment)
+إذا جرى تخطي كتلته. يقرأ البرنامج رصيد حساب الضمان على السلسلة عند التسوية، لذا فإن Settle المرسَل مقابل تحويل تمويل لم يصل يفشل
+بالخطأ `LegNotFunded` ولا يتحرك شيء؛ وتكلفة ذلك Settle فاشل وإعادة محاولة.
+اعتبر الساق ممولة عندما يصبح تحويلها `finalized`.
+
+## ملاحظات
+
+- **سيقان SOL المغلّف.** يقرأ البرنامج رصيد حساب الضمان الأصلي بعد مزامنته،
+  لذا تُحتسب الـ lamports المرسلة إلى حساب ضمان SOL المغلّف عبر تحويل النظام. لا ترسل SOL أبدًا إلى حساب ضمان لأي عملة أخرى: فالبرنامج لا يستطيع
+  إعادته، ويذهب إلى من يغلق الحساب.
+- **العملات المقيَّدة.** في العملة التي حالة الحساب الافتراضية فيها مجمَّدة، يُنشأ حساب الضمان مجمَّدًا ويفشل التحويل إلى أن يلغي المُصدر تجميده أو يقبله. يصف
+  [النظرة العامة](/developers/docs/defi/dvp-program#mint-configuration-constraints)
+  التفاعل مع Token ACL.
+- **خطافات التحويل.** موّل حسابات الضمان ذات الخطافات بالمبلغ المتفق عليه بالضبط. إذا
+  فرض فائضٌ استرداد مبلغ عند التسوية، فإن الاسترداد يعيد استخدام حسابات خطاف الساق
+  بوجهة ومبلغ مختلفين، وهو ما ترفضه بعض الخطافات. والحل
+  هو Reclaim ثم إعادة التمويل بالمبلغ الدقيق ثم التسوية مجددًا.
+- **التمويل بعد الانتهاء.** لا شيء يمنع التحويل بعد `expiry_timestamp`. فهو
+  يصل، لكن التسوية لم تعد ممكنة، ويستعيده طرف الساق عبر
+  Reclaim ما دامت الصفقة مفتوحة أو Recover بعد إغلاقها. انظر
+  [فك صفقة](/developers/docs/defi/dvp-program/unwind-a-trade).
+- **من يموّل أولًا.** لا يرتّب البرنامج الساقين. الترتيب
+  شأن الطرفين؛ ويستطيع أي طرف استرداد ساقه في أي وقت
+  قبل التسوية، ما لم تمنع سلطة العملة (التجميد أو الإيقاف المؤقت أو خطاف التحويل)
+  حساب الضمان.
+
+## الخطوات التالية
+
+- [تسوية الصفقة](/developers/docs/defi/dvp-program/settle-the-trade): تبادل جهة التسوية
+  الساقين في معاملة واحدة
+- [فك صفقة](/developers/docs/defi/dvp-program/unwind-a-trade): استرداد ساق
+  ممولة عندما لا تتم تسوية الصفقة

@@ -20,6 +20,7 @@ STARTUP_GUIDE_DESCRIPTION = "Explore video-based startup requests with speaker b
 
 # AI agent resources section (English only, static URLs)
 AI_AGENT_RESOURCES = [
+    ("AI Agents on Solana", "agents.md", "Pay for APIs, build on Solana, register an agent, or sell API access to agents; includes commands and documentation"),
     ("SKILL.md", "SKILL.md", "Comprehensive guide for AI agents to understand and build on Solana"),
     ("Full Documentation", "llms-full.txt", "Complete inline documentation with code examples and API reference"),
     ("Coding with Agents", "docs/intro/coding-with-agents", "Use Solana MCP and Agent Skills in AI-assisted development workflows"),
@@ -131,7 +132,6 @@ CURATED_SECTIONS = {
         ("LiteSVM", "docs/tools/litesvm", "Test Solana programs with an in-process virtual machine"),
         ("Surfpool", "docs/tools/surfpool", "Simulate Solana programs locally with mainnet accounts"),
         ("Surfpool Kit Plugin", "docs/tools/surfpool/sdk/kit-plugin", "Run a local Surfnet behind a Solana Kit client"),
-        ("Actions and Blinks", "docs/tools/actions", "Build Solana Actions APIs and shareable blinks"),
         ("AI Tools and Agents", "docs/tools/ai", "Use AI tools and agents when building on Solana"),
     ],
 }
@@ -171,7 +171,6 @@ ENGLISH_EXTRAS = {
         ("AI Tools on Solana", "developers/guides/getstarted/intro-to-ai", "Overview of AI tools and workflows on Solana"),
         ("Introduction to x402", "developers/guides/getstarted/intro-to-x402", "Build a simple HTTP 402 payment flow"),
         ("Build an x402 Facilitator", "developers/guides/getstarted/build-a-x402-facilitator", "End-to-end x402 facilitator demo"),
-        ("Actions and Blinks", "developers/guides/advanced/actions", "Build Solana Actions APIs and shareable blinks"),
         ("Game Development Quickstart", "developers/guides/games/getting-started-with-game-development", "Get started building games on Solana"),
         ("DePIN Getting Started", "developers/guides/depin/getting-started", "Build decentralized physical infrastructure on Solana"),
         ("Durable Nonces", "developers/guides/advanced/introduction-to-durable-nonces", "Use durable nonces for offline signing"),

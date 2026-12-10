@@ -1,0 +1,181 @@
+---
+title: "EIP-2612 على سولانا: الموافقة والتنفيذ في معاملة واحدة"
+sidebarTitle: "EIP-2612: موافقات Permit"
+description: "اكتشف لماذا لا تحتاج سولانا إلى دالة permit: اجمع الموافقة والإجراء في معاملة واحدة، ودع جهة راعية تدفع الرسوم."
+type: guide
+---
+
+يضيف EIP-2612 الدالة `permit` إلى ERC20 ليتمكن الحامل من الموافقة على مُنفِق
+بتوقيع خارج السلسلة. فهو يلغي معاملة الموافقة المنفصلة ويتيح
+لطرف آخر دفع رسوم الغاز. وتوفر معاملات سولانا الميزتين معًا دون
+أي امتداد للرمز.
+
+## ما المشكلة التي يحلها permit على إيثريوم [#what-permit-solves]
+
+يتطلب مسار ERC20 القياسي معاملتين: يوافق الحامل على عقد،
+ثم يستدعي العقد الذي ينفق الرموز. ويدفع الحامل رسوم الغاز للمعاملتين.
+أما مع EIP-2612، فيوقّع الحامل رسالة EIP-712، ويحدد استدعاء `permit` واحد
+الحد المسموح به انطلاقًا من ذلك التوقيع.
+
+<Columns cols={2}>
+<Card title="ERC20 بدون permit">
+
+- المعاملة 1: `approve(spender, amount)`.
+- المعاملة 2: الإجراء الذي يستدعي `transferFrom`.
+- يحتاج الحامل إلى ETH للمعاملتين.
+
+</Card>
+<Card title="ERC20 مع EIP-2612">
+
+- يوقّع الحامل رسالة مُنمَّطة خارج السلسلة.
+- تستدعي معاملة واحدة `permit` ثم الإجراء.
+- يمكن للمرحِّل إرسالها ودفع رسوم الغاز.
+
+</Card>
+</Columns>
+
+## كيف تغطي سولانا الاحتياجات نفسها [#solana-equivalents]
+
+تحل ثلاث ميزات في البروتوكول محل امتداد permit، ولا يحتاج Token Program
+إلى أي تغيير:
+
+<Columns cols={3}>
+<Card title="عدة تعليمات في المعاملة الواحدة" href="/developers/docs/core/transactions" arrow>
+
+ضع الموافقة والإجراء في معاملة واحدة. إما أن ينجحا معًا أو يفشلا معًا.
+
+</Card>
+<Card title="دافع رسوم منفصل" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+يدفع المرحِّل أو الخادم الخلفي الخاص بك الرسوم بينما يوقّع الحامل للتفويض فقط.
+
+</Card>
+<Card title="المفوَّضون" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+عندما يحتاج المُنفِق إلى التصرف لاحقًا، وافق عليه بصفته مفوَّضًا بمبلغ محدد.
+
+</Card>
+</Columns>
+
+| الحاجة | EIP-2612 | سولانا |
+| --- | --- | --- |
+| خطوة واحدة للموافقة والتنفيذ | `permit` مع الإجراء في استدعاء واحد | تعليمتان في معاملة واحدة |
+| لا يدفع الحامل أي رسوم | يرسل المرحِّل permit الموقَّع | يوقّع المرحِّل بصفته دافع الرسوم |
+| الحماية من إعادة الإرسال | nonce لكل مالك ومهلة زمنية ضمن الرسالة الموقَّعة | أحدث blockhash للمعاملة، وهو ما يحدد أيضًا انتهاء صلاحيتها |
+| صيغة التوقيع | بيانات مُنمَّطة وفق EIP-712 مرتبطة بنطاق الرمز | توقيع الحامل على المعاملة نفسها |
+| تغييرات الرمز | يجب أن ينفّذ الرمز الامتداد | لا شيء. تعمل جميع الرموز بالطريقة نفسها. |
+
+## الموافقة والتنفيذ في معاملة واحدة [#approve-and-act]
+
+أضف تعليمة [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)
+وتعليمة برنامجك إلى المعاملة نفسها. وافق
+على المبلغ الذي ستنفقه التعليمة التالية بالضبط، حتى لا يتبقى أي حد مسموح به. وإذا
+كان من الممكن أن تنفق أقل، فأضف تعليمة `Revoke` في النهاية. يحتوي كل token account على
+مفوَّض واحد، لذا تحل الموافقة محل أي موافقة موجودة.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**يمكنك غالبًا تخطي الموافقة**
+
+ينطبق توقيع الحامل على كل تعليمة تُدرج الحامل
+كموقِّع، ويمتد إلى استدعاءات CPI التي تجريها تلك التعليمة. لذلك يمكن لبرنامجك
+تحويل رموز الحامل مباشرة، دون مفوَّض. استخدم
+الموافقة عندما تريد تحديد سقف لما يمكن للبرنامج نقله.
+
+</Note>
+
+## دع جهة راعية تدفع الرسوم [#sponsored-transactions]
+
+لتوفير تجربة بلا رسوم للحامل، عيّن جهة راعية بصفتها دافع الرسوم. يوقّع الحامل
+والجهة الراعية المعاملة نفسها، ولا يحتاج الحامل إلى SOL لدفع
+الرسوم. ويمكن للجهة الراعية أيضًا تمويل وديعة rent لأي حساب
+تنشئه المعاملة.
+
+<Steps>
+<Step title="البناء">
+
+عيّن الجهة الراعية دافعًا للرسوم وأضف تعليمات الحامل.
+
+</Step>
+<Step title="يوقّع الحامل">
+
+يخوّل التوقيع الموافقة والإجراء.
+
+</Step>
+<Step title="توقّع الجهة الراعية">
+
+يخوّل التوقيع دفع الرسوم.
+
+</Step>
+<Step title="الإرسال">
+
+تخصم الشبكة الرسوم من الجهة الراعية.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## متى تحتاج إلى توقيع خارج السلسلة [#offchain-signatures]
+
+تجمع بعض التصاميم توقيعًا الآن وتتصرف بناءً عليه لاحقًا، مثل دفتر
+الأوامر أو نظام النوايا. وتغطي أداتان هذه الحالة:
+
+- **الرسائل الموقَّعة:** يوقّع الحامل رسالة خارج السلسلة بمحفظته،
+  ويتحقق برنامجك منها عبر فحص تعليمة التحقق من توقيع Ed25519
+  في المعاملة نفسها. أدرج nonce أو معرّف طلب في
+  الرسالة، واجعل برنامجك يسجّله على أنه مستخدم بحيث تُستخدم كل رسالة موقَّعة
+  مرة واحدة فقط. أضف مدة انتهاء لتحديد المدة التي يظل فيها التوقيع غير المستخدم صالحًا.
+- **[Durable nonces](/developers/docs/core/transactions/durable-nonces):** لا تنتهي
+  صلاحية المعاملة التي تستخدم durable nonce بدلًا من blockhash حديث،
+  لذا يمكن للمرحِّل إرسالها لاحقًا. وهي تحتاج إلى حساب nonce، وتظل
+  صالحة حتى تقدّم سلطة nonce قيمة nonce. ومن المخطط استبدال durable nonces
+  في حدود أوائل عام 2027، لذا راجع الصفحة المرتبطة قبل أن
+  تبني عليها.
+
+## الخطوات التالية [#next-steps]
+
+<Columns cols={3}>
+<Card title="الموافقات في دليل ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+قارن بين حدود ERC20 المسموح بها والمفوَّضين في سولانا.
+
+</Card>
+<Card title="ERC4337 على سولانا" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+طابِق بين paymasters والحسابات الذكية وما يقابلها في سولانا.
+
+</Card>
+<Card title="رعاية الرسوم" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+اطّلع على مثال مُختبَر لتحويل برعاية جهة أخرى.
+
+</Card>
+</Columns>

@@ -1,0 +1,763 @@
+---
+title: Scaled UI Amount -integrointiopas
+sidebarTitle: "Scaled UI Amount -integrointiopas"
+description:
+  Opi integroimaan Scaled UI Amount -laajennusta käyttävä token sovellukseesi.
+---
+
+## Tausta
+
+Scaled UI Amount -laajennuksen avulla tokenin liikkeeseenlaskijat voivat määrittää kertoimen, jota käytetään käyttäjän token-saldon UI-määrän laskennassa. Tämä mahdollistaa rebase-tokenien luomisen sekä esimerkiksi osakejaot. Korkoa tuottavan tokenin laajennuksen tavoin tämä laajennus tuottaa puhtaasti kosmeettisen UI-määrän, minkä vuoksi tiimien täytyy tehdä jonkin verran lisätyötä hyvän käyttökokemuksen tarjoamiseksi. Kaikki taustalaskenta ja siirrot tapahtuvat ohjelmassa raakamäärien avulla.
+
+### Resurssit:
+
+- [Kehittäjädokumentaatio](https://www.solana-program.com/docs/token-2022/extensions#scaled-ui-amount)
+- [Laajennuksen Rust-koodi](https://github.com/solana-program/token-2022/tree/program%40v11.1.0/program/src/extension/scaled_ui_amount)
+- [Amount to UI Amount -Rust-koodi](https://github.com/solana-program/token-2022/blob/program%40v11.1.0/program/src/processor.rs#L1547-L1571)
+
+## Tiivistelmä
+
+- Loppukäyttäjien tulisi mahdollisuuksien mukaan käsitellä UIAmountia (raakamäärä \* kerroin) tokenin hinnan, saldon ja määrien osalta
+- dApp-sovellusten ja palveluntarjoajien tulisi käyttää kaikissa laskelmissa raakamäärää ja skaalaamattomia hintoja ja muuntaa arvot käyttäjille vasta rajapinnassa
+- Historialliset hintasyötteet tulee tarjota sekä skaalatuille että skaalaamattomille määrille, jotta integrointi on helpompaa
+- Historiallisten kerroinarvojen tulee olla saatavilla, jotta historiatiedot ovat tarkkoja
+
+## Termien määritelmät
+
+- Kerroin (Multiplier): staattinen, päivitettävissä oleva kerroin, jota käytetään UI-määrän laskennassa
+- UIAmount: kerroin \* raakamäärä (eli skaalattu määrä)
+- Raakamäärä (Raw Amount): määrä (eli skaalaamaton määrä)
+
+## Nykyinen saldo
+
+### Nykyinen näytettävä määrä
+
+- Aina kun näytät loppukäyttäjille tokenien määriä, jotka käyttävät Scaled UI Amount -laajennusta, sinun tulee käyttää jompaakumpaa seuraavista:
+  - UIAmount/UIAmountString (**_suositeltu_**)
+  - Manuaalinen laskenta: raakamäärä \* kerroin
+  - Suosittelemme katkaisemaan tämän arvon tokenin desimaalien määrän mukaan.
+    - Esim. jos yUSD:llä on 6 desimaalia ja käyttäjän UIAmount on 1.123456789, sinun tulee näyttää “1.123456”
+
+### Mistä nämä tiedot saa:
+
+- Käyttäjän reaaliaikaisen saldon osalta voit hakea ajantasaiset tiedot yllä mainituista määristä kutsumalla joko getTokenAccountBalance tai getAccountInfo
+- Jos sinun täytyy tietää UI-määrä mielivaltaiselle määrälle, saat laskennan kutsumalla funktiota [`amountToUiAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L287-L333) tai simuloimalla transaktion amountToUiAmount-funktiolla. Sama funktio on exportattu paketeissa `@solana-program/token-2022` (ottaa Kit RPC:n) ja `@solana/spl-token` (ottaa legacy web3.js -`Connection`-olion).
+  - Huomaa: amountToUiAmount vaatii transaktion simuloinnin, mikä tarkoittaa, että se tarvitsee myös kelvollisen kulujen maksajan, jolla on saldoa. Tämän vuoksi sitä ei pitäisi käyttää oletustapana saldon hakemiseen.
+
+#### RPC-kutsut
+
+Tämän sivun esimerkit hakevat tietoja devnetin token account -tililtä (`2uuv…`) ja sen mintiltä (`BZCd…`). Esimerkkitulosteet on tallennettu sivun kirjoitushetkellä, joten saamasi määrät, kerroin ja slotit poikkeavat niistä.
+
+- `getTokenAccountBalance`
+  - Palauttaa token account -tilin saldon ja mintin tiedot
+
+<CodeGroup>
+
+```txt curl-getTokenAccountBalance.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getTokenAccountBalance", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381130751
+    },
+    "value": {
+      "amount": "10000000",
+      "decimals": 6,
+      "uiAmount": 20.0,
+      "uiAmountString": "20"
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+let tokenAddress = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+
+let tokenBalance = await rpc.getTokenAccountBalance(tokenAddress).send();
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711n },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+
+let tokenAddress = new PublicKey(
+  "2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk"
+);
+
+let tokenBalance = await connection.getTokenAccountBalance(tokenAddress);
+
+console.log("Token Balance:", tokenBalance);
+/* Token Balance: {
+  context: { apiVersion: '2.2.14', slot: 381132711 },
+  value: {
+    amount: '10000000',
+    decimals: 6,
+    uiAmount: 20,
+    uiAmountString: '20'
+  }
+} */
+```
+
+</CodeGroup>
+
+- `getAccountInfo`
+  - Palauttaa tilin tiedot ja mintin tiedot
+
+<CodeGroup>
+
+```console curl-getAccountInfo.sh
+$ curl https://api.devnet.solana.com -s -X POST -H "Content-Type: application/json" -d '
+{"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": ["2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk", {"encoding": "jsonParsed"}]}' | jq .
+
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "context": {
+      "apiVersion": "2.2.14",
+      "slot": 381131001
+    },
+    "value": {
+      "data": {
+        "parsed": {
+          "info": {
+            "extensions": [
+              {
+                "extension": "immutableOwner"
+              },
+              {
+                "extension": "pausableAccount"
+              }
+            ],
+            "isNative": false,
+            "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+            "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+            "state": "initialized",
+            "tokenAmount": {
+              "amount": "10000000",
+              "decimals": 6,
+              "uiAmount": 20.0,
+              "uiAmountString": "20"
+            }
+          },
+          "type": "account"
+        },
+        "program": "spl-token-2022",
+        "space": 174
+      },
+      "executable": false,
+      "lamports": 2101920,
+      "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "rentEpoch": 18446744073709551615,
+      "space": 174
+    }
+  },
+  "id": 1
+}
+```
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+```ts title="Web3.js v3"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log(
+  "Account Info:",
+  JSON.stringify(
+    accountInfo,
+    (key, value) => (typeof value === "bigint" ? value.toString() : value),
+    2
+  )
+);
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": "381133640"
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": "174"
+    },
+    "executable": false,
+    "lamports": "2101920",
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": "18446744073709551615",
+    "space": "174"
+  }
+} */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const publicKey = new PublicKey("2uuvxpnEKw52aTqNerHiQ3WeSqZriCMNVt8LhWfrkbPk");
+const accountInfo = await connection.getParsedAccountInfo(publicKey);
+
+console.log("Account Info:", JSON.stringify(accountInfo, null, 2));
+/* Account Info: {
+  "context": {
+    "apiVersion": "2.2.14",
+    "slot": 511356960
+  },
+  "value": {
+    "data": {
+      "parsed": {
+        "info": {
+          "extensions": [
+            {
+              "extension": "immutableOwner"
+            },
+            {
+              "extension": "pausableAccount"
+            }
+          ],
+          "isNative": false,
+          "mint": "BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG",
+          "owner": "G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib",
+          "state": "initialized",
+          "tokenAmount": {
+            "amount": "10000000",
+            "decimals": 6,
+            "uiAmount": 20,
+            "uiAmountString": "20"
+          }
+        },
+        "type": "account"
+      },
+      "program": "spl-token-2022",
+      "space": 174
+    },
+    "executable": false,
+    "lamports": 2101920,
+    "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "rentEpoch": 18446744073709552000,
+    "space": 174
+  }
+} */
+```
+
+</CodeGroup>
+
+### Nykyisen määrän päivittäminen
+
+Koska liikkeeseenlaskijat voivat päivittää kertoimen milloin tahansa, voit harkita satunnaista pollausta tilin saldon pitämiseksi ajan tasalla. Liikkeeseenlaskijat eivät todennäköisesti päivitä kerrointa useammin kuin kerran päivässä. Jos kerroin on ajastettu tulevaisuuteen, voit pollata automaattisesti päivityshetkellä
+
+## Tokenmäärät transaktioissa (siirrot / swapit jne.)
+
+- Käyttäjien tulisi syöttää määrät skaalattuna “UIAmount”-arvona. Sovelluksen, joka käsittelee syötteen, tulee muuntaa se transaktiota varten raakamääräksi.
+  - Jos tulee pyöristysongelmia, pyöristä alaspäin ja jätä mieluummin pieni jäännösmäärä (dust) kuin riskeeraa transaktion epäonnistuminen
+  - Tämän muunnoksen voit tehdä funktiolla [`uiAmountToAmountForMintWithoutSimulation`](https://github.com/solana-program/token-2022/blob/5251dcc07ecbcb721d6c4f0231090defadf00311/clients/js-legacy/src/actions/amountToUiAmount.ts#L415-L460) (jonka exporttaavat `@solana-program/token-2022` Kitille ja `@solana/spl-token`) tai simuloimalla transaktion amountToUiAmount-funktiolla. Web3.js v3:ssa voit myös lukea kertoimen dekoodatulta mintiltä, valita aktiivisen kertoimen klusterin Clock sysvar -aikaleiman perusteella ja muuntaa paikallisesti funktiolla `uiAmountToAmountForScaledUiAmountMintWithoutSimulation`, kuten alla.
+
+<Note>
+  Tämän sivun koodi importtaa Clock sysvar -apufunktiot paketista `@solana/sysvars`, jota `@solana/kit` ei re-exporttaa. Asenna se erikseen: `npm i @solana/sysvars`.
+</Note>
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana-program/token-2022";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  rpc,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import {
+  getMintDecoder,
+  uiAmountToAmountForScaledUiAmountMintWithoutSimulation
+} from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+if (!scaledUiAmountConfig) {
+  throw new Error("ScaledUiAmountConfig not found");
+}
+
+const multiplier =
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig.multiplier;
+
+const rawAmount = uiAmountToAmountForScaledUiAmountMintWithoutSimulation(
+  uiAmount,
+  mintAccount.decimals,
+  multiplier
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import { uiAmountToAmountForMintWithoutSimulation } from "@solana/spl-token";
+import { Connection, PublicKey, clusterApiUrl } from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const uiAmount = "20.2";
+
+const rawAmount = await uiAmountToAmountForMintWithoutSimulation(
+  connection as unknown as Connection,
+  mint,
+  uiAmount
+);
+console.log("Raw Amount:", rawAmount);
+/* Raw Amount: 10100000n */
+```
+
+</CodeGroup>
+
+- Sovellusten tulisi käyttää koko raakamäärää, kun käyttäjä pyytää tekemään toiminnon “maksimimäärällä” tai “kaikella” saldostaan. Näin varmistetaan, ettei jäännösmäärää (dust) jää jäljelle.
+  - Valinnainen: Voit harkita tilin automaattista sulkemista, kun “max” on valittu, jotta käyttäjälle palautetaan hänen tallennustalletuksensa
+
+<Security title="Keep program logic on raw amounts">
+
+Onchain-ohjelmien tulisi laskea saldot, osuudet ja hinnat raa'an `amount`-arvon perusteella. Kerroin muuttuu, kun liikkeeseenlaskija päivittää sen, joten UI-määrästä laskettu arvo voi olla virheellinen, kun transaktio päätyy ketjuun. Muunna UI-määriksi vain näyttämistä varten ja pyöristä alaspäin, kun muunnat käyttäjän syötteen raakamääriksi.
+
+</Security>
+
+## Tokenin hinta
+
+- Tokenin hinta tulisi aina näyttää skaalattuna hintana, kun se on mahdollista.
+- Jos olet hintasyötteen palveluntarjoaja, kuten oraakkeli, sinun tulisi tarjota sekä skaalattu että skaalaamaton hinta.
+  - Tarjoa aina kun mahdollista SDK/API, joka piilottaa Scaled UI Amount -laajennuksen monimutkaisuuden.
+
+## Nykyinen kerroin
+
+- Nykyisen kertoimen voi lukea token mintiltä milloin tahansa kutsumalla `getAccountInfo`. Lisäksi, jos tuleva kerroin on asetettu, myös tämä tieto on saatavilla token mintiltä. Suosittelemme, ettei tätä kerrointa näytetä, koska se voi sekoittaa käyttökokemusta.
+
+<CodeGroup>
+
+```ts Kit
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchSysvarClock } from "@solana/sysvars";
+
+const rpc_url = "https://api.devnet.solana.com";
+const rpc = createSolanaRpc(rpc_url);
+
+const publicKey = address("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+const accountInfo = await rpc
+  .getAccountInfo(publicKey, { encoding: "jsonParsed" })
+  .send();
+const { unixTimestamp } = await fetchSysvarClock(rpc);
+
+const mintData = accountInfo.value?.data as Readonly<{
+  parsed: {
+    info?: {
+      extensions: {
+        extension: string;
+        state: object;
+      }[];
+    };
+    type: string;
+  };
+  program: string;
+  space: bigint;
+}>;
+
+const scaledUiAmountConfig = mintData.parsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000n
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+```ts title="Web3.js v3"
+import {
+  Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+import { unwrapOption } from "@solana/kit";
+import { getSysvarClockDecoder } from "@solana/sysvars";
+import { getMintDecoder } from "@solana-program/token-2022";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const [mintAccountInfo, clockAccountInfo] =
+  await connection.getMultipleAccountsInfo([mint, SYSVAR_CLOCK_PUBKEY]);
+const mintAccount = getMintDecoder().decode(mintAccountInfo!.data);
+const { unixTimestamp } = getSysvarClockDecoder().decode(
+  clockAccountInfo!.data
+);
+
+const scaledUiAmountConfig = (unwrapOption(mintAccount.extensions) ?? []).find(
+  (extension) => extension.__kind === "ScaledUiAmountConfig"
+);
+
+const currentMultiplier =
+  scaledUiAmountConfig &&
+  unixTimestamp >= scaledUiAmountConfig.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.newMultiplier
+    : scaledUiAmountConfig?.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  __kind: 'ScaledUiAmountConfig',
+  authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+  multiplier: 2,
+  newMultiplierEffectiveTimestamp: 1743000000n,
+  newMultiplier: 2
+}
+Current Multiplier: 2
+*/
+```
+
+<LegacyWeb3jsNotice />
+
+```ts title="Web3.js (legacy)"
+import {
+  type AccountInfo,
+  Connection,
+  type ParsedAccountData,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  clusterApiUrl
+} from "@solana/web3.js";
+
+const connection = new Connection(clusterApiUrl("devnet"), "confirmed");
+const mint = new PublicKey("BZCd6HfTbb5ZYJ8hQsm8282tG4QzLyeqFR6tdgQA9EAG");
+
+const accountInfo = await connection.getParsedAccountInfo(mint);
+const clockAccountInfo =
+  await connection.getParsedAccountInfo(SYSVAR_CLOCK_PUBKEY);
+const { unixTimestamp } = (clockAccountInfo.value?.data as ParsedAccountData)
+  .parsed.info as { unixTimestamp: number };
+const mintData = accountInfo?.value as AccountInfo<ParsedAccountData>;
+const mintDataParsed = mintData?.data.parsed as Readonly<{
+  info?: {
+    extensions: {
+      extension: string;
+      state: object;
+    }[];
+  };
+  type: string;
+}>;
+
+const scaledUiAmountConfig = mintDataParsed.info?.extensions?.find(
+  (extension) => extension.extension === "scaledUiAmountConfig"
+) as Readonly<{
+  state: {
+    newMultiplierEffectiveTimestamp: number;
+    newMultiplier: number;
+    multiplier: number;
+  };
+}>;
+
+const currentMultiplier =
+  scaledUiAmountConfig?.state &&
+  unixTimestamp >= scaledUiAmountConfig.state.newMultiplierEffectiveTimestamp
+    ? scaledUiAmountConfig.state.newMultiplier
+    : scaledUiAmountConfig.state.multiplier;
+
+console.log("Scaled UI Amount Config:", scaledUiAmountConfig);
+console.log("Current Multiplier:", currentMultiplier);
+/*
+Scaled UI Amount Config: {
+  extension: 'scaledUiAmountConfig',
+  state: {
+    authority: 'G7ARQSUCwNrfvTDUCZvM5xdiRdBJiN3qVw2PryD8Wnib',
+    multiplier: '2',
+    newMultiplier: '2',
+    newMultiplierEffectiveTimestamp: 1743000000
+  }
+}
+Current Multiplier: 2
+*/
+```
+
+</CodeGroup>
+
+## Historiatiedot
+
+### Hintasyötteen historiatiedot
+
+- Historiatietoja tarjoavien palveluiden tulisi tallentaa ja **tuoda esiin sekä skaalatut että skaalaamattomat hinnat Scaled UI Amount -laajennusta varten**.
+- Odotamme skaalattujen määrien olevan yleisimmin käytettyjä, koska se vastaa tapaa, jolla perinteinen rahoitusmaailma käsittelee osakejakoja sisältävien tokenien kaavioita.
+- Kerroinpäivitykset voivat sisältää aikaleiman, joka on menneisyydessä. Suosittelemme käyttämään historiatiedoissa lohkon aikaleimaa.
+- Huomaa, että aktiivinen kerroin voi olla joko "multiplier" tai "newMultiplier" riippuen nykyisestä aikaleimasta ja siitä, milloin uuden kertoimen on määrä tulla voimaan.
+
+### Määrien historiatiedot
+
+- Jos haluat näyttää aiemmin siirretyn saldon, tarvitset pääsyn kertoimeen kyseisessä slotissa. Voit myös tallentaa siirtojen UiAmount-arvon transaktioita käsitellessäsi, jotta tätä laskentaa ei tarvitse tehdä jatkossa.
+
+## Taaksepäin yhteensopivuus
+
+- Oletuksena lompakot ja sovellukset, jotka eivät tunnista Scaled UI Amount -laajennusta, näyttävät toiminnon oikean kokonaishinnan kertomalla skaalaamattoman hinnan \* raakamäärän.
+- Ne kuitenkin näyttäisivät skaalaamattoman hinnan, mikä aiheuttaa käyttäjille hämmennystä.
+- Toivomme, että tämä kannustaa tiimejä päivittämään dApp-sovelluksensa yhteensopiviksi Scaled UI Amount -laajennusta käyttävien tokenien kanssa, ja tarjoamme mielellämme tukea tässä prosessissa.
+
+## Suositellut integrointiprioriteetit alustoittain
+
+### **Yleiset vaatimukset**
+
+| Vaatimus                         | Kuvaus                                                                                                                                                                              | Prioriteetti |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Käyttäjän toimintojen tuki UiAmountin avulla | Kaikki käyttäjän toiminnot tulisi syöttää UiAmountina, kun UiAmount on käytössä koko sovelluksessa. Jos UiAmount ei ole näkyvissä sovelluksessa, tulisi käyttää raakamääriä, kunnes sovellus on päivitetty. | **P0**   |
+
+---
+
+### **Lompakot**
+
+| Vaatimus                                    | Kuvaus                                                                                                        | Prioriteetti |
+| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :------- |
+| Skaalatun saldon näyttäminen                         | Näytä skaalattu määrä (uiAmount) ensisijaisena saldona.                                                          | **P0**   |
+| Token-siirtojen tuki                    | Loppukäyttäjien tulisi syöttää siirtomäärät skaalattujen saldojensa mukaan (raakamäärä \* kerroin).                     | **P0**   |
+| Spot-hinnan näyttäminen                             | Näytä käyttäjille skaalattu spot-hinta                                                                            | **P0**   |
+| Transaktiohistorian metatiedot                   | Näytä skaalattu määrä (UIAmount) jokaiselle siirrolle aina kun mahdollista.                                             | **P1**   |
+| Kerroinpäivitysten näyttäminen transaktiohistoriassa | Kun kerroinpäivityksiä tapahtuu, näytä se tapahtumana käyttäjän transaktiohistoriassa mukaan lukien saatu lisämäärä | **P2**   |
+| Hintahistoriakaavion näyttäminen                    | Heijasta skaalatut hinnat hintakaaviossa                                                                       | **P1**   |
+| Perehdytys/työkaluvihjeet                            | Tarjoa työkaluvihjeitä tai perehdytystä, jotta käyttäjät oppivat Scaled UI Amount -laajennusta käyttävistä tokeneista                 | **P2**   |
+
+---
+
+### **Lohkoselaimet**
+
+| Vaatimus                                               | Kuvaus                                                                          | Prioriteetti |
+| :-------------------------------------------------------- | :----------------------------------------------------------------------------------- | :------- |
+| Tokenin tietosivun parannukset                           | Näytä metatietoja, kuten skaalattu markkina-arvo yhteensä ja nykyinen kerroin              | **P0**   |
+| Skaalatun saldon näyttäminen saldoissa                       | Näytä skaalatut saldot (UiAmount) nykyisille saldoille.                             | **P0**   |
+| Skaalatun saldon näyttäminen transaktioissa                   | Näytä skaalatut saldot (UiAmount) historiallisten transaktioiden siirtomäärille. | **P0**   |
+| Skaalatun hinnan näyttäminen transaktioissa                     | Näytä skaalatut hinnat aiemmille transaktioille                                      | **P1**   |
+| Kerroinpäivitystransaktioiden oikeanlainen jäsennys ja näyttäminen | Näytä kerroinpäivityksen tiedot oikein                                    | **P2**   |
+
+---
+
+### **Markkinadatan aggregaattorit (esim. CoinGecko, Birdeye)**
+
+| Vaatimus                         | Kuvaus                                                                                                                                                                                                                                                                    | Prioriteetti |
+| :---------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| API-päivitykset skaalatulle datalle         | Laajenna API:n toiminnallisuutta kattamaan kerroinmuutokset ajan yli sekä skaalattu hintasyöte.                                                                                                                                                                             | **P0**   |
+| Kokonaistarjonta skaalausmuutos huomioiden | Kun näytät kokonaistarjontaa ja kokonaismarkkina-arvoa, ota skaalatut saldot huomioon                                                                                                                                                                                       | **P0**   |
+| Hintahistorian seuranta           | Tarjoa historiallinen hintakaavio, joka käyttää skaalattua hintaa ajan yli.                                                                                                                                                                                                         | **P1**   |
+| Kerroinhistorian seuranta      | Tarjoa historialliset merkinnät Scaled UI Amount -tokenien kerroinpäivityksistä. Huomaa, että kerroinpäivitykset voivat sisältää aikaleiman, joka on menneisyydessä. Suosittelemme käyttämään historiatiedoissa kerroinpäivityksen aikaleiman sijaan lohkon aikaleimaa. | **P2**   |
+| Opetussisältö tai selitykset | Lisää lyhyitä kuvauksia tai työkaluvihjeitä, jotka selittävät, miten skaalatut tokenit toimivat.                                                                                                                                                                                                      | **P2**   |
+
+---
+
+### **Hintasyötteiden tarjoajat**
+
+| Vaatimus                     | Kuvaus                                                                                                                                                                                                                                     | Prioriteetti |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Skaalatut ja skaalaamattomat hintasyötteet | Tarjoa hintasyötteet sekä skaalatuille että skaalaamattomille hinnoille.                                                                                                                                                                                      | **P0**   |
+| Historialliset kerroindatat      | Tarjoa API:t, joista saa historialliset kerroinmuutokset. Huomaa, että kerroinpäivitykset voivat sisältää aikaleiman, joka on menneisyydessä. Suosittelemme käyttämään historiatiedoissa kerroinpäivityksen aikaleiman sijaan lohkon aikaleimaa. | **P0**   |
+| Historialliset hintatiedot           | Tarjoa API:t, joista saa historialliset hinnat sekä skaalattujen että skaalaamattomien määrien perusteella.                                                                                                                                                                  | **P0**   |
+
+---
+
+### **DEX-palvelut**
+
+| Vaatimus                    | Kuvaus                                                                                            | Prioriteetti |
+| :----------------------------- | :----------------------------------------------------------------------------------------------------- | :------- |
+| Rebase-tokenien saldojen näyttäminen | Näytä käyttöliittymässä skaalatut saldot kaupankäyntiä tai likviditeetin tarjoamista varten. (Backend voi edelleen käyttää raakamääriä) | **P0**   |
+| Token-toimintojen tuki      | Loppukäyttäjien tulisi syöttää toimintojen määrät UiAmount-saldojensa mukaan (kerroin \* raakamäärä).         | **P0**   |
+| Hintasyötteen mukauttaminen          | Kaikkialla, missä hintasyötettä käytetään nykyisen hinnan näyttämiseen, tarjoa loppukäyttäjille skaalattu hinta.         | **P1**   |
+| Hintahistoriakaavion näyttäminen    | Heijasta skaalatut hinnat hintakaaviossa                                                           | **P1**   |
+
+---
+
+### **CEX-palvelut**
+
+| Vaatimus                               | Kuvaus                                                                                                                               | Prioriteetti |
+| :---------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Kerroinpäivitysten seuranta                  | Seuraa Scaled UI Amount -laajennusta käyttävien tokenien kerroinpäivityksiä.                                                              | **P0**   |
+| Rebase-tokenien saldojen näyttäminen            | Näytä käyttöliittymässä skaalatut saldot kaupankäyntiä tai likviditeetin tarjoamista varten. (Backend voi edelleen käyttää raakamääriä)                                    | **P0**   |
+| Token-toimintojen tuki                 | Loppukäyttäjien tulisi syöttää toimintojen määrät UiAmount-saldojensa mukaan (kerroin \* raakamäärä).                                            | **P0**   |
+| Historiallisia toimintoja ei tule skaalata uudelleen | Historialliset toiminnot, kuten kaupat, tulisi näyttää toiminnon hetken tarkalla skaalatulla määrällä ja hinnalla.                       | **P1**   |
+| Raakasaldojen seuranta sisäisesti             | Seuraa ketjussa tapahtuvien transaktioiden raakasaldoja skaalattujen saldojen sijaan. Tämä on tarkempaa ja helpompaa hallita pitkällä aikavälillä. | **P1**   |
+| Hintasyötteen mukauttaminen                     | Kaikkialla, missä hintasyötettä käytetään nykyisen hinnan näyttämiseen, tarjoa loppukäyttäjille skaalattu hinta.                                            | **P1**   |
+| Hintahistoriakaavion näyttäminen               | Heijasta skaalatut hinnat hintakaaviossa. Tämä sisältää historiallisten hintojen skaalaamisen uudelleen nykyiseen kertoimeen.                        | **P1**   |
+| Hankintamenon skaalaus                          | Osakekohtainen hankintameno tulisi skaalata nykyiseen kertoimeen.                                                                                | **P1**   |

@@ -3,11 +3,14 @@
  *
  * - the script's own extraction (run in a VM) on hand-written inputs: page
  *   URL matching, cURL body, the method/slug rule, u64-safe re-indenting;
- * - corpus: every English RPC method page with a request example (53 HTTP
- *   methods + 9 subscriptions) gets the panel, unsubscribe pages do not;
+ * - corpus: every English HTTP method and WebSocket subscription page
+ *   gets the panel, unsubscribe pages do not;
  *   translated pages are reported only.
  */
+import { readdirSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { repoRoot } from "../src/lib/paths.ts";
 import {
   firstRequestFence,
   loadTryItScript,
@@ -138,13 +141,35 @@ describe("RPC Try it corpus", () => {
     expect(scan.failures).toEqual([]);
   });
 
-  it("English has 62 panels: 53 HTTP + 9 subscriptions", () => {
-    expect(scan.counts.get("en http")).toBe(53);
-    expect(scan.counts.get("en ws")).toBe(9);
+  it("covers every English HTTP method and WebSocket subscription", () => {
+    for (const [folder, kind] of [
+      ["http", "http"],
+      ["websocket", "ws"],
+    ] as const) {
+      const dir = `apps/docs/content/docs/en/rpc/${folder}`;
+      const expected = readdirSync(path.join(repoRoot, dir))
+        .filter(
+          (name) =>
+            name.endsWith(".mdx") &&
+            name !== "index.mdx" &&
+            !name.endsWith("unsubscribe.mdx"),
+        )
+        .map((name) => `${dir}/${name}`)
+        .sort();
+
+      expect(expected.length).toBeGreaterThan(0);
+      expect(scan.pages.filter((p) => p.startsWith(`${dir}/`)).sort()).toEqual(
+        expected,
+      );
+      expect(scan.counts.get(`en ${kind}`)).toBe(expected.length);
+    }
     const en = scan.pages.filter((p) =>
       p.startsWith("apps/docs/content/docs/en/"),
     );
     expect(en).toContain("apps/docs/content/docs/en/rpc/http/getbalance.mdx");
+    expect(en).toContain(
+      "apps/docs/content/docs/en/rpc/http/getvatactivesetrankmap.mdx",
+    );
     expect(en).toContain(
       "apps/docs/content/docs/en/rpc/http/sendtransaction.mdx",
     );

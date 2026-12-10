@@ -82,7 +82,15 @@ const movedDocsRedirects: Redirect[] = [
   },
   {
     source: "/docs/advanced/actions",
-    destination: "/developers/docs/tools/actions",
+    destination: "/developers/docs/tools",
+  },
+  {
+    source: "/docs/tools/actions",
+    destination: "/developers/docs/tools",
+  },
+  {
+    source: "/developers/docs/tools/actions",
+    destination: "/developers/docs/tools",
   },
   {
     source: "/docs/payments/accept-payments/payment-button",
@@ -135,7 +143,19 @@ const movedDocsRedirects: Redirect[] = [
     source: "/docs/tools/kora/json-rpc-api/authentication",
     destination: "/developers/docs/tools/kora/operators/authentication",
   },
-  { source: "/docs/from-ethereum", destination: "/developers/docs/from-evm" },
+  // "Coming from EVM" became the Ethereum overview of the Migrate to Solana tab.
+  {
+    source: "/docs/from-ethereum",
+    destination: "/developers/docs/migrate-to-solana/ethereum",
+  },
+  {
+    source: "/docs/from-evm",
+    destination: "/developers/docs/migrate-to-solana/ethereum",
+  },
+  {
+    source: "/developers/docs/from-evm",
+    destination: "/developers/docs/migrate-to-solana/ethereum",
+  },
   {
     source: "/docs/intro/quick-start/build-first-program",
     destination: "/developers/docs/programs/build-first-program",

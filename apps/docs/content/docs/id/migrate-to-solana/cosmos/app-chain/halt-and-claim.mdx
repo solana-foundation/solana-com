@@ -1,0 +1,1038 @@
+---
+title: "Hentikan chain dan klaim di Solana"
+sidebarTitle: "Hentikan dan klaim"
+description: "Runbook untuk menghentikan app chain Cosmos SDK atau CosmWasm dan meluncurkannya kembali di Solana: tata kelola, penghentian chain, snapshot, klaim Merkle dengan pra-registrasi atau tanda tangan kunci Cosmos, vesting, migrasi program, komunikasi pengguna, dan penonaktifan."
+type: guide
+---
+
+Gunakan runbook ini saat Anda akan menghentikan chain Cosmos SDK atau CosmWasm yang masih aktif dan
+memindahkan pengguna, aset, tata kelola, serta infrastruktur produk ke Solana. Runbook ini
+mengikuti urutan migrasi yang sebenarnya: pengambilan keputusan, operasi penghentian,
+[arsitektur token](/developers/docs/tokens), penautan alamat, peluncuran di Solana,
+[migrasi program](/developers/docs/core/programs), komunikasi dengan pengguna, dan
+penonaktifan.
+
+**Perlakukan ini sebagai penghentian dan peluncuran ulang yang terkoordinasi.** Migrasi app-chain
+Cosmos bukan upgrade chain biasa. Anda menghentikan Layer 1 yang sedang berjalan,
+menjaga kewajiban yang dipegangnya, lalu meluncurkan kembali produk, token,
+tata kelola, dan operasional di Solana.
+
+<Columns cols={3}>
+<Card title="Rencanakan penghentian sebelum penulisan ulang">
+
+Tata kelola, koordinasi validator, batas waktu IBC, pemberitahuan ke exchange, dan strategi
+arsip perlu dikunci sebelum program tujuan difinalisasi.
+
+</Card>
+<Card title="Pisahkan migrasi token dari migrasi produk">
+
+Aturan snapshot, alur klaim, mekanisme bridge, dan kebijakan token yang tidak diklaim sebaiknya
+menjadi proyek tersendiri dengan pemilik, operator, dan playbook dukungan masing-masing.
+
+</Card>
+<Card title="Luncurkan di Solana layaknya cutover produksi">
+
+Token mint, metadata, otoritas vault, program klaim, likuiditas,
+tata kelola, dan komunikasi pengguna semuanya harus aktif dalam urutan yang dapat Anda latih
+dan pertanggungjawabkan.
+
+</Card>
+</Columns>
+
+## Sebelum memulai [#before-you-start]
+
+Runbook ini membahas jalur hentikan-dan-klaim: chain Cosmos berhenti, dan para pemegang
+mengklaim saldo mereka di Solana. Jika chain perlu tetap berjalan, ikuti
+[panduan IBC bridge](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge)
+sebagai gantinya. [Ikhtisar app
+chain](/developers/docs/migrate-to-solana/cosmos/app-chain) membandingkan kedua
+jalur dan memetakan konsep Cosmos ke Solana.
+
+**Prasyarat:** pekerjaan tingkat kode untuk menulis ulang kontrak CosmWasm dan modul kustom
+sebagai program Solana dibahas dalam [panduan migrasi
+CosmWasm](/developers/docs/migrate-to-solana/cosmos/cosmwasm). Fase-fase di bawah
+mengasumsikan penulisan ulang tersebut sudah direncanakan atau sedang berjalan.
+
+Di Solana, [program](/developers/docs/core/programs) adalah kode onchain yang dapat dieksekusi,
+[akun](/developers/docs/core/accounts) adalah state tahan lama yang
+dibaca dan ditulis oleh program, dan [transaksi](/developers/docs/core/transactions)
+adalah kumpulan instruksi bertanda tangan yang meminta program melakukan pekerjaan.
+
+[Sentinel](https://github.com/sentinel-official/sentinel-solana) adalah implementasi
+referensi dari jalur ini. Pilihan desainnya muncul di seluruh runbook
+dan diringkas dalam [studi kasus](#case-study-sentinel).
+
+## Fase 0: Perencanaan & pengumuman [#planning-announcement]
+
+### Penyelarasan internal
+
+Lakukan ini sebelum pesan publik apa pun dirilis.
+
+- Sepakati jendela waktu penghentian secara internal. Sembilan puluh hari sejak pengumuman
+  publik adalah batas minimum yang wajar.
+- Inventarisasi setiap aset milik pengguna: saldo likuid, saldo staking, unbonding,
+  posisi LP, NFT, vesting, escrow, dan saldo kontrak.
+- Petakan setiap kontrak dan modul ke salah satu dari tiga hasil: migrasi, ganti, atau
+  hentikan penggunaannya.
+- Audit setiap channel IBC yang aktif dan identifikasi operator relayer eksternal serta
+  tim counterparty.
+- Hubungi operator validator besar secara privat sebelum pengumuman publik.
+- Beri exchange yang terdaftar pemberitahuan yang memadai sebelum jendela migrasi publik
+  dimulai.
+- Siapkan rencana komunikasi pengguna yang terkoordinasi: pengumuman yang disinkronkan
+  di semua kanal Anda ditambah notifikasi banner permanen di situs, aplikasi,
+  dan block explorer, masing-masing menautkan ke halaman info migrasi kanonis. [Rencana komunikasi per kanal](#user-migration) di Fase 6 adalah
+  templat yang bisa mulai Anda isi sekarang.
+- Susun proposal tata kelola dan runbook penghentian teknis secara paralel.
+- Tentukan apa yang perlu dilakukan portal migrasi untuk penautan identitas dan
+  klaim.
+
+### Tata kelola komunitas
+
+Meskipun tim dapat mengoordinasikan penghentian validator tanpa tata kelola formal,
+melewatkan tata kelola biasanya merusak kepercayaan. Pendekatan yang bersih secara operasional adalah
+menerbitkan diskusi temperature-check terlebih dahulu dan tindakan tata kelola yang mengikat
+kemudian.
+
+Proposal harus menjelaskan aset Solana yang baru dengan jelas. Sebagian besar token fungible
+yang dimigrasikan menjadi [token SPL](/developers/docs/tokens): token yang dikelola oleh program
+token Solana, bukan oleh chain Cosmos Anda yang sudah dihentikan.
+
+```text
+Title: [Deprecation Proposal] Shut Down CHAIN_NAME and Migrate to Solana
+
+Summary:
+The team proposes to sunset CHAIN_NAME on DATE, migrate TOKEN to Solana as an SPL token,
+and redirect development resources to the Solana ecosystem.
+
+Rationale:
+- Security, liquidity, ecosystem, or product fit reasons
+- Data supporting the decision
+
+Migration plan:
+- Token migration architecture
+- Smart contract migration path
+- Timeline and exchange coordination
+- Unclaimed token policy
+```
+
+### Linimasa yang direkomendasikan
+
+```text
+Day 0:   Public announcement and forum proposal
+Day 14:  On-chain governance vote opens
+Day 21:  Governance vote closes
+Day 28:  Migration portal opens and exchange work begins
+Day 90:  Chain halts at the pre-announced block height
+Day 180: Optional migration-claim deadline
+```
+
+Komunitas besar sebaiknya condong ke jendela waktu yang lebih panjang, bukan lebih pendek.
+
+## Fase 1: Penghentian chain Cosmos (teknis) [#cosmos-shutdown]
+
+### Tetapkan tinggi blok penghentian
+
+Pilih tinggi blok yang cukup jauh di masa depan agar validator, exchange, relayer,
+dan pengguna dapat bertindak. Setiap validator harus mengonfigurasi tinggi penghentian yang sama.
+
+```toml
+# ~/.chain/config/app.toml
+halt-height = 12345678
+```
+
+```bash Terminal
+chaind start --halt-height=12345678
+```
+
+Blok penghentian di-commit. Node berhenti sebelum memproses blok berikutnya. Jika
+chain menggunakan versi Cosmos SDK yang lebih lama, pastikan konsistensi binary yang persis sama
+di seluruh validator sebelum penghentian.
+
+### Ekspor state akhir
+
+```bash Terminal
+chaind export --height=12345678 --for-zero-height > final_state.json
+```
+
+Gunakan state yang dihasilkan sebagai catatan kanonis untuk ekstraksi saldo dan
+pekerjaan audit selanjutnya.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.bank.balances' > final_balances.json
+cat final_state.json | jq '.app_state.staking.delegations' > final_delegations.json
+cat final_state.json | jq '.app_state.staking.unbonding_delegations' > final_unbonding.json
+```
+
+### Hitung snapshot kanonis
+
+Untuk migrasi token 1:1, gabungkan saldo bank, delegasi, unbonding, saldo
+modul yang ingin Anda penuhi, dan saldo token di sisi kontrak yang Anda janjikan
+untuk dipertahankan.
+
+```python
+# snapshot_merge.py - pseudocode
+snapshot = {}
+
+for entry in balances:
+    addr = entry["address"]
+    amount = sum(c["amount"] for c in entry["coins"] if c["denom"] == "utoken")
+    snapshot[addr] = snapshot.get(addr, 0) + int(amount)
+
+for delegation in delegations:
+    addr = delegation["delegator_address"]
+    tokens = shares_to_tokens(delegation["shares"], delegation["validator_address"])
+    snapshot[addr] = snapshot.get(addr, 0) + int(tokens)
+
+for entry in unbonding:
+    addr = entry["delegator_address"]
+    for ubd in entry["entries"]:
+        snapshot[addr] = snapshot.get(addr, 0) + int(ubd["balance"])
+```
+
+Jangan percayai pipeline sebelum total sesuai dengan suplai yang ingin Anda
+pertahankan. Tool `sentinel-snapshot` dari Sentinel adalah referensi Go untuk langkah ini:
+sebelum membaca saldo, tool ini memeriksa header penghentian terhadap commit yang ditandatangani oleh
+lebih dari dua pertiga set validator dan menghitung ulang state root, lalu
+merekonsiliasi setiap leaf beserta treasury terhadap total suplai pada tinggi blok penghentian.
+Tool ini juga menandai alamat modul dan IBC-escrow yang saldonya jika tidak ditangani akan
+menjadi tidak dapat diklaim.
+
+### Tangani channel IBC
+
+- Jeda relayer sebelum penghentian agar tidak ada paket baru yang masuk ke antrean.
+- Kosongkan atau timeout-kan paket yang sedang berjalan secara sengaja.
+- Beri tahu chain counterparty dan operator relayer dengan tanggal yang nyata, bukan peringatan
+  yang samar.
+
+Channel Transfer (ICS-20) tidak dapat ditutup paksa dengan `close-init`; modul
+transfer menolak penutupan yang dimulai pengguna. Akhiri channel dengan menjeda
+relayer dan membiarkan paket yang sedang berjalan kedaluwarsa, lalu koordinasikan dengan counterparty
+mengenai tanggal penghentian.
+
+### Offboarding validator
+
+- Minta validator mengarsipkan state node akhir dan file signing-state mereka.
+- Bayar atau rekonsiliasi komisi akhir atau kewajiban dukungan apa pun sebelum mereka
+  menghilang.
+- Terbitkan memo offboarding validator resmi yang berisi tinggi blok penghentian, langkah
+  ekspor, dan ekspektasi pengarsipan.
+
+```text
+Subject: Validator Offboarding - Action Required
+
+The chain will halt at block HEIGHT on DATE.
+1. Configure halt-height=HEIGHT
+2. Export final state after halt
+3. Archive your node data to cold storage
+4. Confirm your final commission destination
+```
+
+## Fase 2: Arsitektur migrasi token [#token-migration-architecture]
+
+Untuk sebagian besar penghentian chain, desain yang paling bersih adalah claimer pohon Merkle
+berbasis snapshot di Solana. Alih-alih mempertahankan bridge setelah chain Cosmos
+berhenti, Anda memfinalisasi saldo secara off-chain, meng-commit satu root Merkle di Solana, mendanai
+vault klaim, dan membiarkan setiap pengguna membuktikan haknya satu kali.
+
+Root Merkle adalah komitmen kriptografis ringkas terhadap seluruh file klaim. Vault
+klaim adalah [token
+account](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)
+yang didanai dengan suplai migrasi. [Program](/developers/docs/core/programs)
+klaim memverifikasi setiap bukti, melepaskan jumlah [token SPL](/developers/docs/tokens)
+yang tepat, dan mencatat bahwa klaim
+sudah selesai. Referensi yang berfungsi tersedia di [contoh Merkle token
+claimer](https://github.com/solana-foundation/program-examples/tree/main/tokens/merkle-tree-token-claimer).
+
+### Arsitektur yang direkomendasikan: claimer pohon Merkle
+
+1. Ambil snapshot Cosmos final dan normalisasikan dataset saldo yang ingin Anda
+   penuhi.
+2. Ubah setiap klaim menjadi leaf yang deterministik. Dengan pra-registrasi, leaf
+   menyebutkan penerima di Solana: `{index, recipient, amount}`. Dengan klaim
+   tanda tangan, leaf menyebutkan akun Cosmos: `{index, cosmos_address,
+   amount}`. Lihat [penautan alamat](#address-linking).
+3. Bangun pohon Merkle secara off-chain dan publikasikan root beserta artefak snapshot
+   lengkap untuk ditinjau komunitas.
+4. Deploy program klaim Solana yang menyimpan root Merkle, [otoritas](/developers/docs/references/terminology#authority)
+   vault, akun [token
+   mint](/developers/docs/references/terminology#token-mint) atau token-vault,
+   dan jendela klaim.
+5. Danai vault klaim dengan seluruh suplai migrasi.
+6. Minta setiap pengklaim mengirimkan jumlah, indeks leaf, dan bukti Merkle mereka,
+   lalu tandai leaf tersebut sebagai sudah diklaim di state onchain dan transfer token SPL
+   mereka.
+
+### Apa yang harus dimiliki claimer Solana
+
+Pada struct bergaya Rust di bawah, `Address` adalah tipe Solana SDK saat ini untuk sebuah
+alamat: [kunci
+publik](/developers/docs/references/terminology#public-key-pubkey) berenkode base58 dari sebuah akun,
+program, mint, vault, atau wallet. Program Anchor masih menamai tipe 32-byte yang sama
+`Pubkey`, itulah sebabnya cuplikan Anchor dalam panduan ini menggunakan nama tersebut.
+
+```rust
+pub struct Distributor {
+    pub merkle_root: [u8; 32],
+    pub mint: Address,
+    pub vault: Address,
+    pub vault_authority_bump: u8,
+    pub claim_window_end_ts: i64,
+}
+
+pub struct ClaimStatus {
+    pub index: u64,
+    pub claimed: bool,
+}
+```
+
+Implementasi sederhana menggunakan satu [Program Derived Address
+(PDA)](/developers/docs/core/pda) atau entri bitmap per indeks leaf untuk mencegah
+klaim ganda. PDA adalah alamat deterministik yang dikendalikan oleh program, bukan oleh
+private key pengguna. [Instruksi](/developers/docs/core/instructions)
+klaim menghitung ulang hash leaf,
+memverifikasi bukti Merkle terhadap root yang tersimpan, mentransfer atau me-mint jumlah
+SPL yang tepat, lalu mencatat status klaim sebelum kembali.
+
+Pada jumlah holder yang besar, pecah klaim menjadi shard: satu root Merkle dan satu
+bitmap klaim per shard, dengan shard diturunkan dari alamat Cosmos. Sentinel
+menggunakan 128 shard, masing-masing dengan PDA bitmap maksimal 8 KiB, yang menjaga bukti
+tetap pendek dan menghindari satu akun tanda terima rent per klaim.
+
+```rust
+pub fn claim(
+    ctx: Context<Claim>,
+    index: u64,
+    amount: u64,
+    proof: Vec<[u8; 32]>,
+) -> Result<()> {
+    require!(!ctx.accounts.claim_status.claimed, ClaimError::AlreadyClaimed);
+    require!(
+        verify_proof(
+            ctx.accounts.distributor.merkle_root,
+            hash_leaf(index, ctx.accounts.recipient.key(), amount),
+            &proof,
+        ),
+        ClaimError::InvalidProof
+    );
+
+    transfer_from_vault(&ctx, amount)?;
+    ctx.accounts.claim_status.claimed = true;
+    Ok(())
+}
+```
+
+`transfer_from_vault` adalah tempat terjadinya [Cross Program Invocation
+(CPI)](/developers/docs/core/cpi): program klaim memanggil program SPL Token
+untuk memindahkan token dari vault ke token account milik pengklaim. Karena
+otoritas vault adalah PDA, program menandatangani CPI tersebut dengan seed otoritas
+alih-alih private key. Di Anchor, transfer terlihat seperti ini:
+
+```rust
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        token::Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+Jika rent per klaim penting pada skala Anda, varian bebas rent melacak klaim yang sudah terpakai
+di state Merkle alih-alih di akun tanda terima. Setiap klaim mengirimkan bukti
+eksklusi bahwa leaf-nya belum ada di root klaim-terpakai yang tersimpan beserta
+root yang diperbarui yang memuatnya, program memverifikasi keduanya terhadap jalur sibling yang sama,
+lalu menukar root di tempat. [Program escrow private-channel](https://github.com/solana-foundation/solana-private-channels/blob/main/private-channel-escrow-program/program/src/processor/release_funds.rs)
+dari Solana Foundation
+mengimplementasikan pola ini dengan sparse Merkle tree. Pola ini lebih murah untuk dikelola
+dan menghilangkan hambatan rent bagi pengklaim, dengan konsekuensi klaim diserialkan
+pada akun root dan layanan bukti Anda harus melacak kumpulan klaim terpakai
+yang terus berubah.
+
+### Mengapa arsitektur ini biasanya lebih baik
+
+- Anda hanya membutuhkan satu ekspor saldo kanonis, bukan relay lintas-chain langsung setelah
+  penghentian.
+- Siapa pun dapat mengaudit file klaim yang dipublikasikan dan menghitung ulang root Merkle
+  sebelum peluncuran.
+- Program on-chain tetap kecil: verifikasi bukti, pelepasan token, dan
+  perlindungan replay.
+- Operasi dukungan menjadi lebih sederhana karena setiap klaim yang gagal terkait dengan leaf,
+  bukti, dan alamat penerima tertentu.
+
+### Kebijakan token yang tidak diklaim
+
+| Kebijakan | Deskripsi | Konsekuensi |
+| --- | --- | --- |
+| Bakar | Saldo yang tidak diklaim hilang setelah jendela klaim berakhir. | Sederhana tetapi menghukum. |
+| Treasury komunitas | Saldo yang tidak diklaim dipindahkan ke kendali multisig atau DAO. | Fleksibel tetapi sensitif secara politis. |
+| Escrow klaim diperpanjang | Tahan saldo untuk periode klaim yang lebih panjang di bawah escrow yang diatur tata kelola. | Ramah pengguna tetapi lebih banyak pekerjaan operasional. |
+| Escrow program permanen | Biarkan saldo yang tidak diklaim tetap dapat diklaim di escrow program selamanya, tanpa batas waktu. | Paling tidak merugikan pengguna, tetapi suplai beredar "sebenarnya" tetap tidak pasti secara permanen. |
+| Klaim yang menyusut | Bangun faktor peluruhan ke dalam program klaim: misalnya, 100% alokasi pada tahun pertama, lalu menurun secara linier hingga nol pada tahun kedua. | Menciptakan urgensi tanpa batas waktu yang tiba-tiba, tetapi menambah logika program dan tetap membutuhkan tujuan bagi sisa yang meluruh. |
+
+Jendela klaim berbasis escrow yang panjang atau permanen biasanya merupakan pilihan yang
+paling tidak merugikan bagi pengguna nyata.
+
+## Penautan alamat [#address-linking]
+
+Pengguna Cosmos biasanya memegang alamat akun berenkode Bech32 yang didukung kunci secp256k1,
+sedangkan wallet Solana menggunakan [kunci
+publik](/developers/docs/references/terminology#public-key-pubkey) Ed25519 berenkode base58. Keduanya tidak dapat
+diturunkan satu dari yang lain, sehingga setiap klaim memerlukan cara untuk membuktikan bahwa orang yang
+menerima token di Solana mengendalikan akun Cosmos dalam snapshot.
+
+Pisahkan lapisan-lapisan ini dalam desain Anda: Bech32 adalah format alamat, kunci
+akun Cosmos biasanya secp256k1 untuk penandatanganan transaksi, dan kunci konsensus
+validator adalah identitas yang sama sekali berbeda. Jangan berasumsi kunci validator
+atau identitas operator node harus dipetakan ke klaim pengguna.
+
+Ada dua cara untuk menautkan alamat. Banyak migrasi menawarkan keduanya.
+
+|  | Pra-registrasi | Klaim tanda tangan |
+| --- | --- | --- |
+| Kapan holder bertindak | Sebelum snapshot, di Cosmos | Setelah snapshot, di Solana |
+| Isi leaf | Penerima di Solana | Alamat Cosmos |
+| Yang diperiksa program klaim | Penanda tangan adalah penerima di leaf | Tanda tangan secp256k1 dari kunci Cosmos atas penerima di Solana |
+| Persyaratan wallet | Wallet Cosmos apa pun sebelum penghentian | Wallet Cosmos yang dapat menandatangani data arbitrer (ADR-036), seperti `signArbitrary` milik Keplr |
+| Holder yang melewatkannya | Memerlukan jalur cadangan | Dapat mengklaim kapan saja selama program mengizinkan |
+
+### Opsi 1: pra-registrasi
+
+Sebelum snapshot, biarkan pengguna mendaftarkan alamat Solana mereka di Cosmos sehingga
+artefak migrasi sudah berisi tujuan yang dimaksud. Program klaim
+lalu hanya memeriksa bahwa penanda tangan cocok dengan penerima di leaf.
+
+#### Contoh: catatan pra-registrasi
+
+```json
+{
+  "cosmos_address": "osmo1...",
+  "solana_address": "7Yp...base58...",
+  "snapshot_height": 12345678,
+  "nonce": "migration-v1"
+}
+```
+
+### Opsi 2: klaim tanda tangan dengan kunci Cosmos
+
+Holder menandatangani pesan dengan kunci Cosmos asli mereka yang menyebutkan wallet Solana
+yang akan dibayar. Program klaim memulihkan kunci publik secp256k1 dari tanda tangan
+tersebut, menurunkan alamat Cosmos darinya, dan memeriksa bukti Merkle untuk
+alamat itu. Tidak ada yang perlu dilakukan sebelum snapshot, dan transaksi dapat
+dibayar oleh siapa pun, karena penerima manfaat ditetapkan oleh tanda tangan.
+
+Gunakan format ADR-036 yang sudah didukung wallet Cosmos untuk menandatangani data
+arbitrer. Wallet menandatangani hash SHA-256 dari sign doc amino JSON berikut:
+
+```json
+{
+  "account_number": "0",
+  "chain_id": "",
+  "fee": { "amount": [], "gas": "0" },
+  "memo": "",
+  "msgs": [
+    {
+      "type": "sign/MsgSignData",
+      "value": {
+        "data": "BASE64(claim:SOLANA_BENEFICIARY:ROOTS_COMMITMENT_HEX:CLAIM_PROGRAM_ID)",
+        "signer": "osmo1..."
+      }
+    }
+  ],
+  "sequence": "0"
+}
+```
+
+Sign doc di atas diberi indentasi agar mudah dibaca. Wallet menandatangani string byte
+yang berbeda: dokumen yang sama sebagai JSON ringkas tanpa spasi, dengan kunci diurutkan
+secara alfabet di setiap tingkat, dan `data` sebagai base64 standar dengan padding. Program
+Anda harus membangun ulang byte persis seperti itu sebelum hashing, atau tanda tangan wallet
+yang valid akan gagal diverifikasi. Periksa implementasi Anda terhadap test
+vector ini:
+
+```text
+Payload (UTF-8):
+claim:9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin:00000000000000000000000000000000000000000000000000000000000000aa:Claim1111111111111111111111111111111111111
+
+Signer:
+osmo1example
+
+Signed bytes (compact JSON, keys sorted, data as padded standard base64):
+{"account_number":"0","chain_id":"","fee":{"amount":[],"gas":"0"},"memo":"","msgs":[{"type":"sign/MsgSignData","value":{"data":"Y2xhaW06OXhRZVd2RzgxNmJVeDlFUGpIbWFUMjN5dlZNMlpXYnJycFpiOVB1c1ZGaW46MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhYTpDbGFpbTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=","signer":"osmo1example"}}],"sequence":"0"}
+
+SHA-256 of the signed bytes:
+09a87f23fa7dd8b180b992efb6fd8c4f1616844e230c8cb785495b211c397ea9
+```
+
+Masukkan semua yang harus di-commit oleh tanda tangan ke dalam payload: penerima manfaat,
+commitment terhadap root snapshot, dan ID program klaim. Tanpa dua yang terakhir,
+tanda tangan untuk satu deployment atau dataset dapat di-replay terhadap yang lain. Sisi program menggunakan syscall
+[`sol_secp256k1_recover`](/developers/docs/core/programs/syscall-reference):
+
+```rust
+// Sketch of the claim check. Helpers such as adr036_sign_doc, is_high_s,
+// compress, hash160, and hash_leaf are yours to implement. adr036_sign_doc must
+// return the exact compact, sorted-key bytes shown in the test vector above.
+let payload = format!(
+    "claim:{}:{}:{}",
+    beneficiary,               // Solana wallet that receives the tokens
+    hex(&roots_commitment),    // ties the signature to this snapshot
+    crate::ID,                 // ties the signature to this program
+);
+let digest = sha256(adr036_sign_doc(&cosmos_address, payload.as_bytes()).as_bytes());
+
+require!(!is_high_s(&signature), ClaimError::MalleableSignature);
+let key = secp256k1_recover(&digest, recovery_id, &signature)
+    .map_err(|_| ClaimError::BadSignature)?;
+
+// A Cosmos account address is RIPEMD160(SHA256(compressed public key)).
+require!(
+    hash160(&compress(&key.to_bytes())) == cosmos_address_bytes,
+    ClaimError::WrongSigner
+);
+require!(
+    verify_proof(root, hash_leaf(index, &cosmos_address_bytes, amount), &proof),
+    ClaimError::InvalidProof
+);
+```
+
+Detail yang penting di produksi:
+
+- **Tolak tanda tangan high-S** sebelum pemulihan agar setiap klaim memiliki tepat satu
+  tanda tangan yang valid.
+- **Coba kedua recovery ID** ketika wallet tidak mengembalikannya. Pemulihan
+  murah dibandingkan klaim yang gagal.
+- **Tangani akun yang belum pernah mengirim transaksi.** Kunci publik mereka tidak ada di
+  chain, sehingga snapshot tidak dapat memuatnya. Commit kunci placeholder di leaf
+  dan terima kunci hasil pemulihan mana pun yang hash-nya cocok dengan alamat.
+- **Akun tanpa kunci yang dapat digunakan**, seperti akun modul dan alamat escrow
+  IBC, tidak dapat menandatangani. Arahkan saldo mereka ke treasury alih-alih membiarkannya
+  tidak dapat diklaim.
+
+Distributor Sentinel mengimplementasikan alur ini secara menyeluruh, termasuk root bersharding
+dan vesting. Lihat `sentinel-programs/programs/distributor` dan crate
+`distributor_adr036` di
+[sentinel-solana](https://github.com/sentinel-official/sentinel-solana).
+
+## Fase 3: Peluncuran di Solana [#launching-on-solana]
+
+### Buat token SPL
+
+[Token SPL](/developers/docs/tokens) memiliki [akun
+mint](/developers/docs/tokens#mint-account) yang menentukan
+desimal, kontrol suplai, dan otoritas token. Sesuaikan presisi token yang dimigrasikan
+secara sengaja, dan tentukan apakah Anda memerlukan [Token
+Program](/developers/docs/references/terminology#token-program) standar atau [Token
+Extensions](/developers/docs/tokens/extensions) untuk fitur seperti biaya
+transfer, metadata, atau kontrol kepatuhan.
+
+```bash Terminal
+solana-keygen new --outfile migration-authority.json
+solana config set --keypair migration-authority.json
+solana config set --url mainnet-beta
+
+spl-token create-token --decimals 6 > token_address.txt
+```
+
+[mainnet-beta](/developers/docs/references/terminology#cluster) adalah cluster
+produksi Solana. Latih peluncuran penuh di validator lokal atau devnet
+sebelum Anda menjalankan perintah ini sungguhan.
+
+Karena Anda memang men-deploy program klaim, pertimbangkan membuat mint
+secara deterministik dari program tersebut alih-alih dari keypair CLI: inisialisasi
+mint pada [PDA](/developers/docs/core/pda) dengan otoritas yang dikendalikan program, sehingga alamat mint diturunkan dari program Anda dan
+penyerahan otoritas menjadi logika program yang eksplisit, bukan langkah operasional. [Contoh program
+create-token](https://github.com/solana-foundation/program-examples/tree/main/tokens/create-token)
+menunjukkan pembuatan mint dari kode program.
+
+### Tambahkan metadata
+
+Tanpa [metadata token](/developers/docs/tokens/metaplex), wallet dan
+agregator akan menampilkan alamat mint yang tidak bermakna. Perbaiki ini sebelum Anda mengarahkan pengguna ke
+chain baru.
+
+Lampirkan dengan [program Metaplex Token
+Metadata](/developers/docs/tokens/metaplex), yang bekerja dengan mint dari
+Token Program maupun Token-2022, atau gunakan [ekstensi
+metadata](/developers/docs/tokens/extensions/metadata) bawaan jika Anda membuat mint
+dengan Token-2022. Jika Anda membuat skrip peluncuran alih-alih menggunakan CLI, [Create a
+Token Mint](/developers/docs/tokens/basics/create-mint) menjelaskan langkah-langkah
+yang sama dalam kode dan menautkan kedua opsi metadata di bagian akhir. Kedua jalur mengarah ke
+file JSON yang Anda hosting:
+
+```json
+{
+  "name": "Your Token Name",
+  "symbol": "TKN",
+  "description": "Migrated from CHAIN_NAME Cosmos chain to Solana.",
+  "image": "https://your-metadata-server.com/logo.png",
+  "external_url": "https://yourproject.com"
+}
+```
+
+### Mint suplai dan kunci otoritas secara sengaja
+
+```bash Terminal
+spl-token create-account MINT_ADDRESS
+spl-token mint MINT_ADDRESS 1000000000
+spl-token authorize MINT_ADDRESS mint --disable
+spl-token authorize MINT_ADDRESS freeze --disable
+```
+
+Otoritas mint dapat membuat lebih banyak token, dan otoritas freeze dapat membekukan token
+account. Cabut [otoritas](/developers/docs/references/terminology#authority) ini
+hanya setelah Anda memverifikasi suplai, kustodi vault, dan penanda tangan operasional. Menonaktifkannya adalah
+tindakan satu arah.
+
+### Multisig, daftar token, dan likuiditas
+
+- Pindahkan kendali treasury dan vault migrasi ke multisig seperti
+  [Squads](https://squads.xyz).
+- Lakukan bridge aset treasury yang Anda butuhkan sejak hari pertama: USDC native berpindah dari Cosmos
+  (Noble) ke Solana melalui [Cross-Chain Transfer
+  Protocol](https://developers.circle.com/cctp) milik Circle, sedangkan aset lain memerlukan
+  rute bridge mapan yang sudah Anda uji coba terlebih dahulu dengan transfer kecil.
+- Danai dompet operasional dengan SOL mainnet untuk deploy, rent, dan fee payer
+  sebelum minggu cutover, dan tinjau [halaman hibah dan pendanaan Solana Foundation](https://solana.org/grants-funding) untuk program dukungan ekosistem.
+- Kirimkan metadata token ke venue dan registry yang akan diandalkan pengguna Anda.
+- Berikan likuiditas awal pada setidaknya satu venue likuiditas yang bermakna sebelum lonjakan migrasi dimulai.
+
+## Fase 4: Migrasi smart contract / program [#program-migration]
+
+Penulisan ulang kontrak itu sendiri dibahas dalam [panduan migrasi CosmWasm](/developers/docs/migrate-to-solana/cosmos/cosmwasm). Secara operasional, fase
+ini membahas keputusan tentang state chain live mana yang harus dipertahankan dan bagaimana state tersebut akan
+direpresentasikan sebagai akun Solana.
+
+### Kategorikan setiap kontrak dan modul
+
+```text
+Category A - Migrate with state
+Category B - Migrate logic only
+Category C - Deprecate
+Category D - Replace with native Solana equivalents
+```
+
+Untuk semua yang termasuk Kategori A, rancang [tata letak
+akun](/developers/docs/core/accounts) target sebelum menulis job migrasi. Program
+Solana adalah executable tanpa state, sehingga saldo, posisi, jadwal,
+dan konfigurasi yang harus bertahan lama harus berada di akun yang dimiliki oleh program terkait.
+
+### Migrasi vesting
+
+Kewajiban finansial seperti jadwal vesting memerlukan penanganan yang tepat. Ekspor
+secara eksplisit dan inisialisasi state Solana yang setara, bukan spreadsheet ad-hoc.
+Di [Anchor](/developers/docs/references/terminology#anchor), framework Rust
+untuk program Solana, `#[account]` menandai struct yang akan diserialisasi ke dalam
+akun Solana.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.wasm.contracts' |   python3 extract_vesting.py > vesting_positions.json
+```
+
+```rust
+#[account]
+pub struct VestingSchedule {
+    pub recipient: Pubkey,
+    pub total_amount: u64,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+    pub claimed_amount: u64,
+    pub bump: u8,
+}
+```
+
+Program di sekitar state tersebut membutuhkan dua instruksi: instruksi pendanaan yang
+mengunci token dan instruksi klaim yang hanya melepaskan jumlah yang telah
+terbuka seiring waktu.
+
+- **`create_new_vest`:** validasi jadwal sebelum menuliskannya: jumlah di atas
+  nol, `start_timestamp` sebelum `end_timestamp`, dan penerima yang cocok dengan
+  data Cosmos yang diekspor. Inisialisasi [PDA](/developers/docs/core/pda)
+  jadwal dari seed yang stabil seperti `[b"vesting",
+  recipient]`, simpan bump, atur `claimed_amount` ke nol, dan transfer
+  seluruh alokasi ke vault yang dimiliki oleh otoritas PDA program dalam transaksi
+  yang sama, sehingga jadwal tidak pernah ada tanpa dana.
+- **`claim_vest`:** wajibkan pengklaim menandatangani dan cocok dengan `schedule.recipient`,
+  baca waktu saat ini dari sysvar Clock, dan hitung jumlah yang sudah vested
+  dengan checked math: interpolasi linear antar timestamp, ditambah aturan
+  cliff apa pun yang Anda ekspor. Bayarkan `vested - claimed_amount`, perbarui
+  `claimed_amount` sebelum mentransfer dari vault melalui PDA signer, dan
+  tolak klaim jika tidak ada yang baru di-vest.
+
+Anda tidak perlu merancang ini dari nol. [Proyek token-vesting](https://github.com/solana-developers/developer-bootcamp-2024/tree/main/project-8-token-vesting)
+dari bootcamp developer Solana
+adalah program Anchor yang dapat dibangun dengan bentuk instruksi persis seperti ini (membuat
+akun jadwal, lalu klaim berbasis Clock dengan penanganan cliff), dan
+[program token-vesting](https://github.com/Bonfida/token-vesting) milik Bonfida adalah implementasi yang diaudit
+Kudelski dan sudah di-deploy di mainnet. Jika jadwal yang Anda ekspor
+berbentuk standar cliff-plus-linear, pertimbangkan juga memuatnya ke produk vesting
+yang sudah ada seperti [Jupiter Lock](https://lock.jup.ag) atau
+[Streamflow](https://streamflow.finance) alih-alih mengoperasikan program kustom.
+
+Jika akun vesting menjadi bagian dari migrasi token, Anda juga dapat membawanya
+dalam klaim itu sendiri. Leaf Sentinel menyimpan jumlah likuid, jumlah terkunci, dan
+hash jadwal vesting. Saat klaim, program membayarkan bagian likuid,
+memeriksa jadwal terhadap hash, dan membuka akun vesting untuk bagian
+yang terkunci, yang dapat dipicu siapa pun untuk melepaskan token yang sudah terbuka kepada penerima manfaat.
+Jadwal besar diunggah secara bertahap ke akun buffer terlebih dahulu, karena
+tidak muat dalam satu transaksi.
+
+### Migrasi NFT
+
+Metadata CW721 lebih mirip dengan metadata Solana daripada yang terlihat. Token CW721 menunjuk ke
+JSON off-chain melalui `token_uri` (atau menyimpan field yang sama on-chain dalam
+ekstensi metadata-nya), dan field tersebut mengikuti standar gaya OpenSea.
+[JSON Metaplex](https://www.metaplex.com/docs/smart-contracts/core/json-schema#json-schema-fields)
+memiliki field inti yang sama, sehingga `name`, `description`, `image`, `animation_url`,
+`external_url`, dan `attributes` biasanya dapat dibawa tanpa perubahan; `token_uri`
+yang sudah ada dan berformat benar sering kali dapat digunakan kembali apa adanya.
+
+Petakan perbedaannya dengan sengaja: JSON Metaplex juga mengharapkan `category` dan array
+`properties.files` dengan URI dan tipe MIME untuk setiap file; konfigurasi royalti
+pindah dari JSON ke pengaturan royalti onchain seperti
+Metaplex Core Royalties Plugin; dan field khusus CW721 seperti `background_color`
+dan `youtube_url` tidak memiliki padanan langsung. Host ulang metadata atau media apa pun yang tidak
+Anda kendalikan ke penyimpanan yang tahan lama sebelum chain sumber dihentikan.
+
+- Pilih [standar NFT atau aset digital
+  Solana](/developers/docs/tokens/metaplex) sebelum menulis logika klaim. Untuk
+  koleksi besar, [NFT terkompresi Bubblegum](https://www.metaplex.com/docs/smart-contracts/bubblegum-v2) menjaga
+  biaya minting massal tetap terjangkau (sekitar 5 SOL secara keseluruhan untuk sejuta aset),
+  tetapi dompet dan marketplace membacanya melalui indexer DAS-API, bukan melalui
+  pengambilan akun biasa, jadi pastikan dulu tooling target Anda mendukungnya.
+- Pertahankan provenance dan identifier secara sengaja jika integrasi eksternal
+  bergantung padanya.
+- Distribusikan dengan pola Merkle yang sama seperti pengklaim token: snapshot kepemilikan CW721
+  sebagai leaf `{contract, token_id, owner, solana_address}`, publikasikan
+  root, dan biarkan setiap pemilik mengklaim mint aset Solana yang sesuai (untuk
+  aset terkompresi, instruksi klaim melakukan mint melalui CPI ke Bubblegum).
+
+### Posisi DeFi
+
+**Posisi likuiditas:** snapshot saldo LP dan rasio aset yang harus
+dipenuhi saat migrasi. Putuskan apakah pengguna menerima posisi LP yang dimigrasikan,
+aset dasar, atau entri program likuiditas baru di Solana.
+
+**Pinjam-meminjam:** snapshot kolateral, kewajiban, dan state risiko.
+Selesaikan piutang macet dan pengecualian kebijakan sebelum migrasi agar Anda tidak
+mengimpor insolvensi ke lingkungan baru.
+
+**Delegasi dan reward:** tentukan bagaimana staking, unbonding yang tertunda, dan
+reward yang terakumulasi dipetakan ke produk di sisi Solana.
+
+### Apa yang biasanya tidak bermigrasi 1:1
+
+- **Operasi validator:** aplikasi Anda tidak lagi memiliki set validator khusus
+  setelah pindah.
+- **Channel IBC dan state klien:** keduanya memerlukan rencana integrasi lintas chain baru
+  alih-alih porting secara harfiah.
+- **Internal modul:** parameter modul Cosmos dan tata letak store jarang dapat dipetakan
+  dengan mulus ke tata letak akun Solana.
+- **Asumsi indexer:** dashboard dan tooling dukungan biasanya memerlukan model baca
+  baru yang dibangun di sekitar akun dan log Solana.
+
+### Batasan Solana yang perlu direncanakan
+
+- **Program tidak memiliki state:** data migrasi yang harus bertahan lama harus berada di akun, bukan
+  di dalam executable.
+- **Alokasi akun ada biayanya:** ukuran akun, rent, dan strategi resize
+  memengaruhi desain migrasi maupun pengalaman pengguna.
+- **Amplop transaksi terbatas:** klaim besar, payload bukti, atau
+  job fan-out mungkin perlu dipecah ke beberapa instruksi atau batch.
+- **Compute per transaksi terbatas:** verifikasi yang mahal atau alur multi-program
+  memerlukan penganggaran dan profiling sebelum rollout produksi.
+- **Job operasional harus dapat dimulai ulang:** migrasi besar harus mengasumsikan
+  percobaan ulang, penyelesaian parsial, dan eksekusi yang dapat dilanjutkan.
+- **Model baca sering berpindah ke off-chain:** dashboard, audit, dan tool dukungan
+  biasanya bergantung pada data akun yang diindeks, bukan entrypoint kueri on-chain.
+
+## Fase 5: Migrasi tata kelola [#governance-migration]
+
+[Realms](https://realms.today) adalah antarmuka utama pengelolaan DAO dan treasury
+untuk Solana. Realms berjalan di atas [SPL
+Governance](https://github.com/solana-labs/solana-program-library/tree/master/governance),
+program tata kelola Solana, dan menyediakan alur proposal, konfigurasi
+pemungutan suara, treasury DAO, dan eksekusi terkelola untuk tindakan seperti
+transfer treasury dan [upgrade
+program](/developers/docs/core/programs/program-deployment).
+
+Jika chain Cosmos Anda menggunakan tata kelola on-chain untuk signaling, kendali treasury,
+atau persetujuan upgrade, tujuan native Solana yang paling mendekati biasanya adalah Realm
+ditambah satu atau lebih treasury yang dikelola tata kelola. Migrasi ini tidak satu-ke-satu: tata kelola Cosmos
+mengendalikan state chain, sedangkan tata kelola Solana biasanya mengendalikan
+aset, otoritas program, dan alur kerja operasional.
+
+| Model Cosmos | Tujuan di Solana |
+| --- | --- |
+| Proposal teks | Snapshot atau proses tata kelola off-chain lainnya |
+| Perubahan parameter | Program admin yang dikelola tata kelola atau otoritas program yang dikendalikan multisig |
+| Proposal upgrade | Squads atau alur upgrade-authority terkontrol yang serupa |
+| Community pool | Realms atau multisig treasury |
+
+### Realms vs. Squads
+
+Keduanya sering disebut sebagai pengelolaan treasury, sehingga mudah tertukar.
+Keduanya menyelesaikan masalah yang berbeda:
+
+- **[Realms](https://realms.today) adalah tata kelola berbobot token.** Kekuatan suara
+  berasal dari token komunitas (atau dewan) yang disetor ke Realm, proposal
+  dipilih oleh pemegang token, dan proposal yang lolos mengeksekusi instruksinya
+  on-chain. Ini adalah analog terdekat dari modul `x/gov` Cosmos dan community
+  pool.
+- **[Squads](https://squads.xyz) adalah multisig.** Sekumpulan kecil key anggota yang dikenal
+  menyetujui transaksi berdasarkan ambang M-of-N; tanpa pemungutan suara token.
+  Ini adalah alat untuk kustodi operasional: operasi treasury sehari-hari,
+  otoritas upgrade program, serta otoritas mint atau freeze.
+
+Kebanyakan tim akhirnya menggunakan keduanya: keputusan skala komunitas dan treasury
+komunitas berada di Realm, sedangkan otoritas operasional dan dana kerja berada di
+multisig Squads yang akuntabel kepada DAO.
+
+### Cara memigrasikan tata kelola dengan rapi
+
+- Buat DAO baru di Realms sebelum atau bersamaan dengan peluncuran token agar kendali treasury
+  dan otoritas program tidak berada pada signer sementara lebih lama dari
+  yang diperlukan.
+- Putuskan apakah kekuatan tata kelola berasal dari token komunitas yang dimigrasikan, token
+  dewan, atau struktur ganda di mana dewan yang lebih kecil menangani operasi
+  mendesak.
+- Pindahkan aset treasury, otoritas mint, otoritas freeze, dan otoritas upgrade
+  ke akun yang dikelola tata kelola secara sengaja, alih-alih membiarkannya di dompet deployer.
+- Tulis ulang tipe proposal Cosmos yang berulang sebagai tindakan Solana yang eksplisit: transfer
+  treasury, pembaruan parameter melalui program admin, dan upgrade program
+  melalui eksekusi terkelola.
+
+### Pemetaan praktis
+
+Otoritas upgrade adalah signer yang diizinkan mengganti kode executable
+program Solana yang dapat di-upgrade. Proposal software-upgrade Cosmos biasanya menjadi
+proposal upgrade program Solana setelah otoritas tersebut dipindahkan ke
+tata kelola. Keputusan treasury dan community pool biasanya menjadi proposal
+treasury Realms yang dieksekusi oleh dompet yang dikelola tata kelola.
+
+Pilihan desain utamanya adalah siapa yang dapat mengusulkan dan siapa yang dapat memveto. Banyak migrasi
+memulai dengan Realm yang dikendalikan dewan demi keamanan, lalu berkembang ke
+pemungutan suara token yang lebih luas setelah token, treasury, dan otoritas program sudah mapan
+di Solana.
+
+## Fase 6: Migrasi pengguna & komunikasi [#user-migration]
+
+### Rencana komunikasi
+
+Ini adalah rencana yang Anda susun selama [perencanaan dan
+pengumuman](#planning-announcement), kini dijalankan dengan tanggal nyata. Hari 0 adalah
+pengumuman publik.
+
+| Kanal | Waktu | Tujuan |
+| --- | --- | --- |
+| Postingan blog | Hari 0 | Alasan lengkap, jadwal, dan mekanisme migrasi |
+| Discord, Telegram, X | Hari 0 | Pengumuman singkat dan jadwal pengingat |
+| Email | Hari 0 | Pemberitahuan langsung kepada pengguna dan mitra yang dikenal |
+| Banner di situs, aplikasi, dan explorer | Hari 0 hingga halt | Hitung mundur permanen dan tautan ke halaman informasi migrasi kanonis |
+| Penjangkauan validator dan exchange | Sebelum peluncuran publik | Pemberitahuan operasional dan koordinasi cutover |
+
+### Persyaratan portal migrasi
+
+- Hubungkan dompet Cosmos dan Solana dalam alur yang sama. Di sisi Solana,
+  [wallet-adapter](https://github.com/anza-xyz/wallet-adapter) adalah
+  integrasi React yang sudah mapan, dan [contoh react-app @solana/kit](https://github.com/anza-xyz/kit/tree/main/examples/react-app)
+  menunjukkan alur connect dan sign-in
+  lengkap yang dibangun dengan hook wallet-standard yang lebih baru.
+- Tampilkan kelayakan dan jumlah yang dapat diklaim dari snapshot kanonis.
+- Dukung opsi penautan alamat pilihan Anda: tampilkan tujuan yang sudah didaftarkan sebelumnya,
+  atau minta tanda tangan ADR-036 dari dompet Cosmos untuk [klaim
+  tanda tangan](#address-linking).
+- Sediakan pelacakan status, tanda tangan transaksi, dan jejak audit yang dapat
+  dilihat pengguna.
+
+Portal adalah frontend untuk program klaim dari [Arsitektur Migrasi
+Token](#token-migration-architecture): portal mencari leaf pengguna di
+file klaim yang dipublikasikan, mengambil bukti Merkle, mengirimkan transaksi klaim,
+dan menampilkan tanda tangan yang dihasilkan sebagai jejak audit.
+
+### Koordinasi exchange
+
+Platform kustodial memerlukan alamat mint baru, rasio konversi, tanggal cutover,
+transaksi uji, dan kontak teknis yang nyata. Exchange besar biasanya memerlukan
+pemberitahuan lebih awal daripada komunitas Anda.
+
+## Fase 7: Penonaktifan infrastruktur Cosmos [#decommissioning]
+
+### Inventarisasi semuanya terlebih dahulu
+
+Di Solana, layanan [RPC](/developers/docs/rpc) menyediakan data akun dan transaksi
+kepada dompet, indexer, dashboard, dan tool dukungan. Biarkan infrastruktur Cosmos
+RPC, LCD, gRPC, dan explorer tetap online secukupnya agar pengguna dapat memverifikasi riwayat
+selama produk di sisi Solana menjadi sumber kebenaran.
+
+```text
+Validators:
+  - primary validator
+  - sentry nodes
+  - seed nodes
+
+API and RPC:
+  - public RPC
+  - LCD or REST
+  - gRPC
+  - websocket
+
+Indexers and explorers:
+  - Mintscan, Big Dipper, internal explorer
+
+Relayers:
+  - Hermes or Go Relayer instances
+
+Storage and DNS:
+  - databases
+  - snapshots
+  - subdomains
+```
+
+### Arsipkan sebelum dimatikan
+
+```bash Terminal
+tar -czf chain-archive-final-$(date +%Y%m%d).tar.gz ~/.chain/
+aws s3 cp chain-archive-final-*.tar.gz s3://your-archive-bucket/
+
+chaind export --height=HALT_HEIGHT > final_state_archive.json
+gzip final_state_archive.json
+aws s3 cp final_state_archive.json.gz s3://your-archive-bucket/
+```
+
+Arsip ini penting untuk dukungan hukum, sengketa pengguna, auditabilitas treasury,
+dan verifikasi historis.
+
+### Urutan penonaktifan
+
+1. Hentikan relayer.
+2. Hentikan validator dan ekspor state akhir.
+3. Biarkan layanan RPC atau LCD read-only tetap aktif cukup lama agar pengguna dan explorer
+   dapat mengkueri riwayat.
+4. Arahkan domain aplikasi lama ke produk Solana yang baru.
+5. Pindahkan infrastruktur lama ke status arsip atau pensiun yang eksplisit alih-alih
+   mematikannya begitu saja secara diam-diam.
+
+### Pembersihan registry dan DNS
+
+- Perbarui chain-registry dan dokumentasi publik untuk menandai chain sebagai dipensiunkan.
+- Beri tahu operator relayer dan counterparty.
+- Alihkan atau pensiunkan domain RPC, LCD, dan aplikasi lama sesuai jadwal yang diketahui.
+- Tandai identifier token lama sebagai deprecated di platform data pasar jika
+  memungkinkan.
+
+## Daftar periksa migrasi lengkap [#full-migration-checklist]
+
+### Keputusan dan perencanaan
+
+- Selaraskan secara internal mengenai chain tujuan, cakupan migrasi, dan jendela halt.
+- Selesaikan tinjauan hukum dan inventarisasi aset.
+- Klasifikasikan kontrak dan modul sebagai dimigrasikan, diganti, atau di-deprecate.
+- Audit channel IBC, relayer, counterparty, validator, dan dependensi
+  exchange.
+
+### Komunitas dan komunikasi
+
+- Publikasikan alasan di forum sebelum tindakan tata kelola yang mengikat.
+- Koordinasikan exchange, validator, relayer, dan counterparty sebelum
+  lonjakan publik.
+- Publikasikan jadwal pengingat berulang dengan tanggal dan height yang tepat.
+
+### Penutupan Cosmos
+
+- Tetapkan dan verifikasi halt height di seluruh validator.
+- Jeda relayer dan urai IBC jika diperlukan.
+- Ekspor state akhir dan turunkan ledger saldo dan hak yang kanonis.
+- Arsipkan data node dan artefak state ke penyimpanan yang tahan lama.
+
+### Peluncuran SPL dan mekanisme migrasi
+
+- Buat mint token, metadata, akun treasury, dan control plane
+  multisig.
+- Pastikan halt dan klaim adalah jalur yang tepat; bandingkan dengan [bridge
+  IBC](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge).
+- Pilih opsi penautan alamat: pra-registrasi, klaim tanda tangan, atau
+  keduanya.
+- Tentukan kebijakan token yang tidak diklaim sebelum peluncuran.
+- Deploy dan uji coba program klaim atau bridge.
+
+### Migrasi tata kelola
+
+- Buat Realm baru, dewan, dan akun treasury yang dikelola tata kelola sebelum menyerahkan
+  otoritas penting.
+- Pindahkan otoritas mint, otoritas freeze, kendali treasury, dan otoritas upgrade
+  program ke sistem tata kelola yang dipilih.
+- Tentukan tindakan mana yang memerlukan pemungutan suara token, persetujuan dewan, atau eksekusi
+  multisig selama masa transisi.
+
+### Migrasi program dan produk
+
+- Bangun ulang kewajiban berstate seperti vesting, escrow, dan reward
+  secara sengaja.
+- Tulis ulang frontend dan tooling dukungan untuk dompet Solana dan semantik
+  transaksi.
+
+### Operasi pasca-migrasi
+
+- Pantau tingkat penyelesaian klaim dan antrean dukungan.
+- Publikasikan laporan pasca-migrasi dengan total, tenggat, dan kebijakan sisa.
+- Pensiunkan atau arsipkan infrastruktur Cosmos yang tersisa sesuai jadwal publik.
+
+## Belajar dari tim lain [#learn-from-others]
+
+#### Apa yang berhasil dalam migrasi sebelumnya
+
+- Jendela migrasi satu arah dengan tenggat publik dan koordinasi exchange
+  menciptakan urgensi dan tingkat penyelesaian yang tinggi.
+- Proses request-for-proposal atau evaluasi publik memberi komunitas kerangka
+  keputusan yang nyata, bukan pengumuman yang asal-asalan.
+- Masa pemberitahuan yang panjang, 60 hingga 90 hari, mengurangi saldo yang terlantar dan kekacauan
+  dukungan.
+- Pengarsipan state chain menjaga auditabilitas dan data dukungan historis.
+
+#### Apa yang gagal
+
+- Jendela pemberitahuan yang singkat membuat sebagian suplai yang signifikan terlantar.
+- Melewatkan koordinasi exchange membuat pengguna kustodial tertinggal.
+- Tim yang gagal mengarsipkan state kehilangan catatan otoritatif tentang saldo
+  dan riwayat protokol.
+
+## Studi kasus: Sentinel [#case-study-sentinel]
+
+Sentinel menjalankan VPN terdesentralisasi di chain Cosmos SDK miliknya sendiri dan memindahkannya
+ke Solana dengan jalur ini. Kodenya open source di
+[sentinel-solana](https://github.com/sentinel-official/sentinel-solana), sebuah
+monorepo berisi program, Go SDK, klien, daemon, dan tooling snapshot. Tidak ada
+deployment mainnet yang dipublikasikan saat panduan ini ditulis, jadi periksa
+repositori untuk status terkini.
+
+### Apa yang mereka bangun
+
+- **Program dVPN** yang menggantikan modul node, provider, plan, dan
+  subscription milik chain, dengan payment channel escrow antara pengguna dan node.
+- **Program distributor** yang membayarkan snapshot akhir dari vault
+  Token-2022, dengan klaim tanda tangan, 128 root Merkle yang di-shard, bitmap klaim per
+  shard, dan vesting yang dibawa dalam leaf.
+- **Tool snapshot dalam Go** yang mengautentikasi state halt terhadap
+  set validator dan merekonsiliasi setiap leaf terhadap total suplai.
+- **Klien Go** yang dihasilkan dari IDL program pada setiap build, digunakan oleh
+  SDK dan daemon melalui solana-go.
+
+### Pilihan desain yang layak ditiru
+
+- **Tanpa pra-registrasi.** Pemegang menandatangani dengan key Cosmos mereka setelah
+  snapshot, dan tanda tangan tersebut menetapkan penerima manfaat Solana, sehingga orang lain dapat
+  membayar biaya transaksi.
+- **Setup yang memeriksa dirinya sendiri.** Langkah genesis terakhir menolak berjalan kecuali
+  root cocok dengan komitmen yang diharapkan, vault menyimpan tepat total yang dapat diklaim,
+  vault ditambah treasury sama dengan suplai mint, dan otoritas mint dan freeze
+  sudah dicabut.
+- **Koreksi hanya sebelum finalisasi.** Total dan bitmap dapat diperbaiki
+  selama penyiapan. Setelah langkah terakhir, tidak ada instruksi admin yang dapat mengubah
+  klaim. Otoritas upgrade program tetap ada, jadi simpanlah di
+  multisig.

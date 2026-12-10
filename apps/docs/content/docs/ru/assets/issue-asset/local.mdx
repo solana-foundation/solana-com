@@ -1,0 +1,239 @@
+---
+title: "Запустите на своём компьютере"
+description: "Создайте ограниченный актив из терминала в Surfpool или devnet, одобрите держателей и сами протестируйте заблокированный перевод, паузу и восстановление."
+---
+
+import Stepper from "/snippets/paths/en/issue-asset/stepper-3.mdx";
+import Config from "/snippets/examples/paths/assets/issue-asset/config.mdx";
+import Create from "/snippets/examples/paths/assets/issue-asset/create.mdx";
+import Approve from "/snippets/examples/paths/assets/issue-asset/approve.mdx";
+import Blocked from "/snippets/examples/paths/assets/issue-asset/blocked.mdx";
+import RunScript from "/snippets/examples/paths/assets/issue-asset/run.mdx";
+import Confidential from "/snippets/examples/paths/assets/issue-asset/confidential.mdx";
+import ConfidentialRun from "/snippets/examples/paths/assets/issue-asset/confidential-run.mdx";
+import Rpc from "/snippets/concepts/en/rpc.mdx";
+import Rent from "/snippets/concepts/en/rent.mdx";
+
+<Stepper />
+
+На этом шаге код из первых двух шагов переносится в ваш собственный проект
+из пяти файлов: помощник подключения, актив, одобрение держателей, переводы,
+проверяющие правила, и скрипт, который запускает всё по порядку. Необязательный
+конфиденциальный вариант в конце добавляет ещё два файла. Вывод под каждым блоком
+получен в локальной сети Surfpool.
+
+## 1. Создайте проект и установите пакеты
+
+Нужен Node.js 20.18 или новее. Скрипты используют `await` верхнего уровня и
+`import.meta.url`, поэтому в `package.json` должно быть `"type": "module"`, что
+задаёт вторая команда. Примеры протестированы с `@solana/kit` 8.4,
+`@solana-program/token-2022` 0.19 и `@solana-program/system` 0.15.
+
+```bash Terminal
+mkdir issue-asset && cd issue-asset
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token-2022 @solana-program/system
+npm install --save-dev tsx
+```
+
+## 2. Выберите сеть
+
+Код берёт сеть из двух переменных окружения и использует devnet, если
+они не заданы.
+
+- **Локально:** установите [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+  и запустите `surfpool start`. Затем задайте `RPC_URL=http://127.0.0.1:8899` и
+  `RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900`. Именно отсюда взят вывод на этих
+  страницах.
+- **Devnet:** оставьте обе переменные незаданными. Пополните кошелёк эмитента (ключевой
+  файл создаётся на шаге 7) бесплатными SOL из devnet через [Solana Faucet](https://faucet.solana.com/),
+  чтобы оплачивать комиссии и депозиты за аккаунты.
+
+<Rpc />
+
+## 3. Добавьте помощник подключения
+
+`send` собирает транзакцию из списка инструкций, подписывает её, отправляет и
+ждёт подтверждения. При сбое он сохраняет в ошибке подпись и сообщение, так что
+вы можете найти транзакцию и расшифровать ошибку программы.
+
+<Config />
+
+## 4. Создайте актив
+
+Сохраните это как `create-asset.ts`. Это код из предыдущего шага.
+
+<Create />
+
+Создание минта стоит сетевую комиссию плюс возвращаемый депозит за хранение данных
+mint account. Комиссия составила 10,000 lamports за две подписи: эмитента
+и нового mint account.
+
+<Rent />
+
+## 5. Одобрите держателей
+
+Сохраните это как `approve-holder.ts`. `openAccount` создаёт токен-аккаунт держателя,
+который изначально заморожен. `approveHolder` размораживает его с помощью freeze authority
+и, если передать сумму, в той же транзакции минтит на него LSF. Суммы
+указываются в базовых единицах: при 6 знаках после запятой `1_000_000_000n` — это 1000 LSF.
+
+<Approve />
+
+Вызывайте `approveHolder` только после успешной KYC-проверки. Чтобы автоматически одобрять адреса
+из списка разрешённых, используйте [Token ACL](/developers/docs/tokenization/token-acl). Чтобы
+отозвать одобрение, снова заморозьте аккаунт с помощью freeze authority.
+
+## 6. Протестируйте правила
+
+Сохраните это как `blocked-transfer.ts`. Здесь находятся переводы и средства управления из
+шага 1:
+
+- `transfer` отправляет LSF между держателями через `TransferChecked`.
+- `sendToUnapproved` отправляет на замороженный аккаунт с `skipPreflight`, поэтому
+  неудачная транзакция попадает в сеть, и вы можете прочитать её ошибку, лог и комиссию через
+  `failure`. Ошибка содержит значения `bigint`, которые `JSON.stringify` не может
+  вывести как есть, поэтому код сначала преобразует их.
+- `sendToUnapprovedWithPreflight` отправляет тот же перевод обычным способом и расшифровывает
+  отклонение с помощью `isToken2022Error(…, TOKEN_2022_ERROR__ACCOUNT_FROZEN)`.
+- `pause` и `resume` отключают и включают все переводы актива.
+- `clawBack` использует permanent delegate, чтобы переместить токены с аккаунта держателя
+  на аккаунт эмитента.
+
+<Blocked />
+
+## 7. Запустите
+
+Сохраните это как `run.ts`. Он вызывает перечисленные выше функции по порядку: создаёт актив,
+даёт новому держателю немного SOL на комиссии, одобряет двух инвесторов и собственный
+аккаунт эмитента (чтобы `clawBack` было куда отправлять токены), затем отправляет на
+одобренный и неодобренный аккаунты (с preflight и без), ставит актив на паузу, пробует
+перевод, возобновляет работу, изымает 50 LSF и выводит все балансы.
+
+<RunScript />
+
+`run.ts` подписывает от имени эмитента с помощью ключевого файла: указанного в `ISSUER_KEYPAIR`
+или используемого по умолчанию в Solana CLI `~/.config/solana/id.json`. Если у вас его
+ещё нет, сохраните это как `keygen.ts`. Скрипт записывает новый ключевой файл в том же формате и
+выводит адрес эмитента:
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath =
+  process.env.ISSUER_KEYPAIR ?? join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Issuer address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+Ключевой файл — это приватный ключ эмитента: любой, у кого он есть, управляет
+активом. Не добавляйте его в систему контроля версий. В devnet пополните выведенный адрес
+через Solana Faucet. В Surfpool `surfpool start` при запуске делает airdrop SOL на
+`~/.config/solana/id.json`. Если вы создали ключевой файл позже или
+храните его в другом месте, перезапустите с `surfpool start --airdrop <issuer address>`.
+
+Затем запустите скрипт:
+
+```bash Terminal
+npx tsx run.ts
+```
+
+Вы должны увидеть состояния, ошибки и балансы, показанные под скриптом, но с вашими
+адресами и подписями. Пакет с примерами запускает тот же скрипт в своих
+тестах.
+
+<Note>
+  Полный пример находится в
+  [`packages/docs-examples/paths/assets/issue-asset`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/assets/issue-asset).
+</Note>
+
+## Включение конфиденциальности (необязательно)
+
+Используйте этот вариант, только если балансы нужно скрыть от посторонних. Он не
+меняет описанные выше шаги.
+
+Confidential Balances скрывает балансы токенов и суммы переводов. Адреса остаются публичными, поэтому любой по-прежнему может
+увидеть, какие аккаунты держат актив и какие аккаунты проводят операции друг с другом. Если
+вы задали ключ аудитора, тот, у кого он есть (вы или регулятор, которому вы его передали),
+сможет расшифровать сумму любого конфиденциального перевода.
+
+Вы включаете эту возможность с помощью расширения `ConfidentialTransferMint` при создании
+минта. Добавить его в существующий минт нельзя, поэтому решайте до выпуска. Задайте
+`autoApproveNewAccounts: false`, чтобы одобрять каждого держателя для конфиденциального
+использования после проверки KYC — так же, как вы одобряете его для владения активом. Задайте также
+публичный ключ ElGamal аудитора; аудитор получает его из собственного кошелька
+и присылает вам только публичный ключ.
+
+Для конфиденциальных помощников нужен ZK SDK, который формирует ключи шифрования и
+генерирует доказательства (пример протестирован с `@solana/zk-sdk` 0.5):
+
+```bash Terminal
+npm install @solana/zk-sdk
+```
+
+Сохраните это как `create-confidential-asset.ts`:
+
+- `createConfidentialAsset` — это `createAsset` с ещё одним расширением.
+- `enableConfidentialAccount` — сторона держателя. Она формирует ключи шифрования держателя
+  из одной подписи кошелька и отправляет доказательство, сгенерированное на
+  машине держателя, что ключ действителен.
+- `approveConfidentialHolder` — ваше одобрение. Оно размораживает аккаунт и
+  одобряет его для конфиденциального использования в одной транзакции.
+
+<Confidential />
+
+Сохраните это как `confidential.ts`. Как и `run.ts`, он подписывает от имени эмитента вашим
+ключевым файлом. Он создаёт одноразовый ключ аудитора и нового держателя, даёт держателю
+немного SOL на комиссии, создаёт актив, затем включает и одобряет
+аккаунт держателя.
+
+<ConfidentialRun />
+
+```bash Terminal
+npx tsx confidential.ts
+```
+
+Держатель может настроить аккаунт, пока он ещё заморожен, но не сможет пользоваться им,
+пока вы его не одобрите.
+
+Как конфиденциальность работает с другими средствами управления активом:
+
+- **Одобрение.** Держателю нужны оба одобрения: разморозка от freeze authority
+  и конфиденциальное одобрение от confidential transfer authority. Инструкции для отзыва
+  конфиденциального одобрения нет. Чтобы остановить держателя, заморозьте аккаунт. Замороженный
+  аккаунт не может вносить и выводить средства, а также отправлять или получать конфиденциальный перевод.
+- **Пауза.** Пауза также останавливает конфиденциальные депозиты, переводы и
+  выводы.
+- **Permanent delegate.** Он по-прежнему может перемещать или сжигать публичный
+  баланс любого аккаунта, но не зашифрованный баланс: конфиденциальные переводы, выводы
+  и сжигания через `ConfidentialMintBurn` требуют подписи держателя. Чтобы вернуть
+  токены из зашифрованного баланса, держатель должен сначала вывести их;
+  заморозка аккаунта оставляет их на месте. Составляйте свой регламент восстановления
+  с учётом этого.
+- **Аудитор.** Confidential transfer authority может позже изменить ключ аудитора.
+  Переводы, сделанные после изменения, шифруются новым ключом.
+
+Держателям также нужно ПО — в их кошельке или в вашем приложении, — которое генерирует
+доказательства с нулевым разглашением с их ключами: для настройки аккаунта, перевода
+и вывода нужны доказательства. Для внесения они не нужны, а для применения входящих
+сумм требуются ключи держателя, но не доказательство. В
+[руководствах по Confidential Balances](/developers/docs/tokens/extensions/confidential-transfer)
+показан каждый шаг на Rust и TypeScript, а
+[руководство для эмитента](/developers/docs/tokens/extensions/confidential-transfer/issuer-guide)
+описывает сторону эмитента.

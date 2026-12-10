@@ -129,7 +129,10 @@ const SANITIZE_OPTIONS: sanitizeHtml.IOptions = {
 /**
  * Convert markdown to HTML with syntax highlighting
  */
-export async function markdownToHtml(markdown: string): Promise<string> {
+export async function markdownToHtml(
+  markdown: string,
+  { embedded = false }: { embedded?: boolean } = {},
+): Promise<string> {
   // First pass: convert markdown to HTML with placeholders
   const html = await marked.parse(markdown);
 
@@ -174,5 +177,13 @@ export async function markdownToHtml(markdown: string): Promise<string> {
     }
   }
 
-  return sanitizeHtml(result, SANITIZE_OPTIONS);
+  return sanitizeHtml(
+    result,
+    embedded
+      ? {
+          ...SANITIZE_OPTIONS,
+          transformTags: { ...SANITIZE_OPTIONS.transformTags, h1: "h2" },
+        }
+      : SANITIZE_OPTIONS,
+  );
 }

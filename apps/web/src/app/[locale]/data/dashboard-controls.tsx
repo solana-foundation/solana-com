@@ -1,6 +1,9 @@
 "use client";
 
 import { motion } from "motion/react";
+import * as Popover from "@radix-ui/react-popover";
+import { Check } from "@boxicons/react/Check";
+import { ChevronDown } from "@boxicons/react/ChevronDown";
 import { LoaderLines as Loader2 } from "@boxicons/react/LoaderLines";
 import { useEffect, useRef } from "react";
 import { useTranslations } from "@workspace/i18n/client";
@@ -46,12 +49,14 @@ import {
   type DashboardRange,
   type DateBounds,
 } from "./date-range";
+import { grpcTimeframeOptions } from "./grpc-config";
 
 const customRangeValue = "custom";
 
 export function DashboardControls({
   activeTab,
   availableProviders,
+  defaultOffProviders,
   isRefreshing,
   onUpdateQuery,
   range,
@@ -68,6 +73,8 @@ export function DashboardControls({
 }: {
   activeTab: DashboardTab;
   availableProviders: ProviderName[];
+  /** This tab's off-by-default providers, listed under Others. */
+  defaultOffProviders: ProviderName[];
   isRefreshing: boolean;
   onUpdateQuery: (_updates: QueryUpdates) => void;
   range: DashboardRange;
@@ -135,7 +142,11 @@ export function DashboardControls({
               <FilterSelect
                 ariaLabel={t("controls.rpcTimeframeAriaLabel")}
                 label={t("controls.rpcTimeframeLabel")}
-                options={rpcTimeframeOptions}
+                options={
+                  activeTab === "grpc"
+                    ? grpcTimeframeOptions
+                    : rpcTimeframeOptions
+                }
                 value={rpcTimeframe}
                 onChange={(value) => onUpdateQuery({ timeframe: value })}
               />
@@ -182,10 +193,10 @@ export function DashboardControls({
             </div>
           </>
         ) : null}
+        {isRefreshing ? <RefreshingIndicator /> : null}
       </div>
 
       {showCustomRange ||
-      isRefreshing ||
       (showProviderControls && availableProviders.length > 0) ? (
         <div className="flex min-w-0 flex-col gap-2 md:flex-row md:items-center md:gap-x-4">
           {showCustomRange ? (
@@ -195,10 +206,10 @@ export function DashboardControls({
               onChange={(nextRange) => onUpdateQuery({ range: nextRange })}
             />
           ) : null}
-          {isRefreshing ? <RefreshingIndicator /> : null}
           {showProviderControls && availableProviders.length > 0 ? (
             <ProviderControls
               availableProviders={availableProviders}
+              defaultOffProviders={defaultOffProviders}
               selectedProviders={selectedProviders}
               onChange={(nextProviders) =>
                 onUpdateQuery({ providers: nextProviders })
@@ -217,7 +228,7 @@ function RefreshingIndicator() {
   return (
     <div
       aria-live="polite"
-      className="inline-flex shrink-0 items-center gap-2 font-brand-mono text-[11px] leading-[1.42] font-bold uppercase text-nd-mid-em-text"
+      className="hidden shrink-0 items-center gap-2 font-brand-mono text-[11px] leading-[1.42] font-bold uppercase text-nd-mid-em-text md:ml-auto md:inline-flex"
       role="status"
     >
       <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
@@ -295,19 +306,32 @@ function Separator() {
   );
 }
 
+const outlinedButtonClassName =
+  "shrink-0 border border-nd-border-prominent px-2.5 py-1 font-brand-mono text-[11px] leading-[1.42] font-bold uppercase text-nd-mid-em-text transition-colors hover:bg-nd-border-light/20 hover:text-nd-high-em-text";
+
 function ProviderControls({
   availableProviders,
+  defaultOffProviders,
   onChange,
   selectedProviders,
 }: {
   availableProviders: ProviderName[];
+  defaultOffProviders: ProviderName[];
   onChange: (_providers: Set<ProviderName>) => void;
   selectedProviders: Set<ProviderName>;
 }) {
   const t = useTranslations("dataDashboard");
+  const defaultOffSet = new Set(defaultOffProviders);
+  const mainProviders = availableProviders.filter(
+    (provider) => !defaultOffSet.has(provider),
+  );
+  // Select all covers the main row only; Others are added one by one.
   const allProvidersSelected = hasAllProvidersSelected(
     selectedProviders,
-    availableProviders,
+    mainProviders,
+  );
+  const selectedOtherProviders = defaultOffProviders.filter((provider) =>
+    selectedProviders.has(provider),
   );
 
   return (
@@ -315,7 +339,7 @@ function ProviderControls({
       <span className="shrink-0 font-brand-mono text-[11px] leading-[1.42] font-bold uppercase text-nd-mid-em-text/70">
         {t("controls.providersLabel")}
       </span>
-      {availableProviders.map((provider) => (
+      {mainProviders.map((provider) => (
         <ProviderToggle
           active={selectedProviders.has(provider)}
           color={getProviderColor(provider)}
@@ -324,13 +348,22 @@ function ProviderControls({
           onClick={() => onChange(toggleProvider(selectedProviders, provider))}
         />
       ))}
+      {defaultOffProviders.length > 0 ? (
+        <OtherProvidersMenu
+          providers={defaultOffProviders}
+          selectedProviders={selectedProviders}
+          onToggle={(provider) =>
+            onChange(toggleProvider(selectedProviders, provider))
+          }
+        />
+      ) : null}
       <button
-        className="shrink-0 border border-nd-border-prominent px-2.5 py-1 font-brand-mono text-[11px] leading-[1.42] font-bold uppercase text-nd-mid-em-text transition-colors hover:bg-nd-border-light/20 hover:text-nd-high-em-text"
+        className={outlinedButtonClassName}
         onClick={() =>
           onChange(
             allProvidersSelected
               ? new Set<ProviderName>()
-              : new Set(availableProviders),
+              : new Set([...mainProviders, ...selectedOtherProviders]),
           )
         }
         type="button"
@@ -338,6 +371,84 @@ function ProviderControls({
         {allProvidersSelected ? t("legend.deselectAll") : t("legend.selectAll")}
       </button>
     </div>
+  );
+}
+
+function OtherProvidersMenu({
+  onToggle,
+  providers,
+  selectedProviders,
+}: {
+  onToggle: (_provider: ProviderName) => void;
+  providers: ProviderName[];
+  selectedProviders: Set<ProviderName>;
+}) {
+  const t = useTranslations("dataDashboard");
+  const selectedCount = providers.filter((provider) =>
+    selectedProviders.has(provider),
+  ).length;
+
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        className={cn(
+          outlinedButtonClassName,
+          "inline-flex items-center gap-1 data-[state=open]:bg-nd-border-light/20 data-[state=open]:text-nd-high-em-text",
+          selectedCount > 0 && "text-nd-high-em-text",
+        )}
+        type="button"
+      >
+        {t("controls.otherProviders")}
+        {selectedCount > 0 ? ` (${selectedCount})` : null}
+        <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          align="start"
+          aria-label={t("controls.otherProvidersAriaLabel")}
+          className="z-50 min-w-[180px] border border-nd-border-prominent bg-[#1D1D20] py-1 text-nd-high-em-text shadow-md"
+          collisionPadding={16}
+          sideOffset={6}
+        >
+          {providers.map((provider) => {
+            const isSelected = selectedProviders.has(provider);
+            const color = getProviderColor(provider);
+
+            return (
+              <button
+                aria-checked={isSelected}
+                className={cn(
+                  "flex w-full items-center gap-2 px-2.5 py-1.5 text-left font-brand-mono text-[11px] leading-[1.42] font-bold uppercase transition-colors hover:bg-white/10 focus:bg-white/10 focus:outline-none",
+                  isSelected
+                    ? "text-nd-high-em-text"
+                    : "text-nd-mid-em-text hover:text-nd-high-em-text",
+                )}
+                key={provider}
+                onClick={() => onToggle(provider)}
+                role="checkbox"
+                type="button"
+              >
+                <Check
+                  aria-hidden="true"
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0",
+                    isSelected ? "opacity-100" : "opacity-0",
+                  )}
+                />
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0"
+                  style={{
+                    backgroundColor: isSelected ? color : `${color}40`,
+                  }}
+                />
+                {provider}
+              </button>
+            );
+          })}
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }
 

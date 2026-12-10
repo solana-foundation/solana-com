@@ -1,0 +1,325 @@
+---
+title: Indexación
+description:
+  Monitorización de transacciones de nivel de producción para sistemas de pago de alto volumen
+---
+
+Los métodos RPC como `getSignaturesForAddress` y `getTransaction` sirven para
+verificaciones de bajo volumen, pero los sistemas de pago en producción necesitan una
+infraestructura más robusta. Esta guía cubre las herramientas y los patrones principales para el streaming de
+transacciones en tiempo real, el acceso a datos históricos y el análisis a nivel de instrucción.
+
+## Por qué es importante la indexación
+
+El RPC estándar tiene limitaciones para el procesamiento de pagos a gran escala:
+
+- **Límites de tasa:** Los endpoints RPC públicos e incluso los de pago tienen límites de consultas
+- **Sin persistencia:** El RPC solo ofrece el estado actual, no analítica histórica
+- **Sobrecarga de polling:** Llamar repetidamente a `getSignaturesForAddress` es
+  ineficiente
+- **Granularidad gruesa:** Los saldos previos y posteriores no revelan las transferencias individuales
+  dentro de transacciones complejas
+
+Las soluciones de indexación resuelven estos problemas ingiriendo los datos de la blockchain en el origen y
+exponiéndolos mediante APIs diseñadas para ese fin.
+
+## Datos de transacciones sin procesar frente a datos analizados
+
+Antes de elegir un enfoque de indexación, conviene entender qué contienen las transacciones de Solana. Los datos de transacción sin procesar usan una codificación binaria compacta: las cuentas se
+referencian mediante índices, y las instruction data aparecen como bytes
+opacos codificados en Base58:
+
+```typescript
+// Raw: Requires manual decoding
+{ "programIdIndex": 6, "accounts": [2, 3, 4], "data": "3DfbZhE3qCnV" }
+
+// Parsed: Ready for business logic
+{
+  "type": "TRANSFER",
+  "tokenTransfers": [{
+    "fromUserAccount": "8PLd...9Nt8w3",
+    "toUserAccount": "7GLg...k487Ma",
+    "tokenAmount": 100.50,
+    "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"  // USDC
+  }]
+}
+```
+
+**El análisis es esencial** en los sistemas de pago: necesitas importes ajustados a los decimales,
+direcciones de wallet resueltas y campos de memo extraídos.
+
+## Yellowstone gRPC
+
+Geyser es la interfaz de plugins de Solana para transmitir en streaming datos de cuentas y
+transacciones en tiempo real directamente desde los validators. En lugar de hacer polling al RPC, te suscribes
+a un stream que envía las actualizaciones a medida que se procesan, con una **latencia
+inferior a 100 ms** frente a los ~200-400 ms de las suscripciones WebSocket.
+[Yellowstone gRPC](https://github.com/rpcpool/yellowstone-grpc) es una de las
+implementaciones más utilizadas de la interfaz de plugins de Geyser. Yellowstone es
+una solución de streaming en tiempo real para:
+
+- Actualizaciones de cuentas
+- Transacciones
+- Entradas
+- Notificaciones de bloques
+- Notificaciones de slot
+
+Para usar Yellowstone, necesitarás un endpoint gRPC de un proveedor de servicios RPC.
+Algunas opciones son:
+
+- [Triton](https://docs.triton.one/project-yellowstone/dragons-mouth-grpc-subscriptions)
+- [Helius](https://www.helius.dev/docs/grpc)
+- [QuickNode](https://marketplace.quicknode.com/add-on/yellowstone-grpc-geyser-plugin)
+- [Alchemy](https://www.alchemy.com/docs/reference/yellowstone-grpc-overview)
+- [Carbium](https://carbium.sh/docs/stream)
+
+<CodeGroup>
+
+```rust Rust
+use std::collections::HashMap;
+
+use futures::{SinkExt, StreamExt};
+use yellowstone_grpc_client::GeyserGrpcClient;
+use yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof;
+use yellowstone_grpc_proto::prelude::*;
+
+let mut client = GeyserGrpcClient::build_from_shared("https://grpc-endpoint:10000")?
+    .x_token(Some("YOUR_TOKEN".to_string()))?
+    .connect()
+    .await?;
+
+let (mut tx, mut rx) = client.subscribe().await?;
+
+let mut filter = HashMap::new();
+filter.insert("payments".to_string(), SubscribeRequestFilterTransactions {
+    account_include: vec!["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".to_string()],
+    vote: Some(false),
+    failed: Some(false),
+    ..Default::default()
+});
+
+tx.send(SubscribeRequest {
+    transactions: filter,
+    commitment: Some(CommitmentLevel::Confirmed as i32),
+    ..Default::default()
+}).await?;
+
+while let Some(msg) = rx.next().await {
+    if let Some(UpdateOneof::Transaction(tx)) = msg?.update_oneof {
+        // Raw protobuf data - requires parsing
+        println!("Transaction: {:?}", tx.transaction);
+    }
+}
+```
+
+```typescript TypeScript
+import Client, { CommitmentLevel } from "@triton-one/yellowstone-grpc";
+import { getBase58Decoder } from "@solana/kit";
+
+const client = new Client("https://grpc-endpoint:10000", "YOUR_TOKEN", undefined);
+await client.connect();
+const stream = await client.subscribe();
+
+stream.write({
+  transactions: {
+    payments: {
+      accountInclude: ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
+      vote: false,
+      failed: false
+    }
+  },
+  commitment: CommitmentLevel.CONFIRMED
+});
+
+stream.on("data", (update) => {
+  if (update.transaction) {
+    // Raw protobuf data - the signature arrives as 64 raw bytes
+    const signature = update.transaction.transaction?.signature;
+    if (signature) {
+      console.log("Transaction:", getBase58Decoder().decode(signature));
+    }
+  }
+});
+```
+
+</CodeGroup>
+
+El ejemplo de Rust usa `yellowstone-grpc-client` 17 y `yellowstone-grpc-proto`
+14 con `futures` y `tokio`; el ejemplo de TypeScript usa
+`@triton-one/yellowstone-grpc` 10.
+
+<Note>
+  Yellowstone devuelve datos Protocol Buffer sin procesar, no JSON. Tendrás que decodificar
+  las instruction data en formato binario usando los IDL de los programas o bibliotecas de análisis. Veamos
+  algunas opciones para analizar los datos de Yellowstone.
+</Note>
+
+**Recursos:**
+
+- [Repositorio de Yellowstone gRPC](https://github.com/rpcpool/yellowstone-grpc)
+- [Documentación de streaming de Triton](https://docs.triton.one/chains/solana/streaming)
+
+### Carbon
+
+[Carbon](https://github.com/sevenlabs-hq/carbon) es un framework de Rust para
+construir indexadores de producción sobre Yellowstone gRPC. Su arquitectura
+de pipeline conecta las fuentes de datos con los decodificadores y estos con procesadores personalizados:
+
+```rust
+use carbon_core::pipeline::Pipeline;
+
+Pipeline::builder()
+    .datasource(yellowstone_grpc_source)
+    .instruction(TokenProgramDecoder, PaymentProcessor)
+    .metrics(Arc::new(PrometheusMetrics::new()))
+    .build()?
+    .run()
+    .await?;
+```
+
+Carbon incluye **más de 40 decodificadores predefinidos** para programas populares. En los sistemas
+de pago, el decodificador del Token Program gestiona todas las variantes de transferencia mientras tu
+procesador implementa la lógica de negocio. Este procesador usa `carbon-core` y
+`carbon-token-program-decoder` 2.0:
+
+```rust
+use carbon_core::{
+    error::CarbonResult, instruction::InstructionProcessorInputType, processor::Processor,
+};
+use carbon_token_program_decoder::instructions::TokenProgramInstruction;
+
+impl Processor<InstructionProcessorInputType<'_, TokenProgramInstruction>> for PaymentProcessor {
+    async fn process(
+        &mut self,
+        input: &InstructionProcessorInputType<'_, TokenProgramInstruction>,
+    ) -> CarbonResult<()> {
+        // The decoder has already matched each account to its role
+        let (destination, amount) = match input.decoded_instruction {
+            TokenProgramInstruction::Transfer { data, accounts, .. } => {
+                (accounts.destination, data.amount)
+            }
+            TokenProgramInstruction::TransferChecked { data, accounts, .. } => {
+                (accounts.destination, data.amount)
+            }
+            _ => return Ok(()),
+        };
+
+        // `destination` is a token account, so watch your token accounts
+        if self.watched_token_accounts.contains(&destination) {
+            let signature = input.metadata.transaction_metadata.signature;
+            notify_payment(signature, destination, amount).await;
+        }
+        Ok(())
+    }
+}
+```
+
+**Recursos:**
+
+- [Carbon en GitHub](https://github.com/sevenlabs-hq/carbon)
+- [Yellowstone y Carbon: análisis de datos de programas de Solana en tiempo real](https://www.quicknode.com/guides/solana-development/tooling/geyser/yellowstone-carbon)
+
+### Vixen
+
+[Yellowstone Vixen](https://github.com/rpcpool/yellowstone-vixen) es un
+framework de Rust de código abierto para transformar los eventos sin procesar de Yellowstone en
+datos estructurados y tipados. Usa una arquitectura **Parser + Handler**:
+
+- Los **Parsers** deserializan los eventos sin procesar de Solana en estructuras tipadas
+- Los **Handlers** ejecutan tu lógica de negocio sobre los datos analizados
+- Los **Pipelines** conectan los parsers con los handlers mediante flujos configurables
+
+Estos fragmentos usan Vixen 0.7. No compila con los crates más recientes de
+Yellowstone, así que fija `yellowstone-grpc-client` y
+`yellowstone-grpc-proto` en las versiones con las que se publicó:
+
+```toml Cargo.toml
+[dependencies]
+yellowstone-vixen = "0.7"
+yellowstone-vixen-spl-token-parser = "0.7"
+yellowstone-vixen-yellowstone-grpc-source = "0.7"
+yellowstone-grpc-client = "=13.2.1"
+yellowstone-grpc-proto = "=12.5.0"
+```
+
+`config` es un `VixenConfig` que lees desde un archivo TOML con tu endpoint gRPC
+y tu token:
+
+```rust
+use yellowstone_vixen::{Pipeline, Runtime};
+use yellowstone_vixen_spl_token_parser::AccountParser;
+use yellowstone_vixen_yellowstone_grpc_source::YellowstoneGrpcSource;
+
+// Build a pipeline that parses Token Program accounts. run() starts its own
+// Tokio runtime, so call it from a synchronous main (or use run_async().await).
+Runtime::<YellowstoneGrpcSource>::builder()
+    .account(Pipeline::new(AccountParser, [payment_handler]))
+    .build(config)
+    .run();
+```
+
+Vixen incluye parsers integrados para **SPL Token** y **Token-2022**, con
+soporte para generar parsers a partir de cualquier IDL de Solana. Para la monitorización de pagos, el
+parser de tokens te da acceso tipado a transferencias, mints y estados de cuentas:
+
+```rust
+use std::collections::HashSet;
+
+use yellowstone_vixen::{vixen_core::AccountUpdate, Handler, HandlerResult};
+use yellowstone_vixen_spl_token_parser::{account::Account, Pubkey, TokenProgramState};
+
+// Pipelines require handlers to implement Debug
+#[derive(Debug)]
+pub struct PaymentHandler {
+    watched_wallets: HashSet<Pubkey>,
+}
+
+impl Handler<TokenProgramState, AccountUpdate> for PaymentHandler {
+    async fn handle(&self, state: &TokenProgramState, _raw: &AccountUpdate) -> HandlerResult<()> {
+        if let Some(Account::TokenAccount(account)) = &state.account {
+            if self.watched_wallets.contains(&account.owner) {
+                process_balance_change(account).await;
+            }
+        }
+        Ok(())
+    }
+}
+```
+
+**Recursos:**
+
+- [Yellowstone Vixen en GitHub](https://github.com/rpcpool/yellowstone-vixen)
+- [Vixen Streams](https://blog.triton.one/introducing-vixen-streams-real-time-parsed-solana-program-streaming/):
+  el servicio alojado de Triton basado en Vixen
+
+## Firehose y Substreams
+
+Firehose es un segundo enfoque para el mismo problema: toma los bloques de la cadena
+y los persiste en un formato de archivos planos, en lugar de transmitirlos en streaming desde un
+plugin de validator. Así, el mismo pipeline sirve tanto para lecturas en tiempo real como
+históricas, de modo que un sistema de pago puede hacer backfill y seguimiento en vivo con una sola
+integración, en lugar de combinar un stream gRPC con consultas RPC por lotes.
+
+[Substreams](https://docs.substreams.dev/) se ejecuta sobre Firehose. Escribes
+módulos en Rust, los empaquetas y los ejecutas en paralelo sobre el stream
+de bloques. La salida puede escribirse en PostgreSQL o ClickHouse, enviarse en streaming a un
+consumidor o usarse como fuente de datos de un subgraph. En los pagos, aquí es donde reside el análisis
+a nivel de instrucción: un módulo decodifica las transferencias SPL o los swaps de DEX
+una sola vez, y cada consumidor lee el resultado decodificado en lugar de volver a analizar las
+instruction data sin procesar.
+
+Substreams es compatible con mainnet y devnet de Solana. Hay endpoints alojados disponibles
+en [Pinax](https://app.pinax.network/docs/substreams), que mantiene los
+proyectos Firehose y Substreams junto con StreamingFast, y en
+[StreamingFast](https://substreams.dev/).
+
+## Primeros pasos
+
+Varios proveedores de RPC ofrecen infraestructura de indexación alojada. Consulta
+[solana.com/rpc](https://solana.com/rpc) para ver una lista actualizada de proveedores
+que ofrecen webhooks, APIs mejoradas y streaming gRPC.
+
+Para la vía de Firehose y Substreams, usa los endpoints alojados indicados en
+[Firehose y Substreams](#firehose-and-substreams) más arriba. Son servicios de
+datos en streaming y no proveedores de RPC, por lo que no forman parte de la lista de
+solana.com/rpc.

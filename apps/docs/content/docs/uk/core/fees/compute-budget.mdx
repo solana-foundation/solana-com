@@ -1,0 +1,223 @@
+---
+title: Обчислювальний бюджет
+sidebarTitle: "Обчислювальний бюджет"
+description:
+  Ліміти обчислювальних одиниць, варіанти ComputeBudgetInstruction, модель вартості планувальника, ліміти блоку та константи бюджету виконання в Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/fees
+  - /developers/docs/core/fees/fee-structure
+related:
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: Compute unit limit, Compute budget instructions, Scheduler cost model, Block limits, Execution budget constants */}
+
+<Info>
+  **Коротко**
+
+За замовчуванням 200 тис. CU на інструкцію, максимум 1,4 млн на транзакцію. Використовуйте
+інструкції `SetComputeUnitLimit` і `SetComputeUnitPrice` для оптимізації.
+Пріоритетна комісія залежить від запитаної кількості CU, а не від фактичного використання.
+
+</Info>
+
+<Warning>
+  **Інструкції ComputeBudget не застосовуються до транзакцій v1**
+
+Ця сторінка описує транзакції legacy та v0. У [форматі
+v1](/developers/docs/core/transactions/versioned-transactions#v1-format)
+інструкції ComputeBudget ігноруються під час конфігурації (вони виконуються як
+no-op, які все одно коштують 150 CU і займають одне місце під інструкцію) — ліміти та
+пріоритетна комісія задаються безпосередньо в конфігурації повідомлення, а незадані ліміти
+за замовчуванням дорівнюють **нулю**, а не значенням, наведеним нижче.
+
+</Warning>
+
+## Ліміт обчислювальних одиниць
+
+Кожній інструкції виділяється
+[200 000 CU за замовчуванням](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44),
+а кожна транзакція обмежена
+[1 400 000 CU](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39).
+Якщо явної інструкції `SetComputeUnitLimit` немає,
+[значення за замовчуванням обчислюється](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L196-L219)
+залежно від типу інструкції:
+
+```text title="Default CU limit calculation"
+default_cu_limit = (num_non_migratable_builtin_instructions * 3,000)
+                 + (num_not_migrated_builtin_instructions * 3,000)
+                 + (num_non_builtin_instructions * 200,000)
+                 + (num_migrated_builtin_instructions * 200,000)
+```
+
+- **Вбудовані інструкції** (System Program, Vote, Compute Budget та інші
+  вбудовані програми, які не були перенесені на SBF): кожній виділяється
+  [`MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L47)
+  = 3 000 CU (згідно з
+  [SIMD-0170](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0170-builtin-instruction-cost-and-budget.md)).
+- **Невбудовані інструкції** (SBF-програми, розгорнуті користувачами): кожній виділяється
+  [`DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)
+  = 200 000 CU.
+- **Вбудовані програми, що мігрують**, які завершили міграцію на SBF (за feature gate):
+  вважаються невбудованими (по 200 000 CU). Stake, Config та Address Lookup
+  Table тепер є програмами Core BPF у власності loader-v3, тому їхні інструкції отримують
+  200 000 CU за замовчуванням.
+
+Результат обмежується значенням `MAX_COMPUTE_UNIT_LIMIT` (1 400 000).
+
+Це значення за замовчуванням можна перевизначити, додавши до транзакції
+інструкцію [`SetComputeUnitLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L32).
+
+Щоб визначити відповідний ліміт CU:
+
+1. Симулюйте транзакцію, щоб виміряти споживання CU.
+2. Додайте 10% запасу до симульованого значення.
+
+<Warning>
+  Пріоритетна комісія визначається запитаним лімітом обчислювальних одиниць
+  транзакції, а *не* фактичною кількістю використаних обчислювальних одиниць. Якщо ви встановите
+  занадто високий ліміт обчислювальних одиниць або використаєте значення за замовчуванням, ви платитимете за
+  невикористані обчислювальні одиниці.
+</Warning>
+
+## Інструкції Compute Budget
+
+[Compute Budget Program](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L155-L189)
+(`ComputeBudget111111111111111111111111111111`) має чотири інструкції.
+
+| Варіант                          | Дискримінатор | Параметр        | Тип  | Опис                                                      |
+| -------------------------------- | ------------- | ---------------- | ----- | ---------------------------------------------------------------- |
+| `RequestHeapFrame`               | `1`           | `bytes`          | `u32` | Запитаний розмір купи (heap) в байтах для кожної програми в транзакції |
+| `SetComputeUnitLimit`            | `2`           | `units`          | `u32` | Максимальна кількість CU, яку може спожити транзакція                              |
+| `SetComputeUnitPrice`            | `3`           | `micro_lamports` | `u64` | Ціна CU в мікролампортах                                       |
+| `SetLoadedAccountsDataSizeLimit` | `4`           | `bytes`          | `u32` | Максимальна загальна кількість байтів даних облікових записів, які може завантажити транзакція         |
+
+[Джерело: enum `ComputeBudgetInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L24)
+
+### Обмеження та умови виникнення помилок
+
+Під час
+[обробки інструкцій compute budget](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L101-L153)
+діють такі правила:
+
+- **По одній кожного типу**: у транзакції дозволено лише по одному варіанту кожної
+  інструкції. Дублікати спричиняють помилку `DuplicateInstruction`
+  (уся транзакція завершується невдачею).
+- **`RequestHeapFrame`**: значення має бути між
+  [`MIN_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L49)
+  (32 КіБ) і
+  [`MAX_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L48)
+  (256 КіБ) та
+  [кратним 1024](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L192-L194).
+  Інакше транзакція завершується помилкою `InvalidInstructionData`. Розмір
+  купи застосовується до кожної програми, викликаної в транзакції (включно з CPI).
+- **`SetComputeUnitLimit`**: приймається будь-яке значення `u32`. Фактичний ліміт
+  обмежується значенням
+  [`MAX_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)
+  (1 400 000).
+- **`SetComputeUnitPrice`**: приймається будь-яке значення `u64` (від 0 до `u64::MAX`).
+- **`SetLoadedAccountsDataSizeLimit`**: значення має бути більшим за 0
+  (`NonZeroU32`). Значення 0 спричиняє
+  [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L141).
+  Фактичний ліміт обмежується значенням
+  [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+  (64 МіБ).
+- **Нерозпізнані дані**: будь-яка інструкція, надіслана до Compute Budget Program, що
+  не десеріалізується в жоден відомий варіант, завершується помилкою
+  `InvalidInstructionData`.
+
+<Note>
+  Наведена нижче модель вартості планувальника описує внутрішню для validator оцінку вартості
+  перед виконанням. Більшості розробників потрібні лише інструкції compute budget, наведені вище.
+</Note>
+
+## Модель вартості планувальника
+
+[Планувальник](https://github.com/anza-xyz/agave/blob/v3.1.8/core/src/banking_stage/transaction_scheduler/receive_and_buffer.rs)
+validator використовує
+[модель вартості](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs)
+для оцінки використання ресурсів транзакцією **до виконання**. Ці оцінки
+вартості до виконання визначають, чи вміщується транзакція в залишкову
+місткість блоку. Вони окремі від вимірювання CU, яке відбувається під час виконання.
+
+Загальна вартість для планувальника — це сума п’яти компонентів
+([`UsageCostDetails::sum`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/transaction_cost.rs#L168-L174)):
+
+```text title="Scheduler cost formula"
+total_cost = signature_cost
+           + write_lock_cost
+           + data_bytes_cost
+           + programs_execution_cost
+           + loaded_accounts_data_size_cost
+```
+
+### Компоненти вартості
+
+| Компонент                                                                                                             | Опис                                |
+| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| [**Вартість підпису**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L144-L179)            | Вартість за кожен підпис для кожного типу підпису |
+| [**Вартість блокування запису**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L182-L184)           | На кожен обліковий запис, доступний для запису                       |
+| [**Вартість instruction data**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L211-L213)     | Залежить від загальної кількості байтів instruction data      |
+| [**Вартість виконання програм**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L187-L208)   | Ліміт CU із compute budget або значення за замовчуванням    |
+| [**Вартість завантажених даних облікових записів**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L215-L219) | Залежить від загального розміру завантажених даних облікових записів    |
+
+Усі значення подано в обчислювальних одиницях.
+
+### Константи вартості планувальника
+
+| Константа                                                                                                               | Значення     |
+| ---------------------------------------------------------------------------------------------------------------------- | --------- |
+| [`COMPUTE_UNIT_TO_US_RATIO`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L8)     | 30        |
+| [`SIGNATURE_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L10)              | 720 CU   |
+| [`SECP256K1_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L12)       | 6 690 CU |
+| [`ED25519_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L14)         | 2 280 CU |
+| [`ED25519_VERIFY_STRICT_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L16)  | 2 400 CU |
+| [`SECP256R1_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L18)       | 4 800 CU |
+| [`WRITE_LOCK_UNITS`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L20)            | 300 CU   |
+| [`INSTRUCTION_DATA_BYTES_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L22) | 4         |
+
+### Ліміти блоку
+
+Планувальник застосовує ліміти для кожного блоку. Якщо додавання транзакції перевищило б
+будь-який ліміт, вона не включається до блоку.
+
+Ліміти блоку масштабуються разом із часом slot
+([SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md)).
+Mainnet працює зі slot по 200 мс при активному
+[SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md),
+тому ліміти такі:
+
+| Ліміт                                                                                                                            | Значення      |
+| -------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| [Обчислювальні одиниці на блок](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L171)                     | 50 000 000 |
+| [Обчислювальні одиниці на кожен обліковий запис, доступний для запису, на блок](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L94) | 20 000 000 |
+| [Приріст розміру даних облікових записів на блок](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L171)         | 50 МБ      |
+
+З SIMD-0286 за початкового часу slot 400 мс ті самі ліміти становили
+100 000 000, 40 000 000 і 100 МБ.
+
+## Константи бюджету виконання
+
+Наведені нижче константи з
+[`execution_budget.rs`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs)
+визначають ліміти середовища виконання під час виконання транзакції:
+
+| Константа                                                                                                                                 | Значення       | Опис                                                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------ |
+| [`MAX_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)                    | 1 400 000   | Максимальний ліміт CU на транзакцію                                                                                   |
+| [`DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)    | 200 000     | CU за замовчуванням на невбудовану інструкцію                                                                            |
+| [`MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L47) | 3 000       | CU за замовчуванням на вбудовану інструкцію (SIMD-0170)                                                                    |
+| [`DEFAULT_HEAP_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L43)                         | 8 CU       | Вартість однієї сторінки купи розміром 32 КіБ                                                                                          |
+| [`INVOKE_UNITS_COST_SIMD_0339`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L23)               | 946 CU     | Вартість одного виклику CPI (SIMD-0339 активний у Mainnet, Devnet і Testnet)                                  |
+| [`DEFAULT_INVOCATION_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L21)                   | 1 000 CU   | Вартість виклику CPI до SIMD-0339                                                                               |
+| [`MIN_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L49)                      | 32 768      | Мінімальний розмір купи (32 КіБ)                                                                                         |
+| [`MAX_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L48)                      | 262 144     | Максимальний розмір купи (256 КіБ)                                                                                        |
+| [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)       | 67 108 864  | Максимальний обсяг завантажених даних облікових записів на транзакцію (64 МіБ)                                                               |
+| [`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)                | 5           | Максимальна глибина стека інструкцій (верхній рівень + CPI)                                                                 |
+| [`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10)     | 9           | Максимальна глибина стека інструкцій (верхній рівень + CPI) з [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth) |
+| [`MAX_CALL_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L34)                            | 64          | Максимальна глибина викликів SBF-до-SBF усередині програми                                                                     |
+| [`STACK_FRAME_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L37)                          | 4 096 байтів | Розмір одного кадру стека SBF                                                                                        |

@@ -107,9 +107,10 @@ describe("/developers landing", () => {
       await DevelopersHub({ locale: "en", updates: [] }),
     );
     expect(container.textContent).not.toMatch(/ethereum|\bEVM\b/i);
+    // The migration callout links to the hub only, never to a chain's guides.
     for (const link of container.querySelectorAll("a")) {
       expect(link.getAttribute("href") ?? "").not.toMatch(
-        /ethereum|evm|migrate-to-solana/i,
+        /ethereum|evm|migrate-to-solana\//i,
       );
     }
   });
@@ -144,6 +145,15 @@ describe("/developers landing", () => {
     expect(card.textContent).toContain("Solana Playground");
     expect(card.textContent).toContain("Coming soon");
     expect(screen.queryByRole("link", { name: /Cookbook/ })).toBeNull();
+  });
+
+  it("links to the migration guides under Why Solana", async () => {
+    renderWithIntl(await DevelopersHub({ locale: "en", updates: [] }));
+    const link = screen.getByTestId("migrate");
+    expect(link).toHaveTextContent("Read the migration guides");
+    expect(link.closest("section")).toHaveAttribute("id", "why-solana");
+    expect(link).toHaveAttribute("href", "/developers/docs/migrate-to-solana");
+    expect(link).not.toHaveAttribute("target");
   });
 
   it("links to hackathons in a new tab", async () => {
