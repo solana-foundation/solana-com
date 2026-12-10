@@ -83,10 +83,13 @@ affected audience's panel and fuller detail under `## Technical Details`.
    <FeatureActivationStatus featureAddress="<gate address>" />
    ```
 
-   Repeat the component once per gate for an upgrade with several. The component
-   reads live cluster state, so do not restate per-cluster activation status in
-   prose ("As of December, the gate is not active on mainnet"); it goes stale
-   within days.
+   Repeat the component once per gate for an upgrade with several, and name each
+   with `label` instead of a caption above it:
+   `<FeatureActivationStatus featureAddress="<gate address>" label="SIMD-0670, invoke_signed_v2" />`.
+   Labels are plain text: no backticks or links. Each gate renders as one line.
+   The component reads live cluster state, so do not restate per-cluster
+   activation status in prose ("As of December, the gate is not active on
+   mainnet"); it goes stale within days.
 
 5. **`## Does This Affect Me?`**: an `<AudienceGroup>` with one `<Audience>`
    panel per role, in this order: `For Users`, `For Developers`,

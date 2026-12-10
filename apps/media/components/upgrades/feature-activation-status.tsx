@@ -42,7 +42,14 @@ const getCachedFeatureActivationStatus = unstable_cache(
   { revalidate: CACHE_SECONDS },
 );
 
-async function FeatureActivationStatusRow({
+const DOT_CLASSES = {
+  unavailable: "bg-white/20",
+  "not-activated": "bg-white/30",
+  pending: "bg-amber-400",
+  active: "bg-emerald-400",
+} as const;
+
+async function FeatureActivationStatusItem({
   cluster,
   featureAddress,
 }: {
@@ -70,53 +77,47 @@ async function FeatureActivationStatusRow({
   }
 
   return (
-    <tr className="border-b border-white/10">
-      <td className="px-6 py-4 text-base text-gray-300">{cluster}</td>
-      <td className="px-6 py-4 text-base text-gray-300">
-        <a
-          href={explorerUrl(cluster, featureAddress)}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="underline decoration-white/30 underline-offset-4 hover:text-white hover:decoration-white"
-        >
-          {statusLabel()}
-        </a>
-      </td>
-    </tr>
+    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+      <span
+        aria-hidden="true"
+        className={`size-1.5 rounded-full ${DOT_CLASSES[status?.state ?? "unavailable"]}`}
+      />
+      <span className="text-white/50">{cluster}</span>
+      <a
+        href={explorerUrl(cluster, featureAddress)}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-gray-300 underline decoration-white/30 underline-offset-4 hover:text-white hover:decoration-white"
+      >
+        {statusLabel()}
+      </a>
+    </span>
   );
 }
 
+/**
+ * One feature gate's activation on every cluster, on a single line. Several
+ * in a row stack into a compact list; `label` names the gate when there are.
+ */
 export async function FeatureActivationStatus({
   featureAddress = LARGER_TRANSACTIONS_FEATURE_ADDRESS,
+  label,
 }: {
   featureAddress?: string;
+  label?: string;
 }) {
-  const t = await getTranslations("upgrades.featureActivation");
   const parsedFeatureAddress = address(featureAddress);
 
   return (
-    <div className="overflow-x-auto mb-8">
-      <table className="w-full border-collapse border border-white/10 rounded-lg">
-        <thead className="bg-gray-900">
-          <tr className="border-b border-white/10">
-            <th className="px-6 py-4 text-left text-sm font-semibold text-white">
-              {t("columnCluster")}
-            </th>
-            <th className="px-6 py-4 text-left text-sm font-semibold text-white">
-              {t("columnStatus")}
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {CLUSTERS.map((cluster) => (
-            <FeatureActivationStatusRow
-              key={cluster}
-              cluster={cluster}
-              featureAddress={parsedFeatureAddress}
-            />
-          ))}
-        </tbody>
-      </table>
+    <div className="my-2 flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-lg border border-white/10 px-4 py-2.5 text-sm">
+      {label && <span className="mr-auto font-medium text-white">{label}</span>}
+      {CLUSTERS.map((cluster) => (
+        <FeatureActivationStatusItem
+          key={cluster}
+          cluster={cluster}
+          featureAddress={parsedFeatureAddress}
+        />
+      ))}
     </div>
   );
 }
