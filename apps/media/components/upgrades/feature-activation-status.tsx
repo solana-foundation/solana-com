@@ -106,18 +106,42 @@ export async function FeatureActivationStatus({
   featureAddress?: string;
   label?: string;
 }) {
+  const t = await getTranslations("upgrades.featureActivation");
   const parsedFeatureAddress = address(featureAddress);
 
+  // The Telegram note shows once, under the last gate on the page: any gate
+  // with another one after it hides its own copy.
   return (
-    <div className="my-2 flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-lg border border-white/10 px-4 py-2.5 text-sm">
-      {label && <span className="mr-auto font-medium text-white">{label}</span>}
-      {CLUSTERS.map((cluster) => (
-        <FeatureActivationStatusItem
-          key={cluster}
-          cluster={cluster}
-          featureAddress={parsedFeatureAddress}
-        />
-      ))}
+    <div
+      data-feature-gate=""
+      className="my-2 [&:has(~[data-feature-gate])_[data-gate-note]]:hidden"
+    >
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-lg border border-white/10 px-4 py-2.5 text-sm">
+        {label && (
+          <span className="mr-auto font-medium text-white">{label}</span>
+        )}
+        {CLUSTERS.map((cluster) => (
+          <FeatureActivationStatusItem
+            key={cluster}
+            cluster={cluster}
+            featureAddress={parsedFeatureAddress}
+          />
+        ))}
+      </div>
+      <p data-gate-note="" className="m-0 mt-3 text-sm text-white/50">
+        {t.rich("notify", {
+          link: (chunks) => (
+            <a
+              href="https://t.me/featureGateTracker"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-gray-300 underline decoration-white/30 underline-offset-4 hover:text-white hover:decoration-white"
+            >
+              {chunks}
+            </a>
+          ),
+        })}
+      </p>
     </div>
   );
 }
