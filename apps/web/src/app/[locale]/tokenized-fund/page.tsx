@@ -6,6 +6,7 @@ import { TokenizedFundPage } from "./tokenized-fund";
 
 type Props = { params: Promise<{ locale: string }> };
 
+// The money market fund landing page; the in-browser demo lives at ./demo.
 export default function Page() {
   return <TokenizedFundPage />;
 }
