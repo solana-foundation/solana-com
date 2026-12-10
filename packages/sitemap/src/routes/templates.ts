@@ -31,14 +31,16 @@ async function fetchTemplatesFromGithub() {
 export async function templatesRoutes(
   fetchTemplates = fetchTemplatesFromGithub,
 ): Promise<SitemapEntry[]> {
+  const index = createEntry("/developers/templates", {
+    changeFrequency: "weekly",
+    priority: 0.8,
+  });
+
   try {
     const templates = await fetchTemplates();
 
     return [
-      createEntry("/developers/templates", {
-        changeFrequency: "weekly",
-        priority: 0.8,
-      }),
+      index,
       ...templates.map((template) =>
         createEntry(
           `/developers/templates/${encodeURIComponent(template.name)}`,
@@ -51,6 +53,6 @@ export async function templatesRoutes(
     ];
   } catch (error) {
     console.error("Failed to build templates sitemap routes", error);
-    return [];
+    return [index];
   }
 }

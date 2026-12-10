@@ -1,5 +1,9 @@
 import { HomePage } from "./home";
-import { getIndexMetadata } from "@/app/metadata";
+import { config } from "@/config";
+import type { Metadata } from "next";
+import { getAlternates } from "@workspace/i18n/alternates";
+import { defaultLocale } from "@workspace/i18n/config";
+import { createDefaultSocialImage } from "@solana-com/ui-chrome/social-image";
 import { getTranslations } from "next-intl/server";
 import {
   fetchCalendarEvents,
@@ -26,7 +30,30 @@ export const revalidate = 60;
 
 type Props = { params: Promise<{ locale: string }> };
 
-export default async function Page(_props: Props) {
+const homeUrl = `${config.publicUrl}/`;
+const foundationId = "https://solana.org/#organization";
+const homeSchema = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": `${homeUrl}#website`,
+      name: config.siteMetadata.title,
+      url: homeUrl,
+      publisher: { "@id": foundationId },
+    },
+    {
+      "@type": "Organization",
+      "@id": foundationId,
+      name: "Solana Foundation",
+      url: "https://solana.org/",
+      logo: `${config.publicUrl}/img/logomark-color.svg`,
+    },
+  ],
+};
+
+export default async function Page({ params }: Props) {
+  const { locale } = await params;
   const t = await getTranslations();
 
   let events: CalendarEvent[] = [];
@@ -175,26 +202,54 @@ export default async function Page(_props: Props) {
   };
 
   return (
-    <HomePage
-      translations={translations}
-      events={events}
-      firstFeaturedEventIndex={firstFeaturedEventIndex}
-      videos={videos}
-      news={news}
-      activeCampaign={getActiveCampaignId()}
-    />
+    <>
+      {locale === defaultLocale && (
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{
+            __html: JSON.stringify(homeSchema).replace(/</g, "\\u003c"),
+          }}
+        />
+      )}
+      <HomePage
+        translations={translations}
+        events={events}
+        firstFeaturedEventIndex={firstFeaturedEventIndex}
+        videos={videos}
+        news={news}
+        activeCampaign={getActiveCampaignId()}
+      />
+    </>
   );
 }
 
-export async function generateMetadata({ params }: Props) {
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { locale } = await params;
-  const base = await getIndexMetadata({
-    titleKey: "index.meta.title",
-    descriptionKey: "index.meta.description",
-    path: "/",
-    locale,
-  });
+  const t = await getTranslations({ locale, namespace: "index.meta" });
+  const title = t("title");
+  const description = t("description");
+  const alternates = getAlternates("/", locale);
+  const images = [createDefaultSocialImage(config.siteMetadata.title)];
+
   return {
-    ...base,
+    title,
+    description,
+    alternates,
+    openGraph: {
+      type: "website",
+      siteName: config.siteMetadata.title,
+      title,
+      description,
+      url: alternates.canonical,
+      locale,
+      images,
+    },
+    twitter: {
+      card: "summary_large_image",
+      creator: config.siteMetadata.author,
+      title,
+      description,
+      images,
+    },
   };
 }

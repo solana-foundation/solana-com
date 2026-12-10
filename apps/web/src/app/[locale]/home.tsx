@@ -205,7 +205,7 @@ export function HomePage({
   }, [events]);
 
   return (
-    <div className="bg-nd-bg">
+    <main className="bg-nd-bg">
       {/* Campaign takeover: when a campaign window is active the default hero
           below is swapped out wholesale — everything else stays untouched.
           Windows live in campaigns/config.ts. */}
@@ -397,6 +397,6 @@ export function HomePage({
       />
 
       <VideoPlayerModal />
-    </div>
+    </main>
   );
 }
