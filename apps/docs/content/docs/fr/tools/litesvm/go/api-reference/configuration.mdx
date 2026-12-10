@@ -1,0 +1,274 @@
+---
+title: Configuration
+description: Méthodes setter pour configurer LiteSVM en Go
+---
+
+Chaque setter reflète la méthode de builder correspondante du type Rust `LiteSVM`.
+Les appels prennent effet immédiatement et renvoient une `error`. Un handle tout neuf a déjà
+les sysvars par défaut, les builtins, l'ensemble de programmes par défaut, la vérification des signatures et
+la vérification du blockhash activés, ainsi qu'un historique de transactions de 32 entrées.
+
+## Configuration type d'un test
+
+```go
+svm, err := litesvm.New()
+if err != nil {
+    t.Fatal(err)
+}
+defer svm.Close()
+
+// Each setter returns an error. The calls below are infallible in practice,
+// so the docs use _ = ... for brevity; check the error in production code.
+_ = svm.SetSigverify(false)        // skip signature verification (faster)
+_ = svm.SetBlockhashCheck(false)   // skip blockhash validation (simpler)
+_ = svm.SetSysvars()               // reset Clock, Rent, etc. to defaults
+_ = svm.SetBuiltins()              // reload built-in programs
+_ = svm.SetTransactionHistory(100) // keep the last 100 transactions
+```
+
+## Signature et blockhash
+
+### SetSigverify
+
+```go
+func (s *LiteSVM) SetSigverify(enabled bool) error
+```
+
+Active ou désactive la vérification des signatures de transaction.
+
+```go
+if err := svm.SetSigverify(false); err != nil { // accept unsigned / badly-signed txs
+    t.Fatal(err)
+}
+if err := svm.SetSigverify(true); err != nil {  // restore production-like behavior
+    t.Fatal(err)
+}
+```
+
+<Info>
+  Désactiver la vérification des signatures accélère les tests, mais les rend moins réalistes.
+</Info>
+
+### Sigverify
+
+```go
+func (s *LiteSVM) Sigverify() (bool, error)
+```
+
+Lit le paramètre actuel.
+
+### SetBlockhashCheck
+
+```go
+func (s *LiteSVM) SetBlockhashCheck(enabled bool) error
+```
+
+Active ou désactive la vérification du blockhash récent sur les transactions soumises.
+
+```go
+if err := svm.SetBlockhashCheck(false); err != nil { // accept any blockhash
+    t.Fatal(err)
+}
+```
+
+## Programmes et sysvars
+
+### SetSysvars
+
+```go
+func (s *LiteSVM) SetSysvars() error
+```
+
+Réinitialise les sysvars intégrés (Clock, Rent, EpochSchedule, ...) à leurs
+valeurs par défaut.
+
+### SetBuiltins
+
+```go
+func (s *LiteSVM) SetBuiltins() error
+```
+
+Charge l'ensemble par défaut des programmes intégrés.
+
+### SetDefaultPrograms
+
+```go
+func (s *LiteSVM) SetDefaultPrograms() error
+```
+
+Charge les programmes SPL standard (System Program, SPL Token, Memo, ...).
+
+### SetPrecompiles
+
+```go
+func (s *LiteSVM) SetPrecompiles() error
+```
+
+Active les programmes précompilés ed25519 / secp256k1.
+
+### WithNativeMints
+
+```go
+func (s *LiteSVM) WithNativeMints() error
+```
+
+Initialise les comptes de native mint SPL Token / Token-2022 (SOL encapsulé). Les native mints
+sont optionnels. Un mint est ignoré lorsque le program account du Token Program correspondant n'est pas
+installé, ce qui n'est pas le cas sur un handle tout neuf.
+
+## Limites de ressources
+
+### SetLamports
+
+```go
+func (s *LiteSVM) SetLamports(lamports uint64) error
+```
+
+Réinitialise le solde du compte interne du pool d'airdrop dans lequel `Airdrop` puise
+(environ 1 000 000 SOL sur un handle tout neuf, un peu moins car le compte du pool
+doit rester exempt de rent).
+
+```go
+if err := svm.SetLamports(1 << 40); err != nil { // airdrop pool of ~1.1 trillion lamports (~1,100 SOL)
+    t.Fatal(err)
+}
+```
+
+### SetLogBytesLimit
+
+```go
+func (s *LiteSVM) SetLogBytesLimit(limit int) error
+```
+
+Limite le nombre total d'octets de logs capturés par transaction. Passez une valeur négative pour
+supprimer la limite.
+
+```go
+if err := svm.SetLogBytesLimit(10_000); err != nil { // 10 KB cap
+    t.Fatal(err)
+}
+if err := svm.SetLogBytesLimit(-1); err != nil {     // unlimited
+    t.Fatal(err)
+}
+```
+
+### SetTransactionHistory
+
+```go
+func (s *LiteSVM) SetTransactionHistory(capacity int) error
+```
+
+Définit la capacité de l'historique des transactions en mémoire. Passez `0` pour désactiver la déduplication
+et autoriser le rejeu de transactions identiques.
+
+```go
+if err := svm.SetTransactionHistory(100); err != nil { // cap at 100 entries
+    t.Fatal(err)
+}
+if err := svm.SetTransactionHistory(0); err != nil {   // disable dedup entirely
+    t.Fatal(err)
+}
+```
+
+## Budget de calcul
+
+```go
+type ComputeBudget struct {
+    // Only ComputeUnitLimit and HeapSize can differ from the defaults.
+    // usize fields are normalized to uint64; HeapSize stays uint32.
+    ComputeUnitLimit uint64
+    HeapSize         uint32
+    // ... VM cost constants, see DefaultComputeBudget()
+}
+
+func DefaultComputeBudget() ComputeBudget
+```
+
+### ComputeBudget
+
+```go
+func (s *LiteSVM) ComputeBudget() (ComputeBudget, bool, error)
+```
+
+Lit le budget de calcul actuel. La seconde valeur de retour indique si un
+budget a été défini explicitement ; si elle vaut `false`, la struct contient la valeur zéro (et non les
+valeurs par défaut) et les valeurs par défaut du runtime s'appliquent. Partez de
+`litesvm.DefaultComputeBudget()` lorsque vous souhaitez modifier un seul champ.
+
+```go
+budget, set, err := svm.ComputeBudget()
+if err != nil {
+    t.Fatal(err)
+}
+if !set {
+    // No custom budget yet: budget is the zero value, so start from the
+    // defaults before changing a field.
+    budget = litesvm.DefaultComputeBudget()
+}
+budget.ComputeUnitLimit = 200_000
+if err := svm.SetComputeBudget(budget); err != nil {
+    t.Fatal(err)
+}
+```
+
+### SetComputeBudget
+
+```go
+func (s *LiteSVM) SetComputeBudget(b ComputeBudget) error
+```
+
+Installe un budget de calcul pour les transactions suivantes. Seuls `ComputeUnitLimit`
+(1 400 000 au maximum) et `HeapSize` (un multiple de 1024 compris entre 32 KiB et
+256 KiB) peuvent différer de `DefaultComputeBudget()` ; tout autre champ ayant une
+valeur non définie par défaut renvoie une erreur indiquant le nom du champ. La limite est appliquée aux
+transactions qui ne contiennent aucune instruction de budget de calcul propre.
+
+## Ensembles de fonctionnalités
+
+`FeatureSet` est une simple valeur Go : construisez-la, modifiez-la avec `Activate` /
+`Deactivate`, puis installez-la avec `SetFeatureSet`. (`Close` existe toujours mais
+est une opération sans effet, désormais obsolète.)
+
+```go
+// Start with all features off, then activate what you care about.
+fs, err := litesvm.NewFeatureSet()
+if err != nil {
+    t.Fatal(err)
+}
+if err := fs.Activate(featureID, 0); err != nil {
+    t.Fatal(err)
+}
+
+// Or start from "everything enabled" and flip specific features off.
+fs2, err := litesvm.NewFeatureSetAllEnabled()
+if err != nil {
+    t.Fatal(err)
+}
+if err := fs2.Deactivate(featureID); err != nil {
+    t.Fatal(err)
+}
+
+if err := svm.SetFeatureSet(fs); err != nil {
+    t.Fatal(err)
+}
+```
+
+| Méthode                                                   | Description                       |
+| -------------------------------------------------------- | --------------------------------- |
+| `litesvm.NewFeatureSet() (*FeatureSet, error)`           | Ensemble vide (toutes les fonctionnalités inactives) |
+| `litesvm.NewFeatureSetAllEnabled() (*FeatureSet, error)` | Toutes les fonctionnalités actives               |
+| `fs.Activate(featureID, slot) error`                     | Marque la fonctionnalité comme active au slot indiqué       |
+| `fs.Deactivate(featureID) error`                         | Marque la fonctionnalité comme inactive             |
+| `fs.IsActive(featureID) bool`                            | Vérification d'activation                      |
+| `fs.ActivatedSlot(featureID) (uint64, bool)`             | Slot auquel une fonctionnalité a été activée   |
+| `fs.ActiveCount() int`                                   | Nombre de fonctionnalités actives              |
+| `fs.InactiveCount() int`                                 | Nombre de fonctionnalités inactives            |
+| `fs.ActiveFeatures() []solana.PublicKey`                 | Liste les identifiants des fonctionnalités actives           |
+| `fs.InactiveFeatures() []solana.PublicKey`               | Liste les identifiants des fonctionnalités inactives         |
+| `svm.SetFeatureSet(*FeatureSet) error`                   | Installe l'ensemble sur la SVM                |
+
+<Info>
+  Utilisez le feature gating pour tester le comportement des programmes sous une version précise de Solana
+  : activez les fonctionnalités livrées avec la version ciblée, puis
+  désactivez celles qui sont arrivées plus tard.
+</Info>

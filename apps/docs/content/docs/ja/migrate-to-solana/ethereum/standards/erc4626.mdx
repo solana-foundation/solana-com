@@ -1,0 +1,230 @@
+---
+title: "SolanaでのERC4626:トークン化されたボールト"
+sidebarTitle: "ERC4626:トークン化されたボールト"
+description: "プログラム、PDAが所有するtoken account、シェア用ミントを使って、SolanaでERC4626スタイルのボールトを構築します。関数の対応表、シェアの計算、注意すべき落とし穴を解説します。"
+type: guide
+---
+
+ERC4626はボールトを標準化したものです。アセットを預け入れるとシェアを受け取り、シェアを償還すると、その割合に応じた量のアセットを受け取れます。Solanaにはボールトの標準がありません。プログラム、プログラムが制御するtoken account、シェア用のミントを組み合わせて、同じモデルを自分で構築します。このガイドでは、その構成要素と計算方法を説明します。
+
+## ERC4626の定義 [#what-erc4626-defines]
+
+ERC4626のボールトは、1種類の基礎トークンを保持するERC20コントラクトです。預け入れた人はシェアトークンを受け取り、総アセットと総シェアの比率がシェア1単位の価格を決めます。この標準はインターフェースを固定しているため、背後でどのような戦略が動いていても、アグリゲーターやフロントエンドはあらゆるボールトを同じ方法で統合できます。
+
+ライフサイクルには4つのエントリーポイントがあります。`deposit`と`mint`はアセットを預け入れ、`withdraw`と`redeem`はアセットを引き出します。`convertToShares`や`previewDeposit`などのビュー関数を使うと、クライアントはトランザクションを送信する前に数量を計算できます。
+
+## Solanaのボールトを構成するアカウント [#vault-accounts]
+
+ERC4626コントラクトは、ボールト、カストディアン、シェアトークンを1つで兼ねています。Solanaでは、これらは別々のアカウントであり、1つのプログラムが[PDA](/developers/docs/core/pda)を通じて制御します。
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">1つのボールトプログラムで、多数のボールトを運用できます。各ボールトは、アカウントの集まりです。</p>
+
+| 要素 | アカウント | 用途 |
+| --- | --- | --- |
+| 原資産 | 既存のミント | ボールトが受け入れるトークン(USDCなど) |
+| シェア | PDAをミント権限とする新しいミント | ボールトに対する持ち分の割合を追跡します |
+| カストディ(保管) | PDAが所有するtoken account | 預け入れられたアセットを保持します |
+| ボールトの状態 | 小さなデータアカウント | シェアミント、総アセット、PDAのバンプ、各種設定を保存します |
+| 権限 | ボールト状態のアドレスから導出されるPDA | ボールトからの転送とシェアのミントに署名します |
+
+## SolanaにおけるERC4626の関数 [#function-map]
+
+状態を変更する関数は、プログラムのinstructionsになります。ビュー関数は、クライアント側でのアカウント読み取りになります。
+
+| ERC4626 | Solana | 対応のしかた |
+| --- | --- | --- |
+| `asset()` | 基礎となるミントのアドレス | ボールトのtoken accountまたはボールトの状態から読み取ります。 |
+| `totalAssets()` | ボールト状態のフィールド | プログラムがボールト状態で追跡している合計値を読み取ります。実際のトークン残高は、誰でもボールトにトークンを送ることで変更できてしまいます。 |
+| `totalSupply()` | シェアミントの供給量 | シェアミントから`supply`を読み取ります。 |
+| `deposit()`、`mint()` | 預け入れ用のinstruction | アセットをボールトに転送し、預け入れた人にシェアをミントします。シェア数を指定する`mint`のバリアントでは、アセットを切り上げます。 |
+| `withdraw()`、`redeem()` | 償還用のinstruction | 保有者のシェアをバーンし、PDAの署名でアセットを転送します。アセット量を指定する`withdraw`のバリアントでは、シェアを切り上げます。 |
+| `convertTo*`、`preview*` | クライアント側の計算またはシミュレーション | 2つの残高から計算するか、トランザクションをシミュレーションして、署名前に正確な残高変化を確認します。 |
+| シェアトークンの転送 | Token Programによる転送 | シェアは通常のトークンです。ウォレットやほかのプログラムは、一般的なミントと同じように扱います。 |
+| 別の所有者のための償還 | シェアアカウントのデリゲート | シェアの保有者がデリゲートを承認すると、そのデリゲートが償還に署名します。 |
+
+## 預け入れと償還 [#deposit-and-redeem]
+
+預け入れは、1つのinstructionでToken Programに対して2回のCross Program Invocation(CPI)を行います。最初の預け入れ者は1対1でシェアを受け取ります。以降の預け入れ者は`アセット × シェア供給量 ÷ 総アセット`のシェアを受け取ります。この例では、ボールトが状態に記録している合計値から計算するため、ボールトに直接送られたトークンがシェア価格を変えることはありません。
+
+<Steps>
+<Step title="ユーザーがdepositを呼び出す">
+
+トランザクションには、ユーザーのtoken account、ボールトのtoken account、シェアミント、ボールトの状態を指定します。
+
+</Step>
+<Step title="シェアを計算する">
+
+プログラムはシェアの供給量と、追跡している総アセットを読み取り、ミントするシェア数を計算します。
+
+</Step>
+<Step title="アセットを転送する">
+
+CPIによって、アセットがユーザーからボールトに移動します。ユーザーの署名が、この転送を承認します。
+
+</Step>
+<Step title="シェアをミントする">
+
+CPIによって、ユーザーにシェアがミントされます。PDAがミント権限として署名し、プログラムは預け入れ分を追跡中の合計値に加算します。
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+償還は逆方向に進みます。保有者は`シェア × 総アセット ÷ シェア供給量`のアセットを受け取ります。
+
+<Steps>
+<Step title="ユーザーがredeemを呼び出す">
+
+トランザクションには、預け入れと同じアカウントを指定します。
+
+</Step>
+<Step title="アセットを計算する">
+
+プログラムは、シェアに対して支払うべきアセットを計算します。
+
+</Step>
+<Step title="シェアをバーンする">
+
+CPIによって、ユーザーのシェアアカウントからシェアがバーンされます。
+
+</Step>
+<Step title="アセットを転送する">
+
+CPIによって、アセットがユーザーに移動します。PDAがボールトのtoken accountに対して署名します。
+
+</Step>
+</Steps>
+
+## 設計上の違い [#design-differences]
+
+<Columns cols={2}>
+<Card title="ERC4626のボールト">
+
+- 1つのコントラクトが、ボールトとシェアトークンを兼ねます。
+- 多くのボールトは、depositとredeemに`nonReentrant`ガードを追加します。
+- コントラクトのビュー関数がプレビューを返します。
+- ボールトごとに、新しいコントラクトをデプロイします。
+
+</Card>
+<Card title="Solanaのボールト">
+
+- シェアトークンは、ボールトのPDAが制御する別のミントです。
+- ランタイムは、Token Programからあなたのプログラムへの再入を防ぎます。
+- すべてのアカウントが事前に列挙されるため、ウォレットはトランザクションをシミュレーションして、残高の変化を表示できます。
+- 1つのプログラムで、新しいアカウントとして任意の数のボールトを作成できます。
+
+</Card>
+</Columns>
+
+## 確認すべき落とし穴 [#pitfalls]
+
+ボールトのバグは、多くの場合、計算かアカウント検証のバグです。デプロイする前に、各項目を確認してください。
+
+- トークンを転送する前にシェアを計算します。事前に読み込んだアカウントデータは、再読み込みしない限り、CPI後に更新されません。
+- ボールトに有利になるように丸めます。預け入れではシェアを切り捨て、償還ではアセットを切り捨てます。出力量を指定するバリアントでは逆方向に丸め、withdrawではシェアを切り上げ、mintではアセットを切り上げます。
+- この例のように、総アセットはボールトの状態で追跡します。実際のトークン残高を読み取るボールトでは、攻撃者が空のボールトにトークンを寄付して、シェア価格を吊り上げることができてしまいます。
+- 計算は`u128`でチェック付き演算を使って行い、オーバーフローやゼロ除算ではエラーを返します。また、シェアが0になる預け入れは拒否します。
+- ボールトのtoken account、シェアミント、PDAのシードが、ボールトの状態と一致していることを検証します。渡すアカウントは、呼び出し側が選びます。
+- ボールトの権限PDAは、ボールト状態のアドレスから導出します。すべてのボールトで共有する単一のPDAを使うと、そのPDAがすべてのボールトに対する権限を持ってしまいます。
+- 基礎となるミントが転送手数料付きのToken Extensionsを使っている場合、ボールトは送られた額より少ない額を受け取ります。転送後にボールトのtoken accountを再読み込みし、差分を反映してください。
+
+## 次のステップ [#next-steps]
+
+<Columns cols={3}>
+<Card title="SolanaでのERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+ミント、token account、デリゲートを復習します。
+
+</Card>
+<Card title="トークンのCPI" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+自分のプログラムから、転送、ミント、バーンを行います。
+
+</Card>
+<Card title="セキュリティチェックリスト" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+デプロイする前に、アカウントとCPIの検証を確認します。
+
+</Card>
+</Columns>

@@ -1,0 +1,261 @@
+---
+title: React
+description:
+  Используйте один клиент Kit во всём приложении на React с помощью @solana/react и хуков плагина кошелька.
+---
+
+`@solana/react` публикует клиент Kit в дереве компонентов через единый
+провайдер, а хуки считывают из него RPC-данные, подписки и состояние кошелька.
+Хуки браузерного кошелька находятся в `@solana/kit-plugin-wallet/react` и
+используют тот же провайдер — отдельного провайдера кошелька нет.
+
+## Установка
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+`@solana/kit-plugin-wallet` 0.23 требует React 19.3.1 или новее, поэтому команда
+обновляет и React; в проекте, созданном со старой версией React, иначе возникнет
+ошибка `ERESOLVE`. `@solana-program/system` предоставляет инструкцию перевода,
+которая используется в разделе [Отправка транзакции](#send-a-transaction).
+
+## Создание клиента
+
+Создайте клиент один раз на уровне модуля, вне дерева React. В браузере
+`walletSigner` делает подключённый кошелёк одновременно плательщиком комиссии и
+идентификатором пользователя.
+
+```tsx client.ts
+import { createClient } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { walletSigner } from "@solana/kit-plugin-wallet";
+
+export const client = createClient()
+  .use(walletSigner({ chain: "solana:devnet" }))
+  .use(solanaRpc({ rpcUrl: "https://api.devnet.solana.com" }));
+
+export type AppClient = Awaited<typeof client>;
+```
+
+`walletSigner` добавляет `client.wallet` (обнаружение и подключение через Wallet Standard),
+а `solanaRpc` добавляет `client.rpc` и вспомогательную функцию `client.sendTransaction`.
+Экспортируйте тип клиента, обёрнутый в `Awaited<>`, чтобы он оставался корректным,
+если позже вы добавите плагин, который разрешается асинхронно, и передавайте этот
+`AppClient` в каждый вызов `useClient`.
+
+## Оберните дерево один раз
+
+`ClientProvider` публикует клиент. Хуки данных (`useRequest`,
+`useSubscription`, `useTrackedData`) получают его через `useClient`. Хукам
+кошелька, описанным ниже, тот же клиент нужно явно передавать первым аргументом.
+
+```tsx providers.tsx
+"use client";
+
+import { ClientProvider } from "@solana/react";
+import { client } from "./client";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <ClientProvider client={client}>{children}</ClientProvider>;
+}
+```
+
+## Хуки кошелька
+
+Хукам кошелька нужен клиент с установленным плагином кошелька (например,
+`walletSigner`). Получите его через `useClient<AppClient>()` и передайте первым
+аргументом каждого хука — так приложение остаётся полностью типизированным от
+начала до конца и не зависит от поиска по контексту.
+
+- `useWallets(client)` — кошельки Wallet Standard, обнаруженные для сети
+  клиента.
+- `useWalletStatus(client)` —
+  `"pending" | "disconnected" | "connecting" | "connected" | "disconnecting" | "reconnecting"`.
+- `useConnectedWallet(client)` — `{ account, signer, wallet }` или `null`.
+  `signer` равен `null` для кошельков только для чтения.
+- `useConnect(client)` / `useDisconnect(client)` — возвращают `ActionResult`,
+  у которого `dispatch` (и `dispatchAsync`) запускает действие, а `isRunning`,
+  `status`, `data`, `error` и `reset` отслеживают его результат.
+
+```tsx
+"use client";
+
+import {
+  useConnect,
+  useConnectedWallet,
+  useDisconnect,
+  useWallets,
+  useWalletStatus
+} from "@solana/kit-plugin-wallet/react";
+import { useClient } from "@solana/react";
+import type { AppClient } from "./client";
+
+function WalletPanel() {
+  const client = useClient<AppClient>();
+  const status = useWalletStatus(client);
+  const wallets = useWallets(client);
+  const connected = useConnectedWallet(client);
+  const connect = useConnect(client);
+  const disconnect = useDisconnect(client);
+
+  if (status === "pending") return null; // wait out auto-reconnect
+
+  if (connected) {
+    return (
+      <div>
+        <p>{connected.account.address}</p>
+        <button onClick={() => disconnect.dispatch()}>Disconnect</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {wallets.map((wallet) => (
+        <button
+          key={wallet.name}
+          disabled={connect.isRunning}
+          onClick={() => connect.dispatch(wallet)}
+        >
+          Connect {wallet.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+
+<Security title="A connected wallet isn't a signed-in user">
+  `useConnectedWallet` возвращает адрес, который кошелёк сообщил этой странице.
+  Ваш сервер это подключение не видит, и любой клиент может отправить ему любой
+  адрес. Прежде чем сервер вернёт данные пользователя или выполнит действие от
+  его имени, попросите кошелёк подписать запрос-вызов и проверьте подпись на
+  сервере. См. [Подпись сообщений и аутентификация пользователей](/developers/docs/frontend/messages-and-auth).
+</Security>
+
+## Отправка транзакции
+
+`useClient` возвращает тот самый клиент, который вы опубликовали. Создавайте
+инструкции с помощью сгенерированного клиента программы и отправляйте их через
+`client.sendTransaction`.
+
+```tsx
+"use client";
+
+import { address, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { useClient } from "@solana/react";
+import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+import type { AppClient } from "./client";
+
+function SendSol({ destination }: { destination: string }) {
+  const client = useClient<AppClient>();
+  const connected = useConnectedWallet(client);
+
+  async function handleSend() {
+    if (!connected?.signer) return;
+    const transfer = getTransferSolInstruction({
+      source: connected.signer,
+      destination: address(destination),
+      amount: lamports(10_000_000n) // 0.01 SOL
+    });
+    const result = await client.sendTransaction([transfer]);
+    console.log("sent", result.context.signature);
+  }
+
+  return (
+    <button disabled={!connected?.signer} onClick={handleSend}>
+      Send 0.01 SOL
+    </button>
+  );
+}
+```
+
+Если передать экспортированный тип `AppClient` в `useClient`, хук получит полный
+клиент с расширениями плагинов, и `client.rpc` и `client.sendTransaction` будут типизированы.
+
+<Security title="Build only what the user asked for">
+  Большинство кошельков показывают пользователю симуляцию транзакции, а не то,
+  что обещал ваш интерфейс. Следите, чтобы они совпадали:
+
+  - Формируйте транзакцию из значений, видимых на экране: получатель,
+    сумма и токен, которые видит пользователь.
+  - Добавляйте только те инструкции, которые нужны для действия пользователя.
+    Многие кошельки предупреждают пользователей о разрешениях на использование
+    токенов и смене полномочий, поэтому не добавляйте их без необходимости.
+  - Обрабатывайте ввод с помощью `address()`, которая выбрасывает ошибку при
+    неверном адресе, и проверяйте, какой тип аккаунта у получателя, прежде чем
+    отправлять (см. [Проверка адреса](/developers/docs/payments/send-payments/verify-address)).
+  - Декодируйте любую транзакцию, которую возвращает ваш сервер или сторонний
+    API, и проверяйте плательщика комиссии, программы и инструкции, прежде чем
+    передавать её в кошелёк.
+</Security>
+
+## Чтение данных
+
+`@solana/react` включает хуки, которые читают данные через клиент:
+
+- `useRequest(source)` — однократное чтение через RPC; возвращает
+  `{ data, error, status, refresh }`.
+- `useSubscription(source)` — живая подписка; возвращает
+  `{ data, error, reconnect, status }`.
+- `useTrackedData(spec)` — значение, изначально полученное через RPC и поддерживаемое в актуальном состоянии подпиской.
+
+```tsx
+"use client";
+
+import { address } from "@solana/kit";
+import { useClient, useRequest } from "@solana/react";
+import { useMemo } from "react";
+import type { AppClient } from "./client";
+
+function Balance({ owner }: { owner: string }) {
+  const client = useClient<AppClient>();
+  const source = useMemo(
+    () => client.rpc.getBalance(address(owner)),
+    [client, owner]
+  );
+  const { data, status, refresh } = useRequest(source);
+
+  if (status === "fetching") return <p>Loading…</p>;
+  if (status === "error") return <p role="alert">RPC error</p>;
+
+  return (
+    <div>
+      <p>Lamports: {data?.value.toString()}</p>
+      <button onClick={() => refresh()}>Refresh</button>
+    </div>
+  );
+}
+```
+
+Мемоизируйте источник (с помощью `useMemo` или `useCallback` для функции), чтобы
+хук повторно запрашивал данные только при изменении входных данных, а не при
+каждом рендере.
+
+Для кэширования и повторной валидации подпути `@solana/react/swr` и
+`@solana/react/query` оборачивают те же хуки для [SWR](https://swr.vercel.app) и
+[TanStack Query](https://tanstack.com/query).
+
+## Распространённые паттерны для разработчиков на Solana
+
+- **Один провайдер**: `ClientProvider` — единственный нужный вам провайдер;
+  получайте клиент через `useClient<AppClient>()` и передавайте его в хуки кошелька.
+- **Поддержка серверных компонентов**: помечайте `"use client"` только листовые
+  компоненты, которые вызывают хуки; серверные запросы могут использовать обычный RPC-клиент Kit без кошелька.
+- **Тестирование**: публикуйте мок-клиент через `ClientProvider`, чтобы имитировать
+  кошельки и ответы RPC.
+
+<Warning>
+  **Два семейства хуков с одинаковыми именами**
+
+  `useSignIn` и `useSignMessage` есть и в `@solana/react` (они принимают аргумент
+  `UiWalletAccount`), и в `@solana/kit-plugin-wallet/react` (принимают `client`
+  и возвращают `ActionResult`). Используйте версии из
+  `@solana/kit-plugin-wallet/react` с описанным выше паттерном клиента; прежние
+  хуки кошелька из `@solana/react` постепенно заменяются.
+</Warning>
+
+Используйте это руководство вместе с [обзором клиента Kit](/developers/docs/frontend/client), чтобы
+понять, из какого клиента читает данные каждый хук.

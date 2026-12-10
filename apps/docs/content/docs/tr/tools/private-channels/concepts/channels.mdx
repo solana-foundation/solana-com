@@ -1,0 +1,187 @@
+---
+title: Kanal Yaşam Döngüsü
+description:
+  Özel ödeme kanalları nasıl çalışır, katılımcılar kimlerdir ve bunlar ne zaman kullanılmalıdır
+---
+
+<Info>
+  Bu sayfa, devnet'e dağıtılan programın kaynağı olan solana-private-channels
+  `c9e2240` commit'indeki Sparse Merkle Tree tasarımını belgelemektedir (bkz.
+  [Kurulum](/developers/docs/tools/private-channels/quickstart/installation)).
+  `46a8e24` commit'inden (2026-09-09) itibaren upstream `main`, bunun yerine
+  zincir üstü bir çekim bitmap'i kullanır; `main`'den üretilen istemciler SMT
+  parametrelerini veya `ResetSmtRoot`'u içermez.
+</Info>
+
+## Özel Kanal Nedir?
+
+Özel kanal, Solana'ya bağlı, zincir dışı bir ödeme ağıdır. Kullanıcılar SPL token'larını zincir üstü bir escrow programına yatırır, ardından bir gateway üzerinden yüksek hızda ve transfer başına sıfır maliyetle zincir dışı işlem yapar. Solana Mainnet'e geri uzlaşma, Sparse Merkle Tree kanıtı ile gerçekleşir; böylece fonlar her zaman geri çekilebilir ve çifte harcama imkânsızdır.
+
+Solana'nın yerel ödeme akışından farklı olarak, bir kanal içindeki transferler
+kullanıcı para çekene kadar zincir üstünde görünmez. Kanal ağı, işlemleri
+Solana'nın blok süresinden bağımsız olarak işleyen kendi işlem hattını çalıştırır
+(dedup -> sig verify -> sequencer -> executor -> settler).
+
+## Katılımcılar
+
+### Instance Yöneticisi
+
+Yönetici, `CreateInstance` aracılığıyla `Instance` PDA'sını dağıtır ve hangi SPL
+token mint'lerinin kabul edileceğini (`AllowMint` / `BlockMint`) kontrol eder.
+Yönetici, `AddOperator` / `RemoveOperator` ile operatörleri yetkilendirir ve
+yetkilerini geri alır, ayrıca `SetNewAdmin` ile yönetici haklarını devredebilir.
+Her instance için bir yönetici vardır. Yönetici haklarının devri tek adımda geri
+alınamaz: mevcut yönetici, yeni yöneticinin iş birliği olmadan rolü geri alamaz.
+
+### Operatörler
+
+Operatörler yönetici tarafından yetkilendirilir. Bir `Operator` PDA'sına sahiptirler
+ve `ReleaseFunds` (çekimleri Mainnet'e uzlaştırmak için) ile `ResetSmtRoot`
+(Sparse Merkle Tree'yi döndürmek için) çağrılarını yapmasına izin verilen tek
+hesaplardır. Operatörler gateway'deki tüm sahiplik kontrollerini atlar ve
+`getBlock`, `getTransaction` ve `simulateTransaction` dahil tüm JSON-RPC
+yöntemlerine erişebilir. JWT rolü: `"operator"`. Operatörler doğrudan veritabanında
+yetkilendirilmelidir; kendi kendine yetki yükseltme yoktur. Dağıtım ve yapılandırma
+ayrıntıları için [Operatör kılavuzuna](/developers/docs/tools/private-channels/operators) bakın.
+
+### Kullanıcılar
+
+Kullanıcılar Auth Service üzerinden kendi kendilerine kaydolur. JWT rolü: `"user"`.
+Kullanıcılar doğrudan Escrow Program üzerinde `Deposit` çağırabilir ve Withdraw
+Program üzerindeki kanal tarafı `WithdrawFunds` talimatıyla çekim başlatabilir.
+Gateway erişimi yalnızca kendi doğrulanmış cüzdanlarıyla sınırlıdır; `getBlock`,
+`getTransaction` veya `simulateTransaction` çağıramazlar.
+
+## Kanal Yaşam Döngüsü
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant Alice
+    participant Mainnet as Solana Mainnet
+    participant Channel as Private Channel Network
+
+    Note over Admin,Channel: SETUP (one time)
+    Admin->>Mainnet: CreateInstance
+    Admin->>Mainnet: AllowMint
+    Admin->>Mainnet: AddOperator
+
+    Note over Alice,Channel: DEPOSIT
+    Alice->>Mainnet: Deposit (tokens to escrow ATA)
+    Note over Channel: Indexer detects deposit event,<br/>credits Alice's channel balance
+
+    Note over Alice,Channel: OFFCHAIN TRANSFERS
+    Alice->>Channel: SPL token transfer (via gateway)
+    Channel-->>Alice: Confirmed (~100 ms, no Mainnet fee)
+
+    Note over Alice,Mainnet: WITHDRAWAL
+    Alice->>Channel: WithdrawFunds (burns channel balance)
+    Note over Channel: Indexer detects burn (~1 s),<br/>operator submits ReleaseFunds
+    Channel->>Mainnet: ReleaseFunds (with SMT exclusion proof)
+    Mainnet-->>Alice: Tokens released to Mainnet wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="769e8bf99c19">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm.svg" alt="Channel Lifecycle diagram" />
+</div>
+
+1. **Instance oluşturma** - Yönetici `CreateInstance` çağırarak `Instance` PDA'sını
+   oluşturur ve izin verilen mint'leri yapılandırır.
+2. **Yatırma** - Kullanıcılar `Deposit` talimatıyla SPL token'larını escrow'a yatırır.
+   Token'lar instance'ın associated token account hesabına taşınır.
+3. **Zincir dışı transferler** - Kullanıcılar transferleri gateway üzerinden gönderir.
+   Transferler, Mainnet'e dokunmadan kanal ağında sıralanır ve yürütülür.
+4. **Çekim başlatma** - Kullanıcı, bakiyesini yakmak ve çekim sinyali vermek için
+   Withdraw Program (kanal tarafı) üzerinde `WithdrawFunds` çağırır.
+5. **Mainnet uzlaşması** - Bir operatör geçerli bir SMT dışlama kanıtı sağlar ve
+   Escrow Program (Mainnet) üzerinde `ReleaseFunds` çağırarak token'ları
+   kullanıcının cüzdanına serbest bırakır.
+6. **Ağaç rotasyonu** - SMT kapasiteye (65.536 yaprak) yaklaştığında operatör,
+   ağacı döndürmek ve yeni bir epoch başlatmak için `ResetSmtRoot` çağırır.
+
+### Transfer
+
+```mermaid
+sequenceDiagram
+    participant Alice
+    participant Bob
+    participant GW as Gateway
+    participant Pipeline as Write Node Pipeline
+    participant DB as Channel State
+
+    Alice->>GW: SPL token transfer to Bob
+    GW->>Pipeline: Route to write node
+
+    Note over Pipeline: 1. Dedup - reject duplicates and replays<br/>2. SigVerify - validate signatures<br/>3. Sequencer - order into conflict-free batch<br/>4. Executor - apply to offchain account state<br/>5. Settler - commit to database, update blockhash
+
+    Pipeline->>DB: Commit updated balances
+    GW-->>Alice: Confirmed (offchain, not recorded on Mainnet)
+    Note over Bob: Balance updated in channel state
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9be46cc54c85">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85.svg" alt="Transfer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm.svg" alt="Transfer diagram" />
+</div>
+
+### Çekim
+
+```mermaid
+sequenceDiagram
+    participant Bob
+    participant Channel as Private Channel Network
+    participant Indexer as indexer-private-channel
+    participant Operator as operator-private-channel
+    participant Mainnet as Solana Mainnet
+
+    Bob->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>Bob: Burn confirmed offchain
+
+    Note over Indexer: Polls gateway every 1 s
+    Indexer->>Channel: Detect burn event
+    Indexer->>Indexer: Write pending withdrawal to database
+
+    Operator->>Indexer: Pick up pending record
+    Operator->>Mainnet: ReleaseFunds (SMT exclusion proof)
+    Mainnet-->>Bob: Tokens transferred to Mainnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="fbdcc12b1f66">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66.svg" alt="Withdrawal diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm.svg" alt="Withdrawal diagram" />
+</div>
+
+## Özel Kanallar Ne Zaman Kullanılmalı?
+
+Uygulamanızın aşağıdakilere ihtiyacı varsa özel kanalları kullanın:
+
+- **Zincir dışı işlem hacmi** - transfer hacminiz Solana TPS'ini aşıyorsa veya
+  saniyenin altında onay gerekiyorsa
+- **Gizlilik** - karşı tarafların kimlikleri ve transfer tutarları zincir üstünde
+  görünmemelidir
+- **Transfer başına sıfır ücret** - işlem başına SOL maliyetinin kabul edilemez
+  olduğu sık transferler
+
+Aşağıdaki durumlarda bunun yerine yerel SPL transferlerini kullanın:
+
+- **Zincir üstü birleştirilebilirlik** gerekiyorsa (DeFi, takaslar, borç verme;
+  diğer programların transferi gözlemleyebilmesi veya transfer üzerine işlem
+  yapabilmesi gerekir)
+- **Tek transferlik uzlaşma** yeterliyse ve gizlilik bir endişe değilse
+- **Gateway altyapısı** mevcut değilse veya operasyonel olarak uygulanabilir değilse

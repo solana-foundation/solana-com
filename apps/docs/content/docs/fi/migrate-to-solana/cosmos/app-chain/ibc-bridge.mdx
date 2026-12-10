@@ -1,0 +1,320 @@
+---
+title: "Silloita toiminnassa oleva sovellusketju IBC:llä"
+sidebarTitle: "IBC-silta"
+description: "Pidä Cosmos SDK -ketju käynnissä ja silloita sen token Solanaan Tendermint-kevytasiakasohjelmalla, escrow-moduulilla ja todistein varmennetuilla mintauksilla. Kattaa arkkitehtuurin, operaattorit, valtuudet, rajat ja Akashin referenssisuunnitelman."
+type: guide
+---
+
+Käytä tätä opasta, kun Cosmos-ketju pysyy toiminnassa ja haluat sen tokenin
+Solanaan. Opas käsittelee kevytasiakassillan tarvitsemat [ohjelmat](/developers/docs/core/programs), Cosmos-
+moduulin, operaattorit ja valtuudet. Referenssinä on käytetty
+Akashin julkaisemaa suunnitelmaa.
+
+**Säilytä ketju. Todista jokainen mintaus.** Tokenit lukitaan Cosmoksessa ja mintataan
+Solanassa vain sellaista todistetta vastaan, jonka Solana-ohjelmat varmentavat itse
+ketjusi kevytasiakkaan kautta.
+
+<Columns cols={3}>
+<Card title="Varmennettu, ei todistettu pelkällä vakuutuksella">
+
+Kevytasiakasohjelma tarkistaa validaattorien allekirjoitukset Cosmos-otsakkeista, ja
+tokeniohjelma tarkistaa jokaisen talletuksen tallennustodisteen.
+
+</Card>
+<Card title="Tarjonta pysyy Cosmoksessa">
+
+Jokaisen Solanan tokenin vakuutena on escrow Cosmoksessa. Seuraa tätä
+invarianttia jatkuvasti.
+
+</Card>
+<Card title="Jatkuva toiminta">
+
+Välittäjille, raportoijille, keskeytysvartijoille ja päivitysvaltuuksien haltijoille tarvitaan vastuuhenkilöt
+niin pitkäksi aikaa kuin silta on käytössä.
+
+</Card>
+</Columns>
+
+## Milloin silloittaa pysäyttämisen sijaan [#when-to-use]
+
+Silloita, kun Cosmos-ketju pysyy toiminnassa mutta haluat sen tokenin Solanaan:
+Solanan likviditeettiä, lompakoita ja sovelluksia varten, kun validaattorit, hallinto ja
+muu tuote pysyvät paikoillaan.
+
+Tässä suunnitelmassa kanoninen tarjonta pysyy Cosmoksessa. Jokaisen Solanan tokenin
+takana on Cosmoksessa escrow-tilille lukittu token, ja Solana-puoli mintaa vasta
+kun se on varmentanut lukituksen ketjussa Cosmos-ketjun kevytasiakkaan kautta.
+Talletuksia ei vahvista multisig eikä oraakkeli.
+
+Jos aiot lopettaa ketjun, käytä sen sijaan [pysäytystä ja
+lunastusta](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim)
+tai silloita ensin ja suorita lopullinen lunastus myöhemmin. [Yleiskatsaus](/developers/docs/migrate-to-solana/cosmos/app-chain)
+vertailee vaihtoehtoja.
+
+Tämä opas seuraa suunnitelmaa, jonka
+[Akash](https://github.com/akash-network/node/tree/main/contracts/solana)
+julkaisi AKT:n silloittamiseen. Se on kattavin avoimen lähdekoodin esimerkki. Sitä
+ei oltu ajettu mainnetissa tämän oppaan kirjoitushetkellä.
+
+## Mitä IBC-versiota kannattaa käyttää [#ibc-version]
+
+Solana voi keskustella Cosmoksen kanssa IBC v2:n (IBC Eureka) tai klassisen IBC:n kautta,
+ja valinta ratkaisee, mikä siirtyy mukana nykyisestä ketjustasi.
+
+|  | IBC v2 | Klassinen IBC |
+| --- | --- | --- |
+| Solana-ohjelmat | Avoin lähdekoodi osoitteessa [ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana): Tendermint-kevytasiakas, reititin, ICS-27 General Message Passing (GMP) ja Interchain Fungible Token (IFT). | Avoimen lähdekoodin Solana-toteutusta ei ollut julkaistu tämän oppaan kirjoitushetkellä, joten rakennat oman. |
+| Olemassa olevat kanavat, ICS-20-tokenit ja IBC-sovellukset | Eivät siirry mukana. Tokenit siirtyvät IFT:n kautta, joka polttaa tokenit lähettävässä ketjussa ja mintaa ne vastaanottavassa ketjussa. | Pysyvät yhteensopivina: asiakkaat, yhteydet, kanavat ja ICS-20 toimivat kuten Cosmos-ketjujen välillä. |
+| Ketjujen väliset kutsut | GMP: Cosmos-puolen kutsuja nimeää kohdeohjelman, kaikki sen käyttämät tilit ja instruction data -tiedon, ja GMP-tilin PDA suorittaa kutsun. | IBC-sovellus Solanassa, joka vastaanottaa paketteja itse määrittelemässäsi muodossa. |
+| Cosmos-puoli | Vaatii ibc-go-julkaisun, joka tukee IBC v2:ta. | Toimii ketjun jo käyttämän IBC-pinon kanssa. |
+
+Akashin kaltaiseen yksisuuntaiseen token-siltaan tarvitset ibc-solanasta vain kevytasiakkaan
+ja käyttöoikeuksien hallinnan sekä oman escrow-moduulin ja tokeniohjelman.
+Tämän oppaan loppuosa noudattaa tätä rakennetta.
+
+Jos Cosmos-sopimuksesi ohjaavat Solana-ohjelmia, punnitse, kuinka paljon Solana-yksityiskohtia
+kumpikin vaihtoehto työntää Cosmos-puolelle. GMP:llä voit kohdistaa omistamaasi
+ohjelmaan ja pitää instruction data -tiedon liiketoimintatasolla, mutta
+kutsujan on silti lueteltava kaikki tilit etukäteen, joten Solanan tilirakenteen muutokset
+ulottuvat sopimuksiisi. [Sopimukset pidetään
+Cosmoksessa](/developers/docs/migrate-to-solana/cosmos/app-chain#keep-logic-on-cosmos)
+-malli käsittelee tätä kompromissia.
+
+## Arkkitehtuuri [#architecture]
+
+Työn tekevät kolme Solana-ohjelmaa ja yksi Cosmos-moduuli, joita yhdistävät ketjun ulkopuoliset
+välittäjät, joita kuka tahansa voi ajaa. Siirto etenee kuudessa vaiheessa:
+
+| Vaihe | Missä | Mitä tapahtuu |
+| --- | --- | --- |
+| 1 | Cosmos | Haltija lähettää talletusviestin, jossa on Solana-vastaanottaja ja määrä. |
+| 2 | Cosmos | Escrow-moduuli lukitsee tokenit ja tallentaa siirtotietueen ketjun tilaan. |
+| 3 | Välittäjä → Solana | Välittäjä lähettää uudempia Cosmos-otsakkeita. Kevytasiakasohjelma varmentaa validaattorien allekirjoitukset ja tallentaa konsensusjuuren. |
+| 4 | Välittäjä → Solana | Välittäjä lataa siirtotietueen jäsenyystodisteen todistepuskuritilille. |
+| 5 | Välittäjä → Solana | Välittäjä kutsuu mint-toimintoa. Tokeniohjelma tarkistaa todisteen tallennettua juurta vasten. Jos vastaanottaja on virheellinen, se kirjaa pysyvän mitätöinnin; muuten se tarkistaa mint-rajat ja mintaa SPL-tokeneita. |
+| 6 | Raportoijat → Cosmos | Raportoijat lukevat Solanan finalisoidun lopputuloksen ja raportoivat sen takaisin. Escrow-moduuli viimeistelee siirron tai palauttaa varat. |
+
+- **Cosmoksen escrow-moduuli** lukitsee talletukset ja pitää kirjaa jokaisesta
+  siirrosta yksilöllisen tunnisteen mukaan ketjun tilassa.
+- **Solanan kevytasiakasohjelma** seuraa Cosmos-ketjua. Se hyväksyy uuden
+  otsakkeen vain, jos sen on allekirjoittanut riittävä osa jo luotetusta
+  validaattorijoukosta, ja tallentaa sitten kyseisen lohkon tilajuuren.
+- **Solanan tokeniohjelma** omistaa mintin. Se mintaa vain, kun sille annetaan
+  tallennustodiste siitä, että siirtotietue on olemassa kevytasiakkaan
+  varmentaman juuren alla.
+- **Access manager** hallitsee, kuka saa lähettää otsakepäivityksiä
+  kevytasiakkaalle.
+
+Välittäjät siirtävät otsakkeita ja todisteita, mutta eivät voi väärentää kumpaakaan, joten
+haitallinen välittäjä voi viivästyttää siirtoja mutta ei luoda tokeneita.
+
+## Solana-ohjelmat [#solana-programs]
+
+### Kevytasiakas
+
+Kevytasiakasta ei tarvitse kirjoittaa itse. IBC contracts -projekti julkaisee
+Solana-ohjelmia, mukaan lukien ICS-07 Tendermint -kevytasiakkaan ja access managerin,
+sijainnissa
+[ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana).
+Akash ottaa käyttöön näiden ohjelmien forkin, joka on kiinnitetty tiettyyn committiin.
+
+Tallennustodisteet ovat suurempia kuin yksi Solana-transaktio sallii, joten välittäjä
+lataa ne osissa todistepuskuritilille ennen mint-kutsua. Otsakkeiden
+varmennuksen kustannus kasvaa validaattorijoukon koon mukana, joten mittaa se
+ketjusi todellista validaattorimäärää vasten ennen kuin mitoitat välittäjien maksut.
+
+### Tokeniohjelma
+
+Tokeniohjelma pitää mint-valtuutta PDA:na, joten mikään avain ei voi mintata ohjelman
+tarkistusten ulkopuolella. Sen mint-instruktio näyttää tältä:
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **Yksi tilatili siirtoa kohden** estää toistohyökkäykset. Mint ja mitätöinti luovat
+  saman tilin, joten kun toinen onnistuu, toinen ei enää voi onnistua.
+- **Virheelliset vastaanottajat johtavat mitätöintiin** eikä virheeseen. Pysyvä mitätöinti on
+  todistettavissa oleva lopputulos, jonka Cosmos-puoli voi käyttää talletuksen palauttamiseen.
+- **Mint-rajat** siirtoa ja päivää kohden rajoittavat bugin tai
+  vaarantuneen varmentajan aiheuttamaa vahinkoa.
+- **Vain ylimmän tason kutsut.** Akash hyväksyy mint-kutsut vain ylimmän tason
+  instruktioina, joita ei saa edeltää mikään muu kuin compute budget -instruktiot, mikä
+  rajoittaa hyökkääjän yhdistelymahdollisuuksia.
+- **Ei freeze-valtuutta.** Akash luo mintin klassisella Token Program -ohjelmalla,
+  kuudella desimaalilla, nollan alkutarjonnalla ja Metaplex-metadatalla.
+
+## Cosmoksen escrow-moduuli [#cosmos-module]
+
+Cosmos-puoli tarvitsee moduulin, joka tekee enemmän kuin lukitsee tokeneita. Akashin
+`x/sink`-moduulissa jokainen siirto etenee selkeiden tilojen kautta:
+
+| Tila | Merkitys |
+| --- | --- |
+| Odottaa | Lukittu Cosmoksessa, ei vielä mintattu eikä mitätöity Solanassa |
+| Mintattu | Mintattu Solanassa; escrow jatkaa sen vakuutena olemista |
+| Mitätöity | Todistettu mitätöidyksi Solanassa; oikeutettu palautukseen |
+| Palautus odottaa | Palautusta pyydetty, odottaa haasteikkunan päättymistä |
+| Palautettu | Palautettu tallettajalle Cosmoksessa |
+
+Moduulin escrow-saldon on aina vastattava odottavien, mintattujen,
+mitätöityjen ja palautusta odottavien määrien summaa, ja mintausten takana olevan escrow'n on vastattava
+Solanan tarjontaa. Seuraa molempia invariantteja jatkuvasti.
+
+Cosmos ei voi tässä suunnitelmassa varmentaa Solanan tilaa suoraan. Sen sijaan joukko
+riippumattomia raportoijia lukee Solanan finalisoidut lopputulokset ja raportoi ne takaisin, ja
+moduuli toimii vain, kun yli kaksi kolmasosaa heistä on yhtä mieltä, haasteikkunan
+jälkeen. Myös hallinto voi vahvistaa tai mitätöidä siirtoja. Tämä on
+luottamusoletus, joka haltijoille tulee selittää: palautukset riippuvat raportoijista ja
+hallinnosta, kun taas mintaukset riippuvat vain ketjussa tapahtuvasta varmennuksesta.
+
+Muita Akashin moduulissa käsittelemiä yksityiskohtia: escrow-osoite on estetty
+vastaanottamasta tavallisia bank-siirtoja, talletusviestin on oltava ainoa viesti
+transaktiossaan, ja talletuksilla, palautuksilla ja tileillä on omat nopeusrajoituksensa.
+
+## Ketjun ulkopuoliset operaattorit [#operators]
+
+- **Välittäjät** seuraavat Cosmoksen talletuksia, pitävät kevytasiakkaan ajan tasalla, lataavat
+  todisteita ja kutsuvat mint-toimintoa. Mint- ja mitätöintikutsut ovat luvasta riippumattomia. Otsakepäivitykset
+  vaativat access managerin myöntämän välittäjäroolin, ellet avaa välitystä
+  kaikille.
+- **Raportoijat** ajavat kukin omia Cosmos- ja Solana-solmujaan, jotta yksi huono RPC-
+  palveluntarjoaja ei voi johtaa kvoorumia harhaan. He allekirjoittavat raportit Cosmoksessa eivätkä pidä hallussaan
+  Solana-avaimia. Akash suunnittelee seitsemää raportoijaa, joiden kvoorumi on viisi.
+
+### Mitä tapahtuu, kun he lopettavat
+
+Välittäjät vaikuttavat elävyyteen, eivät turvallisuuteen. Jos kukaan ei päivitä kevytasiakasta
+pidempään kuin sen luottamusjakso kestää, asiakas vanhenee, mintaukset pysähtyvät ja
+palautuminen vaatii hallinnoidun uudelleenkiinnityksen uuteen asiakkaaseen. Keskeytä talletukset Cosmoksessa ennen
+kuin näin käy, jotta haltijat eivät lukitse tokeneita, joita ei voi mintata. Hiljaiseksi jääneet raportoijat
+eivät koskaan itsessään laukaise palautusta tai veto-oikeutta.
+
+Rahoita välittäjien maksutilit usean päivän otsakepäivityksiä, todistepuskureita ja
+token accountien rentiä varten, ja aseta hälytykset matalille saldoille.
+
+## Valtuudet ja rajat [#authorities]
+
+Kuka tahansa, joka voi päivittää tokeniohjelman, kevytasiakkaan tai access managerin,
+voi mintata rajattomasti korvaamalla ohjelman tai sen luottaman varmentajan.
+Kohtele kaikkia kolmea päivitysvaltuutta yhtenä turvallisuustasona.
+
+| Valta | Suositeltu haltija |
+| --- | --- |
+| Päivitysvaltuus kaikkiin kolmeen ohjelmaan sekä tokeniohjelman hallintainstruktiot | Aikalukolla varustettu multisig, kuten [Squads](https://squads.xyz), jonka jäsenillä on laitteistolompakot |
+| Keskeytysvartija Solanassa | Päivystysavain, joka voi vain keskeyttää mintauksen; vain multisig voi jatkaa sitä |
+| Keskeytysvartija Cosmoksessa | Hallinnon asettama avain tai ryhmä, joka voi kytkeä talletukset tai palautukset pois päältä; vain hallinto kytkee ne takaisin päälle |
+| Välittäjärooli | Yksi hot-avain välittäjää kohden, joka voi päivittää otsakkeita mutta ei väärentää niitä |
+| Escrow-moduulin parametrit | Cosmoksen hallinto |
+
+Aloita matalilla siirto- ja päiväkohtaisilla mint-rajoilla ja nosta niitä vasta, kun
+silta on toiminut todellisessa kuormituksessa. Akash asettaa korkeammat rajat yhtä suunniteltua
+alkusiirtoa varten ja laskee ne sen jälkeen.
+
+## Suunnitelman rajoitukset [#design-limits]
+
+- **Yksi suunta.** Akashin suunnitelma mintaa Solanassa, mutta siinä ei ole polttamalla ja vapauttamalla
+  toimivaa paluureittiä Cosmokseen; ainoa paluureitti on sellaisen talletuksen palautus, jota ei
+  koskaan mintattu. Paluureitti vaatii, että Cosmos varmentaa Solanan tilan Cosmoksessa
+  toimivan Solana-kevytasiakkaan kautta tai muun todistuksen, johon olet valmis luottamaan.
+- **Tarjonta kahdessa ketjussa.** Markkinadatasivustojen, explorerien ja pörssien on
+  tiedettävä, että Solanan tarjonta on Cosmoksen escrow'n vakuudella eikä ole lisäliikkeeseenlaskua.
+  Julkaise mint-osoite ja escrow-osoite yhdessä.
+- **Tokeniohjelman valinta.** Akashin ohjelma tukee vain klassista Token Program -ohjelmaa.
+  Jos tarvitset Token Extensions -laajennuksia, suunnittele mint-polku ja rajat niitä varten
+  alusta asti.
+- **Jatkuva toiminta.** Toisin kuin lunastusohjelma, silta ei koskaan valmistu.
+  Suunnittele henkilöstö välittäjille, raportoijille, valvonnalle ja häiriötilanteisiin
+  niin pitkäksi aikaa kuin se on käytössä.
+
+## Tapaustutkimus: Akash [#case-study-akash]
+
+Akash, hajautetun laskennan Cosmos SDK -ketju, julkaisi AKT-siltansa sijainnissa
+[akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana),
+samassa repositoriossa `x/sink`-moduulin rinnalla. Siihen kuuluvat AKT-
+ohjelma, kevytasiakkaan ja access managerin build, TypeScript-välittäjä ja
+-raportoija release-buildeineen, käyttöönoton runbookit ja auditoinnin laajuus.
+
+Sen oman dokumentaation mukaan sitä ei ole ajettu mainnetissa, ja ohjelmien,
+moduulin ja palveluiden auditoinnit vaaditaan edelleen ennen lanseerausta.
+Lue se referenssisuunnitelmana ja tarkista nykyinen tila repositoriosta.
+
+### Kopioimisen arvoisia suunnitteluvalintoja
+
+- **Todisteet varmennetaan tokeniohjelmassa.** AKT-ohjelma tarkistaa tallennus-
+  todisteen kevytasiakkaan tallentamaa juurta vasten itse sen sijaan, että luottaisi
+  erilliseen todistusohjelmaan.
+- **Mint ja mitätöinti jakavat yhden tilatilin,** minkä ansiosta jokainen siirto ratkeaa
+  täsmälleen kerran.
+- **Keskeytys on erillään jatkamisesta.** Päivystysavaimet voivat pysäyttää mintauksen tai talletukset
+  välittömästi, mutta vain multisig tai hallinto voi kytkeä ne takaisin päälle.
+- **Kirjatut invariantit.** Käyttöönoton runbook nimeää tarjontayhtälöt,
+  joita operaattorien on seurattava, jolloin epäsuhta on hälytys eikä jälkikäteinen selvitystyö.
+
+## Lanseerauksen tarkistuslista [#launch-checklist]
+
+- Auditoi tokeniohjelma, käyttöön otettava kevytasiakas-build, Cosmos-moduuli
+  sekä välittäjä- ja raportoijapalvelut.
+- Tuota todennettavissa olevat buildit ja kirjaa ohjelmien hashit, commitit ja IDL:t
+  yhdessä.
+- Siirrä kaikki kolme päivitysvaltuutta aikalukolliselle multisigille ja varmista ne
+  ketjussa.
+- Alusta kevytasiakas tarkistuspisteestä, jonka varmennat itsenäisesti.
+- Aseta matalat mint-rajat, nimeä keskeytysvartijat molemmissa ketjuissa ja harjoittele keskeytystä
+  ja jatkamista.
+- Aja vähintään kahta välittäjää ja koko raportoijajoukkoa itsenäisellä
+  infrastruktuurilla.
+- Seuraa escrow- ja tarjontainvariantteja, kevytasiakkaan ajantasaisuutta ja maksutilien
+  saldoja hälytyksin.
+- Julkaise mint-osoite, escrow-osoite ja tokenin metadata lompakoille,
+  explachtereille, pörsseille ja markkinadatasivustoille ennen ensimmäistä talletusta.
+- Harjoittele koko kulku devnetissä tai testnetissä ketjusi kopiolla,
+  mukaan lukien mitätöinti ja palautus.

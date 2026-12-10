@@ -1,0 +1,243 @@
+---
+title: 基本的な決済
+sidebarTitle: "基本的な決済"
+description: ウォレット間で単一のトークン転送を送信する方法を学びます。
+---
+
+Solanaのトークン転送は、世界中どこでも1秒未満で承認されます。国境を越える送金、給与支払い、トレジャリー業務など、どのような用途でも、基本的なステーブルコイン決済は1秒未満で完了し、手数料は1セントの何分の一にすぎません。
+
+## 仕組み
+
+決済では、ステーブルコインが送信者のtoken accountから受取人のtoken accountへ移動します。受取人がこのトークンを初めて受け取る場合は、同じトランザクションの中で受取人のtoken accountを作成することもできます。
+
+<Note>
+  決済のコアコンセプトについては、[Solanaでの決済の仕組み](/developers/docs/payments/how-payments-work)をご覧ください。
+</Note>
+
+`@solana-program/token-2022` の `token2022Program()` プラグインは、[`@solana/kit`](/developers/docs/frontend/client) クライアントに `client.token2022` ヘルパーを追加します。その `transferToATA` メソッドはATAの導出とトランザクションの構築を自動で処理するため、単発の決済送金に最適です。
+
+以下のステップでは基本的な流れを示します。実行可能な完全なコードについては[デモ](#demo)をご覧ください。
+
+<Steps codePanel>
+  <Step title="トークンヘルパーを作成する">
+    `.use(token2022Program())` でクライアントに `token2022Program()` プラグインを追加します。これにより `client.token2022` が公開され、その `instructions` が一般的なトークン操作用のメソッドを提供します。
+
+    Token-2022プログラムが所有するミントには `token2022Program()` を、元のToken programが所有するミントには `@solana-program/token` の `tokenProgram()` を使用します。
+
+    ```ts title="Basic Payment" focus={1-4}
+    const client = createClient()
+      .use(signer(sender))
+      .use(solanaLocalRpc())
+      .use(token2022Program());
+    ```
+  </Step>
+
+  <Step title="決済を送信する">
+    `transferToATA()` を使用して、ウォレット間でトークンを転送します。このメソッドは次の処理を行います:
+
+    - **ATAの解決**: 送信者と受取人のAssociated Token Accounts(ATA)を自動的に導出します。受取人のATAが存在しない場合は、アカウントを作成するinstructionが同じトランザクションに自動的に追加されます。
+    - **チェック付き金額**: `amount` をベース単位で指定し、ミントの `decimals` も併せて渡します。転送はオンチェーンでミントのdecimalsに照らして検証されます(例: ミントのdecimalsが6の場合、250000ベース単位 -> 0.25トークン)
+    - **トランザクションの構築**: `sendTransaction()` がトランザクションを構築、署名、送信し、`context.signature` にトランザクション署名を保持する結果を返します
+
+    ```ts title="Basic Payment" focus={6-14}
+    const client = createClient()
+      .use(signer(sender))
+      .use(solanaLocalRpc())
+      .use(token2022Program());
+
+    const result = await client.token2022.instructions
+      .transferToATA({
+        mint: mint.address,
+        authority: sender,
+        recipient: recipient.address,
+        amount: 250_000n,
+        decimals: 6
+      })
+      .sendTransaction();
+    ```
+  </Step>
+
+  <Step title="残高を確認する">
+    転送が完了したら、RPCからトークン残高を読み取ります。`findAssociatedTokenPda()` で各ウォレットのATAを導出し、`getTokenAccountBalance()` を呼び出してそのアカウントの残高を取得します。
+
+    ```ts title="Basic Payment" focus={16-29}
+    const client = createClient()
+      .use(signer(sender))
+      .use(solanaLocalRpc())
+      .use(token2022Program());
+
+    const result = await client.token2022.instructions
+      .transferToATA({
+        mint: mint.address,
+        authority: sender,
+        recipient: recipient.address,
+        amount: 250_000n,
+        decimals: 6
+      })
+      .sendTransaction();
+
+    const [senderAta] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+    const [recipientAta] = await findAssociatedTokenPda({
+      mint: mint.address,
+      owner: recipient.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+    const senderBalance = await client.rpc.getTokenAccountBalance(senderAta).send();
+    const recipientBalance = await client.rpc
+      .getTokenAccountBalance(recipientAta)
+      .send();
+    ```
+  </Step>
+</Steps>
+
+### デモ
+
+このデモを実行するには、プロジェクトを作成してパッケージをインストールします。`"type": "module"` を指定することで、デモでトップレベルの `await` を使用できます:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token-2022
+npm install --save-dev tsx
+```
+
+別のターミナルで、[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) を使用して `127.0.0.1:8899` でローカルネットワークを起動し、そのまま実行し続けます:
+
+```bash
+surfpool start
+```
+
+デモを `demo.ts` として保存し、`npx tsx demo.ts` で実行します。
+
+```ts Demo highlight={34-42} expandable
+// Click ">" icon on left to expand demo imports
+import {
+  createClient,
+  generateKeyPairSigner,
+  lamports,
+  type TransactionSigner
+} from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import {
+  token2022Program,
+  findAssociatedTokenPda,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Generate signers for sender and recipient
+const sender = await generateKeyPairSigner();
+const recipient = await generateKeyPairSigner();
+
+console.log("Sender Address:", sender.address);
+console.log("Recipient Address:", recipient.address);
+
+// Demo Setup: Create client, mint account, and fund the sender with initial tokens
+const { client, mint } = await demoSetup(sender);
+
+console.log("\nMint Address:", mint.address);
+
+// =============================================================================
+// Basic Token Payment Demo
+// =============================================================================
+
+// Transfer tokens from sender to recipient. The source and destination ATAs are
+// derived automatically, and the recipient's ATA is created if it does not exist.
+const result = await client.token2022.instructions
+  .transferToATA({
+    mint: mint.address,
+    authority: sender,
+    recipient: recipient.address,
+    amount: 250_000n, // 0.25 tokens (base units for a mint with 6 decimals)
+    decimals: 6
+  })
+  .sendTransaction();
+
+console.log("\n=== Token Payment Complete ===");
+console.log("Transaction Signature:", result.context.signature);
+
+// Derive the sender and recipient ATAs to read their balances
+const [senderAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: sender.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+const [recipientAta] = await findAssociatedTokenPda({
+  mint: mint.address,
+  owner: recipient.address,
+  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+});
+
+// Fetch final token account balances via RPC
+const senderBalance = await client.rpc.getTokenAccountBalance(senderAta).send();
+const recipientBalance = await client.rpc
+  .getTokenAccountBalance(recipientAta)
+  .send();
+console.log(
+  "\nSender Token Account Balance:",
+  senderBalance.value.uiAmountString
+);
+console.log(
+  "Recipient Token Account Balance:",
+  recipientBalance.value.uiAmountString
+);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up for a token transfer demo:
+ * - Creates a @solana/kit client with the Token-2022 program plugin
+ * - Airdrops SOL to the sender for transaction fees
+ * - Creates and initializes the mint (6 decimals)
+ * - Mints initial tokens to the sender's ATA (created automatically)
+ *
+ * @param sender - The sender's signer (funded and used as the mint authority)
+ * @returns The client instance and the mint signer
+ */
+async function demoSetup(sender: TransactionSigner) {
+  // Create a @solana/kit client pointing to the local validator.
+  // signer(sender) sets the fee payer; solanaLocalRpc() targets 127.0.0.1:8899;
+  // token2022Program() adds the client.token2022 helper.
+  const client = createClient()
+    .use(signer(sender))
+    .use(solanaLocalRpc())
+    .use(token2022Program());
+
+  // Fund the sender with SOL for transaction fees
+  await client.airdrop(sender.address, lamports(1_000_000_000n));
+
+  // Generate the signer to use as the mint's address
+  const mint = await generateKeyPairSigner();
+
+  // Create and initialize the mint account.
+  // Invokes the System program (create account) and the Token-2022 program.
+  await client.token2022.instructions
+    .createMint({
+      newMint: mint,
+      decimals: 6,
+      mintAuthority: sender
+    })
+    .sendTransaction();
+
+  // Mint initial tokens to the sender's ATA (created if it does not exist)
+  await client.token2022.instructions
+    .mintToATA({
+      mint: mint.address,
+      owner: sender.address,
+      mintAuthority: sender,
+      amount: 1_000_000n, // 1.00 tokens (1,000,000 base units with 6 decimals)
+      decimals: 6
+    })
+    .sendTransaction();
+
+  return {
+    client,
+    mint
+  };
+}
+```

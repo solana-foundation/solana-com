@@ -1,0 +1,86 @@
+---
+title: "Kaupan koodin lukeminen"
+sidebarTitle: "Koodin lukeminen"
+description: "Lue koodi, joka hinnoittelee kaupan Pyth-syötteen perusteella, tallentaa sen DvP-ohjelmaan ja selvittää molemmat osuudet yhdessä transaktiossa, ja käy sen tuloste läpi vaihe vaiheelta."
+---
+
+import Stepper from "/snippets/paths/en/settle-trade/stepper-2.mdx";
+import Price from "/snippets/examples/paths/defi/settle-trade/price.mdx";
+import Trade from "/snippets/examples/paths/defi/settle-trade/trade.mdx";
+import Program from "/snippets/concepts/en/program.mdx";
+import Cpi from "/snippets/concepts/en/cpi.mdx";
+
+<Stepper />
+
+Tämä on edellisen vaiheen kaupan taustalla oleva koodi, jaettuna kahteen tiedostoon:
+`price.ts` lukee hinnan ja muuntaa osakkeet USDC:ksi, ja `trade.ts`
+tallentaa, rahoittaa ja selvittää kaupan. Paina kunkin lohkon alla olevaa **Suorita**-painiketta,
+niin näet sen tulosteen vaihe vaiheelta paikallisessa testiverkossa (Surfpool). Selaimestasi ei lähetetä mitään,
+eikä mitään tarvitse asentaa.
+
+## 1. Hinnoittele kauppa
+
+<Price />
+
+Pyth-hintasyötteen tili sisältää Pythin viimeisimmän hinnan yhdelle syötteelle, ja kuka tahansa
+voi lukea sen tavallisella tilihaulla. Koodi lukee USDC/USD-syötteen
+tilin
+<span className="sol-address" data-address="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX"><Tooltip headline="Pyth USDC/USD price feed account" tip="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX" cta="View on Solana Explorer" href="https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX">`Dpw1…eFbX`</Tooltip><span className="nojs-only"> ([Pyth USDC/USD -hintasyötteen tili](https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX))</span></span>
+ja tarkistaa sen ennen hinnan käyttämistä:
+
+1. **Omistaja.** Tilin täytyy kuulua Pythin vastaanotinohjelmalle
+   (`rec5EKMG…LtFJ`). Kuka tahansa voi luoda tilin, jonka tavut näyttävät
+   hinnalta, mutta vain kyseinen ohjelma voi kirjoittaa omistamiinsa tileihin.
+2. **Rakenne ja syöte.** Ensimmäiset 8 tavua tunnistavat `PriceUpdateV2`-tilin,
+   ja sen sisällä olevan syötetunnisteen on oltava USDC/USD.
+3. **Vahvistus.** Päivityksen on oltava täysin vahvistettu (tavu 40 on `1`).
+4. **Ikä.** `publishTime` saa olla enintään `MAX_PRICE_AGE_SECONDS` vanha, oletuksena 120 sekuntia.
+   Pyth päivittää tämän syötteen mainnetissa 55 sekunnin välein tai aiemmin, kun
+   hinta muuttuu 0,5 % ([sponsoroidut syötteet](https://docs.pyth.network/price-feeds/core/push-feeds/solana)).
+5. **Luottamusväli.** Pyth julkaisee jokaisen hinnan mukana luottamusvälin.
+   Koodi hylkää hinnan, jonka väli on leveämpi kuin 0,5 % hinnasta.
+
+`priceTrade` muuntaa sitten dollarimäärän USDC:ksi kyseisellä hinnalla ja pyöristää
+ylöspäin seuraavaan perusyksikköön. Pythin arvot ovat kokonaislukuja eksponentin kanssa:
+`price`-arvo `99987452` eksponentilla `-8` on 0,99987452.
+
+Syötteen osoite ja vastaanotinohjelman osoite ovat samat mainnetissa ja
+devnetissä (katso Pythin [sopimusosoitteet](https://docs.pyth.network/price-feeds/core/contract-addresses/solana)).
+
+## 2. Tallenna, rahoita ja selvitä
+
+<Trade />
+
+`trade.ts` käyttää DvP-ohjelman IDL:stä generoitua asiakasta (`./dvp`).
+
+- **`createTrade`** johtaa kauppatietueen osoitteen agentista, kahdesta
+  osapuolesta, kahdesta mintistä ja satunnaisesta noncesta, ja lähettää `CreateDvp`-käskyn, jossa on molemmat
+  määrät ja vanhenemisaika päivän päässä. Agentti maksaa tietueen ja molempien escrow-tilien
+  talletukset ja saa ne takaisin, kun kauppa selvitetään. Sen jälkeen
+  `verifyTrade` lukee tietueen takaisin.
+- **`verifyTrade`** tarkistaa, että tietueen omistaa DvP-ohjelma, että se on
+  täsmälleen 458 tavua, että se sijaitsee ehdoistaan johdetussa osoitteessa ja että se sisältää sovitut
+  osapuolet, mintit, määrät ja maksuosoitteet. Tietueen luominen on avointa
+  kenelle tahansa, joten jokaisen osapuolen on tarkistettava se ennen kuin toimii sen perusteella (katso
+  [tarkista ehdot](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms)).
+  `settle` suorittaa saman tarkistuksen ennen kuin agentti allekirjoittaa.
+- **`approveEscrow`** purkaa LSF-escrow-tilin jäädytyksen liikkeeseenlaskijan freeze authorityllä.
+  Ilman sitä myyjän siirto jäädytetylle tilille epäonnistuu.
+- **`fundAssetLeg`** ja **`fundCashLeg`** ovat tavallisia `TransferChecked`-siirtoja
+  escrow-tileille. LSF on Token-2022-token ja USDC on SPL Token -token;
+  yksi kauppa voi yhdistää nämä kaksi.
+- **`settle`** luo neljä token account -tiliä, joille selvitys maksaa, jos
+  niitä ei ole olemassa, ja lähettää `SettleDvp`-käskyn, jonka agentti allekirjoittaa. Ohjelma
+  tarkistaa molemmat escrow-tilit, siirtää 4 LSF:ää ostajalle ja USDC:n myyjälle,
+  palauttaa mahdollisen ylijäämän sekä sulkee tietueen ja molemmat escrow-tilit.
+- **`settleUnfunded`** lähettää saman selvityksen `skipPreflight`-asetuksella, jotta
+  epäonnistunut yritys päätyy ketjuun ja koodi voi lukea sen virheen.
+
+<Program />
+
+<Cpi />
+
+DvP-ohjelma siirtää tokenit kutsumalla Token-2022-ohjelmaa LSF-osuudelle ja
+Token Program -ohjelmaa USDC-osuudelle, kaikki yhdessä selvitystransaktiossa.
+
+Jos haluat ajaa tämän koodin itse ja muuttaa kauppaa, jatka seuraavaan vaiheeseen.

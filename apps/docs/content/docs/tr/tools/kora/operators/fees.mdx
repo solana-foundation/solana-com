@@ -1,0 +1,141 @@
+---
+title: Ücret Referansı
+description: Kora ücret hesaplaması için eksiksiz referans.
+---
+
+_Son güncelleme: 2025-10-31_
+
+Kora, `estimate_transaction_fee` ve `sign_transaction` RPC yöntemlerini çalıştırırken işlem ücretlerini tahmin eder. Ücretleri tahmin etmek için Kora, Solana üzerinde işlemleri yürütmenin toplam maliyetini hesaplar; buna ağ ücretleri, hesap oluşturma maliyetleri ve isteğe bağlı ödeme işleme ücretleri dahildir. Bu kılavuz, ücret hesaplamasının her bir bileşenini ayrıntılı olarak açıklar.
+
+## Ücret Hesaplama Formülü
+
+Ücret, `kora.toml` dosyasında yapılandırılan fiyatlandırma modeline göre belirlenir:
+
+- `PriceModel::Free` - Tüm işlem ücretlerini sponsorlar (toplam ücret = 0)
+- `PriceModel::Fixed` - Ağ ücretlerinden bağımsız olarak belirli bir token cinsinden sabit bir tutar tahsil eder
+- `PriceModel::Margin` - Toplam ücretlere yüzdesel bir marj ekler.
+
+`PriceModel::Margin` içinde kullanılan toplam ücret tahmininin ana giriş noktası, [`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs) dosyasındaki `FeeConfigUtil::estimate_kora_fee()` fonksiyonudur. Aşağıdaki genelleştirilmiş formülü kullanır:
+
+```
+Total Fee = Base Fee
+          + Account Creation Fee
+          + Kora Signature Fee
+          + Fee Payer Outflow
+          + Payment Instruction Fee
+          + Transfer Fee Amount
+          + Margin Adjustment
+```
+
+## Ücret Bileşenleri
+
+| Bileşen                   | Açıklama                                                                               | Hesaplama Yöntemi                                                                                                                         | Ne Zaman Uygulanır                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **Temel Ücret**                | İmza doğrulamasını ve işlem yürütmeyi karşılayan temel Solana işlem ücreti    | `RpcClient.get_fee_for_message()` - Solana'nın işlem birimlerine (compute units) ve öncelik ücretlerine dayalı ücret hesaplamasını kullanır                                 | Her zaman                                                   |
+| **Hesap Oluşturma Ücreti**    | Yeni Associated Token Account'lar (ATA) oluşturmak için rent-exempt minimum bakiye             | `Rent::default().minimum_balance(account_size)` - rent tutarını hesap veri boyutuna göre hesaplar (token extensions'a bağlı olarak 165-355 bayt) | İşlem yeni ATA'lar oluşturduğunda                        |
+| **Kora İmza Ücreti**      | Kora, işleme katılmayan bir ücret ödeyici olarak imzaladığında alınan ek ücret                             | Sabit: 5.000 lamports (`LAMPORTS_PER_SIGNATURE`)                                                                                           | Ücret ödeyici zaten işlemin imzalayanlarından biri olmadığında       |
+| **Ücret Ödeyici Çıkışı**       | Ücret ödeyicinin işlemde gönderdiği toplam SOL (transferler, hesap oluşturmalar vb.) | Şunların toplamı: ücret ödeyiciden yapılan System Program transferleri, ücret ödeyici tarafından finanse edilen CreateAccount işlemleri, ücret ödeyiciden yapılan Nonce çekimleri                               | Ücret ödeyici System Program işlemleri gerçekleştirdiğinde        |
+| **Ödeme Talimatı Ücreti** | Gasless işlemler için bir ödeme talimatı eklemenin tahmini öncelik ücreti maliyeti     | Sabit tahmin: 50 lamports (`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                                                 | Ödeme gerekli olduğu hâlde işleme dahil edilmediğinde |
+| **Transfer Ücreti**            | Mint üzerinde yapılandırılan Token2022 transfer ücretleri (ör. transfer tutarının %1'i)              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` - Mint'in transfer ücreti yapılandırmasına göre hesaplanır                                         | Yalnızca Kora ödeme adresine yapılan Token2022 transferleri için     |
+| **Marj Ayarlaması**       | Kora'nın fiyatlandırma modelindeki ek ücret/ayarlama                                                    | `validation.price` içinde yapılandırılan marj - Toplam ücretin yüzdesi olarak ek ücret ekleyebilir                                                           | kora.toml dosyasında `[validation.price]` sağlandığında       |
+
+## Fiyatlandırma Modelleri ve Ücret Ödeyici Çıkışı
+
+Kora, kullanıcılardan işlemler için nasıl ücret alınacağını belirleyen üç fiyatlandırma modelini destekler:
+
+### Marj Fiyatlandırması (Varsayılan)
+
+- **Formül:** `Toplam Ücret = (Temel + Çıkış + Diğer Bileşenler) × (1 + marj)`
+- **Ücret Ödeyici Çıkışını Içerir:** Evet
+- **En Uygun Kullanım:** Ücretlerin gerçek maliyetleri ve eklenen bir işletme marjını yansıtması gereken üretim ortamları
+
+### Sabit Fiyatlandırma
+
+- **Formül:** `Toplam Ücret = Sabit Tutar (belirtilen token cinsinden)`
+- **Ücret Ödeyici Çıkışını İçerir:** Hayır
+- **En Uygun Kullanım:** Kontrollü ortamlarda öngörülebilir fiyatlandırmayla sadeleştirilmiş kullanıcı deneyimi
+
+### Ücretsiz Fiyatlandırma
+
+- **Formül:** `Toplam Ücret = 0`
+- **Ücret Ödeyici Çıkışını İçerir:** Hayır (operatör tüm maliyetleri üstlenir)
+- **En Uygun Kullanım:** Tanıtım kampanyaları, test veya tamamen sponsorlu uygulamalar
+
+---
+
+## ⚠️ Güvenlik Uyarısı: Fixed/Free Fiyatlandırma Modelleri
+
+**KRİTİK:** Fixed/free fiyatlandırma modelleri, tahsil edilen tutara ücret ödeyici çıkışını **DAHİL ETMEZ**. Düzgün yapılandırılmazsa bu durum önemli bir güvenlik riski oluşturur. Ücret ödeyici politikanız transferlere veya diğer çıkış işlemlerine izin veriyorsa, saldırganlar bunu ücret ödeyici hesabınızı boşaltmak için kötüye kullanabilir.
+
+### Gerekli Güvenlik Kontrolleri
+
+Fixed/free fiyatlandırma kullanırken, TÜM parasal ve yetki değiştiren işlemleri engellemek için kısıtlayıcı ücret ödeyici politikaları yapılandırmanız **ZORUNLUDUR**. Kora 2.0.5, dahil ettiğiniz her alt bölümdeki tüm anahtarları gerektirir (kısmi bir alt bölüm, `missing field allow_initialize` gibi bir hatayla yüklenemez), bu nedenle bu blok hepsini `false` olarak ayarlar:
+
+```toml
+[validation.fee_payer_policy.system]
+allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
+allow_create_account = false        # Block account creation with lamports
+allow_allocate = false              # Block space allocation
+
+[validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
+allow_withdraw = false              # Block nonce account withdrawals
+
+[validation.fee_payer_policy.spl_token]
+allow_transfer = false              # Block SPL transfers
+allow_burn = false                  # Block SPL token burning
+allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
+allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+```
+
+### Ek Korumalar
+
+1. **Kimlik Doğrulamayı Etkinleştirin:** Fixed/free fiyatlandırmada her zaman API anahtarı veya HMAC kimlik doğrulaması zorunlu kılın
+2. **Düşük Limitler Belirleyin:** Temkinli `max_allowed_lamports` değerleri kullanın
+3. **Kullanımı İzleyin:** Yüksek çıkışlı işlemlerdeki olağan dışı örüntüleri takip edin
+4. **Marj Fiyatlandırmasını Değerlendirin:** Marj fiyatlandırması, çıkış maliyetlerini ücretlere otomatik olarak dahil eder
+
+### Doğrulama Uyarıları
+
+Kora'nın yapılandırma doğrulayıcısı, tehlikeli yapılandırmalar konusunda sizi uyarır:
+
+```bash
+kora --config kora.toml config validate
+```
+
+Savunmasız yapılandırmalar için beklenen uyarılar:
+
+```
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
+    This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
+```

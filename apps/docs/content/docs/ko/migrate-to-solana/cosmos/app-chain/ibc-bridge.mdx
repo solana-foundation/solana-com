@@ -1,0 +1,285 @@
+---
+title: "실행 중인 앱체인을 IBC로 브리지하기"
+sidebarTitle: "IBC 브리지"
+description: "Cosmos SDK 체인을 계속 운영하면서 Tendermint 라이트 클라이언트 프로그램, 에스크로 모듈, 증명 검증 기반 민팅으로 해당 토큰을 Solana에 브리지하세요. 아키텍처, 운영자, 권한, 제한 사항과 Akash 참조 설계를 다룹니다."
+type: guide
+---
+
+Cosmos 체인을 계속 운영하면서 해당 토큰을 Solana에서도 사용하고 싶다면 이 가이드를 참고하세요. Akash가 공개한 설계를 참조 사례로 삼아,
+라이트 클라이언트 방식 브리지에 필요한 [프로그램](/developers/docs/core/programs), Cosmos
+모듈, 운영자, 권한을 설명합니다.
+
+**체인은 그대로 유지하고, 모든 민팅은 증명으로 검증합니다.** 토큰은 Cosmos에서 잠기고, Solana에서는 체인의 라이트 클라이언트를 통해 Solana 프로그램이 직접 검증한 증명이 있을 때만
+민팅됩니다.
+
+<Columns cols={3}>
+<Card title="보증이 아닌 검증">
+
+라이트 클라이언트 프로그램이 Cosmos 헤더의 validator 서명을 확인하고,
+토큰 프로그램이 각 예치에 대한 스토리지 증명을 확인합니다.
+
+</Card>
+<Card title="공급량은 Cosmos에 유지">
+
+Solana의 모든 토큰은 Cosmos의 에스크로로 뒷받침됩니다. 이 불변 조건을
+지속적으로 모니터링하세요.
+
+</Card>
+<Card title="지속적인 운영">
+
+릴레이어, 리포터, 일시 중지 가디언, 업그레이드 권한은 브리지가 운영되는 동안
+계속 담당자가 있어야 합니다.
+
+</Card>
+</Columns>
+
+## 체인을 중단하는 대신 브리지해야 하는 경우 [#when-to-use]
+
+Cosmos 체인을 계속 운영하면서 Solana의 유동성, 지갑, 애플리케이션을 활용하기 위해 토큰을 Solana에서도 사용하려는 경우 브리지를 선택하세요. validator, 거버넌스,
+나머지 제품은 그대로 유지됩니다.
+
+이 설계에서 정식 공급량은 Cosmos에 남아 있습니다. Solana의 각 토큰은 Cosmos 에스크로에 잠긴 토큰으로 뒷받침되며, Solana 측은
+Cosmos 체인의 라이트 클라이언트를 통해 해당 잠금을 온체인에서 검증한 뒤에만 민팅합니다.
+예치를 보증하는 멀티시그나 오라클은 없습니다.
+
+체인을 종료할 계획이라면 대신 [중단 및
+클레임](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim)
+방식을 사용하거나, 먼저 브리지한 뒤 나중에 최종 클레임을 진행하세요.
+[개요](/developers/docs/migrate-to-solana/cosmos/app-chain)에서 각 방식을
+비교합니다.
+
+이 가이드는
+[Akash](https://github.com/akash-network/node/tree/main/contracts/solana)가
+AKT 브리지를 위해 공개한 설계를 따르며, 가장 완성도 높은 오픈 소스 사례입니다.
+이 가이드를 작성한 시점에는 메인넷에서 운영된 적이 없습니다.
+
+## 사용할 IBC 버전 [#ibc-version]
+
+Solana는 IBC v2(IBC Eureka) 또는 클래식 IBC를 통해 Cosmos와 통신할 수 있으며,
+어느 쪽을 선택하느냐에 따라 기존 체인에서 이어지는 항목이 달라집니다.
+
+|  | IBC v2 | 클래식 IBC |
+| --- | --- | --- |
+| Solana 프로그램 | [ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana)에서 오픈 소스로 제공: Tendermint 라이트 클라이언트, 라우터, ICS-27 General Message Passing(GMP), Interchain Fungible Token(IFT). | 이 가이드를 작성한 시점에는 공개된 오픈 소스 Solana 구현이 없으므로 직접 구축해야 합니다. |
+| 기존 채널, ICS-20 토큰, IBC 앱 | 이어지지 않습니다. 토큰은 IFT를 통해 이동하며, 전송 체인에서 소각하고 수신 체인에서 민팅합니다. | 호환성이 유지됩니다. 클라이언트, 커넥션, 채널, ICS-20이 Cosmos 체인 간에서와 동일하게 작동합니다. |
+| 크로스체인 호출 | GMP: Cosmos 호출자가 대상 프로그램, 해당 호출이 접근하는 모든 계정, instruction data를 지정하면 GMP 계정 PDA가 이를 실행합니다. | 직접 정의한 형식의 패킷을 수신하는 Solana의 IBC 애플리케이션. |
+| Cosmos 측 | IBC v2를 지원하는 ibc-go 릴리스가 필요합니다. | 체인이 이미 운영 중인 IBC 스택과 함께 작동합니다. |
+
+Akash와 같은 단방향 토큰 브리지에는 ibc-solana의 라이트 클라이언트와
+액세스 매니저, 그리고 자체 에스크로 모듈과 토큰 프로그램만 있으면 됩니다.
+이 가이드의 나머지 부분은 이 설계를 따릅니다.
+
+Cosmos 컨트랙트가 Solana 프로그램을 구동하려는 경우, 각 옵션이 Solana의
+세부 사항을 Cosmos 측에 얼마나 떠넘기는지 따져 보세요. GMP를 사용하면
+직접 소유한 프로그램을 대상으로 지정하고 instruction data를 비즈니스 수준으로
+유지할 수 있지만, 호출자가 여전히 모든 계정을 사전에 나열해야 하므로
+Solana의 계정 레이아웃 변경이 컨트랙트에 영향을 줍니다. [컨트랙트를
+Cosmos에 유지하기](/developers/docs/migrate-to-solana/cosmos/app-chain#keep-logic-on-cosmos)
+패턴에서 이 트레이드오프를 다룹니다.
+
+## 아키텍처 [#architecture]
+
+누구나 운영할 수 있는 오프체인 릴레이어로 연결된 세 개의 Solana 프로그램과 하나의 Cosmos 모듈이 작업을 처리합니다. 전송은 여섯 단계로 진행됩니다.
+
+| 단계 | 위치 | 진행 내용 |
+| --- | --- | --- |
+| 1 | Cosmos | 보유자가 Solana 수신자와 금액을 지정한 예치 메시지를 보냅니다. |
+| 2 | Cosmos | 에스크로 모듈이 토큰을 잠그고 체인 상태에 전송 기록을 저장합니다. |
+| 3 | 릴레이어 → Solana | 릴레이어가 더 최신의 Cosmos 헤더를 제출합니다. 라이트 클라이언트 프로그램이 validator 서명을 검증하고 컨센서스 루트를 저장합니다. |
+| 4 | 릴레이어 → Solana | 릴레이어가 전송 기록에 대한 멤버십 증명을 증명 버퍼 계정에 업로드합니다. |
+| 5 | 릴레이어 → Solana | 릴레이어가 mint를 호출합니다. 토큰 프로그램이 저장된 루트와 증명을 대조합니다. 수신자가 유효하지 않으면 영구 무효 처리를 기록하고, 유효하면 민팅 한도를 확인한 뒤 SPL 토큰을 민팅합니다. |
+| 6 | 리포터 → Cosmos | 리포터가 Solana에서 확정된 결과를 읽고 Cosmos에 보고합니다. 에스크로 모듈이 전송을 정산하거나 환불합니다. |
+
+- **Cosmos의 에스크로 모듈**은 예치금을 잠그고, 고유 ID를 키로 하여 각
+  전송 기록을 체인 상태에 보관합니다.
+- **Solana의 라이트 클라이언트 프로그램**은 Cosmos 체인을 추적합니다. 이미
+  신뢰하는 validator 세트 중 충분한 수가 서명한 헤더만 수락하고, 해당 블록의
+  상태 루트를 저장합니다.
+- **Solana의 토큰 프로그램**은 민트를 소유합니다. 라이트 클라이언트가 검증한 루트 아래에
+  전송 기록이 존재한다는 스토리지 증명이 주어질 때만 민팅합니다.
+- **액세스 매니저**는 라이트 클라이언트에 헤더 업데이트를 제출할 수 있는 주체를
+  제어합니다.
+
+릴레이어는 헤더와 증명을 전달하지만 둘 중 어느 것도 위조할 수 없습니다. 따라서 악의적인 릴레이어는 전송을 지연시킬 수는 있어도 토큰을 만들어낼 수는 없습니다.
+
+## Solana 프로그램 [#solana-programs]
+
+### 라이트 클라이언트
+
+라이트 클라이언트를 직접 작성할 필요는 없습니다. IBC contracts 프로젝트가 ICS-07 Tendermint 라이트 클라이언트와 액세스 매니저를 포함한
+Solana 프로그램을
+[ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana)에서 공개하고 있습니다.
+Akash는 특정 커밋에 고정한 이 프로그램의 포크를 배포합니다.
+
+스토리지 증명은 Solana 트랜잭션 하나에 담을 수 있는 크기보다 크기 때문에, 릴레이어는 mint를 호출하기 전에 증명을 여러 조각으로 나누어 증명 버퍼 계정에 업로드합니다. 헤더 검증 비용은 validator 세트의 크기에 따라 증가하므로,
+릴레이어 수수료를 산정하기 전에 체인의 실제 validator 수를 기준으로 측정하세요.
+
+### 토큰 프로그램
+
+토큰 프로그램은 민트 권한을 PDA로 보유하므로, 프로그램의 검증 없이는 어떤 키로도 민팅할 수 없습니다. mint 명령은 다음과 같습니다.
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **전송당 하나의 상태 계정**으로 재전송 공격을 방지합니다. mint와 void는 동일한
+  계정을 생성하므로, 둘 중 하나가 성공하면 다른 하나는 실행될 수 없습니다.
+- **유효하지 않은 수신자**는 오류가 아니라 무효 처리로 기록됩니다. 영구 무효 처리는 Cosmos 측이 예치금 환불에 사용할 수 있는
+  증명 가능한 결과입니다.
+- 전송당·일일 **민팅 한도**는 버그나 검증자 탈취로 인한
+  피해를 제한합니다.
+- **최상위 호출만 허용합니다.** Akash는 mint 호출을 최상위
+  명령으로만 받아들이며, 컴퓨트 예산 명령 외에는 앞에 다른 명령이 올 수 없도록 하여
+  공격자가 조합할 수 있는 범위를 좁힙니다.
+- **동결 권한이 없습니다.** Akash는 기존 Token Program, 소수점 6자리, 초기 공급량 0,
+  Metaplex 메타데이터로 민트를 생성합니다.
+
+## Cosmos 에스크로 모듈 [#cosmos-module]
+
+Cosmos 측에는 토큰을 잠그는 것 이상의 기능을 하는 모듈이 필요합니다. Akash의
+`x/sink` 모듈에서 각 전송은 명시적인 상태를 거쳐 진행됩니다.
+
+| 상태 | 의미 |
+| --- | --- |
+| 대기 중 | Cosmos에서 잠겼으며, Solana에서 아직 민팅 또는 무효 처리되지 않음 |
+| 민팅됨 | Solana에서 민팅됨. 에스크로가 계속 이를 뒷받침함 |
+| 무효 처리됨 | Solana에서 무효로 증명됨. 환불 가능 |
+| 환불 대기 | 환불이 요청되어 챌린지 기간을 기다리는 중 |
+| 환불됨 | Cosmos의 예치자에게 반환됨 |
+
+모듈의 에스크로 잔액은 항상 대기 중, 민팅됨, 무효 처리됨, 환불 대기 금액의 합과 같아야 하며, 민팅을 뒷받침하는 에스크로는 Solana의 공급량과 같아야 합니다. 두 불변 조건을
+지속적으로 모니터링하세요.
+
+이 설계에서 Cosmos는 Solana 상태를 직접 검증할 수 없습니다. 대신 독립적인 리포터 집단이 Solana에서 확정된 결과를 읽어 보고하고,
+모듈은 챌린지 기간이 지난 뒤 리포터의 3분의 2를 초과하는 정족수가 있을 때만 이에 따라 동작합니다. 거버넌스도 전송을 확정하거나 무효 처리할 수 있습니다. 보유자에게 설명해야 할 신뢰 가정은 다음과 같습니다. 환불은 리포터와
+거버넌스에 의존하지만, 민팅은 온체인 검증에만 의존합니다.
+
+Akash가 모듈에서 처리하는 그 밖의 세부 사항은 다음과 같습니다. 에스크로 주소는 일반 뱅크 전송을 받지 못하도록 차단되고, 예치 메시지는 해당 트랜잭션의 유일한 메시지여야 하며, 예치, 환불, 계정마다 별도의 속도 제한이 있습니다.
+
+## 오프체인 운영자 [#operators]
+
+- **릴레이어**는 Cosmos의 예치를 감시하고, 라이트 클라이언트를 최신 상태로 유지하며, 증명을 업로드하고, mint를 호출합니다. mint와 void 호출은 누구나 할 수 있습니다(permissionless). 헤더 업데이트에는
+  액세스 매니저가 부여하는 릴레이어 역할이 필요하며, 릴레이를 모두에게 개방하는 경우는 예외입니다.
+- **리포터**는 각자 자신의 Cosmos 및 Solana 노드를 운영하므로, RPC 제공자 한 곳이 잘못되어도 정족수가 오도되지 않습니다. 리포터는 Cosmos에서 보고서에 서명하며
+  Solana 키는 보유하지 않습니다. Akash는 리포터 7명, 정족수 5명을 계획하고 있습니다.
+
+### 운영이 중단되면 어떻게 되나요
+
+릴레이어는 안전성이 아니라 활성(liveness)에 영향을 줍니다. 신뢰 기간보다 오래 아무도 라이트 클라이언트를 업데이트하지 않으면 클라이언트가 만료되어 민팅이 중단되며, 복구하려면 거버넌스를 통해 새 클라이언트로 다시 고정해야 합니다. 보유자가 민팅할 수 없는 토큰을 잠그지 않도록,
+그런 상황이 되기 전에 Cosmos에서 예치를 일시 중지하세요. 응답이 없는 리포터가 단독으로 환불이나 거부권을 발동하는 일은 없습니다.
+
+릴레이어 수수료 지불 계정에는 헤더 업데이트, 증명 버퍼, token account rent를 며칠분 이상 감당할 수 있도록 자금을 충전하고, 잔액이 부족하면 알림을 받도록 설정하세요.
+
+## 권한과 제한 [#authorities]
+
+토큰 프로그램, 라이트 클라이언트, 액세스 매니저를 업그레이드할 수 있는 주체는 프로그램이나 프로그램이 신뢰하는 검증자를 교체하는 방식으로 제한 없이 민팅할 수 있습니다.
+세 가지 업그레이드 권한을 모두 하나의 보안 등급으로 취급하세요.
+
+| 권한 | 권장 보유 주체 |
+| --- | --- |
+| 세 프로그램 모두의 업그레이드 권한과 토큰 프로그램의 관리자 명령 | [Squads](https://squads.xyz)와 같은 타임락이 적용된 멀티시그. 구성원은 하드웨어 지갑 사용 |
+| Solana의 일시 중지 가디언 | 민팅만 일시 중지할 수 있는 상시 대기용 키. 재개는 멀티시그만 가능 |
+| Cosmos의 일시 중지 가디언 | 거버넌스가 지정한 키 또는 그룹으로, 예치나 환불을 끌 수 있음. 다시 켜는 것은 거버넌스만 가능 |
+| 릴레이어 역할 | 릴레이어당 핫 키 하나. 헤더를 업데이트할 수 있지만 위조할 수는 없음 |
+| 에스크로 모듈 파라미터 | Cosmos 거버넌스 |
+
+전송당·일일 민팅 상한을 낮게 시작하고, 브리지가 실제 부하에서 운영된 뒤에만 상향하세요. Akash는 계획된 초기 공급용 전송 한 건에 대해서는 더 높은 상한을 설정하고, 이후에 다시 낮춥니다.
+
+## 설계상의 한계 [#design-limits]
+
+- **단방향입니다.** Akash의 설계는 Solana에서 민팅하지만 Cosmos로 돌아오는
+  소각 후 해제 경로가 없습니다. 유일한 반환 경로는 민팅되지 않은 예치금의 환불입니다. 반환 경로를 만들려면 Cosmos가 Solana 상태를 검증해야 하며, 이를 위해 Cosmos에 Solana 라이트 클라이언트를 두거나 신뢰할 수 있는 다른 증명 방식을 사용해야 합니다.
+- **공급량이 두 체인에 존재합니다.** 시장 데이터 사이트, 익스플로러, 거래소는
+  Solana 공급량이 추가 발행이 아니라 Cosmos 에스크로로 뒷받침된다는 점을 알아야 합니다. 민트 주소와 에스크로 주소를 함께 공개하세요.
+- **토큰 프로그램 선택.** Akash의 프로그램은 기존 Token Program만
+  지원합니다. Token Extensions가 필요하다면 처음부터 이를 고려해 민팅 경로와 한도를 설계하세요.
+- **지속적인 운영.** 클레임 프로그램과 달리 브리지는 끝나지 않습니다.
+  운영되는 동안 릴레이어, 리포터, 모니터링, 사고 대응을 담당할 인력을 계획하세요.
+
+## 사례 연구: Akash [#case-study-akash]
+
+탈중앙화 컴퓨팅을 위한 Cosmos SDK 체인인 Akash는 AKT 브리지를
+[akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana)에 공개했으며,
+같은 저장소에 `x/sink` 모듈도 함께 있습니다. 여기에는 AKT
+프로그램, 라이트 클라이언트와 액세스 매니저 빌드, 릴리스 빌드가 포함된 TypeScript 릴레이어 및
+리포터, 배포 런북, 감사 범위가 포함되어 있습니다.
+
+Akash 자체 문서에는 메인넷에서 운영된 적이 없으며 출시 전에 프로그램, 모듈, 서비스에 대한 감사가 여전히 필요하다고 명시되어 있습니다.
+참조 설계로 활용하되, 최신 상태는 저장소에서 확인하세요.
+
+### 참고할 만한 설계 선택
+
+- **토큰 프로그램 내부 증명 검증.** AKT 프로그램은 별도의 증명 프로그램을 신뢰하는 대신,
+  라이트 클라이언트에 저장된 루트를 기준으로 스토리지 증명을 직접 검증합니다.
+- **mint와 void가 하나의 상태 계정을 공유**하므로 모든 전송이
+  정확히 한 번만 처리됩니다.
+- **일시 중지와 재개를 분리합니다.** 상시 대기 키는 민팅이나 예치를
+  즉시 중단할 수 있지만, 다시 켜는 것은 멀티시그나 거버넌스만 할 수 있습니다.
+- **명문화된 불변 조건.** 배포 런북에는 운영자가 모니터링해야 하는 공급량 등식이 명시되어 있어, 불일치가 사후 조사가 아니라 알림으로 이어집니다.
+
+## 출시 체크리스트 [#launch-checklist]
+
+- 토큰 프로그램, 배포하는 라이트 클라이언트 빌드, Cosmos 모듈,
+  릴레이어 및 리포터 서비스를 감사하세요.
+- 검증 가능한 빌드를 생성하고 프로그램 해시, 커밋, IDL을
+  함께 기록하세요.
+- 세 가지 업그레이드 권한을 모두 타임락이 적용된 멀티시그로 이전하고 온체인에서
+  확인하세요.
+- 독립적으로 검증한 체크포인트에서 라이트 클라이언트를 초기화하세요.
+- 민팅 상한을 낮게 설정하고, 두 체인에 일시 중지 가디언을 지정한 뒤, 일시 중지와 재개를
+  리허설하세요.
+- 독립적인 인프라에서 릴레이어를 최소 두 개, 리포터는 전체 세트를
+  운영하세요.
+- 에스크로 및 공급량 불변 조건, 라이트 클라이언트의 최신성, 수수료 지불 계정 잔액을 모니터링하고 알림을 설정하세요.
+- 첫 예치 전에 민트 주소, 에스크로 주소, 토큰 메타데이터를 지갑, 익스플로러,
+  거래소, 시장 데이터 사이트에 공개하세요.
+- 체인의 복사본을 사용해 devnet 또는 testnet에서 무효 처리와 환불을 포함한 전체 흐름을
+  리허설하세요.

@@ -1,0 +1,175 @@
+---
+title: Account instellen
+description: Testaccounts en state instellen met litesvm-go
+---
+
+Laat zien hoe je de accountstatus direct vult met `SetAccount`, zonder
+transacties uit te voeren. Dit is aanzienlijk sneller dan airdropping + funding
+via de runtime wanneer je veel accounts klaar nodig hebt voor een test.
+
+## Basis-accountinstelling
+
+```go
+package mytest
+
+import (
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+    solana "github.com/gagliardetto/solana-go"
+)
+
+func TestBasicAccountSetup(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    // Calculate minimum balance for rent exemption.
+    accountData := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+    minBalance, err := svm.MinimumBalanceForRentExemption(len(accountData))
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("minimum balance for %d bytes: %d lamports", len(accountData), minBalance)
+
+    // Owner program (system program in this trivial example).
+    owner := solana.SystemProgramID
+    testAddr := solana.NewWallet().PublicKey()
+
+    // Build the account, then store it.
+    acct, err := litesvm.NewAccount(minBalance, accountData, owner, false, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    if err := svm.SetAccount(testAddr, acct); err != nil {
+        t.Fatal(err)
+    }
+    t.Log("account state set successfully")
+
+    // Retrieve a copy of the account.
+    retrieved := svm.GetAccount(testAddr)
+    if retrieved == nil {
+        t.Fatal("expected account to exist")
+    }
+
+    t.Logf("  address:    %s", testAddr)
+    t.Logf("  lamports:   %d", retrieved.Lamports)
+    t.Logf("  owner:      %s", retrieved.Owner)
+    t.Logf("  executable: %v", retrieved.Executable)
+    t.Logf("  data:       %v", retrieved.Data)
+
+    // Or just read the balance.
+    bal, _, err := svm.Balance(testAddr)
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("balance: %d lamports", bal)
+}
+```
+
+## Meerdere accounts instellen
+
+```go
+func TestMultipleAccounts(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    owner := solana.SystemProgramID
+
+    // Set up 5 accounts with different data payloads.
+    addrs := make([]solana.PublicKey, 5)
+    for i := range addrs {
+        addrs[i] = solana.NewWallet().PublicKey()
+
+        data := []byte{byte(i), byte(i + 1), byte(i + 2)}
+        rent, err := svm.MinimumBalanceForRentExemption(len(data))
+        if err != nil {
+            t.Fatal(err)
+        }
+
+        acct, err := litesvm.NewAccount(rent, data, owner, false, 0)
+        if err != nil {
+            t.Fatal(err)
+        }
+        if err := svm.SetAccount(addrs[i], acct); err != nil {
+            t.Fatal(err)
+        }
+
+        t.Logf("account %d: %s", i, addrs[i])
+    }
+
+    // Verify each account.
+    for i, addr := range addrs {
+        a := svm.GetAccount(addr)
+        if a == nil {
+            t.Fatalf("account %d missing", i)
+        }
+        t.Logf("  account %d: %d lamports, data[0]=%d", i, a.Lamports, a.Data[0])
+    }
+}
+```
+
+## Data-account van een programma instellen
+
+Stel een data-account in dat eigendom is van een programma door de layout van je struct
+te serialiseren naar de `data` van het account. Dit voorbeeld importeert aanvullend `encoding/binary`:
+
+```go
+import "encoding/binary"
+
+func TestProgramDataAccount(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    programID := solana.NewWallet().PublicKey()
+    dataAddr := solana.NewWallet().PublicKey()
+
+    // Example layout: [u8 discriminator, u64 counter, 32-byte owner pubkey]
+    data := make([]byte, 1+8+32)
+    data[0] = 0x01                                      // discriminator
+    binary.LittleEndian.PutUint64(data[1:9], 100)       // counter
+    // copy(data[9:], ownerPubkey[:])                   // owner
+
+    rent, err := svm.MinimumBalanceForRentExemption(len(data))
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    acct, err := litesvm.NewAccount(rent, data, programID, false, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    if err := svm.SetAccount(dataAddr, acct); err != nil {
+        t.Fatal(err)
+    }
+
+    t.Logf("program data account set up: %s", dataAddr)
+}
+```
+
+<Info>
+  `SetAccount` is sneller dan het uitvoeren van transacties voor het in bulk instellen van accounts en
+  houdt je testcode gericht op het gedrag dat wordt getest, in plaats van op de
+  technische rompslomp om state op te bouwen.
+</Info>
+
+## Belangrijkste punten
+
+1. **Directe state** - `SetAccount` schrijft accountstatus zonder via
+   de runtime te gaan.
+2. **Rent-vrijstelling** - gebruik `MinimumBalanceForRentExemption` om de lamports te berekenen
+   voordat je het account opbouwt.
+3. **Gewone waarden** - accounts zijn `*solana.Account`-structs. `SetAccount` en
+   `GetAccount` kopiëren de data, dus er hoeft niets gesloten te worden.
+4. **Verificatie** - gebruik `GetAccount` om het account terug te lezen, of `Balance`
+   voor een controle van alleen de lamports.

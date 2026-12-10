@@ -3,12 +3,7 @@ import path from "node:path";
 import { WALLET_DIRECTORY_LAST_VERIFIED } from "@workspace/ecosystem-data/wallets/metadata";
 import { repoRoot } from "../constants";
 import type { RouteGenerator } from "../types";
-import {
-  createLocalizedEntries,
-  dedupeEntries,
-  getFileLastModified,
-  walkFiles,
-} from "../utils";
+import { createLocalizedEntries, dedupeEntries, walkFiles } from "../utils";
 
 const appLocaleRoot = path.join(
   repoRoot,
@@ -66,14 +61,6 @@ function getPriority(routePath: string) {
   return 0.8;
 }
 
-function getRouteLastModified(routePath: string, filePath: string) {
-  if (routePath === "/wallets") {
-    return `${WALLET_DIRECTORY_LAST_VERIFIED}T00:00:00.000Z`;
-  }
-
-  return getFileLastModified(filePath);
-}
-
 export const marketingRoutes: RouteGenerator = () => {
   try {
     if (!fs.existsSync(appLocaleRoot)) {
@@ -92,7 +79,8 @@ export const marketingRoutes: RouteGenerator = () => {
       }
 
       const options = {
-        lastModified: getRouteLastModified(routePath, filePath),
+        lastModified:
+          routePath === "/wallets" ? WALLET_DIRECTORY_LAST_VERIFIED : undefined,
         changeFrequency: "weekly",
         priority: getPriority(routePath),
       } as const;

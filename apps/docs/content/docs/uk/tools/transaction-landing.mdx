@@ -1,0 +1,423 @@
+---
+title: Потрапляння транзакцій у блок
+sidebarTitle: "Потрапляння транзакцій у блок"
+description:
+  "Як домогтися включення транзакцій у mainnet: RPC-провайдери, параметри надсилання, пріоритетні комісії, ліміти обчислень, повторні спроби, рівні підтвердження та обробка помилок."
+---
+
+## RPC-інфраструктура
+
+[Публічні ендпоінти](/developers/docs/references/clusters#solana-public-rpc-endpoints)
+(`api.mainnet.solana.com`) мають обмеження за кількістю запитів і не мають SLA. Вони підходять
+для розробки й не призначені для робочих навантажень у продакшні. Для продакшну використовуйте
+[приватного RPC-провайдера](https://solana.com/rpc).
+
+Обираючи RPC-провайдера, порівняйте:
+
+- **Надійність**: SLA із гарантією часу безвідмовної роботи
+- **Затримка**: географічна близькість до ваших користувачів і серверів
+- **Покриття методів**: RPC-методи, потрібні для вашого навантаження, та глибина
+  історії, яка охоплює ваш період звірки
+- **Потрапляння транзакцій**: stake-підключення, API пріоритетних комісій і підтримка
+  бандлів, якщо ваше навантаження від них залежить
+- **Робота з обліковими даними**: окремі ключі для кожного середовища та спосіб
+  їх ротації
+
+Повний перелік RPC-провайдерів дивіться в посібнику
+[RPC-провайдери інфраструктури](https://solana.com/rpc).
+
+### Резервна конфігурація RPC
+
+Як і будь-який постачальник мережевих послуг, RPC-провайдери можуть зазнавати простоїв або
+періодів зниженої продуктивності. Щоб ваш застосунок був стійким до збоїв,
+налаштуйте його на використання кількох RPC-провайдерів.
+
+[Solana Kit](https://github.com/anza-xyz/kit/tree/main/packages/rpc-transport-http)
+містить бібліотеку для налаштування RPC-транспортів, яка дає змогу створити
+власний резервований RPC-клієнт. Ось приклад того, як її можна використати для створення
+резервованого RPC-клієнта:
+
+```ts
+import { RpcTransport } from "@solana/rpc-spec";
+import { RpcResponse } from "@solana/rpc-spec-types";
+import { createHttpTransport } from "@solana/rpc-transport-http";
+
+// Create a transport for each RPC server
+const transports = [
+  createHttpTransport({ url: "https://mainnet-beta.my-server-1.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-2.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-3.com" })
+];
+
+// Create a wrapper transport that distributes requests to them
+let nextTransport = 0;
+async function roundRobinTransport<TResponse>(
+  ...args: Parameters<RpcTransport>
+): Promise<RpcResponse<TResponse>> {
+  const transport = transports[nextTransport];
+  nextTransport = (nextTransport + 1) % transports.length;
+  return await transport(...args);
+}
+```
+
+Якщо ви не хочете створювати власні інструменти маршрутизації, можна скористатися
+сторонніми сервісами, як-от [Iron Forge](https://www.ironforge.sanctum.so/), які візьмуть
+маршрутизацію на себе.
+
+## Потрапляння транзакцій у блок
+
+У Devnet транзакції потрапляють у блок досить легко. У Mainnet ви конкуруєте за
+місце в блоці. Щоб збільшити шанси на включення вашої транзакції в
+блок, переконайтеся, що ви правильно її сформували. Це
+означає:
+
+- використання свіжого blockhash перед надсиланням транзакції
+- додавання до транзакції інструкції пріоритетної комісії з конкурентною
+  пріоритетною комісією
+- додавання до транзакції інструкції ліміту обчислювальних одиниць із лімітом
+  обчислювальних одиниць, заснованим на оцінці обчислювальних одиниць, потрібних для транзакції
+
+Крім того, варто розглянути інші інструменти, як-от Jito Bundles, щоб збільшити
+шанси на включення вашої транзакції в блок. Розгляньмо ці інструменти
+докладніше.
+
+### Конфігурація надсилання транзакцій
+
+Надсилаючи транзакції в Mainnet, налаштуйте ці параметри для оптимального
+показника потрапляння:
+
+**Керування blockhash:**
+
+- Отримуйте з рівнем підтвердження `confirmed`
+- Зберігайте `lastValidBlockHeight`, який повертає `getLatestBlockhash`, — він показує,
+  коли спливає термін дії вашої транзакції
+- Blockhash дійсний протягом 150 блоків, приблизно 30 секунд при slot по 200 мс. Про
+  перетворення slots на фактичний час дивіться
+  [розрахунки та фіналізацію](/developers/docs/defi/finality)
+
+**Параметри надсилання:**
+
+- `maxRetries: 0` — вимкнути автоматичні повторні спроби RPC. Керуйте повторними спробами самостійно,
+  щоб за потреби оновлювати blockhash.
+- `skipPreflight: true` — пропустити симуляцію перед надсиланням. Використовуйте лише тоді, коли
+  транзакцію вже симульовано, наприклад для оцінки її обчислювальних
+  одиниць. В іншому разі залишайте `false`, щоб симуляція виявила помилки до того, як буде
+  витрачено комісію.
+
+```typescript
+import { createSolanaRpc } from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+
+// 1. Get blockhash with confirmed commitment
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// 2. Build and sign your transaction with the blockhash
+// ... (transaction building code)
+
+// 3. Send with production settings
+const signature = await rpc
+  .sendTransaction(encodedTransaction, {
+    encoding: "base64",
+    maxRetries: 0n, // Handle retries yourself
+    skipPreflight: true, // Only after the transaction has been simulated
+    preflightCommitment: "confirmed"
+  })
+  .send();
+
+// 4. Track expiration using lastValidBlockHeight
+const { lastValidBlockHeight } = latestBlockhash;
+// Stop retrying when current block height exceeds lastValidBlockHeight
+```
+
+### Використання пріоритетних комісій
+
+Кожна транзакція Solana потребує комісії за транзакцію, що сплачується в SOL. Комісії
+за транзакції складаються з двох частин: базової комісії та пріоритетної комісії. Половина
+базової комісії спалюється, а половина надходить validator, який обробляє
+транзакцію. Пріоритетна комісія — це необов'язкова комісія, що збільшує ймовірність того, що
+поточний лідер обробить вашу транзакцію.
+
+**Як працюють комісії:**
+
+```
+Total fee = Base fee (5,000 lamports per signature) + Priority fee
+Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
+Priority fee (v1 only) = Absolute total in lamports set in the message config
+```
+
+Базова комісія є константою протоколу; дивіться
+[комісії за транзакції](/developers/docs/core/fees). Рівні пріоритетних комісій змінюються залежно від
+попиту, тому поточний розподіл варто дізнаватися з
+[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)
+або API комісій провайдера, а не з документації.
+
+**Приклад реалізації:**
+
+Пакет
+[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)
+містить допоміжну функцію для легкого оновлення або додавання до транзакції інструкції
+ціни обчислювальної одиниці (у мікроламппортах).
+
+```typescript
+import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
+
+const tx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([myInstructions], m),
+  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+);
+```
+
+**Отримання оцінок комісій:** більшість RPC-провайдерів пропонують API пріоритетних комісій:
+
+- [Carbium Priority Fee API](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
+- [Helius Priority Fee API](https://docs.helius.dev/solana-apis/priority-fee-api)
+- [QuickNode Priority Fee Add-on](https://marketplace.quicknode.com/add-on/solana-priority-fee)
+- [Triton Priority Fees API](https://docs.triton.one/chains/solana/improved-priority-fees-api)
+
+Повний опис механізму комісій дивіться в розділі [Комісії за транзакції](/developers/docs/core/fees) та в нашому
+посібнику:
+[Як додати пріоритетні комісії до транзакції](/developers/cookbook/transactions/add-priority-fees).
+
+### Оптимізація обчислювальних одиниць
+
+Обчислення в Solana — це, по суті, міра обсягу роботи, яку виконує програма.
+Транзакція може використати щонайбільше 1,4 мільйона обчислювальних одиниць — це фіксований ліміт.
+Ліміти на блок і на акаунт із правом запису залежать від feature gates
+([SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md),
+[SIMD-0306](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0306-raise-account-cu-limits.md))
+і масштабуються разом із часом slot відповідно до
+[SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md).
+При поточній цільовій тривалості 200 мс вони становлять 50 мільйонів обчислювальних одиниць на блок і 20
+мільйонів на акаунт із правом запису на блок. Звіряйте поточні значення з
+активними feature gates; механізм пояснює розділ [бюджет обчислень](/developers/docs/core/fees/compute-budget).
+
+Подаючи транзакцію, потрібно оцінити обсяг обчислень, які
+буде використано, і відповідно встановити ліміт обчислювальних одиниць — це, по суті,
+запит на те, яку частку загальної потужності слід зарезервувати для вашої
+транзакції. На практиці це означає, що правильна оцінка обчислювальних одиниць,
+потрібних для вашої транзакції, критично важлива для її включення в
+блок (і важлива для керування вашими пріоритетними комісіями).
+
+JSON RPC API Solana має метод
+[`simulatetransaction`](/developers/docs/rpc/http/simulatetransaction), який можна
+використати для оцінки обчислювальних одиниць, потрібних для транзакції, зокрема
+оцінки обчислювальних одиниць, що будуть використані.
+[`@solana/kit`](https://github.com/anza-xyz/kit) містить допоміжні функції, які
+оцінюють ресурсні ліміти транзакції та встановлюють їх у повідомленні одним кроком
+(використовуючи метод `simulatetransaction` під капотом). Для транзакцій версії 1
+ці функції також оцінюють ліміт розміру даних завантажених акаунтів.
+
+```ts
+import {
+  estimateResourceLimitsFactory,
+  estimateAndSetResourceLimitsFactory
+} from "@solana/kit";
+
+const estimateResourceLimits = estimateResourceLimitsFactory({ rpc });
+const estimateAndSetResourceLimits = estimateAndSetResourceLimitsFactory(
+  estimateResourceLimits
+);
+const txWithResourceLimits = await estimateAndSetResourceLimits(tx);
+```
+
+<Info>
+  Якщо ви створюєте й надсилаєте транзакції за допомогою клієнта з kit-плагінами, зазвичай
+  цей крок не потрібен — клієнт сам додає інструкції бюджету обчислень
+  під час надсилання (`.sendTransaction()`). Описаний вище ручний процес призначений для випадків, коли ви
+  збираєте транзакції безпосередньо за допомогою `@solana/kit`.
+</Info>
+
+У продакшні, якщо ви багаторазово повторюєте транзакції одного типу,
+варто розглянути кешування оцінки обчислень для цього типу транзакції, щоб
+уникнути накладних витрат на оцінювання обчислювальних одиниць щоразу.
+
+### Jito Bundles
+
+Jito bundles групують кілька транзакцій так, щоб вони виконувалися атомарно й
+у заданому порядку, коли їх включає лідер, підключений до Jito. Бандли подаються до
+мережі Jito з чайовими (tip), які є стимулом до включення, а не
+його гарантією.
+
+**Ресурси:**
+
+- [Документація Jito](https://docs.jito.wtf/lowlatencytxnsend/)
+- [🎥 Відео: Jito Bundles](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
+- [Посібник QuickNode про Jito bundles](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+
+### Стратегії повторних спроб
+
+Транзакції можуть завершуватися невдачею з багатьох причин. На відміну від традиційних платіжних API, які
+одразу повертають успіх або помилку, транзакція Solana потребує відстеження
+підтвердження.
+
+**Ключові поняття:**
+
+- **Закінчення терміну дії blockhash**: транзакція дійсна протягом 150 блоків від її
+  blockhash, приблизно 30 секунд при slot по 200 мс. Цей час змінюється залежно від
+  виробництва блоків, тому використовуйте `lastValidBlockHeight`, щоб визначити, що термін дії blockhash
+  сплив
+- **Ідемпотентність**: повторне надсилання тієї самої підписаної транзакції безпечне; вона має
+  той самий підпис і виконується щонайбільше один раз. Транзакція, перебудована з новим
+  blockhash, — це нова транзакція, тому перебудовуйте її лише після того, як термін дії blockhash оригіналу
+  сплив
+- **Експоненційна затримка**: уникайте перевантаження мережі частими повторними спробами
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  sendAndConfirmTransactionFactory,
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED
+} from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+const rpcSubscriptions = createSolanaRpcSubscriptions(process.env.RPC_WSS_URL!);
+
+const sendAndConfirmTransaction = sendAndConfirmTransactionFactory({
+  rpc,
+  rpcSubscriptions
+});
+
+// Send with automatic confirmation tracking and block height monitoring
+try {
+  await sendAndConfirmTransaction(signedTransaction, {
+    commitment: "confirmed",
+    // Optional: abort after 45 seconds
+    abortSignal: AbortSignal.timeout(45_000)
+  });
+} catch (e) {
+  if (isSolanaError(e, SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED)) {
+    // Blockhash expired—rebuild transaction with fresh blockhash and retry
+    rebuildAndRetryTransaction(); // implement your own logic for rebuilding and retrying the transaction
+  }
+  throw e;
+}
+```
+
+`sendAndConfirmTransactionFactory` з `@solana/kit` автоматично виконує опитування
+підтвердження та відстеження висоти блоку. Вона видає помилку
+`SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED`, коли термін дії blockhash транзакції спливає,
+сигналізуючи, що потрібно перебудувати транзакцію зі свіжим blockhash.
+
+### Додаткові ресурси
+
+- [Підтвердження та фіналізація](/developers/docs/core/transactions/confirmation)
+- [Helius: як забезпечити потрапляння транзакцій у Solana](https://www.helius.dev/blog/how-to-land-transactions-on-solana)
+- [QuickNode: стратегії оптимізації транзакцій Solana](https://www.quicknode.com/docs/solana/transactions)
+
+## Розуміння рівнів підтвердження
+
+Solana має три рівні підтвердження:
+
+| Рівень       | Визначення                | Випадок використання                             |
+| ----------- | ------------------------- | ------------------------------------ |
+| `processed` | У блоці, ще не проголосовано | Лише негайний відгук в інтерфейсі    |
+| `confirmed` | Те саме, що й `finalized`       | Наявний код; заплановано до вилучення   |
+| `finalized` | Засвідчено validators   | Відображення для користувачів і записи      |
+
+Блок фіналізується приблизно через 150 мілісекунд після створення, а
+`confirmed` повідомляє про той самий блок, тому очікування `finalized` не коштує
+нічого зайвого. Використовуйте `finalized` для всього, що потрапляє до облікової книги. Скоротіть будь-які
+тайм-аути, повторні спроби чи затримки інтерфейсу, розраховані на очікування в кілька секунд.
+У розділі [Розрахунки та фіналізація](/developers/docs/defi/finality) описано, як
+працює фіналізація, який рівень використовувати для blockhash і для результату, і чому
+фіналізація на рівні протоколу не є юридичною фіналізацією.
+
+Докладніше про перевірку статусу транзакції дивіться в розділі
+[Взаємодія з Solana](/developers/docs/payments/interacting-with-solana).
+
+## Обробка помилок
+
+Solana Kit надає типізовані помилки через `isSolanaError()`. Використовуйте конкретні коди помилок
+замість зіставлення рядків:
+
+```typescript
+import {
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE,
+  SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+  SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND,
+  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  type SolanaErrorCode
+} from "@solana/kit";
+
+function handlePaymentError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  // Errors arrive wrapped, sometimes several levels deep (for example
+  // "Transaction simulation failed" from client.sendTransaction), with the
+  // specific code further down the `cause` chain. Check every level.
+  const chain: unknown[] = [];
+  for (let c: unknown = error; c; c = isSolanaError(c) ? c.cause : undefined) {
+    chain.push(c);
+  }
+  const has = (code: SolanaErrorCode) =>
+    chain.some((c) => isSolanaError(c, code));
+
+  // Blockhash expired—rebuild and retry
+  if (
+    has(SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED) ||
+    has(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+  ) {
+    return { message: "Transaction expired—rebuilding", retryable: true };
+  }
+
+  // Insufficient SOL for fees
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE)) {
+    return { message: "Not enough SOL for fees", retryable: false };
+  }
+
+  // Fee payer account has never been funded ("no record of a prior credit")
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND)) {
+    return { message: "Fee payer account is not funded", retryable: false };
+  }
+
+  // Insufficient SOL or token balance: the System Program and the Token
+  // programs both return custom error 1. Other programs use code 1 for
+  // other errors, so check `context.index` if your transaction calls them.
+  if (
+    chain.some(
+      (c) =>
+        isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) &&
+        c.context.code === 1
+    )
+  ) {
+    return { message: "Insufficient balance", retryable: false };
+  }
+
+  // Unknown error
+  console.error("Payment error:", error);
+  return { message: "Payment failed—please retry", retryable: true };
+}
+```
+
+Помилки симуляції preflight відхиляються з помилкою верхнього рівня `Transaction simulation
+failed` і містять конкретний код глибше в ланцюжку `cause`, тому
+обробник перевіряє кожен рівень. `BLOCK_HEIGHT_EXCEEDED` видається на
+верхньому рівні.
+
+**Поширені коди помилок:**
+
+| Код помилки                   | Причина                 | Відновлення                                                                                                 |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `BLOCK_HEIGHT_EXCEEDED`      | Термін дії blockhash спливив     | Перебудуйте зі свіжим blockhash                                                                             |
+| `BLOCKHASH_NOT_FOUND`        | Blockhash не знайдено   | Перебудуйте зі свіжим blockhash                                                                             |
+| `INSUFFICIENT_FUNDS_FOR_FEE` | Недостатньо SOL        | Поповніть рахунок платника комісії або використайте [абстракцію комісій](/developers/docs/payments/send-payments/payment-processing/fee-abstraction) |
+| `INSTRUCTION_ERROR__CUSTOM` (код 1) | Недостатньо SOL або токенів для переказу | Користувачу потрібен більший баланс                                                          |
+| `ACCOUNT_NOT_FOUND`          | Акаунт відсутній або платник комісії без коштів | Поповніть рахунок платника комісії або створіть ATA в межах транзакції |
+
+## Транзакції без комісії (gasless)
+
+Користувачі очікують платити стейблкоїнами, а не купувати SOL для мережевих комісій. Gasless-
+транзакції розв'язують цю проблему — так само як користувачі Venmo не думають про комісії ACH.
+Повну реалізацію дивіться в розділі
+[Абстракція комісій](/developers/docs/payments/send-payments/payment-processing/fee-abstraction).

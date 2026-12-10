@@ -1,0 +1,110 @@
+---
+title: Trwałe nonce
+sidebarTitle: "Trwałe nonce"
+description:
+  Jak działają trwałe nonce w Solanie przy podpisywaniu offline i opóźnionym wysyłaniu transakcji, w tym cykl życia nonce, wykrywanie, walidacja i zachowanie w razie niepowodzenia.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **Podsumowanie**
+
+  Transakcje z trwałym nonce zastępują ostatni blockhash zapisaną wartością nonce,
+  dzięki czemu transakcja nie podlega oknu wygasania (150 slot). Umożliwia to
+  podpisywanie offline i opóźnione wysyłanie.
+</Info>
+
+<Warning>
+  Trwałe nonce mogą zostać wycofane w przyszłej wersji. Szczegóły znajdziesz w [dyskusji SIMD](https://github.com/solana-foundation/solana-improvement-documents/discussions/415).
+</Warning>
+
+## Trwałe nonce
+
+Transakcja z trwałym nonce zastępuje ostatni blockhash zapisaną wartością nonce,
+co usuwa okno wygasania (150 slot). Umożliwia to podpisywanie offline i
+opóźnione wysyłanie.
+
+### Jak działają transakcje z nonce
+
+Konto nonce to konto należące do System Program, które przechowuje wartość
+`State::Initialized` zawierającą trzy pola: pubkey **authority** (podmiotu, który
+może przesuwać nonce), wartość **durable nonce** (hash wyprowadzony z ostatniego
+blockhash) oraz **lamports per signature** (stawkę opłaty z chwili ostatniego
+przesunięcia nonce).
+
+Aby użyć trwałego nonce:
+
+1. Utwórz i zainicjalizuj konto nonce za pomocą `CreateAccount` +
+   `InitializeNonceAccount`
+2. Zbuduj transakcję z `AdvanceNonceAccount` jako **pierwszą
+   instrukcją** oraz wartością nonce jako `recent_blockhash`
+3. Podpisz transakcję (można to zrobić offline, ponieważ nonce nie wygasa)
+4. Wyślij, gdy będzie to potrzebne
+
+### Tworzenie i używanie konta nonce
+
+Ten przykład tworzy konto nonce, odczytuje zapisany w nim nonce i używa go do
+wysłania transferu SOL. Wykorzystuje lokalny validator, dzięki czemu płatnik
+może zostać zasilony automatycznie.
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce` ustawia zapisany nonce jako
+czas życia transakcji i dodaje na początku wymaganą instrukcję
+`AdvanceNonceAccount`. Pozostałe instrukcje transakcji dodaj po zastosowaniu
+czasu życia opartego na trwałym nonce, aby instrukcja przesunięcia pozostała
+pierwsza.
+
+Po przetworzeniu tej transakcji konto nonce zawiera nową wartość.
+Przed zbudowaniem kolejnej transakcji pobierz konto ponownie; transakcji
+podpisanej poprzednim nonce nie można wysłać ponownie.
+
+### Wykrywanie nonce
+
+Środowisko uruchomieniowe wykrywa transakcje z nonce, sprawdzając, czy pierwsza
+instrukcja (indeks
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0) jest wywołaniem System Program z instrukcją `AdvanceNonceAccount`.
+Konto nonce musi być pierwszym kontem tej instrukcji i musi być zapisywalne.
+Zobacz
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121).
+
+### Przebieg walidacji nonce
+
+Gdy `recent_blockhash` transakcji nie zostanie znaleziony w `BlockhashQueue`,
+validator sprawdza za pomocą
+[`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180), czy jest to prawidłowa transakcja z nonce:
+
+1. Zapisany w nonce `durable_nonce` musi różnić się od następnego trwałego nonce
+   (wyprowadzonego z bieżącego blockhash). Dzięki temu nonce nie został już
+   użyty w tym bloku
+2. Konto nonce musi zostać załadowane i musi dać się sparsować jako `State::Initialized`
+3. Zapisany `durable_nonce` musi być zgodny z `recent_blockhash` transakcji
+
+Sprawdzenie podpisu authority nonce jest wykonywane później
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)).
+
+Jeśli wszystkie sprawdzenia zakończą się powodzeniem, nonce jest przesuwany do
+następnej wartości trwałego nonce przed rozpoczęciem wykonania. W razie błędu
+wykonania przesunięty nonce oraz płatnik opłaty z pobraną opłatą są nadal
+zatwierdzane (co zapobiega ponownemu odtworzeniu transakcji przy jednoczesnym
+pobraniu opłat).
+
+### Zachowanie w razie niepowodzenia nonce
+
+Jeśli transakcja z nonce **nie przejdzie walidacji** (nonce został już użyty,
+authority nie podpisało, nie znaleziono konta), cała transakcja zostaje
+odrzucona. Nie są pobierane żadne opłaty ani wprowadzane zmiany stanu.
+
+Jeśli transakcja z nonce **przejdzie walidację, ale jej wykonanie się nie powiedzie**
+(instrukcja zwróci błąd), nonce nadal zostaje przesunięty, a opłaty nadal są
+pobierane. Zapobiega to ponownemu odtworzeniu transakcji i zapewnia, że validator
+otrzyma wynagrodzenie.

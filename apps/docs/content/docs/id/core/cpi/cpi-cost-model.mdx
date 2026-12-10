@@ -1,0 +1,173 @@
+---
+title: Model Biaya CPI dan Sinkronisasi Data
+sidebarTitle: "Model biaya CPI dan sinkronisasi data"
+description:
+  Biaya komputasi CPI, sinkronisasi data akun antara caller dan callee, mekanisme penandatanganan PDA, dan return data di Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/cpi/cpi-execution
+related:
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI cost model, Account data synchronization, PDA signing, Return data */}
+
+<Info>
+  **Ringkasan**
+
+  Setiap CPI memerlukan biaya dasar 946 CU ditambah biaya serialisasi. Data akun disinkronkan sebelum dan sesudah eksekusi callee. Penandatanganan PDA menggunakan program ID milik caller. Return data dibatasi hingga 1.024 byte.
+</Info>
+
+## Model biaya CPI
+
+Biaya CPI diambil dari anggaran komputasi transaksi yang sama (meter bersama). Rumus biaya lengkap untuk setiap panggilan `invoke` / `invoke_signed`:
+
+```
+total_cpi_cost = invocation_cost
+               + instruction_data_cost
+               + account_meta_cost          (added by SIMD-0339)
+               + account_info_cost          (added by SIMD-0339)
+               + per_account_data_cost      (for each non-executable account)
+               + callee_execution_cost
+```
+
+### Rincian biaya
+
+| Komponen biaya                         | Rumus                                                                                                                                       | Sumber                                                                                                                                                                                                                                                                                           |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Pemanggilan (tetap)                     | [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU (1.000 sebelum SIMD-0339) | Dikenakan pada [entri CPI](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)                                                                                                                                                                                       |
+| Serialisasi instruction data         | `instruction_data_len / cpi_bytes_per_unit`                                                                                                   | [`cpi_bytes_per_unit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L205) = 250. Dikenakan di [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).                                                |
+| Serialisasi account meta (SIMD-0339) | `(num_account_metas * 34) / cpi_bytes_per_unit`                                                                                               | Setiap `AccountMeta` berukuran 34 byte (32 pubkey + 1 is_signer + 1 is_writable). Dikenakan di [translate_instruction](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L555-L567).                                                                                                |
+| Translasi account info (SIMD-0339)   | `(num_account_infos * 80) / cpi_bytes_per_unit`                                                                                               | [`ACCOUNT_INFO_BYTE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L63-L68) = 80 byte (32 key + 32 owner + 8 lamports + 8 data_len). Dikenakan di [translate_account_infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981). |
+| Data per akun                       | `account_data_len / cpi_bytes_per_unit`                                                                                                       | Dikenakan per akun di [CallerAccount::from_account_info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374) dan untuk [akun executable](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1056-L1060).                               |
+| Eksekusi callee                       | Berapa pun CU yang dikonsumsi program callee                                                                                                      | Dikurangi dari meter bersama selama eksekusi callee.                                                                                                                                                                                                                                          |
+
+### Contoh perhitungan biaya
+
+Sebuah CPI dengan 100 byte instruction data, 5 account meta, dan 5 account info (masing-masing dengan 1.000 byte data):
+
+```
+invocation_cost        = 946
+instruction_data_cost  = 100 / 250 = 0  (integer division)
+account_meta_cost      = (5 * 34) / 250 = 0
+account_info_cost      = (5 * 80) / 250 = 1
+per_account_data_cost  = 5 * (1000 / 250) = 20
+total (before callee)  = 967 CUs
+```
+
+## Sinkronisasi data akun
+
+Status akun disinkronkan antara caller dan callee pada dua titik selama CPI. Hal ini memastikan kedua sisi melihat tampilan data akun yang konsisten.
+
+### Sinkronisasi pra-CPI (caller ke callee)
+
+Sebelum callee dieksekusi,
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+menyalin modifikasi caller yang sedang berjalan ke tampilan akun callee:
+
+| Bidang        | Arah        | Kapan                                                                                                               |
+| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Lamports     | Caller -> Callee | Jika nilainya berbeda dari tampilan callee saat ini                                                                |
+| Panjang data  | Caller -> Callee | Jika caller telah mengubah ukuran akun. Tidak boleh melebihi `original_data_len + MAX_PERMITTED_DATA_INCREASE` (10 KiB). |
+| Isi data | Caller -> Callee | Jika data akun dapat dimodifikasi (`can_data_be_changed` lolos)                                                 |
+| Owner        | Caller -> Callee | Ditetapkan terakhir, sehingga perubahan data/lamport diizinkan di bawah owner lama                                                |
+
+### Sinkronisasi pasca-CPI (callee ke caller)
+
+Setelah callee kembali,
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+menyalin modifikasi callee kembali ke tampilan caller. Proses ini hanya berjalan untuk akun yang ditandai sebagai writable:
+
+| Bidang        | Arah        | Kapan                                                                                                                                                                                                                                     |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lamports     | Callee -> Caller | Selalu disalin kembali                                                                                                                                                                                                                       |
+| Owner        | Callee -> Caller | Selalu disalin kembali                                                                                                                                                                                                                       |
+| Panjang data  | Callee -> Caller | Jika berubah. Pointer slice data VM dan bidang panjang terserialisasi diperbarui. Jika akun diperkecil, memori yang dibebaskan diisi dengan nol. Jika panjang baru melebihi `original_data_len + MAX_PERMITTED_DATA_INCREASE`, mengembalikan `InvalidRealloc`. |
+| Isi data | Callee -> Caller | Disalin dari buffer data callee ke wilayah data terserialisasi milik caller                                                                                                                                                                      |
+
+<Security title="Reload state after a CPI">
+  Runtime menyinkronkan byte akun kembali ke program Anda. Runtime tidak
+  memperbarui struct yang Anda deserialisasi sebelum CPI. Kode yang membaca saldo,
+  memanggil Token Program, lalu menggunakan nilai lama akan bekerja dengan data usang, dan
+  menulis kembali struct tersebut dapat menimpa perubahan dari callee.
+
+  Setelah CPI, deserialisasi ulang (Rust native, Pinocchio) atau panggil
+  `ctx.accounts.vault.reload()?` (Anchor) sebelum membaca atau menulis
+  akun. Untuk mengetahui berapa banyak yang benar-benar dipindahkan oleh transfer token, bandingkan
+  saldo sebelum dan sesudah CPI.
+</Security>
+
+### Batas realloc
+
+Data akun dapat diubah ukurannya selama CPI hingga
+[`MAX_PERMITTED_DATA_INCREASE`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/account-info/src/lib.rs#L17)
+= 10.240 byte (10 KiB) di atas panjang data akun pada awal instruksi tingkat atas
+saat ini. Batas ini diberlakukan di
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1171-L1173)
+(pra-CPI) dan
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1290-L1300)
+(pasca-CPI). Melampauinya akan mengembalikan `InvalidRealloc`.
+
+## Penandatanganan PDA
+
+Saat `invoke_signed` dipanggil, runtime menurunkan alamat PDA dari seed yang
+diberikan dan program ID milik caller. Hal ini terjadi di
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661):
+
+1. Array signer seed divalidasi: paling banyak
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16) set signer seed.
+2. Setiap set seed divalidasi: paling banyak
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16) seed per set, dengan setiap seed paling panjang
+   [`MAX_SEED_LEN`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L45)
+   (32) byte.
+3. [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   dipanggil dengan seed dan **program ID caller** (bukan milik callee).
+4. Jika seed tidak menghasilkan PDA yang valid (yaitu, titik yang dihasilkan berada
+   pada kurva ed25519), CPI gagal dengan
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+5. Pubkey PDA turunan dikumpulkan dan diteruskan ke
+   `prepare_next_instruction` sebagai signer yang valid. Selama pemeriksaan hak akses, jika
+   akun callee ditandai sebagai signer dan pubkey-nya cocok dengan salah satu
+   PDA turunan ini, pemeriksaan signer lolos.
+
+<Note>
+  PDA diturunkan menggunakan program ID milik **caller**, bukan callee. Artinya,
+  hanya program yang memiliki PDA tersebut (program yang ID-nya digunakan untuk
+  menurunkannya) yang dapat menandatangani atas namanya. Sebuah program tidak dapat menandatangani untuk PDA yang diturunkan dari
+  program lain.
+</Note>
+
+## Return data
+
+Program dapat mengirim data kembali ke caller menggunakan mekanisme return data. Mekanisme ini
+menggunakan dua syscall:
+
+- [`sol_set_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L439):
+  Menetapkan hingga
+  [`MAX_RETURN_DATA`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/cpi/src/lib.rs#L329)
+  (1.024) byte return data untuk instruksi saat ini. Biayanya adalah
+  `data_len / cpi_bytes_per_unit + syscall_base_cost` CU.
+- [`sol_get_return_data`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/lib.rs#L440):
+  Membaca return data yang ditetapkan oleh instruksi yang terakhir dieksekusi. Mengembalikan
+  data beserta program ID yang menetapkannya. Biayanya adalah
+  `(data_len + 32) / cpi_bytes_per_unit + syscall_base_cost` CU (32 byte untuk
+  program ID).
+
+Return data disimpan per transaksi dan ditimpa oleh setiap instruksi
+yang memanggil `sol_set_return_data`. Pada awal setiap pemanggilan program,
+runtime
+[mereset return data](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L547)
+menjadi kosong. Setelah CPI kembali, caller dapat membaca return data apa pun yang
+terakhir ditetapkan oleh callee (atau program mana pun yang dipanggil callee).
+
+<Note>
+  Return data dibatasi hingga 1.024 byte. Hanya program **terakhir** yang memanggil
+  `sol_set_return_data` dalam rantai pemanggilan yang menentukan apa yang dilihat caller. Jika
+  callee melakukan CPI lanjutan yang menetapkan return data, return data milik callee sendiri
+  akan tertimpa.
+</Note>

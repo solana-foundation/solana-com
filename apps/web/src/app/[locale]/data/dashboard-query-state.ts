@@ -17,6 +17,12 @@ import {
 } from "./dashboard-query";
 import { getUtcToday, parseDashboardRange } from "./date-range";
 import type { QueryUpdates } from "./dashboard-types";
+import {
+  parseGrpcRegion,
+  parseGrpcStream,
+  parseGrpcCommitment,
+  parseGrpcTimeframe,
+} from "./grpc-config";
 
 export function useDashboardQueryParams() {
   const [queryString, setQueryString] = useState("");
@@ -57,13 +63,21 @@ export function useDashboardQueryParams() {
     rpcInfra,
     rpcMethod: parseRpcMethod(searchParams.get("method")),
     rpcRegion: parseRpcRegion(searchParams.get("region"), rpcInfra),
-    rpcTimeframe: parseRpcTimeframe(searchParams.get("timeframe")),
+    rpcTimeframe:
+      parseTab(searchParams.get("tab")) === "grpc"
+        ? parseGrpcTimeframe(searchParams.get("timeframe"))
+        : parseRpcTimeframe(searchParams.get("timeframe")),
+    grpcRegion: parseGrpcRegion(searchParams.get("region")),
+    grpcCloudProvider: searchParams.get("cloud") || "all",
+    grpcStream: parseGrpcStream(searchParams.get("stream")),
+    grpcCommitment: parseGrpcCommitment(searchParams.get("commitment")),
     setQueryString,
   };
 }
 
 export function useDashboardQueryUpdater(
   availableProviders: readonly ProviderName[],
+  defaultProviders: readonly ProviderName[],
   queryString: string,
   setQueryString: (_queryString: string) => void,
 ) {
@@ -74,10 +88,17 @@ export function useDashboardQueryUpdater(
     (updates: QueryUpdates) => {
       const params = new URLSearchParams(queryString);
 
-      applyQueryUpdates(params, updates, availableProviders);
+      applyQueryUpdates(params, updates, availableProviders, defaultProviders);
       setQueryString(params.toString());
       router.replace(getDashboardUrl(pathname, params), { scroll: false });
     },
-    [availableProviders, pathname, queryString, router, setQueryString],
+    [
+      availableProviders,
+      defaultProviders,
+      pathname,
+      queryString,
+      router,
+      setQueryString,
+    ],
   );
 }

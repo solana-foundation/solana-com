@@ -1,0 +1,321 @@
+---
+title: "Solana における ERC20:Token Program"
+sidebarTitle: "ERC20:代替可能トークン"
+description: "ERC20 を Solana の Token Program に対応付けます。mint account、token account、転送、承認、Token Extensions を、@solana/kit のコード例とともに解説します。"
+type: guide
+---
+
+Ethereum では、ERC20 トークンはそれぞれが独自のコントラクトです。Solana では、共有の Token Program がすべての代替可能トークンを実行し、新しいトークンは新しいアカウントになります。このガイドでは、ERC20 の各関数に対応する Solana の機能を紹介します。
+
+## Solana におけるトークンの仕組み [#how-tokens-work]
+
+ERC20 はインターフェースです。各トークンがそれを実装するコントラクトをデプロイし、すべてのホルダーの残高をそのコントラクト内に保存します。Solana はその逆のアプローチを取ります。[Token Program](/developers/docs/tokens) は一度だけデプロイされ、各トークンと各残高を別々のアカウントに保存します。
+
+```mermaid
+flowchart TD
+    C["ERC20 contract<br/>One contract per token."]
+    C -->|holds| C0["Code<br/>transfer, approve, transferFrom"]
+    C -->|holds| C1["Storage<br/>Name, symbol, decimals, balances, allowances"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="18efa40e311d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+</div>
+
+<p className="sol-caption">Ethereum では、ERC20 コントラクトがすべての残高を保持します。</p>
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once, shared by every token"]
+    P -->|owns| P0["Mint account<br/>Supply, decimals, authorities"]
+    P -->|owns| P1["Token account<br/>Alice's balance"]
+    P -->|owns| P2["Token account<br/>Bob's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="36ca8c5b158d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+</div>
+
+<p className="sol-caption">Solana では、Token Program が各残高を専用のアカウントに保持します。</p>
+
+コントラクトの代わりに、3 種類のアカウントを使用します:
+
+- **mint account** は 1 つのトークンを表します。そのアドレス(mint アドレス)は、Ethereum のコントラクトアドレスと同じようにトークンを識別します。供給量、decimals(小数桁数)、mint authority と freeze authority を保存します。
+- **token account** は、1 人のオーナーが保有する 1 つの mint の残高を保持します。
+- **associated token account(ATA)** は、オーナー、mint、および mint の token program から導出されたアドレスにある token account です。これにより、ウォレットが特定のトークンをどこに保持しているかを誰でも計算できます。
+
+Solana には 2 つの token program があります。オリジナルの Token Program は、ミント、転送、デリゲートをカバーします。Token-2022 とも呼ばれる Token Extensions Program は、同じ instructions を含み、mint ごとに任意の機能を追加します。
+
+## トークンを作成する [#create-a-token]
+
+トークンを作成するには、Token Program にトランザクションを送信します。コントラクトを書く必要も、何かをデプロイする必要もありません。`spl-token` CLI では、3 つのコマンドで mint の作成、自分の token account の作成、100 トークンのミントができます:
+
+```bash Terminal
+spl-token create-token
+spl-token create-account <MINT_ADDRESS>
+spl-token mint <MINT_ADDRESS> 100
+```
+
+| ステップ | Ethereum (ERC20) | Solana (Token Program) |
+| --- | --- | --- |
+| トークンを書く | Solidity コントラクトを書くか、多くの場合 OpenZeppelin からインポートします。 | 書くものはありません。Token Program はすでにデプロイされています。 |
+| デプロイ | コントラクトをコンパイルしてデプロイします。コントラクトアドレスがトークンを識別します。 | mint account を作成します。mint アドレスがトークンを識別します。 |
+| 供給量のミント | コンストラクタまたは `mint` 関数を呼び出します。 | mint authority が token account に mint instruction を送信します。 |
+| 受け取り | 任意のアドレスが、コントラクトのストレージ内に残高を持てます。 | 受取人にはその mint 用の token account が必要です。送信者は同じトランザクション内でそれを作成できます。 |
+| 動作の変更 | プロキシ経由でアップグレードするか、新しいコントラクトをデプロイします。 | mint の作成時に拡張機能を有効にするか、別のプログラムを書きます。 |
+| 監査 | 各トークンコントラクトには個別のレビューが必要です。 | すべてのトークンは、監査済みの 2 つの token program のいずれかで動作します。transfer hook プログラムはカスタムコードであり、個別のレビューが必要です。 |
+
+## Solana における ERC20 の関数 [#function-map]
+
+各 ERC20 関数は、アカウントから読み取るフィールド、または Token Program に送信する instruction に対応します。
+
+| ERC20 | Solana | 対応関係 |
+| --- | --- | --- |
+| `name()`、`symbol()` | トークンメタデータ | 名前とシンボルは、トークンのメタデータから読み取ります。メタデータは、Metaplex のメタデータアカウント、またはメタデータ拡張機能を使って mint 上に保存されます。 |
+| `decimals()` | mint account のフィールド | mint account から `decimals` を読み取ります。 |
+| `totalSupply()` | mint account のフィールド | mint account から `supply` を読み取ります。 |
+| `balanceOf()` | token account の amount | mint に対するオーナーの associated token account を導出し、その amount を読み取ります。アカウントが存在しない場合は、残高 0 を意味します。オーナーが保有する他の token account も含めるには、`getTokenAccountsByOwner` を使用します。 |
+| `transfer()` | `TransferChecked` | 同じ mint の 2 つの token account 間でトークンを移動します。オーナーが署名します。 |
+| `approve()` | `ApproveChecked` | token account に 1 つのデリゲートと委任額を設定します。 |
+| `transferFrom()` | デリゲートが署名した `TransferChecked` | デリゲートが同じ転送 instruction に署名し、委任額の範囲内で支出します。 |
+| `allowance()` | token account のフィールド | token account から `delegate` と `delegated_amount` を読み取ります。 |
+
+## トークンデータを読み取る [#read-token-data]
+
+ERC20 の view 関数は、アカウントの読み取りになります。decimals と供給量は mint account から、残高はオーナーの associated token account から取得します。この例では、オリジナルの Token Program 配下の mint で `@solana/kit` と `@solana-program/token` を使用します。Token Extensions の mint の場合は、そのプログラムのアドレスを `tokenProgram` として渡してください。mint account のオーナーを見れば、どのプログラムを使用しているかがわかります。
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import {
+  fetchMint,
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("<MINT_ADDRESS>");
+const owner = address("<WALLET_ADDRESS>");
+
+// decimals() and totalSupply()
+const { data } = await fetchMint(rpc, mint);
+console.log(data.decimals, data.supply);
+
+// balanceOf(owner)
+const [tokenAccount] = await findAssociatedTokenPda({
+  owner,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const { value } = await rpc.getTokenAccountBalance(tokenAccount).send();
+console.log(value.amount);
+```
+
+名前とシンボルは mint のフィールドではありません。トークンは、次の 2 か所のいずれかに保存します。mint にリンクされた [Metaplex Token Metadata](/developers/docs/tokens/metaplex) アカウント、または Token Extensions の mint 上の[メタデータ拡張機能](/developers/docs/tokens/extensions/metadata)です。Metaplex のメタデータを使用する mint の場合:
+
+```ts
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+// name() and symbol()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol);
+```
+
+## トークンを転送する [#transfer]
+
+転送では、送信者の token account から受取人の token account へトークンを移動します。両方のアカウントが存在している必要があるため、新しいホルダーへの転送では通常、1 つのトランザクションに 2 つの instructions が含まれます。
+
+<Steps>
+<Step title="token account を導出する">
+
+各オーナーと mint から、送信者と受取人の associated token account を計算します。
+
+</Step>
+<Step title="受取人のアカウントを作成する">
+
+冪等な create instruction を追加します。アカウントがすでに存在する場合は何も行いません。存在しない場合は、支払者が rent デポジット(アカウントのストレージ代を賄う、返金可能な SOL 残高)を負担します。
+
+</Step>
+<Step title="転送する">
+
+`TransferChecked` を追加します。トークンを移動する前に、mint と decimals を検証します。
+
+</Step>
+<Step title="1 つのトランザクションとして送信する">
+
+両方の instructions は、まとめて成功または失敗します。
+
+</Step>
+</Steps>
+
+```ts
+const [source] = await findAssociatedTokenPda({
+  owner: sender.address,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [destination] = await findAssociatedTokenPda({
+  owner: recipient,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+const instructions = [
+  // Creates the recipient's token account only if it does not exist yet.
+  getCreateAssociatedTokenIdempotentInstruction({
+    payer: sender,
+    ata: destination,
+    owner: recipient,
+    mint,
+  }),
+  getTransferCheckedInstruction({
+    source,
+    mint,
+    destination,
+    authority: sender,
+    amount: 1_000_000n, // 1 token with 6 decimals
+    decimals: 6,
+  }),
+];
+```
+
+<Note>
+
+**金額は基本単位で指定します**
+
+Instructions は、トークンの最小単位の整数で金額を受け取ります。decimals が 6 の mint では、1 トークンは `1_000_000n` です。トランザクションに署名して送信するコードについては、[トークンを転送する](/developers/docs/tokens/basics/transfer-tokens)を参照してください。
+
+</Note>
+
+## 承認とデリゲート [#approvals]
+
+Solana にも承認モデルはありますが、必要になる場面は多くありません。スワップなどの ERC20 のフローでは、`approve` トランザクションの後に、`transferFrom` を実行する呼び出しを行います。Solana では、ユーザーがプログラムを呼び出すトランザクションに署名し、その署名により、プログラムは同じトランザクション内でユーザーの token account から転送できます。そのため、ほとんどのフローでは継続的な allowance は不要です。
+
+サブスクリプションやエスクローなど、後から別のアドレスが支出する必要がある場合は、[デリゲート](/developers/docs/tokens/basics/approve-delegate)として承認します:
+
+<Columns cols={2}>
+<Card title="ERC20 の allowance">
+
+- オーナーとスペンダーの組ごとに 1 つの allowance があり、スペンダーの数に制限はありません。
+- トークンコントラクトに保存されます。
+- 無制限の承認が一般的で、取り消すまで有効なままです。
+
+</Card>
+<Card title="Solana のデリゲート">
+
+- token account ごとに、1 つのデリゲートと 1 つの委任額があります。
+- token account に保存されます。
+- 新しい承認は、以前のデリゲートと金額を置き換えます。
+
+</Card>
+</Columns>
+
+```ts
+const approve = getApproveCheckedInstruction({
+  source, // the sender's token account
+  mint,
+  delegate, // address allowed to spend
+  owner: sender, // the token account owner signs the approval
+  amount: 1_000_000n,
+  decimals: 6,
+});
+```
+
+オーナー、またはデリゲート自身が、[`Revoke`](/developers/docs/tokens/basics/revoke-delegate) instruction でデリゲートを削除できます。プログラムが複数のユーザーにまたがるカストディを必要とする場合は、委任を集める代わりに、Program Derived Address(PDA。そのプログラムだけが署名できるアドレス)が所有する token account にトークンを保持します。
+
+## ERC20 を超えて: Token Extensions [#token-extensions]
+
+ERC20 プロジェクトでは、コントラクトを編集して機能を追加します。Solana では、[Token Extensions Program](/developers/docs/tokens/extensions) が、mint で有効にできるオプションとして一般的な機能を提供します:
+
+<Columns cols={3}>
+<Card title="メタデータ" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+名前、シンボル、URI を mint 自体に保存します。
+
+</Card>
+<Card title="転送手数料" href="/developers/docs/tokens/extensions/transfer-fees" arrow>
+
+転送のたびに手数料を差し引きます。
+
+</Card>
+<Card title="Transfer hook" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+転送のたびに独自のプログラムを呼び出し、カスタムルールを適用します。
+
+</Card>
+<Card title="永続デリゲート" href="/developers/docs/tokens/extensions/permanent-delegate" arrow>
+
+1 つの authority に、その mint のあらゆるアカウントからトークンを転送またはバーンする権限を与えます。
+
+</Card>
+<Card title="一時停止可能" href="/developers/docs/tokens/extensions/pausable" arrow>
+
+authority が、mint の転送、ミント、バーンを一時停止できるようにします。
+
+</Card>
+<Card title="譲渡不可" href="/developers/docs/tokens/extensions/non-transferrable-tokens" arrow>
+
+ホルダーが移動できないトークンを発行します。
+
+</Card>
+</Columns>
+
+<Warning>
+
+**mint を作成する前に拡張機能を選択してください**
+
+ほとんどの拡張機能は、アカウントの初期化後に追加できません。トークンに必要なものを事前に決めておきましょう。
+
+</Warning>
+
+## トレードオフ [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC20:トークンごとにコントラクト">
+
+- 各トークンは、独自のコードであらゆる動作を変更できます。
+- インテグレーターは、各コントラクトがインターフェースに従っているかを確認する必要があります。
+- 新しいトークンごとにデプロイが必要で、カスタムロジックには監査が必要です。
+- すべてのトークンをインデックスするには、多数のコントラクトを追跡する必要があります。
+
+</Card>
+<Card title="Token Program:すべてのトークンで共有されるプログラム">
+
+- トークンは 1 つの instruction セットを共有するため、基本的なインテグレーションはどの mint でも動作します。
+- 新しいトークンはデプロイではなく、トランザクションで作成できます。
+- カスタム動作は、拡張機能または別のプログラムに限られます。転送手数料、transfer hook、永続デリゲートは転送の動作を変えるため、インテグレーターは mint が使用している拡張機能を確認します。
+- 各ホルダーには mint ごとに token account が必要で、rent デポジットが必要です。
+
+</Card>
+</Columns>
+
+## 次のステップ [#next-steps]
+
+<Columns cols={3}>
+<Card title="トークンのクイックスタート" href="/developers/docs/tokens/quickstart" arrow>
+
+Devnet でトークンを作成して転送します。
+
+</Card>
+<Card title="Solana における ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+NFT コレクションを mint とメタデータに対応付けます。
+
+</Card>
+<Card title="Solana における ERC3643" href="/developers/docs/migrate-to-solana/ethereum/standards/erc3643">
+
+Token Extensions で許可制トークンを発行します。
+
+</Card>
+</Columns>

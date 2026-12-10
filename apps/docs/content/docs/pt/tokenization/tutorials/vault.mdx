@@ -1,0 +1,197 @@
+---
+title: Preparar um cofre para um token com acesso controlado
+sidebarTitle: "Preparar um cofre"
+description:
+  "Prepare o que o cofre de um gestor de ativos precisa antes de poder deter um token com acesso controlado: mostre que o controle de acesso bloqueia um cofre que não consta da lista, adicione-o à lista de permissões e confirme o que uma pausa faz com ele."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/vault-architectures
+  - /developers/docs/tokenization/nav-strikes
+  - /developers/docs/defi/dvp-program
+"og:title": Prepare a Fund Vault for a Gated Token on Solana
+"twitter:title": Prepare a Fund Vault for a Gated Token on Solana
+---
+
+import TransferVaultBlocked from "/snippets/examples/paths/assets/gated-token/transfer-vault-blocked.mdx";
+import AddressVault from "/snippets/examples/paths/assets/gated-token/address-vault.mdx";
+import ReadVault from "/snippets/examples/paths/assets/gated-token/read-vault.mdx";
+import TransferVaultPaused from "/snippets/examples/paths/assets/gated-token/transfer-vault-paused.mdx";
+
+O cofre de um gestor de ativos que detém um token com acesso controlado está sujeito a esse controle como
+qualquer outro detentor. Se as contas do cofre não foram adicionadas à lista de permissões
+na implantação, o primeiro depósito falha.
+
+Este tutorial aborda o lado do token na implantação de um cofre: mostrar que o controle de acesso
+se aplica a um cofre, colocar o cofre na lista de permissões e verificar a sua conta.
+Ele continua com o mint do tutorial
+[controlar o acesso dos detentores](/developers/docs/tokenization/tutorials/issuing/gate-the-holders),
+portanto `$MINT` e `$LIST` já devem estar exportados, na mesma rede.
+
+<Note>
+O Mosaic emite e opera tokens; não implanta cofres. Os passos abaixo
+usam um arquivo de chave comum para representar a autoridade do cofre.
+</Note>
+
+<Steps titleSize="h2">
+
+<Step title="Criar a autoridade do cofre">
+
+Em um cofre implantado, este endereço é um PDA pertencente ao programa do cofre. Aqui, um
+arquivo de chave o representa, o que basta para mostrar as interações com a lista de permissões: o
+controle de acesso verifica apenas o endereço, portanto um PDA e um keypair são tratados da mesma forma,
+tanto no modo de lista de permissões quanto no de lista de bloqueio.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-vault.json
+export VAULT=$(solana-keygen pubkey ~/.config/solana/demo-vault.json)
+```
+
+Ao passar para um cofre real, adicione à lista de permissões o PDA do programa em vez de uma carteira,
+derivado da mesma forma que o programa o deriva. Consulte
+[design de programas e autoridades](/developers/docs/tokenization/design/program-and-authority-design#a-pda)
+para entender por que o token account do cofre deve pertencer a um PDA.
+
+</Step>
+
+<Step title="Mostrar que o controle de acesso bloqueia um cofre fora da lista">
+
+Antes de adicionar à lista de permissões, confirme o modo de falha: faça o detentor mover o ativo
+para o cofre enquanto este não está na lista, com o script `transfer` do tutorial
+[controlar o acesso dos detentores](/developers/docs/tokenization/tutorials/issuing/gate-the-holders#show-that-the-gate-rejects-a-non-holder),
+executado com `$VAULT 1`.
+
+<TransferVaultBlocked />
+
+Ele falha. O token account do cofre é criado congelado, e o programa de controle de acesso
+rejeita o descongelamento sem permissão para ele com o erro de programa personalizado `0x1002`
+(4098), porque o cofre não está na lista. Um programa não está isento do
+controle de acesso. Um depósito que inclui o descongelamento falha com este erro; um que não o inclui
+falha na conta congelada (`0x11`).
+
+</Step>
+
+<Step title="Adicionar à lista de permissões todas as contas que o cofre utiliza">
+
+Liste-as antes de começar. Um cofre sobre um token com acesso controlado precisa, no mínimo, da
+carteira ou do PDA do cofre na lista deste mint e, se as cotas do fundo
+forem elas próprias um token restrito, da carteira de cada participante na
+lista do mint das cotas. Isto cobre o primeiro caso:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $VAULT
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $VAULT
+```
+</CodeGroup>
+
+Repita para cada endereço da sua lista. Se faltar algum, a operação falha quando um
+participante tentar transacionar.
+
+</Step>
+
+<Step title="Confirmar que o caminho do depósito funciona">
+
+Execute a mesma transferência novamente. Ela é bem-sucedida e imprime a sua assinatura; como no
+tutorial de emissão, apenas a entrada na lista mudou.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx transfer.ts $VAULT 1
+```
+
+```bash Rust
+cargo run --release --bin transfer -- $VAULT 1
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Verificar o estado de controle de acesso de cada conta">
+
+Antes de entrar em produção, leia todas as contas de que o cofre depende e confirme o seu
+estado. Esta é a verificação pré-implantação a automatizar. Primeiro, derive o endereço do
+token account do cofre, com `spl-token` ou com o script `derive-ata` do
+[tutorial do custodiante](/developers/docs/tokenization/tutorials/custodian#derive-the-token-account-address-before-it-exists)
+executado com `$VAULT`:
+
+<AddressVault />
+
+Exporte como `VAULT_ATA` o `Associated token address` que ele imprime:
+
+```bash Terminal
+export VAULT_ATA=<the associated token address>
+```
+
+Depois, leia a conta com `spl-token`, ou execute o script `read-account` com
+`$VAULT_ATA`:
+
+<ReadVault />
+
+**State** deve indicar `Initialized`. `Frozen` significa que a conta está bloqueada pelo controle de acesso, e
+qualquer depósito ou liquidação que a utilize falhará.
+
+</Step>
+
+<Step title="Confirmar o que uma pausa faz ao cofre">
+
+A pausa do token interrompe o cofre junto com todo o resto: os pedidos em
+curso não podem ser liquidados enquanto ela durar. Lado do emissor:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx pause.ts
+```
+
+```bash Rust
+cargo run --release --bin pause
+```
+</CodeGroup>
+
+Com o token pausado, o mesmo depósito falha com `0x43` (67), o `MintPaused` do
+Token-2022:
+
+<TransferVaultPaused />
+
+Depois, retome, lado do emissor:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx resume.ts
+```
+
+```bash Rust
+cargo run --release --bin resume
+```
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## Construir o cofre propriamente dito
+
+As decisões restantes estão descritas em
+[arquiteturas de cofre](/developers/docs/tokenization/custody/vault-architectures):
+se o design é síncrono ou de solicitação e liquidação, o que fica em custódia no momento
+do pedido, como o horário limite é aplicado, quem pode publicar uma avaliação e
+o que acontece com um pedido que não pode ser liquidado.
+
+Se as subscrições ou os resgates forem liquidados por meio do
+[programa DvP](/developers/docs/defi/dvp-program), observe que ele rejeita mints
+com Scaled UI Amount, que é o caso do mint deste tutorial.
+
+## Próximos passos
+
+- [Arquiteturas de cofre](/developers/docs/tokenization/custody/vault-architectures):
+  as decisões de design por trás do programa
+- [Apuração do NAV](/developers/docs/tokenization/nav-strikes): uma implementação completa
+  de solicitação e liquidação para um fundo
+- [Vault Standard Suite](https://github.com/solana-foundation/vault): o
+  programa de cofre de referência para ler e adaptar (consulte o repositório para o estado
+  da implantação e da revisão)

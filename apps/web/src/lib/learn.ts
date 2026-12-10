@@ -15,11 +15,20 @@ export type LearnPageData = {
 
 export type LearnPage = {
   data: LearnPageData;
+  contentLocale: string;
   content: string;
   raw: string;
 };
 
-function getLearnFilePath(locale: string, slug: string[]) {
+function learnFile(locale: string, slug: string) {
+  return path.join(learnContentRoot, locale, `${slug}.mdx`);
+}
+
+export function getLearnPageLocales(slug: string) {
+  return locales.filter((locale) => fs.existsSync(learnFile(locale, slug)));
+}
+
+export function getLearnPage(slug: string[], locale: string): LearnPage | null {
   if (
     !locales.includes(locale) ||
     slug.length !== 1 ||
@@ -28,41 +37,31 @@ function getLearnFilePath(locale: string, slug: string[]) {
     return null;
   }
 
-  const localizedPath = path.join(learnContentRoot, locale, `${slug[0]}.mdx`);
-
-  if (fs.existsSync(localizedPath)) {
-    return localizedPath;
-  }
-
-  if (locale === defaultLocale) {
-    return null;
-  }
-
   // Keep a localized URL usable while a newly published page is waiting for
-  // its translated source. English-only pages are explicitly excluded from
-  // Lingo coverage until those translations are ready.
-  const fallbackPath = path.join(
-    learnContentRoot,
-    defaultLocale,
-    `${slug[0]}.mdx`,
-  );
+  // its translated source. Metadata uses the language of the source file.
+  const localized = learnFile(locale, slug[0]);
+  const contentLocale = fs.existsSync(localized) ? locale : defaultLocale;
+  const filePath = learnFile(contentLocale, slug[0]);
 
-  return fs.existsSync(fallbackPath) ? fallbackPath : null;
-}
-
-export function getLearnPage(slug: string[], locale: string): LearnPage | null {
-  const filePath = getLearnFilePath(locale, slug);
-
-  if (!filePath) {
+  if (!fs.existsSync(filePath)) {
     return null;
   }
 
   const raw = fs.readFileSync(filePath, "utf8");
   const { data, content } = matter(raw);
+  const metadata = data as LearnPageData;
+  const openingHeading = /^\s*# +([^\r\n]+)\r?\n/.exec(content);
+  // The article template already renders this title above the MDX body.
+  const duplicatesTitle =
+    openingHeading?.[1].trim() === (metadata.h1 || metadata.title);
 
   return {
-    data: data as LearnPageData,
-    content,
+    data: metadata,
+    contentLocale,
+    content:
+      duplicatesTitle && openingHeading
+        ? content.slice(openingHeading[0].length)
+        : content,
     raw,
   };
 }

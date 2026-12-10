@@ -9,9 +9,10 @@ const keystaticCoreBrowserEntry = path.join(
 );
 
 export default defineConfig({
+  esbuild: { jsx: "automatic" },
   test: {
     environment: "node",
-    include: ["__tests__/**/*.test.ts"],
+    include: ["__tests__/**/*.test.{ts,tsx}"],
     alias: [
       {
         find: /^@keystatic\/core$/,

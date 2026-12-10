@@ -1,0 +1,218 @@
+---
+title: Transactions versionnées
+sidebarTitle: "Transactions versionnées"
+description:
+  "Formats de transaction legacy, v0 et v1 sur Solana : tables de recherche d'adresses (ALT), détection de version, configuration de transaction v1 et limites de ressources."
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **Résumé**
+
+  Solana propose trois formats de transaction : legacy, v0 et v1. **v0** ajoute les tables de recherche d'adresses (ALT) pour référencer des comptes via des index de 1 octet. **v1** porte la limite de taille à 4 096 octets, intègre les limites de ressources dans le message lui-même et supprime les ALT.
+</Info>
+
+Solana prend en charge trois formats de transaction : **legacy**, **v0** et **v1**. Chacun est décrit ci-dessous selon les trois mêmes axes : la disposition de ses octets sur le réseau, la manière dont il référence les comptes et l'origine de ses limites de ressources.
+
+<Warning>
+  **Statut d'activation de v1**
+
+  Le [format v1](https://solana.com/upgrades/larger-transaction-sizes) est
+  actif sur mainnet, devnet et testnet. La lecture des transactions constitue un changement
+  non rétrocompatible : les clients qui n'y adhèrent pas échouent sur les transactions v1. Les applications existantes
+  devraient consulter [la préparation à v1](#preparing-for-v1).
+</Warning>
+
+## Comparaison des formats
+
+| Limite                 | legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| Taille maximale de la transaction  | 1 232 octets                | 1 232 octets                | **4 096 octets**                                                                    |
+| Adresses de comptes     | ~32, limitées par la taille            | 64, via des tables de recherche      | **64, intégrées** (96 avec [SIMD-0596](https://solana.com/upgrades/v1-account-limit)) |
+| Tables de recherche d'adresses | non prises en charge              | prises en charge                  | **non prises en charge**                                                                  |
+| Limites de ressources       | instructions ComputeBudget | instructions ComputeBudget | **configuration du message**                                                                 |
+
+Aller à : [Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Format legacy
+
+Le format d'origine, toujours celui par défaut dans la plupart des outils. Il n'a aucun préfixe de version : le premier octet de la transaction est le compteur compact-u16 du tableau de signatures, et le premier octet du message est `num_required_signatures`, dont le bit de poids fort est toujours à zéro.
+
+### Disposition legacy sur le réseau
+
+| Champ              | Taille                          | Description                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | Nombre de signatures                             |
+| `signatures`       | `num_signatures` x 64 octets   | Signatures Ed25519                               |
+| `header`           | 3 octets                       | MessageHeader — le bit de version du premier octet est à zéro |
+| `num_account_keys` | compact-u16                   | Nombre de clés de compte                           |
+| `account_keys`     | `num_account_keys` x 32 octets | Clés publiques, toutes intégrées                          |
+| `recent_blockhash` | 32 octets                      | Spécificateur de durée de vie                               |
+| `num_instructions` | compact-u16                   | Nombre d'instructions                           |
+| `instructions`     | variable                      | Chaque instruction sérialisée de façon contiguë         |
+
+Chaque tableau de longueur variable est précédé d'une longueur compact-u16 : 1 octet pour les valeurs de 0 à 127, 2 à 3 octets pour les valeurs plus grandes. Pour la disposition par instruction et un exemple de calcul de taille, consultez le [format binaire des transactions](/developers/docs/core/transactions/transaction-structure#transaction-binary-format).
+
+### Comptes en legacy
+
+Chaque compte est écrit en entier sous forme de clé publique de 32 octets dans `account_keys`, et les instructions y font référence par un index de 1 octet dans ce tableau. Il est impossible de référencer un compte qui n'est pas explicitement écrit dans la transaction, ce qui limite une transaction legacy à environ 32 comptes avant d'épuiser ses 1 232 octets.
+
+### Limites de ressources en legacy
+
+La limite d'unités de calcul, la limite de taille des données de comptes chargés, la taille du tas et les frais de priorité sont tous demandés en incluant des [instructions du programme ComputeBudget](/developers/docs/core/fees/compute-budget) dans la transaction. Chacune occupe un emplacement d'instruction et coûte 150 unités de calcul. Les omettre est sans risque : le runtime applique alors les valeurs par défaut de 200 000 CU par instruction (plafonnées à 1,4 M), une limite de données de 64 MiB, un tas de 32 KiB et des frais de priorité nuls.
+
+## Format v0
+
+v0 est un message legacy auquel s'ajoutent deux éléments : un octet de préfixe de version `0x80` et un tableau `address_table_lookups` ajouté après les instructions. Tout ce qui précède est identique octet pour octet au format legacy.
+
+### Disposition v0 sur le réseau
+
+| Champ                   | Taille                          | Description                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | Nombre de signatures                            |
+| `signatures`            | `num_signatures` x 64 octets   | Signatures Ed25519                              |
+| `0x80`                  | 1 octet                        | Octet de préfixe de version — premier octet du message |
+| `header`                | 3 octets                       | MessageHeader (identique à legacy)                  |
+| `num_account_keys`      | compact-u16                   | Nombre de clés de compte statiques                   |
+| `static_account_keys`   | `num_account_keys` x 32 octets | Clés qui apparaissent littéralement dans la transaction   |
+| `recent_blockhash`      | 32 octets                      | Spécificateur de durée de vie                              |
+| `num_instructions`      | compact-u16                   | Nombre d'instructions                          |
+| `instructions`          | variable                      | Même format que legacy                           |
+| `address_table_lookups` | compact-u16 + variable        | Références aux ALT (voir ci-dessous)                      |
+
+Chaque entrée de recherche dans une table d'adresses contient :
+
+| Champ              | Taille                     | Description                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32 octets                 | La clé publique du compte ALT                |
+| `writable_indexes` | compact-u16 + N x 1 octet | Index dans l'ALT des comptes accessibles en écriture  |
+| `readonly_indexes` | compact-u16 + N x 1 octet | Index dans l'ALT des comptes en lecture seule |
+
+### Tables de recherche d'adresses
+
+Une ALT est un compte onchain qui stocke jusqu'à 256 clés publiques. En référençant une ALT, une transaction peut inclure des comptes supplémentaires à l'aide d'index de 1 octet au lieu de clés publiques de 32 octets, ce qui réduit considérablement le surcoût par compte.
+
+À l'exécution, avant le début du traitement, le validator résout toutes les références aux ALT en clés publiques complètes. Les adresses résolues sont ajoutées aux clés de compte statiques pour former la liste complète des clés de compte. Les comptes résolus via ALT suivent le même ordre que les comptes statiques : les recherches en écriture précèdent celles en lecture seule.
+
+<Note>
+  Les tables de recherche d'adresses n'affectent que la manière dont les comptes sont référencés dans la transaction sur le réseau. Au moment de l'exécution, le runtime résout tous les index en adresses de compte complètes. Les comptes résolus via ALT ne peuvent être qu'en écriture ou en lecture seule (non signataires) ; ils ne peuvent pas être signataires.
+</Note>
+
+### Créer et utiliser une table de recherche d'adresses
+
+Cet exemple crée une table de recherche, y ajoute une adresse, puis utilise la table pour compiler et envoyer une transaction v0.
+
+<VersionedTransactionAlt />
+
+Seuls les comptes non signataires peuvent être chargés depuis une table de recherche. Le payeur des frais et chaque signataire requis restent dans la liste de comptes statiques du message. Une adresse ne peut pas non plus être recherchée dans le même slot que celui où elle a été ajoutée ; l'exemple attend donc le prochain slot confirmé avant de compiler le message v0.
+
+### Limites de ressources en v0
+
+Inchangées par rapport à legacy : instructions ComputeBudget, avec les mêmes valeurs par défaut lorsqu'elles sont omises.
+
+## Format v1
+
+v1 porte la limite de taille à 4 096 octets et restructure le message autour d'une **configuration de transaction** : les limites de ressources quittent les instructions ComputeBudget pour devenir des champs à position fixe dans le message lui-même. Le réseau peut ainsi classer une transaction selon ses frais de priorité par une simple lecture à décalage fixe, sans parcourir ni désérialiser sa liste d'instructions.
+
+### Disposition v1 sur le réseau
+
+| Champ                  | Taille         | Description                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1 octet       | Octet de préfixe de version — premier octet de la transaction                            |
+| `header`               | 3 octets      | MessageHeader (identique à legacy)                                                     |
+| `config_mask`          | 4 octets      | Masque de bits `u32` LE indiquant quelles valeurs de configuration sont présentes                           |
+| `recent_blockhash`     | 32 octets     | Spécificateur de durée de vie                                                                 |
+| `num_instructions`     | 1 octet       | Compteur de largeur fixe, 64 maximum                                                          |
+| `num_addresses`        | 1 octet       | Compteur de largeur fixe, 64 maximum (96 avec SIMD-0596)                                      |
+| `addresses`            | N x 32 octets | Adresses de comptes, toutes intégrées — aucune référence à une table de recherche                         |
+| `config_values`        | 0 à 20 octets   | Une valeur par bit du masque activé, dans l'ordre des bits (voir ci-dessous)                               |
+| `instruction_headers`  | N x 4 octets  | Par instruction : `program_id_index` (u8), `num_accounts` (u8), `data_len` (u16 LE) |
+| `instruction_payloads` | variable     | Par instruction : index de comptes, puis instruction data                            |
+| `signatures`           | N x 64 octets | En fin de transaction, sans préfixe de longueur — le nombre provient de l'en-tête               |
+
+Deux différences structurelles avec legacy et v0 méritent d'être notées lors de l'écriture d'un décodeur. Les compteurs sont des champs `u8` de largeur fixe plutôt que des compact-u16, et les instructions sont réparties en deux séries : d'abord tous les en-têtes de taille fixe, puis toutes les charges utiles de longueur variable, au lieu que chaque instruction soit contiguë.
+
+### Comptes en v1 : pas de tables de recherche d'adresses
+
+v1 supprime volontairement la prise en charge des ALT. 64 adresses brutes représentent 2 048 octets, et les 96 adresses autorisées après [SIMD-0596](https://solana.com/upgrades/v1-account-limit) représentent 3 072 octets, soit dans les deux cas largement sous la limite de 4 096 octets ; chaque adresse est donc intégrée, comme en legacy. Si votre application dépend des tables de recherche, passer à v1 implique d'intégrer ces adresses directement.
+
+### Limites de ressources en v1 : la configuration de transaction
+
+La configuration est un masque de bits `u32` suivi de valeurs de largeur fixe pour chaque champ dont le bit est activé :
+
+| Bit(s) | Champ                           | Largeur | Notes                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | Frais de priorité                    | u64   | **Total en lamports** — les deux bits sont activés ensemble |
+| 2      | Limite d'unités de calcul              | u32   |                                             |
+| 3      | Limite de taille des données de comptes chargés | u32   |                                             |
+| 4      | Taille de tas demandée             | u32   |                                             |
+
+Les bits inconnus sont rejetés. Le message étant signé, les champs de configuration non reconnus ne peuvent pas être ignorés silencieusement.
+
+<Warning>
+  **Les frais de priorité sont un total en lamports, pas un prix**
+
+  En legacy et v0, les frais de priorité sont définis via `SetComputeUnitPrice` en **micro-lamports par unité de calcul**, multipliés par la limite d'unités de calcul. En v1, il s'agit d'un **total absolu en lamports** — sans multiplication ni arrondi. Ne reportez pas le calcul par CU. La formule des frais totaux reste par ailleurs inchangée : `(signatures × lamports_per_signature) + priority_fee`.
+</Warning>
+
+#### Les instructions ComputeBudget sont des no-ops en v1
+
+Une transaction v1 ne rejette pas les instructions ComputeBudget — elle les **ignore** pour la configuration. Elles s'exécutent toujours comme des no-ops réussis, consommant 150 unités de calcul et l'un des 64 emplacements d'instruction, sans aucun effet sur le budget. Supprimez-les lors de la construction de transactions v1 et ne les recherchez plus lors de la lecture de transactions v1 : les valeurs se trouvent dans la configuration du message.
+
+#### Les champs de configuration doivent être définis explicitement
+
+Le changement de comportement le plus important pour les émetteurs : contrairement à legacy et v0, les transactions v1 doivent définir explicitement la limite d'unités de calcul et la limite de taille des données de comptes chargés, faute de quoi votre transaction échouera.
+
+| Champ non défini               | legacy / v0                    | v1          | Symptôme en cas d'omission                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| Limite d'unités de calcul        | 200 k par instruction, 1,4 M maximum | **0 CU**    | Échec immédiat, budget épuisé                                |
+| Taille des données de comptes chargés | 64 MiB                         | **0 octet** | `MaxLoadedAccountsDataSizeExceeded` dès le premier compte chargé |
+| Frais de priorité              | 0                              | 0           | —                                                               |
+| Taille du tas                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+L'approche recommandée consiste à simuler une fois avec les deux limites au maximum, puis à réécrire les valeurs `unitsConsumed` et `loadedAccountsDataSize` renvoyées dans la configuration, en arrondissant la taille des données à la page de 32 KiB supérieure pour garder une marge (le modèle de coût de bloc facture par pages de 32 KiB ; la marge restant sous la prochaine limite de page est donc gratuite).
+
+### Construire une transaction v1
+
+Un message v1 est assemblé via le même pipeline qu'un message legacy ou v0. La différence tient à `setTransactionMessageConfig` : les limites de ressources sont une propriété du message, de sorte que la liste d'instructions ne contient que les instructions de programme.
+
+<V1TransactionsBuild />
+
+Kit expose également un setter par champ de configuration — `setTransactionMessagePriorityFeeLamports`, `setTransactionMessageComputeUnitLimit`, `setTransactionMessageLoadedAccountsDataSizeLimit` et `setTransactionMessageHeapSize` — pour les définir un par un.
+
+### Dimensionner les limites par simulation
+
+Plutôt que de deviner les deux limites obligatoires, mesurez-les. La simulation s'exécute avec les deux limites portées au maximum du runtime : elle ne peut donc pas échouer faute des ressources qu'elle mesure. Le chiffre renvoyé correspond au coût exact d'une exécution simulée ; ajoutez donc une marge avant de vous y fier.
+
+<V1TransactionsEstimate />
+
+## Préparer v1
+
+v1 modifie la **lecture** des transactions, pas seulement leur envoi. Tout client qui appelle `getTransaction` ou `getBlock` sans adhésion explicite échoue sur les transactions v1 :
+
+- Passez `maxSupportedTransactionVersion: 1` — l'**entier** JSON `1`, et non la chaîne `"1"` — à [`getTransaction`](/developers/docs/rpc/http/gettransaction) et [`getBlock`](/developers/docs/rpc/http/getblock). Passer `0` échoue sur les transactions v1 exactement comme l'omission du paramètre ; une base de code mise à jour lors du déploiement de v0 doit donc encore voir cette valeur modifiée.
+- `getTransaction` échoue sur une transaction v1 avec l'erreur `-32015`, et une seule transaction v1 fait échouer **toute** la réponse de `getBlock` avec la même erreur — il n'y a aucun résultat partiel.
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe) émet `block: null` et cesse d'avancer ; un consommateur qui interprète cela comme un bloc vide prend donc silencieusement du retard à partir du premier slot v1.
+- `getSignaturesForAddress` n'inspecte jamais le corps des transactions ; les signatures v1 sont donc listées normalement.
+- Les réponses avec adhésion incluent un objet `transactionConfig` dans le message des transactions v1 (totalement absent pour legacy et v0). Les pipelines qui déduisent les frais de priorité ou les limites de calcul en recherchant des instructions ComputeBudget rapportent silencieusement **zéro** pour chaque transaction v1.
+- Utilisez `encoding: 'base64'` lorsque vous décodez les transactions côté client, ainsi que pour `sendTransaction`/`simulateTransaction` avec des transactions de plus de 1 232 octets — l'encodage base58 reste plafonné à l'ancienne taille.
+- La prise en charge par les bibliothèques clientes exige des versions récentes : `@solana/kit` 8.0+, les crates Rust Agave de génération 4.2.x, ou web3.js v3. web3.js v1 lit v1 à partir de la version 1.99.0, mais ne peut ni le construire ni l'envoyer.
+
+### Lire une transaction v1
+
+L'adhésion s'effectue avec l'entier JSON `1`. Le décodage des octets renvoyés donne la version et la configuration, où se trouvent les limites de ressources — parcourir la liste d'instructions à la recherche d'instructions ComputeBudget ne donne rien.
+
+<V1TransactionsRead />
+
+Pour le guide de migration complet — y compris la prise en charge des bibliothèques clientes, la détection de version en streaming (Geyser/gRPC) et le comportement de la simulation — consultez la [page de mise à niveau du format de transaction v1](https://solana.com/upgrades/larger-transaction-sizes). Des exemples exécutables en TypeScript, Rust, Python et Go se trouvent dans [solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1).

@@ -147,7 +147,7 @@ export function HomepageHero() {
       />
 
       {/* Scroll-driven logo — shrinks from hero size toward the header slot */}
-      <motion.div
+      <motion.h1
         className="absolute z-10"
         initial={{ opacity: 0, y: 20 }}
         animate={{ opacity: 1, y: 0 }}
@@ -161,7 +161,7 @@ export function HomepageHero() {
             style={{ height: logoHeight, width: "auto" }}
           />
         </Link>
-      </motion.div>
+      </motion.h1>
 
       {/* Main content */}
       <div className="relative z-10 mx-auto max-w-[1920px] px-6 lg:px-[60px]">

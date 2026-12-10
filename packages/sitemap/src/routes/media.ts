@@ -2,11 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { repoRoot } from "../constants";
 import type { RouteGenerator } from "../types";
-import {
-  createLocalizedEntries,
-  dedupeEntries,
-  getFileLastModified,
-} from "../utils";
+import { createEntry, createLocalizedEntries, dedupeEntries } from "../utils";
 
 const mediaContentRoot = path.join(repoRoot, "apps", "media", "content");
 const changelogCategorySlug = "changelog";
@@ -203,7 +199,7 @@ function getMediaPostEntries() {
         }
       }
 
-      return createLocalizedEntries(`/news/${slug}`, {
+      return createEntry(`/news/${slug}`, {
         lastModified,
         changeFrequency: "weekly",
         priority: 0.7,
@@ -220,7 +216,7 @@ function getMediaPostEntries() {
     );
   }
 
-  return dedupeEntries([...entries, ...postEntries.flat()]);
+  return dedupeEntries([...entries, ...postEntries]);
 }
 
 function getMediaPodcastEntries() {
@@ -232,14 +228,18 @@ function getMediaPodcastEntries() {
   ];
 
   const podcastEntries = readContentEntries("podcasts", {
-    filter: ({ data }) => data.status !== "inactive",
+    filter: ({ data }) => {
+      // Match the Keystatic podcast reader for entries without a status.
+      const status = data.status || "active";
+      return status === "active" || status === "archived";
+    },
     mapEntry: ({ data, fileName }) => {
       const slug = String(data.slug || fileName.replace(/\.(mdx|yaml)$/, ""));
       const lastModified = data.firstEpisodeDate
         ? new Date(String(data.firstEpisodeDate)).toISOString()
         : undefined;
 
-      return createLocalizedEntries(`/podcasts/${slug}`, {
+      return createEntry(`/podcasts/${slug}`, {
         lastModified,
         changeFrequency: "weekly",
         priority: 0.7,
@@ -247,7 +247,7 @@ function getMediaPodcastEntries() {
     },
   });
 
-  return dedupeEntries([...entries, ...podcastEntries.flat()]);
+  return dedupeEntries([...entries, ...podcastEntries]);
 }
 
 function getMediaReportEntries() {
@@ -258,18 +258,16 @@ function getMediaReportEntries() {
     }),
   ];
 
-  const reportEntries = readContentEntries("switchbacks", {
+  const reportEntries = readContentEntries("reports", {
     filter: ({ data }) =>
-      Boolean(data.isReport) &&
-      data.status === "published" &&
-      isPublishedAtOrBefore(data.publishedAt),
+      data.status === "published" && isPublishedAtOrBefore(data.publishedAt),
     mapEntry: ({ data, fileName }) => {
       const slug = String(data.slug || fileName.replace(/\.(mdx|yaml)$/, ""));
       const lastModified = data.publishedAt
         ? new Date(String(data.publishedAt)).toISOString()
         : undefined;
 
-      return createLocalizedEntries(`/reports/${slug}`, {
+      return createEntry(`/reports/${slug}`, {
         lastModified,
         changeFrequency: "monthly",
         priority: 0.7,
@@ -277,7 +275,7 @@ function getMediaReportEntries() {
     },
   });
 
-  return dedupeEntries([...entries, ...reportEntries.flat()]);
+  return dedupeEntries([...entries, ...reportEntries]);
 }
 
 function getUpgradeEntries() {
@@ -291,13 +289,13 @@ function getUpgradeEntries() {
   const upgradeEntries = readContentEntries("upgrades", {
     filter: ({ data }) =>
       data.status === "published" && isPublishedAtOrBefore(data.publishedAt),
-    mapEntry: ({ data, fileName, filePath }) => {
+    mapEntry: ({ data, fileName }) => {
       const slug = String(data.slug || fileName.replace(/\.(mdx|yaml)$/, ""));
       const lastModified = data.publishedAt
         ? new Date(String(data.publishedAt)).toISOString()
-        : getFileLastModified(filePath);
+        : undefined;
 
-      return createLocalizedEntries(`/upgrades/${slug}`, {
+      return createEntry(`/upgrades/${slug}`, {
         lastModified,
         changeFrequency: "weekly",
         priority: 0.7,
@@ -305,7 +303,7 @@ function getUpgradeEntries() {
     },
   });
 
-  return dedupeEntries([...entries, ...upgradeEntries.flat()]);
+  return dedupeEntries([...entries, ...upgradeEntries]);
 }
 
 export const mediaRoutes: RouteGenerator = () => {

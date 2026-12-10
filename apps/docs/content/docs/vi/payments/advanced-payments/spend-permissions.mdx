@@ -1,0 +1,904 @@
+---
+title: Quyền chi tiêu
+sidebarTitle: "Quyền chi tiêu"
+description:
+  Ủy quyền chi tiêu token cho bên thứ ba để thực hiện thanh toán tự động và thanh toán ký quỹ
+---
+
+Các Token Program của Solana hỗ trợ **ủy quyền (delegation)**—cấp cho một tài khoản khác
+quyền chuyển token từ token account của bạn, tối đa đến một giới hạn nhất định.
+Điều này cho phép các trường hợp sử dụng như thanh toán tự động, dịch vụ ký quỹ và xử lý
+thanh toán của bên thứ ba mà không phải từ bỏ quyền lưu ký số tiền của bạn.
+
+## Cách ủy quyền hoạt động
+
+Khi bạn phê duyệt một delegate, bạn đang cho phép một tài khoản cụ thể chuyển
+token thay mặt bạn:
+
+- **Chủ sở hữu giữ quyền lưu ký**: Bạn vẫn sở hữu token và có thể chuyển hoặc thu hồi
+  bất cứ lúc nào
+- **Chi tiêu có giới hạn**: Delegate chỉ có thể chuyển tối đa bằng số lượng đã được phê duyệt
+- **Mỗi tài khoản chỉ có một delegate**: Mỗi token account chỉ có thể có một delegate
+  đang hoạt động
+- **Phê duyệt mới thay thế phê duyệt cũ**: Việc phê duyệt một delegate mới sẽ tự động thu hồi
+  delegate trước đó
+
+<Info>
+  Ủy quyền là không lưu ký (non-custodial). Delegate có thể chi tiêu token đến hết giới hạn,
+  nhưng không thể truy cập hoặc rút cạn tài khoản vượt quá số lượng đã được phê duyệt. Chủ sở hữu
+  có thể thu hồi bất cứ lúc nào.
+</Info>
+
+## Các trường hợp sử dụng trong doanh nghiệp
+
+| Trường hợp sử dụng               | Ủy quyền giúp ích như thế nào                                                 |
+| ---------------------- | -------------------------------------------------------------------- |
+| **Đơn vị xử lý thanh toán** | Người bán cấp cho đơn vị xử lý quyền quyết toán giao dịch          |
+| **Trả lương tự động**  | Bộ phận ngân quỹ phê duyệt dịch vụ trả lương để giải ngân tiền lương               |
+| **Dịch vụ ký quỹ**    | Người mua ủy quyền cho bên giữ ký quỹ để giải ngân có điều kiện              |
+| **Nền tảng giao dịch**  | Người dùng cho phép sàn giao dịch thực hiện giao dịch thay mặt họ             |
+| **Phát hành thẻ**      | Người dùng cho phép đơn vị phát hành thẻ tính phí các khoản mua vào token account của họ |
+
+## Phê duyệt Delegate
+
+Cấp cho một tài khoản khác quyền chi tiêu token từ tài khoản của bạn:
+
+<CodeGroup>
+
+```ts Kit
+import { getApproveCheckedInstruction } from "@solana-program/token";
+
+// Approve delegate to spend up to 1,000 USDC (6 decimals)
+const approveInstruction = getApproveCheckedInstruction({
+  source: tokenAccountAddress, // Your token account
+  mint: usdcMintAddress, // USDC mint
+  delegate: delegateAddress, // Account receiving permission
+  owner: ownerKeypair, // You (must sign)
+  amount: 1_000_000_000n, // 1,000 USDC in base units
+  decimals: 6
+});
+```
+
+```bash CLI
+spl-token approve <TOKEN_ACCOUNT> <AMOUNT> <DELEGATE_ADDRESS>
+# Example: Approve 1000 USDC to a delegate
+spl-token approve 7v45Foih... 1000 DeLe9ate...
+```
+
+</CodeGroup>
+
+**Tham số:**
+
+- `source`: token account cấp quyền
+- `delegate`: Tài khoản sẽ có quyền chi tiêu
+- `owner`: Chủ sở hữu hiện tại của token account (phải ký giao dịch)
+- `amount`: Số token tối đa mà delegate có thể chuyển
+- `decimals`: Số chữ số thập phân của token dùng để xác thực (ngăn ngừa lỗi thập phân)
+
+### Demo
+
+Để chạy các bản demo trên trang này, hãy tạo một dự án và cài đặt các gói của chúng.
+`"type": "module"` cho phép các bản demo dùng `await` ở cấp cao nhất:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system @solana-program/token-2022
+npm install --save-dev tsx
+```
+
+Trong một terminal thứ hai, hãy khởi động mạng cục bộ tại `127.0.0.1:8899` bằng
+[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) và để nó tiếp tục chạy:
+
+```bash
+surfpool start
+```
+
+Lưu một bản demo thành `demo.ts` và chạy bằng `npx tsx demo.ts`.
+
+```ts title="Approve Delegate" highlight={36-43,46} expandable
+// Click ">" icon on left to expand demo imports
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import type { KeyPairSigner } from "@solana/kit";
+import { signer } from "@solana/kit-plugin-signer";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeMintInstruction,
+  getMintSize,
+  findAssociatedTokenPda,
+  getMintToInstruction,
+  getApproveCheckedInstruction,
+  fetchToken,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Generate keypairs for sender and delegate
+const sender = await generateKeyPairSigner();
+const delegate = await generateKeyPairSigner();
+
+console.log("Sender Address:", sender.address);
+console.log("Delegate Address:", delegate.address);
+
+// Demo Setup: Create client, mint account, token account, and fund with initial tokens
+const { client, mint, senderAta } = await demoSetup(sender);
+
+console.log("\nMint Address:", mint.address);
+console.log("Sender ATA:", senderAta);
+
+// =============================================================================
+// Approve Delegate
+// =============================================================================
+
+// Create instruction to approve delegate
+const approveInstruction = getApproveCheckedInstruction({
+  source: senderAta,
+  mint: mint.address,
+  delegate: delegate.address,
+  owner: sender,
+  amount: 1_000_000n, // 1.0 tokens with 6 decimals
+  decimals: 6
+});
+
+// Send approve transaction
+const result = await client.sendTransaction([approveInstruction]);
+
+console.log("\n=== Approve Delegate ===");
+console.log("Transaction Signature:", result.context.signature);
+
+// Fetch token account data to show delegate is set
+const tokenData = await fetchToken(client.rpc, senderAta);
+console.log("\nSender Token Account Data:", tokenData.data);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up for a delegate demo:
+ * - Creates a @solana/kit client
+ * - Airdrops SOL to sender for transaction fees
+ * - Generates mint keypair and creates/initializes mint account
+ * - Creates associated token account for sender
+ * - Mints initial tokens to sender
+ *
+ * @param sender - The sender's keypair (will be funded and used as mint authority)
+ * @returns Returns client instance, mint, and ATA address
+ */
+async function demoSetup(sender: KeyPairSigner) {
+  // Create a @solana/kit client connected to the local validator
+  const client = await createClient().use(signer(sender)).use(solanaLocalRpc());
+
+  // Fund sender with SOL for transaction fees
+  await client.airdrop(sender.address, lamports(1_000_000_000n));
+
+  // Generate keypair to use as address of mint
+  const mint = await generateKeyPairSigner();
+
+  // Get default mint account size (in bytes), no extensions enabled
+  const space = BigInt(getMintSize());
+
+  // Get minimum balance for rent exemption
+  const rent = await client.rpc.getMinimumBalanceForRentExemption(space).send();
+
+  // Instruction to create new account for mint (token program)
+  // Invokes the system program
+  const createAccountInstruction = getCreateAccountInstruction({
+    payer: sender,
+    newAccount: mint,
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Instruction to initialize mint account data
+  // Invokes the token 2022 program
+  const initializeMintInstruction = getInitializeMintInstruction({
+    mint: mint.address,
+    decimals: 6,
+    mintAuthority: sender.address
+  });
+
+  // Derive sender's associated token account address (ATA)
+  const [senderAta] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: sender.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Create instruction for sender's ATA
+  const createSenderAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sender,
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction to mint initial tokens to sender
+  const mintToInstruction = getMintToInstruction({
+    mint: mint.address,
+    token: senderAta,
+    mintAuthority: sender,
+    amount: 2_000_000n // Mint 2.00 tokens (2,000,000 base units with 6 decimals)
+  });
+
+  // Combine all instructions and send with the kit client
+  const setupInstructions = [
+    createAccountInstruction, // Create mint account
+    initializeMintInstruction, // Initialize mint
+    createSenderAtaInstruction, // Create sender's ATA
+    mintToInstruction // Mint tokens to sender
+  ];
+
+  // Send the setup transaction with the kit client
+  await client.sendTransaction(setupInstructions);
+
+  return {
+    client,
+    mint,
+    senderAta
+  };
+}
+```
+
+## Thu hồi Delegate
+
+Gỡ bỏ toàn bộ quyền chi tiêu của delegate hiện tại:
+
+<CodeGroup>
+
+```ts Kit
+import { getRevokeInstruction } from "@solana-program/token";
+
+const revokeInstruction = getRevokeInstruction({
+  source: tokenAccountAddress, // Your token account
+  owner: ownerKeypair // You (must sign)
+});
+```
+
+```bash CLI
+spl-token revoke <TOKEN_ACCOUNT>
+```
+
+</CodeGroup>
+
+<Danger>
+  Thu hồi sẽ gỡ bỏ **toàn bộ** quyền của delegate—không có thu hồi một phần. Nếu bạn
+  cần giảm giới hạn, hãy phê duyệt lại chính delegate đó với số lượng thấp hơn.
+</Danger>
+
+### Demo
+
+```ts title="Revoke Delegate" highlight={37-44,47,61-64,67} expandable
+// Click ">" icon on left to expand demo imports
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import type { KeyPairSigner } from "@solana/kit";
+import { signer } from "@solana/kit-plugin-signer";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeMintInstruction,
+  getMintSize,
+  findAssociatedTokenPda,
+  getMintToInstruction,
+  getApproveCheckedInstruction,
+  getRevokeInstruction,
+  fetchToken,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Generate keypairs for sender and delegate
+const sender = await generateKeyPairSigner();
+const delegate = await generateKeyPairSigner();
+
+console.log("Sender Address:", sender.address);
+console.log("Delegate Address:", delegate.address);
+
+// Demo Setup: Create client, mint account, token account, and fund with initial tokens
+const { client, mint, senderAta } = await demoSetup(sender);
+
+console.log("\nMint Address:", mint.address);
+console.log("Sender ATA:", senderAta);
+
+// =============================================================================
+// Transaction 1: Approve Delegate
+// =============================================================================
+
+// Create instruction to approve delegate
+const approveInstruction = getApproveCheckedInstruction({
+  source: senderAta,
+  mint: mint.address,
+  delegate: delegate.address,
+  owner: sender,
+  amount: 1_000_000n, // 1.0 tokens with 6 decimals
+  decimals: 6
+});
+
+// Send approve transaction
+const approveResult = await client.sendTransaction([approveInstruction]);
+
+console.log("\n=== Transaction 1: Approve Delegate ===");
+console.log("Transaction Signature:", approveResult.context.signature);
+
+// Fetch token account data to show delegate is set
+const tokenDataAfterApprove = await fetchToken(client.rpc, senderAta);
+console.log("\nSender Token Account Data:", tokenDataAfterApprove.data);
+
+// =============================================================================
+// Transaction 2: Revoke Delegate
+// =============================================================================
+
+// Create instruction to revoke delegate
+const revokeInstruction = getRevokeInstruction({
+  source: senderAta,
+  owner: sender
+});
+
+// Send revoke transaction
+const revokeResult = await client.sendTransaction([revokeInstruction]);
+
+console.log("\n=== Transaction 2: Revoke Delegate ===");
+console.log("Transaction Signature:", revokeResult.context.signature);
+
+// Fetch token account data to show delegate is revoked
+const tokenDataAfterRevoke = await fetchToken(client.rpc, senderAta);
+console.log("\nSender Token Account Data:", tokenDataAfterRevoke.data);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up for a delegate demo:
+ * - Creates a @solana/kit client
+ * - Airdrops SOL to sender for transaction fees
+ * - Generates mint keypair and creates/initializes mint account
+ * - Creates associated token account for sender
+ * - Mints initial tokens to sender
+ *
+ * @param sender - The sender's keypair (will be funded and used as mint authority)
+ * @returns Returns client instance, mint, and ATA address
+ */
+async function demoSetup(sender: KeyPairSigner) {
+  // Create a @solana/kit client connected to the local validator
+  const client = await createClient().use(signer(sender)).use(solanaLocalRpc());
+
+  // Fund sender with SOL for transaction fees
+  await client.airdrop(sender.address, lamports(1_000_000_000n));
+
+  // Generate keypair to use as address of mint
+  const mint = await generateKeyPairSigner();
+
+  // Get default mint account size (in bytes), no extensions enabled
+  const space = BigInt(getMintSize());
+
+  // Get minimum balance for rent exemption
+  const rent = await client.rpc.getMinimumBalanceForRentExemption(space).send();
+
+  // Instruction to create new account for mint (token program)
+  // Invokes the system program
+  const createAccountInstruction = getCreateAccountInstruction({
+    payer: sender,
+    newAccount: mint,
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Instruction to initialize mint account data
+  // Invokes the token 2022 program
+  const initializeMintInstruction = getInitializeMintInstruction({
+    mint: mint.address,
+    decimals: 6,
+    mintAuthority: sender.address
+  });
+
+  // Derive sender's associated token account address (ATA)
+  const [senderAta] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: sender.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Create instruction for sender's ATA
+  const createSenderAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sender,
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction to mint initial tokens to sender
+  const mintToInstruction = getMintToInstruction({
+    mint: mint.address,
+    token: senderAta,
+    mintAuthority: sender,
+    amount: 2_000_000n // Mint 2.00 tokens (2,000,000 base units with 6 decimals)
+  });
+
+  // Combine all instructions and send with the kit client
+  const setupInstructions = [
+    createAccountInstruction, // Create mint account
+    initializeMintInstruction, // Initialize mint
+    createSenderAtaInstruction, // Create sender's ATA
+    mintToInstruction // Mint tokens to sender
+  ];
+
+  // Send the setup transaction with the kit client
+  await client.sendTransaction(setupInstructions);
+
+  return {
+    client,
+    mint,
+    senderAta
+  };
+}
+```
+
+## Chuyển token với tư cách Delegate
+
+Khi hành động với vai trò delegate, hãy dùng lệnh chuyển tiêu chuẩn nhưng ký bằng
+keypair của delegate thay vì của chủ sở hữu:
+
+```ts title="Transfer as Delegate"
+import { getTransferCheckedInstruction } from "@solana-program/token";
+
+const transferInstruction = getTransferCheckedInstruction({
+  source: ownerTokenAccount, // The account you have permission to spend from
+  mint: usdcMintAddress,
+  destination: recipientTokenAccount,
+  authority: delegateKeypair, // You (the delegate) sign, not the owner
+  amount: 100_000_000n, // 100 USDC
+  decimals: 6
+});
+```
+
+Giao dịch chuyển sẽ thành công nếu:
+
+- Tài khoản nguồn có đủ số dư
+- Delegate ký giao dịch
+
+Mỗi lần chuyển sẽ làm giảm hạn mức còn lại. Khi hạn mức về không,
+delegate không thể chuyển token được nữa.
+
+### Demo
+
+```ts title="Transfer as Delegate" highlight={44-51,77} expandable
+// Click ">" icon on left to expand demo imports
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import type { KeyPairSigner } from "@solana/kit";
+import { payer } from "@solana/kit-plugin-signer";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeMintInstruction,
+  getMintSize,
+  findAssociatedTokenPda,
+  getMintToInstruction,
+  getApproveCheckedInstruction,
+  getTransferCheckedInstruction,
+  fetchToken,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Generate keypairs for sender, delegate, and recipient
+const sender = await generateKeyPairSigner();
+const delegate = await generateKeyPairSigner();
+const recipient = await generateKeyPairSigner();
+
+console.log("Sender Address:", sender.address);
+console.log("Delegate Address:", delegate.address);
+console.log("Recipient Address:", recipient.address);
+
+// Demo Setup: Create client, mint account, token accounts, and fund with initial tokens
+const { client, mint, senderAta, recipientAta } = await demoSetup(
+  sender,
+  delegate,
+  recipient
+);
+
+console.log("\nMint Address:", mint.address);
+console.log("Sender ATA:", senderAta);
+console.log("Recipient ATA:", recipientAta);
+
+// =============================================================================
+// Transaction 1: Approve Delegate
+// =============================================================================
+
+// Create instruction to approve delegate
+const approveInstruction = getApproveCheckedInstruction({
+  source: senderAta,
+  mint: mint.address,
+  delegate: delegate.address,
+  owner: sender,
+  amount: 1_000_000n, // 1.0 tokens with 6 decimals
+  decimals: 6
+});
+
+// Send approve transaction
+const approveResult = await client.sendTransaction([approveInstruction]);
+
+console.log("\n=== Transaction 1: Approve Delegate ===");
+console.log("Delegate Address:", delegate.address);
+console.log("Transaction Signature:", approveResult.context.signature);
+
+// =============================================================================
+// Fetch Token Account Data to Demonstrate Delegate is Set
+// =============================================================================
+
+const tokenAccountData = await fetchToken(client.rpc, senderAta);
+console.log("\nSender Token Account Data:", tokenAccountData.data);
+
+// =============================================================================
+// Transaction 2: Transfer Using Delegate
+// =============================================================================
+
+// Create instruction to transfer tokens using delegate
+// Note: delegate is the authority here, not the owner
+const transferInstruction = getTransferCheckedInstruction({
+  source: senderAta,
+  mint: mint.address,
+  destination: recipientAta,
+  authority: delegate, // Delegate signs this transaction
+  amount: 500_000n, // 0.5 tokens with 6 decimals
+  decimals: 6
+});
+
+// Send transfer transaction
+// The delegate is the client payer, so it pays the fee and signs; the owner is not needed
+const transferResult = await client.sendTransaction([transferInstruction]);
+
+// =============================================================================
+// Fetch Final Token Account Balances
+// =============================================================================
+
+const finalSenderToken = await fetchToken(client.rpc, senderAta);
+const finalRecipientToken = await fetchToken(client.rpc, recipientAta);
+
+console.log("\n=== Transaction 2: Transfer Using Delegate ===");
+console.log("Transaction Signature:", transferResult.context.signature);
+console.log("\nSender Token Account Data:", finalSenderToken.data);
+console.log("\nRecipient Token Account Data:", finalRecipientToken.data);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up for a delegate transfer demo:
+ * - Creates a @solana/kit client with the delegate as the fee payer
+ * - Airdrops SOL to sender and delegate for transaction fees
+ * - Generates mint keypair and creates/initializes mint account
+ * - Creates associated token accounts for sender and recipient
+ * - Mints initial tokens to sender
+ *
+ * @param sender - The sender's keypair (will be funded and used as mint authority)
+ * @param delegate - The delegate's keypair (funded and used as the client fee payer)
+ * @param recipient - The recipient's keypair
+ * @returns Returns client instance, mint, and ATA addresses
+ */
+async function demoSetup(
+  sender: KeyPairSigner,
+  delegate: KeyPairSigner,
+  recipient: KeyPairSigner
+) {
+  // Create a @solana/kit client with the delegate as the fee payer
+  const client = await createClient()
+    .use(payer(delegate))
+    .use(solanaLocalRpc());
+
+  // Fund sender and delegate with SOL for transaction fees
+  await client.airdrop(sender.address, lamports(1_000_000_000n));
+  await client.airdrop(delegate.address, lamports(1_000_000_000n));
+
+  // Generate keypair to use as address of mint
+  const mint = await generateKeyPairSigner();
+
+  // Get default mint account size (in bytes), no extensions enabled
+  const space = BigInt(getMintSize());
+
+  // Get minimum balance for rent exemption
+  const rent = await client.rpc.getMinimumBalanceForRentExemption(space).send();
+
+  // Instruction to create new account for mint (token program)
+  // Invokes the system program
+  const createAccountInstruction = getCreateAccountInstruction({
+    payer: sender,
+    newAccount: mint,
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Instruction to initialize mint account data
+  // Invokes the token 2022 program
+  const initializeMintInstruction = getInitializeMintInstruction({
+    mint: mint.address,
+    decimals: 6,
+    mintAuthority: sender.address
+  });
+
+  // Derive sender's associated token account address (ATA)
+  const [senderAta] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: sender.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Derive recipient's associated token account address (ATA)
+  const [recipientAta] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: recipient.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Create instruction for sender's ATA
+  const createSenderAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sender,
+      mint: mint.address,
+      owner: sender.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction for recipient's ATA
+  const createRecipientAtaInstruction =
+    await getCreateAssociatedTokenInstructionAsync({
+      payer: sender,
+      mint: mint.address,
+      owner: recipient.address,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // Create instruction to mint initial tokens to sender
+  const mintToInstruction = getMintToInstruction({
+    mint: mint.address,
+    token: senderAta,
+    mintAuthority: sender,
+    amount: 2_000_000n // Mint 2.00 tokens (2,000,000 base units with 6 decimals)
+  });
+
+  // Combine all instructions and send with the kit client
+  const setupInstructions = [
+    createAccountInstruction, // Create mint account
+    initializeMintInstruction, // Initialize mint
+    createSenderAtaInstruction, // Create sender's ATA
+    createRecipientAtaInstruction, // Create recipient's ATA
+    mintToInstruction // Mint tokens to sender
+  ];
+
+  // Send the setup transaction with the kit client
+  await client.sendTransaction(setupInstructions);
+
+  return {
+    client,
+    mint,
+    senderAta,
+    recipientAta
+  };
+}
+```
+
+## Kiểm tra trạng thái ủy quyền
+
+Truy vấn một token account để xem delegate hiện tại và hạn mức còn lại:
+
+<CodeGroup>
+
+```ts Kit
+import { isSome } from "@solana/kit";
+import { fetchToken } from "@solana-program/token";
+
+const tokenAccount = await fetchToken(rpc, tokenAccountAddress);
+
+// `delegate` is an Option: { __option: "Some", value } or { __option: "None" }
+if (isSome(tokenAccount.data.delegate)) {
+  console.log("Delegate:", tokenAccount.data.delegate.value);
+  console.log("Remaining allowance:", tokenAccount.data.delegatedAmount);
+} else {
+  console.log("No delegate set");
+}
+```
+
+```bash CLI
+spl-token display <TOKEN_ACCOUNT>
+# Look for "Delegate" and "Allowance" under "Delegation"
+```
+
+</CodeGroup>
+
+### Demo
+
+```ts title="Check Delegation Status" highlight={25,29} expandable
+// Click ">" icon on left to expand demo imports
+import { createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { signer } from "@solana/kit-plugin-signer";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { getCreateAccountInstruction } from "@solana-program/system";
+import {
+  getCreateAssociatedTokenInstructionAsync,
+  getInitializeMintInstruction,
+  getMintSize,
+  findAssociatedTokenPda,
+  getMintToInstruction,
+  getApproveCheckedInstruction,
+  fetchToken,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+// Demo Setup: Create client, mint, two token accounts (one with delegate, one without)
+const { client, ataWithDelegate, ataWithoutDelegate } = await demoSetup();
+
+// =============================================================================
+// Fetch Token Accounts
+// =============================================================================
+
+// Fetch token account with delegate
+const tokenWithDelegate = await fetchToken(client.rpc, ataWithDelegate);
+console.log("Token Account with Delegate:", tokenWithDelegate);
+
+// Fetch token account without delegate
+const tokenWithoutDelegate = await fetchToken(client.rpc, ataWithoutDelegate);
+console.log("\nToken Account without Delegate:", tokenWithoutDelegate);
+
+// =============================================================================
+// Demo Setup Helper Function
+// =============================================================================
+
+/**
+ * Sets up two token accounts for comparison:
+ * - Creates a @solana/kit client
+ * - Airdrops SOL to owner for transaction fees
+ * - Creates mint and two token accounts
+ * - Approves delegate on one token account
+ *
+ * @returns Returns client and both ATA addresses
+ */
+async function demoSetup() {
+  // Generate keypairs
+  const owner = await generateKeyPairSigner();
+  const owner2 = await generateKeyPairSigner();
+  const delegate = await generateKeyPairSigner();
+
+  // Create a @solana/kit client connected to the local validator
+  const client = await createClient().use(signer(owner)).use(solanaLocalRpc());
+
+  // Fund owner with SOL for transaction fees
+  await client.airdrop(owner.address, lamports(1_000_000_000n));
+
+  // Generate keypair to use as address of mint
+  const mint = await generateKeyPairSigner();
+
+  // Get default mint account size (in bytes), no extensions enabled
+  const space = BigInt(getMintSize());
+
+  // Get minimum balance for rent exemption
+  const rent = await client.rpc.getMinimumBalanceForRentExemption(space).send();
+
+  // Instruction to create new account for mint (token program)
+  const createAccountInstruction = getCreateAccountInstruction({
+    payer: owner,
+    newAccount: mint,
+    lamports: rent,
+    space,
+    programAddress: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Instruction to initialize mint account data
+  const initializeMintInstruction = getInitializeMintInstruction({
+    mint: mint.address,
+    decimals: 6,
+    mintAuthority: owner.address
+  });
+
+  // Derive ATAs for both owners
+  const [ataWithDelegate] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: owner.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  const [ataWithoutDelegate] = await findAssociatedTokenPda({
+    mint: mint.address,
+    owner: owner2.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Create ATA instructions
+  const createAta1Instruction = await getCreateAssociatedTokenInstructionAsync({
+    payer: owner,
+    mint: mint.address,
+    owner: owner.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  const createAta2Instruction = await getCreateAssociatedTokenInstructionAsync({
+    payer: owner,
+    mint: mint.address,
+    owner: owner2.address,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // Mint tokens to both ATAs
+  const mintTo1Instruction = getMintToInstruction({
+    mint: mint.address,
+    token: ataWithDelegate,
+    mintAuthority: owner,
+    amount: 1_000_000n // 1.0 tokens
+  });
+
+  const mintTo2Instruction = getMintToInstruction({
+    mint: mint.address,
+    token: ataWithoutDelegate,
+    mintAuthority: owner,
+    amount: 1_000_000n // 1.0 tokens
+  });
+
+  // Approve delegate on first ATA
+  const approveInstruction = getApproveCheckedInstruction({
+    source: ataWithDelegate,
+    mint: mint.address,
+    delegate: delegate.address,
+    owner: owner,
+    amount: 500_000n, // 0.5 tokens
+    decimals: 6
+  });
+
+  // Send setup transaction
+  await client.sendTransaction([
+    createAccountInstruction,
+    initializeMintInstruction,
+    createAta1Instruction,
+    createAta2Instruction,
+    mintTo1Instruction,
+    mintTo2Instruction,
+    approveInstruction
+  ]);
+
+  return {
+    client,
+    ataWithDelegate,
+    ataWithoutDelegate
+  };
+}
+```
+
+## Lưu ý về bảo mật
+
+**Dành cho chủ tài khoản:**
+
+- Chỉ phê duyệt các delegate đáng tin cậy
+- Đặt giới hạn chi tiêu ở mức tối thiểu cần thiết
+- Thu hồi ủy quyền khi không còn cần thiết
+- Theo dõi các tài khoản của bạn để phát hiện các giao dịch chuyển bất thường
+
+**Dành cho nhà cung cấp dịch vụ (delegate):**
+
+- Thông báo rõ ràng cho người dùng về giới hạn chi tiêu được yêu cầu
+- Triển khai quản lý khóa phù hợp cho tài khoản delegate của bạn
+- Theo dõi mức tiêu thụ hạn mức để yêu cầu phê duyệt lại trước khi hạn mức cạn kiệt
+
+## Ủy quyền so với lưu ký
+
+| Khía cạnh           | Ủy quyền                 | Lưu ký toàn phần                     |
+| ---------------- | -------------------------- | -------------------------------- |
+| Quyền sở hữu token  | Người dùng giữ lại               | Người dùng chuyển cho bên lưu ký      |
+| Kiểm soát chi tiêu | Giới hạn ở số lượng đã được phê duyệt  | Toàn quyền truy cập số tiền đã chuyển |
+| Thu hồi       | Tức thì, do chủ sở hữu thực hiện          | Cần sự phối hợp của bên lưu ký   |
+| Mức độ rủi ro    | Giới hạn ở số lượng đã được phê duyệt | Toàn bộ số dư                   |
+| Mức độ tin cậy cần thiết   | Thấp                    | Cao                             |
+
+Ủy quyền là giải pháp trung gian—cho phép thanh toán tự động đồng thời giới hạn
+mức độ rủi ro trong phạm vi số lượng đã được phê duyệt.
+
+## Tài nguyên liên quan
+
+| Tài nguyên                                                 | Mô tả                                                               |
+| -------------------------------------------------------- | ------------------------------------------------------------------------- |
+| [Phê duyệt Delegate](/developers/docs/tokens/basics/approve-delegate) | Cách cấp cho một tài khoản khác quyền chi tiêu từ token account của bạn. |
+| [Thu hồi Delegate](/developers/docs/tokens/basics/revoke-delegate)   | Cách gỡ bỏ một delegate hiện có và thu hồi quyền chi tiêu của nó.   |
+| [Chuyển Token](/developers/docs/tokens/basics/transfer-tokens)    | Cách chuyển token giữa các token account.                            |
