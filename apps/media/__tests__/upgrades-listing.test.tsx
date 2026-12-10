@@ -153,7 +153,7 @@ describe("upgrade listing", () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
-  it("folds an article's SIMDs behind a button on its row", () => {
+  it("keeps an article's SIMDs off its row", () => {
     const markup = render([
       {
         ...protocol,
@@ -173,10 +173,8 @@ describe("upgrade listing", () => {
       },
     ]);
 
-    expect(markup).toContain("Includes 2 SIMDs");
-    expect(markup).toContain('href="https://github.com/example/simd/pull/648"');
-    expect(markup).toContain('target="_blank"');
-    expect(markup).toContain("(opens in a new tab)");
+    expect(markup).not.toContain("SIMD-0648");
+    expect(markup).not.toContain("SIMD-0685");
   });
 
   it("lists every SIMD in the version, linking covered ones to their guide", () => {
@@ -188,7 +186,7 @@ describe("upgrade listing", () => {
           {
             number: "SIMD-0504",
             title: "Stricter shred validation",
-            url: null,
+            url: "https://github.com/example/simd/pull/504",
             guide: null,
           },
           {
@@ -204,6 +202,9 @@ describe("upgrade listing", () => {
     expect(markup).toContain("All SIMDs in Solana 2.0 (2)");
     expect(markup).toContain("Stricter shred validation");
     expect(markup).toContain('Covered in <a href="/upgrades/simpler-deploys"');
+    expect(markup).toContain('href="https://github.com/example/simd/pull/504"');
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain("(opens in a new tab)");
   });
 
   it("dims a version whose scope is still to be decided", () => {

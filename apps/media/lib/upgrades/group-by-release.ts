@@ -238,7 +238,8 @@ export function groupUpgradesByRelease(
     (group) =>
       group.overview !== null ||
       group.upgrades.length > 0 ||
-      group.clients.length > 0,
+      group.clients.length > 0 ||
+      group.simds.length > 0,
   );
 
   const datedGroups = nonEmptyGroups

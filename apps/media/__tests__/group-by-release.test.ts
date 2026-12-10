@@ -417,6 +417,16 @@ describe("release SIMDs", () => {
       ["SIMD-0437"],
     ]);
   });
+
+  it("keeps a version whose only content is its own SIMDs", () => {
+    const groups = groupUpgradesByRelease(
+      [],
+      [release({ slug: "later", simds: [simd("SIMD-0700")] })],
+    );
+
+    expect(groups.map((group) => group.key)).toEqual(["later"]);
+    expect(groups[0]!.simds.map((s) => s.number)).toEqual(["SIMD-0700"]);
+  });
 });
 
 describe("isReleaseFullyLive", () => {

@@ -88,38 +88,6 @@ function SimdLink({ simd }: { simd: UpgradeSimd }) {
 }
 
 /**
- * The proposals behind one article, folded away so the row reads in plain
- * language. It sits above the row's full-size link so it stays clickable.
- */
-function UpgradeSimds({ simds }: { simds: UpgradeSimd[] }) {
-  const t = useTranslations("upgrades.listing");
-
-  if (simds.length === 0) {
-    return null;
-  }
-
-  return (
-    <details className="group/simds relative z-10 mt-2 w-fit">
-      <summary className={SUMMARY_CLASSES}>
-        {t("includesSimds", { count: simds.length })}
-        <ChevronDown
-          aria-hidden="true"
-          className="size-3.5 transition-transform group-open/simds:rotate-180"
-        />
-      </summary>
-      <ul className="m-0 mt-2 flex list-none flex-col gap-1 p-0 text-xs">
-        {simds.map((simd) => (
-          <li key={simd.number} className="flex flex-wrap gap-x-2">
-            <SimdLink simd={simd} />
-            <span className="text-[#ABABBA]">{simd.title}</span>
-          </li>
-        ))}
-      </ul>
-    </details>
-  );
-}
-
-/**
  * Every SIMD in the version, including the ones no article covers, at the
  * end of the version's frame.
  */
@@ -306,7 +274,6 @@ function UpgradeRows({ group }: { group: ReleaseGroup }) {
                       {upgrade.subtitle || upgrade.description}
                     </p>
                   )}
-                  <UpgradeSimds simds={upgrade.simds} />
                 </div>
                 <div className="flex items-baseline gap-2 text-sm max-md:empty:hidden md:block">
                   {metric && (
