@@ -534,7 +534,6 @@ export const providerColors: Record<string, string> = {
   Allium: "#DFA3DA",
   Alchemy: "#2196F3",
   Astralane: "#EAB308",
-  Artemis: "#14F195",
   BlockRazor: "#FACC15",
   Blockworks: "#E32EE9",
   bloXroute: "#86EFAC",
@@ -642,10 +641,6 @@ export const chartDefinitions = [
         provider: "Allium",
         description:
           "Net mints minus burns, excluding treasury and locked balances.",
-      },
-      {
-        provider: "Artemis",
-        description: "Circulating stablecoin supply on Solana.",
       },
       {
         provider: "Birdeye",
@@ -801,13 +796,6 @@ export const chartDefinitions = [
     aggregation: "avg",
     seriesField: "provider",
     periodViews: averagePeriodViews,
-    methodology: [
-      {
-        provider: "Artemis",
-        description:
-          "Distinct signers of successful transactions, not just fee payers, capturing fee-sponsored users.",
-      },
-    ],
   },
   {
     id: "sol-price",
