@@ -85,6 +85,7 @@ import moonpayIcon from "../../assets/wallets/icons/moonpay.webp";
 import moonshotIcon from "../../assets/wallets/icons/moonshot.webp";
 import morseIcon from "../../assets/wallets/icons/morse.webp";
 import mpcvaultIcon from "../../assets/wallets/icons/mpcvault.webp";
+import mywalletIcon from "../../assets/wallets/icons/mywallet.webp";
 import naboxIcon from "../../assets/wallets/icons/nabox.webp";
 import ngraveIcon from "../../assets/wallets/icons/ngrave.webp";
 import nightlyIcon from "../../assets/wallets/icons/nightly.webp";
@@ -1675,6 +1676,35 @@ const walletRecords = {
     website: "https://mpcvault.com/",
     icon: mpcvaultIcon,
     lastVerified: "2026-09-02",
+  },
+  mywallet: {
+    name: "My Wallet",
+    aliases: ["MyTonWallet", "MyWallet"],
+    category: "consumer",
+    platforms: [
+      "ios",
+      "android",
+      "chrome",
+      "firefox",
+      "edge",
+      "desktop",
+      "web",
+    ],
+    features: [
+      "non_custodial",
+      "open_source",
+      "multi_chain",
+      "buy_crypto",
+      "sell_crypto",
+      "hold_nfts",
+      "gas_abstraction",
+      "hardware",
+    ],
+    description:
+      "Self-custodial multichain wallet covering Solana alongside 18 other networks, with gasless SPL token transfers, cross-chain swaps, and Solana NFT support",
+    website: "https://mywallet.io/",
+    icon: mywalletIcon,
+    lastVerified: "2026-12-10",
   },
   nabox: {
     name: "Nabox",
