@@ -1052,11 +1052,11 @@ export function MmfDashboard({
       <main className="mx-auto max-w-[1240px] px-5 pb-20 md:px-8 xl:px-10">
         <div className="flex items-center justify-between gap-4">
           <Link
-            href="/solutions/tokenization"
+            href="/tokenized-fund"
             className={`inline-flex items-center gap-2 text-xs text-nd-mid-em-text hover:text-white ${focusClass}`}
           >
             <Icon d={ARROW_LEFT} />
-            Tokenization
+            Money market funds
           </Link>
           <span
             className={`flex items-center gap-2 text-nd-mid-em-text ${captionClass}`}
