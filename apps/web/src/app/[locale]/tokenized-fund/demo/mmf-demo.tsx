@@ -56,6 +56,25 @@ export function MmfDemo() {
   const programsRef = useRef<ProgramBinaries | null>(null);
   const sessionRef = useRef<Session | null>(null);
   const cursorRef = useRef<Cursor>({ stage: 0, action: 0 });
+  // Whether the page is still mounted, and whether guard() has work in flight.
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+
+  /** Frees the session's chain. The WebAssembly instance outlives the page. */
+  const releaseSession = () => {
+    sessionRef.current?.chain.dispose();
+    sessionRef.current = null;
+  };
+
+  // On leaving the page, stop an automatic run and free the chain. Work in
+  // flight still uses the chain, so guard() frees it once that work stops.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (!busyRef.current) releaseSession();
+    };
+  }, []);
 
   // Load the WebAssembly chain and the program builds once.
   useEffect(() => {
@@ -154,7 +173,7 @@ export function MmfDemo() {
 
   /** Everything from the cursor to the end, pausing briefly between steps. */
   async function runRemaining(session: Session) {
-    while (cursorRef.current.stage < STAGE_ORDER.length) {
+    while (mountedRef.current && cursorRef.current.stage < STAGE_ORDER.length) {
       const stage = cursorRef.current.stage;
       if (!(await runNextAction(session))) return;
       if (
@@ -168,12 +187,15 @@ export function MmfDemo() {
   async function guard(task: () => Promise<void>) {
     if (!programsRef.current || running) return;
     setRunning(true);
+    busyRef.current = true;
     try {
       await task();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busyRef.current = false;
       setRunning(false);
+      if (!mountedRef.current) releaseSession();
     }
   }
 
