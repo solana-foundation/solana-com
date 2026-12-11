@@ -38,7 +38,7 @@ export function KeyFactLabel({
           <span
             role="tooltip"
             id={id}
-            className="pointer-events-none invisible absolute bottom-full left-0 z-20 mb-2 w-64 rounded-md border border-white/10 bg-gray-900 px-3 py-2 text-left text-xs font-normal leading-5 text-gray-200 opacity-0 shadow-lg transition-opacity group-focus-within/hint:visible group-focus-within/hint:opacity-100 group-hover/hint:visible group-hover/hint:opacity-100"
+            className="pointer-events-none invisible absolute bottom-full left-0 z-20 mb-2 w-64 whitespace-normal rounded-md border border-white/10 bg-gray-900 px-3 py-2 text-left text-xs font-normal leading-5 text-gray-200 opacity-0 shadow-lg transition-opacity group-focus-within/hint:visible group-focus-within/hint:opacity-100 group-hover/hint:visible group-hover/hint:opacity-100"
           >
             {t(hint)}
           </span>

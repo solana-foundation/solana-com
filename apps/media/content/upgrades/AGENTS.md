@@ -389,7 +389,8 @@ subtitle, and lead with what changes for the reader, not with the proposals.
 List the SIMDs an article covers in its `simds` frontmatter: `number`
 (`SIMD-0648`), a short `title`, and `url`, following the linking rules under
 [Accuracy](#accuracy). Quote a title that contains a colon. The article's row on
-`/upgrades` shows them behind an "Includes N SIMDs" button.
+`/upgrades` does not show them: they appear in the version's "All SIMDs" list,
+linked to the article, so the article body must link each SIMD itself.
 
 A SIMD in a version that no article covers goes in the protocol version record's
 `simds` (labelled "Other SIMDs" in Keystatic). Every version ends with an "All

@@ -269,7 +269,7 @@ export default config({
         ),
         simds: simdsField(
           "SIMDs",
-          "The proposals this article covers. /upgrades shows them behind an Includes N SIMDs button on the article's row.",
+          "The proposals this article covers. /upgrades lists them under All SIMDs at the end of the version, each linking to this article. Link each one in the article body as well.",
         ),
         additionalResources: fields.array(
           fields.object({
