@@ -15,7 +15,7 @@ import {
 /** Copies of the phrase per half; two halves make the loop seamless. */
 const COPIES = 6;
 /** How long the ticker keeps drifting once the page stops scrolling. */
-const IDLE_DRIFT_SECONDS = 4;
+const IDLE_DRIFT_MS = 4000;
 
 /**
  * A ticker of the event's facts, split by green slashes, that is pushed
@@ -50,7 +50,7 @@ export function VelocityMarquee({
   const travel = useRef(-1);
   const x = useTransform(offset, (value) => `${travel.current * value}%`);
   const direction = useRef(1);
-  const idleSeconds = useRef(0);
+  const lastActiveAt = useRef(0);
 
   useEffect(() => {
     const track = trackRef.current;
@@ -58,19 +58,19 @@ export function VelocityMarquee({
     travel.current = getComputedStyle(track).direction === "rtl" ? 1 : -1;
   }, []);
 
-  useAnimationFrame((_, delta) => {
+  useAnimationFrame((elapsed, delta) => {
     if (reducedMotion) return;
     const speed = velocity.get();
     if (speed < -40) direction.current = -1;
     else if (speed > 40) direction.current = 1;
-    const seconds = delta / 1000;
-    idleSeconds.current =
-      Math.abs(speed) > 40 ? 0 : idleSeconds.current + seconds;
+    if (Math.abs(speed) > 40) lastActiveAt.current = elapsed;
+    // Motion caps delta on slow frames, so use elapsed time for the stop.
+    const remaining = IDLE_DRIFT_MS - (elapsed - lastActiveAt.current);
+    if (remaining <= 0) return;
     // Ease the drift out over its last second.
-    const drift =
-      0.3 * Math.min(Math.max(IDLE_DRIFT_SECONDS - idleSeconds.current, 0), 1);
-    const step = direction.current * seconds * (drift + Math.abs(speed) / 900);
-    if (step === 0) return;
+    const drift = 0.3 * Math.min(remaining / 1000, 1);
+    const step =
+      direction.current * (delta / 1000) * (drift + Math.abs(speed) / 900);
     offset.set((((offset.get() + step) % 50) + 50) % 50);
   });
 

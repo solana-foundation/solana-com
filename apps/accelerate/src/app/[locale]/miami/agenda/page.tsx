@@ -28,8 +28,8 @@ export async function generateMetadata({
     path: "/miami/agenda",
     title: t("miamiAgenda.title"),
     description: t("miamiAgenda.description"),
-    siteTitle: t("site.title"),
-    siteDescription: t("site.description"),
+    siteTitle: t("series.title"),
+    siteDescription: t("series.description"),
     keywords: [
       "Solana Accelerate Miami agenda",
       "Miami Solana conference schedule",

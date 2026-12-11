@@ -34,10 +34,10 @@ export async function generateMetadata({
   return getPageMetadata({
     locale,
     path: "/",
-    title: t("home.title"),
-    description: t("home.description"),
-    siteTitle: t("site.title"),
-    siteDescription: t("site.description"),
+    title: t("home2027.title"),
+    description: t("home2027.description"),
+    siteTitle: t("series.title"),
+    siteDescription: t("series.description"),
     keywords: [
       ...new Set([
         ...config.siteMetadata.keywords,
@@ -67,8 +67,8 @@ export default async function HomePage({ params }: PageProps) {
     <main className="relative overflow-x-clip bg-black text-white">
       <SeoJsonLd
         data={buildEventSeriesStructuredData({
-          name: t("site.title"),
-          description: t("site.description"),
+          name: t("series.title"),
+          description: t("series.description"),
           events: [
             {
               event: {

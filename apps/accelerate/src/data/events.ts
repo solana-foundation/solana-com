@@ -2,7 +2,7 @@
 /** Event pages linked from the homepage nav and from each other's headers. */
 export const accelerateNavEvents = [
   { key: "hongKong", href: "/accelerate/hong-kong" },
-  { key: "miami", href: "/accelerate/miami" },
+  { key: "miami2026Recap", href: "/accelerate/miami" },
 ] as const;
 
 export type AccelerateNavEventKey = (typeof accelerateNavEvents)[number]["key"];
@@ -35,7 +35,7 @@ export const accelerateEvents = {
     pageTranslations: "accelerate.agendaPage",
   },
   miami: {
-    navKey: "miami",
+    navKey: "miami2026Recap",
     homePath: "/accelerate/miami",
     agendaPath: "/accelerate/miami/agenda",
     logoImage: "/images/accelerate-usa-logo.svg",

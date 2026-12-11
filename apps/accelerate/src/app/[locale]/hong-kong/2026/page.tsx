@@ -36,8 +36,8 @@ export async function generateMetadata({
     path: "/hong-kong/2026",
     title: t("hongKong.title"),
     description: t("hongKong.description"),
-    siteTitle: t("site.title"),
-    siteDescription: t("site.description"),
+    siteTitle: t("series.title"),
+    siteDescription: t("series.description"),
     keywords: [
       "Solana Accelerate APAC",
       "Solana Hong Kong 2026",
