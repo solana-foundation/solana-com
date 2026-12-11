@@ -17,6 +17,8 @@ import {
   TxWireLayout,
 } from "./diagrams";
 import { FeatureActivationStatus } from "./feature-activation-status";
+import { KeyFactLabel } from "./key-fact-label";
+import { keyFactHint } from "@/lib/upgrades/key-facts";
 import type { UpgradeDiagramId } from "@/lib/upgrade-diagrams";
 
 const diagramComponents = {
@@ -227,9 +229,18 @@ export const upgradeMdxComponents = {
       {...props}
     />
   ),
-  td: (props: ComponentPropsWithoutRef<"td">) => (
-    <td className="px-6 py-4 text-base text-gray-300" {...props} />
-  ),
+  td: ({ children, ...props }: ComponentPropsWithoutRef<"td">) => {
+    const hint = typeof children === "string" ? keyFactHint(children) : null;
+    return (
+      <td className="px-6 py-4 text-base text-gray-300" {...props}>
+        {hint && typeof children === "string" ? (
+          <KeyFactLabel label={children.trim()} hint={hint} />
+        ) : (
+          children
+        )}
+      </td>
+    );
+  },
   hr: (props: ComponentPropsWithoutRef<"hr">) => (
     <hr className="my-12 border-white/20" {...props} />
   ),
