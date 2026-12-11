@@ -14,6 +14,11 @@ import { type DashboardRange } from "./date-range";
 import { getProviderScope, updateProvidersParam } from "./dashboard-providers";
 import type { QueryUpdates } from "./dashboard-types";
 import type { GrpcStream, GrpcCommitment } from "./grpc-config";
+import {
+  defaultGrpcSortDirection,
+  defaultGrpcSortKey,
+  getGrpcSortParam,
+} from "./grpc-provider-metrics";
 
 export function applyQueryUpdates(
   params: URLSearchParams,
@@ -71,6 +76,24 @@ export function applyQueryUpdates(
   if (updates.grpcCloudProvider) params.set("cloud", updates.grpcCloudProvider);
   if (updates.grpcStream) params.set("stream", updates.grpcStream);
   if (updates.grpcCommitment) params.set("commitment", updates.grpcCommitment);
+
+  // The table's own order needs no parameters, so a link only carries a sort it
+  // was actually given: ?sort=p50 opens on median lag.
+  if (updates.grpcSort) {
+    const sort = getGrpcSortParam(updates.grpcSort);
+    const direction = updates.grpcSortDirection ?? defaultGrpcSortDirection;
+    const isDefault =
+      updates.grpcSort === defaultGrpcSortKey &&
+      direction === defaultGrpcSortDirection;
+
+    if (isDefault || !sort) {
+      params.delete("sort");
+      params.delete("dir");
+    } else {
+      params.set("sort", sort);
+      params.set("dir", direction === "descending" ? "desc" : "asc");
+    }
+  }
 }
 
 export function getDashboardUrl(pathname: string, params: URLSearchParams) {
