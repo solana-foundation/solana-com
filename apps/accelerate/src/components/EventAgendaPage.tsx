@@ -71,14 +71,11 @@ export function EventAgendaPage({
         <EventHeader
           variant="page"
           translationPrefix={event.navigationTranslations}
-          homePath={event.homePath}
-          agendaPath={event.agendaPath}
           logoImage={event.logoImage}
           logoAlt={event.logoAlt}
           logoHomePath={event.logoHomePath}
-          showSpeakersNav={event.agendaShowSpeakersNav}
-          activeNav="agenda"
           lumaId={event.lumaId}
+          currentEvent={event.navKey}
         />
       )}
 

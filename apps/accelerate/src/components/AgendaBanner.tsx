@@ -8,6 +8,9 @@ import { getImagePath } from "@/config";
 import { fadeInUp, stagger } from "@/lib/animations";
 
 interface AgendaBannerProps {
+  /** Anchor id for in-page navigation. */
+  id?: string;
+  showSessionsCount?: boolean;
   translationPrefix?: string;
   agendaPath?: string;
   eventName?: string;
@@ -19,6 +22,8 @@ interface AgendaBannerProps {
 }
 
 export function AgendaBanner({
+  id,
+  showSessionsCount = true,
   translationPrefix = "accelerate.agendaBanner",
   agendaPath = "/accelerate/hong-kong/agenda",
   eventName,
@@ -33,10 +38,14 @@ export function AgendaBanner({
   const highlights =
     variant === "full"
       ? [
-          {
-            count: sessionsCount ?? t("sessionsCount"),
-            label: t("sessionsLabel"),
-          },
+          ...(showSessionsCount
+            ? [
+                {
+                  count: sessionsCount ?? t("sessionsCount"),
+                  label: t("sessionsLabel"),
+                },
+              ]
+            : []),
           ...(showSpeakersCount
             ? [
                 {
@@ -52,8 +61,35 @@ export function AgendaBanner({
         ]
       : [];
 
+  const ctaContent = (
+    <>
+      <span className="text-sm uppercase font-semibold sm:text-base sm:tracking-[0.9px]">
+        {t("viewFullAgenda")}
+        {eventName ? ` (${eventName})` : ""}
+      </span>
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        fill="none"
+        className="transition-transform group-hover:translate-x-1"
+      >
+        <path
+          d="M6 12L10 8L6 4"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </>
+  );
+
   return (
-    <section className="relative overflow-hidden bg-black py-16 lg:py-24">
+    <section
+      id={id}
+      className="relative overflow-hidden bg-black py-16 lg:py-24"
+    >
       {/* Background gradient effects */}
       <div className="pointer-events-none absolute inset-0">
         {/* Purple glow on left */}
@@ -141,30 +177,22 @@ export function AgendaBanner({
 
           {/* CTA Button */}
           <motion.div variants={fadeInUp}>
-            <Link
-              href={agendaPath}
-              className="group btn-cta h-[56px] px-8 sm:h-[66px]"
-            >
-              <span className="text-sm uppercase font-semibold sm:text-base sm:tracking-[0.9px]">
-                {t("viewFullAgenda")}
-                {eventName ? ` (${eventName})` : ""}
-              </span>
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 16 16"
-                fill="none"
-                className="transition-transform group-hover:translate-x-1"
+            {agendaPath.startsWith("#") ? (
+              // Same-page anchors skip the locale-aware Link.
+              <a
+                href={agendaPath}
+                className="group btn-cta h-[56px] px-8 sm:h-[66px]"
               >
-                <path
-                  d="M6 12L10 8L6 4"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </Link>
+                {ctaContent}
+              </a>
+            ) : (
+              <Link
+                href={agendaPath}
+                className="group btn-cta h-[56px] px-8 sm:h-[66px]"
+              >
+                {ctaContent}
+              </Link>
+            )}
           </motion.div>
         </motion.div>
       </div>

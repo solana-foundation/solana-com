@@ -14,7 +14,7 @@ function EventDetailRow({ label, value, subValue }: EventDetailRowProps) {
   return (
     <motion.div
       variants={fadeInUp}
-      className="grid grid-cols-1 gap-4 border-b border-white/10 py-6 last:border-b-0 sm:grid-cols-[160px_1fr] md:grid-cols-[240px_1fr] lg:grid-cols-[360px_1fr]"
+      className="grid grid-cols-1 gap-4 border-b border-white/10 py-6 last:border-b-0 sm:grid-cols-[160px_1fr] md:grid-cols-[110px_1fr] lg:grid-cols-[180px_1fr]"
     >
       <p className="gradient-text text-h2 font-space-grotesk">{label}</p>
       <div>
@@ -36,6 +36,8 @@ interface EventDetailsProps {
   mapEmbedUrl?: string;
   mapTitle?: string;
   showFocusTopics?: boolean;
+  /** Show the intro paragraph; defaults to following `showFocusTopics`. */
+  showIntro?: boolean;
   showTicketsRow?: boolean;
 }
 
@@ -44,6 +46,7 @@ export function EventDetails({
   mapEmbedUrl = "https://www.google.com/maps/embed?pb=!1m18!1m12!1m3!1d3691.8397711851847!2d114.17165037620083!3d22.28168794388889!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!3m3!1m2!1s0x340400f2e9a4e90d%3A0x55e8d8b5ddad5e1c!2sHong%20Kong%20Convention%20and%20Exhibition%20Centre!5e0!3m2!1sen!2shk!4v1705900000000!5m2!1sen!2shk&maptype=roadmap&style=feature:all|element:geometry|color:0x242f3e&style=feature:all|element:labels.text.stroke|color:0x242f3e&style=feature:all|element:labels.text.fill|color:0x746855&style=feature:water|element:geometry|color:0x17263c&style=feature:water|element:labels.text.fill|color:0x515c6d",
   mapTitle,
   showFocusTopics = true,
+  showIntro = showFocusTopics,
   showTicketsRow = false,
 }: EventDetailsProps = {}) {
   const t = useTranslations(translationPrefix);
@@ -67,7 +70,7 @@ export function EventDetails({
           variants={stagger}
         >
           {/* Intro copy */}
-          {showFocusTopics && (
+          {(showIntro || showFocusTopics) && (
             <motion.div
               variants={stagger}
               className="mx-auto mb-10 max-w-4xl lg:mb-14"
@@ -78,30 +81,32 @@ export function EventDetails({
               >
                 {t("intro")}
               </motion.p>
-              <dl className="space-y-0">
-                {focusTopicKeys.map((key, index) => (
-                  <motion.div
-                    key={key}
-                    variants={listItemVariants}
-                    initial="hidden"
-                    whileInView="visible"
-                    viewport={{ once: true }}
-                    transition={{ delay: index * 0.08, duration: 0.4 }}
-                    whileHover={{
-                      x: 8,
-                      backgroundColor: "rgba(255,255,255,0.02)",
-                    }}
-                    className="grid cursor-default grid-cols-1 gap-4 border-b border-white/10 py-6 transition-colors last:border-b-0 sm:grid-cols-[160px_1fr] md:grid-cols-[240px_1fr] lg:grid-cols-[360px_1fr]"
-                  >
-                    <dt className="gradient-text font-space-grotesk text-h2">
-                      {t(`focusTopics.${key}.title`)}
-                    </dt>
-                    <dd className="font-diatype text-p leading-relaxed text-white/50">
-                      {t(`focusTopics.${key}.desc`)}
-                    </dd>
-                  </motion.div>
-                ))}
-              </dl>
+              {showFocusTopics && (
+                <dl className="space-y-0">
+                  {focusTopicKeys.map((key, index) => (
+                    <motion.div
+                      key={key}
+                      variants={listItemVariants}
+                      initial="hidden"
+                      whileInView="visible"
+                      viewport={{ once: true }}
+                      transition={{ delay: index * 0.08, duration: 0.4 }}
+                      whileHover={{
+                        x: 8,
+                        backgroundColor: "rgba(255,255,255,0.02)",
+                      }}
+                      className="grid cursor-default grid-cols-1 gap-4 border-b border-white/10 py-6 transition-colors last:border-b-0 sm:grid-cols-[160px_1fr] md:grid-cols-[240px_1fr] lg:grid-cols-[360px_1fr]"
+                    >
+                      <dt className="gradient-text font-space-grotesk text-h2">
+                        {t(`focusTopics.${key}.title`)}
+                      </dt>
+                      <dd className="font-diatype text-p leading-relaxed text-white/50">
+                        {t(`focusTopics.${key}.desc`)}
+                      </dd>
+                    </motion.div>
+                  ))}
+                </dl>
+              )}
             </motion.div>
           )}
           {/* Section heading */}

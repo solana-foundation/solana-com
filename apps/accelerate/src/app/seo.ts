@@ -8,6 +8,7 @@ export type EventConfig = {
   location: {
     name: string;
     address: string;
+    city?: string;
   };
   url?: string;
 };
@@ -43,7 +44,7 @@ export function buildEventStructuredData(event: EventConfig, path: string) {
       address: {
         "@type": "PostalAddress",
         streetAddress: event.location.address,
-        addressLocality: event.location.name,
+        addressLocality: event.location.city ?? event.location.name,
       },
     },
   };
@@ -53,7 +54,7 @@ export function buildEventSeriesStructuredData({
   name = config.siteMetadata.title,
   description = config.siteMetadata.description,
   events = [
-    { event: config.events.hongKong, path: "/hong-kong" },
+    { event: config.events.hongKong, path: "/hong-kong/2026" },
     { event: config.events.miami, path: "/miami" },
   ],
 }: {
