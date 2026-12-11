@@ -29,7 +29,10 @@ type Props = {
   href: string;
   /** What the countdown counts to, such as "to the asset security target". */
   label: string;
+  /** Short enough for a phone, such as "Target date reached". */
   reachedLabel: string;
+  /** The rest of the notice. Wide screens show it; others read it aloud. */
+  reachedDetail: string;
 };
 
 /**
@@ -43,6 +46,7 @@ export function QuantumStickyBar({
   href,
   label,
   reachedLabel,
+  reachedDetail,
 }: Props) {
   const { date, time, timeZone } = countdown;
   const target = useMemo(
@@ -58,8 +62,9 @@ export function QuantumStickyBar({
     if (!hero || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(
       ([entry]) => setHeroVisible(entry?.isIntersecting ?? true),
-      // The site header covers the top 56px of the viewport.
-      { rootMargin: "-56px 0px 0px 0px" },
+      // The site header and this bar cover about the top 120px of the
+      // viewport, so a hero that is only behind them counts as gone.
+      { rootMargin: "-120px 0px 0px 0px" },
     );
     observer.observe(hero);
     return () => observer.disconnect();
@@ -112,7 +117,13 @@ export function QuantumStickyBar({
           }`}
         >
           {reached ? (
-            <span>{reachedLabel}</span>
+            <>
+              <span className="font-medium">{reachedLabel}</span>
+              <span className="hidden text-nd-mid-em-text xl:inline">
+                {reachedDetail}
+              </span>
+              <span className="sr-only xl:hidden">{reachedDetail}</span>
+            </>
           ) : (
             <>
               <PulseDot />

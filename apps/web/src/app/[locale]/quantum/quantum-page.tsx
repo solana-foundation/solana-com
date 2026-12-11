@@ -162,7 +162,8 @@ export function QuantumPage({
         heroId={HERO_ID}
         href="#milestones"
         label="to the asset security target"
-        reachedLabel={REACHED_LABEL}
+        reachedLabel="Target date reached"
+        reachedDetail="Activation is confirmed separately."
       />
       <QuantumDashboard now={now} />
       <QuantumToday />
