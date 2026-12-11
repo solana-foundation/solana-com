@@ -25,7 +25,11 @@ describe("gRPC benchmark snapshot", () => {
     expect((await GET(request())).status).toBe(503);
 
     vi.stubEnv("GRPC_BENCHMARK_SNAPSHOT_API_KEY", "test-key");
-    for (const input of [request(), request("incorrect")]) {
+    for (const input of [
+      request(),
+      request("incorrect"),
+      request("bad--key"),
+    ]) {
       const response = await GET(input);
       expect(response.status).toBe(401);
       expect(response.headers.get("WWW-Authenticate")).toBe("Bearer");

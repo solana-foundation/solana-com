@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import { unstable_cache } from "next/cache";
 import { getGrpcConfig, getGrpcSnapshot } from "@/lib/grpc/server";
 
@@ -27,8 +27,17 @@ async function loadSnapshot() {
   return JSON.stringify(await getGrpcSnapshot(config));
 }
 
-function hash(value: string) {
-  return createHash("sha256").update(value).digest();
+function matchesBearerKey(request: Request, key: string) {
+  const token = /^Bearer ([^\s,]+)$/i.exec(
+    request.headers.get("Authorization") ?? "",
+  )?.[1];
+  if (!token) return false;
+
+  const supplied = Buffer.from(token);
+  const expected = Buffer.from(key);
+  return (
+    supplied.length === expected.length && timingSafeEqual(supplied, expected)
+  );
 }
 
 export async function GET(request: Request) {
@@ -40,10 +49,7 @@ export async function GET(request: Request) {
     );
   }
 
-  const token = /^Bearer ([^\s,]+)$/i.exec(
-    request.headers.get("Authorization") ?? "",
-  )?.[1];
-  if (!token || !timingSafeEqual(hash(token), hash(key))) {
+  if (!matchesBearerKey(request, key)) {
     return Response.json(
       { error: "unauthorized" },
       {
