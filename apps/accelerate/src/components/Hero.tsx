@@ -75,16 +75,9 @@ export function Hero({
   const artRef = useRef<HTMLDivElement>(null);
 
   return (
-    // The hero and its marquee fill the window, so everything in the hero shows
-    // without scrolling. The minimum keeps the content clear of the header.
-    <div
-      className={`flex h-svh flex-col ${
-        showVideo
-          ? "min-h-[520px] md:min-h-[680px] lg:min-h-[840px]"
-          : "min-h-[520px]"
-      }`}
-    >
-      <section className="relative min-h-0 w-full flex-1 overflow-hidden bg-black">
+    // Fill the viewport and grow when the header and hero content need more room.
+    <div className="flex min-h-[max(100svh,520px)] flex-col">
+      <section className="relative flex w-full grow flex-col overflow-hidden bg-black">
         {/* Purple/Magenta gradient glow on left */}
         <div className="pointer-events-none absolute -left-[100px] top-0 h-full w-[800px]">
           <div
@@ -205,7 +198,11 @@ export function Hero({
         />
 
         {/* Main Content */}
-        <div className="absolute inset-x-0 bottom-0 top-[120px] z-10 flex flex-col items-center justify-center px-4 md:top-[140px] md:px-8 lg:top-[160px]">
+        <div
+          className={`relative z-10 flex grow flex-col items-center justify-center px-4 pt-5 md:px-8 md:pt-10 lg:pt-5 ${
+            showVideo ? "pb-6" : ""
+          }`}
+        >
           <motion.div
             initial="hidden"
             animate="visible"
