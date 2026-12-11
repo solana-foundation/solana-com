@@ -48,7 +48,7 @@ export function HomepageNav() {
               href="/accelerate/miami"
               className={`hidden text-[20px] leading-none xl:inline ${navLinkClass}`}
             >
-              {t("nav.miami")}
+              {t("nav.miami2026Recap")}
             </Link>
 
             {/* LIVE NOW button */}
@@ -137,7 +137,7 @@ export function HomepageNav() {
               onClick={closeMobileMenu}
               className="w-fit text-[56px] font-semibold uppercase leading-[0.95] tracking-[1px] text-white sm:text-[72px]"
             >
-              {t("nav.miami")}
+              {t("nav.miami2026Recap")}
             </Link>
           </nav>
         </div>
