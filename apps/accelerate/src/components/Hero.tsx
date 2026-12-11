@@ -39,6 +39,18 @@ interface HeroProps {
    * the city instead.
    */
   trailMask?: string;
+  /**
+   * The event's partner, shown as a label and a small linked logo in the
+   * hero's bottom left corner. Its copy comes from `partner.label`,
+   * `partner.logoAlt`, and `partner.linkLabel` under the translation prefix.
+   */
+  partner?: {
+    logoImage: string;
+    /** Intrinsic size of the logo file, for its aspect ratio. */
+    logoWidth: number;
+    logoHeight: number;
+    href: string;
+  };
 }
 
 export function Hero({
@@ -56,6 +68,7 @@ export function Hero({
   backgroundContent,
   currentEvent,
   trailMask = skylineImage,
+  partner,
 }: HeroProps = {}) {
   const t = useTranslations(translationPrefix);
   const artRef = useRef<HTMLDivElement>(null);
@@ -253,6 +266,35 @@ export function Hero({
             )}
           </motion.div>
         </div>
+
+        {/* Event partner, aligned with the header's left edge */}
+        {partner && (
+          <motion.div
+            initial="hidden"
+            animate="visible"
+            variants={fadeInUp}
+            className="absolute bottom-6 left-6 z-10 flex flex-col items-start gap-2 md:bottom-10 md:gap-3 lg:bottom-12 lg:left-[60px] min-[1680px]:left-[240px]"
+          >
+            <span className="text-[11px] font-semibold uppercase leading-none tracking-[0.15em] text-white/80 md:text-xs">
+              {t("partner.label")}
+            </span>
+            <a
+              href={partner.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={t("partner.linkLabel")}
+              className="block rounded-sm transition-opacity hover:opacity-80 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-8 focus-visible:outline-accelerate-green"
+            >
+              <Image
+                src={getImagePath(partner.logoImage)}
+                alt={t("partner.logoAlt")}
+                width={partner.logoWidth}
+                height={partner.logoHeight}
+                className="h-8 w-auto md:h-10 lg:h-12"
+              />
+            </a>
+          </motion.div>
+        )}
       </section>
       <VelocityMarquee
         items={[t("hero.title"), ...t("hero.dateLocation").split(" / ")]}
