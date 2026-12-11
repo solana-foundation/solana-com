@@ -1,0 +1,101 @@
+name: CodeQL
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 17 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  languages:
+    name: Select CodeQL languages
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      languages: ${{ steps.select.outputs.languages }}
+    steps:
+      - name: Checkout pull request history
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Select languages
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Compare the whole PR, without API file limits. Disabling rename
+        # detection also catches Rust inputs renamed to unrelated file types.
+        # A failed diff conservatively keeps Rust in the matrix.
+        shell: bash
+        run: |
+          languages='["actions","go","javascript-typescript","python","rust"]'
+          if [[ "$EVENT_NAME" == 'pull_request' ]]; then
+            if git diff --quiet --no-renames "$BASE_SHA...$HEAD_SHA" -- \
+              ':(glob)**/*.rs' \
+              ':(glob)**/Cargo.toml' \
+              ':(glob)**/Cargo.lock' \
+              .github/workflows/codeql.yml; then
+              languages='["actions","go","javascript-typescript","python"]'
+            fi
+          fi
+          echo "languages=$languages" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    needs: languages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.languages.outputs.languages) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        if: matrix.language == 'go'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: packages/docs-examples/go.mod
+          cache: false
+
+      - name: Set up Rust
+        if: matrix.language == 'rust'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'go' && 'autobuild' || 'none' }}
+          # Keep the default query suite; remote is the existing threat model.
+          # CodeQL dependency caching currently supports Java, Go and C#,
+          # so it is not enabled for Rust.
+          config: |
+            threat-models: [remote]
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          # Match default setup's categories to preserve alert identity.
+          category: /language:${{ matrix.language }}
