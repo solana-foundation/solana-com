@@ -75,8 +75,16 @@ export function Hero({
   const artRef = useRef<HTMLDivElement>(null);
 
   return (
-    <>
-      <section className="relative h-[600px] md:h-[750px] lg:h-[932px] w-full overflow-hidden bg-black">
+    // The hero and its marquee fill the window, so everything in the hero shows
+    // without scrolling. The minimum keeps the content clear of the header.
+    <div
+      className={`flex h-svh flex-col ${
+        showVideo
+          ? "min-h-[520px] md:min-h-[680px] lg:min-h-[840px]"
+          : "min-h-[520px]"
+      }`}
+    >
+      <section className="relative min-h-0 w-full flex-1 overflow-hidden bg-black">
         {/* Purple/Magenta gradient glow on left */}
         <div className="pointer-events-none absolute -left-[100px] top-0 h-full w-[800px]">
           <div
@@ -104,17 +112,18 @@ export function Hero({
         {/* Background content (Miami symbols) or default skyline */}
         {backgroundContent ? (
           <div className="pointer-events-none absolute inset-0 z-[1]">
-            {/* The background's design frame, which the trail mask fills */}
+            {/* The background's design frame, which the trail mask fills. It
+                stands on the hero's bottom edge once the hero is taller. */}
             <div
               ref={artRef}
-              className="absolute left-1/2 top-0 h-[932px] w-[1440px] -translate-x-1/2"
+              className="absolute left-1/2 top-[max(0px,calc(100%_-_932px))] h-[932px] w-[1440px] -translate-x-1/2"
             />
             {backgroundContent}
           </div>
         ) : (
           <div
             ref={artRef}
-            className="pointer-events-none absolute left-1/2 top-0 z-[1] h-[600px] md:h-[750px] lg:h-[932px] w-[1187px] -translate-x-1/2"
+            className="pointer-events-none absolute left-1/2 top-0 z-[1] aspect-[1187/932] h-full -translate-x-1/2"
             style={{ transform: "translateX(-50%) scaleY(-1) rotate(180deg)" }}
           >
             <Image
@@ -138,7 +147,7 @@ export function Hero({
         </div>
 
         {/* Wave lines - Footer Element (z-3: top decorative layer) */}
-        <div className="pointer-events-none absolute left-0 top-[250px] md:top-[320px] lg:top-[406px] z-[3] h-[350px] md:h-[430px] lg:h-[526px] w-full">
+        <div className="pointer-events-none absolute bottom-0 left-0 z-[3] h-[350px] w-full md:h-[430px] lg:h-[526px]">
           <Image
             src={getImagePath("/images/wave-lines.svg")}
             alt=""
@@ -298,8 +307,9 @@ export function Hero({
         )}
       </section>
       <VelocityMarquee
+        className="shrink-0"
         items={[t("hero.title"), ...t("hero.dateLocation").split(" / ")]}
       />
-    </>
+    </div>
   );
 }
