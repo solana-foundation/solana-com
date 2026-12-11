@@ -1,0 +1,865 @@
+---
+title: "Ethereum Geliştiricileri için Eksiksiz Solana Geliştirme Rehberi"
+sidebarTitle: "Eksiksiz rehber"
+description: "Ethereum hesaplarını, kontratlarını, işlemlerini, ücretlerini ve araçlarını Solana'ya eşleyin, bir Solidity kontratını Anchor'a taşıyın ve iki ağdaki konsensüsü karşılaştırın."
+type: guide
+---
+
+Solana programları durum tutmaz, tek bir işlem birden fazla programı çağırabilir ve ücret baskısı yalnızca bir işlemin yazdığı hesaplarda yerel kalır. Bu rehber, Ethereum'un hesaplarını, kontratlarını, işlemlerini, ücretlerini ve araçlarını Solana karşılıklarıyla eşler, bir Solidity kontratını adım adım taşır ve iki ağın konsensüse nasıl ulaştığını karşılaştırır.
+
+## Genel bakış [#at-a-glance]
+
+Okurken bu tabloyu bir başvuru olarak kullanın. Her satır, bir Ethereum kavramını Solana karşılığını açıklayan bölüme bağlar.
+
+| Kavram | Ethereum | Solana |
+| --- | --- | --- |
+| [Konsensüs](#consensus) | Gasper: Casper-FFG artı LMD-GHOST | Alpenglow: Votor oylaması ve finalite |
+| [Finalite](#consensus) | Yaklaşık 13 dakika (iki epoch) | Yaklaşık 150 milisaniye |
+| [Durum](#accounts) | Her kontrat hesabının içindeki depolama | Programlara ait veri hesapları |
+| [Kullanıcı hesabı](#accounts) | Harici sahipli hesap (EOA) | System Program'a ait ve bir keypair tarafından kontrol edilen hesap |
+| [Akıllı kontrat](#programs) | Kod ve depolama içeren kontrat hesabı | Program: kendi durumu olmayan, çalıştırılabilir bir hesap |
+| [Hesap soyutlama](#accounts) | ERC4337 ve EIP-7702 | Temel protokolde ücret ödeyenler, birden fazla imzalayan ve PDA'lar |
+| [Validator yazılımı](#clients-and-nodes) | Bir yürütme istemcisi artı bir konsensüs istemcisi | Tek bir validator istemcisi |
+
+## Zihinsel model: programlar ve hesaplar [#mental-model]
+
+Ethereum'dan geçerken en büyük değişiklik hesap modelidir. Bir Solidity kontratı kodunu ve depolamasını tek bir adreste tutar. Solana programı ise durumsuzdur: kendisi hiçbir şey saklamaz ve her talimat, okuduğu ve yazdığı hesapları dışarıdan geçirir.
+
+Solana bu tasarımı işlemleri paralel çalıştırmak için kullanır. Her işlem hesaplarını önceden bildirir; böylece runtime, aynı hesaplara yazmayan işlemleri ayrı çekirdeklerde aynı anda yürütebilir.
+
+```mermaid
+flowchart TD
+    C["Counter contract<br/>One address holds everything."]
+    C -->|holds| C0["Code<br/>increment()"]
+    C -->|holds| C1["Storage<br/>count"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2afeb6ff4fa7">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm.svg" alt="On Ethereum, one contract address holds the code and the count." />
+</div>
+
+<p className="sol-caption">Ethereum'da tek bir kontrat adresi hem kodu hem de sayacı tutar.</p>
+
+```mermaid
+flowchart TD
+    P["Counter program<br/>increment instruction, no state"]
+    P -->|owns| P0["Counter account<br/>count: 3"]
+    P -->|owns| P1["Counter account<br/>count: 12"]
+    P -->|owns| P2["Counter account<br/>count: 40"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="4c02a197edd1">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+</div>
+
+<p className="sol-caption">Solana'da tek bir sayaç programı, istenen sayıda sayaç hesabına hizmet verir.</p>
+
+Kodda, Solidity kontratı `count` değişkenini durum değişkeni olarak tanımlar. Anchor programı ise bir `Counter` hesap türü tanımlar ve bu hesabı `Increment` bağlamında listeler. Hangi sayaç hesabının geçirileceğini çağıran seçer.
+
+```solidity Solidity
+contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+### Tek program, çok sayıda hesap
+
+Durumsuz programlar yeniden kullanılabilir. Ethereum'da her yeni ERC20 token'ı yeni bir kontrat dağıtımıdır. Solana'da yeni bir token, zaten dağıtılmış olan Token Program altında yeni bir **mint account**'tur. Mint account; arzı, ondalık basamakları ve token basma ya da dondurma yetkisine sahip olanı kaydeder.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once"]
+    P -->|owns| P0["Mint account<br/>Token A: supply, decimals, authorities"]
+    P -->|owns| P1["Mint account<br/>Token B: supply, decimals, authorities"]
+    P -->|owns| P2["Token accounts<br/>Each holder's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="3a0cc634824c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+</div>
+
+<p className="sol-caption">Token oluşturmak, Token Program'a tek bir işlem gönderir. Rust kodu yazmazsınız ve kontrat dağıtmazsınız.</p>
+
+```bash Terminal
+spl-token create-token
+```
+
+## Hesaplar [#accounts]
+
+Ethereum'da iki tür hesap vardır ve kontrat hesabı kendi depolamasını tutar. Solana'da her durum parçası, aynı beş alana sahip bir hesaptır. Bu bölüm iki modeli alan alan karşılaştırır.
+
+### Ethereum hesapları
+
+Her iki Ethereum hesap türünün de bir adresi vardır ve ETH tutabilir. Aralarındaki fark, onları neyin kontrol ettiğidir:
+
+<Columns cols={2}>
+<Card title="Harici sahipli hesap: Özel anahtarla kontrol edilir">
+
+- İşlemleri imzalar ve başlatır.
+- Bakiye ve nonce tutar.
+- EIP-7702 ile bir kontrata yetki devretmedikçe kodu yoktur.
+
+</Card>
+<Card title="Kontrat hesabı: Kodu tarafından kontrol edilir">
+
+- Bir işlem veya başka bir kontrat onu çağırdığında çalışır.
+- Kod ve depolama tutar.
+- Özel anahtarı yoktur, bu yüzden işlem başlatamaz.
+
+</Card>
+</Columns>
+
+| Alan | Açıklama |
+| --- | --- |
+| `nonce` | Hesabın gönderdiği işlem sayısı. Bir kontrat için, oluşturduğu kontrat sayısı. |
+| `balance` | Hesabın tuttuğu ETH, wei cinsinden. |
+| `codeHash` | Hesabın EVM kodunun hash'i. Yetki devri olmayan bir EOA'da boş kodun hash'i bulunur. |
+| `storageRoot` | Kontratın depolamasını tutan Merkle Patricia trie'nin kök hash'i. |
+
+### Solana hesapları
+
+Solana'da cüzdanlar, programlar, token bakiyeleri ve uygulama durumu hep birer [hesaptır](/developers/docs/core/accounts). Hesap bir dosya gibi çalışır: bir adresi vardır, bayt tutar ve runtime'a onu kimin değiştirebileceğini söyleyen meta veri taşır. Her hesabın aynı beş alanı vardır:
+
+| Alan | Açıklama |
+| --- | --- |
+| `lamports` | lamport cinsinden bakiye; SOL'un en küçük birimi. `balance` alanının karşılığıdır. |
+| `data` | Hesabın sakladığı bayt dizisi. Bir program için bu, çalıştırılabilir koddur veya koda bir işaretçidir. |
+| `owner` | Hesaba sahip olan program. `data` alanını yalnızca sahibi değiştirebilir veya lamport düşebilir. |
+| `executable` | Hesabın bir program olup olmadığı. |
+| `rent_epoch` | Eski alan. Rent tahsilatı devre dışı olduğundan alan artık değişmez. |
+
+Bu alanlardan üç kural çıkar:
+
+- **Programlar veriye sahiptir.** Bir program durumu sahip olduğu hesaplarda saklar ve runtime başka programlardan gelen yazma işlemlerini reddeder. Cüzdan, System Program'a ait bir hesaptır.
+- **Programlar adresleri kontrol edebilir.** [Program Derived Address (PDA)](/developers/docs/core/pda), bir program ID'sinden ve bir dizi seed'den türetilir ve özel anahtarı yoktur. Yalnızca onu türeten program adına imzalayabilir. PDA'lar Solidity mapping'lerinin yerini alır: her anahtar için bir adres türetin ve değeri o hesapta saklayın.
+- **Depolama için depozito gerekir.** Her hesap, veri boyutuyla orantılı bir minimum lamport bakiyesi tutar; buna [rent](/developers/docs/core/rent) denir. Rent, yinelenen bir ücret değil, iade edilebilir bir depozitodur: hesabı oluştururken ödersiniz ve hesabı kapattığınızda geri alırsınız.
+
+### Alan alan karşılaştırma
+
+Ethereum hesap alanlarının çoğunun Solana'da bir karşılığı vardır. İkisi birebir eşleşmez: nonce ve storage root.
+
+| Ethereum | Solana | Notlar |
+| --- | --- | --- |
+| `balance` | `lamports` | İkisi de yerel token bakiyesini tutar. |
+| `nonce` | Karşılığı yok | Solana işlemlerinin süresi hesap nonce'u ile değil, yakın tarihli bir blockhash ile dolar. |
+| `codeHash` | `executable` ve `data` | Bir program account executable olarak işaretlenir ve kodu saklar. |
+| `storageRoot` | Ayrı hesaplardaki `data` | Durum, programın sahip olduğu veri hesaplarında bulunur. |
+| Karşılığı yok | `owner` | Her Solana hesabı, onu kontrol eden programı belirtir. |
+
+### Hesap soyutlama
+
+Ethereum'da yalnızca bir EOA işlem başlatabilir ve gas öder; bu yüzden sponsorlu ücretler, toplu işlem ve özel imza kuralları ek altyapı gerektirir. ERC4337 bu altyapıyı ayrı bir EntryPoint kontratı, bundler'lar ve paymaster'lar aracılığıyla ekledi ve Mart 2023'te Ethereum mainnet'te devreye girdi. Mayıs 2025'teki Pectra yükseltmesinin parçası olan EIP-7702, bir EOA'nın kontrat koduna yetki devretmesini sağlar.
+
+Solana'nın işlem biçimi, ücret sponsorluğunu ve toplu işlemi ayrı bir standart olmadan karşılar. Özel imza kuralları için yine de, bir PDA üzerinden imzalayan bir cüzdan programı gerekir:
+
+<Columns cols={3}>
+<Card title="Ücreti herhangi bir cüzdan ödeyebilir" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Ücret ödeyen, işlemin imzalayanlarından biridir ve System Program'a ait bir hesap olmalıdır. Kullanıcı olması gerekmez; bu yüzden sponsorlu işlemler için paymaster kontratına gerek yoktur.
+
+</Card>
+<Card title="Birden fazla talimat ve imzalayan" href="/developers/docs/core/transactions" arrow>
+
+Tek bir işlem birden fazla talimat ve imza taşıyabilir; bu yüzden toplu işlem ve çok taraflı imza için bundler gerekmez.
+
+</Card>
+<Card title="Programlar PDA'lar adına imzalar" href="/developers/docs/core/pda" arrow>
+
+Bir program, PDA'ları adına `invoke_signed` ile imzalar; bu sayede token tutabilir ve özel yetkilendirme kuralları uygulayabilir.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Bir sınır kalıyor**
+
+Bir program işlem başlatamaz. Her işlemi harici bir imzalayan gönderir ve öder: bir kullanıcı, bir relayer veya bir backend servisi.
+
+</Note>
+
+## Programlar [#programs]
+
+[Program](/developers/docs/core/programs), çalıştırılabilir kodu tutan hesaptır. Her talimat okuduğu ve yazdığı hesapları belirtir ve runtime bu hesapları programa iletir:
+
+<Steps>
+<Step title="Talimat gelir">
+
+Bir program ID'si, bir hesap listesi ve instruction data bayt dizisi belirtir.
+
+</Step>
+<Step title="Runtime hesapları yükler">
+
+Runtime imzaları kontrol eder ve talimatın listelediği her hesabı yükler.
+
+</Step>
+<Step title="Program çalışır">
+
+Tek bir entrypoint; program ID'sini, hesapları ve instruction data'yı alır.
+
+</Step>
+<Step title="Değişiklikler işlenir">
+
+Runtime hesap değişikliklerini yalnızca sahiplik kuralları sağlanırsa ve her talimat başarılı olursa tutar.
+
+</Step>
+</Steps>
+
+- Program, `executable` değeri true olan bir hesaptır. Ona bir loader programı sahiptir.
+- Programlar, Solana'nın bytecode biçimi olan sBPF'ye derlenir. Çoğu Rust ile yazılır ve sBPF'yi hedefleyen bir LLVM backend'ine sahip her dil çalışır.
+- Durum hesaplarda bulunduğu için, dağıtılmış tek bir program yeniden dağıtılmadan istenen sayıda kullanıcıya ve varlığa hizmet verir.
+
+### Native programlar ve Solana Program Library
+
+Solana, çoğu uygulamanın yeniden yazmak yerine çağırdığı programlarla gelir. Native programlar temel işlevleri sağlar: System Program hesap oluşturur ve SOL transfer eder. Solana Program Library (SPL) token'ları ve ilgili işlevleri kapsar: Token Program token basar ve transfer eder, Associated Token Account Program ise her cüzdanın token account'unu türetilmiş bir adreste oluşturur.
+
+### Program yazma
+
+Çoğu ekip programları Rust ile, hesap doğrulama ve serileştirme kodu üreten bir framework olan [Anchor](https://www.anchor-lang.com/) ile yazar.
+
+Framework kullanılmadan yazılan bir Rust programı genellikle şu dosyalara bölünür:
+
+| Dosya | Amaç |
+| --- | --- |
+| `lib.rs` | Modülleri kaydeder |
+| `entrypoint.rs` | Programın giriş noktası |
+| `instruction.rs` | Program API'si ve instruction data (de)serileştirme |
+| `processor.rs` | Program mantığı |
+| `state.rs` | Hesap türleri ve durum (de)serileştirme |
+| `error.rs` | Programa özgü hatalar |
+
+### Dağıtma ve yükseltme
+
+Yerel bir validator veya Devnet üzerinde geliştirip test edin, ardından Mainnet'e dağıtın. İstemciler her cluster'a RPC endpoint'i üzerinden ulaşır. Herkese açık endpoint'ler paylaşımlıdır ve hız sınırlıdır; bu yüzden production'da bir RPC sağlayıcısı kullanın:
+
+| Cluster | RPC endpoint |
+| --- | --- |
+| Mainnet | `https://api.mainnet.solana.com` |
+| Testnet | `https://api.testnet.solana.com` |
+| Devnet | `https://api.devnet.solana.com` |
+| Localhost | `http://localhost:8899` |
+
+```bash Terminal
+solana program deploy <PROGRAM_FILEPATH>
+```
+
+Dağıtım, derlenmiş programı yükler ve bir program account oluşturur. O hesabın adresi, her talimatın başvurduğu program ID'sidir.
+
+Programlar varsayılan olarak yükseltilebilir. Programın yükseltme yetkilisi, program ID'si aynı kalırken kodu değiştirebilir; bu yüzden proxy kontratına gerek yoktur. Bir programı değiştirilemez yapmak için yükseltme yetkisini kaldırın:
+
+```bash Terminal
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+## İşlemler ve talimatlar [#transactions]
+
+[Talimat](/developers/docs/core/instructions), bir programa yapılan tek bir çağrıdır; bir Ethereum kontratındaki fonksiyon çağrısının karşılığıdır. [İşlem](/developers/docs/core/transactions), bir veya daha fazla talimatı, onları yetkilendiren imzalarla birlikte paketler.
+
+```mermaid
+flowchart LR
+    SIG["Signatures<br/>One per required signer. The first signer pays the fee."]
+    MSG["Message<br/>Everything the signers sign."]
+    MSG --> M0["Account addresses<br/>Every account the instructions read or write."]
+    MSG --> M1["Recent blockhash<br/>Expires the transaction after 150 blocks, about 30 seconds."]
+    MSG --> I0["Instruction 1: transfer tokens<br/>Program: Token Program<br/>Accounts: Source, destination, owner<br/>Data: Amount"]
+    MSG --> I1["Instruction 2: call your program<br/>Program: Your program ID<br/>Accounts: Accounts your program needs<br/>Data: Arguments"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9e5d95b775fd">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+</div>
+
+<p className="sol-caption">Bir işlem talimatlarını sırayla çalıştırır. Biri başarısız olursa işlemin tamamı başarısız olur.</p>
+
+<Columns cols={2}>
+<Card title="Ethereum işlemi">
+
+- Tek bir kontratı çağırır. Toplu işlem için multicall kontratı gerekir.
+- Tek göndericisi vardır. Her kontrat doğrudan çağıranını `msg.sender` olarak görür.
+- Göndericinin hesap nonce'una göre sıralanır.
+- Durum erişimini önceden bildirmek zorunda değildir.
+
+</Card>
+<Card title="Solana işlemi">
+
+- Her biri herhangi bir programa giden birden fazla talimat taşır ve bunları atomik olarak yürütür.
+- Birden fazla imzalayanı olabilir ve ücret ödeyenin kullanıcı olması gerekmez.
+- Yakın tarihli bir blockhash kullanır ve 150 blok sonra, yaklaşık 30 saniyede süresi dolar.
+- Yürütmeden önce okuduğu veya yazdığı her hesabı listeler.
+
+</Card>
+</Columns>
+
+### Cüzdandan finaliteye
+
+Solana'da herkese açık bir mempool yoktur. Bir RPC node'u işlemi doğrudan mevcut lidere ve programdaki sonraki liderlere iletir. İşlem, blockhash'inin süresi dolmadan dahil edilmezse istemci, yeni bir blockhash ile yeni bir işlem imzalar.
+
+<Steps>
+<Step title="Oluştur ve imzala">
+
+Uygulamanız işlemi oluşturur ve cüzdan imzalar.
+
+</Step>
+<Step title="RPC ile gönder">
+
+RPC node'u işlemi mevcut ve yaklaşan liderlere iletir.
+
+</Step>
+<Step title="Yürüt">
+
+Lider talimatları çalıştırır ve işlemi bir bloğa ekler.
+
+</Step>
+<Step title="Finalize et">
+
+Validator'lar oy verir ve blok, üretildikten yaklaşık 150 milisaniye sonra finalleşir.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Bir commitment seviyesi seçin**
+
+RPC okumaları ve onaylar, Ethereum'daki blok onaylarını saymanın yerini alan bir [`commitment`](/developers/docs/core/transactions/confirmation) seviyesi kabul eder. `processed`, node'un en yeni bloğudur ve yine de atlanabilir. `finalized`, finalizasyon sertifikası olan bir bloktur. `confirmed`, `finalized` ile aynı bloğu döndürür ve uyumluluk için korunur. Mal göndermeden, fon serbest bırakmadan veya uzlaşma kayıtları yazmadan önce `finalized` kullanın.
+
+</Note>
+
+### Diğer programları çağırma
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi), bir programın başka bir programdaki talimatı çağırmasıdır; bir Solidity kontratının başka bir kontratı çağırması gibi. Üç kural EVM'den farklıdır:
+
+- İşlem, yürütme başlamadan önce tüm çağrı zincirinin dokunduğu her hesabı listelemelidir.
+- Çağrılan program, yalnızca çağıranın sahip olduğu imzalayan ve yazılabilir yetkilerini alır ve aynı compute bütçesinden harcar.
+- Orijinal imzalayanlar çağrıyı kapsıyorsa `invoke` kullanın. Programınız PDA'larından biri adına imzalıyorsa `invoke_signed` kullanın.
+
+## Ücretler ve yerel ücret pazarları [#fees]
+
+Bir Solana işlemi en fazla üç tür maliyet öder. Tutarlar lamport cinsindendir: 1 SOL, 1.000.000.000 lamport'tur. Compute unit'ler gas'ın rolünü oynar.
+
+<Columns cols={3}>
+<Card title="Temel ücret">
+
+**5.000 lamport.** İmza başına alınır. Yarısı yakılır, yarısı validator'a gider.
+
+</Card>
+<Card title="Öncelik ücreti">
+
+**İsteğe bağlı.** Compute unit limiti çarpı belirlediğiniz compute unit fiyatı; compute unit başına mikro-lamport cinsinden. Tamamı bloğu üreten validator'a gider.
+
+</Card>
+<Card title="Rent">
+
+**İade edilebilir depozito.** Hesabın sakladığı bayt miktarına göre belirlenir. Hesabı kapattığınızda geri alırsınız.
+
+</Card>
+</Columns>
+
+### Yerel ücret pazarları
+
+Her işlem yazdığı hesapları bildirdiği için Solana, çekişmeyi hesap başına fiyatlar. Popüler bir NFT mint'i, mint'in hesaplarına yazan işlemler için öncelik ücretlerini yükseltir. Aynı blokta başka hesaplara dokunan bir USDC transferi olağan ücreti ödemeye devam eder. Ethereum'da yoğun tek bir kontrat, bloktaki tüm işlemler için temel ücreti yükseltebilir.
+
+Compute unit limitinin ve fiyatının nasıl ayarlanacağı için [ücretlere](/developers/docs/core/fees) bakın.
+
+## Tasarımda dikkate alınacak sınırlar [#limits]
+
+Solana, bir işlemin ve bir bloğun yapabileceklerini sınırlar. Taşınan bir tasarımı kod yazmadan önce bu sayılara göre kontrol edin. Blok sınırları özellik geçidine (feature gate) bağlıdır; bu yüzden güncel değerleri [compute budget](/developers/docs/core/fees/compute-budget) referansında doğrulayın.
+
+<Columns cols={3}>
+<Card title="İşlem boyutu">
+
+**1.232 bayt.** v1 işlem biçiminde 4.096 bayt.
+
+</Card>
+<Card title="İşlem başına compute">
+
+**1,4M compute unit.** Daha fazlasını talep edene kadar varsayılan, talimat başına 200.000'dir.
+
+</Card>
+<Card title="Blok başına compute">
+
+**50M compute unit.** Bloktaki tüm işlemler tarafından paylaşılır. Bu sınır slot süresiyle ölçeklenir.
+
+</Card>
+<Card title="Hesap başına compute">
+
+**20M compute unit.** Aynı hesaba yazan işlemler için blok başınadır. Bu sınır slot süresiyle ölçeklenir.
+
+</Card>
+<Card title="Talimat yığın derinliği">
+
+**5.** Üst düzey talimat artı dört iç içe CPI. SIMD-0268 etkinleştiğinde sınırı 9'a çıkarır.
+
+</Card>
+<Card title="Blockhash ömrü">
+
+**150 blok.** Yaklaşık 30 saniye. Sonrasında işlem artık dahil edilemez.
+
+</Card>
+</Columns>
+
+### Reentrancy
+
+Runtime, yaygın `A -> B -> A` reentrancy yolunu `ReentrancyNotAllowed` hatasıyla engeller; bu yüzden bunun için `nonReentrant` korumasına gerek yoktur. Bir program yığın derinliği ve compute sınırları içinde kendini doğrudan yine de çağırabilir. Risk başka yere kayar: çağıranlar programınıza geçirdikleri hesapları ve instruction data'yı seçer; bu yüzden her hesabı ve her CPI hedefini doğrulayın. [Program sınırlamalarının](/developers/docs/programs/limitations) tam listesine bakın.
+
+## Diller ve araçlar [#tooling]
+
+Çoğu EVM aracının Solana'da doğrudan bir karşılığı vardır.
+
+| EVM aracı | Solana karşılığı | Kullanım amacı |
+| --- | --- | --- |
+| Hardhat node, Anvil | [Solana Test Validator](https://docs.anza.xyz/cli/examples/test-validator), [Surfpool](https://github.com/txtx/surfpool) | Yerel bir ağ. Surfpool mainnet durumunu fork edebilir. |
+| Foundry testleri | [LiteSVM](https://github.com/LiteSVM/litesvm), [Mollusk](https://github.com/anza-xyz/mollusk) | Hızlı, süreç içi program testleri. |
+| Ethers, viem | [@solana/kit](https://github.com/anza-xyz/kit) | JavaScript'ten işlem oluşturma, imzalama ve gönderme. |
+| Remix | [Solana Playground](https://playground.solana.com) | Tarayıcıda program yazma ve dağıtma. |
+| ABI | Anchor IDL | Bir programın talimatlarının ve hesaplarının, istemci üretmek için kullanılan JSON açıklaması. |
+| Etherscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/), [Orb](https://orbmarkets.io/) | İşlemleri, hesapları ve programları inceleme. |
+| scaffold-eth | [create-solana-dapp](https://github.com/solana-foundation/create-solana-dapp) | Full-stack uygulama iskeleti oluşturma. |
+
+### Programlama dilleri
+
+Çoğu Solana programı Rust ile, genellikle hesap doğrulama ve serileştirmeyi yöneten [Anchor framework](https://www.anchor-lang.com/) ile yazılır.
+
+İstemci tarafında çoğu dil için SDK'lar bulunur:
+
+| Dil | SDK |
+| --- | --- |
+| JavaScript ve TypeScript | [@solana/kit](https://github.com/anza-xyz/kit) (eski: [@solana/web3.js](https://github.com/solana-foundation/solana-web3.js)) |
+| Rust | [solana_sdk](https://docs.rs/solana-sdk/latest/solana_sdk/) |
+| Python | [solana-py](https://github.com/michaelhly/solana-py) |
+| Go | [solana-go](https://github.com/solana-foundation/solana-go) |
+| Java | [solanaj](https://github.com/skynetcap/solanaj) |
+| C# | [Solnet](https://github.com/bmresearch/Solnet) |
+| C++ | [solcpp](https://github.com/mschneider/solcpp) |
+
+### Program kaynağını okuma
+
+Ethereum'da bir kontratın kaynak kodunu, deploy eden kişi doğruladıktan sonra Etherscan'de okursunuz. Solana'daki karşılığı [doğrulanmış
+build'lerdir](/developers/docs/programs/verified-builds). Yazar, programı
+deterministik olarak derler ve repository ile commit bilgisini onchain kaydeder.
+[OtterSec'in doğrulama
+servisi](https://github.com/otter-sec/solana-verified-programs-api), build'i bu
+repository'den yeniden üretir ve explorer'lar sonucu programın
+sayfasında gösterir. Doğrulanmış build'i olmayan bir program yalnızca bytecode gösterir. Onu
+doğrulanmamış bir kontrat gibi değerlendirin.
+
+## Solana'da Solidity kalıpları [#patterns]
+
+Çoğu Solidity deyiminin Solana'da bir karşılığı vardır, ancak çok azı satır satır
+çevrilebilir. Taşımayı planladığınız bir kontratı okurken bu eşlemeyi kullanın.
+
+| Solidity | Solana | Nasıl eşlenir |
+| --- | --- | --- |
+| `mapping` | Program Derived Address'ler | Seed'lerden her anahtar için bir hesap adresi türetin ve değeri o hesapta saklayın. |
+| `msg.sender` | `Signer` hesapları | Bir işlemin birden fazla imzalayanı olabilir ve ücreti ödeyen başka biri olabilir. Gerekli her signer'ı bir hesap olarak listeleyin ve kontrol edin. |
+| `constructor` | Bir initialize instruction'ı | Programın hesaplarını ayrı bir instruction içinde oluşturup doldurun ve iki kez çalışmasını engelleyin. |
+| `onlyOwner` | Signer ve adres kontrolleri | Yetkili adresini bir hesapta veya sabitte saklayın ve bu adresin imzalamasını zorunlu kılın. |
+| `view` fonksiyonları | İstemci tarafında hesap okumaları | Hesap verisi herkese açıktır. Programı çağırmadan RPC üzerinden alın ve çözümleyin. |
+| Proxy yükseltmeleri | Yükseltme yetkisi | Programlar varsayılan olarak yükseltilebilir. Aynı program ID'sine yeniden deploy edin veya programı değiştirilemez yapmak için yetkiyi kaldırın. |
+| `nonReentrant` | Hesap ve CPI doğrulaması | Runtime dolaylı reentrancy'yi engeller. Hesap sahiplerini, PDA seed'lerini ve çağırdığınız program ID'lerini doğrulayın. |
+| Bir ERC20 kontratı | Bir mint account | Token kodu deploy etmek yerine Token Program altında bir mint oluşturun. |
+
+### Mapping'ler PDA'ya dönüşür
+
+[Program Derived Address (PDA)](/developers/docs/core/pda), `mapping`'in sağladığı anahtardan değere
+aramayı sunar. Seed'ler anahtardır ve türetilen adresteki hesap değeri tutar. Bu örnekte
+`balance` dizesi ve signer'ın açık anahtarı, her kullanıcı için bir bakiye hesabı türetir:
+
+```solidity Solidity
+mapping(address => uint256) public balances;
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+## Bir Solidity kontratını taşıyın [#port-a-contract]
+
+Bu adım adım anlatım, küçük bir oylama kontratını taşır. Solidity sürümü, aday başına
+oy sayısını bir mapping'de saklar, aday listesini constructor'ında belirler
+ve oy vermek için tek bir fonksiyon sunar:
+
+```solidity
+contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}
+```
+
+<Steps>
+<Step title="Fonksiyonları instruction'lara eşleyin">
+
+Constructor `init_candidate` olur, `voteForCandidate` ise
+`vote_for_candidate` olur. Her instruction, hesaplarını listeleyen bir context alır.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Oyları saklayan hesabı tanımlayın">
+
+`votesReceived` mapping'ini bir `Candidate` hesap türüyle değiştirin. `InitSpace`,
+hesabın kaç bayta ihtiyaç duyduğunu hesaplar.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}
+```
+
+</Step>
+<Step title="Her aday için bir hesap türetin">
+
+PDA seed'i olarak aday adını kullanın. `init` hesabı oluşturur, `payer`
+rent depozitosunu öder ve `space` discriminator için 8 bayt ekler; discriminator,
+Anchor'ın türünü belirlemek için her hesabın başına yazdığı etikettir. Bir seed en fazla
+32 bayt tutar, bu yüzden daha uzun adların hash'ini alın. Gösterilmeyen `VoteCandidate` context'i,
+`init` yerine `mut` ile aynı seed'leri kullanır.
+
+```rust
+#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Kimlerin aday ekleyebileceğini kısıtlayın">
+
+Bir Solidity constructor'ı, deploy eden kişi için bir kez çalışır. Bir Solana
+instruction'ını herkes çağırabilir, bu nedenle `init_candidate` signer'ın owner olup olmadığını kontrol eder. Bu kontrol
+hem constructor'ın hem de `onlyOwner`'ın yerini tutar. `OnlyOwnerError`, gösterilmeyen özel bir
+hata enum'udur.
+
+```rust
+const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}
+```
+
+</Step>
+<Step title="Deploy edin ve oy verin">
+
+`anchor init` ile bir proje oluşturun, program kodunu ekleyin ve `OWNER`
+sabitini testlerinizi çalıştıran cüzdanın adresine ayarlayın. `anchor build` çalıştırın,
+ardından yerel bir validator'a deploy etmek ve bir testten `init_candidate` ile
+`vote_for_candidate`'i çağırmak için `anchor test` çalıştırın. [İlk
+programınızı oluşturun](/developers/docs/programs/build-first-program) bu
+iş akışını adım adım gösterir.
+
+</Step>
+<Step title="Sonuçları okuyun">
+
+`Candidate` hesaplarını istemciden alın. Bir Anchor testinde
+`program.account.candidate.all()`, her adayı oy sayısıyla birlikte döndürür.
+
+</Step>
+</Steps>
+
+<Note>
+
+**View fonksiyonlarına ne oldu?**
+
+`validCandidate` artık gerekli değil: aday hesabı yoksa `vote_for_candidate`
+başarısız olur. `votesReceived` getter'ı, `Candidate` hesabını doğrudan okuyan
+istemciye taşınır.
+
+</Note>
+
+## Güvenlik kontrol listesi [#security]
+
+Reentrancy, bir EVM güvenlik incelemesinde standart bir maddedir. Solana'da ana
+maddeler hesap ve CPI doğrulamasıdır, çünkü çağıranlar ilettikleri hesapları ve
+instruction data'yı kontrol eder. Taşınan bir programı deploy etmeden önce her maddeyi kontrol edin.
+
+- Her hesabın owner'ını, adresini veya PDA seed'lerini, discriminator'ını ve veri
+  uzunluğunu, ayrıca instruction içindeki diğer hesaplarla ilişkisini doğrulayın.
+- Her yetkiyi açık bir signer veya doğrulanmış bir PDA olarak zorunlu kılın. Örtük bir
+  `msg.sender` yoktur.
+- Instruction ayrı bakiyeler, vault'lar veya config hesapları bekliyorsa yinelenen
+  mutable hesapları reddedin.
+- Çağıranın bir programı veya hesabı değiştirememesi için CPI hedeflerini beklenen
+  program ID'lerine sabitleyin.
+- Başlatmanın iki kez çalışmasını engelleyin, özellikle `init_if_needed` gibi
+  yardımcılarla.
+- Hesapları lamport'larını boşaltarak ve durumu kapalı olarak işaretleyerek kapatın;
+  böylece aynı işlem içinde yeniden canlandırılamazlar.
+- Checked math kullanın ve token ondalık basamaklarının, mint adreslerinin ve Token
+  Program'ın Solidity varsayımlarınızla eşleştiğini doğrulayın.
+- Hesap değiştirmeyi, signer taklidini, keyfi CPI program ID'lerini, yinelenen
+  yazılabilir hesapları, yeniden başlatmayı, hesap kapatmayı ve CPI sonrası eski
+  okumaları test edin.
+
+## Konsensüs ve finality [#consensus]
+
+Ethereum ve Solana, Proof of Stake (PoS) kullanır: validator'lar blok üretme ve bunlara oy verme
+hakkını kazanmak için token stake eder. İki zincir, validator'ların nasıl uzlaşmaya
+vardığı ve bir bloğun kesinleşmesinin ne kadar sürdüğü bakımından farklılaşır.
+
+<Columns cols={2}>
+<Card title="Ethereum finality">
+
+**~13 dakika.** Gasper altında iki epoch boyunca attestation'lar.
+
+</Card>
+<Card title="Solana finality">
+
+**~150 milisaniye.** Alpenglow altında bir veya iki tur Votor oyu.
+
+</Card>
+</Columns>
+
+### Ethereum: Gasper
+
+Ethereum, Proof of Work ile başladı ve Eylül 2022'de Merge ile Proof of Stake'e geçti.
+Konsensüs algoritması Gasper iki bölümü birleştirir:
+
+- **LMD-GHOST**, fork choice kuralıdır. Birkaç blok yarıştığında validator'lar
+  attestation yayınlar ve zincir, her validator'ın en son attestation'ı sayılarak,
+  arkasında en fazla stake bulunan dalı izler.
+- **Casper-FFG**, finality gadget'tır. Stake'in üçte ikisi iki epoch boyunca attestation
+  verdiğinde checkpoint bloklarını önce justified, sonra finalized olarak işaretler.
+
+### Solana: Alpenglow
+
+Alpenglow, Solana'nın konsensüs protokolüdür. Oylama bileşeni **Votor**,
+bir bloğu bir veya iki tur oylamada kesinleştirir:
+
+<Steps>
+<Step title="Leader bir blok üretir">
+
+Slot için planlanan validator bir blok oluşturur ve Turbine ile yayınlar.
+
+</Step>
+<Step title="Validator'lar oy verir">
+
+Validator'lar oyları doğrudan birbirine gönderir. Oylar, blokların içindeki
+işlemler değildir.
+
+</Step>
+<Step title="Oylar bir sertifika oluşturur">
+
+Oylar, stake ağırlıklı bir sertifikada toplanır: tek turda stake'in %80'i veya iki turun
+her birinde stake'in %60'ı.
+
+</Step>
+<Step title="Blok kesinleşir">
+
+Finalization sertifikası olan bir blok kesindir. Bunu geri almak, stake'in %20'sinden
+fazlasının protokole karşı hareket etmesini gerektirir.
+
+</Step>
+</Steps>
+
+Alpenglow, Ekim 2026'da Mainnet'te Tower BFT'nin yerini aldı. Tower BFT, Proof of History'yi (PoH)
+ortak saat olarak kullanan ve oyları onchain işlemler olarak kaydeden bir Practical Byzantine
+Fault Tolerance (PBFT) varyantıydı. Votor bu oylama katmanının yerini aldı ve Proof of History
+artık validator'ların uzlaşmaya varma biçiminin bir parçası değildir.
+
+Alpenglow'un ikinci bir bileşeni olan **Rotor** planlanmıştır ve henüz canlı değildir.
+Solana blokları hâlâ ağaç tabanlı yayın protokolü Turbine ile yayar.
+Rotor, leader ile diğer validator'lar arasındaki ağ atlamalarını azaltan tek bir relay
+katmanıyla onun yerini alacak.
+
+<Note>
+
+**Uygulamanız için ne değişir**
+
+İşlemleri imzalama, gönderme ve okuma aynı şekilde çalışır ve finality daha erken
+gelir. Hangi seviyeyi beklemeniz gerektiği için [commitment seviyelerine](#transactions)
+bakın.
+
+</Note>
+
+| Rol | Ethereum | Solana |
+| --- | --- | --- |
+| Sybil direnci | Proof of Stake (2022'den önce Proof of Work) | Proof of Stake |
+| Finality | Casper-FFG checkpoint'leri | Votor sertifikaları |
+| Oylama ve fork choice | LMD-GHOST attestation'ları | Votor oyları (Alpenglow öncesinde PoH'li Tower BFT) |
+| Blok yayılımı | Gossip | Turbine (Rotor planlanıyor) |
+
+## İstemciler ve node'lar [#clients-and-nodes]
+
+Her iki ağda da birden fazla validator istemcisi vardır; bu, bir uygulamadaki bir hatanın
+verebileceği zararı sınırlar. Yazılımın nasıl bölündüğü konusunda farklılaşırlar.
+
+<Columns cols={2}>
+<Card title="Ethereum: Validator başına iki istemci">
+
+- Bir execution client işlemleri alır, EVM'de çalıştırır ve state'i
+  tutar.
+- Bir consensus client Proof of Stake'i çalıştırır ve execution client'ın
+  doğruladığı bloklar üzerinde uzlaşır.
+
+</Card>
+<Card title="Solana: Validator başına tek istemci">
+
+- Tek bir validator istemcisi işlemleri yürütür, blok üretir ve oy verir.
+
+</Card>
+</Columns>
+
+### Validator istemcileri
+
+Her istemciyi çalıştıran Ethereum validator'larının payı
+[clientdiversity.org](https://clientdiversity.org/#distribution) adresinde izlenir.
+
+| Ağ ve rol | İstemciler |
+| --- | --- |
+| Ethereum execution | Geth (Go), Nethermind (C#), Besu (Java), Erigon (Go), Reth (Rust) |
+| Ethereum consensus | Lighthouse (Rust), Prysm (Go), Teku (Java), Nimbus (Nim), Lodestar (TypeScript) |
+| Solana validator | Agave (Rust), Jito-Solana (Rust, Agave'nin bir fork'u), Firedancer (C), Sig (Zig) |
+
+### Node türleri
+
+Ethereum, node'ları ne kadar geçmiş sakladıklarına göre sınıflandırır: full, archive ve
+light. Solana ise onları oy verip vermemelerine göre sınıflandırır. İşlem hacmi, her node'un
+tüm ledger'ı tutmasını pratik olmaktan çıkardığı için geçmiş harici arşivlerden sunulur.
+
+| Rol | Ethereum | Solana |
+| --- | --- | --- |
+| Konsensüste oy verir | Full node çalıştıran validator | Oy veren validator |
+| Uygulama okumalarını karşılar ve işlemleri gönderir | Bir RPC endpoint'inin arkasındaki full veya archive node | RPC node: her bloğu doğrular ve oy vermez |
+| Tam geçmişi tutar | Archive node | Bigtable destekli veri ambarları veya Old Faithful gibi harici arşivler |
+| Yalnızca blok başlıklarını doğrular | Light node | Yaygın olarak kullanılan bir karşılığı yok |
+
+Her iki zincirdeki uygulamalar genellikle bir RPC sağlayıcısı üzerinden okur ve yazar.
+Bazı sağlayıcılar hem Ethereum'a hem de Solana'ya hizmet verir. [Solana RPC
+sağlayıcıları listesine](https://solana.com/rpc) bakın.
+
+## Sonraki adımlar [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC Standartları" href="/developers/docs/migrate-to-solana/ethereum/standards">
+
+Taşıdığınız standardın Solana karşılığını bulun.
+
+</Card>
+<Card title="Solana'da ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Token Program ile token oluşturun ve transfer edin.
+
+</Card>
+<Card title="Hızlı başlangıç" href="/developers/docs/quickstart" arrow>
+
+Solana'da ilk işlemlerinizi gönderin.
+
+</Card>
+</Columns>

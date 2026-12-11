@@ -1,0 +1,253 @@
+---
+title: أحداث Anchor
+sidebarTitle: "أحداث Anchor"
+description:
+  تعريف أحداث Anchor وإصدارها وفك ترميزها والاشتراك فيها وإدارة إصداراتها واختبارها، مع إرشادات حول اقتطاع السجلات وأحداث CPI.
+type: guide
+prerequisites:
+  - /developers/docs/programs
+  - /developers/docs/programs/idls
+related:
+  - /developers/docs/core/transactions/transaction-introspection
+---
+
+أحداث Anchor هي سجلات مُنمَّطة ومُسلسلة بصيغة Borsh ومُدرجة ضمن IDL الخاص بالبرنامج.
+تتيح للعملاء تفسير نشاط البرنامج دون الحاجة إلى تحليل رسائل السجل
+المقروءة بشريًا.
+
+الأحداث مفيدة للفهرسة والإشعارات، لكنها ليست حالة البرنامج.
+خزّن أي قيمة يحتاج البرنامج إلى قراءتها مجددًا في حساب، وتعامل
+مع الأحداث بوصفها سجلًا مشتقًا من معاملة ناجحة.
+
+## تعريف حدث وإصداره
+
+أضف `#[event]` إلى بنية struct واستدعِ `emit!` بعد نجاح تغيير الحالة.
+
+```rust lib.rs
+use anchor_lang::prelude::*;
+
+// Replace with your program ID (`anchor keys sync` sets it for you)
+declare_id!("11111111111111111111111111111111");
+
+#[program]
+pub mod payments {
+    use super::*;
+
+    pub fn record_payment(ctx: Context<RecordPayment>, amount: u64) -> Result<()> {
+        emit!(PaymentRecorded {
+            authority: ctx.accounts.authority.key(),
+            amount,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct RecordPayment<'info> {
+    pub authority: Signer<'info>,
+}
+
+#[event]
+pub struct PaymentRecorded {
+    pub authority: Pubkey,
+    pub amount: u64,
+}
+```
+
+يكتب `emit!` بايتات الحدث باستخدام استدعاء النظام `sol_log_data` في سولانا. تعرض
+سجلات المعاملة النتيجة على الشكل `Program data: <base64>`. تبدأ القيمة المرمّزة
+بمعرّف الحدث (discriminator) متبوعًا بحقوله المُسلسلة بصيغة Borsh.
+
+اجعل الأحداث مركّزة. فالسلاسل النصية والمتجهات الكبيرة تستهلك موارد الحوسبة،
+وتزيد من حجم بيانات المعاملة الوصفية، وتكون أكثر عرضة للتأثر باقتطاع السجلات.
+
+## الاختيار بين أحداث السجل وأحداث CPI
+
+يدعم Anchor مسارين لإصدار الأحداث:
+
+| المسار        | موقع التخزين                  | المفاضلة                                               |
+| ----------- | --------------------------------- | ------------------------------------------------------ |
+| `emit!`     | سجلات بيانات البرنامج                 | أبسط وأقل تكلفة، لكن قد يتم اقتطاع السجلات         |
+| `emit_cpi!` | instruction data الداخلية من استدعاء CPI | بيانات وصفية أكثر متانة، مع حسابات وموارد حوسبة إضافية |
+
+لاستخدام أحداث CPI، فعّل الميزة `event-cpi` في Anchor:
+
+```toml Cargo.toml
+[dependencies]
+anchor-lang = { version = "1.1.2", features = ["event-cpi"] }
+```
+
+ثم أضف التعليق التوضيحي `#[event_cpi]` إلى بنية حسابات التعليمة، وأصدر الحدث
+من معالج يكون اسم متغير السياق فيه `ctx`:
+
+```rust lib.rs
+pub fn record_payment(ctx: Context<RecordPayment>, amount: u64) -> Result<()> {
+    emit_cpi!(PaymentRecorded {
+        authority: ctx.accounts.authority.key(),
+        amount,
+    });
+    Ok(())
+}
+
+#[event_cpi]
+#[derive(Accounts)]
+pub struct RecordPayment<'info> {
+    pub authority: Signer<'info>,
+}
+```
+
+يضيف `#[event_cpi]` حساب صلاحية الحدث وحساب البرنامج الحالي المطلوبين
+لاستدعاء CPI الذاتي الموقّع. لا يمكن استهلاك أحداث CPI عبر اشتراك أحداث السجل
+في Anchor؛ بل اجلب المعاملة وفك ترميز التعليمة الداخلية المطابقة
+بدلًا من ذلك.
+
+<Info>
+  **اعتمد دفتر الأستاذ مصدرًا للحقيقة**
+
+  قد يقتطع مزودو RPC سجلات البرنامج. إذا كان فقدان حدث ما سيؤثر على
+  الأرصدة أو الصلاحيات أو أي سير عمل آخر حرج للصحة، فاستخلص
+  النتيجة من حسابات البرنامج أو من instruction data الخاصة بالمعاملة. استخدم الأحداث
+  لجعل الفهرسة فعّالة، وليس بوصفها السجل الوحيد للحالة.
+</Info>
+
+## الاشتراك من TypeScript
+
+عميل Anchor الحالي لـ TypeScript هو `@anchor-lang/core`. يمكن لنسخة `Program`
+مُنشأة من IDL الخاص بالبرنامج فك ترميز أحداث السجل المطابقة وتسليمها
+عبر اشتراك سجلات RPC:
+
+```ts
+const listenerId = program.addEventListener(
+  "paymentRecorded",
+  (event, slot, signature) => {
+    console.log({ event, slot, signature });
+  },
+  "confirmed"
+);
+
+// Remove the websocket subscription when it is no longer needed.
+await program.removeEventListener(listenerId);
+```
+
+مرّر اسم الحدث بصيغة camelCase (`"paymentRecorded"`)، لأن عميل TypeScript
+يوحّد أسماء IDL. لن يتطابق اسم بصيغة PascalCase أبدًا وسيفشل بصمت. كما أن
+`event.name` المُفكَّك بصيغة camelCase أيضًا. تتلقى دالة الاستدعاء بيانات الحدث المُفكَّكة،
+و slot، وتوقيع المعاملة. تغطي الاشتراكات فقط السجلات التي تُسلَّم
+أثناء نشاط الاتصال. احفظ التواقيع التي عولجت واملأ المعاملات الفائتة
+بعد انقطاع الاتصال إذا كان المستهلك يحتاج إلى سجل كامل.
+
+## فك ترميز سجلات المعاملات المجلوبة
+
+لملء البيانات الفائتة والفحص لمرة واحدة، اجلب معاملة ومرّر كل حمولة
+`Program data:` إلى مُرمِّز الأحداث:
+
+```ts
+const transaction = await connection.getTransaction(signature, {
+  commitment: "confirmed",
+  maxSupportedTransactionVersion: 1
+});
+
+if (!transaction?.meta || transaction.meta.err) {
+  throw new Error("Transaction was not found or did not succeed");
+}
+
+for (const log of transaction.meta.logMessages ?? []) {
+  const prefix = "Program data: ";
+  if (!log.startsWith(prefix)) continue;
+
+  const decoded = program.coder.events.decode(log.slice(prefix.length));
+  if (decoded) console.log(decoded.name, decoded.data);
+}
+```
+
+يتيح `maxSupportedTransactionVersion: 1` للـ RPC إرجاع المعاملات القديمة legacy
+والإصدار 0 والإصدار 1. مع قيمة أدنى، يفشل جلب معاملة من الإصدار 1
+مع الخطأ `-32015` (إصدار المعاملة غير مدعوم).
+
+قد تستدعي المعاملة عدة برامج. في المحلل الإنتاجي، تتبّع حدود السجل
+`Program <address> invoke` و`success` أو استخدم محلل أحداث Anchor
+حتى لا يُفكَّك إدخال `Program data:` الخاص ببرنامج آخر على أنه لبرنامجك.
+يمكن للمعاملات الفاشلة أن تحتفظ بسجلات وتعليمات داخلية من أعمال اكتملت
+قبل حدوث الخطأ، لذا ارفض دائمًا البيانات الوصفية للمعاملة التي تحمل قيمة `err` غير فارغة
+قبل فهرسة أي من شكلي الحدث. يجري اشتراك السجلات في Anchor هذا الفحص
+قبل تسليم دالة استدعاء الحدث.
+
+بالنسبة لحدث `emit_cpi!`، حدّد موضع CPI الذاتي في `meta.innerInstructions`،
+وتأكد من أن معرّف برنامجه هو برنامجك، ثم فك ترميز instruction data الخاصة به بصيغة base58. وقبل إزالة أي بايتات، تحقق من
+[`EVENT_IX_TAG_LE`](https://github.com/solana-foundation/anchor/blob/v1.1.2/lang/src/event.rs#L1-L3) الخاص بـ Anchor:
+
+```ts
+import bs58 from "bs58";
+
+const EVENT_IX_TAG_LE = Buffer.from("e445a52e51cb9a1d", "hex");
+const instructionData = Buffer.from(bs58.decode(innerInstruction.data));
+
+if (!instructionData.subarray(0, 8).equals(EVENT_IX_TAG_LE)) {
+  // This is an ordinary self-CPI, not an emit_cpi! event.
+  continue;
+}
+
+const eventData = instructionData.subarray(8).toString("base64");
+const decoded = program.coder.events.decode(eventData);
+```
+
+يمنع التحقق من معرّف البرنامج والوسم معًا اعتبار استدعاء CPI ذاتي عادي
+حدثًا عن طريق الخطأ.
+
+## إدارة إصدارات مخططات الأحداث
+
+افتراضيًا، يشتق Anchor معرّف حدث (discriminator) من 8 بايتات من اسم الحدث.
+كما يدعم Anchor معرّفًا صريحًا عبر
+`#[event(discriminator = ...)]`. يجب أن تبقى المعرّفات فريدة ضمن
+البرنامج وثابتة لكل عميل يفك ترميز الحدث.
+
+يؤدي تغيير حقول بنية مُصدَرة إلى تغيير تخطيط Borsh الخاص بها. عند إجراء تغيير
+جذري في المخطط، عرّف حدثًا جديدًا مثل `PaymentRecordedV2` بدلًا من
+تغيير `PaymentRecorded` بصمت. واصل إصدار الحدث القديم خلال فترة الترحيل
+إذا كانت أدوات الفهرسة الحالية لا تزال تعتمد عليه.
+
+بالنسبة إلى البيانات القابلة للتطور، فضّل الحقول ذات العرض الثابت والمعرّفات التي تتيح
+لأداة الفهرسة جلب بيانات حساب أكثر ثراءً بشكل منفصل. انشر IDL المحدّث قبل ترقية البرنامج أو
+معها حتى يتمكن المستهلكون من فك ترميز الحدث الجديد فورًا.
+
+## اختبار الأحداث
+
+اختبر العقد المُفكَّك، لا سلسلة base64. سجّل المستمع قبل
+إرسال التعليمة، وتحقق من الحقول المُفكَّكة وتوقيع المعاملة،
+وأزل المستمع دائمًا:
+
+```ts
+let listenerId = 0;
+const received = new Promise<{
+  event: { authority: PublicKey; amount: BN };
+  signature: string;
+}>((resolve) => {
+  listenerId = program.addEventListener(
+    "paymentRecorded",
+    (event, _slot, signature) => resolve({ event, signature }),
+    "confirmed"
+  );
+});
+
+try {
+  const signature = await program.methods.recordPayment(new BN(500)).rpc();
+  const result = await received;
+
+  assert.equal(result.signature, signature);
+  assert.equal(result.event.amount.toString(), "500");
+} finally {
+  await program.removeEventListener(listenerId);
+}
+```
+
+اختبر أيضًا أن أداة الفهرسة تتجاهل بايتات الأحداث المحتفظ بها في البيانات الوصفية
+للمعاملات الفاشلة، وأضف بيانات اختبار ثابتة لكل إصدار مدعوم من الأحداث. إذا كنت تستخدم
+`emit_cpi!`، فاختبر فك الترميز من `innerInstructions` لأن مستمعي السجلات لا
+يتلقون تلك الأحداث مباشرةً.
+
+## قراءات إضافية
+
+- [توثيق أحداث Anchor](https://www.anchor-lang.com/docs/features/events)
+- [عميل Anchor لـ TypeScript](https://www.anchor-lang.com/docs/clients/typescript)
+- [الشيفرة المصدرية لماكرو أحداث Anchor](https://github.com/solana-foundation/anchor/blob/master/lang/attribute/event/src/lib.rs)
+- [إرسال تنبيهات Telegram من أحداث Anchor](https://youtu.be/B9IFkFjB5qI) (فيديو، 5:49)

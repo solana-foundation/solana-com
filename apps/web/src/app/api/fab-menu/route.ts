@@ -56,7 +56,7 @@ const EXPLORE_MENU = {
       { title: "Cookbook", href: "/developers/cookbook" },
       { title: "Templates", href: "/developers/templates" },
       { title: "Developer hub", href: "/developers" },
-      { title: "Chain migration", href: "/developers/migrate-to-solana" },
+      { title: "Chain migration", href: "/developers/docs/migrate-to-solana" },
       { title: "RPC docs", href: "/developers/docs/rpc" },
     ],
     business: [

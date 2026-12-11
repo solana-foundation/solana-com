@@ -8,6 +8,7 @@
 import type { Metadata } from "next";
 import { loadMergedMessages, resolveLocale } from "@workspace/i18n/messages";
 import { getAlternates } from "@workspace/i18n/alternates";
+import { defaultLocale } from "@workspace/i18n/config";
 import { config } from "@/lib/config";
 import { reader } from "@/lib/reader";
 import { fetchCategoryByPath } from "@/lib/category-data";
@@ -17,6 +18,7 @@ import { isPublishedReport } from "@/lib/keystatic/report-status";
 import { contentDocumentToPlainText } from "@/lib/content-renderer";
 import { createUpgradeSocialImage } from "@/lib/upgrades/social-image";
 import { isPublishedUpgrade } from "@/lib/keystatic/upgrade-status";
+import { hasLocalizedContent } from "@/lib/content-paths";
 import { createDefaultSocialImage } from "@solana-com/ui-chrome/social-image";
 
 const { publicUrl, siteMetadata, social } = config;
@@ -40,7 +42,9 @@ function getPublicAlternates(path: string, locale: string) {
 }
 
 function getPublicPageUrls(path: string, locale: string) {
-  const alternates = getPublicAlternates(path, locale);
+  const alternates = hasLocalizedContent(path)
+    ? getPublicAlternates(path, locale)
+    : { canonical: toPublicUrl(path), languages: undefined };
 
   return {
     alternates,
@@ -315,7 +319,7 @@ export async function newsPostMetadata(
       url: canonicalUrl,
       type: "article",
       siteName: siteMetadata.title,
-      locale: resolvedLocale,
+      locale: defaultLocale,
       images: ogImage
         ? [{ url: ogImage, width: 1200, height: 630, alt: title }]
         : undefined,
@@ -434,7 +438,6 @@ export async function reportMetadata(
   slug: string,
   locale?: string,
 ): Promise<Metadata> {
-  const resolvedLocale = resolveLocale(locale);
   const report = await reader.collections.reports.read(slug);
 
   if (!report || !isPublishedReport(report)) {
@@ -445,7 +448,7 @@ export async function reportMetadata(
   const description = seoDescription(report.description);
   const { alternates, canonicalUrl } = getPublicPageUrls(
     `/reports/${slug}`,
-    resolvedLocale,
+    resolveLocale(locale),
   );
   const ogImage = report.image?.src || siteMetadata.socialShare;
 
@@ -486,7 +489,7 @@ export async function reportMetadata(
       url: canonicalUrl,
       type: "article",
       siteName: siteMetadata.title,
-      locale: resolvedLocale,
+      locale: defaultLocale,
       images: ogImage
         ? [{ url: ogImage, width: 1200, height: 630, alt: title }]
         : undefined,
@@ -552,7 +555,6 @@ export async function podcastShowMetadata(
   podcastSlug: string,
   locale?: string,
 ): Promise<Metadata> {
-  const resolvedLocale = resolveLocale(locale);
   const podcast = await fetchPodcastBySlug(podcastSlug);
 
   if (!podcast) {
@@ -566,7 +568,7 @@ export async function podcastShowMetadata(
   );
   const { alternates, canonicalUrl } = getPublicPageUrls(
     `/podcasts/${podcastSlug}`,
-    resolvedLocale,
+    resolveLocale(locale),
   );
 
   return {
@@ -579,7 +581,7 @@ export async function podcastShowMetadata(
       url: canonicalUrl,
       type: "website",
       siteName: siteMetadata.title,
-      locale: resolvedLocale,
+      locale: defaultLocale,
       images: podcast.coverImage ? [podcast.coverImage] : [fallbackImage()],
     },
     twitter: {
@@ -612,7 +614,6 @@ export async function podcastEpisodeMetadata(
   episodeId: string,
   locale?: string,
 ): Promise<Metadata> {
-  const resolvedLocale = resolveLocale(locale);
   const podcast = await fetchPodcastBySlug(podcastSlug);
   const episode = await fetchEpisodeById(episodeId, podcastSlug);
 
@@ -628,7 +629,7 @@ export async function podcastEpisodeMetadata(
   const episodePath = `/podcasts/${podcastSlug}/episodes/${episode.slug}`;
   const { alternates, canonicalUrl } = getPublicPageUrls(
     episodePath,
-    resolvedLocale,
+    resolveLocale(locale),
   );
   const image = episode.thumbnailUrl || podcast.coverImage || null;
 
@@ -642,7 +643,7 @@ export async function podcastEpisodeMetadata(
       url: canonicalUrl,
       type: "article",
       siteName: siteMetadata.title,
-      locale: resolvedLocale,
+      locale: defaultLocale,
       images: image ? [image] : [fallbackImage()],
       audio: episode.audioUrl ? [episode.audioUrl] : undefined,
       publishedTime: episode.publishedDate || undefined,
@@ -740,7 +741,7 @@ export async function upgradeMetadata(
       url: canonicalUrl,
       type: "article",
       siteName: siteMetadata.title,
-      locale: resolvedLocale,
+      locale: defaultLocale,
       publishedTime: entry.publishedAt ?? undefined,
       authors: [authorName],
       images: [socialImage],

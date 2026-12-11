@@ -1,0 +1,293 @@
+---
+title: Übersicht
+description: Architektur und Datenfluss des Private-Channels-Protokolls
+---
+
+<Warning>
+  OtterSec hat Private Channels auditiert (drei Berichte vom 2. September 2026 zu
+  den Commits `977327b` und `d2a25b3`), und Cantina hat es erneut geprüft
+  (19. Oktober 2026, Commit `641a5f1b`); die Berichte befinden sich im Ordner
+  [`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits)
+  des Repositorys. Diese Dokumentation bezieht sich auf den Commit `c9e2240`, die Quelle des Devnet-Programms,
+  und viele Fixes für die Audit-Findings wurden erst danach übernommen. Lassen Sie den exakten Commit
+  und die Konfiguration, die Sie bereitstellen, prüfen, bevor Sie sie mit echten Geldern verwenden.
+</Warning>
+
+<Info>
+  **Ein Deployment einer Instanz geplant?** Gehen Sie zum [Operator-Leitfaden](/developers/docs/tools/private-channels/operators). **Integration in eine
+  bestehende Instanz?** Gehen Sie zum
+  [Quickstart](/developers/docs/tools/private-channels/quickstart/installation). Diese Seite
+  ist die Architekturreferenz für beide Zielgruppen.
+</Info>
+
+## Architektur
+
+Private Channels besteht aus vier Komponenten: zwei Onchain-Solana-Programmen
+(Escrow und Withdraw) und zwei Offchain-Diensten (Gateway und Auth Service).
+Zusammen bilden sie ein State-Channel-Protokoll, bei dem die Gelder im Mainnet liegen,
+Transfers aber offchain abgewickelt werden.
+
+### Escrow-Programm
+
+Das Escrow-Programm ist ein Onchain-Solana-Programm, das eingezahlte SPL-Token
+verwahrt. Es ist der Vertrauensanker des Systems: Alle Gelder liegen letztlich im
+Escrow, bis ein Operator einen gültigen Sparse-Merkle-Tree-Ausschlussnachweis vorlegt, um sie
+freizugeben.
+
+- Programm-ID: `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- Diese ID wird über `declare_id!()` in die Programm-Binärdatei kompiliert. Offchain-Dienste
+  lesen dieselbe ID zur Kompilierzeit aus dem generierten Client-Crate, nicht
+  aus einer Umgebungsvariable.
+- Verwaltet die PDAs `Instance`, `AllowedMint` und `Operator`
+- Anweisungen: `CreateInstance`, `AllowMint`, `BlockMint`, `AddOperator`,
+  `RemoveOperator`, `SetNewAdmin`, `Deposit`, `ReleaseFunds`, `ResetSmtRoot`
+
+### Withdraw-Programm
+
+Das Withdraw-Programm läuft im Private-Channel-Netzwerk, nicht im Solana Mainnet.
+Nutzer rufen `WithdrawFunds` auf, um ihr Token-Guthaben im Channel zu verbrennen. Dieser Burn
+gibt nicht automatisch Gelder frei; er signalisiert dem Operator, dass eine
+Auszahlung aussteht. Der Operator ruft dann `ReleaseFunds` im Escrow-Programm
+mit einem gültigen SMT-Nachweis auf, um die Abwicklung abzuschließen.
+
+- Programm-ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Diese ID wird in die Programm-Binärdatei kompiliert. Offchain-Dienste lesen dieselbe
+  ID zur Kompilierzeit aus dem generierten Client-Crate, nicht aus einer Umgebungs-
+  variable.
+
+### Gateway
+
+Das Gateway ist ein Solana-JSON-RPC-kompatibler Proxy, der Client-Anfragen an
+den Write-Node des Channel-Netzwerks (für das Senden von Transaktionen) und den Read-Node (für
+Abfragen) weiterleitet. Es wird über Umgebungsvariablen konfiguriert: `GATEWAY_PORT`,
+`GATEWAY_WRITE_URL`, `GATEWAY_READ_URL`.
+
+Health-Endpunkte (keine Authentifizierung erforderlich):
+
+- `GET /health` - Liveness-Check; gibt `200 {"status":"ok"}` zurück
+- `GET /ready` - tiefgehender Readiness-Check, prüft Write- und Read-Nodes; gibt
+  `200 {"status":"ready"}` oder `503 {"status":"degraded"}` zurück
+
+#### RPC-Methoden-Routing und Zugriff
+
+Das Gateway leitet `sendTransaction` an den Write-Node und alle anderen Methoden an
+den Read-Node weiter. Anfragen über 64 KB werden mit HTTP 413 abgelehnt. Ist
+die Authentifizierung aktiviert, wird der Methodenzugriff über die JWT-Rolle gesteuert. Die
+vollständige Methodenmatrix finden Sie unter **[Authentifizierung & Rollen](/developers/docs/tools/private-channels/concepts/auth)**.
+
+### Auth Service
+
+Der Auth Service ist eine optionale Komponente, die HS256-JWTs (24 Stunden
+Gültigkeit) für die Zugriffskontrolle des Gateways ausstellt. Er wird aktiviert, wenn die Umgebungsvariable
+`JWT_SECRET` gesetzt ist. Ohne sie akzeptiert das Gateway alle Verbindungen.
+
+JWT-Claims: `sub` (Nutzer-UUID), `role` (`"user"` oder `"operator"`), `iss`
+(`"private-channel-auth"`), `aud` (`"private-channel-gateway"`), `exp` (Unix-
+Timestamp). `iss` und `aud` werden durch die JWT-Konfiguration des Gateways validiert,
+nicht in die Claims-Struktur der Anwendung deserialisiert: Nur `sub`, `role` und
+`exp` stehen dem Code der Anwendungsschicht zur Verfügung.
+
+Rollen:
+
+- `user` - Zugriff auf eigene verifizierte Wallets beschränkt; kann `getBlock`,
+  `getTransaction` oder `simulateTransaction` nicht aufrufen
+- `operator` - umgeht alle Eigentumsprüfungen; voller Zugriff auf RPC-Methoden; muss
+  in der Datenbank eingerichtet sein (keine Selbstbedienungs-Eskalation)
+
+### Streamer
+
+Der Streamer ist ein WebSocket-Server, der Channel-Statusaktualisierungen in Echtzeit an
+verbundene Clients sendet, sodass kein Polling der RPC nötig ist. Er fragt
+PostgreSQL nach Statusänderungen ab. Er ist Teil des Docker-Compose-Basis-Stacks, nicht
+des Devnet-Stacks, den dieser Leitfaden bereitstellt; siehe die
+[Konfigurationsreferenz](/developers/docs/tools/private-channels/operators/configuration#service-port-reference).
+
+- Port: `8902`, konfigurierbar über `STREAMER_PORT`
+- Verbindung: `ws://localhost:8902`
+- Health-Endpunkt: `GET /health` - gibt `503` zurück, wenn eine interne Poll-Schleife
+  länger als 30 Sekunden stehen bleibt
+
+<Warning>
+  Das WebSocket-Event-Schema ist noch nicht öffentlich dokumentiert. Details zur Implementierung finden Sie in
+  [`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs),
+  bis eine formale Dokumentation verfügbar ist.
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## Transaktions-Pipeline
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+An das Gateway gesendete Transaktionen durchlaufen eine fünfstufige Pipeline, bevor
+ihr Status festgeschrieben wird:
+
+1. **Dedup** - filtert doppelte Transaktionen, bevor sie in die Pipeline gelangen
+2. **SigVerify** - validiert Transaktionssignaturen anhand des öffentlichen Schlüssels
+   des Signer
+3. **Sequencer** - ordnet gültige Transaktionen deterministisch, um eine
+   kanonische Historie zu erstellen
+4. **Executor** - führt Transaktionen gegen die Konten-Schicht des Channels aus
+   (BOB Cache + AccountsDB) und aktualisiert Guthaben offchain
+5. **Settler** - schreibt akkumulierte Transaktionsergebnisse in PostgreSQL fest und
+   aktualisiert den Redis-Cache; erzeugt neue Blockhashes für den nächsten Blockzyklus.
+   Das Mainnet-Settlement (Aufruf von `ReleaseFunds`) übernimmt separat der
+   Dienst `operator-private-channel`
+
+## Hauptmerkmale
+
+### Datenschutz
+
+Transfers zwischen Channel-Teilnehmern werden nicht im Solana Mainnet aufgezeichnet. Nur
+Einzahlungen (Eintritt in den Channel) und finale Auszahlungen (Verlassen des Channels)
+erscheinen onchain. Identitäten der Gegenparteien und Transferbeträge sind für
+externe Beobachter während des Channel-Betriebs nicht sichtbar.
+
+### Performance
+
+Die Offchain-Pipeline nimmt die Blockzeit von Solana aus dem kritischen Pfad.
+Transfers werden bestätigt, wenn der Sequencer sie verarbeitet, nicht wenn ein Solana-Block
+bestätigt wird. Das ermöglicht Finalität im Sub-Sekunden-Bereich und einen Durchsatz jenseits der nativen
+TPS von Solana für Transfers auf App-Ebene.
+
+### Settlement
+
+Jede Auszahlung wird durch einen Onchain-Sparse-Merkle-Tree-Nachweis geschützt. Der SMT-
+Root wird in `Instance.withdrawal_transactions_root` im Escrow-Programm gespeichert.
+Wenn `ReleaseFunds` aufgerufen wird, verifiziert das Programm zuerst einen Ausschlussnachweis für
+eine ungesehene Nonce gegen den aktuellen Onchain-Root und anschließend einen separaten
+Inklusionsnachweis für diese Nonce gegen den vom Aufrufer übergebenen neuen Root. Erst wenn
+beide Prüfungen bestanden sind, speichert es den neuen Root, was Double-Spending selbst dann
+unmöglich macht, wenn ein Operator-Schlüssel kompromittiert wird.
+
+## Sicherheitsmodell
+
+**Admin-Schlüssel** - steuert die Erstellung von Instanzen (`CreateInstance`) und die Einrichtung von
+Operatoren (`AddOperator` / `RemoveOperator`). Die Kompromittierung des Admin-Schlüssels
+ermöglicht die beliebige Einrichtung von Operatoren. `SetNewAdmin` überträgt die Admin-Befugnis
+unwiderruflich in einem einzigen Schritt; schützen Sie den Admin-Schlüssel entsprechend.
+
+**Operator-Schlüssel** - können `ReleaseFunds` und `ResetSmtRoot` aufrufen. Sie können
+keine Gelder ohne gültigen SMT-Ausschlussnachweis gegen den aktuellen Onchain-
+Root freigeben. Die Onchain-Prüfung `verify_smt_exclusion_proof` ist die letzte Verteidigungslinie
+gegen unbefugte Auszahlungen: Ein kompromittierter Operator-Schlüssel allein
+reicht nicht aus, um den Escrow zu leeren.
+
+**SMT-Root** - onchain in `Instance.withdrawal_transactions_root` gespeichert.
+Wird bei jedem `ReleaseFunds`-Aufruf atomar aktualisiert. Da jeder Nachweis eine
+ungesehene Nonce referenzieren muss, ist Double-Spending desselben Channel-Guthabens
+selbst bei kompromittiertem Operator-Schlüssel unmöglich.
+
+**Baumrotation** - `Instance.current_tree_index` verfolgt die Baum-Epochen. Wenn
+`ResetSmtRoot` aufgerufen wird, erhöht es den Baumindex und macht alle
+Nonces der vorherigen Baum-Epoche ungültig, sodass neue Settlement-
+Zyklen mit einer sauberen Ausgangslage starten.
+
+## Sicherheit der Betriebsschlüssel
+
+<Warning>
+  Die Offchain-Dienste verwenden ihre eigene Signer-Terminologie, die nichts mit
+  den im Sicherheitsmodell oben beschriebenen Onchain-Admin-/Operator-Berechtigungen zu tun hat.
+  `ADMIN_PRIVATE_KEY` ist für jeden Operator-Dienst erforderlich und zahlt
+  Transaktions-Fees; ein separater, optionaler `OPERATOR_PRIVATE_KEY` liefert die
+  Onchain-Operator-Signatur für `ReleaseFunds` und `ResetSmtRoot` und greift
+  auf den Wert von `ADMIN_PRIVATE_KEY` zurück, wenn er nicht gesetzt ist. Legen Sie den Admin-Schlüssel der Protokoll-
+  Instanz (verwendet für `CreateInstance` / `AddOperator` / `SetNewAdmin`)
+  niemals in einer der beiden Variablen ab und machen Sie ihn zur Laufzeit nicht zugänglich; bewahren Sie diesen Schlüssel kalt und offline auf.
+</Warning>
+
+`ReleaseFunds` und `ResetSmtRoot` erfordern zwei Onchain-Signaturen: den Fee Payer
+(aus `ADMIN_PRIVATE_KEY`) und die Authority des Operator-PDA (aus
+`OPERATOR_PRIVATE_KEY` oder `ADMIN_PRIVATE_KEY`, falls dieser nicht gesetzt ist). Die Devnet-Anleitung
+dieses Deployment-Leitfadens legt das generierte Operator-keypair in
+`ADMIN_PRIVATE_KEY` ab und lässt `OPERATOR_PRIVATE_KEY` ungesetzt, sodass dasselbe keypair
+beide Signer-Rollen erfüllt. Behandeln Sie den Schlüssel, der in `ADMIN_PRIVATE_KEY` landet, mit
+den gleichen Schutzmaßnahmen wie den privaten Schlüssel einer Hot Wallet:
+
+- Speichern Sie ihn nur in der per gitignore ausgeschlossenen `.env`-Datei, niemals in `.env.devnet` oder einer
+  eingecheckten Konfiguration
+- Erwägen Sie bei Produktions-Deployments einen Secrets Manager (AWS Secrets Manager,
+  HashiCorp Vault) statt einer Umgebungsvariable im Klartext
+- Das keypair des Protokoll-Instanz-Admins (verwendet für den Aufruf von `AddOperator` /
+  `SetNewAdmin`) sollte kalt aufbewahrt werden; es wird nur beim Einrichten der Instanz
+  und beim Bereitstellen von Operatoren benötigt, nicht zur Laufzeit
+
+`SetNewAdmin` überträgt Admin-Rechte **unwiderruflich in einer einzigen Transaktion**:
+Der aktuelle Admin hat ohne Mitwirkung des neuen Admins keine Möglichkeit zur Wiederherstellung. Rufen Sie es
+nicht auf, ohne die Zieladresse zu überprüfen.
+
+## Nächste Schritte
+
+<Columns cols={2}>
+  <Card
+    title="Quickstart"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Richten Sie Ihre Umgebung ein und generieren Sie TypeScript-Clients.
+  </Card>
+  <Card title="Channels" href="/developers/docs/tools/private-channels/concepts/channels">
+    Erfahren Sie mehr über Teilnehmer und den Lebenszyklus eines Channels.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    Erfahren Sie, wie Auszahlungsnachweise onchain verifiziert werden.
+  </Card>
+  <Card
+    title="Anweisungen"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    Vollständige Referenz der Anweisungen aller Programme.
+  </Card>
+</Columns>

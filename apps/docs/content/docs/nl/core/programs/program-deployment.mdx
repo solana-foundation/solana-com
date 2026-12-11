@@ -1,0 +1,107 @@
+---
+title: Programma-deployment
+sidebarTitle: "Programma-deployment"
+description: Solana-programma's deployen, upgraden en verifiëren.
+type: reference
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/builtin-programs
+  - /developers/docs/core/transactions
+---
+
+<Info>
+  **Samenvatting**
+
+  Programma's die via loader-v3 zijn gedeployed, kunnen worden geüpgraded zolang er een upgrade authority is
+  ingesteld. Als je de authority intrekt, wordt het programma onveranderlijk. Behandelt het
+  upgrademechanisme, de deployment- en upgrade-instructies van loader-v3, buildverificatie
+  en de beschikbare loader-programma's.
+</Info>
+
+## Programma's deployen
+
+<Columns cols={2}>
+  <Card title="Native Rust" href="/developers/docs/programs/deploying">
+    Deploy met de Solana CLI via `solana program deploy`.
+  </Card>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs/quickstart/local">
+    Deploy met het Anchor-framework via `anchor program deploy`.
+  </Card>
+</Columns>
+
+## Programma's upgraden
+
+Om een programma te upgraden moet een account de upgrade authority bezitten (meestal het
+account dat het programma oorspronkelijk [heeft gedeployed](/developers/docs/programs/deploying)).
+Tijdens deployment of upgrade wordt nieuwe bytecode geüpload naar een tijdelijk buffer
+account en vervolgens naar het programdata account geschreven. Als je de upgrade authority
+op `None` zet, wordt het programma onveranderlijk en zijn verdere
+updates voorgoed uitgesloten.
+
+### Upgrademechanisme
+
+Wanneer
+[`UpgradeableLoaderInstruction::Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)
+wordt verwerkt, doet de runtime het volgende:
+
+1. Controleert of het Program account beschrijfbaar is en eigendom is van loader-v3.
+2. Controleert of het Buffer account een `Buffer`-status bevat met de juiste
+   authority.
+3. Controleert of het `upgrade_authority_address` van het ProgramData account overeenkomt en
+   niet `None` is.
+4. Controleert of het programma niet al in het huidige slot is gedeployed
+   (`clock.slot != slot`).
+5. Laadt en verifieert de nieuwe ELF-bytes uit de buffer.
+6. Kopieert de nieuwe bytecode uit de buffer naar het ProgramData account en
+   zet de resterende bytes op nul.
+7. Vult het ProgramData account aan tot rent-exemption.
+8. Leegt het buffer account (zet lamports op 0) en kort de data in.
+9. De nieuwe versie gaat in het volgende slot in werking (`deployment_slot + 1`).
+
+Het `Program` account zelf (de status en de `programdata_address`-pointer)
+verandert niet tijdens een upgrade. Alleen de bytecode en slot-metadata van het
+`ProgramData` account worden bijgewerkt.
+
+## Naslag voor loader-v3-instructies
+
+Loader-v3 (BPF Loader Upgradeable) is de huidige standaardloader voor het deployen van
+programma's op Solana.
+
+| Instructie                                                                                                  | Beschrijving                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`InitializeBuffer`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L454)      | Zet de status van een buffer account op `Buffer` met de opgegeven authority. Mislukt als het al is geïnitialiseerd.                                                                                                                                        |
+| [`Write`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L469)                 | Schrijft bytes op de opgegeven offset in een buffer account. De authority moet ondertekenen.                                                                                                                                                               |
+| [`DeployWithMaxDataLen`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L498)  | Maakt een nieuw programma aan: leidt het ProgramData-adres af, maakt het ProgramData account aan via CPI naar de System Program, verifieert en deployt de ELF uit de buffer, stelt de status van het Program account in en markeert het als uitvoerbaar.                   |
+| [`Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)               | Vervangt de bytecode in het ProgramData account van een bestaand programma door de inhoud van een buffer.                                                                                                                                                            |
+| [`SetAuthority`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L835)          | Wijzigt de authority van een Buffer of ProgramData account. Als je dit op ProgramData op `None` zet, wordt het programma onveranderlijk. De Buffer-authority kan niet op `None` worden gezet.                                                                            |
+| [`SetAuthorityChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L892)   | Zoals `SetAuthority`, maar vereist dat ook de nieuwe authority de transactie ondertekent.                                                                                                                                                            |
+| [`Close`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L960)                 | Sluit een buffer, niet-geïnitialiseerd of ProgramData account door de lamports over te maken naar een ontvanger. Bij het sluiten van ProgramData wordt ook een `Closed`-tombstone naar de programmacache geschreven. Een programma dat in het huidige slot is gedeployed, kan niet worden gesloten. |
+| [`ExtendProgram`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1058)        | Vergroot de allocatie van het ProgramData account met extra bytes. Permissionless: geen enkele authority ondertekent en de betaler financiert de extra rent. Sinds [SIMD-0431](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0431-minimum-extend-program-size.md) moet elke aanroep minimaal 10.240 bytes toevoegen, tenzij het account daarmee tot de maximale grootte wordt uitgebreid. `solana program extend` en `solana program deploy` (wanneer een upgrade meer ruimte nodig heeft) sturen deze instructie. |
+| [`ExtendProgramChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1071) | Zoals `ExtendProgram`, maar de upgrade authority moet ondertekenen. Feature-gated: de feature is niet actief op Mainnet en Devnet, waardoor de instructie mislukt met `InvalidInstructionData`.                                                            |
+
+## Programma's verifiëren
+
+Solana ondersteunt [verifieerbare builds](/developers/docs/programs/verified-builds), waarmee
+gebruikers kunnen controleren of de onchain bytecode van een programma overeenkomt met de openbare broncode.
+Het Anchor-framework biedt
+[ingebouwde ondersteuning](https://www.anchor-lang.com/docs/verifiable-builds) voor
+verifieerbare builds.
+
+Om de verificatiestatus van een gedeployed programma te controleren, zoek je het program-ID
+op in de
+[Solana Explorer](https://explorer.solana.com/address/PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY),
+of gebruik je de
+[Solana Verifiable Build CLI](https://github.com/solana-foundation/solana-verifiable-build)
+om onchain programma's zelfstandig te verifiëren.
+
+## Loader-programma's
+
+| Loader                     | Adres                                       | Upgradeable                         | Beschrijving                                           |
+| -------------------------- | --------------------------------------------- | ----------------------------------- | ----------------------------------------------------- |
+| **Native Loader**          | `NativeLoader1111111111111111111111111111111` | Alleen via een upgrade van de validator-software | Is eigenaar van builtins (System, Vote, Compute Budget) en andere loaders |
+| **BPF Loader (v1)**        | `BPFLoader1111111111111111111111111111111111` | Nee (loaderbeheer uitgeschakeld)     | Legacy-programma's                                       |
+| **BPF Loader (v2)**        | `BPFLoader2111111111111111111111111111111111` | Nee (loaderbeheer uitgeschakeld)     | Legacy-programma's                                       |
+| **BPF Loader Upgradeable** | `BPFLoaderUpgradeab1e11111111111111111111111` | Ja, als er een upgrade authority is ingesteld    | Is eigenaar van alle nieuw gedeployde programma's                      |

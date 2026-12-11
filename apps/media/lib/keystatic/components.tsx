@@ -633,6 +633,11 @@ const featureActivationStatus = block({
       label: "Feature address",
       description: "The Solana feature account address to check",
     }),
+    label: fields.text({
+      label: "Label",
+      description:
+        "Optional name shown before the statuses, e.g. SIMD-0670, invoke_signed_v2. Use it when an upgrade has several gates.",
+    }),
   },
   ContentView: (props) => (
     <div
@@ -646,7 +651,7 @@ const featureActivationStatus = block({
       }}
     >
       <strong style={{ color: "#14161c", display: "block" }}>
-        Feature activation status
+        {props.value.label || "Feature activation status"}
       </strong>
       {props.value.featureAddress && (
         <code

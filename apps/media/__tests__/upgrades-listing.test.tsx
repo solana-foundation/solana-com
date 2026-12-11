@@ -36,6 +36,8 @@ function upgrade(
     metrics: [],
     release: null,
     order: null,
+    phases: [],
+    simds: [],
   };
 }
 
@@ -47,7 +49,9 @@ const protocol: ReleaseGroup = {
   expectedDate: null,
   overview: null,
   clients: [{ name: "New validator", version: "", url: null }],
+  tentative: false,
   upgrades: [],
+  simds: [],
 };
 
 describe("upgrade listing", () => {
@@ -106,6 +110,115 @@ describe("upgrade listing", () => {
     expect(markup.indexOf("Agave 4.1")).toBeGreaterThan(betaIndex);
     expect(markup).toContain("1 release");
     expect(markup).toContain('<h4 class="m-0');
+  });
+
+  it("leads with the soonest versions and lists completed ones newest first", () => {
+    const live = [upgrade("feat-live", "live")];
+    const markup = render([
+      { ...protocol, key: "done-old", name: "Done Old", upgrades: live },
+      { ...protocol, key: "done-new", name: "Done New", upgrades: live },
+      {
+        ...protocol,
+        key: "next",
+        name: "Next Version",
+        upgrades: [upgrade("feat-next", "pending_activation")],
+      },
+      {
+        ...protocol,
+        key: "later",
+        name: "Later Version",
+        status: "planned",
+        upgrades: [upgrade("feat-later", "in_development")],
+      },
+      {
+        ...protocol,
+        key: "unscheduled",
+        name: "Unscheduled",
+        kind: null,
+        status: null,
+        clients: [],
+        upgrades: [upgrade("feat-someday", "planned")],
+      },
+    ]);
+
+    const order = [
+      "Next Version",
+      "Later Version",
+      "Unscheduled",
+      "Completed",
+      "Done New",
+      "Done Old",
+    ].map((text) => markup.indexOf(text));
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("keeps an article's SIMDs off its row", () => {
+    const markup = render([
+      {
+        ...protocol,
+        upgrades: [
+          {
+            ...upgrade("simpler-deploys", "planned"),
+            simds: [
+              {
+                number: "SIMD-0648",
+                title: "Unbound LoaderV3 instruction data",
+                url: "https://github.com/example/simd/pull/648",
+              },
+              { number: "SIMD-0685", title: "Remove ExtendProgram", url: null },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    expect(markup).not.toContain("SIMD-0648");
+    expect(markup).not.toContain("SIMD-0685");
+  });
+
+  it("lists every SIMD in the version, linking covered ones to their guide", () => {
+    const markup = render([
+      {
+        ...protocol,
+        name: "Solana 2.0",
+        simds: [
+          {
+            number: "SIMD-0504",
+            title: "Stricter shred validation",
+            url: "https://github.com/example/simd/pull/504",
+            guide: null,
+          },
+          {
+            number: "SIMD-0648",
+            title: "Unbound LoaderV3 instruction data",
+            url: null,
+            guide: { slug: "simpler-deploys", title: "Simpler deploys" },
+          },
+        ],
+      },
+    ]);
+
+    expect(markup).toContain("All SIMDs in Solana 2.0 (2)");
+    expect(markup).toContain("Stricter shred validation");
+    expect(markup).toContain('Covered in <a href="/upgrades/simpler-deploys"');
+    expect(markup).toContain('href="https://github.com/example/simd/pull/504"');
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain("(opens in a new tab)");
+  });
+
+  it("dims a version whose scope is still to be decided", () => {
+    const markup = render([
+      {
+        ...protocol,
+        status: "planned",
+        tentative: true,
+        upgrades: [upgrade("later", "planned")],
+      },
+    ]);
+
+    expect(markup).toContain("To be decided");
+    expect(markup).toContain("opacity-60");
   });
 
   it("hides the stage filter when every upgrade is in the same stage", () => {

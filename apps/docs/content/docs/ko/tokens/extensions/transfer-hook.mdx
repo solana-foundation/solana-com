@@ -1,0 +1,3060 @@
+---
+date: 2023-02-01T00:00:00Z
+title: Transfer Hook 확장 기능 사용 방법
+sidebarTitle: "Transfer Hook 확장 기능 사용 방법"
+description:
+  "Transfer Hook 확장 기능과 Transfer Hook Interface를 사용하면 토큰이 전송될 때마다 커스텀 명령어 로직을 실행하는 Mint Account를 만들 수 있습니다."
+keywords:
+  - token 2022
+  - token extensions
+  - token program
+difficulty: intermediate
+tags:
+  - token 2022
+  - token extensions
+"og:title": "Token Extensions: Transfer Hook"
+"twitter:title": "Token Extensions: Transfer Hook"
+anchorAliases:
+  fallback-instruction: instruction-discriminator
+  build-and-deploy-program: build-the-program
+---
+
+이를 통해 다음과 같은 새로운 토큰 전송 활용 사례를 구현할 수 있습니다.
+
+- NFT 로열티 강제 적용
+- 토큰을 받을 수 있는 지갑의 블랙리스트 또는 화이트리스트 관리
+- 토큰 전송에 커스텀 수수료 적용
+- 커스텀 토큰 전송 이벤트 생성
+- 토큰 전송에 대한 통계 추적
+- 그 외 다양한 활용
+
+이를 구현하려면 개발자는
+[Transfer Hook Interface](https://www.solana-program.com/docs/transfer-hook-interface)
+를 구현하는 프로그램을 빌드하고, Transfer Hook 확장 기능을 활성화한 Mint Account를 초기화해야 합니다.
+
+Mint Account의 토큰이 관련된 모든 토큰 전송마다 Token
+Extensions 프로그램은 cross-program invocation (CPI)을 통해 Transfer Hook 프로그램의
+명령어를 실행합니다.
+
+<Info>
+
+Token Extensions 프로그램이 Transfer Hook 프로그램에 CPI를 보낼 때, 최초 전송에 사용된 모든 계정은
+읽기 전용 계정으로 변환됩니다. 즉, 발신자의
+서명자 권한은 Transfer Hook 프로그램까지 확장되지 않습니다.
+
+이러한 설계는 Transfer Hook 프로그램의 악의적인 사용을 방지하기 위한 것입니다.
+
+</Info>
+
+이 가이드에서는 Anchor 프레임워크로 Transfer Hook 프로그램을 만듭니다.
+네이티브 프로그램에서도 Transfer Hook Interface를 구현할 수 있습니다. Anchor에 대한
+자세한 내용은 [anchor-lang.com](https://www.anchor-lang.com/)에서 확인하세요.
+
+<Info>
+
+이 가이드의 프로그램은 Anchor 1.1.2를 사용하며 사용자의 로컬 환경에서 실행됩니다. 하나의 Anchor 프로젝트에서
+단계별로 빌드합니다. 먼저 hello-world 훅, 카운터, 그리고 wSOL 수수료를 부과하는 훅을 만듭니다.
+각 단계의 TypeScript 테스트는 해당 훅을 사용하는 민트를 생성하고
+로컬 validator에서 전송합니다. 먼저
+[프로젝트 설정](#set-up-the-project)부터 시작하세요.
+
+</Info>
+
+## Transfer Hook Interface 개요
+
+Transfer Hook Interface를 사용하면 개발자가 특정 Mint
+Account의 모든 토큰 전송마다 실행되는 커스텀
+명령어 로직을 구현할 수 있습니다.
+
+Transfer Hook Interface는 다음
+[명령어](https://github.com/solana-program/transfer-hook/blob/main/interface/src/instruction.rs)를 지정합니다.
+
+- `Execute`: Token Extension 프로그램이 모든
+  토큰 전송마다 호출하는 명령어입니다.
+- `InitializeExtraAccountMetaList` (선택 사항): 커스텀 `Execute` 명령어에 필요한 추가 계정
+  목록을 저장하는 계정을 생성합니다.
+- `UpdateExtraAccountMetaList` (선택 사항): 기존 목록을 덮어써서
+  추가 계정 목록을 업데이트합니다.
+
+인터페이스를 사용해 `InitializeExtraAccountMetaList`
+명령어를 구현하는 것은 기술적으로 필수가 아닙니다. 이 계정은 Transfer Hook 프로그램의 어떤 명령어로든
+생성할 수 있습니다.
+
+다만 이 계정의 program-derived address (PDA)는 다음
+seed를 사용해 파생해야 합니다.
+
+- 하드코딩된 문자열 "extra-account-metas"
+- Mint Account 주소
+- Transfer Hook 프로그램 ID
+
+<CodeGroup>
+
+```js title="Web3.js v3"
+const [pda] = await PublicKey.findProgramAddress(
+  [Buffer.from("extra-account-metas"), mint.publicKey.toBytes()],
+  program.programId // transfer hook program ID
+);
+```
+
+<LegacyWeb3jsNotice />
+
+```js title="Web3.js (legacy)"
+const [pda] = PublicKey.findProgramAddressSync(
+  [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+  program.programId // transfer hook program ID
+);
+```
+
+</CodeGroup>
+
+`Execute` 명령어에 필요한 추가 계정을 미리 정의된 PDA에 저장하면, 이 계정들이
+클라이언트에서 토큰 전송 명령어에 자동으로 추가될 수 있습니다.
+
+## 프로젝트 설정
+
+[Quickstart](/developers/docs/quickstart)에 나온 대로 Rust, Solana CLI, Anchor CLI, Node.js, Yarn을 설치하세요. 이 가이드는 Anchor CLI
+1.1.2와 Solana CLI 3.1.10에서 테스트되었으며, 이는 AVM이 Anchor 1.1.2와 함께 설치하는 릴리스입니다.
+
+<Steps titleSize="h3">
+
+<Step title="프로젝트 생성">
+
+단일 파일 프로그램과 Mocha 테스트로 Anchor 프로젝트를 생성합니다.
+
+```bash Terminal
+anchor init transfer-hook --template single --test-template mocha --package-manager yarn
+cd transfer-hook
+```
+
+`--package-manager yarn`은 설치 프로그램에 포함된 Yarn으로 프로젝트를 설정합니다. 이 옵션이 없으면 `anchor init`은
+pnpm, Yarn, npm 중 처음 발견한 것을 사용합니다. 프로그램은 `programs/transfer-hook/src/lib.rs`에 있고 테스트는
+`tests/transfer-hook.ts`에 있습니다. 이 가이드의 각 예제는 이 두 파일 중 하나 또는 둘 모두를 교체합니다.
+
+</Step>
+
+<Step title="Rust 의존성 추가">
+
+프로그램 폴더에서 `anchor-spl`과 Transfer Hook Interface용 크레이트를 추가합니다. 이 버전들은 Anchor
+1.1.2와 동일한 Solana 3.x 크레이트를 기반으로 빌드됩니다.
+
+```bash Terminal
+cd programs/transfer-hook
+cargo add anchor-spl@1.1.2 spl-transfer-hook-interface@2.1.0 spl-tlv-account-resolution@0.11.4 spl-discriminator@0.5.2
+cd ../..
+```
+
+그런 다음 `programs/transfer-hook/Cargo.toml`의 `idl-build` 기능에
+`anchor-spl/idl-build`를 추가하세요. 추가하지 않으면 `anchor build`가
+`Building IDL failed`와 함께 실패합니다.
+
+```toml programs/transfer-hook/Cargo.toml
+[features]
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+```
+
+</Step>
+
+<Step title="TypeScript 패키지 추가">
+
+테스트는 `@solana/web3.js` 1.x에서 동작하는 `@solana/spl-token`으로
+토큰 명령어를 빌드합니다.
+
+```bash Terminal
+yarn add @solana/web3.js@1 @solana/spl-token@^0.4.15
+```
+
+</Step>
+
+</Steps>
+
+각 예제의 테스트는 다음 명령으로 실행합니다.
+
+```bash Terminal
+anchor test --validator legacy
+```
+
+`anchor test`는 프로그램을 빌드하고, 로컬 validator를 시작하고, 프로그램을 배포한 뒤
+`tests/transfer-hook.ts`를 실행하고 validator를 중지합니다.
+`--validator legacy`를 사용하면 로컬 validator는 `solana-test-validator`입니다. 이 플래그가 없으면 Anchor 1.1.2는
+Surfpool을 시작하며, Surfpool 1.7.0에서는 wSOL 수수료 예제의
+전송이 `Blockhash not found`로 실패합니다.
+
+<Warning>
+
+`anchor build` 또는 `anchor test`가
+`Platform tools v1.52 is incompatible with SBPFv3`와 함께 중단된다면, AVM 없이 Solana CLI 4.3 이상을 사용 중인 것입니다
+([첫 번째 프로그램 빌드](/developers/docs/programs/build-first-program#run-test) 참고).
+IDL 없이 SBPF v0용으로 프로그램을 빌드하고, IDL과 해당 TypeScript
+타입을 별도로 빌드한 다음, 다시 빌드하지 않고 테스트하세요.
+
+```bash Terminal
+anchor build --no-idl -- --arch v0
+anchor idl build -o target/idl/transfer_hook.json -t target/types/transfer_hook.ts
+anchor test --skip-build --validator legacy
+```
+
+</Warning>
+
+## Hello-world Transfer Hook
+
+이 예제는 Transfer Hook의 hello world입니다. 토큰이 전송될 때마다
+메시지를 출력하기만 하는 간단한 Transfer Hook입니다.
+
+이 프로그램에는 2개의 명령어가 있습니다.
+
+1. `initialize_extra_account_meta_list`: `transfer_hook` 명령어에 필요한 추가 계정 목록을
+   저장하는 계정을 생성합니다. hello
+   world에서는 이 목록을 비워 둡니다.
+2. `transfer_hook`: 이 명령어는 토큰이 전송될 때마다 CPI를 통해 호출됩니다.
+   hello world에서는 메시지만 로그로 남깁니다.
+
+토큰이 전송될 때마다 token program이 이 `transfer_hook` 함수를
+호출합니다. `#[instruction(discriminator = ...)]`
+속성은 이 함수에 인터페이스의 `Execute` 명령어 discriminator를 부여하며,
+이 명령어가 바로 Token Extensions 프로그램이 호출하는 명령어입니다.
+그 이유는 [명령어 discriminator](#instruction-discriminator)에서 설명합니다.
+
+```rust
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(_ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    msg!("Hello Transfer Hook!");
+
+    Ok(())
+}
+```
+
+예제를 실행하려면 `programs/transfer-hook/src/lib.rs`를 다음 전체
+프로그램으로 교체하세요.
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::{
+    prelude::*,
+    system_program::{create_account, CreateAccount},
+};
+use anchor_spl::token_interface::{Mint, TokenAccount};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{account::ExtraAccountMeta, state::ExtraAccountMetaList};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("DrWbQtYJGtsoRwzKqAbHKHKsCJJfpysudF39GBVFSxub");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        // The hello world hook needs no extra accounts, so the list is empty
+        let account_metas: Vec<ExtraAccountMeta> = vec![];
+
+        // calculate account size
+        let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+        // calculate minimum required lamports
+        let lamports = Rent::get()?.minimum_balance(account_size as usize);
+
+        let mint = ctx.accounts.mint.key();
+        let signer_seeds: &[&[&[u8]]] = &[&[
+            b"extra-account-metas",
+            mint.as_ref(),
+            &[ctx.bumps.extra_account_meta_list],
+        ]];
+
+        // create ExtraAccountMetaList account
+        create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: ctx.accounts.extra_account_meta_list.to_account_info(),
+                },
+            )
+            .with_signer(signer_seeds),
+            lamports,
+            account_size,
+            ctx.program_id,
+        )?;
+
+        // initialize ExtraAccountMetaList account with extra accounts
+        ExtraAccountMetaList::init::<ExecuteInstruction>(
+            &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+            &account_metas,
+        )?;
+
+        Ok(())
+    }
+
+    // Token Extensions calls this instruction on every transfer, using the
+    // Transfer Hook Interface's `Execute` discriminator
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(_ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+        msg!("Hello Transfer Hook!");
+
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub system_program: Program<'info, System>,
+}
+
+// Order of accounts matters for this struct.
+// The first 4 accounts are the accounts required for token transfer (source, mint, destination, owner)
+// Remaining accounts are the extra accounts required from the ExtraAccountMetaList account
+// These accounts are provided via CPI to this program from the Token Extensions program
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+}
+```
+
+그런 다음 `declare_id!`가 프로젝트의 프로그램 ID를 가리키도록 설정하세요.
+
+```bash Terminal
+anchor keys sync
+```
+
+다음으로 `tests/transfer-hook.ts`를 아래 테스트로 교체하세요. 이 테스트는 Transfer Hook 확장 기능이 사용자의 프로그램을 가리키는
+민트를 만들고, 두 개의 token account를 생성한 뒤 100개의 토큰을 발행하고, ExtraAccountMetaList 계정을 생성한 다음,
+토큰 1개를 전송하고 해당 전송의 프로그램 로그를 출력합니다.
+
+<LegacyWeb3jsNotice />
+
+```ts tests/transfer-hook.ts expandable
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { TransferHook } from "../target/types/transfer_hook";
+import {
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+} from "@solana/web3.js";
+import {
+  ExtensionType,
+  TOKEN_2022_PROGRAM_ID,
+  getMintLen,
+  createInitializeMintInstruction,
+  createInitializeTransferHookInstruction,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  createMintToInstruction,
+  getAssociatedTokenAddressSync,
+  createTransferCheckedWithTransferHookInstruction,
+} from "@solana/spl-token";
+
+describe("transfer-hook", () => {
+  // Configure the client to use the local cluster.
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.transferHook as Program<TransferHook>;
+  const wallet = provider.wallet as anchor.Wallet;
+  const connection = provider.connection;
+
+  // Generate keypair to use as address for the transfer-hook enabled mint
+  const mint = new Keypair();
+  const decimals = 9;
+
+  // Sender token account address
+  const sourceTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    wallet.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // Recipient token account address
+  const recipient = Keypair.generate();
+  const destinationTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    recipient.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // ExtraAccountMetaList address
+  // Store extra accounts required by the custom transfer hook instruction
+  const [extraAccountMetaListPDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+    program.programId
+  );
+
+  it("Create Mint Account with Transfer Hook Extension", async () => {
+    const extensions = [ExtensionType.TransferHook];
+    const mintLen = getMintLen(extensions);
+    const lamports =
+      await provider.connection.getMinimumBalanceForRentExemption(mintLen);
+
+    const transaction = new Transaction().add(
+      SystemProgram.createAccount({
+        fromPubkey: wallet.publicKey,
+        newAccountPubkey: mint.publicKey,
+        space: mintLen,
+        lamports: lamports,
+        programId: TOKEN_2022_PROGRAM_ID,
+      }),
+      createInitializeTransferHookInstruction(
+        mint.publicKey,
+        wallet.publicKey,
+        program.programId, // Transfer Hook Program ID
+        TOKEN_2022_PROGRAM_ID
+      ),
+      createInitializeMintInstruction(
+        mint.publicKey,
+        decimals,
+        wallet.publicKey,
+        null,
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      provider.connection,
+      transaction,
+      [wallet.payer, mint],
+      { commitment: "confirmed" }
+    );
+    console.log(`Transaction Signature: ${txSig}`);
+  });
+
+  // Create the two token accounts for the transfer-hook enabled mint
+  // Fund the sender token account with 100 tokens
+  it("Create Token Accounts and Mint Tokens", async () => {
+    // 100 tokens
+    const amount = 100 * 10 ** decimals;
+
+    const transaction = new Transaction().add(
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        sourceTokenAccount,
+        wallet.publicKey,
+        mint.publicKey,
+        TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      ),
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        destinationTokenAccount,
+        recipient.publicKey,
+        mint.publicKey,
+        TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      ),
+      createMintToInstruction(
+        mint.publicKey,
+        sourceTokenAccount,
+        wallet.publicKey,
+        amount,
+        [],
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+
+    console.log(`Transaction Signature: ${txSig}`);
+  });
+
+  // Account to store extra accounts required by the transfer hook instruction
+  it("Create ExtraAccountMetaList Account", async () => {
+    const txSig = await program.methods
+      .initializeExtraAccountMetaList()
+      .accountsPartial({
+        mint: mint.publicKey,
+        extraAccountMetaList: extraAccountMetaListPDA,
+      })
+      .rpc({ commitment: "confirmed" });
+    console.log("Transaction Signature:", txSig);
+  });
+
+  it("Transfer Hook with Extra Account Meta", async () => {
+    // 1 token
+    const amount = 1 * 10 ** decimals;
+    const amountBigInt = BigInt(amount);
+
+    // Transfer instruction with the extra accounts the hook needs
+    const transferInstruction =
+      await createTransferCheckedWithTransferHookInstruction(
+        connection,
+        sourceTokenAccount,
+        mint.publicKey,
+        destinationTokenAccount,
+        wallet.publicKey,
+        amountBigInt,
+        decimals,
+        [],
+        "confirmed",
+        TOKEN_2022_PROGRAM_ID
+      );
+
+    const transaction = new Transaction().add(transferInstruction);
+
+    const txSig = await sendAndConfirmTransaction(
+      connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+    console.log("Transfer Signature:", txSig);
+
+    // Print the log lines the transfer hook program wrote
+    const tx = await connection.getTransaction(txSig, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    console.log(
+      tx?.meta?.logMessages?.filter((log) => log.startsWith("Program log:"))
+    );
+  });
+});
+```
+
+테스트를 실행하세요.
+
+```bash Terminal
+anchor test --validator legacy
+```
+
+출력은 다음과 같으며, 서명은 다를 수 있습니다. 로그에서 전송 중에 Token
+Extensions 프로그램이 훅을 호출하는 것을 확인할 수 있습니다.
+
+```txt
+  transfer-hook
+Transaction Signature: 3c6S1wKHCUyLn3jhL12eSG2sh2KPgbm2LQ9nzTkNkEyqj9iZtpGpogqvA4VvHD2xXp15kfokEMQkKkJYh4J7xUuX
+    ✔ Create Mint Account with Transfer Hook Extension (391ms)
+Transaction Signature: 5cvRC6J5dq8BLYTJt6qzbmeChPxo5ozh2LWcT6yPU1ZJpvVAoVKeUwFFfGamFSxYFxAvW9xj9QiFBE4kYCGCMoKD
+    ✔ Create Token Accounts and Mint Tokens (438ms)
+Transaction Signature: 2QwKUSkhQRB26FU4gQzaCpQySp48M6Uo5Wzfjcc2cBhrJwj5cfkzUNuumWswHqdT8ZBb1NeEVDh2uMamnzVWACqX
+    ✔ Create ExtraAccountMetaList Account (463ms)
+Transfer Signature: YyJAExq7XeSQnDZfitH2Uv9pjbGyhPbjPS1EEBYBukpv9EauEGsN5zJrHggRhv5JpoZv4u5LUshPbLQD1QRAtaa
+[
+  'Program log: Instruction: TransferChecked',
+  'Program log: Instruction: TransferHook',
+  'Program log: Hello Transfer Hook!'
+]
+    ✔ Transfer Hook with Extra Account Meta (373ms)
+
+  4 passing (2s)
+```
+
+이제 이 함수에 추가 로직을 넣을 수 있습니다. 예를 들어 50개를 초과하는 토큰이 전송될 때마다
+전송을 실패시킬 수 있습니다. `amount`는
+기본 단위이므로 민트의 소수 자릿수(decimals)에 맞춰 한도를 조정해야 합니다. 테스트는 소수 자릿수가 9인 토큰을 발행하고
+`1 * 10 ** decimals`(토큰 1개)를 전송하는데, 단순한
+`amount > 50` 검사는 이를 거부하게 됩니다. `MyError` 열거형은
+`#[program]` 모듈 밖에 두세요.
+
+```rust
+#[error_code]
+pub enum MyError {
+    #[msg("The amount is too big")]
+    AmountTooBig,
+}
+
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+    msg!("Hello Transfer Hook!");
+
+    // `amount` is in base units: 50 tokens = 50 * 10^decimals
+    let max_amount = 50 * 10u64.pow(ctx.accounts.mint.decimals as u32);
+    if amount > max_amount {
+        return err!(MyError::AmountTooBig);
+    }
+
+    Ok(())
+}
+```
+
+이 검사를 추가해도 테스트의 토큰 1개 전송은 여전히 통과하며, 토큰 51개 전송은
+`AmountTooBig`와 함께 실패합니다.
+
+예를 들어 devnet에 프로그램을 배포한 후 명령줄에서 이 훅을 사용하는 민트를 대신 만들려면
+`spl-token` CLI를 사용하세요. 민트에는 여전히 ExtraAccountMetaList 계정이 필요하며,
+이 계정은 `initialize_extra_account_meta_list`가 생성합니다.
+
+```shell
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token --transfer-hook yourTransferHookProgramId
+```
+
+## Counter Transfer Hook
+
+다음 예제는 토큰이 전송될 때마다 카운터를 증가시킵니다.
+
+추가 계정이 필요한 로직을 Transfer Hook에 넣으려면
+해당 계정을 ExtraAccountMetaList 계정에 추가해야 합니다. 여기서는
+토큰이 몇 번 전송되었는지 저장하는 PDA가 필요합니다.
+
+이는 `initialize_extra_account_meta_list` 명령어에 다음 코드를
+추가하면 됩니다.
+
+```rust
+let account_metas = vec![
+    ExtraAccountMeta::new_with_seeds(
+        &[Seed::Literal {
+            bytes: "counter".as_bytes().to_vec(),
+        }],
+        false, // is_signer
+        true,  // is_writable
+    )?,
+];
+```
+
+또한 새 mint account를 초기화할 때 이 계정을 생성해야 하며,
+토큰을 전송할 때마다 이 계정을 전달해야 합니다.
+
+```rust
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        init_if_needed,
+        seeds = [b"counter"],
+        bump,
+        payer = payer,
+        space = 16
+    )]
+    pub counter_account: Account<'info, CounterAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(
+        mut,
+        seeds = [b"counter"],
+        bump
+    )]
+    pub counter_account: Account<'info, CounterAccount>,
+}
+```
+
+`init_if_needed`는 카운터 계정이 아직 없으면 생성합니다. 이를 사용하려면
+Anchor의 `init-if-needed` 기능이 필요하며, 아래에서 활성화합니다.
+
+이 계정은 `u64` 카운터 변수를 보관합니다(`space = 16`은 8바이트
+계정 discriminator에 `u64`를 더한 크기입니다).
+
+```rust
+#[account]
+pub struct CounterAccount {
+    counter: u64,
+}
+```
+
+이제 Transfer Hook 함수에서 호출될 때마다 이 카운터를
+1씩 증가시키면 됩니다.
+
+```rust
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    ctx.accounts.counter_account.counter =
+        ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+    msg!(
+        "This token has been transferred {0} times",
+        ctx.accounts.counter_account.counter
+    );
+
+    Ok(())
+}
+```
+
+클라이언트에서는 이러한 추가 계정이 헬퍼 함수에 의해 자동으로 추가됩니다.
+web3.js v3에서는 `@solana-program/token-2022`의 `getTransferCheckedWithTransferHookInstructionAsync`,
+레거시 web3.js에서는 `@solana/spl-token`의
+`createTransferCheckedWithTransferHookInstruction`입니다. v3 헬퍼는 Kit RPC를 받으므로,
+`@solana/kit`의 `createSolanaRpc`로 `Connection`과 동일한
+엔드포인트에 대한 RPC를 만드세요.
+
+<CodeGroup>
+
+```js title="Web3.js v3"
+const rpc = createSolanaRpc(connection.rpcEndpoint);
+
+let transferInstructionWithHelper =
+  await getTransferCheckedWithTransferHookInstructionAsync(
+    { rpc },
+    {
+      source: sourceTokenAccount.toBase58(),
+      mint: mint.publicKey.toBase58(),
+      destination: destinationTokenAccount.toBase58(),
+      authority: wallet, // a v3 Keypair, passed as the transfer's signer
+      amount: amountBigInt,
+      decimals
+    }
+  );
+```
+
+<LegacyWeb3jsNotice />
+
+```js title="Web3.js (legacy)"
+let transferInstructionWithHelper =
+  await createTransferCheckedWithTransferHookInstruction(
+    connection,
+    sourceTokenAccount,
+    mint.publicKey,
+    destinationTokenAccount,
+    wallet.publicKey,
+    amountBigInt,
+    decimals,
+    [],
+    "confirmed",
+    TOKEN_2022_PROGRAM_ID
+  );
+```
+
+</CodeGroup>
+
+예제를 실행하려면 프로그램 폴더에서 `init-if-needed` 기능을
+활성화하세요.
+
+```bash Terminal
+cd programs/transfer-hook
+cargo add anchor-lang@1.1.2 --features init-if-needed
+cd ../..
+```
+
+`programs/transfer-hook/src/lib.rs`를 전체 카운터 프로그램으로 교체한 다음,
+`anchor keys sync`를 다시 실행하세요.
+
+<Accordion title="전체 카운터 프로그램">
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::{
+    prelude::*,
+    system_program::{create_account, CreateAccount},
+};
+use anchor_spl::token_interface::{Mint, TokenAccount};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{
+    account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
+};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("DrWbQtYJGtsoRwzKqAbHKHKsCJJfpysudF39GBVFSxub");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        let account_metas = vec![
+            ExtraAccountMeta::new_with_seeds(
+                &[Seed::Literal {
+                    bytes: "counter".as_bytes().to_vec(),
+                }],
+                false, // is_signer
+                true,  // is_writable
+            )?,
+        ];
+
+        // calculate account size
+        let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+        // calculate minimum required lamports
+        let lamports = Rent::get()?.minimum_balance(account_size as usize);
+
+        let mint = ctx.accounts.mint.key();
+        let signer_seeds: &[&[&[u8]]] = &[&[
+            b"extra-account-metas",
+            mint.as_ref(),
+            &[ctx.bumps.extra_account_meta_list],
+        ]];
+
+        // create ExtraAccountMetaList account
+        create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: ctx.accounts.extra_account_meta_list.to_account_info(),
+                },
+            )
+            .with_signer(signer_seeds),
+            lamports,
+            account_size,
+            ctx.program_id,
+        )?;
+
+        // initialize ExtraAccountMetaList account with extra accounts
+        ExtraAccountMetaList::init::<ExecuteInstruction>(
+            &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+            &account_metas,
+        )?;
+
+        Ok(())
+    }
+
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+        ctx.accounts.counter_account.counter =
+            ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+        msg!(
+            "This token has been transferred {0} times",
+            ctx.accounts.counter_account.counter
+        );
+
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        init_if_needed,
+        seeds = [b"counter"],
+        bump,
+        payer = payer,
+        space = 16
+    )]
+    pub counter_account: Account<'info, CounterAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(
+        mut,
+        seeds = [b"counter"],
+        bump
+    )]
+    pub counter_account: Account<'info, CounterAccount>,
+}
+
+#[account]
+pub struct CounterAccount {
+    counter: u64,
+}
+```
+
+</Accordion>
+
+hello-world 테스트는 이 프로그램을 변경 없이 실행할 수 있습니다.
+`initializeExtraAccountMetaList()`가 프로그램 IDL의 seed로부터 `counterAccount`를 채우고,
+`createTransferCheckedWithTransferHookInstruction`이
+카운터 PDA를 전송에 추가합니다. 저장된 카운트도 읽으려면 `tests/transfer-hook.ts`의
+`Transfer Hook with Extra Account Meta` 테스트 끝에 다음 줄을
+추가하세요.
+
+```ts
+    // Read the count that the hook saved
+    const [counterPDA] = PublicKey.findProgramAddressSync(
+      [Buffer.from("counter")],
+      program.programId
+    );
+    const counterAccount = await program.account.counterAccount.fetch(
+      counterPDA
+    );
+    console.log("Transfer count:", counterAccount.counter.toString());
+```
+
+그런 다음 `anchor test --validator legacy`를 실행하세요. 이제 전송 로그에
+카운트가 포함됩니다.
+
+```txt
+  transfer-hook
+Transaction Signature: kwSy3FANcR8T27yf17bwtGYtECcxhpmAEEURbmDrVRxnfUQEFVHEeTA8NTis7Y6ykq55gdvkdeabqAMutNDoKxs
+    ✔ Create Mint Account with Transfer Hook Extension (344ms)
+Transaction Signature: HAYM1PjM7FqZBqMFPz2wBMZu5JgV6KogNDtdk1ppjth6cmW9RbpGmL6RPcW6WMphgoZdBfrB3smWkQJP82cpWcP
+    ✔ Create Token Accounts and Mint Tokens (430ms)
+Transaction Signature: 4aVcgHYRj8Boyp54pwdsSqGMeNgoqcpLFPKLuPSsus5Ph8vP6EJqV7myhPeLRt52fCFm66PZMgw7iBaBAxf9NoDL
+    ✔ Create ExtraAccountMetaList Account (469ms)
+Transfer Signature: 4boZq3GvHJeLFyWYZo5qyTuGJejLPCPGRKC4Y9Z1jfBiAisFjCMjXkDV1VitRREAKeCeRG9A6DFTzcFCC2Sy5bHa
+[
+  'Program log: Instruction: TransferChecked',
+  'Program log: Instruction: TransferHook',
+  'Program log: This token has been transferred 1 times'
+]
+Transfer count: 1
+    ✔ Transfer Hook with Extra Account Meta (369ms)
+
+  4 passing (2s)
+```
+
+<Security title="Anyone can call your hook directly">
+
+여기서는 토큰이 전송될 때마다 카운터를 증가시키므로, Transfer Hook 명령어가
+전송 중에만 호출될 수 있도록 해야 합니다. 그렇지 않으면 누군가 Transfer Hook 명령어를
+직접 호출해 카운터를 망가뜨릴 수 있습니다. 이 검사는 모든
+Transfer Hook에 추가해야 합니다.
+
+</Security>
+
+출발지 token account에는 `TransferHookAccount` 확장 기능이 있으며, 그 `transferring` 플래그는
+Token-2022가 전송을 실행하는 동안에만 설정됩니다. 다음과 같이 확인할 수
+있습니다(`use` 줄은 `lib.rs` 상단에 추가하고, 오류 열거형과
+함수는 `#[program]` 모듈 밖에 추가하세요).
+
+```rust
+use anchor_spl::token_2022::spl_token_2022::{
+    extension::{transfer_hook::TransferHookAccount, BaseStateWithExtensions, StateWithExtensions},
+    state::Account as Token2022Account,
+};
+
+#[error_code]
+pub enum TransferError {
+    #[msg("The token is not currently transferring")]
+    IsNotCurrentlyTransferring,
+}
+
+fn assert_is_transferring(ctx: &Context<TransferHook>) -> Result<()> {
+    let source_token_info = ctx.accounts.source_token.to_account_info();
+    let account_data = source_token_info.try_borrow_data()?;
+    let account = StateWithExtensions::<Token2022Account>::unpack(&account_data)?;
+    let account_extension = account.get_extension::<TransferHookAccount>()?;
+
+    if !bool::from(account_extension.transferring) {
+        return err!(TransferError::IsNotCurrentlyTransferring);
+    }
+
+    Ok(())
+}
+```
+
+그런 다음 `transfer_hook` 함수 시작 부분에서 이를 호출하세요.
+
+```rust
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+        // Fail this instruction if it is not called from within a transfer hook
+        assert_is_transferring(&ctx)?;
+
+        ctx.accounts.counter_account.counter =
+            ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+        msg!(
+            "This token has been transferred {0} times",
+            ctx.accounts.counter_account.counter
+        );
+
+        Ok(())
+    }
+```
+
+이제 (전송 외부에서) 훅을 직접 호출하면
+`IsNotCurrentlyTransferring`와 함께 실패합니다. 이를 확인하려면 `tests/transfer-hook.ts`의
+`describe` 블록 끝에 다음 테스트를 추가한 다음
+`anchor test --validator legacy`를 다시 실행하세요.
+
+```ts
+  it("Rejects a direct call to the hook", async () => {
+    try {
+      await program.methods
+        .transferHook(new anchor.BN(1))
+        .accountsPartial({
+          sourceToken: sourceTokenAccount,
+          mint: mint.publicKey,
+          destinationToken: destinationTokenAccount,
+          owner: wallet.publicKey,
+          extraAccountMetaList: extraAccountMetaListPDA,
+        })
+        .rpc();
+    } catch (error) {
+      console.log((error as anchor.AnchorError).error.errorCode.code);
+      return;
+    }
+    throw new Error("The direct call should have failed");
+  });
+```
+
+전송은 여전히 통과하며, 새 테스트는 오류 코드를 출력합니다.
+
+```txt
+Transfer Signature: 3EvbtHtMgNu8WZgnaafxCgRrrzXujzWTU5aqe1PBf1u2ENELJoDkJWCV3t6kC4CgDEGw54TUCjdPgqJiVXdDxtCD
+[
+  'Program log: Instruction: TransferChecked',
+  'Program log: Instruction: TransferHook',
+  'Program log: This token has been transferred 1 times'
+]
+Transfer count: 1
+    ✔ Transfer Hook with Extra Account Meta (421ms)
+IsNotCurrentlyTransferring
+    ✔ Rejects a direct call to the hook
+
+  5 passing (2s)
+```
+
+## wSOL 전송 수수료가 있는 Transfer Hook (고급 예제)
+
+이 가이드의 다음 부분에서는 Anchor 프레임워크를 사용해 더 고급 Transfer Hook
+프로그램을 만듭니다. 이 프로그램은 토큰을 전송할 때마다 발신자가
+wSOL 수수료를 지불하도록 요구합니다.
+
+wSOL 전송은 Transfer Hook 프로그램에서 파생된 PDA인 delegate를 사용해 실행됩니다.
+토큰 전송 명령어의 최초 발신자 서명은
+Transfer Hook 프로그램에서 접근할 수 없기 때문에 이 방식이 필요합니다.
+
+이 프로그램에는 2개의 명령어가 있습니다.
+
+1. `initialize_extra_account_meta_list`: `transfer_hook` 명령어에 필요한 추가 계정 목록을
+   저장하는 계정을 생성합니다.
+2. `transfer_hook`: 이 명령어는 토큰이 전송될 때마다 CPI를 통해 호출되어
+   wrapped SOL 토큰 전송을 수행합니다. 이 명령어의 discriminator는 앞선 예제와 마찬가지로
+   인터페이스의 `Execute` 명령어와 일치합니다.
+
+이 프로그램은 토큰을 전송할 때마다 발신자가 wrapped SOL (wSOL)로
+수수료를 지불하도록 요구합니다. 전체 프로그램은
+[프로그램 빌드](#build-the-program)에 있습니다.
+
+### 시작하기
+
+같은 프로젝트에서 계속 진행합니다. `programs/transfer-hook/src/lib.rs`를
+아래 스타터 코드로 교체하세요. 이 코드는 앞으로 만들 프로그램의 뼈대입니다.
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::{
+    prelude::*,
+    system_program::{create_account, CreateAccount},
+};
+use anchor_spl::{
+    associated_token::AssociatedToken,
+    token_interface::{transfer_checked, Mint, TokenAccount, TokenInterface, TransferChecked},
+};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{
+    account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
+};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("E6wu6Nykdra8gXs57Zqo7hY6DLaWugTmD3uuuBmX2Vxt");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList {}
+
+#[derive(Accounts)]
+pub struct TransferHook {}
+```
+
+`declare_id!`가 프로그램 ID를 가리키도록 설정하고 스타터 프로그램을 빌드하세요.
+
+```bash Terminal
+anchor keys sync
+anchor build
+```
+
+빌드하면 사용되지 않는 import와 변수에 대한 경고가 출력됩니다. 다음 단계에서
+이들을 사용합니다.
+
+### ExtraAccountMetas 계정 초기화 명령어
+
+이 단계에서는 Transfer Hook 프로그램의 `initialize_extra_account_meta_list`
+명령어를 구현합니다. 이 명령어는 `transfer_hook` 명령어에 필요한 추가 계정을 저장할
+ExtraAccountMetas 계정을 생성합니다.
+
+이 예제에서 `initialize_extra_account_meta_list` 명령어에는 7개의
+계정이 필요합니다.
+
+- `payer`: ExtraAccountMetas 계정 생성 비용을
+  지불하는 계정입니다.
+- `extra_account_meta_list`: `transfer_hook` 명령어에 필요한 계정 목록을 저장하기 위해
+  생성되는 ExtraAccountMetas 계정입니다.
+- `mint`: 이 Transfer Hook 프로그램을 가리키는 Mint Account입니다. mint
+  주소는 `extra_account_meta_list` PDA를 파생하는 데 필요한 seed입니다.
+- `wsol_mint`: wrapped SOL 민트입니다.
+- `token_program`: 기존 Token Program ID입니다.
+- `associated_token_program`: Associated Token Program ID입니다.
+- `system_program`: 새 계정을 생성할 때 필요한 계정인
+  System Program입니다.
+
+`mint`, `wsol_mint`, `associated_token_program`의 주소는
+wSOL Associated Token Account의 주소를 파생하는 데 사용됩니다. 이
+계정들은 `transfer_hook` 명령어에 필요하며
+ExtraAccountMetas 계정에 저장됩니다.
+
+`InitializeExtraAccountMetaList` 구조체를 업데이트하려면 다음 스타터 코드를
+교체하세요.
+
+```rust
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList {}
+```
+
+아래 제공된 코드로 교체합니다.
+
+```rust
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub wsol_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+다음으로 `initialize_extra_account_meta_list` 명령어를 업데이트하려면
+다음 스타터 코드를 교체하세요.
+
+```rust
+pub fn initialize_extra_account_meta_list(
+    ctx: Context<InitializeExtraAccountMetaList>,
+) -> Result<()> {
+    Ok(())
+}
+```
+
+아래 코드로 교체합니다.
+
+```rust
+pub fn initialize_extra_account_meta_list(
+    ctx: Context<InitializeExtraAccountMetaList>,
+) -> Result<()> {
+    // index 0-3 are the accounts required for token transfer (source, mint, destination, owner)
+    // index 4 is address of ExtraAccountMetaList account
+    let account_metas = vec![
+        // index 5, wrapped SOL mint
+        ExtraAccountMeta::new_with_pubkey(&ctx.accounts.wsol_mint.key(), false, false)?,
+        // index 6, token program
+        ExtraAccountMeta::new_with_pubkey(&ctx.accounts.token_program.key(), false, false)?,
+        // index 7, associated token program
+        ExtraAccountMeta::new_with_pubkey(
+            &ctx.accounts.associated_token_program.key(),
+            false,
+            false,
+        )?,
+        // index 8, delegate PDA
+        ExtraAccountMeta::new_with_seeds(
+            &[Seed::Literal {
+                bytes: "delegate".as_bytes().to_vec(),
+            }],
+            false, // is_signer
+            true,  // is_writable
+        )?,
+        // index 9, delegate wrapped SOL token account
+        ExtraAccountMeta::new_external_pda_with_seeds(
+            7, // associated token program index
+            &[
+                Seed::AccountKey { index: 8 }, // owner index (delegate PDA)
+                Seed::AccountKey { index: 6 }, // token program index
+                Seed::AccountKey { index: 5 }, // wsol mint index
+            ],
+            false, // is_signer
+            true,  // is_writable
+        )?,
+        // index 10, sender wrapped SOL token account
+        ExtraAccountMeta::new_external_pda_with_seeds(
+            7, // associated token program index
+            &[
+                Seed::AccountKey { index: 3 }, // owner index
+                Seed::AccountKey { index: 6 }, // token program index
+                Seed::AccountKey { index: 5 }, // wsol mint index
+            ],
+            false, // is_signer
+            true,  // is_writable
+        )?,
+    ];
+
+    // calculate account size
+    let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+    // calculate minimum required lamports
+    let lamports = Rent::get()?.minimum_balance(account_size as usize);
+
+    let mint = ctx.accounts.mint.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"extra-account-metas",
+        mint.as_ref(),
+        &[ctx.bumps.extra_account_meta_list],
+    ]];
+
+    // create ExtraAccountMetaList account
+    create_account(
+        CpiContext::new(
+            ctx.accounts.system_program.key(),
+            CreateAccount {
+                from: ctx.accounts.payer.to_account_info(),
+                to: ctx.accounts.extra_account_meta_list.to_account_info(),
+            },
+        )
+        .with_signer(signer_seeds),
+        lamports,
+        account_size,
+        ctx.program_id,
+    )?;
+
+    // initialize ExtraAccountMetaList account with extra accounts
+    ExtraAccountMetaList::init::<ExecuteInstruction>(
+        &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+        &account_metas,
+    )?;
+
+    Ok(())
+}
+```
+
+업데이트된 명령어 로직을 살펴보겠습니다. 먼저 ExtraAccountMetas 계정에 저장해야 하는
+추가 계정을 나열합니다.
+
+```rust
+// index 0-3 are the accounts required for token transfer (source, mint, destination, owner)
+// index 4 is address of ExtraAccountMetaList account
+let account_metas = vec![
+    // index 5, wrapped SOL mint
+    ExtraAccountMeta::new_with_pubkey(&ctx.accounts.wsol_mint.key(), false, false)?,
+    // index 6, token program
+    ExtraAccountMeta::new_with_pubkey(&ctx.accounts.token_program.key(), false, false)?,
+    // index 7, associated token program
+    ExtraAccountMeta::new_with_pubkey(
+        &ctx.accounts.associated_token_program.key(),
+        false,
+        false,
+    )?,
+    // index 8, delegate PDA
+    ExtraAccountMeta::new_with_seeds(
+        &[Seed::Literal {
+            bytes: "delegate".as_bytes().to_vec(),
+        }],
+        false, // is_signer
+        true,  // is_writable
+    )?,
+    // index 9, delegate wrapped SOL token account
+    ExtraAccountMeta::new_external_pda_with_seeds(
+        7, // associated token program index
+        &[
+            Seed::AccountKey { index: 8 }, // owner index (delegate PDA)
+            Seed::AccountKey { index: 6 }, // token program index
+            Seed::AccountKey { index: 5 }, // wsol mint index
+        ],
+        false, // is_signer
+        true,  // is_writable
+    )?,
+    // index 10, sender wrapped SOL token account
+    ExtraAccountMeta::new_external_pda_with_seeds(
+        7, // associated token program index
+        &[
+            Seed::AccountKey { index: 3 }, // owner index
+            Seed::AccountKey { index: 6 }, // token program index
+            Seed::AccountKey { index: 5 }, // wsol mint index
+        ],
+        false, // is_signer
+        true,  // is_writable
+    )?,
+];
+```
+
+이러한 계정을 저장하는 방법은 세 가지입니다.
+
+1. 계정 주소를 직접 저장:
+   - Wrapped SOL 민트 주소
+   - Token Program ID
+   - Associated Token Program ID
+
+```rust
+// index 5, wrapped SOL mint
+ExtraAccountMeta::new_with_pubkey(&ctx.accounts.wsol_mint.key(), false, false)?,
+// index 6, token program
+ExtraAccountMeta::new_with_pubkey(&ctx.accounts.token_program.key(), false, false)?,
+// index 7, associated token program
+ExtraAccountMeta::new_with_pubkey(
+    &ctx.accounts.associated_token_program.key(),
+    false,
+    false,
+)?,
+
+```
+
+2. Transfer Hook 프로그램의 PDA를 파생하기 위한 seed 저장:
+   - Delegate PDA
+
+```rust
+// index 8, delegate PDA
+ExtraAccountMeta::new_with_seeds(
+    &[Seed::Literal {
+        bytes: "delegate".as_bytes().to_vec(),
+    }],
+    false, // is_signer
+    true,  // is_writable
+)?,
+
+```
+
+3. Transfer Hook 프로그램이 아닌 다른 프로그램의 PDA를 파생하기 위한 seed 저장:
+   - Delegate wSOL Associated Token Account
+   - Sender wSOL Associated Token Account
+
+```rust
+// index 9, delegate wrapped SOL token account
+ExtraAccountMeta::new_external_pda_with_seeds(
+    7, // associated token program index
+    &[
+        Seed::AccountKey { index: 8 }, // owner index (delegate PDA)
+        Seed::AccountKey { index: 6 }, // token program index
+        Seed::AccountKey { index: 5 }, // wsol mint index
+    ],
+    false, // is_signer
+    true,  // is_writable
+)?,
+// index 10, sender wrapped SOL token account
+ExtraAccountMeta::new_external_pda_with_seeds(
+    7, // associated token program index
+    &[
+        Seed::AccountKey { index: 3 }, // owner index
+        Seed::AccountKey { index: 6 }, // token program index
+        Seed::AccountKey { index: 5 }, // wsol mint index
+    ],
+    false, // is_signer
+    true,  // is_writable
+)?,
+```
+
+다음으로 ExtraAccountMetas 목록을 저장하는 데 필요한 크기와
+rent를 계산합니다.
+
+```rust
+// calculate account size
+let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+// calculate minimum required lamports
+let lamports = Rent::get()?.minimum_balance(account_size as usize);
+```
+
+다음으로 System Program에 CPI를 보내 계정을 생성하고
+Transfer Hook 프로그램을 소유자로 설정합니다. PDA를 새 계정의 주소로 사용하기 때문에
+PDA seed는 CPI의 서명자 seed로 포함됩니다.
+Anchor 1.x에서 `CpiContext::new`는 호출할 프로그램의 주소를 받으며,
+여기서는 `ctx.accounts.system_program.key()`입니다.
+
+```rust
+let mint = ctx.accounts.mint.key();
+let signer_seeds: &[&[&[u8]]] = &[&[
+    b"extra-account-metas",
+    mint.as_ref(),
+    &[ctx.bumps.extra_account_meta_list],
+]];
+
+// create ExtraAccountMetaList account
+create_account(
+    CpiContext::new(
+        ctx.accounts.system_program.key(),
+        CreateAccount {
+            from: ctx.accounts.payer.to_account_info(),
+            to: ctx.accounts.extra_account_meta_list.to_account_info(),
+        },
+    )
+    .with_signer(signer_seeds),
+    lamports,
+    account_size,
+    ctx.program_id,
+)?;
+```
+
+계정을 생성한 후에는 ExtraAccountMetas 목록을 저장하도록
+계정 데이터를 초기화합니다.
+
+```rust
+// initialize ExtraAccountMetaList account with extra accounts
+ExtraAccountMetaList::init::<ExecuteInstruction>(
+    &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+    &account_metas,
+)?;
+```
+
+<Info>
+
+이 예제에서는 Transfer Hook 인터페이스를 사용해
+ExtraAccountMetas 계정을 생성하지 않습니다.
+
+</Info>
+
+### 커스텀 Transfer Hook 명령어
+
+다음으로 커스텀 `transfer_hook` 명령어를 구현합니다. 이 명령어는
+Token Extension 프로그램이 모든 토큰 전송마다 호출하는 명령어입니다.
+
+이 예제에서는 토큰을 전송할 때마다 wSOL로 수수료를 지불하도록 요구합니다.
+단순화를 위해 수수료 금액은 토큰 전송 금액과 같습니다.
+
+`TransferHook` 구조체를 업데이트하려면 다음 스타터 코드를 교체하세요.
+
+```rust
+#[derive(Accounts)]
+pub struct TransferHook {}
+```
+
+아래의 업데이트된 코드로 교체합니다.
+
+<Info>
+
+이 구조체에서 계정의 순서가 중요하다는 점에 유의하세요. 이 순서는
+Token Extensions 프로그램이 이 Transfer Hook 프로그램에 CPI를 보낼 때 계정을 제공하는
+순서입니다.
+
+</Info>
+
+```rust
+// Order of accounts matters for this struct.
+// The first 4 accounts are the accounts required for token transfer (source, mint, destination, owner)
+// Remaining accounts are the extra accounts required from the ExtraAccountMetaList account
+// These accounts are provided via CPI to this program from the Token Extensions program
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub wsol_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    #[account(
+        mut,
+        seeds = [b"delegate"],
+        bump
+    )]
+    pub delegate: SystemAccount<'info>,
+    #[account(
+        mut,
+        token::mint = wsol_mint,
+        token::authority = delegate,
+    )]
+    pub delegate_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(
+        mut,
+        token::mint = wsol_mint,
+        token::authority = owner,
+    )]
+    pub sender_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+}
+```
+
+처음 4개의 계정은 최초 토큰 전송에 필요한 계정입니다.
+
+```rust
+#[account(
+    token::mint = mint,
+    token::authority = owner,
+)]
+pub source_token: InterfaceAccount<'info, TokenAccount>,
+pub mint: InterfaceAccount<'info, Mint>,
+#[account(
+    token::mint = mint,
+)]
+pub destination_token: InterfaceAccount<'info, TokenAccount>,
+/// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+pub owner: UncheckedAccount<'info>,
+```
+
+5번째 계정은 `transfer_hook` 명령어에 필요한 추가 계정 목록을 저장하는
+ExtraAccountMeta 계정의 주소입니다.
+
+```rust
+/// CHECK: ExtraAccountMetaList Account
+#[account(
+    seeds = [b"extra-account-metas", mint.key().as_ref()],
+    bump
+)]
+pub extra_account_meta_list: UncheckedAccount<'info>,
+```
+
+나머지 계정은 `initialize_extra_account_meta_list`
+명령어에서 정의한 순서대로 ExtraAccountMetas 계정에 나열된
+계정입니다.
+
+```rust
+pub wsol_mint: InterfaceAccount<'info, Mint>,
+pub token_program: Interface<'info, TokenInterface>,
+pub associated_token_program: Program<'info, AssociatedToken>,
+#[account(
+    mut,
+    seeds = [b"delegate"],
+    bump
+)]
+pub delegate: SystemAccount<'info>,
+#[account(
+    mut,
+    token::mint = wsol_mint,
+    token::authority = delegate,
+)]
+pub delegate_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+#[account(
+    mut,
+    token::mint = wsol_mint,
+    token::authority = owner,
+)]
+pub sender_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+```
+
+두 wSOL token account는 박스(Box)로 감싸져 있어 힙에 저장됩니다. Anchor는
+11개의 계정을 모두 하나의 함수(`try_accounts`)에서 역직렬화합니다. 박스가 없으면 해당 함수의 스택 프레임이
+함수당 4,096바이트 제한을 넘어서게 됩니다.
+`anchor build`는 `Stack offset of ... exceeded max offset of
+4096`을 출력하고, 전송은 `Access violation in stack frame`와 함께 실패합니다.
+
+다음으로 `transfer_hook` 명령어를 업데이트하려면 다음 스타터
+코드를 교체하세요.
+
+```rust
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+    Ok(())
+}
+```
+
+아래의 업데이트된 코드로 교체합니다.
+
+```rust
+// Require SOL fee on transfer, lamport fee is equal to transfer amount
+// If this fails, the initial token transfer fails
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+    msg!("Transfer WSOL using delegate PDA");
+
+    let signer_seeds: &[&[&[u8]]] = &[&[b"delegate", &[ctx.bumps.delegate]]];
+
+    // transfer WSOL from sender to delegate token account using delegate PDA
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.sender_wsol_token_account.to_account_info(),
+                mint: ctx.accounts.wsol_mint.to_account_info(),
+                to: ctx.accounts.delegate_wsol_token_account.to_account_info(),
+                authority: ctx.accounts.delegate.to_account_info(),
+            },
+        )
+        .with_signer(signer_seeds),
+        amount,
+        ctx.accounts.wsol_mint.decimals,
+    )?;
+    Ok(())
+}
+```
+
+명령어 로직 내에서 CPI를 통해 발신자의
+wSOL token account에서 wSOL을 전송합니다. 이 전송은 delegate PDA로 서명됩니다.
+토큰을 전송할 때마다 발신자는 먼저 전송 금액에 대해
+delegate를 승인해야 합니다.
+
+### 명령어 discriminator
+
+스타터 코드는 이미 `transfer_hook` 명령어의 discriminator를 설정해 두었습니다.
+프로그램에 이것이 필요한 이유는 다음과 같습니다.
+
+Token Extensions 프로그램은 Transfer Hook Interface의
+`Execute` 명령어로 훅을 호출합니다. 이 명령어의 instruction data는 8바이트 discriminator로 시작하며,
+이는 `spl-transfer-hook-interface:execute`의 SHA-256 해시 중 앞 8바이트이고,
+그 뒤에 `u64` amount가 이어집니다. Anchor는 명령어의 discriminator를
+이름(`global:transfer_hook`의 해시)에서 파생하므로, 재정의하지 않으면 CPI가
+프로그램의 어떤 명령어와도 일치하지 않아 모든 전송이
+`InstructionFallbackNotFound`와 함께 실패합니다.
+
+`#[instruction(discriminator = ...)]` 속성은 파생된 discriminator를
+인터페이스의 discriminator로 대체합니다.
+
+```rust
+use spl_discriminator::SplDiscriminate;
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+    // ...
+}
+```
+
+그러면 Anchor는 discriminator 다음의 바이트를 `amount` 인자로 읽습니다.
+IDL에도 동일한 discriminator가 기록되므로, TypeScript 클라이언트의
+`program.methods.transferHook()`는 Token Extensions 프로그램이 전송하는 것과
+동일한 바이트를 전송합니다. Anchor 0.29용으로 작성된 예제는 `Execute`를 `fallback`
+함수로 라우팅하지만, Anchor 1.x에서는 instruction에 discriminator를 직접 설정합니다.
+
+### 프로그램 빌드하기
+
+이제 Transfer Hook 프로그램이 완성되었습니다.
+
+<Accordion title="wSOL 수수료 프로그램 전체 코드">
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::{
+    prelude::*,
+    system_program::{create_account, CreateAccount},
+};
+use anchor_spl::{
+    associated_token::AssociatedToken,
+    token_interface::{transfer_checked, Mint, TokenAccount, TokenInterface, TransferChecked},
+};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{
+    account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
+};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("E6wu6Nykdra8gXs57Zqo7hY6DLaWugTmD3uuuBmX2Vxt");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        // index 0-3 are the accounts required for token transfer (source, mint, destination, owner)
+        // index 4 is address of ExtraAccountMetaList account
+        let account_metas = vec![
+            // index 5, wrapped SOL mint
+            ExtraAccountMeta::new_with_pubkey(&ctx.accounts.wsol_mint.key(), false, false)?,
+            // index 6, token program
+            ExtraAccountMeta::new_with_pubkey(&ctx.accounts.token_program.key(), false, false)?,
+            // index 7, associated token program
+            ExtraAccountMeta::new_with_pubkey(
+                &ctx.accounts.associated_token_program.key(),
+                false,
+                false,
+            )?,
+            // index 8, delegate PDA
+            ExtraAccountMeta::new_with_seeds(
+                &[Seed::Literal {
+                    bytes: "delegate".as_bytes().to_vec(),
+                }],
+                false, // is_signer
+                true,  // is_writable
+            )?,
+            // index 9, delegate wrapped SOL token account
+            ExtraAccountMeta::new_external_pda_with_seeds(
+                7, // associated token program index
+                &[
+                    Seed::AccountKey { index: 8 }, // owner index (delegate PDA)
+                    Seed::AccountKey { index: 6 }, // token program index
+                    Seed::AccountKey { index: 5 }, // wsol mint index
+                ],
+                false, // is_signer
+                true,  // is_writable
+            )?,
+            // index 10, sender wrapped SOL token account
+            ExtraAccountMeta::new_external_pda_with_seeds(
+                7, // associated token program index
+                &[
+                    Seed::AccountKey { index: 3 }, // owner index
+                    Seed::AccountKey { index: 6 }, // token program index
+                    Seed::AccountKey { index: 5 }, // wsol mint index
+                ],
+                false, // is_signer
+                true,  // is_writable
+            )?,
+        ];
+
+        // calculate account size
+        let account_size = ExtraAccountMetaList::size_of(account_metas.len())? as u64;
+        // calculate minimum required lamports
+        let lamports = Rent::get()?.minimum_balance(account_size as usize);
+
+        let mint = ctx.accounts.mint.key();
+        let signer_seeds: &[&[&[u8]]] = &[&[
+            b"extra-account-metas",
+            mint.as_ref(),
+            &[ctx.bumps.extra_account_meta_list],
+        ]];
+
+        // create ExtraAccountMetaList account
+        create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: ctx.accounts.extra_account_meta_list.to_account_info(),
+                },
+            )
+            .with_signer(signer_seeds),
+            lamports,
+            account_size,
+            ctx.program_id,
+        )?;
+
+        // initialize ExtraAccountMetaList account with extra accounts
+        ExtraAccountMetaList::init::<ExecuteInstruction>(
+            &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+            &account_metas,
+        )?;
+
+        Ok(())
+    }
+
+    // Require SOL fee on transfer, lamport fee is equal to transfer amount
+    // If this fails, the initial token transfer fails
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, amount: u64) -> Result<()> {
+        msg!("Transfer WSOL using delegate PDA");
+
+        let signer_seeds: &[&[&[u8]]] = &[&[b"delegate", &[ctx.bumps.delegate]]];
+
+        // transfer WSOL from sender to delegate token account using delegate PDA
+        transfer_checked(
+            CpiContext::new(
+                ctx.accounts.token_program.key(),
+                TransferChecked {
+                    from: ctx.accounts.sender_wsol_token_account.to_account_info(),
+                    mint: ctx.accounts.wsol_mint.to_account_info(),
+                    to: ctx.accounts.delegate_wsol_token_account.to_account_info(),
+                    authority: ctx.accounts.delegate.to_account_info(),
+                },
+            )
+            .with_signer(signer_seeds),
+            amount,
+            ctx.accounts.wsol_mint.decimals,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        mut,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    pub wsol_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
+// Order of accounts matters for this struct.
+// The first 4 accounts are the accounts required for token transfer (source, mint, destination, owner)
+// Remaining accounts are the extra accounts required from the ExtraAccountMetaList account
+// These accounts are provided via CPI to this program from the Token Extensions program
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(
+        token::mint = mint,
+        token::authority = owner,
+    )]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        token::mint = mint,
+    )]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account
+    #[account(
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub wsol_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    #[account(
+        mut,
+        seeds = [b"delegate"],
+        bump
+    )]
+    pub delegate: SystemAccount<'info>,
+    #[account(
+        mut,
+        token::mint = wsol_mint,
+        token::authority = delegate,
+    )]
+    pub delegate_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    #[account(
+        mut,
+        token::mint = wsol_mint,
+        token::authority = owner,
+    )]
+    pub sender_wsol_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+}
+```
+
+</Accordion>
+
+프로그램을 빌드합니다. 전체 프로그램을 붙여넣었다면 먼저 `anchor keys sync`를 실행하여
+`declare_id!`가 프로젝트의 프로그램 ID를 가리키도록 하세요.
+
+```bash Terminal
+anchor keys sync
+anchor build
+```
+
+`anchor test`는 자체적으로 실행하는 로컬 validator에 프로그램을 배포하므로,
+테스트를 실행하기 위해 따로 배포할 필요는 없습니다. devnet에 배포하려면
+[프로그램 배포](/developers/docs/programs/build-first-program#deploy-program)를 참고하세요.
+
+### 테스트 파일 개요
+
+다음으로 프로그램을 테스트해 보겠습니다. `tests/transfer-hook.ts`를 아래의
+시작 코드로 교체하세요.
+
+<Info>
+  아래 테스트 파일은 레거시 web3.js(`@solana/web3.js` v1)와
+  `@solana/spl-token`을 사용합니다. Anchor의 TypeScript 클라이언트(`@anchor-lang/core`와
+  이 클라이언트가 제공하는 `AnchorProvider`, `program.methods`, `Wallet`)가
+  레거시 web3.js 타입을 기반으로 하기 때문입니다. web3.js v3 및 `@solana-program/token-2022`를
+  사용하는 클라이언트 측 전송 방식은 [Transfer Hook
+  통합 가이드](/developers/docs/tokens/extensions/transfer-hook-integration#sending-a-transfer-hook-token)를 참고하세요.
+</Info>
+
+<LegacyWeb3jsNotice />
+
+```ts tests/transfer-hook.ts expandable
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { TransferHook } from "../target/types/transfer_hook";
+import {
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+} from "@solana/web3.js";
+import {
+  ExtensionType,
+  TOKEN_2022_PROGRAM_ID,
+  getMintLen,
+  createInitializeMintInstruction,
+  createInitializeTransferHookInstruction,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  createMintToInstruction,
+  getAssociatedTokenAddressSync,
+  createApproveInstruction,
+  createSyncNativeInstruction,
+  NATIVE_MINT,
+  TOKEN_PROGRAM_ID,
+  getAccount,
+  getOrCreateAssociatedTokenAccount,
+} from "@solana/spl-token";
+import assert from "assert";
+
+describe("transfer-hook", () => {
+  // Configure the client to use the local cluster.
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.transferHook as Program<TransferHook>;
+  const wallet = provider.wallet as anchor.Wallet;
+  const connection = provider.connection;
+
+  // Generate keypair to use as address for the transfer-hook enabled mint
+  const mint = new Keypair();
+  const decimals = 9;
+
+  // Sender token account address
+  const sourceTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    wallet.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // Recipient token account address
+  const recipient = Keypair.generate();
+  const destinationTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    recipient.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // ExtraAccountMetaList address
+  // Store extra accounts required by the custom transfer hook instruction
+  const [extraAccountMetaListPDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+    program.programId
+  );
+
+  // PDA delegate to transfer wSOL tokens from sender
+  const [delegatePDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("delegate")],
+    program.programId
+  );
+
+  // Sender wSOL token account address
+  const senderWSolTokenAccount = getAssociatedTokenAddressSync(
+    NATIVE_MINT, // mint
+    wallet.publicKey // owner
+  );
+
+  // Delegate PDA wSOL token account address, to receive wSOL tokens from sender
+  const delegateWSolTokenAccount = getAssociatedTokenAddressSync(
+    NATIVE_MINT, // mint
+    delegatePDA, // owner
+    true // allowOwnerOffCurve
+  );
+
+  // Create the two WSol token accounts as part of setup
+  before(async () => {
+    // WSol Token Account for sender
+    await getOrCreateAssociatedTokenAccount(
+      connection,
+      wallet.payer,
+      NATIVE_MINT,
+      wallet.publicKey
+    );
+
+    // WSol Token Account for delegate PDA
+    await getOrCreateAssociatedTokenAccount(
+      connection,
+      wallet.payer,
+      NATIVE_MINT,
+      delegatePDA,
+      true
+    );
+  });
+
+  it("Create Mint Account with Transfer Hook Extension", async () => {});
+
+  it("Create Token Accounts and Mint Tokens", async () => {});
+
+  it("Create ExtraAccountMetaList Account", async () => {});
+
+  it("Transfer Hook with Extra Account Meta", async () => {});
+});
+```
+
+먼저 새 Mint Account의 주소로 사용할 keypair를 생성합니다. 이 mint 주소를 사용하여
+토큰 전송에 쓸 Associated Token Account(ATA) 주소를 파생합니다.
+
+```js
+// Generate keypair to use as address for the transfer-hook enabled mint
+const mint = new Keypair();
+const decimals = 9;
+
+// Sender token account address
+const sourceTokenAccount = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  wallet.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+
+// Recipient token account address
+const recipient = Keypair.generate();
+const destinationTokenAccount = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  recipient.publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID
+);
+```
+
+다음으로 ExtraAccountMetas 계정의 PDA를 파생합니다. 이 계정은 커스텀 transfer hook
+instruction에 필요한 추가 계정들을 저장하기 위해 생성됩니다.
+
+```js
+// ExtraAccountMetaList address
+// Store extra accounts required by the custom transfer hook instruction
+const [extraAccountMetaListPDA] = PublicKey.findProgramAddressSync(
+  [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+  program.programId
+);
+```
+
+또한 delegate로 사용할 PDA도 파생합니다. 전송자는 이 주소를 자신의 wSOL token account에 대한
+delegate로 승인해야 합니다. 이 delegate PDA는 커스텀 transfer hook instruction에서
+wSOL 전송에 대해 "서명"하는 데 사용됩니다.
+
+```js
+// PDA delegate to transfer wSOL tokens from sender
+const [delegatePDA] = PublicKey.findProgramAddressSync(
+  [Buffer.from("delegate")],
+  program.programId
+);
+```
+
+그리고 wSOL token account의 주소도 파생합니다. 첫 번째 주소는 전송자의 wSOL token account로,
+transfer hook instruction이 요구하는 전송 수수료를 지불할 수 있도록 자금이 충전되어 있어야 합니다.
+두 번째 주소는 delegate PDA가 소유한 wSOL token account입니다. 이 예제에서는
+모든 wSOL 수수료가 이 계정으로 전송됩니다.
+
+```js
+// Sender wSOL token account address
+const senderWSolTokenAccount = getAssociatedTokenAddressSync(
+  NATIVE_MINT, // mint
+  wallet.publicKey // owner
+);
+
+// Delegate PDA wSOL token account address, to receive wSOL tokens from sender
+const delegateWSolTokenAccount = getAssociatedTokenAddressSync(
+  NATIVE_MINT, // mint
+  delegatePDA, // owner
+  true // allowOwnerOffCurve
+);
+```
+
+마지막으로, 설정의 일부로 wSOL token account를 생성합니다.
+
+```js
+// Create the two WSol token accounts as part of setup
+before(async () => {
+  // WSol Token Account for sender
+  await getOrCreateAssociatedTokenAccount(
+    connection,
+    wallet.payer,
+    NATIVE_MINT,
+    wallet.publicKey
+  );
+
+  // WSol Token Account for delegate PDA
+  await getOrCreateAssociatedTokenAccount(
+    connection,
+    wallet.payer,
+    NATIVE_MINT,
+    delegatePDA,
+    true
+  );
+});
+```
+
+### Mint Account 생성하기
+
+먼저 Transfer Hook extension이 활성화된 새 Mint Account를 생성하는 트랜잭션을 빌드합니다.
+이때 extension에 저장되는 Transfer Hook 프로그램으로 우리 프로그램을 지정해야 합니다.
+
+Transfer Hook extension을 활성화하면 Transfer Extension 프로그램이 모든 토큰 전송 시
+어떤 프로그램을 호출할지 결정할 수 있습니다.
+
+플레이스홀더 테스트를 다음과 같이 교체하세요.
+
+```js
+it("Create Mint Account with Transfer Hook Extension", async () => {});
+```
+
+아래의 업데이트된 테스트로 교체합니다.
+
+```js
+it("Create Mint Account with Transfer Hook Extension", async () => {
+  const extensions = [ExtensionType.TransferHook];
+  const mintLen = getMintLen(extensions);
+  const lamports =
+    await provider.connection.getMinimumBalanceForRentExemption(mintLen);
+
+  const transaction = new Transaction().add(
+    SystemProgram.createAccount({
+      fromPubkey: wallet.publicKey,
+      newAccountPubkey: mint.publicKey,
+      space: mintLen,
+      lamports: lamports,
+      programId: TOKEN_2022_PROGRAM_ID,
+    }),
+    createInitializeTransferHookInstruction(
+      mint.publicKey,
+      wallet.publicKey,
+      program.programId, // Transfer Hook Program ID
+      TOKEN_2022_PROGRAM_ID
+    ),
+    createInitializeMintInstruction(
+      mint.publicKey,
+      decimals,
+      wallet.publicKey,
+      null,
+      TOKEN_2022_PROGRAM_ID
+    )
+  );
+
+  const txSig = await sendAndConfirmTransaction(
+    provider.connection,
+    transaction,
+    [wallet.payer, mint],
+    { commitment: "confirmed" }
+  );
+  console.log(`Transaction Signature: ${txSig}`);
+});
+```
+
+### Token Account 생성하기
+
+다음으로 설정의 일부로 전송자와 수신자 모두의 Associated Token Account를 생성합니다.
+또한 전송자의 계정에 토큰을 일부 충전합니다.
+
+플레이스홀더 테스트를 다음과 같이 교체하세요.
+
+```js
+it("Create Token Accounts and Mint Tokens", async () => {});
+```
+
+아래의 업데이트된 테스트로 교체합니다.
+
+```js
+// Create the two token accounts for the transfer-hook enabled mint
+// Fund the sender token account with 100 tokens
+it("Create Token Accounts and Mint Tokens", async () => {
+  // 100 tokens
+  const amount = 100 * 10 ** decimals;
+
+  const transaction = new Transaction().add(
+    createAssociatedTokenAccountInstruction(
+      wallet.publicKey,
+      sourceTokenAccount,
+      wallet.publicKey,
+      mint.publicKey,
+      TOKEN_2022_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createAssociatedTokenAccountInstruction(
+      wallet.publicKey,
+      destinationTokenAccount,
+      recipient.publicKey,
+      mint.publicKey,
+      TOKEN_2022_PROGRAM_ID,
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    ),
+    createMintToInstruction(
+      mint.publicKey,
+      sourceTokenAccount,
+      wallet.publicKey,
+      amount,
+      [],
+      TOKEN_2022_PROGRAM_ID
+    )
+  );
+
+  const txSig = await sendAndConfirmTransaction(
+    connection,
+    transaction,
+    [wallet.payer],
+    { commitment: "confirmed" }
+  );
+
+  console.log(`Transaction Signature: ${txSig}`);
+});
+```
+
+### ExtraAccountMeta 계정 생성하기
+
+토큰을 전송하기 전에, transfer hook instruction에 필요한 모든 추가 계정을 저장할
+ExtraAccountMetas 계정을 생성해야 합니다.
+
+이 계정을 생성하기 위해 프로그램의 instruction을 호출합니다.
+`accountsPartial`을 사용하면 PDA와 프로그램 주소처럼 클라이언트가 IDL에서 직접 파생할 수 있는
+계정도 테스트에서 직접 전달할 수 있습니다.
+
+플레이스홀더 테스트를 다음과 같이 교체하세요.
+
+```js
+it("Create ExtraAccountMetaList Account", async () => {});
+```
+
+아래의 업데이트된 테스트로 교체합니다.
+
+```js
+// Account to store extra accounts required by the transfer hook instruction
+it("Create ExtraAccountMetaList Account", async () => {
+  const initializeExtraAccountMetaListInstruction = await program.methods
+    .initializeExtraAccountMetaList()
+    .accountsPartial({
+      payer: wallet.publicKey,
+      extraAccountMetaList: extraAccountMetaListPDA,
+      mint: mint.publicKey,
+      wsolMint: NATIVE_MINT,
+      tokenProgram: TOKEN_PROGRAM_ID,
+      associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+    })
+    .instruction();
+
+  const transaction = new Transaction().add(
+    initializeExtraAccountMetaListInstruction
+  );
+
+  const txSig = await sendAndConfirmTransaction(
+    provider.connection,
+    transaction,
+    [wallet.payer],
+    { commitment: "confirmed" }
+  );
+  console.log("Transaction Signature:", txSig);
+});
+```
+
+### 토큰 전송하기
+
+이제 토큰 전송을 실행할 준비가 되었습니다. 전송 instruction 외에도 포함해야 하는
+추가 instruction이 몇 가지 있습니다.
+
+- 전송자는 transfer hook instruction이 요구하는 수수료를 충당하기 위해
+  자신의 wSOL token account로 SOL을 전송해야 합니다.
+- 전송자는 wSOL 수수료 금액만큼 delegate PDA를 승인해야 합니다.
+- wSOL 잔액을 동기화하는 instruction을 포함합니다.
+- 토큰 전송 instruction에는 transfer hook instruction이 요구하는
+  모든 추가 계정이 포함되어야 합니다.
+
+테스트는 `createTransferCheckedWithTransferHookInstruction`으로 전송을 빌드하는데,
+시작 파일에서는 이를 import하지 않습니다. 파일 상단의 `@solana/spl-token` import에 추가하세요.
+
+```js
+import {
+  // ...the existing imports
+  createTransferCheckedWithTransferHookInstruction,
+} from "@solana/spl-token";
+```
+
+그런 다음 플레이스홀더 테스트를 다음과 같이 교체하세요.
+
+```js
+it("Transfer Hook with Extra Account Meta", async () => {});
+```
+
+아래의 업데이트된 테스트로 교체합니다. 이 테스트는 전송 후 delegate PDA의
+wSOL token account를 읽어 수수료를 받았는지 확인합니다.
+
+```js
+it("Transfer Hook with Extra Account Meta", async () => {
+  // 1 token
+  const amount = 1 * 10 ** decimals;
+  const amountBigInt = BigInt(amount);
+
+  // Instruction for sender to fund their WSol token account
+  const solTransferInstruction = SystemProgram.transfer({
+    fromPubkey: wallet.publicKey,
+    toPubkey: senderWSolTokenAccount,
+    lamports: amount,
+  });
+
+  // Approve delegate PDA to transfer WSol tokens from sender WSol token account
+  const approveInstruction = createApproveInstruction(
+    senderWSolTokenAccount,
+    delegatePDA,
+    wallet.publicKey,
+    amount,
+    [],
+    TOKEN_PROGRAM_ID
+  );
+
+  // Sync sender WSol token account
+  const syncWrappedSolInstruction = createSyncNativeInstruction(
+    senderWSolTokenAccount
+  );
+
+  // This helper function will automatically derive all the additional accounts that were defined in the ExtraAccountMetas account
+  const transferInstructionWithHelper =
+    await createTransferCheckedWithTransferHookInstruction(
+      connection,
+      sourceTokenAccount,
+      mint.publicKey,
+      destinationTokenAccount,
+      wallet.publicKey,
+      amountBigInt,
+      decimals,
+      [],
+      "confirmed",
+      TOKEN_2022_PROGRAM_ID
+    );
+
+  const transaction = new Transaction().add(
+    solTransferInstruction,
+    syncWrappedSolInstruction,
+    approveInstruction,
+    transferInstructionWithHelper
+  );
+
+  const txSig = await sendAndConfirmTransaction(
+    connection,
+    transaction,
+    [wallet.payer],
+    { commitment: "confirmed" }
+  );
+  console.log("Transfer Signature:", txSig);
+
+  // The hook moved the wSOL fee to the delegate PDA's wSOL token account
+  const delegateWSol = await getAccount(
+    connection,
+    delegateWSolTokenAccount,
+    "confirmed"
+  );
+  console.log("Fee collected (lamports):", delegateWSol.amount.toString());
+  assert.equal(Number(delegateWSol.amount), amount);
+});
+```
+
+전송 instruction에는 모든 추가 AccountMeta, ExtraAccountMetas 계정의 주소,
+그리고 Transfer Hook 프로그램의 주소가 포함되어야 합니다.
+
+<Accordion title="전체 테스트 파일">
+
+```ts tests/transfer-hook.ts
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { TransferHook } from "../target/types/transfer_hook";
+import {
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+  Keypair,
+} from "@solana/web3.js";
+import {
+  ExtensionType,
+  TOKEN_2022_PROGRAM_ID,
+  getMintLen,
+  createInitializeMintInstruction,
+  createInitializeTransferHookInstruction,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  createMintToInstruction,
+  getAssociatedTokenAddressSync,
+  createApproveInstruction,
+  createSyncNativeInstruction,
+  NATIVE_MINT,
+  TOKEN_PROGRAM_ID,
+  getAccount,
+  getOrCreateAssociatedTokenAccount,
+  createTransferCheckedWithTransferHookInstruction,
+} from "@solana/spl-token";
+import assert from "assert";
+
+describe("transfer-hook", () => {
+  // Configure the client to use the local cluster.
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.transferHook as Program<TransferHook>;
+  const wallet = provider.wallet as anchor.Wallet;
+  const connection = provider.connection;
+
+  // Generate keypair to use as address for the transfer-hook enabled mint
+  const mint = new Keypair();
+  const decimals = 9;
+
+  // Sender token account address
+  const sourceTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    wallet.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // Recipient token account address
+  const recipient = Keypair.generate();
+  const destinationTokenAccount = getAssociatedTokenAddressSync(
+    mint.publicKey,
+    recipient.publicKey,
+    false,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+
+  // ExtraAccountMetaList address
+  // Store extra accounts required by the custom transfer hook instruction
+  const [extraAccountMetaListPDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("extra-account-metas"), mint.publicKey.toBuffer()],
+    program.programId
+  );
+
+  // PDA delegate to transfer wSOL tokens from sender
+  const [delegatePDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("delegate")],
+    program.programId
+  );
+
+  // Sender wSOL token account address
+  const senderWSolTokenAccount = getAssociatedTokenAddressSync(
+    NATIVE_MINT, // mint
+    wallet.publicKey // owner
+  );
+
+  // Delegate PDA wSOL token account address, to receive wSOL tokens from sender
+  const delegateWSolTokenAccount = getAssociatedTokenAddressSync(
+    NATIVE_MINT, // mint
+    delegatePDA, // owner
+    true // allowOwnerOffCurve
+  );
+
+  // Create the two WSol token accounts as part of setup
+  before(async () => {
+    // WSol Token Account for sender
+    await getOrCreateAssociatedTokenAccount(
+      connection,
+      wallet.payer,
+      NATIVE_MINT,
+      wallet.publicKey
+    );
+
+    // WSol Token Account for delegate PDA
+    await getOrCreateAssociatedTokenAccount(
+      connection,
+      wallet.payer,
+      NATIVE_MINT,
+      delegatePDA,
+      true
+    );
+  });
+
+  it("Create Mint Account with Transfer Hook Extension", async () => {
+    const extensions = [ExtensionType.TransferHook];
+    const mintLen = getMintLen(extensions);
+    const lamports =
+      await provider.connection.getMinimumBalanceForRentExemption(mintLen);
+
+    const transaction = new Transaction().add(
+      SystemProgram.createAccount({
+        fromPubkey: wallet.publicKey,
+        newAccountPubkey: mint.publicKey,
+        space: mintLen,
+        lamports: lamports,
+        programId: TOKEN_2022_PROGRAM_ID,
+      }),
+      createInitializeTransferHookInstruction(
+        mint.publicKey,
+        wallet.publicKey,
+        program.programId, // Transfer Hook Program ID
+        TOKEN_2022_PROGRAM_ID
+      ),
+      createInitializeMintInstruction(
+        mint.publicKey,
+        decimals,
+        wallet.publicKey,
+        null,
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      provider.connection,
+      transaction,
+      [wallet.payer, mint],
+      { commitment: "confirmed" }
+    );
+    console.log(`Transaction Signature: ${txSig}`);
+  });
+
+  // Create the two token accounts for the transfer-hook enabled mint
+  // Fund the sender token account with 100 tokens
+  it("Create Token Accounts and Mint Tokens", async () => {
+    // 100 tokens
+    const amount = 100 * 10 ** decimals;
+
+    const transaction = new Transaction().add(
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        sourceTokenAccount,
+        wallet.publicKey,
+        mint.publicKey,
+        TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      ),
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        destinationTokenAccount,
+        recipient.publicKey,
+        mint.publicKey,
+        TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID
+      ),
+      createMintToInstruction(
+        mint.publicKey,
+        sourceTokenAccount,
+        wallet.publicKey,
+        amount,
+        [],
+        TOKEN_2022_PROGRAM_ID
+      )
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+
+    console.log(`Transaction Signature: ${txSig}`);
+  });
+
+  // Account to store extra accounts required by the transfer hook instruction
+  it("Create ExtraAccountMetaList Account", async () => {
+    const initializeExtraAccountMetaListInstruction = await program.methods
+      .initializeExtraAccountMetaList()
+      .accountsPartial({
+        payer: wallet.publicKey,
+        extraAccountMetaList: extraAccountMetaListPDA,
+        mint: mint.publicKey,
+        wsolMint: NATIVE_MINT,
+        tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+      })
+      .instruction();
+
+    const transaction = new Transaction().add(
+      initializeExtraAccountMetaListInstruction
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      provider.connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+    console.log("Transaction Signature:", txSig);
+  });
+
+  it("Transfer Hook with Extra Account Meta", async () => {
+    // 1 token
+    const amount = 1 * 10 ** decimals;
+    const amountBigInt = BigInt(amount);
+
+    // Instruction for sender to fund their WSol token account
+    const solTransferInstruction = SystemProgram.transfer({
+      fromPubkey: wallet.publicKey,
+      toPubkey: senderWSolTokenAccount,
+      lamports: amount,
+    });
+
+    // Approve delegate PDA to transfer WSol tokens from sender WSol token account
+    const approveInstruction = createApproveInstruction(
+      senderWSolTokenAccount,
+      delegatePDA,
+      wallet.publicKey,
+      amount,
+      [],
+      TOKEN_PROGRAM_ID
+    );
+
+    // Sync sender WSol token account
+    const syncWrappedSolInstruction = createSyncNativeInstruction(
+      senderWSolTokenAccount
+    );
+
+    // This helper function will automatically derive all the additional accounts that were defined in the ExtraAccountMetas account
+    const transferInstructionWithHelper =
+      await createTransferCheckedWithTransferHookInstruction(
+        connection,
+        sourceTokenAccount,
+        mint.publicKey,
+        destinationTokenAccount,
+        wallet.publicKey,
+        amountBigInt,
+        decimals,
+        [],
+        "confirmed",
+        TOKEN_2022_PROGRAM_ID
+      );
+
+    const transaction = new Transaction().add(
+      solTransferInstruction,
+      syncWrappedSolInstruction,
+      approveInstruction,
+      transferInstructionWithHelper
+    );
+
+    const txSig = await sendAndConfirmTransaction(
+      connection,
+      transaction,
+      [wallet.payer],
+      { commitment: "confirmed" }
+    );
+    console.log("Transfer Signature:", txSig);
+
+    // The hook moved the wSOL fee to the delegate PDA's wSOL token account
+    const delegateWSol = await getAccount(
+      connection,
+      delegateWSolTokenAccount,
+      "confirmed"
+    );
+    console.log("Fee collected (lamports):", delegateWSol.amount.toString());
+    assert.equal(Number(delegateWSol.amount), amount);
+  });
+});
+```
+
+</Accordion>
+
+### 테스트 파일 실행하기
+
+모든 테스트를 업데이트했다면, 마지막 단계는 테스트를 실행하는 것입니다.
+
+```bash Terminal
+anchor test --validator legacy
+```
+
+다음과 유사한 출력이 표시되어야 합니다. 수수료는 전송 금액과 같으며, 소수점 9자리의 토큰 1개이므로
+delegate의 wSOL 계정은 1,000,000,000 lamports(1 SOL)를 받게 됩니다.
+
+```txt
+  transfer-hook
+Transaction Signature: 65BFGvoSy4rpJYXouUHYzfG7GYJu8nMnZFbyh6tN7pBYbige4EThJVoY9qf6yMAz1MZbTaswR4ezocKurdZERMU6
+    ✔ Create Mint Account with Transfer Hook Extension (485ms)
+Transaction Signature: 5h1E1YcwuXWJ9TQ1jBYoQbkyLnWsQwAoZSc1qPdZcg3fCqo4ZV7nmnKBf7dnhdZ5wFnketBqYQSmgDUgqFNXqR3z
+    ✔ Create Token Accounts and Mint Tokens (370ms)
+Transaction Signature: 3AoqkfjGBvcnz1iUQeHvygncBhuJFbnfJVXdRno944orf9R9HxhA4U7mxufLCF4sm2Y8kM6zgiAUPm9zeH5Fa38T
+    ✔ Create ExtraAccountMetaList Account (418ms)
+Transfer Signature: 58ycVQxBVCYioDXWd8bg4LuwNp9ctLPU1izZYaaVuQzVvBjrrSPBEsEkDqFVxBfYx5brvb6aW8SCCwhdBJtf1JvY
+Fee collected (lamports): 1000000000
+    ✔ Transfer Hook with Extra Account Meta (413ms)
+
+  4 passing (2s)
+```
+
+### Transfer hook에서 token account 데이터 사용하기
+
+경우에 따라 extra account metas에서 추가 계정을 파생하기 위해 계정 데이터를 사용하고 싶을 수 있습니다.
+예를 들어 token account의 소유자를 PDA의 seed로 사용하려는 경우에 유용합니다.
+
+ExtraAccountMeta를 생성할 때 어떤 계정의 데이터든 추가 seed로 사용할 수 있습니다. 여기서는
+token account 소유자와 문자열 'counter'로 counter 계정을 파생하려 합니다. 이렇게 하면
+해당 token account 소유자가 토큰을 몇 번 전송했는지 항상 확인할 수 있습니다.
+
+`extra_account_metas()` 함수에서는 다음과 같이 설정합니다.
+
+```rust
+// Define extra account metas to store on extra_account_meta_list account
+impl<'info> InitializeExtraAccountMetaList<'info> {
+    pub fn extra_account_metas() -> Result<Vec<ExtraAccountMeta>> {
+        Ok(
+            vec![
+                ExtraAccountMeta::new_with_seeds(
+                    &[
+                        Seed::Literal {
+                            bytes: b"counter".to_vec(),
+                        },
+                        Seed::AccountData { account_index: 0, data_index: 32, length: 32 },
+                    ],
+                    false, // is_signer
+                    true // is_writable
+                )?
+            ]
+        )
+    }
+}
+```
+
+token account 구조체를 살펴보며 계정 데이터가 어떻게 저장되는지 이해해 보겠습니다. 아래는
+token account 구조의 예시입니다. 위치 32부터 64까지의 32바이트를 token account의 소유자로
+사용할 수 있으며, 이는 `account_index: 0`에 해당합니다. `account_index`는 accounts 배열에서
+계정의 인덱스를 의미합니다. transfer hook의 경우 출발 token account가 accounts 배열의
+첫 번째 항목입니다. 두 번째 계정은 항상 mint이고 세 번째 계정은 도착 token account입니다.
+이 계정 순서는 기존 Token Program과 동일합니다.
+
+```rust
+/// Account data.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Account {
+    /// The mint associated with this account
+    pub mint: Pubkey,
+    /// The owner of this account.
+    pub owner: Pubkey,
+    /// The amount of tokens this account holds.
+    pub amount: u64,
+    pub delegate: COption<Pubkey>,
+    pub state: AccountState,
+    pub is_native: COption<u64>,
+    pub delegated_amount: u64,
+    pub close_authority: COption<Pubkey>,
+}
+```
+
+여기서는 전송자 token account의 소유자로부터 counter 계정을 파생하려 합니다. 따라서
+ExtraAccountMeta 계정을 생성할 때, 전송자 token account 소유자와 문자열 'counter'로 파생된
+이 PDA counter 계정을 `init`합니다. PDA counter 계정이 초기화되면 transfer hook 내에서
+전송이 일어날 때마다 값을 증가시킬 수 있습니다.
+
+`InitializeExtraAccountMetaList` 구조체에 counter 계정을 추가합니다. 이 구조체는
+`Program<'info, Token2022>`를 사용하므로 `anchor_spl`에서 `Token2022`도 함께 import하세요.
+
+```rust
+use anchor_spl::token_2022::Token2022;
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        init,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump,
+        space = ExtraAccountMetaList::size_of(
+            InitializeExtraAccountMetaList::extra_account_metas()?.len()
+        )?,
+        payer = payer
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(init, seeds = [b"counter", payer.key().as_ref()], bump, payer = payer, space = 16)]
+    pub counter_account: Account<'info, CounterAccount>,
+    pub token_program: Program<'info, Token2022>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+이 구조체가 `init`으로 ExtraAccountMetaList 계정을 생성하므로, instruction은
+그 안에 목록을 기록하기만 하면 됩니다.
+
+```rust
+pub fn initialize_extra_account_meta_list(
+    ctx: Context<InitializeExtraAccountMetaList>,
+) -> Result<()> {
+    let extra_account_metas = InitializeExtraAccountMetaList::extra_account_metas()?;
+
+    // initialize ExtraAccountMetaList account with extra accounts
+    ExtraAccountMetaList::init::<ExecuteInstruction>(
+        &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+        &extra_account_metas,
+    )?;
+
+    Ok(())
+}
+```
+
+TransferHook 구조체에도 이 추가 counter 계정을 정의해야 합니다. 이 계정들은 전송이 일어날 때마다
+TransferHook 프로그램에 전달되는 계정입니다. 클라이언트는 ExtraAccountsMetaList PDA에서
+이러한 추가 계정을 가져와 토큰 전송 instruction에 포함하지만, 프로그램 내에서도
+여전히 정의해야 합니다. `counter_account`를 `mut`으로 표시하세요.
+Anchor는 `mut`으로 표시된 계정만 다시 기록하므로, 이렇게 하지 않으면 새 카운트가
+저장되지 않습니다.
+
+```rust
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(token::mint = mint, token::authority = owner)]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(token::mint = mint)]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account,
+    #[account(seeds = [b"extra-account-metas", mint.key().as_ref()], bump)]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(mut, seeds = [b"counter", owner.key().as_ref()], bump)]
+    pub counter_account: Account<'info, CounterAccount>,
+}
+```
+
+그러면 hook은 전송이 일어날 때마다 소유자의 counter를 증가시킵니다.
+
+```rust
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    ctx.accounts.counter_account.counter =
+        ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+    msg!(
+        "{0} has transferred this token {1} times",
+        ctx.accounts.owner.key(),
+        ctx.accounts.counter_account.counter
+    );
+    Ok(())
+}
+```
+
+클라이언트에서는 이 계정이 자동으로 생성되며, 다음과 같이 사용할 수 있습니다.
+
+```ts
+const transferInstructionWithHelper =
+  await createTransferCheckedWithTransferHookInstruction(
+    connection,
+    sourceTokenAccount,
+    mint.publicKey,
+    destinationTokenAccount,
+    wallet.publicKey,
+    amountBigInt,
+    decimals,
+    [],
+    "confirmed",
+    TOKEN_2022_PROGRAM_ID
+  );
+```
+
+헬퍼 함수가 ExtraAccounts 데이터 계정에서 계정을 자동으로 확인(resolve)합니다.
+클라이언트에서 계정이 확인되는 방식은 다음과 같습니다.
+
+<CodeGroup>
+
+```js title="Web3.js v3"
+const [counterPDA] = await PublicKey.findProgramAddress(
+  [Buffer.from("counter"), wallet.publicKey.toBytes()],
+  program.programId
+);
+```
+
+<LegacyWeb3jsNotice />
+
+```js title="Web3.js (legacy)"
+const [counterPDA] = PublicKey.findProgramAddressSync(
+  [Buffer.from("counter"), wallet.publicKey.toBuffer()],
+  program.programId
+);
+```
+
+</CodeGroup>
+
+counter 계정은 token account의 소유자로부터 파생되므로 전송하기 전에 초기화되어 있어야 합니다.
+이 예제에서는 extra account metas를 초기화할 때 counter 계정도 함께 초기화합니다. 따라서
+해당 함수를 호출한 token account 소유자에 대해서만 counter PDA가 존재하게 됩니다. 여러분의
+mint에 대한 모든 token account마다 counter 계정을 두고 싶다면, 이러한 PDA를 미리 생성하는
+기능이 필요합니다. 예를 들어 dapp에 counter 가입 버튼을 두어 이 PDA 계정을 생성하게 하면,
+그때부터 사용자가 이 counter 토큰을 사용할 수 있습니다.
+
+이 버전을 실행하려면 `programs/transfer-hook/src/lib.rs`를 아래의 전체 프로그램으로
+교체하고 `anchor keys sync`를 실행하세요. `tests/transfer-hook.ts`는 다시
+[hello-world 테스트](#hello-world-transfer-hook)로 교체한 다음 `anchor test --validator legacy`를 실행합니다.
+전송 로그에는 전송자의 지갑 주소가 표시됩니다.
+
+<Accordion title="소유자 기반 counter가 포함된 전체 프로그램">
+
+```rust programs/transfer-hook/src/lib.rs
+use anchor_lang::prelude::*;
+use anchor_spl::{
+    associated_token::AssociatedToken,
+    token_2022::Token2022,
+    token_interface::{Mint, TokenAccount},
+};
+use spl_discriminator::SplDiscriminate;
+use spl_tlv_account_resolution::{
+    account::ExtraAccountMeta, seeds::Seed, state::ExtraAccountMetaList,
+};
+use spl_transfer_hook_interface::instruction::ExecuteInstruction;
+
+declare_id!("DrWbQtYJGtsoRwzKqAbHKHKsCJJfpysudF39GBVFSxub");
+
+#[program]
+pub mod transfer_hook {
+    use super::*;
+
+    pub fn initialize_extra_account_meta_list(
+        ctx: Context<InitializeExtraAccountMetaList>,
+    ) -> Result<()> {
+        let extra_account_metas = InitializeExtraAccountMetaList::extra_account_metas()?;
+
+        // initialize ExtraAccountMetaList account with extra accounts
+        ExtraAccountMetaList::init::<ExecuteInstruction>(
+            &mut ctx.accounts.extra_account_meta_list.try_borrow_mut_data()?,
+            &extra_account_metas,
+        )?;
+
+        Ok(())
+    }
+
+    #[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+    pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+        ctx.accounts.counter_account.counter =
+            ctx.accounts.counter_account.counter.checked_add(1).unwrap();
+        msg!(
+            "{0} has transferred this token {1} times",
+            ctx.accounts.owner.key(),
+            ctx.accounts.counter_account.counter
+        );
+        Ok(())
+    }
+}
+
+// Define extra account metas to store on extra_account_meta_list account
+impl<'info> InitializeExtraAccountMetaList<'info> {
+    pub fn extra_account_metas() -> Result<Vec<ExtraAccountMeta>> {
+        Ok(
+            vec![
+                ExtraAccountMeta::new_with_seeds(
+                    &[
+                        Seed::Literal {
+                            bytes: b"counter".to_vec(),
+                        },
+                        Seed::AccountData { account_index: 0, data_index: 32, length: 32 },
+                    ],
+                    false, // is_signer
+                    true // is_writable
+                )?
+            ]
+        )
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitializeExtraAccountMetaList<'info> {
+    #[account(mut)]
+    payer: Signer<'info>,
+
+    /// CHECK: ExtraAccountMetaList Account, must use these seeds
+    #[account(
+        init,
+        seeds = [b"extra-account-metas", mint.key().as_ref()],
+        bump,
+        space = ExtraAccountMetaList::size_of(
+            InitializeExtraAccountMetaList::extra_account_metas()?.len()
+        )?,
+        payer = payer
+    )]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(init, seeds = [b"counter", payer.key().as_ref()], bump, payer = payer, space = 16)]
+    pub counter_account: Account<'info, CounterAccount>,
+    pub token_program: Program<'info, Token2022>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct TransferHook<'info> {
+    #[account(token::mint = mint, token::authority = owner)]
+    pub source_token: InterfaceAccount<'info, TokenAccount>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(token::mint = mint)]
+    pub destination_token: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: source token account owner, can be SystemAccount or PDA owned by another program
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: ExtraAccountMetaList Account,
+    #[account(seeds = [b"extra-account-metas", mint.key().as_ref()], bump)]
+    pub extra_account_meta_list: UncheckedAccount<'info>,
+    #[account(mut, seeds = [b"counter", owner.key().as_ref()], bump)]
+    pub counter_account: Account<'info, CounterAccount>,
+}
+
+#[account]
+pub struct CounterAccount {
+    counter: u64,
+}
+```
+
+</Accordion>
+
+```txt
+Transfer Signature: 5dQkyLR4u6qjcFTwtUuigkMveZGkPV5ZeXzLnWrspe3zwxZ1U5SHVjun842zBgHRdYhqXc34ZH6eSjGH3P4V3Lz7
+[
+  'Program log: Instruction: TransferChecked',
+  'Program log: Instruction: TransferHook',
+  'Program log: 4kyEEzZpZwjto2KrrfGEyDrqEsVcr9jMnyWjEyj1YyVx has transferred this token 1 times'
+]
+    ✔ Transfer Hook with Extra Account Meta (420ms)
+
+  4 passing (2s)
+```
+
+### 결론
+
+Transfer Hook extension과 Transfer Hook Interface를 사용하면 모든 토큰 전송 시 커스텀
+instruction 로직을 실행하는 Mint Account를 만들 수 있습니다. 이 가이드는 여러분만의
+Transfer Hook 프로그램을 만드는 데 참고 자료로 활용할 수 있습니다. 이를 활용하여
+토큰에 필요한 전송 규칙을 구축해 보세요.

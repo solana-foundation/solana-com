@@ -1,6 +1,7 @@
 import "server-only";
 import { reader } from "@/lib/reader";
 import { safeHref } from "@/lib/mdx-security";
+import { normalizeSimds } from "@/lib/upgrades/simds";
 import type {
   ReleaseInput,
   SupportedClient,
@@ -61,6 +62,8 @@ export async function getReleases(): Promise<ReleaseInput[]> {
         expectedDate: toStringValue(entry.expectedDate) || null,
         overview: toStringValue(entry.overview) || null,
         clients: normalizeClients(entry.clients),
+        tentative: entry.tentative === true,
+        simds: normalizeSimds(entry.simds),
       } satisfies ReleaseInput;
     }),
   );

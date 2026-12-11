@@ -1,0 +1,149 @@
+---
+title: "Solana 上的 ERC6551:代币绑定账户"
+sidebarTitle: "ERC6551:代币绑定账户"
+description: "借助由 NFT 铸造地址派生的 PDA,以及一个授权当前持有者的程序,在 Solana 上为 NFT 赋予专属钱包。"
+type: guide
+---
+
+ERC6551 为每个 NFT 提供一个由 NFT 所有者控制的智能合约账户。
+在 Solana 上,你可以用由 NFT 铸造地址派生的 PDA,加上一个允许当前持有者代为操作的程序,实现同样的效果。
+
+## ERC6551 的定义 [#what-erc6551-defines]
+
+ERC6551 新增了一个注册表合约,可为任意 ERC721 代币部署账户合约。账户地址是确定性的,其代码允许 NFT 的当前所有者通过该账户执行调用。账户持有的资产会在 NFT 出售时随之转移。
+
+<Steps>
+<Step title="注册表创建账户">
+
+地址由实现合约、链 ID、NFT 合约、代币 ID 和盐值(salt)计算得出。
+
+</Step>
+<Step title="账户持有资产">
+
+它可以接收代币和其他 NFT。
+
+</Step>
+<Step title="所有者执行操作">
+
+账户检查 `ownerOf(tokenId)` 并转发调用。
+
+</Step>
+<Step title="NFT 被出售">
+
+新所有者控制该账户及其中的一切。
+
+</Step>
+</Steps>
+
+## 每个 NFT 一个 PDA [#pda-per-nft]
+
+[PDA](/developers/docs/core/pda) 是由程序 ID 和 seed 派生出的地址。以 NFT 的铸造地址作为 seed,每个 NFT 都会获得一个确定性地址。无需注册表交易:你可以直接派生该地址,并立即向其发送 SOL。不过,由该 PDA 拥有的 token account 仍需创建并注资。
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">一个程序,为每个 NFT 提供一个钱包。</p>
+
+| ERC6551 | Solana |
+| --- | --- |
+| 注册表合约 | PDA 派生,无需交易 |
+| 账户实现合约 | 你的钱包程序,只需部署一次 |
+| `ownerOf(tokenId)` 检查 | 检查签名者的 token account 是否持有该 NFT |
+| `execute()` | 在 CPI 中为 PDA 签名的指令 |
+
+## 授权当前持有者 [#authorize-the-holder]
+
+程序在代表 PDA 行事之前,必须证明签名者持有该 NFT。使用 Anchor 时,可通过账户约束来表达这些检查:铸造账户是供应量为 1、小数位数为 0 的 NFT,token account 属于签名者、对应此铸造账户,并且持有那唯一的一个单位。
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+检查通过后,指令会使用 `CpiContext::new_with_signer` 和 PDA 的 seed 调用另一个程序。例如,它可以从 PDA 拥有的 token account 中转出代币。转账本身请参阅 [代币 CPI](/developers/docs/tokens/advanced/cpi)。
+
+## 对比 [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- 注册表为每个 NFT 部署一个账户合约。
+- 账户可以使用任意 calldata 调用任何合约。
+- 无需修改即可适用于现有的 ERC721 合集。
+
+</Card>
+<Card title="Solana">
+
+- 一个程序即可服务所有 NFT,派生 PDA 无需交易。
+- 由程序定义 PDA 可以执行哪些操作,因为每次 CPI 都需要列出其涉及的
+  账户。
+- 适用于任何带有铸造地址的 NFT,无需改动该 NFT。
+
+</Card>
+</Columns>
+
+## 需要注意的陷阱 [#pitfalls]
+
+部署钱包程序之前,请先检查以下事项。
+
+- 确认铸造账户是 NFT:供应量为 1、小数位数为 0,且没有可增发更多代币的铸造权限。对于 Metaplex NFT,该权限由 master edition 持有。否则,可能有多个持有者都能通过同一钱包的检查。
+- 检查 NFT token account 的数量、铸造账户和所有者。NFT 售出后,余额为零的 token account 依然存在。
+- 在程序中固定 seed 前缀,以免调用者为其他用途派生 PDA。
+- 限制 PDA 可以调用的程序,或校验每个目标程序 ID。开放式的 execute 指令会让钱包 PDA 为调用者传入的任何程序签名,包括由前端提供的恶意程序。
+- 提醒买家:钱包中的内容会随 NFT 一同转移。卖家可以在出售前一刻清空钱包,因此应让买家的交易检查钱包内容。
+- 对于 Metaplex Core 或压缩 NFT,请通过该标准的账户或证明来验证所有权,因为它们没有 token account。
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Addresses" href="/developers/docs/core/pda" arrow>
+
+了解 seed 和 bump 如何派生地址。
+
+</Card>
+<Card title="Solana 上的 ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+对比 Solana 上可用的 NFT 标准。
+
+</Card>
+<Card title="Solana 上的 ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+使用相同的 PDA 模式构建智能钱包。
+
+</Card>
+</Columns>

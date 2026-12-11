@@ -1,0 +1,256 @@
+---
+title: Transakcje
+description: Wykonywanie i symulowanie transakcji za pomocą LiteSVM w Go
+---
+
+Metody wysyłania, symulowania i zarządzania transakcjami. Obsługiwane są zarówno transakcje legacy, jak i transakcje
+z wersjami v0+.
+
+`litesvm-go` przyjmuje bajty transakcji zakodowane w formacie bincode, tworzone przez
+`(*solana.Transaction).MarshalBinary` z biblioteki
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go).
+
+## SendLegacyTransaction
+
+```go
+func (s *LiteSVM) SendLegacyTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Przesyła transakcję legacy (`Transaction`) zakodowaną w formacie bincode. Po pomyślnym wykonaniu transakcja
+zostaje zatwierdzona w księdze działającej w pamięci.
+
+```go
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !out.IsOk() {
+    t.Fatalf("tx failed: %s\nlogs: %v", out.Error(), out.Logs())
+}
+
+t.Logf("signature: %s", out.Signature())
+t.Logf("compute:   %d CU", out.ComputeUnits())
+t.Logf("fee:       %d lamports", out.Fee())
+```
+
+<Warning>
+  Zwrócony błąd jest różny od nil tylko wtedy, gdy nie udało się zdekodować bajtów lub wystąpił
+  błąd wewnętrzny. Transakcja, która *zostaje wykonana i kończy się niepowodzeniem*, nadal
+  zwraca wartość `*TxOutcome` różną od nil; zawsze sprawdzaj `IsOk()` przed użyciem
+  stanu dostępnego wyłącznie po sukcesie.
+</Warning>
+
+## SendVersionedTransaction
+
+```go
+func (s *LiteSVM) SendVersionedTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Działa tak samo jak `SendLegacyTransaction`, ale dla wiadomości v0+. `MarshalBinary` z `solana-go`
+generuje właściwe bajty w obu przypadkach.
+
+## SimulateLegacyTransaction / SimulateVersionedTransaction
+
+```go
+func (s *LiteSVM) SimulateLegacyTransaction(txBytes []byte) (*TxOutcome, error)
+func (s *LiteSVM) SimulateVersionedTransaction(txBytes []byte) (*TxOutcome, error)
+```
+
+Wykonuje transakcję bez zatwierdzania stanu. Zwracany jest ten sam kształt `*TxOutcome`,
+a dodatkowo `PostAccounts()` zawiera przewidywany stan kont z prawem zapisu
+po wykonaniu transakcji.
+
+```go
+sim, err := svm.SimulateLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !sim.IsOk() {
+    t.Fatalf("sim failed: %s", sim.Error())
+}
+
+t.Logf("would use %d compute units", sim.ComputeUnits())
+t.Logf("logs: %v", sim.Logs())
+
+posts, err := sim.PostAccounts()
+if err != nil {
+    t.Fatal(err)
+}
+for _, p := range posts {
+    t.Logf("%s: %d lamports", p.Address, p.Account.Lamports)
+}
+```
+
+<Info>
+  Symulacja nie zmienia stanu. Użyj jej, aby oszacować budżety obliczeniowe lub sprawdzić
+  logi bez zaśmiecania księgi.
+</Info>
+
+## TxOutcome
+
+Każde wywołanie wysyłające lub symulujące zwraca `*TxOutcome` z tymi samymi metadanymi,
+niezależnie od powodzenia lub niepowodzenia. Wszystkie metody dostępowe tolerują odbiornik `nil`
+i zwracają wartości zerowe.
+
+| Metoda                | Zwraca                            | Opis                                               |
+| --------------------- | ---------------------------------- | --------------------------------------------------------- |
+| `IsOk()`              | `bool`                             | Transakcja zakończyła się powodzeniem                                     |
+| `Error()`             | `string`                           | Błąd w formacie JSON Agave (wire format), na przykład `"BlockhashNotFound"` (puste w przypadku powodzenia) |
+| `Signature()`         | `solana.Signature`                 | Sygnatura transakcji                                     |
+| `ComputeUnits()`      | `uint64`                           | Zużyte jednostki obliczeniowe                                    |
+| `Fee()`               | `uint64`                           | Pobrana opłata                                               |
+| `Logs()`              | `[]string`                         | Logi programu                                              |
+| `ReturnData()`        | `(solana.PublicKey, []byte, bool)` | Dane zwrotne ustawione przez `set_return_data`; `ok=false`, jeśli ich brak |
+| `InnerInstructions()` | `InnerInstructionsList`            | Wywołania CPI pogrupowane według instrukcji najwyższego poziomu                     |
+| `PostAccounts()`      | `([]PostAccount, error)`           | Stan po wykonaniu – tylko w symulacji                      |
+
+### InnerInstruction
+
+```go
+type InnerInstruction struct {
+    Instruction solana.CompiledInstruction // indices point into the transaction's account table
+    StackHeight uint16                     // 1 for top-level, higher for deeper CPIs
+}
+
+type InnerInstructionsList [][]InnerInstruction
+```
+
+`InnerInstructions()` zwraca slice indeksowany według instrukcji najwyższego poziomu, która
+wywołała daną partię CPI.
+
+### PostAccount
+
+```go
+type PostAccount struct {
+    Address solana.PublicKey
+    Account *solana.Account
+}
+```
+
+Zwracane przez `PostAccounts()` w symulacjach.
+
+## Zarządzanie blockhashem
+
+### LatestBlockhash
+
+```go
+func (s *LiteSVM) LatestBlockhash() (solana.Hash, error)
+```
+
+Odczytuje bieżący blockhash. Przekaż go do `solana.NewTransaction(...)` podczas
+tworzenia transakcji.
+
+```go
+blockhash, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+
+tx, _ := solana.NewTransaction(
+    []solana.Instruction{ix},
+    blockhash,
+    solana.TransactionPayer(payer),
+)
+_ = tx // sign, marshal and send it
+```
+
+### ExpireBlockhash
+
+```go
+func (s *LiteSVM) ExpireBlockhash() error
+```
+
+Przesuwa poza bieżący blockhash, tak aby kolejne `LatestBlockhash` zwróciło nową
+wartość. Transakcje podpisane starszym blockhashem kończą się wtedy błędem
+`"BlockhashNotFound"`, co jest przydatne do testowania skrajnych przypadków wygasania blockhasha.
+
+```go
+bh1, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+if err := svm.ExpireBlockhash(); err != nil {
+    t.Fatal(err)
+}
+bh2, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+// bh1 != bh2
+_, _ = bh1, bh2
+```
+
+## Historia transakcji
+
+Historia transakcji jest domyślnie włączona i to dzięki niej wykrywane są powtórzenia: wysłanie
+tej samej podpisanej transakcji dwa razy zwraca wynik z błędem
+`AlreadyProcessed`. Pojemność (lub wyłączenie deduplikacji) możesz zmienić za pomocą
+`SetTransactionHistory`:
+
+```go
+// Cap history at 100 entries.
+if err := svm.SetTransactionHistory(100); err != nil {
+    t.Fatal(err)
+}
+
+// Disable dedup entirely (allows replaying identical transactions).
+if err := svm.SetTransactionHistory(0); err != nil {
+    t.Fatal(err)
+}
+```
+
+Wyszukaj wcześniejszą transakcję według sygnatury (historia domyślnie przechowuje 32 ostatnie transakcje, w tym wykonane, ale zakończone niepowodzeniem):
+
+```go
+prior := svm.GetTransaction(sig) // nil if unknown
+if prior != nil {
+    t.Logf("found: %s, fee=%d", prior.Signature(), prior.Fee())
+}
+```
+
+## BuildTransferTx (pomocnik testowy)
+
+```go
+func BuildTransferTx(
+    payerSeed [32]byte,
+    to solana.PublicKey,
+    lamports uint64,
+    blockhash solana.Hash,
+) ([]byte, error)
+```
+
+Tworzy podpisaną transakcję legacy (`Transaction`) zakodowaną w formacie bincode, przelewającą `lamports`
+z keypair wyprowadzonego z `payerSeed` na adres `to`, z użyciem `blockhash`. Zwrócone
+bajty są gotowe do przekazania do `SendLegacyTransaction`. Płatnikiem jest
+keypair wyprowadzony z ziarna, więc najpierw zasil jego adres (na przykład za pomocą
+`Airdrop`); w przeciwnym razie wynik zakończy się błędem `"InsufficientFundsForFee"`.
+
+```go
+var seed [32]byte
+copy(seed[:], somePayerSeedBytes)
+
+bh, err := svm.LatestBlockhash()
+if err != nil {
+    t.Fatal(err)
+}
+txBytes, err := litesvm.BuildTransferTx(seed, recipient, 1_000_000_000, bh)
+if err != nil {
+    t.Fatal(err)
+}
+
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+if !out.IsOk() {
+    t.Fatalf("tx failed: %s", out.Error())
+}
+```
+
+<Info>
+  Ta funkcja służy do szybkiego przygotowania testów. Gdy zaczniesz budować prawdziwe transakcje, użyj ścieżki
+  `solana-go` pokazanej powyżej – skaluje się ona do transakcji z wieloma instrukcjami, wiadomości v0
+  i dowolnych programów.
+</Info>

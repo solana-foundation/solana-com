@@ -17,7 +17,6 @@ export const PAGES_TO_COMPARE: PageConfig[] = [
     name: "Token Extensions",
     category: "solutions",
   },
-  { route: "/solutions/actions", name: "Actions", category: "solutions" },
   {
     route: "/solutions/solana-permissioned-environments",
     name: "Solana Permissioned Environments",
@@ -98,81 +97,6 @@ export const PAGES_TO_COMPARE: PageConfig[] = [
   {
     route: "/developers/payments",
     name: "Developers - Payments",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/ethereum",
-    name: "EVM to SVM Index",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/complete-guide",
-    name: "EVM to SVM - Complete Guide",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/eip2612",
-    name: "EVM to SVM - EIP2612",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc-standards",
-    name: "EVM to SVM - ERC Standards",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc1155",
-    name: "EVM to SVM - ERC1155",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc2981",
-    name: "EVM to SVM - ERC2981",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc5192",
-    name: "EVM to SVM - ERC5192",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc6551",
-    name: "EVM to SVM - ERC6551",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/eip712",
-    name: "EVM to SVM - EIP712",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/eip1967",
-    name: "EVM to SVM - EIP1967",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc20",
-    name: "EVM to SVM - ERC20",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc3643",
-    name: "EVM to SVM - ERC3643",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc4337",
-    name: "EVM to SVM - ERC4337",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc4626",
-    name: "EVM to SVM - ERC4626",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc721",
-    name: "EVM to SVM - ERC721",
     category: "developers",
   },
 

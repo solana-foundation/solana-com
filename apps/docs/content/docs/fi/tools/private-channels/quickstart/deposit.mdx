@@ -1,0 +1,118 @@
+---
+title: Tokenien talletus
+description:
+  Talleta SPL-tokeneita Private Channels -escrow-instanssiin devnetissä
+---
+
+## Yleiskatsaus
+
+`Deposit`-ohje siirtää SPL-tokeneita käyttäjän associated token account -tililtä escrow-instanssin associated token account -tilille. Talletuksen jälkeen tokenit ovat käytettävissä offchain-siirtoihin gatewayn kautta. Valinnainen `recipient`-parametri mahdollistaa sen, että tallettaja hyvittää toisen käyttäjän kanavasaldoa.
+
+## Edellytykset
+
+- Asennus ja clientin generointi on suoritettu
+- Devnet-lompakko, jossa on SOL-tokeneita (tapahtumamaksuja varten) ja talletettava SPL-token
+- Aktiivinen Private Channels -instanssi, jonka sallittujen luettelossa on käyttämäsi mint
+
+## Koodi
+
+<Note>
+  `payerSigner`in on oltava `TransactionSendingSigner`, esimerkiksi lompakkoallekirjoittaja paketista `@solana/kit-plugin-wallet`. Tavallisella `KeyPairSigner`-oliolla `assertIsTransactionMessageWithSingleSendingSigner` heittää virheen `No TransactionSendingSigner was identified`, eikä mitään lähetetä. keypair-skripteissä korvaa kaksi viimeistä kutsua kutsuilla `signTransactionMessageWithSigners` ja `sendAndConfirmTransactionFactory` tai käytä kutsua `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## Vahvistus
+
+Kun devnet-tapahtumasi on vahvistettu, indeksoija havaitsee talletustapahtuman Yellowstone gRPC:n kautta ja operaattori lyö kanavalle vastaavan saldon. Ennen hyvitystä sovelletaan finaliteetin turvaviivettä, joten **varaudu noin 15 sekunnin** odotukseen, ennen kuin kanavan saldo on käytettävissä.
+
+Varmista saldo kyselemällä sitä gatewayn kautta (ei devnet-RPC:n kautta):
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+Nollasta poikkeava saldo vahvistaa, että talletus on indeksoitu ja hyvitetty. Jos saldo on nolla 30 sekunnin kuluttua, tarkista, että `indexer-solana` ja `operator-solana` ovat käynnissä (`make docker-devnet-logs`).
+
+## Seuraavat vaiheet
+
+**[Lähetä siirto](/developers/docs/tools/private-channels/quickstart/transfer)** - lähetä
+ensimmäinen offchain-siirtosi

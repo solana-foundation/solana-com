@@ -54,88 +54,118 @@ voice, required structure, Keystatic frontmatter, and sourcing expectations for
   reader has to run it, and then give the exact release: "Agave v4.4.1 or
   Firedancer v26.10.8 or later." See [Protocol Versions](#protocol-versions).
 - Backtick anything a reader would type or grep: field names, error codes, RPC
-  methods, CLI commands, feature-gate addresses.
+  methods, CLI commands, feature-gate addresses. Headings are the exception:
+  keep them plain text ("Nested ATA Recovery", not "`RecoverNested` Extensions")
+  and name the identifier in the first sentence below.
 - SIMDs as `SIMD-0296` — four digits, hyphenated.
 
 ## Required Structure
 
-Articles come in two tiers. Pick the tier from the key-facts table's
-`Breaking Change?` row: `No` is Tier 1, `Yes` is Tier 2.
+Every article follows one structure, whether or not it breaks anything.
+`sbpfv3-programs.mdx` is the reference: copy its shape. A breaking change does
+not get a different skeleton; it gets a breaking-change table inside the
+affected audience's panel and fuller detail under `## Technical Details`.
 
-### Tier 1 — Non-Breaking Upgrade
+1. **H1 title**
+2. **Byline**: `<Timeframe> • Solana Foundation`, or
+   `**Updated <Month Year>** • Solana Foundation` once revised (see
+   [Keeping an Article Current](#keeping-an-article-current)).
+3. **Intro**, one to three short paragraphs. Name the status quo and its number,
+   then the change, then what it means. End by saying, in a sentence, who has to
+   act and what the action is ("For developers, the change is mostly a
+   build-tool update.").
+4. **Key-facts table** (see [Key-Facts Table](#key-facts-table)). When the
+   upgrade has a feature gate, follow the table with:
 
-Most articles. Nothing downstream has to change, so the article only has to
-explain the upgrade.
+   ```mdx
+   Current feature gate activation status:
 
-1. H1 title
-2. Byline line: `<Timeframe> • Solana Foundation` (e.g.
-   `Q3 2026 • Solana Foundation`)
-3. Intro paragraph — what the upgrade is and why it matters
-4. Key-facts table (see [Key-Facts Table](#key-facts-table))
-5. `## Technical Details` with `###` subsections, one per sub-topic
-6. `## About This Upgrade` closing section, ending with the fixed line:
-   `**Learn more:** [Solana Upgrades](/upgrades)`
+   <FeatureActivationStatus featureAddress="<gate address>" />
+   ```
 
-Reference examples: `100m-cu-blocks.mdx`, `reduced-slot-times.mdx`,
-`new-cryptography.mdx`.
+   Repeat the component once per gate for an upgrade with several, and name each
+   with `label` instead of a caption above it:
+   `<FeatureActivationStatus featureAddress="<gate address>" label="SIMD-0670, invoke_signed_v2" />`.
+   Labels are plain text: no backticks or links. Each gate renders as one line.
+   The component reads live cluster state, so do not restate per-cluster
+   activation status in prose ("As of December, the gate is not active on
+   mainnet"); it goes stale within days.
 
-### Tier 2 — Breaking Change
+5. **`## Does This Affect Me?`**: an `<AudienceGroup>` with one `<Audience>`
+   panel per role, in this order: `For Users`, `For Developers`,
+   `For Validator Operators`. Add a panel only for another role the change
+   actually reaches (`For Indexers and RPC Providers`, `For Exchanges`), and
+   keep a panel that says "No action needed." rather than dropping a standard
+   role. Each `summary` is the whole answer on its own, because panels render
+   collapsed: "No action needed." or "Yes, if you deploy or upgrade programs.
+   Update your build tools before activation."
 
-When `Breaking Change?` is `Yes`, the article's main job is migration rather
-than explanation. Tier 1's skeleton is a subset of this one; the sections
-between the key-facts table and `## Technical Details` are what make it Tier 2.
+   When the change breaks something for a role, put this table in that role's
+   panel, one row per thing the reader might do, linking to the detail:
 
-1. H1 title
-2. Byline line
-3. Intro paragraph
-4. Orientation — a short bullet list of what does and does not change for the
-   reader. Tier 2 articles are long, so say up front who has to do nothing.
-5. Key-facts table
-6. **Breaking-changes summary table** — one row per affected audience, with the
-   last column linking into the matching detail section:
-   `| If your app | When | What you have to do |`
-7. `## Migration Checklist` — an `<AudienceGroup>` of `<Audience>` panels, one
-   per role (Users, Developers, Validator Operators, and so on). Each panel is a
-   checklist of actions rather than prose, and links to its detail section.
-8. `## Breaking Changes in Detail` — an `<AudienceGroup>` whose panels each
-   carry a `### Breaking Change: <what changes>` heading and the full
-   explanation. This is what steps 6 and 7 link into.
-9. Optional reference sections, when the upgrade needs them:
-   - a version-support matrix giving the first release of each dependency that
-     handles the change (`## Support for V1 Transactions` in
-     `larger-transaction-sizes.mdx`)
-   - `## SDK Cheat Sheet`, a task-to-API table per language
-10. `## Technical Details`
-11. `## About This Upgrade`, ending with the fixed `**Learn more:**` line
+   ```mdx
+   | If you                  | Breaking? | What you have to do                        |
+   | ----------------------- | --------- | ------------------------------------------ |
+   | **Deploy or upgrade** … | **Yes**   | <the action>. [Details](#<detail-section>) |
+   | **Only call** …         | **No**    | Nothing to do.                             |
+   ```
 
-Reference examples: `larger-transaction-sizes.mdx` (activated) and
-`alpenglow.mdx` (still in development).
+6. **Optional hands-on sections**, as `##`, when the reader has something to run
+   before the theory: `## Quick Check: …`, `## Test It Locally`,
+   `## SDK Cheat Sheet`, or a version-support matrix such as
+   `## Support for V1 Transactions`. An upgrade with several breaking changes
+   for several roles may add `## Breaking Changes in Detail`, an
+   `<AudienceGroup>` whose panels each hold
+   `### Breaking Change: <what changes>` sections that the tables in step 5 link
+   to.
+7. **`## Technical Details`**, with `###` subsections, one per sub-topic: what
+   the error looks like, step-by-step migration per framework, why the change
+   was made, how it works, rollout status, and related SIMDs.
 
-Steps 6, 7, and 8 describe the same set of changes three times at increasing
-depth. Keep them in sync: every row of the summary table has a checklist entry
-and a detail section, and every detail section is linked from both.
+The article ends with the last `## Technical Details` subsection. Do not add an
+`## About This Upgrade` section or a closing `**Learn more:**` line: the intro
+already says why the upgrade matters, and the page links back to `/upgrades`
+above the title.
+
+Overview articles for a protocol version follow the same structure. Their
+`## Does This Affect Me?` panels summarize, per role, which of the version's
+upgrades need action and link to those articles.
 
 ### Key-Facts Table
 
 Two columns, with an empty header row. Which rows to include depends on whether
 the upgrade has shipped:
 
-| Row                                | Notes                                                                           |
-| ---------------------------------- | ------------------------------------------------------------------------------- |
-| `Protocol Version`                 | Once assigned: `Solana 1.0, supported by Agave v4.4.1 and Firedancer v26.10.8`. |
-| `Expected Mainnet Activation Date` | Before activation. Becomes `Mainnet Activation` once the upgrade is live.       |
-| `Devnet Activation`                | Devnet, or devnet and testnet together.                                         |
-| `Breaking Change?`                 | `Yes` or `No`, plus a short qualifier. This decides the tier.                   |
-| `Indexing Changes Required?`       | `Yes` or `No`, plus what has to change.                                         |
-| `Feature Gate`                     | The gate address, for upgrades that ship behind one.                            |
+| Row                                | Notes                                                                                                                       |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `Protocol Version`                 | Once assigned: `Solana 1.0, supported by Agave v4.4.1 and Firedancer v26.10.8`.                                             |
+| `Mainnet Adoption`                 | Before activation: `~<date>` when the client release is recommended for general adoption. Removed once the upgrade is live. |
+| `Expected Mainnet Activation Date` | Before activation. Becomes `Mainnet Activation` once the upgrade is live.                                                   |
+| `Devnet Activation`                | Devnet, or devnet and testnet together.                                                                                     |
+| `Breaking Change?`                 | `Yes` or `No`, plus a short qualifier.                                                                                      |
+| `Indexing Changes Required?`       | `Yes` or `No`, plus what has to change.                                                                                     |
+| `Feature Gate`                     | The gate address, for upgrades that ship behind one.                                                                        |
 
-**Do not use `xdp.mdx` as a reference.** It predates the Keystatic migration and
-follows neither structure.
+Take both mainnet dates from the Anza release schedule for the release the
+feature first ships in, such as the
+[v4.5 Release Schedule](https://github.com/anza-xyz/agave/wiki/v4.5-Release-Schedule),
+and link each date to that schedule:
+
+- `Mainnet Adoption`: the "Recommend vX for general adoption" milestone, when
+  the implementation should be ready. The date is approximate, so prefix it with
+  a tilde: `~[December 7, 2026](<schedule>)`.
+- `Expected Mainnet Activation Date`: the mainnet "Begin vX feature activation"
+  (or "Resume feature activation") milestone, written as
+  `Not before [December 14, 2026](<schedule>)`. The gate may activate on any
+  epoch from that date on.
+
+Once the gate activates on mainnet, replace both rows with a single
+`Mainnet Activation` row giving the real epoch, date, and approximate UTC time
+(see [Keeping an Article Current](#keeping-an-article-current)).
 
 ## MDX Skeleton
 
-Start every new article from this Tier 1 template, then add the Tier 2 sections
-below if the upgrade is a breaking change.
+Start every new article from this template.
 
 ```mdx
 ---
@@ -152,6 +182,10 @@ order: <integer, e.g. 1> # optional, manual sort within the protocol version
 metrics:
   - value: <e.g. "150ms">
     label: <e.g. "Target finality">
+simds: # the proposals this article covers, shown behind a button on /upgrades
+  - number: <e.g. SIMD-0648>
+    title: <e.g. Unbound LoaderV3 instruction data>
+    url: <proposal path, or its pull request while open>
 additionalResources: # optional, renders as link cards in the hero
   - label: <e.g. "SIMD-0500 — Disable Deployment of sBPF v0, v1, and v2">
     url: <relative solana.com path or absolute URL>
@@ -165,7 +199,9 @@ tags:
 
 <Timeframe> • Solana Foundation
 
-<Intro paragraph: what this upgrade is and why it matters.>
+<Status quo, then the change, then what it means.>
+
+<Who has to act, and what the action is.>
 
 |                                  |     |
 | -------------------------------- | --- |
@@ -174,68 +210,46 @@ tags:
 | Devnet Activation                |     |
 | Breaking Change?                 |     |
 | Indexing Changes Required?       |     |
+| Feature Gate                     |     |
+
+Current feature gate activation status:
+
+<FeatureActivationStatus featureAddress="<gate address>" />
+
+## Does This Affect Me?
+
+<AudienceGroup>
+<Audience title="For Users" summary="<the whole answer, e.g. No action needed.>">
+
+<What changes for them, or that nothing does.>
+
+</Audience>
+
+<Audience title="For Developers" summary="<the whole answer>">
+
+<What changes, and the If you / Breaking? / What you have to do table when
+something breaks.>
+
+</Audience>
+
+<Audience title="For Validator Operators" summary="<the whole answer>">
+
+<Which client release to run, and any configuration change.>
+
+</Audience>
+</AudienceGroup>
 
 ## Technical Details
 
 ### <Subsection Title>
 
 <Content>
-
-## About This Upgrade
-
-<Closing context: why this matters for the network long-term.>
-
-**Learn more:** [Solana Upgrades](/upgrades)
-```
-
-### Tier 2 Additions
-
-For a breaking change, insert these between the key-facts table and
-`## Technical Details`:
-
-```mdx
-**Breaking Changes:**
-
-| If your app               | When            | What you have to do                                        |
-| ------------------------- | --------------- | ---------------------------------------------------------- |
-| **<Verb>** <what it does> | <when it bites> | <the action>. [Learn more](#breaking-change-<detail-slug>) |
-
-## Migration Checklist
-
-<AudienceGroup>
-<Audience title="For Users" summary="<one-line takeaway>">
-
-<What changes for them, or that nothing does.>
-
-</Audience>
-
-<Audience title="For Developers" summary="<one-line takeaway>">
-
-**If you <do the affected thing>** ([details](#breaking-change-<detail-slug>)):
-
-- <action>
-- <action>
-
-</Audience>
-</AudienceGroup>
-
-## Breaking Changes in Detail
-
-<AudienceGroup>
-<Audience title="For <Audience>" summary="<one-line takeaway>">
-
-### Breaking Change: <What Changes>
-
-<Full explanation, and how to tell when the switch has happened.>
-
-</Audience>
-</AudienceGroup>
 ```
 
 ## Writing a Breaking Change
 
-A Tier 2 article's job is to stop a reader shipping a bug. Three rules carry
-most of that weight.
+An article about a breaking change has one job: stop the reader shipping a bug.
+Three rules carry most of that weight.
 
 **Say whether it fails loudly or silently.** This is the most important sentence
 in any breaking-change section. If it errors, give the code. If it does not,
@@ -266,35 +280,69 @@ act on both.
 
 `<Audience>` panels render collapsed, so the `summary` has to carry the takeaway
 on its own — write it as a full instruction ("Register a BLS pubkey, then run a
-client release that supports Solana 1.0."), not a label. Panel bodies are
-imperative bullets under an `**If you <do the affected thing>**` lead, not
-prose.
+client release that supports Solana 1.0."), not a label.
 
 ## Keystatic Frontmatter Reference
 
 Fields defined in `apps/media/keystatic.config.tsx`, `upgrades` collection:
 
-| Field                 | Type                      | Notes                                                                                                                                                                                                                                                                                                                                                    |
-| --------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `title`               | slug/text                 | Required, becomes the URL slug                                                                                                                                                                                                                                                                                                                           |
-| `status`              | select                    | `draft` \| `published`, defaults to `draft`                                                                                                                                                                                                                                                                                                              |
-| `description`         | text                      | SEO meta description                                                                                                                                                                                                                                                                                                                                     |
-| `subtitle`            | text                      | Shown below title in hero                                                                                                                                                                                                                                                                                                                                |
-| `stage`               | select                    | `planned` \| `in_development` \| `pending_activation` \| `partially_active` \| `live` — use `pending_activation` instead of `in_development` once the article's protocol version has shipped but this specific feature hasn't activated yet, and `partially_active` for a staged rollout where some feature gates are live on mainnet and others are not |
-| `metrics`             | array of `{value, label}` | Key stat cards                                                                                                                                                                                                                                                                                                                                           |
-| `additionalResources` | array of `{label, url}`   | Optional link cards in the hero. `url` is a relative solana.com path or an absolute URL.                                                                                                                                                                                                                                                                 |
-| `author`              | relationship              | Author entry                                                                                                                                                                                                                                                                                                                                             |
-| `publishedAt`         | datetime                  | Required                                                                                                                                                                                                                                                                                                                                                 |
-| `release`             | relationship → releases   | Optional protocol version (`solana-1-0`); unset = Unscheduled                                                                                                                                                                                                                                                                                            |
-| `order`               | integer                   | Optional; manual sort position within the version                                                                                                                                                                                                                                                                                                        |
-| `categories`          | array → categories        | Typically just `upgrades`                                                                                                                                                                                                                                                                                                                                |
-| `tags`                | array → tags              | Typically `announcements`                                                                                                                                                                                                                                                                                                                                |
-| `body`                | MDX                       | The article content itself                                                                                                                                                                                                                                                                                                                               |
+| Field                 | Type                                  | Notes                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `title`               | slug/text                             | Required, becomes the URL slug                                                                                                                                                                                                                                                                                                                           |
+| `status`              | select                                | `draft` \| `published`, defaults to `draft`                                                                                                                                                                                                                                                                                                              |
+| `description`         | text                                  | SEO meta description                                                                                                                                                                                                                                                                                                                                     |
+| `subtitle`            | text                                  | Shown below title in hero                                                                                                                                                                                                                                                                                                                                |
+| `stage`               | select                                | `planned` \| `in_development` \| `pending_activation` \| `partially_active` \| `live` — use `pending_activation` instead of `in_development` once the article's protocol version has shipped but this specific feature hasn't activated yet, and `partially_active` for a staged rollout where some feature gates are live on mainnet and others are not |
+| `metrics`             | array of `{value, label}`             | Key stat cards                                                                                                                                                                                                                                                                                                                                           |
+| `additionalResources` | array of `{label, url}`               | Optional link cards in the hero. `url` is a relative solana.com path or an absolute URL.                                                                                                                                                                                                                                                                 |
+| `author`              | relationship                          | Author entry                                                                                                                                                                                                                                                                                                                                             |
+| `publishedAt`         | datetime                              | Required                                                                                                                                                                                                                                                                                                                                                 |
+| `release`             | relationship → releases               | Optional protocol version (`solana-1-0`); unset = Unscheduled                                                                                                                                                                                                                                                                                            |
+| `order`               | integer                               | Optional; manual sort position within the version                                                                                                                                                                                                                                                                                                        |
+| `phases`              | array of `{release, stage, subtitle}` | Optional. For an upgrade that rolls out across versions; see [Rollout Phases](#rollout-phases)                                                                                                                                                                                                                                                           |
+| `categories`          | array → categories                    | Typically just `upgrades`                                                                                                                                                                                                                                                                                                                                |
+| `tags`                | array → tags                          | Typically `announcements`                                                                                                                                                                                                                                                                                                                                |
+| `body`                | MDX                                   | The article content itself                                                                                                                                                                                                                                                                                                                               |
 
 There is no `heroImage` field on this collection. The `og:image` for an upgrade
 is generated from the entry at
 `app/[locale]/upgrades/[slug]/social-image/route.tsx`, so there is nothing to
 set in frontmatter.
+
+### Rollout Phases
+
+An upgrade whose feature gates ship in more than one version (Reduced Rent's
+steps 1–2 in Agave 4.2, steps 3–5 in Solana 2.0) lists each part with `phases`.
+Each phase is its own row on `/upgrades`, under its own version, with its own
+stage and a subtitle saying what that part delivers. Every row links to the same
+article.
+
+```yaml
+release: agave-4-2
+stage: partially_active
+phases:
+  - release: agave-4-2
+    stage: live
+    subtitle: Steps 1–2 cut rent 27%, from 6,960 to 5,080 lamports per byte
+    metric:
+      value: 27%
+      label: Rent reduction from steps 1–2
+  - release: solana-2-0
+    stage: pending_activation
+    subtitle:
+      Steps 3–5 cut rent to 696 lamports per byte, 90% below the original
+    metric:
+      value: 90%
+      label: Rent reduction once steps 3–5 land
+```
+
+When `phases` is set, it replaces the single row that `release` and `stage`
+would place. Keep `stage` for the article as a whole: it is the badge on the
+article page, and the article's `metrics` show only there, because they describe
+the whole rollout. Give each phase its own `metric` for the number in its row,
+true for that phase alone; leave it out and the row shows none. A version
+collapses as done once its own phase is `live`, while the later phases stay
+listed as in flight under their versions.
 
 ## Protocol Versions
 
@@ -329,6 +377,30 @@ Name a version's overview after the protocol version, not a client:
 `Solana 1.0 Overview` (`solana-1-0-overview.mdx`). Do not list client versions
 in the body; they come from the protocol version record and render above it.
 `agave-4-2-release-overview.mdx` predates protocol versions and keeps its name.
+
+### SIMDs and Undecided Versions
+
+`/upgrades` is written for people who are not protocol engineers, so it never
+lists a SIMD as a row of its own. One article can cover several related SIMDs
+when they add up to one change a reader would care about (cheaper program
+deploys, faster disinflation). Give the article a plain-language title and
+subtitle, and lead with what changes for the reader, not with the proposals.
+
+List the SIMDs an article covers in its `simds` frontmatter: `number`
+(`SIMD-0648`), a short `title`, and `url`, following the linking rules under
+[Accuracy](#accuracy). Quote a title that contains a colon. The article's row on
+`/upgrades` does not show them: they appear in the version's "All SIMDs" list,
+linked to the article, so the article body must link each SIMD itself.
+
+A SIMD in a version that no article covers goes in the protocol version record's
+`simds` (labelled "Other SIMDs" in Keystatic). Every version ends with an "All
+SIMDs in <version>" list: its articles' SIMDs, each linking to its article, and
+the version's own. When an article picks up a SIMD from that list, remove it
+from the version record in the same change.
+
+Set `tentative: true` on a protocol version record while its scope is still
+undecided. `/upgrades` dims the whole version and replaces its Planned badge
+with "To be decided".
 
 ## Keeping an Article Current
 

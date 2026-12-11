@@ -1,0 +1,315 @@
+---
+title: "Bridge một app chain đang hoạt động qua IBC"
+sidebarTitle: "IBC bridge"
+description: "Giữ chain Cosmos SDK tiếp tục hoạt động và bridge token của chain sang Solana bằng chương trình light client Tendermint, module escrow và cơ chế mint có kiểm chứng proof. Bao gồm kiến trúc, operator, authority, giới hạn và thiết kế tham chiếu của Akash."
+type: guide
+---
+
+Hãy dùng hướng dẫn này khi chain Cosmos vẫn tiếp tục hoạt động và bạn muốn có token của nó trên
+Solana. Hướng dẫn bao gồm các [chương trình](/developers/docs/core/programs), module Cosmos,
+các operator và các authority mà một bridge dùng light client cần, lấy thiết kế đã được công bố của
+Akash làm tham chiếu.
+
+**Giữ nguyên chain. Kiểm chứng mọi lần mint.** Token bị khóa trên Cosmos và chỉ được mint trên
+Solana khi có proof mà chính các chương trình Solana tự xác minh, thông qua một
+light client của chain bạn.
+
+<Columns cols={3}>
+<Card title="Được xác minh, không phải được chứng thực">
+
+Một chương trình light client kiểm tra chữ ký validator trên các header Cosmos, và
+chương trình token kiểm tra storage proof của từng khoản nạp.
+
+</Card>
+<Card title="Nguồn cung vẫn nằm trên Cosmos">
+
+Mọi token trên Solana đều được đảm bảo bằng escrow trên Cosmos. Hãy giám sát bất biến này
+liên tục.
+
+</Card>
+<Card title="Một hoạt động vận hành liên tục">
+
+Relayer, reporter, pause guardian và upgrade authority cần có người chịu trách nhiệm trong suốt
+thời gian bridge hoạt động.
+
+</Card>
+</Columns>
+
+## Khi nào nên bridge thay vì dừng chain [#when-to-use]
+
+Hãy bridge khi chain Cosmos vẫn tiếp tục hoạt động nhưng bạn muốn có token của nó trên Solana: để
+tiếp cận thanh khoản, ví và ứng dụng trên Solana, trong khi validator, quản trị và
+phần còn lại của sản phẩm vẫn giữ nguyên ở vị trí cũ.
+
+Trong thiết kế này, nguồn cung gốc vẫn nằm trên Cosmos. Mỗi token trên Solana được
+đảm bảo bằng một token bị khóa trong escrow trên Cosmos, và phía Solana chỉ mint
+sau khi xác minh khoản khóa đó onchain, thông qua một light client của chain Cosmos.
+Không có multisig hay oracle nào chứng thực các khoản nạp.
+
+Nếu bạn dự định ngừng hoạt động chain, hãy dùng [dừng chain và
+claim](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim)
+thay thế, hoặc bridge trước rồi chạy đợt claim cuối sau. Phần
+[tổng quan](/developers/docs/migrate-to-solana/cosmos/app-chain) so sánh các
+hướng đi này.
+
+Hướng dẫn này dựa theo thiết kế mà
+[Akash](https://github.com/akash-network/node/tree/main/contracts/solana)
+công bố để bridge AKT, đây là ví dụ mã nguồn mở đầy đủ nhất hiện có. Thiết kế này
+chưa chạy trên mainnet vào thời điểm viết hướng dẫn.
+
+## Nên dùng phiên bản IBC nào [#ibc-version]
+
+Solana có thể giao tiếp với Cosmos qua IBC v2 (IBC Eureka) hoặc qua IBC cổ điển, và
+lựa chọn này quyết định những gì từ chain hiện có của bạn có thể mang sang.
+
+|  | IBC v2 | IBC cổ điển |
+| --- | --- | --- |
+| Các chương trình Solana | Mã nguồn mở trong [ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana): một light client Tendermint, một router, ICS-27 General Message Passing (GMP) và Interchain Fungible Token (IFT). | Chưa có bản triển khai Solana mã nguồn mở nào được công bố khi hướng dẫn này được viết, nên bạn phải tự xây dựng. |
+| Các channel, token ICS-20 và ứng dụng IBC hiện có | Không mang sang được. Token di chuyển qua IFT, cơ chế này burn token trên chain gửi và mint trên chain nhận. | Vẫn tương thích: client, connection, channel và ICS-20 hoạt động như giữa các chain Cosmos. |
+| Lệnh gọi cross-chain | GMP: bên gọi phía Cosmos chỉ định chương trình đích, mọi account mà chương trình đó truy cập và instruction data, rồi một GMP account PDA sẽ thực thi lệnh gọi. | Một ứng dụng IBC trên Solana nhận các packet theo định dạng do bạn định nghĩa. |
+| Phía Cosmos | Cần một bản phát hành ibc-go hỗ trợ IBC v2. | Hoạt động với IBC stack mà chain đang chạy. |
+
+Với cầu nối token một chiều như của Akash, bạn chỉ cần light client và access manager từ ibc-solana, cùng với module escrow và chương trình token của riêng bạn.
+Phần còn lại của hướng dẫn này đi theo thiết kế đó.
+
+Nếu các contract Cosmos của bạn sẽ điều khiển các chương trình Solana, hãy cân nhắc mỗi phương án đẩy bao nhiêu chi tiết của Solana sang phía Cosmos. Với GMP, bạn có thể nhắm tới một chương trình do bạn sở hữu và giữ instruction data ở mức nghiệp vụ, nhưng bên gọi vẫn phải liệt kê trước mọi account, nên các thay đổi về bố cục account trên Solana sẽ ảnh hưởng đến các contract của bạn. Mẫu thiết kế [giữ các contract trên
+Cosmos](/developers/docs/migrate-to-solana/cosmos/app-chain#keep-logic-on-cosmos)
+xử lý sự đánh đổi này.
+
+## Kiến trúc [#architecture]
+
+Ba chương trình Solana và một module Cosmos đảm nhận công việc, được kết nối bởi các
+relayer off-chain mà bất kỳ ai cũng có thể chạy. Một giao dịch chuyển token trải qua sáu bước:
+
+| Bước | Ở đâu | Điều gì xảy ra |
+| --- | --- | --- |
+| 1 | Cosmos | Holder gửi một thông điệp nạp chỉ định người nhận trên Solana và số lượng. |
+| 2 | Cosmos | Module escrow khóa token và lưu một bản ghi chuyển token vào state của chain. |
+| 3 | Relayer đến Solana | Relayer gửi các header Cosmos mới hơn. Chương trình light client xác minh chữ ký validator và lưu consensus root. |
+| 4 | Relayer đến Solana | Relayer tải lên một membership proof cho bản ghi chuyển token vào một proof buffer account. |
+| 5 | Relayer đến Solana | Relayer gọi mint. Chương trình token kiểm tra proof với root đã lưu. Nếu người nhận không hợp lệ, nó ghi nhận một void vĩnh viễn; nếu hợp lệ, nó kiểm tra giới hạn mint và mint token SPL. |
+| 6 | Reporter đến Cosmos | Các reporter đọc kết quả đã finalize trên Solana và báo cáo ngược lại. Module escrow tất toán giao dịch chuyển token hoặc hoàn tiền. |
+
+- **Module escrow trên Cosmos** khóa các khoản nạp và lưu bản ghi của từng
+  giao dịch chuyển token, được định danh bằng một ID duy nhất, trong state của chain.
+- **Chương trình light client trên Solana** theo dõi chain Cosmos. Nó chỉ chấp nhận một
+  header mới nếu header đó được ký bởi đủ số lượng trong tập validator mà nó đã
+  tin cậy, rồi lưu state root của block đó.
+- **Chương trình token trên Solana** sở hữu mint. Nó chỉ mint khi được cung cấp
+  storage proof chứng minh bản ghi chuyển token tồn tại dưới một root mà light client
+  đã xác minh.
+- **Một access manager** kiểm soát ai được phép gửi các bản cập nhật header lên
+  light client.
+
+Relayer chuyển header và proof, nhưng họ không thể làm giả cả hai, nên một
+relayer độc hại có thể làm chậm giao dịch chuyển token nhưng không thể tạo ra token.
+
+## Các chương trình Solana [#solana-programs]
+
+### Light client
+
+Bạn không cần tự viết light client. Dự án IBC contracts công bố
+các chương trình Solana, bao gồm light client Tendermint ICS-07 và một access
+manager, tại
+[ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana).
+Akash triển khai một bản fork của các chương trình này, được ghim ở một commit cụ thể.
+
+Storage proof lớn hơn mức một giao dịch Solana cho phép, nên relayer
+tải chúng lên theo từng phần vào một proof buffer account trước khi gọi mint. Chi phí
+xác minh header tăng theo kích thước tập validator, vì vậy hãy đo chi phí đó
+theo số lượng validator thực tế của chain bạn trước khi định mức phí cho relayer.
+
+### Chương trình token
+
+Chương trình token giữ mint authority dưới dạng PDA, nên không có key nào có thể mint ngoài
+các bước kiểm tra của chương trình. Instruction mint của nó trông như sau:
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **Mỗi giao dịch chuyển token có một status account** để ngăn replay. Mint và void tạo ra
+  cùng một account, nên khi một trong hai thành công, cái còn lại không thể thực hiện.
+- **Người nhận không hợp lệ sẽ trở thành void** thay vì gây lỗi. Một void vĩnh viễn là một
+  kết quả có thể chứng minh để phía Cosmos dùng hoàn lại khoản nạp.
+- **Giới hạn mint** theo từng giao dịch và theo ngày giúp hạn chế thiệt hại từ một lỗi hoặc
+  một verifier bị xâm phạm.
+- **Chỉ chấp nhận lệnh gọi cấp cao nhất.** Akash chỉ chấp nhận lệnh gọi mint dưới dạng instruction
+  cấp cao nhất, không có gì đứng trước ngoài các instruction compute budget, điều này
+  thu hẹp những gì kẻ tấn công có thể ghép nối.
+- **Không có freeze authority.** Akash tạo mint bằng Token Program cổ điển, sáu chữ số thập phân, nguồn cung ban đầu bằng 0 và metadata Metaplex.
+
+## Module escrow Cosmos [#cosmos-module]
+
+Phía Cosmos cần một module làm nhiều hơn việc khóa token. Trong module
+`x/sink` của Akash, mỗi giao dịch chuyển token đi qua các trạng thái rõ ràng:
+
+| Trạng thái | Ý nghĩa |
+| --- | --- |
+| Pending | Đã khóa trên Cosmos, chưa được mint hoặc void trên Solana |
+| Minted | Đã mint trên Solana; escrow tiếp tục đảm bảo cho khoản này |
+| Voided | Đã được chứng minh là void trên Solana; đủ điều kiện hoàn tiền |
+| Refund pending | Đã yêu cầu hoàn tiền và đang chờ hết thời gian thách thức |
+| Refunded | Đã trả lại cho người nạp trên Cosmos |
+
+Số dư escrow của module phải luôn bằng tổng các khoản pending, minted,
+voided và refund-pending, và lượng escrow đứng sau các lần mint phải bằng
+nguồn cung trên Solana. Hãy giám sát cả hai bất biến này liên tục.
+
+Trong thiết kế này, Cosmos không thể trực tiếp xác minh state của Solana. Thay vào đó, một nhóm
+reporter độc lập đọc các kết quả đã finalize trên Solana và báo cáo ngược lại, và
+module chỉ hành động khi có quorum hơn hai phần ba trong số họ, sau một
+thời gian thách thức. Quản trị cũng có thể xác nhận hoặc void các giao dịch chuyển token. Đây là
+giả định về niềm tin cần giải thích cho các holder: hoàn tiền phụ thuộc vào reporter và
+quản trị, trong khi mint chỉ phụ thuộc vào xác minh onchain.
+
+Các chi tiết khác mà Akash xử lý trong module: địa chỉ escrow bị chặn nhận
+các giao dịch chuyển bank thông thường, thông điệp nạp phải là thông điệp duy nhất trong
+giao dịch của nó, và các khoản nạp, hoàn tiền và tài khoản đều có giới hạn tốc độ riêng.
+
+## Các operator off-chain [#operators]
+
+- **Relayer** theo dõi Cosmos để phát hiện các khoản nạp, giữ light client luôn cập nhật, tải lên
+  proof và gọi mint. Các lệnh gọi mint và void không cần cấp phép. Việc cập nhật header
+  cần vai trò relayer từ access manager, trừ khi bạn mở quyền relay cho
+  mọi người.
+- **Reporter** mỗi bên tự chạy node Cosmos và Solana riêng, nên một nhà cung cấp RPC
+  xấu không thể đánh lừa quorum. Họ ký các báo cáo trên Cosmos và không giữ
+  key Solana nào. Akash dự kiến có bảy reporter với quorum là năm.
+
+### Điều gì xảy ra khi họ ngừng hoạt động
+
+Relayer ảnh hưởng đến tính liveness, không ảnh hưởng đến tính an toàn. Nếu không ai cập nhật light client trong
+thời gian dài hơn trusting period của nó, client sẽ hết hạn, việc mint dừng lại, và để khôi phục
+cần phải re-pin có quản trị sang một client mới. Hãy tạm dừng nạp trên Cosmos trước khi điều đó
+xảy ra, để các holder không khóa token mà không thể mint. Các reporter im lặng
+sẽ không tự kích hoạt hoàn tiền hay quyền phủ quyết.
+
+Hãy nạp tiền cho các fee payer của relayer đủ dùng cho vài ngày cập nhật header, proof buffer và
+rent của token account, và đặt cảnh báo khi số dư thấp.
+
+## Authority và giới hạn [#authorities]
+
+Bất kỳ ai có thể nâng cấp chương trình token, light client hoặc access manager
+đều có thể mint không giới hạn, bằng cách thay thế chương trình hoặc verifier mà nó tin cậy.
+Hãy coi cả ba upgrade authority này là một tầng bảo mật duy nhất.
+
+| Quyền hạn | Bên nắm giữ được khuyến nghị |
+| --- | --- |
+| Upgrade authority của cả ba chương trình, và các instruction quản trị của chương trình token | Một multisig có time lock, chẳng hạn [Squads](https://squads.xyz), với các thành viên dùng ví phần cứng |
+| Pause guardian trên Solana | Một key trực chiến chỉ có thể tạm dừng mint; chỉ multisig mới có thể tiếp tục |
+| Pause guardian trên Cosmos | Một key hoặc nhóm do quản trị thiết lập, có thể tắt nạp hoặc hoàn tiền; chỉ quản trị mới bật lại được |
+| Vai trò relayer | Một hot key cho mỗi relayer, có thể cập nhật header nhưng không thể làm giả |
+| Tham số của module escrow | Quản trị Cosmos |
+
+Hãy bắt đầu với giới hạn mint thấp theo từng giao dịch và theo ngày, và chỉ nâng lên sau khi
+bridge đã chạy dưới tải thực tế. Akash đặt giới hạn cao hơn cho một giao dịch chuyển token
+khởi tạo đã lên kế hoạch và hạ xuống sau đó.
+
+## Giới hạn của thiết kế [#design-limits]
+
+- **Một chiều.** Thiết kế của Akash mint trên Solana nhưng không có đường burn-và-release
+  quay lại Cosmos; đường quay lại duy nhất là hoàn tiền cho khoản nạp chưa
+  từng được mint. Một đường quay lại đòi hỏi Cosmos phải xác minh state của Solana, thông qua một
+  light client Solana trên Cosmos hoặc một cơ chế chứng thực khác mà bạn sẵn sàng tin cậy.
+- **Nguồn cung trên hai chain.** Các trang dữ liệu thị trường, explorer và sàn giao dịch cần
+  biết rằng nguồn cung trên Solana được đảm bảo bởi escrow Cosmos chứ không phải phát hành
+  thêm. Hãy công bố địa chỉ mint và địa chỉ escrow cùng nhau.
+- **Lựa chọn chương trình token.** Chương trình của Akash chỉ hỗ trợ Token Program
+  cổ điển. Nếu bạn cần Token Extensions, hãy thiết kế đường mint và các giới hạn cho chúng
+  ngay từ đầu.
+- **Vận hành liên tục.** Không giống một chương trình claim, bridge không bao giờ kết thúc.
+  Hãy lên kế hoạch nhân sự cho relayer, reporter, giám sát và ứng phó sự cố trong
+  suốt thời gian bridge hoạt động.
+
+## Nghiên cứu điển hình: Akash [#case-study-akash]
+
+Akash, một chain Cosmos SDK cho điện toán phi tập trung, đã công bố bridge AKT của mình tại
+[akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana),
+cùng với module `x/sink` trong cùng repository. Bộ này bao gồm chương trình AKT,
+bản build light client và access manager, relayer và reporter viết bằng TypeScript
+có các bản build phát hành, runbook triển khai và phạm vi audit.
+
+Tài liệu của chính họ nêu rõ rằng nó chưa chạy trên mainnet và vẫn cần audit
+các chương trình, module và dịch vụ trước khi ra mắt.
+Hãy xem nó như một thiết kế tham chiếu và kiểm tra repository để biết trạng thái hiện tại.
+
+### Những lựa chọn thiết kế đáng học hỏi
+
+- **Proof được xác minh ngay trong chương trình token.** Chương trình AKT tự kiểm tra storage
+  proof với root đã lưu của light client, thay vì tin cậy một chương trình chứng thực
+  riêng.
+- **Mint và void dùng chung một status account,** nhờ đó mỗi giao dịch chuyển token được giải quyết
+  đúng một lần.
+- **Tạm dừng tách biệt với tiếp tục.** Các key trực chiến có thể dừng mint hoặc nạp
+  ngay lập tức, nhưng chỉ multisig hoặc quản trị mới có thể bật lại.
+- **Bất biến được viết thành văn bản.** Runbook triển khai nêu rõ các phương trình nguồn cung
+  mà operator phải giám sát, nên sự sai lệch là một cảnh báo chứ không phải một cuộc điều tra pháp y.
+
+## Danh sách kiểm tra trước khi ra mắt [#launch-checklist]
+
+- Audit chương trình token, bản build light client bạn triển khai, module Cosmos,
+  và các dịch vụ relayer và reporter.
+- Tạo các bản build có thể xác minh và ghi lại hash chương trình, commit và IDL
+  cùng nhau.
+- Chuyển cả ba upgrade authority sang multisig có time lock và xác minh chúng
+  onchain.
+- Khởi tạo light client từ một checkpoint mà bạn tự xác minh độc lập.
+- Đặt giới hạn mint thấp, chỉ định pause guardian trên cả hai chain, và diễn tập tạm dừng
+  và tiếp tục.
+- Chạy ít nhất hai relayer và toàn bộ nhóm reporter trên hạ tầng
+  độc lập.
+- Giám sát các bất biến escrow và nguồn cung, độ mới của light client, và số dư fee
+  payer, kèm cảnh báo.
+- Công bố địa chỉ mint, địa chỉ escrow và metadata token cho các ví,
+  explorer, sàn giao dịch và trang dữ liệu thị trường trước khoản nạp đầu tiên.
+- Diễn tập toàn bộ quy trình trên devnet hoặc testnet với một bản sao của chain bạn,
+  bao gồm cả một lần void và một lần hoàn tiền.

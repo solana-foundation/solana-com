@@ -233,7 +233,7 @@ export function HomepageHero() {
       />
 
       {/* Scroll-driven logo — shrinks from hero size toward the header slot */}
-      <motion.div
+      <motion.h1
         className="absolute z-10"
         initial={{ opacity: 0, y: 20 }}
         animate={{ opacity: 1, y: 0 }}
@@ -248,7 +248,7 @@ export function HomepageHero() {
             style={{ height: logoHeight, width: "auto" }}
           />
         </Link>
-      </motion.div>
+      </motion.h1>
 
       {/* 2027 events: each row links to its event and turns the globe to it */}
       <div className="absolute bottom-5 left-6 right-6 z-10 md:bottom-10 md:left-12 md:right-auto md:w-[460px] lg:bottom-14 lg:left-[260px] lg:w-[520px] 2xl:left-[395px]">

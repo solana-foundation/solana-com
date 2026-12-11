@@ -1,0 +1,366 @@
+---
+title: "ERC20 trên Solana: Token Program"
+sidebarTitle: "ERC20: Fungible token"
+description: "Ánh xạ ERC20 sang Token Program của Solana: mint account, token account, chuyển token, phê duyệt và Token Extensions, kèm ví dụ @solana/kit."
+type: guide
+---
+
+Trên Ethereum, mỗi token ERC20 là một contract riêng. Trên Solana, một Token Program
+dùng chung chạy mọi fungible token, và một token mới là một account mới. Hướng dẫn này
+ánh xạ từng hàm ERC20 sang hàm tương đương trên Solana.
+
+## Cách token hoạt động trên Solana [#how-tokens-work]
+
+ERC20 là một interface. Mỗi token triển khai một contract thực thi interface đó và
+lưu số dư của mọi holder trong contract đó. Solana làm theo hướng ngược lại:
+[Token Program](/developers/docs/tokens) được triển khai một lần duy nhất và lưu từng token cùng từng số dư
+trong các account riêng biệt.
+
+```mermaid
+flowchart TD
+    C["ERC20 contract<br/>One contract per token."]
+    C -->|holds| C0["Code<br/>transfer, approve, transferFrom"]
+    C -->|holds| C1["Storage<br/>Name, symbol, decimals, balances, allowances"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="18efa40e311d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+</div>
+
+<p className="sol-caption">Trên Ethereum, một contract ERC20 giữ mọi số dư.</p>
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once, shared by every token"]
+    P -->|owns| P0["Mint account<br/>Supply, decimals, authorities"]
+    P -->|owns| P1["Token account<br/>Alice's balance"]
+    P -->|owns| P2["Token account<br/>Bob's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="36ca8c5b158d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+</div>
+
+<p className="sol-caption">Trên Solana, Token Program lưu mỗi số dư trong một account riêng.</p>
+
+Ba loại account thay thế cho contract:
+
+- Một **mint account** đại diện cho một token. Địa chỉ của nó, tức mint address,
+  xác định token theo cách địa chỉ contract làm trên Ethereum. Nó lưu supply,
+  decimals, cùng mint authority và freeze authority.
+- Một **token account** giữ số dư của một owner đối với một mint.
+- Một **associated token account (ATA)** là một token account tại địa chỉ được suy ra
+  từ owner, mint và token program của mint, nhờ đó ai cũng có thể tính ra
+  nơi một ví giữ một token nhất định.
+
+Solana có hai token program. Token Program gốc bao gồm minting,
+chuyển token và delegate. Token Extensions Program, còn gọi là Token-2022,
+có cùng các instruction và bổ sung các tính năng tùy chọn cho từng mint.
+
+## Tạo token [#create-a-token]
+
+Bạn tạo token bằng cách gửi giao dịch đến Token Program. Bạn không cần viết
+contract hay triển khai gì cả. Với CLI `spl-token`, ba lệnh sẽ tạo một
+mint, tạo token account của bạn và mint 100 token:
+
+```bash Terminal
+spl-token create-token
+spl-token create-account <MINT_ADDRESS>
+spl-token mint <MINT_ADDRESS> 100
+```
+
+| Bước | Ethereum (ERC20) | Solana (Token Program) |
+| --- | --- | --- |
+| Viết token | Viết hoặc import một contract Solidity, thường từ OpenZeppelin. | Không cần viết gì. Token Program đã được triển khai sẵn. |
+| Triển khai | Biên dịch và triển khai contract. Địa chỉ contract xác định token. | Tạo một mint account. Mint address xác định token. |
+| Mint supply | Gọi constructor hoặc hàm `mint`. | Mint authority gửi một mint instruction đến một token account. |
+| Nhận | Bất kỳ địa chỉ nào cũng có thể có số dư trong storage của contract. | Người nhận cần một token account cho mint. Người gửi có thể tạo nó trong cùng giao dịch. |
+| Thay đổi hành vi | Nâng cấp qua proxy hoặc triển khai một contract mới. | Bật extension khi tạo mint, hoặc viết một program riêng. |
+| Kiểm toán | Mỗi token contract cần được rà soát riêng. | Mỗi token chạy một trong hai token program đã được kiểm toán. Transfer hook program là code tùy chỉnh và cần được kiểm toán riêng. |
+
+## Các hàm ERC20 trên Solana [#function-map]
+
+Mỗi hàm ERC20 tương ứng với một trường bạn đọc từ một account hoặc một instruction
+bạn gửi đến Token Program.
+
+| ERC20 | Solana | Cách ánh xạ |
+| --- | --- | --- |
+| `name()`, `symbol()` | Metadata của token | Đọc name và symbol từ metadata của token, được lưu trong một Metaplex metadata account hoặc trên mint với metadata extension. |
+| `decimals()` | Trường của mint account | Đọc `decimals` từ mint account. |
+| `totalSupply()` | Trường của mint account | Đọc `supply` từ mint account. |
+| `balanceOf()` | Amount của token account | Suy ra associated token account của owner cho mint và đọc amount của nó. Nếu account không tồn tại, số dư là 0. Để bao gồm các token account khác mà owner nắm giữ, hãy dùng `getTokenAccountsByOwner`. |
+| `transfer()` | `TransferChecked` | Chuyển token giữa hai token account của cùng một mint. Owner ký. |
+| `approve()` | `ApproveChecked` | Đặt một delegate và một delegated amount trên token account. |
+| `transferFrom()` | `TransferChecked` do delegate ký | Delegate ký cùng instruction chuyển token và chi tiêu từ delegated amount của mình. |
+| `allowance()` | Các trường của token account | Đọc `delegate` và `delegated_amount` từ token account. |
+
+## Đọc dữ liệu token [#read-token-data]
+
+Các view function của ERC20 trở thành thao tác đọc account. Hãy lấy mint account để có
+decimals và supply, và lấy associated token account của owner để có
+số dư. Ví dụ này dùng `@solana/kit` và `@solana-program/token` với một mint
+thuộc Token Program gốc. Với mint Token Extensions, hãy truyền địa chỉ của
+program đó làm `tokenProgram`. Owner của mint account cho bạn biết nó dùng
+program nào.
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import {
+  fetchMint,
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("<MINT_ADDRESS>");
+const owner = address("<WALLET_ADDRESS>");
+
+// decimals() and totalSupply()
+const { data } = await fetchMint(rpc, mint);
+console.log(data.decimals, data.supply);
+
+// balanceOf(owner)
+const [tokenAccount] = await findAssociatedTokenPda({
+  owner,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const { value } = await rpc.getTokenAccountBalance(tokenAccount).send();
+console.log(value.amount);
+```
+
+Name và symbol không phải là các trường của mint. Một token lưu chúng ở một trong
+hai nơi: một account [Metaplex Token Metadata](/developers/docs/tokens/metaplex)
+liên kết với mint, hoặc [metadata
+extension](/developers/docs/tokens/extensions/metadata) trên mint Token Extensions. Với mint dùng metadata của Metaplex:
+
+```ts
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+// name() and symbol()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol);
+```
+
+## Chuyển token [#transfer]
+
+Một lần chuyển sẽ di chuyển token từ token account của người gửi sang token account
+của người nhận. Cả hai account phải tồn tại, nên việc chuyển cho một holder mới thường mang
+hai instruction trong một giao dịch.
+
+<Steps>
+<Step title="Suy ra các token account">
+
+Tính associated token account của người gửi và người nhận từ mỗi owner
+và mint.
+
+</Step>
+<Step title="Tạo account của người nhận">
+
+Thêm một instruction create idempotent. Nó không làm gì nếu account đã tồn tại. Nếu
+chưa, payer sẽ chi trả khoản đặt cọc rent, một khoản SOL có thể hoàn lại dùng để
+trả phí lưu trữ của account.
+
+</Step>
+<Step title="Chuyển token">
+
+Thêm `TransferChecked`, instruction này xác minh mint và decimals trước khi chuyển
+token.
+
+</Step>
+<Step title="Gửi một giao dịch">
+
+Cả hai instruction cùng thành công hoặc cùng thất bại.
+
+</Step>
+</Steps>
+
+```ts
+const [source] = await findAssociatedTokenPda({
+  owner: sender.address,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [destination] = await findAssociatedTokenPda({
+  owner: recipient,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+const instructions = [
+  // Creates the recipient's token account only if it does not exist yet.
+  getCreateAssociatedTokenIdempotentInstruction({
+    payer: sender,
+    ata: destination,
+    owner: recipient,
+    mint,
+  }),
+  getTransferCheckedInstruction({
+    source,
+    mint,
+    destination,
+    authority: sender,
+    amount: 1_000_000n, // 1 token with 6 decimals
+    decimals: 6,
+  }),
+];
+```
+
+<Note>
+
+**Số lượng tính bằng đơn vị cơ sở**
+
+Các instruction nhận số lượng là số nguyên theo đơn vị nhỏ nhất của token. Với mint có
+6 decimals, 1 token là `1_000_000n`. Xem [Chuyển
+token](/developers/docs/tokens/basics/transfer-tokens) để biết code ký
+và gửi giao dịch.
+
+</Note>
+
+## Phê duyệt và delegate [#approvals]
+
+Solana có mô hình phê duyệt, nhưng bạn ít cần đến nó hơn. Một luồng ERC20 như
+swap cần một giao dịch `approve` rồi đến một lệnh gọi chạy
+`transferFrom`. Trên Solana, người dùng ký giao dịch gọi
+program, và chữ ký đó cho phép program chuyển token từ token
+account của người dùng ngay trong cùng giao dịch, nên hầu hết các luồng không cần allowance thường trực.
+
+Khi một địa chỉ khác phải chi tiêu sau này, ví dụ như gói đăng ký hoặc escrow,
+hãy phê duyệt nó làm [delegate](/developers/docs/tokens/basics/approve-delegate):
+
+<Columns cols={2}>
+<Card title="Allowance của ERC20">
+
+- Một allowance cho mỗi cặp owner và spender, với số lượng spender bất kỳ.
+- Được lưu trong token contract.
+- Phê duyệt không giới hạn là điều phổ biến và vẫn có hiệu lực cho đến khi bị thu hồi.
+
+</Card>
+<Card title="Delegate của Solana">
+
+- Một delegate và một delegated amount cho mỗi token account.
+- Được lưu trên token account.
+- Một lần phê duyệt mới sẽ thay thế delegate và amount trước đó.
+
+</Card>
+</Columns>
+
+```ts
+const approve = getApproveCheckedInstruction({
+  source, // the sender's token account
+  mint,
+  delegate, // address allowed to spend
+  owner: sender, // the token account owner signs the approval
+  amount: 1_000_000n,
+  decimals: 6,
+});
+```
+
+Owner, hoặc chính delegate, có thể gỡ một delegate bằng instruction
+[`Revoke`](/developers/docs/tokens/basics/revoke-delegate). Nếu một
+program cần quản lý tài sản cho nhiều người dùng, hãy giữ token trong một token account
+thuộc sở hữu của một Program Derived Address (PDA), một địa chỉ mà chỉ program mới
+ký được, thay vì thu thập các delegation.
+
+## Ngoài ERC20: Token Extensions [#token-extensions]
+
+Các dự án ERC20 thêm tính năng bằng cách chỉnh sửa contract. Trên Solana, [Token
+Extensions Program](/developers/docs/tokens/extensions) cung cấp sẵn các tính năng phổ biến dưới dạng
+các tùy chọn bạn bật trên mint:
+
+<Columns cols={3}>
+<Card title="Metadata" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+Lưu name, symbol và URI ngay trên mint.
+
+</Card>
+<Card title="Phí chuyển token" href="/developers/docs/tokens/extensions/transfer-fees" arrow>
+
+Giữ lại một khoản phí trên mỗi lần chuyển.
+
+</Card>
+<Card title="Transfer hook" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+Gọi program của riêng bạn trong mỗi lần chuyển để thực thi các quy tắc tùy chỉnh.
+
+</Card>
+<Card title="Permanent delegate" href="/developers/docs/tokens/extensions/permanent-delegate" arrow>
+
+Trao cho một authority quyền chuyển hoặc đốt token từ bất kỳ account nào của mint.
+
+</Card>
+<Card title="Pausable" href="/developers/docs/tokens/extensions/pausable" arrow>
+
+Cho phép một authority tạm dừng việc chuyển, mint và đốt token của mint.
+
+</Card>
+<Card title="Non-transferable" href="/developers/docs/tokens/extensions/non-transferrable-tokens" arrow>
+
+Phát hành token mà holder không thể di chuyển.
+
+</Card>
+</Columns>
+
+<Warning>
+
+**Hãy chọn extension trước khi tạo mint**
+
+Hầu hết extension không thể được thêm sau khi account đã được khởi tạo. Hãy quyết định
+trước token cần những extension nào.
+
+</Warning>
+
+## Đánh đổi [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC20: Mỗi token một contract">
+
+- Mỗi token có thể thay đổi bất kỳ hành vi nào trong code của chính nó.
+- Bên tích hợp phải kiểm tra từng contract có tuân theo interface hay không.
+- Mỗi token mới là một lần triển khai, và logic tùy chỉnh cần được kiểm toán.
+- Lập chỉ mục mọi token đồng nghĩa với việc phải theo dõi nhiều contract.
+
+</Card>
+<Card title="Token Program: Program dùng chung cho mọi token">
+
+- Các token dùng chung một bộ instruction, nên một tích hợp cơ bản hoạt động với mọi mint.
+- Một token mới là một giao dịch, không phải một lần triển khai.
+- Hành vi tùy chỉnh bị giới hạn ở extension hoặc một program riêng. Bên tích hợp
+  cần kiểm tra mint dùng những extension nào, vì transfer fee, transfer hook và
+  permanent delegate làm thay đổi cách các lần chuyển token hoạt động.
+- Mỗi holder cần một token account cho mỗi mint, được cấp vốn bằng khoản đặt cọc rent.
+
+</Card>
+</Columns>
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="Bắt đầu nhanh với token" href="/developers/docs/tokens/quickstart" arrow>
+
+Tạo và chuyển một token trên Devnet.
+
+</Card>
+<Card title="ERC721 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Ánh xạ các bộ sưu tập NFT sang mint và metadata.
+
+</Card>
+<Card title="ERC3643 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc3643">
+
+Phát hành token có cấp phép bằng Token Extensions.
+
+</Card>
+</Columns>

@@ -39,6 +39,43 @@ export const githubStorage: GitHubConfig["storage"] = {
 
 const DEFAULT_AUTHOR = "solana-foundation";
 
+/**
+ * The SIMDs behind an upgrade article, or the ones in a protocol version
+ * that no article covers. /upgrades lists them behind a disclosure, so the
+ * page reads in plain language and the proposals stay one click away.
+ */
+function simdsField(label: string, description: string) {
+  return fields.array(
+    fields.object({
+      number: fields.text({
+        label: "Number",
+        description: 'Zero-padded, e.g. "SIMD-0326".',
+        validation: {
+          isRequired: true,
+          pattern: { regex: /^SIMD-\d{4}$/, message: "Use SIMD-0000" },
+        },
+      }),
+      title: fields.text({
+        label: "Title",
+        description: "The proposal's title, shortened if needed.",
+        validation: { isRequired: true },
+      }),
+      url: fields.text({
+        label: "Link",
+        description: "The proposal, or its pull request while it is open.",
+      }),
+    }),
+    {
+      label,
+      description,
+      itemLabel: (props) =>
+        [props.fields.number.value, props.fields.title.value]
+          .filter(Boolean)
+          .join(": ") || "SIMD",
+    },
+  );
+}
+
 const defaultAuthorRelationship = () => {
   const author = fields.relationship({
     label: "Author",
@@ -51,6 +88,14 @@ const defaultAuthorRelationship = () => {
     defaultValue: () => DEFAULT_AUTHOR,
   };
 };
+
+const upgradeStageOptions = [
+  { label: "Planned", value: "planned" },
+  { label: "In Development", value: "in_development" },
+  { label: "Pending Feature Activation", value: "pending_activation" },
+  { label: "Partially Activated", value: "partially_active" },
+  { label: "Live on Mainnet", value: "live" },
+] as const;
 
 // Background options for section blocks (exported for use in components)
 export const backgroundOptions = [
@@ -203,16 +248,7 @@ export default config({
           label: "Stage",
           description:
             "Standardized rollout stage shown as the upgrade's badge.",
-          options: [
-            { label: "Planned", value: "planned" },
-            { label: "In Development", value: "in_development" },
-            {
-              label: "Pending Feature Activation",
-              value: "pending_activation",
-            },
-            { label: "Partially Activated", value: "partially_active" },
-            { label: "Live on Mainnet", value: "live" },
-          ],
+          options: upgradeStageOptions,
           defaultValue: "in_development",
         }),
         metrics: fields.array(
@@ -230,6 +266,10 @@ export default config({
             label: "Key Metrics",
             itemLabel: (props) => props.fields.value.value || "Metric",
           },
+        ),
+        simds: simdsField(
+          "SIMDs",
+          "The proposals this article covers. /upgrades lists them under All SIMDs at the end of the version, each linking to this article. Link each one in the article body as well.",
         ),
         additionalResources: fields.array(
           fields.object({
@@ -268,6 +308,42 @@ export default config({
           description:
             "Manual sort position within this upgrade's release. Lower numbers appear first; leave blank to sort by publish date.",
         }),
+        phases: fields.array(
+          fields.object({
+            release: fields.relationship({
+              label: "Protocol Version",
+              collection: "releases",
+              validation: { isRequired: true },
+            }),
+            stage: fields.select({
+              label: "Stage",
+              options: upgradeStageOptions,
+              defaultValue: "in_development",
+            }),
+            subtitle: fields.text({
+              label: "Subtitle",
+              description:
+                "What this phase delivers, shown in its row. Leave blank to use the upgrade's subtitle.",
+            }),
+            metric: fields.object(
+              {
+                value: fields.text({ label: "Value" }),
+                label: fields.text({ label: "Label" }),
+              },
+              {
+                label: "Metric",
+                description:
+                  "The number shown in this phase's row, for this phase only. Leave blank to show none: the upgrade's own metrics describe the whole rollout.",
+              },
+            ),
+          }),
+          {
+            label: "Rollout Phases",
+            description:
+              "For an upgrade that rolls out across protocol versions. Each phase is its own row on /upgrades, under its version, linking to this article. When set, the phases replace the single row placed by Protocol Version and Stage.",
+            itemLabel: (props) => props.fields.release.value || "Phase",
+          },
+        ),
         categories: fields.array(
           fields.object({
             category: fields.relationship({
@@ -371,6 +447,16 @@ export default config({
           ],
           defaultValue: "planned",
         }),
+        tentative: fields.checkbox({
+          label: "To Be Decided",
+          description:
+            "Check while the version's scope is still undecided. /upgrades dims the whole version and labels it To be decided.",
+          defaultValue: false,
+        }),
+        simds: simdsField(
+          "Other SIMDs",
+          "SIMDs in this version that no upgrade article covers. /upgrades lists them, with every article's SIMDs, under All SIMDs at the end of the version.",
+        ),
         overview: fields.relationship({
           label: "Overview Article",
           collection: "upgrades",

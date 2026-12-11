@@ -1,0 +1,225 @@
+---
+title: Gestione degli account
+description: Metodi per gestire account, saldi e rent in Go
+anchorAliases:
+  account-methods: account-fields
+---
+
+Metodi per finanziare, leggere e scrivere account.
+
+## Airdrop
+
+```go
+func (s *LiteSVM) Airdrop(pubkey solana.PublicKey, lamports uint64) error
+```
+
+Accredita lamport su un account. È implementato come un vero trasferimento tramite System Program
+dal faucet interno, quindi il destinatario deve essere in grado di detenere il
+saldo risultante.
+
+```go
+priv, err := solana.NewRandomPrivateKey()
+if err != nil {
+    t.Fatal(err)
+}
+payer := priv.PublicKey()
+
+// Airdrop 5 SOL
+if err := svm.Airdrop(payer, 5_000_000_000); err != nil {
+    t.Fatal(err)
+}
+```
+
+## Balance
+
+```go
+func (s *LiteSVM) Balance(pubkey solana.PublicKey) (uint64, bool, error)
+```
+
+Restituisce il saldo in SOL dell'account. Il secondo valore è `false` quando l'account
+non esiste, a differenza di "l'account esiste con zero lamport".
+
+```go
+lamports, ok, err := svm.Balance(payer)
+if err != nil {
+    t.Fatal(err)
+}
+if !ok {
+    t.Log("account does not exist")
+} else {
+    t.Logf("balance: %d lamports (%.3f SOL)", lamports, float64(lamports)/1e9)
+}
+```
+
+## GetAccount
+
+```go
+func (s *LiteSVM) GetAccount(pubkey solana.PublicKey) *solana.Account
+```
+
+Recupera una copia dell'account, oppure `nil` se l'account non esiste.
+`*solana.Account` è una semplice struct di
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go), quindi non
+c'è nulla da chiudere, e la modifica del valore restituito non cambia lo stato
+dell'SVM finché non lo passi a `SetAccount`.
+
+```go
+acct := svm.GetAccount(payer)
+if acct == nil {
+    t.Fatal("account missing")
+}
+
+_ = acct.Lamports   // uint64
+_ = acct.Owner      // solana.PublicKey
+_ = acct.Executable // bool
+_ = acct.RentEpoch  // uint64
+_ = acct.Data       // []byte (copy)
+```
+
+### Campi dell'account
+
+| Campo        | Tipo               | Descrizione                       |
+| ------------ | ------------------ | --------------------------------- |
+| `Lamports`   | `uint64`           | Saldo in SOL                       |
+| `Owner`      | `solana.PublicKey` | Programma proprietario                    |
+| `Executable` | `bool`             | Indica se l'account è eseguibile |
+| `RentEpoch`  | `uint64`           | Epoch di rent                        |
+| `Data`       | `[]byte`           | Copia dei dati dell'account          |
+
+## NewAccount
+
+```go
+func NewAccount(lamports uint64, data []byte, owner solana.PublicKey, executable bool, rentEpoch uint64) (*solana.Account, error)
+```
+
+Costruisce un `*solana.Account` da passare a `SetAccount`. Il risultato di errore è sempre
+`nil`; un composite literal come
+`&solana.Account{Lamports: rent, Data: payload, Owner: ownerProgramID}` svolge
+lo stesso compito.
+
+```go
+payload := []byte{1, 2, 3, 4}
+rent, err := svm.MinimumBalanceForRentExemption(len(payload))
+if err != nil {
+    t.Fatal(err)
+}
+
+acct, err := litesvm.NewAccount(rent, payload, ownerProgramID, false, 0)
+if err != nil {
+    t.Fatal(err)
+}
+t.Logf("account: %d lamports, owner %s", acct.Lamports, acct.Owner)
+```
+
+## SetAccount
+
+```go
+func (s *LiteSVM) SetAccount(pubkey solana.PublicKey, acct *solana.Account) error
+```
+
+Memorizza una copia di `acct` in `pubkey`, sostituendo qualsiasi account esistente. L'SVM conserva
+una propria copia dei dati. Scrivere un indirizzo sysvar aggiorna quel sysvar, e un
+account con zero lamport viene eliminato anziché memorizzato.
+
+```go
+if err := svm.SetAccount(targetAddr, acct); err != nil {
+    t.Fatal(err)
+}
+```
+
+<Info>
+  `SetAccount` è molto più veloce dell'esecuzione di transazioni quando devi solo
+  preinizializzare molti account per un test. Assicurati che il valore in lamport sia
+  almeno il minimo per l'esenzione da rent in base alla dimensione dei dati.
+</Info>
+
+## MinimumBalanceForRentExemption
+
+```go
+func (s *LiteSVM) MinimumBalanceForRentExemption(dataLen int) (uint64, error)
+```
+
+Calcola i lamport necessari affinché un account con la lunghezza dei dati indicata sia
+esente da rent.
+
+```go
+for _, size := range []int{0, 100, 1024} {
+    min, err := svm.MinimumBalanceForRentExemption(size)
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("%4d bytes -> %d lamports", size, min)
+}
+```
+
+## Gestione dei programmi
+
+### AddProgram
+
+```go
+func (s *LiteSVM) AddProgram(programID solana.PublicKey, programBytes []byte) error
+```
+
+Carica un programma SBF da byte in memoria.
+
+```go
+bytes, err := os.ReadFile("./target/deploy/my_program.so")
+if err != nil {
+    t.Fatal(err)
+}
+if err := svm.AddProgram(programID, bytes); err != nil {
+    t.Fatal(err)
+}
+```
+
+### AddProgramFromFile
+
+```go
+func (s *LiteSVM) AddProgramFromFile(programID solana.PublicKey, path string) error
+```
+
+Carica un programma SBF dal percorso di un file `.so`.
+
+```go
+if err := svm.AddProgramFromFile(programID, "./target/deploy/my_program.so"); err != nil {
+    t.Fatal(err)
+}
+```
+
+### AddProgramWithLoader
+
+```go
+func (s *LiteSVM) AddProgramWithLoader(programID solana.PublicKey, programBytes []byte, loader solana.PublicKey) error
+```
+
+Carica un programma SBF con uno specifico loader. Utile per i test su una
+versione del loader BPF diversa da quella predefinita.
+
+## Configurazione batch degli account
+
+Per i test che richiedono molti account preinizializzati, esegui un ciclo su `SetAccount`:
+
+```go
+const N = 10
+for i := 0; i < N; i++ {
+    pk := solana.NewWallet().PublicKey()
+    data := []byte{byte(i)}
+    rent, err := svm.MinimumBalanceForRentExemption(len(data))
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    acct, err := litesvm.NewAccount(rent, data, owner, false, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if err := svm.SetAccount(pk, acct); err != nil {
+        t.Fatal(err)
+    }
+}
+```
+
+<Info>
+  `SetAccount` copia i dati dell'account, quindi puoi riutilizzare o modificare `acct` dopo
+  la chiamata senza influire sull'SVM.
+</Info>

@@ -1,0 +1,78 @@
+---
+title: Vapauta varat
+description:
+  Vapauttaa tokenit escrow-tililtä käyttäjän lompakkoon SMT-poissulkemistodisteen varmennuksen jälkeen
+---
+
+Provisioitu operaattori kutsuu tätä vapauttaakseen escrow-tokenit käyttäjän Mainnet-lompakkoon, edellyttäen että nostotunnisteelle (nonce) on esitetty kelvollinen Sparse Merkle Tree -poissulkemistodiste.
+
+<Info>
+  Tällä sivulla kuvataan Sparse Merkle Tree -toteutus solana-private-channels-repositorion commitissa `c9e2240`, josta devnetiin otettu ohjelma on peräisin (ks. [Asennus](/developers/docs/tools/private-channels/quickstart/installation)). Commitista `46a8e24` (2026-09-09) alkaen upstreamin `main` käyttää sen sijaan onchain-nostobittikarttaa, eivätkä `main`-haarasta generoidut clientit sisällä SMT-parametreja tai `ResetSmtRoot`-kutsua.
+</Info>
+
+## Tilit
+
+| Tili                          | Kirjoitettava | Allekirjoittaja | Kuvaus                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | Kulujen maksaja                                                          |
+| `operator`                       |          | ✓      | Operaattorin allekirjoittaja                                                    |
+| `instance`                       | ✓        |        | Escrow-instanssin PDA (juuri päivitetään onchain)                        |
+| `operator_pda`                   |          |        | Operaattorin PDA, joka todistaa allekirjoittajan olevan provisioitu                     |
+| `mint`                           |          |        | SPL-tokenin mint                                                     |
+| `allowed_mint`                   |          |        | AllowedMint PDA – varmistaa, että mint on sallittu tässä instanssissa |
+| `user_ata`                       | ✓        |        | Vastaanottajan associated token account (kohde)                 |
+| `instance_ata`                   | ✓        |        | Escrow-tilin associated token account (lähde)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | Tapahtumaviranomaisen PDA `EmitEvent`-CPI:tä varten                            |
+| `private_channel_escrow_program` |          |        | Escrow-ohjelma (itseviittaus CPI:tä varten)                            |
+
+## Parametrit
+
+| Parametri             | Tyyppi        | Kuvaus                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | Vapautettavien tokenien määrä                                   |
+| `user`                | `Pubkey`    | Vastaanottajan lompakko Mainnetissä                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | Päivitetty SMT-juuri sen jälkeen, kun tämän noston nonce on lisätty      |
+| `transaction_nonce`   | `u64`       | Yksilöllinen nonce, joka tunnistaa tämän nostolehden SMT:ssä      |
+| `sibling_proofs`      | `[u8; 512]` | 16 sisarhashia (kukin 32 tavua) SMT-poissulkemistodistetta varten |
+
+## Palautusarvo
+
+Palauttaa `TransactionBuilder`-olion, jolla transaktio voidaan rakentaa ja lähettää.
+
+## Esimerkki
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## Tärkeitä huomioita
+
+- Kutsujan on oltava provisioitu operaattori: tilin `operator_pda` on oltava olemassa (luotu `AddOperator`-kutsulla); virheellinen PDA aiheuttaa virheen `InvalidOperatorPda`
+- `sibling_proofs` on tasan 512 tavua (16 × 32 tavun hashia, mikä vastaa SMT-puun korkeutta 16). Generoitu client tyypittää `siblingProofs`- ja `newWithdrawalRoot`-arvot muodossa `number[]`, joten muunna `Uint8Array` komennolla `Array.from(...)`
+- `new_withdrawal_root` on päivitetty SMT-juuri sen jälkeen, kun tämän noston nonce on lisätty. Laske se offchain ennen kutsua
+- Arvon `transaction_nonce` on oltava kelvollinen arvolle `Instance.current_tree_index`; virheellinen nonce aiheuttaa virheen `InvalidTransactionNonceForCurrentTreeIndex`
+- Ohjelma suorittaa ensin `verify_smt_exclusion_proof`-tarkistuksen, joka todistaa, ettei noncea VIELÄ ole nykyisessä juuressa, ja sen jälkeen erillisen `verify_smt_inclusion_proof`-tarkistuksen, joka todistaa, että nonce ON kutsujan antamassa `new_withdrawal_root`-juuressa. Kumman tahansa tarkistuksen epäonnistuminen aiheuttaa virheen `InvalidSmtProof`
+- Vasta kun molemmat tarkistukset menevät läpi, `Instance.withdrawal_transactions_root` päivitetään atomisesti; noncea ei voi käyttää uudelleen
+- Lähettää tapahtuman `EmitEvent`-CPI:n kautta

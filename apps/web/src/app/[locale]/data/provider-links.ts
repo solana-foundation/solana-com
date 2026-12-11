@@ -10,12 +10,13 @@ export const providerLinkNames = [
   "RWA",
   "Solscan",
   "Stakewiz",
+  "Token Terminal",
   "Top Ledger",
   "Validators App",
 ] as const;
 
 export type ProviderLinkName = (typeof providerLinkNames)[number];
-type WarehouseTab = Exclude<DashboardTab, "rpc" | "senders">;
+type WarehouseTab = Exclude<DashboardTab, "rpc" | "senders" | "grpc">;
 
 // Base URLs shared by several links below.
 const alliumSolanaDocs =
@@ -38,6 +39,7 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-overview`,
     DeFiLlama: "https://defillama.com/chain/solana",
     Dune: `${duneDocs}/solana/overview`,
+    "Token Terminal": "https://tokenterminal.com/explorer/projects/solana",
     "Top Ledger": `${topLedgerResearch}/rev/cost_and_capacity`,
   },
   network: {
@@ -45,15 +47,19 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-supply-staking-and-validators`,
     Solscan: "https://analytics.solscan.io",
     Stakewiz: "https://stakewiz.com",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/metrics/all?tab=network",
     "Validators App": "https://www.validators.app",
   },
   stablecoins: {
     Allium: `${alliumSolanaDocs}/stablecoins`,
-    Birdeye: "https://birdeye.so/find-gems?chain=solana",
+    Birdeye: "https://birdeyeterminal.com/solana/insights/stablecoins",
     Blockworks: `${blockworksSolana}/solana-stablecoins-new`,
     DeFiLlama: "https://defillama.com/stablecoins/solana",
     Dune: `${duneDocs}/curated/stablecoins/activity-enriched/stablecoins-solana-activity-enriched`,
     RWA: "https://app.rwa.xyz/networks/solana",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/tokenized-assets/stablecoins?chains=solana&stablecoinsBridged=true",
     "Top Ledger": `${topLedgerResearch}/rwas/stablecoins`,
   },
   defi: {
@@ -61,12 +67,16 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/solana-spot-dexs`,
     DeFiLlama: "https://defillama.com/chain/solana?dexsVolume=true&tvl=false",
     Dune: `${duneDocs}/curated/dex-trades/solana/overview`,
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
     "Top Ledger": `${topLedgerResearch}/dex/volume`,
   },
   lending: {
     Allium: `${alliumSolanaDocs}/lending`,
     Blockworks: `${blockworksSolana}/solana-lending`,
     DeFiLlama: "https://defillama.com/protocols/lending/solana",
+    "Token Terminal":
+      "https://tokenterminal.com/explorer/projects/solana/ecosystem/projects",
   },
   perps: {
     Allium: `${alliumSolanaDocs}/perpetuals`,
@@ -75,9 +85,9 @@ export const providerLinks: Record<
   },
 };
 
-/** The providers to link for a tab, in display order; RPC and Tx Senders have none. */
+/** The providers to link for a tab, in display order; RPC, gRPC, and Tx Senders have none. */
 export function getProviderLinks(tab: DashboardTab) {
-  if (tab === "rpc" || tab === "senders") {
+  if (tab === "rpc" || tab === "senders" || tab === "grpc") {
     return [];
   }
 

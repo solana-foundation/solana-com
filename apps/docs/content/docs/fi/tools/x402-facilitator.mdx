@@ -1,0 +1,227 @@
+---
+title: Ryhdy x402-facilitatoriksi
+sidebarTitle: "x402 Facilitator"
+description:
+  Valitse, integroi ja operoi x402-facilitatoria Solanan maksujen varmennukseen ja selvitykseen.
+"og:title": Verify and Settle x402 Payments on Solana
+"twitter:title": Verify and Settle x402 Payments on Solana
+---
+
+x402-facilitator hoitaa maksujen varmennuksen ja selvityksen yhdelle tai useammalle
+resurssipalvelimelle. Sen avulla API voi vastaanottaa ketjussa tehtäviä maksuja ilman, että
+RPC-, transaktioiden lähetys- ja kulujen maksajan logiikkaa tarvitsee toteuttaa jokaisessa sovellusprosessissa.
+
+Facilitator on arkkitehtuurinen rooli, ei pakollinen kolmas osapuoli. Voit käyttää
+hallinnoitua palvelua, ylläpitää erillistä facilitatoria tai toimia
+facilitatorina itse resurssipalvelimesi sisällä.
+
+## Facilitatorin rajapinta
+
+x402 V2 määrittelee kolme HTTP-operaatiota:
+
+| Päätepiste     | Tarkoitus                                                                       |
+| ------------ | ----------------------------------------------------------------------------- |
+| `/supported` | Luettelee tuetut protokollaversiot, skeemat, verkot, laajennukset ja allekirjoittajat |
+| `/verify`    | Tarkistaa maksun datan vaatimuksia vasten selvittämättä maksua         |
+| `/settle`    | Lähettää tai viimeistelee maksun ja palauttaa selvityksen tuloksen            |
+
+Resurssipalvelimesi tulisi tarkistaa `/supported` käynnistyksen tai käyttöönoton yhteydessä. Älä
+mainosta maksuvaihtoehtoa ennen kuin valittu facilitator vahvistaa tukevansa
+juuri kyseistä x402-versiota, skeemaa ja Solana-verkkoa.
+
+```bash
+curl https://facilitator.example/supported
+```
+
+Devnetissä testaamiseen voit käyttää julkista facilitatoria osoitteessa
+`https://x402.org/facilitator`. Sen `/supported`-vastaus luettelee `exact`-skeeman
+Solanan devnetissä (`solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`) sekä kulujen
+maksajan, jolla se allekirjoittaa:
+
+```bash
+curl https://x402.org/facilitator/supported
+```
+
+## Varmennus ennen toimitusta
+
+Turvallinen pyyntöjen järjestys on:
+
+1. Jäsennä `PAYMENT-SIGNATURE`-data protokollakirjastolla.
+2. Vertaa sitä täsmälleen alun perin tarjottuihin `PaymentRequirements`-vaatimuksiin.
+3. Varmenna data paikallisesti tai `/verify`-päätepisteen kautta.
+4. Suorita resurssioperaatio vain, jos valittu maksuvirta sallii
+   selvityksen toimituksen jälkeen.
+5. Kutsu `/settle` ja palauta `PAYMENT-RESPONSE` tuloksen kanssa.
+
+Eri skeemat voivat määritellä toimituksen eri järjestykseen. Esimerkiksi
+valtuutusvirta voi varmentaa ennen resurssioperaatiota ja selvittää sen jälkeen,
+kun taas toinen skeema voi vaatia selvityksen ennen toimitusta. Noudata valitun
+skeeman määrittelemää virtaa äläkä oleta samaa järjestystä kaikille
+maksuille.
+
+<Warning>
+  **Käsittele facilitatorin vastauksia maksupäätöksinä**
+
+  Todenna facilitatorin liikenne, validoi jokainen vastaus, käytä tiukkoja
+  aikakatkaisuja ja epäonnistu turvallisesti (fail closed). Verkkovirhe tai virheellisesti muotoiltu vastaus ei ole todiste
+  maksusta.
+</Warning>
+
+## Valitse käyttöönottomalli
+
+| Malli                   | Käytä, kun                                                        | Pääasiallinen vastuu                                                    |
+| ----------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Hallinnoitu facilitator     | Haluat mahdollisimman pienen operatiivisen kuorman                       | Tarkista tuetut verkot, luottamusmalli, saatavuus ja tietokäytäntö  |
+| Oma erillinen self-hosted-ratkaisu   | Useat API:t jakavat allekirjoitus- ja selvitysinfrastruktuurin        | Avainten, RPC-solmujen, tallennuksen, skaalauksen ja päivitysten suojaus                      |
+| Prosessinsisäinen facilitointi | Yksi palvelu tarvitsee täyden hallinnan ja voi operoida ketjukomponentteja | Pidä maksukoodi eristettynä ja estä pyyntökuormaa kuluttamasta sen resursseja loppuun |
+
+### Prosessinsisäinen facilitointi Payn avulla
+
+[Pay.sh](/developers/docs/payments/pay-sh) toteuttaa prosessinsisäisen facilitoinnin
+yhdellä komennolla. Sen yhdyskäytävä palauttaa `402`-haasteen, varmentaa ja selvittää
+maksun itse ja palvelee tai välittää pyynnön sen jälkeen API:llesi, joten sinun ei
+tarvitse ajaa erillistä facilitatoria. Näihin vaiheisiin tarvitaan `pay` 0.29.0 tai uudempi. Jos haluat kokeilla
+virtaa ensin paikallisesti, suorita `pay --sandbox gate demo`.
+
+1. Luo paywall-tiedosto:
+
+   ```shell
+   pay gate scaffold paywall.yml
+   ```
+
+2. Korvaa `paywall.yml`-tiedoston `forward_url:`-rivi `routing`-lohkolla, joka
+   osoittaa API:isi. Versiossa `pay` 0.29.0 pohja kirjoittaa edelleen `forward_url`,
+   ja `pay gate api` hylkää tiedoston virheellä `` missing field `routing` ``:
+
+   ```yaml paywall.yml
+   routing:
+     type: proxy
+     url: https://api.example.com
+   ```
+
+3. Lisää x402-skeema jokaiseen mitattuun päätepisteeseen. Ilman `schemes`-määritystä yhdyskäytävä
+   tarjoaa vain MPP-veloituksen (`mpp/charge`), ei x402:ta. `x402-exact`-määrityksellä
+   `402`-vastaus sisältää myös x402 V2 -`PAYMENT-REQUIRED`-otsakkeen
+   `exact`-skeemalle:
+
+   ```yaml paywall.yml
+   endpoints:
+     - method: POST
+       path: "v1/generate"
+       description: "Generate content"
+       metering:
+         schemes: [mpp-charge, x402-exact]
+         dimensions:
+           - direction: usage
+             unit: requests
+             scale: 1
+             tiers:
+               - price_usd: 0.001
+   ```
+
+   Käytä `schemes: [x402-exact]`, jos haluat tarjota vain x402:n.
+
+4. Käynnistä yhdyskäytävä lompakolla, joka vastaanottaa maksut:
+
+   ```shell
+   pay gate api paywall.yml --recipient <your-wallet-address> --bind 127.0.0.1:1402
+   ```
+
+Älä valitse facilitatoria vain siksi, että sen URL vastaa `/supported`-kutsuun.
+Tarkista, miten se suojaa kulujen maksajan avaimia, estää toistohyökkäykset, vahvistaa transaktiot,
+käsittelee osittaiset epäonnistumiset ja raportoi häiriöistä.
+
+## Kora Solanan allekirjoitusinfrastruktuurina
+
+[Kora](/developers/docs/tools/kora) on Solana-allekirjoitussolmu, jossa on transaktioiden validointi- ja
+kulujen sponsorointikäytännöt. x402-facilitator voi käyttää Koraa allekirjoitus- ja
+lähetystaustajärjestelmänään:
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: Request with PAYMENT-SIGNATURE
+    API->>Facilitator: /verify
+    Facilitator->>Kora: Validate transaction policy
+    Kora-->>Facilitator: Verification result
+    API->>Facilitator: /settle
+    Facilitator->>Kora: Co-sign and submit
+    Kora->>Solana: Send transaction
+    Solana-->>Kora: Confirmation
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: Resource with PAYMENT-RESPONSE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="716a760a2fcc">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/716a760a2fcc.svg" alt="x402 with Kora" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-sm-light.svg" alt="x402 with Kora" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/716a760a2fcc-sm.svg" alt="x402 with Kora" />
+</div>
+
+<p className="sol-caption">x402 ja Kora</p>
+
+Kora ei korvaa x402:ta. Resurssipalvelin ja facilitator toteuttavat edelleen
+x402 V2 -objektit ja -päätepisteet; Kora valvoo Solana-transaktioiden käytäntöjä ja
+suojaa kulujen maksajan allekirjoittajaa RPC-rajapintansa takana.
+
+Seuraa [Kora x402 -opasta](/developers/docs/tools/kora/guides/x402), jossa on ylläpidetty
+demo ja konfiguraatio.
+
+## Tuotannon tarkistuslista
+
+### Avaimet ja transaktiokäytäntö
+
+- Säilytä facilitatorin ja kulujen maksajan avaimet laitteistotuetussa tai etäallekirjoitukseen perustuvassa
+  taustajärjestelmässä.
+- Lisää sallittujen luetteloon System-, Compute Budget-, Token-, Token-2022- ja Associated Token Program
+  -ohjelmat vain siinä laajuudessa kuin tuettu skeema edellyttää.
+- Hylkää odottamattomat kirjoitettavat tilit, siirtovaltuudet, vastaanottajat, mint-osoitteet,
+  ohjeet ja laskentahinnat ennen allekirjoitusta.
+- Pidä maksuja vastaanottavat tilit erillään operatiivisista kulujen maksajan tileistä.
+
+### Toisto ja idempotenssi
+
+- Tallenna käytetyt maksutunnisteet ja transaktioiden allekirjoitukset jaettuun,
+  pysyvään tallennustilaan.
+- Tee varmennuksesta ja käytöstä merkitsemisestä atominen, jotta kaksi palvelininstanssia ei voi hyväksyä
+  samaa valtuutusta samanaikaisesti.
+- Vaadi idempotenssiavain resurssioperaatioille, joilla on sivuvaikutuksia.
+- Palauta alkuperäinen tulos oikeutetulle uudelleenyritykselle sen sijaan, että veloittaisit uudelleen.
+
+### Saatavuus ja virheiden käsittely
+
+- Aseta rajatut aikakatkaisut `/verify`-, `/settle`-, RPC-lähetys- ja
+  vahvistusvaiheille.
+- Erota toisistaan hylätyt, vanhentuneet, odottavat, vahvistetut ja epäonnistuneet selvitykset.
+- Älä rakenna tai allekirjoita transaktiota uudelleen blockhashin vanhenemisen jälkeen pyytämättä
+  maksajaa valtuuttamaan uutta transaktiota.
+- Käytä useampaa kuin yhtä RPC-päätepistettä ja seuraa blockhashin tuoreutta, vahvistuksen
+  viivettä ja kulujen maksajan saldoa.
+
+### Havainnoitavuus
+
+Kirjaa resurssi, haasteen tunniste, valittu skeema ja verkko, summa, omaisuuserä,
+vastaanottaja, maksajan osoite, transaktion allekirjoitus, vahvistustaso, viive
+ja lopullinen tila. Älä koskaan kirjaa koodattuja maksutunnistetietoja, bearer-tokeneita, yksityisiä
+avaimia tai raakoja allekirjoittajan vastauksia.
+
+Hälytä selvitysten epäonnistumisista, toistoyrityksistä, käytäntöhylkäyksistä, odottamattomista
+omaisuuseristä tai vastaanottajista, kulujen maksajan varojen ehtymisestä sekä varmennettujen
+maksujen ja toimitettujen resurssien välisistä eroista.
+
+## Aiheeseen liittyvät resurssit
+
+- [x402 facilitator -määrittely](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md#7-facilitator-interface)
+- [x402 Solanalla](/developers/docs/payments/agentic-payments/x402)
+- [Pay.sh](/developers/docs/payments/pay-sh)
+- [Koran operaattorin opas](/developers/docs/tools/kora/operators)
+- [Tuotantovalmius](/developers/docs/tools/transaction-landing#rpc-infrastructure)

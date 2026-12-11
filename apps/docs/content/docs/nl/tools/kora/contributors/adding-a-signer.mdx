@@ -1,0 +1,481 @@
+---
+title: Nieuwe signers toevoegen aan Kora
+description:
+  Deze gids is bedoeld voor aanbieders van wallet-diensten die hun key-managementoplossing in Kora willen integreren. Door je signer aan Kora toe te voegen, stel je node-operators in staat jouw dienst te gebruiken voor het veilig ondertekenen van transacties.
+anchorAliases:
+  step-2-add-your-signer-to-signertypeconfig-enum: step-3-add-your-signer-to-signertypeconfig-enum
+  step-3-add-build-logic: step-4-add-build-logic
+  step-4-add-validation-logic: step-5-add-validation-logic
+  step-5-export-your-configuration: step-6-export-your-configuration
+---
+
+> **Opmerking:** Deze gids is gericht op de `main`-branch van de Kora-repository. De
+> integratietest-harness (`harness_context`, `KoraSpec` en de `[[test]]`
+> targets) en de hieronder genoemde `just`-recipes bestaan alleen op `main` en de
+> beta-tags. De `v2.0.5`-tag bevat ze niet.
+
+## Architectuuroverzicht
+
+Kora gebruikt de externe
+[`solana-keychain`](https://github.com/solana-foundation/solana-keychain)-crate
+voor alle ondertekeningsbewerkingen. Deze architectuur biedt een uniforme
+ondertekeningsinterface voor het ondertekenen van Solana-transacties. Om een nieuwe signer aan Kora toe te voegen, moet je:
+
+1. **Eerst**: je signer-implementatie toevoegen aan de `solana-keychain`-crate
+2. **Daarna**: configuratieondersteuning voor je signer toevoegen in Kora
+
+## Stapsgewijze integratiegids
+
+### Snelle integratiechecklist
+
+**Deel 1: Signer toevoegen aan de `solana-keychain`-crate**
+
+- [ ] Implementeer je signer volgens de
+      [solana-keychain-integratiegids](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md)
+- [ ] Wacht op goedkeuring van de PR en publicatie van de crate
+
+**Deel 2: Kora-configuratieondersteuning toevoegen**
+
+- [ ] Werk de dependency in Cargo.toml bij zodat de `solana-keychain`-crate de
+      nieuwste versie gebruikt (die jouw signer bevat)
+- [ ] Voeg een configuratiestruct toe voor de omgevingsvariabelen van je signer
+- [ ] Werk de `SignerTypeConfig`-enum bij in `crates/lib/src/signer/config.rs`
+- [ ] Voeg validatielogica toe voor de configuratie van je signer
+- [ ] Voeg buildlogica toe om je signer op te bouwen vanuit de configuratie
+- [ ] Exporteer de configuratiestruct in `crates/lib/src/signer/mod.rs`
+- [ ] (Optioneel) Voeg een test-mockbuilder toe in `crates/lib/src/tests/config_mock.rs`
+- [ ] Werk de voorbeeldconfiguratiebestanden bij
+- [ ] Werk de testscripts bij zodat ze je signer bevatten (zie hieronder)
+- [ ] Werk de documentatie bij zodat deze je signer bevat (zie hieronder)
+- [ ] Dien een PR in bij de Kora-repository
+
+### Signer-ondersteuning toevoegen in Kora
+
+Zorg er eerst voor dat je signer wordt ondersteund in de `solana-keychain`-crate. Is dat
+niet het geval, volg dan de gids op:
+**[https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md)**
+
+#### Stap 1: Cargo.toml bijwerken
+
+Werk de dependency in Cargo.toml bij zodat de `solana-keychain`-crate de nieuwste
+versie gebruikt (die jouw signer bevat):
+
+```toml
+[dependencies]
+solana-keychain = { version = "2.0.0", default-features = false, features = [
+    "all",
+    "sdk-v4",
+] }
+```
+
+De `2.x`-reeks met `sdk-v4` is wat `main` gebruikt. De `v2.0.5`-tag is afhankelijk van
+`solana-keychain` `0.1.0` met `sdk-v3`.
+
+#### Stap 2: Definieer je configuratiestruct
+
+Voeg in `crates/lib/src/signer/config.rs` een nieuwe configuratiestruct toe voor je
+signer die bepaalt welke omgevingsvariabelen nodig zijn. Bijvoorbeeld:
+
+```rust
+/// YourService signer configuration
+#[derive(Clone, Serialize, Deserialize)]
+pub struct YourServiceSignerConfig {
+    pub api_key_env: String,
+    pub api_secret_env: String,
+    pub wallet_id_env: String,
+}
+```
+
+#### Stap 3: Voeg je signer toe aan de `SignerTypeConfig`-enum
+
+Voeg je signer-variant toe aan de `SignerTypeConfig`-enum in
+`crates/lib/src/signer/config.rs`:
+
+```rust
+/// Signer type-specific configuration
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignerTypeConfig {
+    // Existing signer variants
+    Memory { #[serde(flatten)] config: MemorySignerConfig },
+    // ... existing variants ...
+
+    // Add your signer here
+    YourService {
+        #[serde(flatten)]
+        config: YourServiceSignerConfig,
+    },
+}
+```
+
+#### Stap 4: Buildlogica toevoegen
+
+Voeg in hetzelfde bestand (`config.rs`) een methode toe om je signer op te bouwen vanuit de
+configuratie in de `SignerConfig`-implementatie:
+
+```rust
+impl SignerConfig {
+    pub async fn build_signer_from_config(config: &SignerConfig) -> Result<Signer, KoraError> {
+        match &config.config {
+            // ... existing cases
+
+            SignerTypeConfig::YourService { config: your_service_config } => {
+                Self::build_your_service_signer(your_service_config, &config.name).await
+            }
+        }
+    }
+
+    // Add this new method
+    async fn build_your_service_signer(
+        config: &YourServiceSignerConfig,
+        signer_name: &str,
+    ) -> Result<Signer, KoraError> {
+        // Update the environment variable names to match your signer's configuration
+        let api_key = get_env_var_for_signer(&config.api_key_env, signer_name)?;
+        let api_secret = get_env_var_for_signer(&config.api_secret_env, signer_name)?;
+        let wallet_id = get_env_var_for_signer(&config.wallet_id_env, signer_name)?;
+
+        // Call the constructor from solana-keychain crate
+        Signer::from_your_service(api_key, api_secret, wallet_id)
+            .await
+            .map_err(|e| {
+                KoraError::SigningError(format!(
+                    "Failed to create YourService signer '{signer_name}': {}",
+                    sanitize_error!(e)
+                ))
+            })
+    }
+}
+```
+
+**Opmerking**: De methodenaam `Signer::from_your_service()` moet overeenkomen met wat je
+in de `solana-keychain`-crate hebt geïmplementeerd.
+
+#### Stap 5: Validatielogica toevoegen
+
+Voeg validatie voor de configuratie van je signer toe in de
+methode `validate_individual_signer_config`:
+
+```rust
+impl SignerConfig {
+    pub fn validate_individual_signer_config(&self, index: usize) -> Result<(), KoraError> {
+        // ... existing validation
+
+        match &self.config {
+            // ... existing cases
+
+            SignerTypeConfig::YourService { config } => {
+                Self::validate_your_service_config(config, &self.name)
+            }
+        }
+    }
+
+    // Add this new validation method
+    fn validate_your_service_config(
+        config: &YourServiceSignerConfig,
+        signer_name: &str,
+    ) -> Result<(), KoraError> {
+        // Update the environment variable names to match your signer's configuration
+        let env_vars = [
+            ("api_key_env", &config.api_key_env),
+            ("api_secret_env", &config.api_secret_env),
+            ("wallet_id_env", &config.wallet_id_env),
+        ];
+
+        for (field_name, env_var) in env_vars {
+            if env_var.is_empty() {
+                return Err(KoraError::ValidationError(format!(
+                    "YourService signer '{signer_name}' must specify non-empty {field_name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+```
+
+#### Stap 6: Exporteer je configuratie
+
+Voeg je nieuwe configuratiestruct toe aan de module-exports in
+`crates/lib/src/signer/mod.rs` (of bovenaan het bestand als het publiek is):
+
+```rust
+pub use config::{
+    MemorySignerConfig,
+    PrivySignerConfig,
+    SignerTypeConfig,
+    TurnkeySignerConfig,
+    VaultSignerConfig,
+    YourServiceSignerConfig,  // Add this
+    // ... other exports
+};
+```
+
+## Je integratie testen
+
+### Test-mockbuilder toevoegen
+
+Om testen gemakkelijker te maken, voeg je een buildermethode toe aan `SignerPoolConfigBuilder` in
+`crates/lib/src/tests/config_mock.rs`:
+
+```rust
+impl SignerPoolConfigBuilder {
+    // ... existing methods
+
+    pub fn with_your_service_signer(
+        mut self,
+        name: String,
+        api_key_env: String,
+        api_secret_env: String,
+        wallet_id_env: String,
+        weight: Option<u32>,
+    ) -> Self {
+        let signer = SignerConfig {
+            name,
+            weight,
+            config: SignerTypeConfig::YourService {
+                config: YourServiceSignerConfig {
+                    api_key_env,
+                    api_secret_env,
+                    wallet_id_env,
+                },
+            },
+        };
+        self.config.signers.push(signer);
+        self
+    }
+}
+```
+
+Hierdoor kunnen andere tests eenvoudig mockconfiguraties maken die jouw
+signer bevatten:
+
+```rust
+use crate::tests::config_mock::SignerPoolConfigBuilder;
+
+let config = SignerPoolConfigBuilder::new()
+    .with_your_service_signer(
+        "yourservice_test".to_string(),
+        "YOUR_SERVICE_API_KEY".to_string(),
+        "YOUR_SERVICE_API_SECRET".to_string(),
+        "YOUR_SERVICE_WALLET_ID".to_string(),
+        Some(1)
+    )
+    .build();
+```
+
+### Omgevingsvariabelen
+
+Voeg de voorbeeldomgevingsvariabelen toe aan de volgende bestanden:
+
+- `.env.example` (hoofdmap van het project)
+- `.env` (hoofdmap van het project, voor lokaal testen)
+- `sdks/ts/.env` (alleen lokaal; de tests van de TypeScript-SDK laden dit bestand wanneer je
+  ze uitvoert vanuit `sdks/ts`)
+
+```bash
+# YourService Signer Configuration
+YOUR_SERVICE_API_KEY=your_api_key_here
+YOUR_SERVICE_API_SECRET=your_api_secret_here
+YOUR_SERVICE_WALLET_ID=your_wallet_id_here
+```
+
+### Integratietests
+
+Elke integratiefase is een eigen `[[test]]`-target in `tests/Cargo.toml`. Elke
+target start via `harness_context` een ingebedde surfnet plus een Kora-node op,
+volledig vanaf nul geïnitialiseerd. Kora bewaart de configuratie in een procesbrede globale status, dus een nieuwe signer
+vraagt om een nieuwe target in plaats van een nieuwe module in een bestaande.
+
+#### 1. Een signer-fixture toevoegen
+
+Maak een signerconfiguratie in `tests/src/common/fixtures/`:
+
+```toml
+# tests/src/common/fixtures/signers-your-service.toml
+[signer_pool]
+strategy = "round_robin"
+
+[[signers]]
+name = "yourservice_main"
+type = "your_service"
+api_key_env = "YOUR_SERVICE_API_KEY"
+api_secret_env = "YOUR_SERVICE_API_SECRET"
+wallet_id_env = "YOUR_SERVICE_WALLET_ID"
+```
+
+#### 2. Een testtarget toevoegen
+
+Registreer de fase in `tests/Cargo.toml`:
+
+```toml
+[[test]]
+name = "your_service"
+path = "your_service/main.rs"
+```
+
+Maak vervolgens `tests/your_service/main.rs` aan. Dit bestand laat de harness naar je fixture verwijzen
+en moet minstens één `#[tokio::test]` bevatten die de signer test:
+
+```rust
+#[path = "../src/common/mod.rs"]
+mod common;
+
+use common::*;
+use jsonrpsee::rpc_params;
+
+pub async fn ctx() -> TestContext {
+    harness_context(KoraSpec {
+        config: "tests/src/common/fixtures/kora-test.toml",
+        signers: "tests/src/common/fixtures/signers-your-service.toml",
+        initialize_payments_atas: false,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_your_service_signs_as_fee_payer() {
+    let ctx = ctx().await;
+
+    let response: serde_json::Value = ctx
+        .rpc_call("getPayerSigner", rpc_params![])
+        .await
+        .expect("Failed to get payer signer");
+
+    response.assert_success();
+    assert!(response["signer_address"].as_str().is_some());
+}
+```
+
+Voeg ook een `signTransaction`-test toe, zodat het ondertekeningspad van de signer wordt doorlopen en niet alleen
+de sleutelopzoeking. `tests/multi_signer/` is een volledig voorbeeld om van te kopiëren.
+
+#### 3. Tests uitvoeren
+
+```bash
+just install
+
+export YOUR_SERVICE_API_KEY="your_key"
+export YOUR_SERVICE_API_SECRET="your_secret"
+export YOUR_SERVICE_WALLET_ID="your_wallet"
+
+# Run only your phase
+cargo test -p tests --test your_service
+
+# Run every integration phase
+just integration-test
+```
+
+## Documentatievereisten
+
+Voeg bij het indienen van je PR het volgende toe:
+
+### 1. De Signers-gids bijwerken
+
+Voeg signerdocumentatie toe volgens de
+[`ADDING_SIGNERS.md`](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md)-gids
+en leg daarin de vereisten, installatie en het gebruik uit.
+
+````markdown
+## YourService Signer
+
+[YourService](https://yourservice.com) provides [brief description of your
+service].
+
+### Prerequisites
+
+- YourService account
+- API credentials
+- Funded wallet
+
+### Setup
+
+1. Get your API credentials from [dashboard link]
+2. Create a wallet...
+3. Configure environment variables:
+
+```bash
+YOUR_SERVICE_API_KEY="your_api_key"
+YOUR_SERVICE_API_SECRET="your_api_secret"
+YOUR_SERVICE_WALLET_ID="your_wallet_id"
+```
+
+### Configure signers.toml
+
+```toml
+[signer_pool]
+strategy = "round_robin"
+
+[[signers]]
+name = "yourservice_main"
+type = "your_service"
+api_key_env = "YOUR_SERVICE_API_KEY"
+api_secret_env = "YOUR_SERVICE_API_SECRET"
+wallet_id_env = "YOUR_SERVICE_WALLET_ID"
+weight = 1
+```
+
+### Run Kora with YourService Signer
+
+```bash
+kora --config kora.toml rpc start --signers-config signers.toml
+```
+````
+
+### 2. De README bijwerken
+
+Voeg je dienst toe aan de signerlijst in de hoofd-README.
+
+## Checklist voor indiening
+
+- [ ] Je signer wordt ondersteund in de `solana-keychain`-crate
+- [ ] `solana-keychain`-dependency in Cargo.toml bijgewerkt naar de nieuwste versie
+- [ ] Configuratiestruct voor je signer toegevoegd
+- [ ] `SignerTypeConfig`-variant toegevoegd
+- [ ] Buildlogica toegevoegd in `build_signer_from_config`
+- [ ] Validatielogica toegevoegd in `validate_individual_signer_config`
+- [ ] Configuratiestruct geëxporteerd in `mod.rs`
+- [ ] (Optioneel) Test-mockbuildermethode toegevoegd in `config_mock.rs`
+- [ ] Code compileert zonder waarschuwingen
+- [ ] Alle tests slagen (`just test`)
+- [ ] Code is geformatteerd (`just fmt`)
+- [ ] Documentatie toegevoegd volgens
+      [`ADDING_SIGNERS.md`](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md)
+- [ ] Voorbeeldconfiguratiebestanden aangemaakt (`.toml` en `.env.example`)
+- [ ] Geen hardgecodeerde waarden of geheimen
+- [ ] Foutmeldingen zijn behulpzaam
+- [ ] Volgt de naamgevingsconventies van Rust (snake_case)
+- [ ] Controles op opmaak en lint slagen (`just check`)
+- [ ] Neem contact op met het Kora-team voor API-sleutels voor integratietests
+
+## Hulp krijgen
+
+- **Voor de signer-implementatie**: Open een issue in de
+  [`solana-keychain`](https://github.com/solana-foundation/solana-keychain)-
+  repository
+- **Voor de Kora-integratie**: Open een issue in de Kora-repository voor
+  ontwerpdiscussies
+- Word lid van onze communitykanalen
+- Bekijk bestaande signerconfiguraties in
+  [`crates/lib/src/signer/config.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/signer/config.rs)
+  (vastgezet op v2.0.5; zie
+  [`main`](https://github.com/solana-foundation/kora/blob/main/crates/lib/src/signer/config.rs)
+  voor de nieuwste versie)
+
+## Voorbeeldstructuur van een PR
+
+**Voor de Kora-repository:**
+
+```
+feat(signer): add YourService signer configuration support
+
+- Add YourServiceSignerConfig struct
+- Add YourService variant to SignerTypeConfig enum
+- Add build and validation logic for YourService
+- Add example configuration files
+- Add documentation to SIGNERS.md
+- Add integration tests
+```
+
+Welkom in het Kora-ecosysteem. We zijn blij dat jouw key-managementoplossing
+deel gaat uitmaken van het platform.

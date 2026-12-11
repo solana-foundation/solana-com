@@ -126,10 +126,33 @@ describe("getAxisValueFormatter", () => {
 });
 
 describe("formatValue", () => {
+  it("preserves sub-millisecond lag precision and zero values", () => {
+    expect(formatValue(0.0123, "Milliseconds")).toBe("0.012");
+    expect(formatValue(0, "Milliseconds")).toBe("0.0");
+    expect(formatValue(10.42, "Milliseconds")).toBe("10.4");
+  });
+
   it("rounds percent values to whole numbers and caps them at 100", () => {
     expect(formatValue(99.4, "Percent")).toBe("99%");
     expect(formatValue(99.5, "Percent")).toBe("100%");
     expect(formatValue(100.6, "Percent")).toBe("100%");
+  });
+
+  it("keeps sub-cent USD values readable instead of rounding them to $0", () => {
+    expect(formatValue(0.000417, "USD")).toBe("$0.000417");
+    expect(formatValue(0.00123456, "USD")).toBe("$0.00123");
+    expect(formatValue(0, "USD")).toBe("$0");
+    expect(formatValue(1.234, "USD")).toBe("$1.23");
+  });
+
+  it("shows small axis ticks with significant digits", () => {
+    const formatter = getAxisValueFormatter("USD");
+
+    expect([0, 0.0002, 0.0004].map(formatter)).toEqual([
+      "0",
+      "0.0002",
+      "0.0004",
+    ]);
   });
 });
 

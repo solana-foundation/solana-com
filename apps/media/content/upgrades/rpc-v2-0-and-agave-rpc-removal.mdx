@@ -1,0 +1,508 @@
+---
+title: RPC 2.0 and Agave RPC Removal
+description: >-
+  Agave v5.0 is planned to stop serving 31 RPC read methods. The open-source
+  RPC 2.0 stack serves them instead. RPC operators should move account reads to
+  Cloudbreak and ledger history to Superbank before upgrading, and keep Agave
+  for the rest.
+subtitle: Agave v5.0 is planned to stop serving 31 read methods. The open-source RPC 2.0 stack serves them instead.
+publishedAt: 2026-12-02T00:00:00.000Z
+status: published
+author: solana-foundation
+stage: in_development
+release: solana-3-0
+order: 1
+metrics:
+  - value: "31"
+    label: Agave RPC methods planned to move to RPC 2.0
+  - value: "23"
+    label: Methods Agave v5.0 keeps, including sendTransaction and simulateTransaction
+  - value: AGPL-3.0
+    label: Open-source license for Cloudbreak and Superbank
+additionalResources:
+  - label: Cloudbreak — RPC 2.0 account state
+    url: https://github.com/solana-rpc/cloudbreak
+  - label: Superbank — RPC 2.0 ledger history
+    url: https://github.com/solana-rpc/superbank
+  - label: Solana RPC Specs — Method behavior across Agave, Cloudbreak, and Superbank
+    url: https://github.com/solana-rpc/specs
+categories:
+  - category: upgrades
+tags:
+  - tag: announcements
+---
+
+# RPC 2.0 and Agave RPC Removal
+
+December 2026 • Solana Foundation
+
+Today an Agave validator answers every JSON-RPC request itself: account reads,
+account scans such as `getProgramAccounts`, transaction history, and
+transaction submission. Agave v5.0 is planned to stop serving the reads. Of
+Agave's 54 standard HTTP methods, 31 move out of the validator. Agave keeps the
+other 23, which need a live node, such as `sendTransaction` and
+`simulateTransaction`. This is a plan, not a shipped change: only the six
+account-scan methods have landed on Agave's development branch.
+
+[RPC 2.0](https://github.com/solana-rpc) is where those reads go. It is two
+open-source services licensed AGPL-3.0, maintained by teams across the Solana
+ecosystem along with a shared [RPC spec](https://github.com/solana-rpc/specs)
+that defines how each method behaves:
+
+- **[Cloudbreak](https://github.com/solana-rpc/cloudbreak)** serves account
+  state from PostgreSQL: account and token reads, account scans, supply, and
+  vote accounts.
+- **[Superbank](https://github.com/solana-rpc/superbank)** serves ledger
+  history from ClickHouse: blocks, transactions, signatures, and blockhashes.
+
+<UpgradeDiagram diagram="rpc-request-routing" />
+
+Agave v5.0 has no release candidate yet, so there is time to prepare. If you run
+your own RPC infrastructure, start now: a node that upgrades to Agave v5.0
+without Cloudbreak and Superbank stops answering most read requests.
+
+- **Users:** nothing changes.
+- **Developers on a hosted RPC provider:** no code changes, except two:
+  request `confirmed` instead of `processed`, and do not test the moved methods
+  on `solana-test-validator`. Ask your provider how it will serve them once it
+  runs Agave v5.0.
+- **RPC operators, exchanges, and teams that run their own Agave RPC nodes:**
+  deploy Cloudbreak and Superbank, route each method to the service that serves
+  it, and keep Agave for the rest. Do this before you upgrade.
+- **Validators that do not serve RPC:** nothing to do, unless you start Agave
+  with `--account-indexes` or monitor your node through its RPC port.
+
+|                                  |                                                                                                                          |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Protocol Version                 | Solana 3.0, supported by Agave v5.0 and Firedancer v27.01                                                                |
+| Expected Mainnet Activation Date | Agave v5.0, expected January 2027                                                                                        |
+| Devnet Activation                | Not scheduled. Agave v5.0 has no release candidate yet                                                                   |
+| Breaking Change?                 | Yes, for anything that sends read requests to an Agave node                                                              |
+| Indexing Changes Required?       | No change to block, transaction, or account data. Indexers that read through their own Agave nodes must move those reads |
+| Feature Gate                     | None. It applies when a node upgrades, not at an epoch boundary                                                          |
+
+## Does This Affect Me?
+
+<AudienceGroup>
+<Audience title="For Users" summary="No action needed. Apps depend on their RPC provider to keep serving these methods.">
+
+Wallets, balances, and transactions are unaffected. If an app's provider has not
+migrated, features built on the moved reads stop working until the provider or
+the app fixes it.
+
+</Audience>
+
+<Audience title="For Developers" summary="Most apps that use an RPC provider need no code changes. Request confirmed instead of processed, and expect solana-test-validator to stop serving the moved methods.">
+
+Your RPC provider chooses which service answers each method behind the endpoint
+you already use. Method names and your code stay the same.
+
+| If you                                                                            | Breaking?       | What you have to do                                                                                                                          |
+| --------------------------------------------------------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Read** accounts, token balances, or transaction history through an RPC provider | **No**          | Nothing to change. Ask your provider when it moves these methods to RPC 2.0. [Details](#breaking-change-reads-move-behind-your-rpc-endpoint) |
+| **Request** `processed` commitment, as Anchor's `AnchorProvider` does by default  | **Yes**         | Request `confirmed`. [Details](#breaking-change-reads-move-behind-your-rpc-endpoint)                                                         |
+| **Test** against `solana-test-validator`                                          | **Yes**         | `solana-test-validator` is built from Agave and drops the moved methods. [Details](#testing-locally)                                         |
+| **Run** your own Agave RPC node                                                   | **Yes**         | Deploy Cloudbreak and Superbank before you upgrade (see the RPC providers panel below). [Details](#where-each-method-goes)                   |
+| **Use** the public `api.*.solana.com` endpoints                                   | **Not decided** | Their plan has not been announced. [Details](#what-is-not-decided-yet)                                                                       |
+| **Simulate** or submit transactions (`simulateTransaction`, `sendTransaction`)    | **No**          | Nothing to do. Both stay in Agave.                                                                                                           |
+
+</Audience>
+
+<Audience title="For Validator Operators" summary="Nothing to do for consensus. Remove --account-indexes and the two related index flags, and check any monitoring that reads from your node's RPC port.">
+
+- If you set `--account-indexes`, `--account-index-include-key`, or
+  `--account-index-exclude-key`, remove them
+  ([details](#breaking-change-account-index-flags-are-deprecated)).
+- Check monitoring that calls the moved methods on your own node, such as
+  `getHealth`, `getSlot`, or `getVoteAccounts`. `agave-watchtower` and
+  `solana catchup` both read through RPC.
+- If you point the `solana` CLI at your own node, commands that read accounts
+  or history need an endpoint that serves RPC 2.0. The Agave v5.0 CLI also
+  removes `solana supply` and `solana largest-accounts`.
+
+</Audience>
+
+<Audience title="For RPC Providers and Self-Hosted RPC Nodes" summary="Deploy Cloudbreak and Superbank, route each method to the service that serves it, keep Agave for the rest, then upgrade to Agave v5.0.">
+
+| If you                                                                                        | Breaking?      | What you have to do                                                                                               |
+| --------------------------------------------------------------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------- |
+| **Serve** account reads and scans                                                             | **Yes**        | Deploy Cloudbreak and route them to it. [Details](#breaking-change-account-methods-move-to-cloudbreak)            |
+| **Serve** history, blockhashes, or signature statuses                                         | **Yes**        | Deploy Superbank, with the head cache. [Details](#breaking-change-history-methods-move-to-superbank)              |
+| **Use** `getHealth` in load balancer checks                                                   | **Yes**        | Add your own lag check. [Details](#breaking-change-gethealth-no-longer-measures-distance-from-the-tip)            |
+| **Serve** `/v0/circulating-supply`                                                            | **Yes**        | Serve `getSupply` from Cloudbreak instead. [Details](#breaking-change-the-circulating-supply-endpoint-is-removed) |
+| **Start** Agave with `--account-indexes`                                                      | **Deprecated** | Remove the flag. [Details](#breaking-change-account-index-flags-are-deprecated)                                   |
+| **Serve** `sendTransaction`, `simulateTransaction`, leader and cluster methods, or WebSockets | **No**         | Keep serving them from Agave.                                                                                     |
+
+<UpgradeDiagram diagram="rpc-data-flow" />
+
+**Before you upgrade to Agave v5.0:**
+
+- Deploy [Cloudbreak](https://github.com/solana-rpc/cloudbreak), fed by a
+  Yellowstone gRPC stream from your validator. Seed it from a snapshot; the
+  `getSupply`, `getLargestAccounts`, and `getTokenLargestAccounts` modules
+  require one.
+- Index every program your users read or query, including the token programs.
+  To serve point reads such as `getAccountInfo` for any account, run a full,
+  unfiltered index.
+- Deploy [Superbank](https://github.com/solana-rpc/superbank). It ingests from
+  Yellowstone Fumarole, Yellowstone gRPC, JSON-RPC, or Bigtable. Build it with
+  the head cache, or `getSignatureStatuses` returns `null` and clients cannot
+  confirm transactions.
+- Turn on the Cloudbreak modules and Superbank caches your users need. See
+  [Account methods](#breaking-change-account-methods-move-to-cloudbreak) and
+  [History methods](#breaking-change-history-methods-move-to-superbank).
+- Put a router in front of all three services to send each method to the right
+  one. See [Where Each Method Goes](#where-each-method-goes).
+- Replace health checks that rely on `getHealth` measuring distance from the
+  tip.
+- Remove the account index flags from your Agave command line.
+- Once your validator runs Agave v5.0, run a Yellowstone release built for
+  v5.0 ([details](#how-cloudbreak-works)).
+
+</Audience>
+
+<Audience title="For Exchanges and Custodians" summary="Yes, if your own Agave nodes answer deposit, balance, or token-account reads. Move them to Cloudbreak and Superbank before you upgrade to Agave v5.0.">
+
+Deposit detection, balance checks, and reconciliation read account state and
+transaction history. On a node running Agave v5.0, those calls return
+`-32601 Method not found`. Make sure your code treats that error as a failure,
+not as an empty wallet or a missing deposit.
+
+- Serve account and token reads from Cloudbreak, with the token programs in its
+  index, and history from Superbank.
+- Serve balances from a full, unfiltered Cloudbreak index. On a partial index,
+  an account outside it reads as `null` and its balance as `0`, with no error
+  ([details](#breaking-change-account-methods-move-to-cloudbreak)).
+
+</Audience>
+
+<Audience title="For Explorers and Supply Dashboards" summary="Yes. Agave v5.0 will remove /v0/circulating-supply, and supply, largest-account, and vote-account reads move to Cloudbreak modules.">
+
+| If you                                                                                      | Breaking? | What you have to do                                                                                                           |
+| ------------------------------------------------------------------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| **Read** `/v0/circulating-supply`                                                           | **Yes**   | Call `getSupply` on Cloudbreak and read `circulating`. [Details](#breaking-change-the-circulating-supply-endpoint-is-removed) |
+| **Call** `getSupply`, `getLargestAccounts`, `getTokenLargestAccounts`, or `getVoteAccounts` | **Yes**   | Use an endpoint that runs the matching Cloudbreak module. [Details](#breaking-change-account-methods-move-to-cloudbreak)      |
+| **Read** `/v0/total-supply`                                                                 | **No**    | Nothing to do. Agave v5.0 keeps it.                                                                                           |
+
+</Audience>
+</AudienceGroup>
+
+## Quick Check: Does Your Endpoint Serve Account Scans?
+
+`getProgramAccounts` is already gone from Agave's development branch, so test it
+first. Run a small call against your endpoint. The `dataSlice` limits the
+response to account addresses:
+
+```bash
+curl -s https://your-rpc-endpoint \
+  -X POST -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getProgramAccounts","params":["Config1111111111111111111111111111111111111",{"encoding":"base64","dataSlice":{"offset":0,"length":0}}]}'
+```
+
+- A list of accounts: the endpoint serves account scans.
+- `{"code":-32601,"message":"Method not found"}`: the request reached a node
+  that does not serve them, such as an Agave v5.0 build.
+- `-32010`: Cloudbreak answered, but the Config program is not in its index.
+  Repeat the check with the programs you query.
+
+## Breaking Changes in Detail
+
+App developers who use an RPC provider need only the first panel. The rest is
+for teams that run their own RPC nodes.
+
+**Every removal fails loudly.** A method Agave v5.0 no longer serves is not
+registered, so a call returns the standard JSON-RPC error
+`-32601 Method not found`. The risk is in the replacement: a few RPC 2.0
+behaviors return a plausible answer that differs from Agave's, with no error.
+Each is called out below.
+
+<AudienceGroup>
+<Audience title="For App Developers" summary="Most apps need no code changes. Request confirmed, not processed, and learn the symptoms of an endpoint that has not finished migrating.">
+
+### Breaking Change: Reads Move Behind Your RPC Endpoint
+
+An RPC provider routes each method to Cloudbreak, Superbank, or Agave behind the
+endpoint URL you already use. Method names and parameters do not change. Kit and
+web3.js confirm transactions over WebSocket subscriptions, which stay in Agave.
+
+Two changes to make now:
+
+- **Request `confirmed`, not `processed`.** RPC 2.0 rejects `processed` for
+  most reads by default. Kit already requests `confirmed`. Anchor's
+  `AnchorProvider.env()` and `AnchorProvider.local()` open a `processed`
+  connection, so create your own `Connection` at `confirmed` and pass it to
+  `AnchorProvider`.
+- **Plan for local tests.** From Agave v5.0, `solana-test-validator` drops the
+  moved methods ([details](#testing-locally)).
+
+If something breaks, it looks like one of these:
+
+| You see                                                                       | Likely cause                                                      | What to do                                                                |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `-32601 Method not found` on a read                                           | The request reached an Agave v5.0 node, which no longer serves it | Ask your provider, or use an endpoint that serves RPC 2.0 for that method |
+| `-32602` on `getProgramAccounts`, `getLatestBlockhash`, or another read       | The request used `processed`                                      | Request `confirmed`                                                       |
+| `-32010` on `getProgramAccounts`                                              | The provider does not index that program                          | Ask your provider to index it                                             |
+| An account you know exists returns `null`, or a balance of `0`, with no error | The provider indexes only some programs                           | Ask your provider to serve point reads from a full index                  |
+| Polling `getSignatureStatuses` returns `null` for a transaction that landed   | The provider does not serve recent signature statuses             | Confirm over a WebSocket subscription, or ask your provider               |
+
+</Audience>
+
+<Audience title="For RPC Operators: Account Methods" summary="Fourteen account methods move to Cloudbreak. A partial index makes real accounts read as missing, with no error.">
+
+### Breaking Change: Account Methods Move to Cloudbreak
+
+Agave v5.0 will stop serving these methods, and Cloudbreak serves all of them.
+The six account-scan methods (`getProgramAccounts`,
+`getTokenAccountsByOwner`, `getTokenAccountsByDelegate`, `getSupply`,
+`getLargestAccounts`, and `getTokenLargestAccounts`) are already removed from
+Agave's development branch
+([#17068](https://github.com/anza-xyz/agave/pull/17068)), after Anza deprecated
+them for Agave 4.5 ([#17045](https://github.com/anza-xyz/agave/pull/17045)).
+
+| Method                       | In Cloudbreak                                                | Differences from Agave to check                                                                                                                                          |
+| ---------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `getAccountInfo`             | Always on                                                    | Returns `-32005 Node is unhealthy` while the indexer is unhealthy. On a partial index, an excluded account returns `value: null`.                                        |
+| `getMultipleAccounts`        | Always on                                                    | Same as `getAccountInfo`. The default cap is 100 keys, as in Agave.                                                                                                      |
+| `getBalance`                 | Always on                                                    | On a partial index, an excluded account returns `0`.                                                                                                                     |
+| `getTokenAccountBalance`     | Always on                                                    | A token-program account that is not a token account returns `could not find mint`, not `not a Token account`.                                                            |
+| `getTokenSupply`             | Always on                                                    | A mint outside the index returns `-32010`.                                                                                                                               |
+| `getProgramAccounts`         | Always on                                                    | The program must be in the index, or the call returns `-32010`. Token-program queries must filter by owner, delegate, or mint. A timeout returns `-32603`, not `-32012`. |
+| `getTokenAccountsByOwner`    | Always on                                                    | Results are sorted by pubkey. A `{mint}` filter naming a non-mint account returns `could not find mint`, not `Token mint could not be unpacked`.                         |
+| `getTokenAccountsByDelegate` | Always on                                                    | Same as `getTokenAccountsByOwner`.                                                                                                                                       |
+| `getGenesisHash`             | Always on                                                    | None.                                                                                                                                                                    |
+| `getVersion`                 | Always on                                                    | `solana-core` is a composite string, such as `2.0.21-cloudbreak0.1.0`, and there is no `feature-set`. Do not parse it as a plain version.                                |
+| `getSupply`                  | `[supply]`, full unfiltered index, snapshot                  | The response matches Agave's `RpcSupply`. Cloudbreak recommends a separate, supply-only instance, because these settings slow `getProgramAccounts`.                      |
+| `getLargestAccounts`         | `[largest-accounts]`, full unfiltered index, snapshot        | Results are always sorted, whatever `sortResults` says, which matches Agave.                                                                                             |
+| `getTokenLargestAccounts`    | `[token-largest-accounts]`, snapshot, token programs indexed | Serves only the mints in the operator's `tracked-mints` list. Any other mint returns `-32010`.                                                                           |
+| `getVoteAccounts`            | `[vote-accounts]`                                            | The Vote and Stake programs must be indexed.                                                                                                                             |
+
+Cloudbreak also serves `getSlot` and `getHealth`; see
+[getHealth](#breaking-change-gethealth-no-longer-measures-distance-from-the-tip).
+When an optional module is off, Cloudbreak returns `-32601 Method not found`,
+the same error as Agave v5.0. If you still see it after migrating, check the
+module before the routing.
+
+Three Cloudbreak behaviors do not fail loudly:
+
+- **Excluded accounts look empty.** On an index that covers only some programs,
+  `getAccountInfo` and `getMultipleAccounts` return `null` for an account owned
+  by an excluded program, and `getBalance` returns `0`. Neither errors, so a
+  wallet shows the user an empty account. Serve point reads from a full,
+  unfiltered index.
+- **`processed` is rejected, or quietly becomes `confirmed`.** Native
+  `processed` works only for `getAccountInfo`, `getMultipleAccounts`,
+  `getBalance`, `getTokenAccountBalance`, `getTokenSupply`, and `getSlot`, and
+  only with the `[processed-accounts]` module. By default, every other method,
+  including the account scans, rejects `processed` with `-32602`. Anchor clients send `processed` by default
+  ([details](#breaking-change-reads-move-behind-your-rpc-endpoint)). If the
+  operator sets `processed-commitment = "use-confirmed"`, Cloudbreak serves
+  confirmed state instead, with no error.
+- **A node without a snapshot reports healthy on partial data.** Seed from a
+  snapshot before you send it traffic.
+
+</Audience>
+
+<Audience title="For RPC Operators: History Methods" summary="Fifteen history methods move to Superbank, including getLatestBlockhash and getSignatureStatuses. Both need the head cache to behave like Agave.">
+
+### Breaking Change: History Methods Move to Superbank
+
+Agave v5.0 will stop serving these methods, and Superbank serves all of them
+from ClickHouse. They include `getLatestBlockhash` and `getSignatureStatuses`,
+so every app that sends transactions through its own node needs Superbank, not
+only apps that read history.
+
+| Method                    | Differences from Agave to check                                                                                                                                                     |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getLatestBlockhash`      | None at `confirmed` and `finalized`. `processed` needs the head cache.                                                                                                              |
+| `isBlockhashValid`        | Same as `getLatestBlockhash`.                                                                                                                                                       |
+| `getSignatureStatuses`    | `searchTransactionHistory` defaults to `false`, so without the head cache or disk cache every signature returns `null`. A malformed signature returns a `null` entry, not an error. |
+| `getTransaction`          | Rejects unknown config fields. Adds an optional `slot` hint for faster lookups.                                                                                                     |
+| `getSignaturesForAddress` | Rejects deprecated commitment aliases. An over-large `limit` is lowered to the maximum instead of rejected.                                                                         |
+| `getBlock`                | Rejects unknown config fields. `processed` is not supported, as in Agave.                                                                                                           |
+| `getBlocks`               | None.                                                                                                                                                                               |
+| `getBlocksWithLimit`      | Always checks `minContextSlot`. Agave skips the check at `confirmed` when it serves the range from long-term storage.                                                               |
+| `getBlockHeight`          | None. `processed` needs the head cache.                                                                                                                                             |
+| `getBlockTime`            | A skipped or missing slot returns a `LongTermStorageSlotSkipped` error, not `null`.                                                                                                 |
+| `getTransactionCount`     | None. `processed` needs the head cache.                                                                                                                                             |
+| `getFirstAvailableBlock`  | Returns `null` when storage is empty. Agave always returns a number.                                                                                                                |
+| `minimumLedgerSlot`       | Returns the lowest slot stored in ClickHouse, not the validator's blockstore floor.                                                                                                 |
+| `getInflationReward`      | Returns an explicit error while a needed reward partition has not been ingested yet.                                                                                                |
+| `getEpochSchedule`        | Correct on mainnet. Elsewhere it returns a fixed schedule with no warmup unless `GENESIS_PATH` points at the cluster's `genesis.bin`.                                               |
+
+The head cache, fed by a Yellowstone gRPC stream, serves recent slots and
+enables `processed` for 11 methods. It is off by default: build Superbank with
+`--features grpc-head-cache` and set `HEAD_CACHE_ENABLED=true`. Without it,
+Superbank differs from Agave for apps that send transactions:
+
+- **`getSignatureStatuses` returns `null` for every signature.** Unless
+  Superbank runs its head cache or disk cache, or the client sends
+  `searchTransactionHistory: true`, every status is `null`. Superbank neither
+  logs nor returns an error, so a client polling for `confirmed` times out even
+  though the transaction landed. With `searchTransactionHistory: true` and no
+  cache, a status appears only once the transaction is finalized.
+- **`processed` is rejected.** Superbank returns `-32602` for a `processed`
+  request, so apps that fetch a `processed` blockhash before sending need an
+  operator who runs the head cache.
+
+</Audience>
+
+<Audience title="For RPC Operators: Health Checks" summary="Cloudbreak and Superbank report their own health, not how far they are behind the cluster. Add your own lag check.">
+
+### Breaking Change: getHealth No Longer Measures Distance From the Tip
+
+Agave's `getHealth` reports whether the node is within a set number of slots of
+the cluster tip. Agave v5.0 will stop serving `getHealth` and `getSlot`.
+Cloudbreak and Superbank both serve them, but their `getHealth`
+reports the service's own state:
+
+- Cloudbreak reports whether its indexer is healthy.
+- Superbank reports healthy when it can find a latest finalized slot in
+  storage.
+
+**This does not fail loudly.** A service that has fallen behind can still
+answer `ok`, so a load balancer that uses `getHealth` keeps sending it traffic.
+An unhealthy response always carries `numSlotsBehind: null`. To measure lag,
+compare `getSlot` against a reference node.
+
+</Audience>
+
+<Audience title="For Explorers and Supply Dashboards" summary="Agave v5.0 will remove the /v0/circulating-supply endpoint. Call getSupply on Cloudbreak instead.">
+
+### Breaking Change: The Circulating Supply Endpoint Is Removed
+
+Agave 4.5 deprecates the `/v0/circulating-supply` HTTP endpoint, and Agave v5.0
+will remove it ([#17067](https://github.com/anza-xyz/agave/pull/17067)). Call
+`getSupply` on a Cloudbreak endpoint with `[supply]` enabled and read the
+`circulating` field instead. Cloudbreak computes it the way Agave does: total
+capitalization, minus Agave's fixed list of non-circulating accounts and stake
+accounts whose lockup is still in force. `/v0/total-supply` stays.
+
+The Agave v5.0 CLI will also remove `solana supply` and `solana largest-accounts`
+([#17207](https://github.com/anza-xyz/agave/pull/17207),
+[#17210](https://github.com/anza-xyz/agave/pull/17210)). Call `getSupply` or
+`getLargestAccounts` against Cloudbreak instead.
+
+</Audience>
+
+<Audience title="For Validator Operators" summary="Agave v5.0 deprecates --account-indexes and the two related flags. Remove them.">
+
+### Breaking Change: Account Index Flags Are Deprecated
+
+The secondary account indexes exist to answer the account-scan methods. With
+those methods gone, Agave v5.0 deprecates the flags that configure them
+([#17179](https://github.com/anza-xyz/agave/pull/17179)):
+
+- `--account-indexes`
+- `--account-index-include-key`
+- `--account-index-exclude-key`
+
+The flags still work in v5.0, but the indexes they build no longer serve any
+RPC method. Remove them from your startup command; a later release is expected
+to remove them. To choose which programs are indexed, configure Cloudbreak
+instead.
+
+</Audience>
+</AudienceGroup>
+
+## Where Each Method Goes
+
+After Agave v5.0, no single service answers every request. Route each method to
+one of three:
+
+- **Cloudbreak:** `getAccountInfo`, `getMultipleAccounts`, `getBalance`,
+  `getProgramAccounts`, `getTokenAccountsByOwner`, `getTokenAccountsByDelegate`,
+  `getTokenAccountBalance`, `getTokenSupply`, `getGenesisHash`, `getVersion`,
+  `getSlot`, `getHealth`. With optional modules: `getSupply`,
+  `getLargestAccounts`, `getTokenLargestAccounts`, `getVoteAccounts`.
+- **Superbank:** `getTransaction`, `getSignaturesForAddress`,
+  `getSignatureStatuses`, `getBlock`, `getBlocks`, `getBlocksWithLimit`,
+  `getBlockHeight`, `getBlockTime`, `getTransactionCount`, `getLatestBlockhash`,
+  `isBlockhashValid`, `getFirstAvailableBlock`, `minimumLedgerSlot`,
+  `getInflationReward`, `getEpochSchedule`, `getSlot`, `getHealth`.
+- **Agave v5.0:** `sendTransaction`, `simulateTransaction`, `requestAirdrop`,
+  `getFeeForMessage`, `getRecentPrioritizationFees`, `getClusterNodes`,
+  `getLeaderSchedule`, `getSlotLeader`, `getSlotLeaders`, `getIdentity`,
+  `getEpochInfo`, `getInflationGovernor`, `getInflationRate`,
+  `getBlockCommitment`, `getBlockProduction`, `getRecentPerformanceSamples`,
+  `getHighestSnapshotSlot`, `getMaxRetransmitSlot`, `getMaxShredInsertSlot`,
+  `getMinimumBalanceForRentExemption`, `getStakeMinimumDelegation`,
+  `getAgGenesisCert`, `getVatActiveSetRankMap`, and WebSocket subscriptions.
+
+`simulateTransaction` stays in Agave. Cloudbreak can also serve it from a full,
+unfiltered index, simulating against indexed account state rather than a live
+bank. `getAgGenesisCert` stays in Agave too: Superbank can answer it, but only
+by fetching it from a trusted Agave node.
+
+The tempting shortcut is to point all traffic at one service. Do not.
+Cloudbreak has no `getLatestBlockhash`, Superbank has no `getAccountInfo`, and
+neither has `sendTransaction`. An app that sends a transaction needs all three.
+
+Each project also adds one method Agave does not have: Cloudbreak's
+`getTokenAccountsByMint` and Superbank's `getTransactionsForAddress`. Both are
+proposed for standardization in the
+[RPC specs](https://github.com/solana-rpc/specs), which track each method's
+support across Agave, Cloudbreak, and Superbank.
+
+## Technical Details
+
+### Why Agave Is Removing Reads
+
+An account-scan method reads across the whole account database, or across the
+secondary account indexes the validator keeps to answer it. Anza
+deprecated the six scan methods for Agave 4.5
+([#17045](https://github.com/anza-xyz/agave/pull/17045)) and removed them for
+Agave v5.0 ([#17068](https://github.com/anza-xyz/agave/pull/17068)) because
+that work is "problematic for performance of AccountsDb." Moving the remaining
+reads to RPC 2.0 extends the same idea: the validator follows the cluster and
+accepts transactions, and read traffic goes to services built for it. The end
+goal is to remove reads from the Agave client entirely. This page will be
+updated as the rest of the removal lands.
+
+### How Cloudbreak Works
+
+Cloudbreak keeps its own copy of account state. An indexer subscribes to a
+Yellowstone gRPC stream from a validator, optionally seeds from a full or
+incremental snapshot, and writes accounts to PostgreSQL, filtered by program
+owner. A separate API server answers JSON-RPC from that database. Because the
+index lives outside the validator, operators can scale reads separately from the
+node that follows the cluster.
+
+Yellowstone gRPC is a Geyser plugin, and Agave v5.0 changes Geyser account
+notifications to `ReplicaAccountInfoV5`. After it upgrades, a node that feeds
+Cloudbreak needs a Yellowstone release built for Agave v5.0.
+
+Cloudbreak's latest GitHub release is v0.1.2, from June 2026, and the main
+branch has moved well past it. Support for Agave 4.5 is in review
+([#81](https://github.com/solana-rpc/cloudbreak/pull/81)).
+
+### How Superbank Works
+
+Superbank stores the ledger in ClickHouse. Its ingester reads from Yellowstone
+Fumarole, Yellowstone gRPC, JSON-RPC `getBlock`, or Bigtable, and a stateless
+RPC server answers from storage. History goes back as far as the operator has
+ingested. An optional head cache serves the most recent slots, and an optional
+local disk cache serves recent finalized data. Both are off by default.
+
+Superbank's latest GitHub release is v0.8.1, from October 2026. It builds on the
+Agave 4.5.0-rc.1 crates.
+
+### Testing Locally
+
+`solana-test-validator` is built from Agave, so from Agave v5.0 it stops
+serving the same methods, and tests that call them fail with `-32601`. Surfpool still serves
+them, but it does not apply Cloudbreak's index, filter, or commitment rules, so
+a test that passes there can still fail against a provider that runs RPC 2.0.
+
+### What Is Not Decided Yet
+
+- **The Agave v5.0 release date.** Agave v5.0 has no release candidate and Anza
+  has not published a date. Solana 3.0 is expected in early 2027.
+- **The public endpoints.** Whether `api.mainnet-beta.solana.com`,
+  `api.devnet.solana.com`, and `api.testnet.solana.com` will serve the moved
+  methods after they upgrade has not been announced.
+- **Setup instructions.** A Cloudbreak and Superbank setup guide will be added
+  to the [RPC documentation](/docs/rpc).
+
+These notes were checked against Cloudbreak `343045c` (December 7, 2026) and
+Superbank `a444d33` (December 2, 2026). Both projects are under active
+development, so check each repository before you rely on a specific behavior.
