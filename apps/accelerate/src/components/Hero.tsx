@@ -76,7 +76,9 @@ export function Hero({
 
   return (
     // Fill the viewport and grow when the header and hero content need more room.
-    <div className="flex min-h-[max(100svh,520px)] flex-col">
+    <div
+      className={`flex flex-col ${partner ? "min-h-svh" : "min-h-[max(100svh,520px)]"}`}
+    >
       <section className="relative flex w-full grow flex-col overflow-hidden bg-black">
         {/* Purple/Magenta gradient glow on left */}
         <div className="pointer-events-none absolute -left-[100px] top-0 h-full w-[800px]">
@@ -200,14 +202,16 @@ export function Hero({
         {/* Main Content */}
         <div
           className={`relative z-10 flex grow flex-col items-center justify-center px-4 pt-5 md:px-8 md:pt-10 lg:pt-5 ${
-            showVideo ? "pb-6" : ""
+            showVideo ? "pb-6" : "[@media(max-height:519px)]:!py-2"
           }`}
         >
           <motion.div
             initial="hidden"
             animate="visible"
             variants={stagger}
-            className="flex w-full max-w-[960px] flex-col items-center gap-4 md:gap-6"
+            className={`flex w-full max-w-[960px] flex-col items-center gap-4 md:gap-6 ${
+              showVideo ? "" : "[@media(max-height:519px)]:!gap-2"
+            }`}
           >
             {showVideo ? (
               <>
@@ -240,12 +244,12 @@ export function Hero({
                 {/* Centered hero content — matches Figma layout */}
                 <motion.div
                   variants={fadeInUp}
-                  className="flex flex-col items-center gap-[20px] text-center"
+                  className="flex flex-col items-center gap-5 text-center [@media(max-height:519px)]:gap-2"
                 >
-                  <p className="text-lg text-accelerate-green font-normal leading-[1.1] sm:text-xl md:text-2xl lg:text-[32px]">
+                  <p className="text-lg text-accelerate-green font-normal leading-[1.1] sm:text-xl md:text-2xl lg:text-[32px] [@media(max-height:519px)]:!text-base/none">
                     {t("hero.dateLocation")}
                   </p>
-                  <h1 className="text-3xl font-light leading-none text-accelerate-gray-light font-diatype sm:text-4xl md:text-5xl lg:text-[60px]">
+                  <h1 className="text-3xl font-light leading-none text-accelerate-gray-light font-diatype sm:text-4xl md:text-5xl lg:text-[60px] [@media(max-height:519px)]:!text-3xl/none">
                     {t("hero.title")}
                   </h1>
                 </motion.div>
@@ -254,7 +258,7 @@ export function Hero({
                 {showCta && (
                   <motion.div variants={fadeInUp}>
                     <LumaModal lumaId={lumaId ?? "accelerate-miami"}>
-                      <button className="btn-cta group h-[56px] w-[320px] justify-between px-[28px] py-[24px] sm:h-[66px] sm:w-[480px]">
+                      <button className="btn-cta group h-[56px] w-[320px] max-w-[calc(100vw_-_2rem)] justify-between px-[28px] py-[24px] sm:h-[66px] sm:w-[480px] [@media(max-height:519px)]:!h-11 [@media(max-height:519px)]:!py-2">
                         <span className="text-sm uppercase tracking-[0.9px] font-semibold leading-none sm:text-lg">
                           {ctaLabel || t("nav.requestToJoin")}
                         </span>
@@ -274,13 +278,13 @@ export function Hero({
           </motion.div>
         </div>
 
-        {/* Event partner, aligned with the header's left edge */}
+        {/* Leave a row for the partner when the window is short. */}
         {partner && (
           <motion.div
             initial="hidden"
             animate="visible"
             variants={fadeInUp}
-            className="absolute bottom-6 left-6 z-10 flex flex-col items-start gap-2 md:bottom-10 md:gap-3 lg:bottom-12 lg:left-[60px] min-[1680px]:left-[240px]"
+            className="absolute bottom-6 left-6 z-10 flex flex-col items-start gap-2 md:bottom-10 md:gap-3 lg:bottom-12 lg:left-[60px] min-[1680px]:left-[240px] [@media(max-height:519px)]:static [@media(max-height:519px)]:mb-3 [@media(max-height:519px)]:ml-6 [@media(max-height:519px)]:mr-auto [@media(max-height:519px)]:!gap-1"
           >
             <span className="text-[11px] font-semibold uppercase leading-none tracking-[0.15em] text-white/80 md:text-xs">
               {t("partner.label")}
@@ -297,14 +301,14 @@ export function Hero({
                 alt={t("partner.logoAlt")}
                 width={partner.logoWidth}
                 height={partner.logoHeight}
-                className="h-8 w-auto md:h-10 lg:h-12"
+                className="h-8 w-auto md:h-10 lg:h-12 [@media(max-height:519px)]:!h-6"
               />
             </a>
           </motion.div>
         )}
       </section>
       <VelocityMarquee
-        className="shrink-0"
+        className={`shrink-0 ${partner ? "[@media(max-height:519px)]:!py-2" : ""}`}
         items={[t("hero.title"), ...t("hero.dateLocation").split(" / ")]}
       />
     </div>
