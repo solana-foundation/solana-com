@@ -1,0 +1,195 @@
+import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
+import { Button } from "@/app/components/ui/button";
+import { Container } from "@/component-library/container";
+import {
+  ASSET_SECURITY_TARGET,
+  CURRENT_SAFETY_STATEMENT,
+  QUANTUM_SOURCES,
+  QUANTUM_SPOTLIGHT,
+  toIsoDate,
+} from "@/data/quantum";
+import { QuantumCoverage, QuantumDashboard } from "./quantum-dashboard";
+import { QuantumDirectory } from "./quantum-directory";
+import { QuantumHeroCountdown } from "./quantum-hero-countdown";
+import {
+  QuantumLearn,
+  QuantumUpdates,
+  type QuantumNews,
+} from "./quantum-learn";
+import { SectionHeader, sectionClass } from "./quantum-shared";
+import { QuantumStickyBar } from "./quantum-sticky-bar";
+import { QuantumToday } from "./quantum-today";
+
+const SECTIONS = [
+  { href: "#milestones", label: "Targets and progress" },
+  { href: "#today", label: "What to do today" },
+  { href: "#coverage", label: "Coverage" },
+  { href: "#directory", label: "Ecosystem readiness" },
+  { href: "#updates", label: "Latest work" },
+  { href: "#faq", label: "Learn and take part" },
+];
+
+const HERO_ID = "quantum-hero";
+
+/**
+ * The hero and the sticky bar count to the end of the target's last day.
+ * The cutoff time needs product confirmation; see the data README.
+ */
+const ASSET_COUNTDOWN = {
+  date: ASSET_SECURITY_TARGET.lastDay,
+  time: "23:59:59",
+  timeZone: "UTC",
+} as const;
+
+const REACHED_LABEL = `Target date reached: ${ASSET_SECURITY_TARGET.label}. Activation is confirmed separately.`;
+
+function Hero() {
+  return (
+    <section
+      id={HERO_ID}
+      className="relative overflow-hidden border-b border-nd-border-light bg-nd-inverse"
+    >
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_70%_60%_at_90%_0%,rgba(202,159,245,0.22),transparent_60%),radial-gradient(ellipse_60%_50%_at_0%_100%,rgba(85,233,171,0.12),transparent_60%)]"
+      />
+      <Container className="relative grid gap-10 pb-12 pt-12 md:gap-16 md:pb-20 md:pt-24 xl:min-h-[640px] xl:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] xl:items-center xl:gap-8 xl:py-[120px]">
+        <div className="relative z-10 max-w-4xl">
+          <h1 className="nd-heading-2xl">Solana is going post-quantum</h1>
+          <p className="nd-body-xl !mt-5 max-w-2xl text-nd-mid-em-text md:!mt-6">
+            {CURRENT_SAFETY_STATEMENT} Core developers are targeting{" "}
+            {ASSET_SECURITY_TARGET.label} for post-quantum asset security on
+            Solana mainnet.
+          </p>
+          <div className="mt-8 flex flex-wrap items-center gap-3 md:mt-[52px]">
+            <Button
+              asChild
+              size="lg"
+              className="h-12 rounded-full bg-nd-cta px-5 text-nd-inverse hover:bg-nd-primary/90"
+            >
+              <a href={QUANTUM_SOURCES.foundationPostQuantum.url}>
+                Read Solana’s post-quantum plan
+              </a>
+            </Button>
+          </div>
+        </div>
+        <QuantumHeroCountdown
+          {...ASSET_COUNTDOWN}
+          label={`Target: end of ${ASSET_SECURITY_TARGET.label} (UTC)`}
+          reachedLabel={REACHED_LABEL}
+          className="mx-auto w-full max-w-[640px] xl:max-w-none"
+        />
+      </Container>
+    </section>
+  );
+}
+
+function EcosystemSpotlight() {
+  const spotlight = QUANTUM_SPOTLIGHT;
+  return (
+    <section
+      id="qday"
+      aria-labelledby="qday-title"
+      className={`${sectionClass} border-t border-nd-border-light`}
+    >
+      <Container className="grid gap-10 xl:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] xl:gap-16">
+        <div className="flex flex-col gap-6">
+          <h2 id="qday-title" className="nd-heading-l">
+            {spotlight.title}
+          </h2>
+          <p className="nd-body-l max-w-[640px] text-nd-mid-em-text">
+            {spotlight.description}
+          </p>
+          <Button
+            asChild
+            size="lg"
+            className="h-12 self-start rounded-full bg-nd-cta px-5 text-nd-inverse hover:bg-nd-primary/90"
+          >
+            <a href={spotlight.cta.url} target="_blank" rel="noreferrer">
+              {spotlight.cta.label}
+              <ArrowUpRight className="!size-4" aria-hidden="true" />
+              <span className="sr-only"> (opens in a new tab)</span>
+            </a>
+          </Button>
+        </div>
+        <div className="rounded-xl bg-nd-border-light p-6 md:p-8">
+          <ul className="flex flex-col">
+            {spotlight.points.map((point) => (
+              <li
+                key={point}
+                className="border-t border-nd-border-light py-4 leading-relaxed text-white"
+              >
+                {point}
+              </li>
+            ))}
+          </ul>
+          <p className="text-sm leading-relaxed text-nd-mid-em-text">
+            {spotlight.caveat} Never paste a seed phrase or private key into any
+            site.
+          </p>
+        </div>
+      </Container>
+    </section>
+  );
+}
+
+export function QuantumPage({
+  now,
+  logos,
+  news,
+  locale = "en",
+}: {
+  now: Date;
+  logos: Readonly<Record<string, string>>;
+  /** Posts and links from Media. Recorded updates stand in when absent. */
+  news?: QuantumNews;
+  locale?: string;
+}) {
+  return (
+    <main
+      lang="en"
+      className="overflow-x-clip bg-nd-bg font-brand text-nd-high-em-text"
+    >
+      <Hero />
+      {locale !== "en" && (
+        <p className="mx-auto max-w-7xl px-6 pt-5 text-sm text-nd-mid-em-text">
+          This post-quantum guidance is currently available in English.
+        </p>
+      )}
+      <QuantumStickyBar
+        sections={SECTIONS}
+        countdown={ASSET_COUNTDOWN}
+        heroId={HERO_ID}
+        href="#milestones"
+        label="to the asset security target"
+        reachedLabel="Target date reached"
+        reachedDetail="Activation is confirmed separately."
+      />
+      <QuantumDashboard now={now} />
+      <QuantumToday />
+      <QuantumCoverage />
+      <section
+        id="directory"
+        aria-labelledby="directory-title"
+        className={`${sectionClass} border-t border-nd-border-light`}
+      >
+        <Container className="flex flex-col gap-10">
+          <SectionHeader
+            id="directory-title"
+            title="Ecosystem post-quantum readiness"
+          >
+            <p>
+              Each tile is one capability with its own status. “Team-reported”
+              means nobody has separately checked the deployment. Neither label
+              is an audit or an endorsement.
+            </p>
+          </SectionHeader>
+          <QuantumDirectory logos={logos} today={toIsoDate(now)} />
+        </Container>
+      </section>
+      <EcosystemSpotlight />
+      <QuantumUpdates news={news} />
+      <QuantumLearn />
+    </main>
+  );
+}
