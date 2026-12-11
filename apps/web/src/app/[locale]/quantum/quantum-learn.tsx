@@ -398,7 +398,7 @@ function LearnBand({
   return (
     <div
       id={id}
-      className="grid scroll-mt-24 gap-6 border-t border-nd-border-prominent pt-8 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-16 lg:pt-10"
+      className="grid scroll-mt-32 gap-6 border-t border-nd-border-prominent pt-8 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-16 lg:pt-10"
     >
       <h3 className="nd-heading-s text-white">{title}</h3>
       {children}

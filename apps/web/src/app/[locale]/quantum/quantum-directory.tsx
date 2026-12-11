@@ -52,20 +52,56 @@ function Detail({
   );
 }
 
-function CapabilityRow({
+/** One capability as a tile. Readiness belongs to a capability, not a team. */
+function CapabilityTile({
+  entry,
   capability,
+  logo,
   now,
 }: {
+  entry: Entry;
   capability: QuantumCapability;
+  logo?: string;
   now: Date;
 }) {
   const labels = getCapabilityLabels(capability);
   const freshness = getFreshness(capability, QUANTUM_REVIEW_POLICY, now);
   const verification = capability.independentVerification;
+  const titleId = `directory-${capability.id}`;
   return (
-    <li className="flex flex-col gap-3 border-t border-white/10 py-5">
-      <div className="flex flex-col gap-1">
-        <h4 className="font-medium text-white">{capability.name}</h4>
+    <article
+      aria-labelledby={titleId}
+      className="flex h-full flex-col gap-5 rounded-xl bg-nd-border-light p-6"
+    >
+      <div className="flex items-center gap-3">
+        {logo ? (
+          <img
+            src={logo}
+            alt=""
+            className="size-9 rounded-lg bg-white/5 object-contain p-1"
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className="flex size-9 items-center justify-center rounded-lg bg-white/5 font-medium text-white"
+          >
+            {entry.name.charAt(0)}
+          </span>
+        )}
+        <p className="flex min-w-0 flex-col text-sm leading-snug">
+          <span className="font-medium text-white">
+            <SmartLink href={entry.url}>{entry.name}</SmartLink>
+          </span>
+          <span className="text-nd-mid-em-text">
+            {CATEGORY_LABELS[entry.category]}
+          </span>
+        </p>
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <h3 id={titleId} className="nd-heading-xs text-white">
+          {capability.name}
+        </h3>
         <p className="text-sm leading-relaxed text-nd-mid-em-text">
           {capability.scope}
         </p>
@@ -73,7 +109,7 @@ function CapabilityRow({
 
       <ul
         aria-label="Status"
-        className="flex flex-wrap gap-x-5 gap-y-1.5 text-sm text-white"
+        className="m-0 flex list-none flex-col gap-1.5 p-0 text-sm text-white"
       >
         <li>
           {labels.verification === "independentlyVerified" ? (
@@ -113,57 +149,59 @@ function CapabilityRow({
         </p>
       )}
 
-      <Disclosure summary="Evidence and details">
-        <dl className="flex flex-col gap-4 border-l border-nd-border-prominent pl-5">
-          <Detail label="What it protects">{capability.protects}</Detail>
-          <Detail label="Implementation">
-            {IMPLEMENTATION_LABELS[capability.implementation]}
-            {capability.stage.status === "confirmed" &&
-              `, current stage: ${STAGE_LABELS[capability.stage.value]}`}
-          </Detail>
-          {capability.environmentNote && (
-            <Detail label="Environment">{capability.environmentNote}</Detail>
-          )}
-          <Detail label="Reported status">
-            <span className="flex flex-col gap-1">
-              <span>{capability.reportedBy.statement}</span>
-              <SourceLinks ids={[capability.reportedBy.sourceId]} />
-            </span>
-          </Detail>
-          {verification && (
-            <Detail label="Verification">
-              <span className="flex flex-col items-start gap-1.5">
-                <LinkPill href={verification.url}>
-                  {verification.check}
-                </LinkPill>
-                <span className="text-nd-mid-em-text">
-                  {verification.verifier}, {formatDate(verification.date)}
-                </span>
+      <div className="mt-auto border-t border-white/10 pt-4">
+        <Disclosure summary="Evidence and details">
+          <dl className="flex flex-col gap-4">
+            <Detail label="What it protects">{capability.protects}</Detail>
+            <Detail label="Implementation">
+              {IMPLEMENTATION_LABELS[capability.implementation]}
+              {capability.stage.status === "confirmed" &&
+                `, current stage: ${STAGE_LABELS[capability.stage.value]}`}
+            </Detail>
+            {capability.environmentNote && (
+              <Detail label="Environment">{capability.environmentNote}</Detail>
+            )}
+            <Detail label="Reported status">
+              <span className="flex flex-col gap-1">
+                <span>{capability.reportedBy.statement}</span>
+                <SourceLinks ids={[capability.reportedBy.sourceId]} />
               </span>
             </Detail>
-          )}
-          <Detail label="Evidence">
-            <ul className="m-0 flex list-none flex-col gap-4 p-0">
-              {capability.evidence.map((item) => (
-                <li
-                  key={item.url}
-                  className="flex flex-col items-start gap-1.5"
-                >
-                  <LinkPill href={item.url}>{item.label}</LinkPill>
+            {verification && (
+              <Detail label="Verification">
+                <span className="flex flex-col items-start gap-1.5">
+                  <LinkPill href={verification.url}>
+                    {verification.check}
+                  </LinkPill>
                   <span className="text-nd-mid-em-text">
-                    {EVIDENCE_TYPE_LABELS[item.type]}
-                    {item.limitations && `. ${item.limitations}`}
+                    {verification.verifier}, {formatDate(verification.date)}
                   </span>
-                </li>
-              ))}
-            </ul>
-          </Detail>
-          <Detail label="Last verified">
-            {formatDate(capability.lastVerified)}
-          </Detail>
-        </dl>
-      </Disclosure>
-    </li>
+                </span>
+              </Detail>
+            )}
+            <Detail label="Evidence">
+              <ul className="m-0 flex list-none flex-col gap-4 p-0">
+                {capability.evidence.map((item) => (
+                  <li
+                    key={item.url}
+                    className="flex flex-col items-start gap-1.5"
+                  >
+                    <LinkPill href={item.url}>{item.label}</LinkPill>
+                    <span className="text-nd-mid-em-text">
+                      {EVIDENCE_TYPE_LABELS[item.type]}
+                      {item.limitations && `. ${item.limitations}`}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Detail>
+            <Detail label="Last verified">
+              {formatDate(capability.lastVerified)}
+            </Detail>
+          </dl>
+        </Disclosure>
+      </div>
+    </article>
   );
 }
 
@@ -183,6 +221,9 @@ export function QuantumDirectory({
   const results = useMemo(
     () => filterDirectory(entries, { query, category }),
     [query, category],
+  );
+  const tiles = results.flatMap((entry) =>
+    entry.capabilities.map((capability) => ({ entry, capability })),
   );
   const featured = entries.flatMap((entry) =>
     entry.capabilities
@@ -258,9 +299,9 @@ export function QuantumDirectory({
       </div>
 
       <p className="sr-only" role="status" aria-live="polite">
-        {results.length === 1
-          ? "1 team shown"
-          : `${results.length} teams shown`}
+        {tiles.length === 1
+          ? "1 capability shown"
+          : `${tiles.length} capabilities shown`}
       </p>
 
       {results.length === 0 ? (
@@ -273,50 +314,15 @@ export function QuantumDirectory({
           </p>
         </div>
       ) : (
-        <ul className="flex flex-col gap-12">
-          {results.map((entry) => (
-            <li key={entry.id}>
-              <article
-                aria-labelledby={`directory-${entry.id}`}
-                className="grid gap-4 rounded-xl bg-nd-border-light p-6 md:p-8 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12"
-              >
-                <header className="flex items-center gap-4 self-start lg:pt-5">
-                  {logos[entry.id] ? (
-                    <img
-                      src={logos[entry.id]}
-                      alt=""
-                      className="size-10 rounded-lg bg-white/5 object-contain p-1"
-                    />
-                  ) : (
-                    <span
-                      aria-hidden="true"
-                      className="flex size-10 items-center justify-center rounded-lg bg-white/5 font-medium text-white"
-                    >
-                      {entry.name.charAt(0)}
-                    </span>
-                  )}
-                  <div className="flex flex-col">
-                    <h3
-                      id={`directory-${entry.id}`}
-                      className="nd-heading-xs text-white"
-                    >
-                      <SmartLink href={entry.url}>{entry.name}</SmartLink>
-                    </h3>
-                    <p className="text-sm text-nd-mid-em-text">
-                      {CATEGORY_LABELS[entry.category]}
-                    </p>
-                  </div>
-                </header>
-                <ul>
-                  {entry.capabilities.map((capability) => (
-                    <CapabilityRow
-                      key={capability.id}
-                      capability={capability}
-                      now={now}
-                    />
-                  ))}
-                </ul>
-              </article>
+        <ul className="m-0 grid list-none gap-1 p-0 md:grid-cols-2 xl:grid-cols-3">
+          {tiles.map(({ entry, capability }) => (
+            <li key={capability.id}>
+              <CapabilityTile
+                entry={entry}
+                capability={capability}
+                logo={logos[entry.id]}
+                now={now}
+              />
             </li>
           ))}
         </ul>

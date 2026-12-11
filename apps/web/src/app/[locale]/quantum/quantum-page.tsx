@@ -1,16 +1,14 @@
-import { ArrowDown } from "@boxicons/react/ArrowDown";
 import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { Button } from "@/app/components/ui/button";
 import { Container } from "@/component-library/container";
 import {
   ASSET_SECURITY_TARGET,
-  CONSENSUS_TARGET,
   CURRENT_SAFETY_STATEMENT,
   QUANTUM_SOURCES,
   QUANTUM_SPOTLIGHT,
   toIsoDate,
 } from "@/data/quantum";
-import { QuantumDashboard } from "./quantum-dashboard";
+import { QuantumCoverage, QuantumDashboard } from "./quantum-dashboard";
 import { QuantumDirectory } from "./quantum-directory";
 import { QuantumHeroCountdown } from "./quantum-hero-countdown";
 import {
@@ -18,21 +16,39 @@ import {
   QuantumUpdates,
   type QuantumNews,
 } from "./quantum-learn";
-import { SectionHeader, focusRingClass, sectionClass } from "./quantum-shared";
+import { SectionHeader, sectionClass } from "./quantum-shared";
+import { QuantumStickyBar } from "./quantum-sticky-bar";
 import { QuantumToday } from "./quantum-today";
 
 const SECTIONS = [
+  { href: "#milestones", label: "Targets and progress" },
   { href: "#today", label: "What to do today" },
-  { href: "#milestones", label: "Countdown and progress" },
   { href: "#coverage", label: "Coverage" },
   { href: "#directory", label: "Ecosystem readiness" },
   { href: "#updates", label: "Latest work" },
   { href: "#faq", label: "Learn and take part" },
 ];
 
+const HERO_ID = "quantum-hero";
+
+/**
+ * The hero and the sticky bar count to the end of the target's last day.
+ * The cutoff time needs product confirmation; see the data README.
+ */
+const ASSET_COUNTDOWN = {
+  date: ASSET_SECURITY_TARGET.lastDay,
+  time: "23:59:59",
+  timeZone: "UTC",
+} as const;
+
+const REACHED_LABEL = `Target date reached: ${ASSET_SECURITY_TARGET.label}. Activation is confirmed separately.`;
+
 function Hero() {
   return (
-    <section className="relative overflow-hidden border-b border-nd-border-light bg-nd-inverse">
+    <section
+      id={HERO_ID}
+      className="relative overflow-hidden border-b border-nd-border-light bg-nd-inverse"
+    >
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_70%_60%_at_90%_0%,rgba(202,159,245,0.22),transparent_60%),radial-gradient(ellipse_60%_50%_at_0%_100%,rgba(85,233,171,0.12),transparent_60%)]"
@@ -41,10 +57,9 @@ function Hero() {
         <div className="relative z-10 max-w-4xl">
           <h1 className="nd-heading-2xl">Solana is going post-quantum</h1>
           <p className="nd-body-xl !mt-5 max-w-2xl text-nd-mid-em-text md:!mt-6">
-            {CURRENT_SAFETY_STATEMENT} Core developers are building for a
-            post-quantum future, targeting post-quantum asset security on
-            mainnet by {ASSET_SECURITY_TARGET.label}, and post-quantum consensus
-            by the {CONSENSUS_TARGET.label.toLowerCase()}.
+            {CURRENT_SAFETY_STATEMENT} Core developers are targeting{" "}
+            {ASSET_SECURITY_TARGET.label} for post-quantum asset security on
+            Solana mainnet.
           </p>
           <div className="mt-8 flex flex-wrap items-center gap-3 md:mt-[52px]">
             <Button
@@ -59,41 +74,13 @@ function Hero() {
           </div>
         </div>
         <QuantumHeroCountdown
-          date={ASSET_SECURITY_TARGET.lastDay}
-          time="23:59:59"
-          timeZone="UTC"
+          {...ASSET_COUNTDOWN}
           label={`Target: end of ${ASSET_SECURITY_TARGET.label} (UTC)`}
-          reachedLabel={`Target date reached: ${ASSET_SECURITY_TARGET.label}. Activation is confirmed separately.`}
+          reachedLabel={REACHED_LABEL}
           className="mx-auto w-full max-w-[640px] xl:max-w-none"
         />
       </Container>
     </section>
-  );
-}
-
-function PageNav() {
-  return (
-    <nav aria-label="On this page" className="border-b border-nd-border-light">
-      <Container className="flex items-center py-3 md:py-4">
-        <ul className="-mx-1 m-0 flex list-none gap-1 overflow-x-auto p-1 md:flex-wrap">
-          {SECTIONS.map((section) => (
-            <li key={section.href} className="shrink-0">
-              <a
-                href={section.href}
-                className={`inline-flex min-h-11 items-center gap-2 rounded-full border border-nd-border-light px-4 py-2 text-sm font-medium text-white transition-colors hover:border-nd-border-hovered hover:bg-nd-border-light ${focusRingClass}`}
-              >
-                {section.label}
-                <ArrowDown
-                  pack="filled"
-                  className="!size-4 text-nd-highlight-green"
-                  aria-hidden="true"
-                />
-              </a>
-            </li>
-          ))}
-        </ul>
-      </Container>
-    </nav>
   );
 }
 
@@ -169,9 +156,17 @@ export function QuantumPage({
           This post-quantum guidance is currently available in English.
         </p>
       )}
-      <PageNav />
-      <QuantumToday />
+      <QuantumStickyBar
+        sections={SECTIONS}
+        countdown={ASSET_COUNTDOWN}
+        heroId={HERO_ID}
+        href="#milestones"
+        label="to the asset security target"
+        reachedLabel={REACHED_LABEL}
+      />
       <QuantumDashboard now={now} />
+      <QuantumToday />
+      <QuantumCoverage />
       <section
         id="directory"
         aria-labelledby="directory-title"
@@ -183,9 +178,9 @@ export function QuantumPage({
             title="Ecosystem post-quantum readiness"
           >
             <p>
-              Each capability has its own status. “Team-reported” means nobody
-              has separately checked the deployment. Neither label is an audit
-              or an endorsement.
+              Each tile is one capability with its own status. “Team-reported”
+              means nobody has separately checked the deployment. Neither label
+              is an audit or an endorsement.
             </p>
           </SectionHeader>
           <QuantumDirectory logos={logos} today={toIsoDate(now)} />

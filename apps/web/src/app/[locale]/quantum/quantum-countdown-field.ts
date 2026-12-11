@@ -29,9 +29,15 @@ export type CountdownFieldState = {
 export type CountdownField = { dispose: () => void };
 
 /** Length of one flight, pull-back and reveal loop, in seconds. */
-const LOOP = 24;
+const LOOP = 28;
 /** Seconds the camera spends following the path. */
-const FLIGHT = 10.5;
+const FLIGHT = 5;
+/** Loop time at which the numerals begin to light up. */
+const REVEAL = 6.8;
+/** Seconds the numerals take to light up. */
+const REVEAL_TIME = 1.4;
+/** Seconds the first frame takes to fade in. */
+const FADE_IN = 0.8;
 const MAX_SLOTS = 16;
 /** Seconds a changing digit takes to scatter, and then to reform. */
 const SCATTER_OUT = 0.1;
@@ -376,14 +382,16 @@ const ramp = (t: number, from: number, to: number) =>
 
 /**
  * One loop: the head travels the path, the camera pulls back, the numerals
- * light up and are held, and everything fades before the next path.
+ * light up and are held, and everything fades before the next path. The
+ * numerals are lit for well over half of the loop.
  */
 function timeline(t: number) {
   return {
     head: ramp(t, 0.4, FLIGHT),
-    far: ramp(t, FLIGHT - 0.8, 15),
-    align: ramp(t, 14, 16.5) - ramp(t, 21, 22.6),
-    gain: ramp(t, 0, 1.6) - ramp(t, 22.2, LOOP - 0.2),
+    far: ramp(t, FLIGHT - 0.8, REVEAL + 0.7),
+    align:
+      ramp(t, REVEAL, REVEAL + REVEAL_TIME) - ramp(t, LOOP - 2.6, LOOP - 1.4),
+    gain: ramp(t, 0, 1.6) - ramp(t, LOOP - 1.8, LOOP - 0.2),
   };
 }
 
@@ -882,7 +890,9 @@ export function createCountdownField(
   let visible = true;
   let frame = 0;
   let last = performance.now();
-  let clock = 0; // seconds of visible animation
+  // Seconds of visible animation. The first loop starts at the reveal, so the
+  // countdown is readable about a second after the scene loads.
+  let clock = REVEAL;
   let pathLoop = 0;
   let completeAt: number | null = null;
   let settle = 0; // eases to the far view for good once the target is reached
@@ -928,7 +938,7 @@ export function createCountdownField(
     if (state.complete) settle = Math.min(1, settle + dt * 0.6);
     const held = ease(settle);
     const align = Math.max(loop.align, held);
-    const gain = Math.max(loop.gain, held) * ramp(clock, 0, 1.5);
+    const gain = Math.max(loop.gain, held) * ramp(clock - REVEAL, 0, FADE_IN);
 
     // Hidden digits and a resumed page take the new value without a scatter.
     syncDigits(state.text, clock, gap < RESUME_GAP && align > 0.05);

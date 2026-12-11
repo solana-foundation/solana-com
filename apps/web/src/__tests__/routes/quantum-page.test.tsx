@@ -56,7 +56,7 @@ describe("/quantum", () => {
     });
   });
 
-  it("puts current guidance before the milestone targets", () => {
+  it("puts targets and progress directly under the hero, before guidance", () => {
     renderAt("2026-12-07");
     const today = screen.getByRole("heading", {
       name: "What should I do today?",
@@ -65,7 +65,7 @@ describe("/quantum", () => {
       name: "Targets and progress",
     });
     expect(
-      today.compareDocumentPosition(milestones) &
+      milestones.compareDocumentPosition(today) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
@@ -133,15 +133,29 @@ describe("/quantum", () => {
     expect(screen.getByText("No matching entries")).toBeInTheDocument();
     expect(screen.getByText(/may still be preparing/)).toBeInTheDocument();
     fireEvent.change(search, { target: { value: "squads" } });
-    expect(screen.getByRole("heading", { name: /Squads/ })).toBeInTheDocument();
+    expect(
+      screen.getByRole("article", { name: /Falcon-512 signing/ }),
+    ).toHaveTextContent("Squads");
+  });
+
+  it("gives every capability its own directory tile", () => {
+    renderAt("2026-12-07");
+    const directory = screen.getByRole("region", {
+      name: "Ecosystem post-quantum readiness",
+    });
+    expect(
+      within(directory).getAllByRole("link", { name: /Blueshift/ }),
+    ).toHaveLength(3);
+    expect(within(directory).getAllByRole("article")).toHaveLength(4);
   });
 
   it.each([
-    ["2027-03-30", "1", "day"],
-    ["2027-03-31", "0", "days"],
+    ["2026-12-11", "110 days left"],
+    ["2027-03-30", "1 day left"],
+    ["2027-03-31", "Target date is today"],
   ])(
     "shows the day countdown and verified progress on %s",
-    (date, count, unit) => {
+    (date, daysLeft) => {
       renderAt(date);
       const targetCard = screen.getByRole("group", {
         name: "Asset security target",
@@ -149,8 +163,7 @@ describe("/quantum", () => {
       expect(
         within(targetCard).getByText("March 31, 2027"),
       ).toBeInTheDocument();
-      expect(within(targetCard).getByText(count)).toBeInTheDocument();
-      expect(within(targetCard).getByText(unit)).toBeInTheDocument();
+      expect(within(targetCard).getByText(daysLeft)).toBeInTheDocument();
       expect(
         within(targetCard).getByText("Not yet live on mainnet"),
       ).toBeInTheDocument();
@@ -166,7 +179,7 @@ describe("/quantum", () => {
       within(targetCard).getByText(/Target date passed/),
     ).toBeInTheDocument();
     expect(within(targetCard).queryByText(/Live on mainnet/)).toBeNull();
-    expect(within(targetCard).queryByText(/^\d+$/)).toBeNull();
+    expect(within(targetCard).queryByText(/days? left/)).toBeNull();
   });
 
   it("shows stage dots only for stages with public evidence", () => {
@@ -181,15 +194,47 @@ describe("/quantum", () => {
     ).toBeInTheDocument();
   });
 
-  it("lists both planned changes with their targets", () => {
+  it("marks each unfinished workstream's current stage", () => {
     renderAt("2026-12-07");
     expect(
-      screen.getByRole("heading", { name: "Recovery keys" }),
+      within(
+        screen.getByRole("article", { name: "Post-quantum signatures" }),
+      ).getByText(/Testing: evidence published \(current stage\)/),
     ).toBeInTheDocument();
+    // Live on mainnet is finished work, so no stage is marked current.
     expect(
-      screen.getByRole("heading", { name: "Quantumglow" }),
+      within(
+        screen.getByRole("article", { name: "Larger transactions" }),
+      ).queryByText(/current stage/),
+    ).toBeNull();
+  });
+
+  it("groups the workstreams into one roadmap timeline", () => {
+    renderAt("2026-12-07");
+    const roadmap = screen.getByRole("list", { name: "Post-quantum roadmap" });
+    expect(
+      within(roadmap)
+        .getAllByRole("heading")
+        .map((heading) => heading.textContent),
+    ).toEqual(["Live now", "March 31, 2027", "End of 2027", "No date set"]);
+    expect(
+      within(roadmap).getByRole("link", { name: "Larger transactions" }),
+    ).toHaveAttribute("href", "#milestone-transaction-v1");
+    expect(
+      within(roadmap).getByText("Live since Sep 15, 2026"),
     ).toBeInTheDocument();
-    expect(screen.getByText("Target: End of 2027")).toBeInTheDocument();
+    // A narrower target than the phase date stays visible.
+    expect(
+      within(roadmap).getByText(/Target: Q1 2027 for SIMD-0579/),
+    ).toBeInTheDocument();
+  });
+
+  it("never moves a workstream to Live now because its date passed", () => {
+    renderAt("2027-04-02");
+    const roadmap = screen.getByRole("list", { name: "Post-quantum roadmap" });
+    const live = within(roadmap).getByRole("heading", { name: "Live now" })
+      .parentElement!.parentElement!;
+    expect(within(live).getAllByRole("link")).toHaveLength(1);
   });
 
   it("lists each claim's sources in a popover behind an info button", () => {

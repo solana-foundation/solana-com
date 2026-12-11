@@ -4,7 +4,8 @@ import { ArrowUpRight } from "@boxicons/react/ArrowUpRight";
 import { ChevronDown } from "@boxicons/react/ChevronDown";
 import type { IsoDate } from "@/data/quantum";
 
-export const sectionClass = "scroll-mt-24 py-16 md:py-24 xl:py-32";
+/** `scroll-mt` clears the site header and the sticky section bar. */
+export const sectionClass = "scroll-mt-32 py-16 md:py-24 xl:py-32";
 
 /** Small sentence-case label for a field. */
 export const fieldLabelClass = "text-sm text-nd-mid-em-text";
@@ -136,6 +137,24 @@ export function Status({
         className={`inline-block size-2 shrink-0 translate-y-[-1px] rounded-full ${DOTS[tone]}`}
       />
       <span>{children}</span>
+    </span>
+  );
+}
+
+/** A dot with a slow pulse: "this is where things are now". */
+export function PulseDot({
+  colorClass = "bg-nd-highlight-lavendar",
+  sizeClass = "size-2.5",
+}: {
+  colorClass?: string;
+  sizeClass?: string;
+}) {
+  return (
+    <span aria-hidden="true" className={`relative inline-flex ${sizeClass}`}>
+      <span
+        className={`absolute inset-0 rounded-full opacity-75 motion-safe:animate-ping ${colorClass}`}
+      />
+      <span className={`relative rounded-full ${sizeClass} ${colorClass}`} />
     </span>
   );
 }

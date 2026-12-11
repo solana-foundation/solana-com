@@ -105,19 +105,24 @@ feature. Readiness belongs to a capability in an environment, not to a company.
 Set `companyId` when the team exists in `@workspace/ecosystem-data` so the
 shared logo is used.
 
-## Progress dots, targets, videos and campaigns
+## Timeline, progress dots, countdown, videos and campaigns
 
+- The roadmap timeline groups the milestones into phases: "Live now", one phase
+  per target date, then "No date set". A milestone moves to "Live now" only
+  through dated mainnet `activation` evidence. A date passing never moves it and
+  never changes the holder guidance; the phase shows "Target date passed.
+  Activation not yet confirmed". Change a target in `records.ts` with a dated
+  `QUANTUM_UPDATES` correction entry.
 - Each progress row fills a stage dot only when that stage has public evidence:
   `specification` (research), `code`, a passing `testResult`, a `securityReview`
   with scope, or dated mainnet `activation`. A later stage never fills an
   earlier one.
-- The dashboard shows `ASSET_SECURITY_TARGET` as a dated target with its
-  independently verified activation state. A date passing never changes the
-  holder guidance or confirms activation. Change the target in `records.ts` with
-  a dated `QUANTUM_UPDATES` correction entry.
-- The hero's three.js countdown uses the same asset-security target date. Its
-  visual clock stops at zero and says activation is confirmed separately. The
-  23:59:59 UTC cutoff and hero placement need product confirmation; neither
-  changes the canonical status or holder instructions.
+- The pulsing dot on a progress row marks the milestone's recorded `stage`. It
+  is not derived from evidence, and a milestone that is live on mainnet has
+  none.
+- The hero's three.js countdown and the countdown in the sticky section bar use
+  the asset-security target date. Both stop at zero and say activation is
+  confirmed separately. The 23:59:59 UTC cutoff needs product confirmation; it
+  does not change the canonical status or holder instructions.
 - Add published videos to `QUANTUM_VIDEOS` and live hackathons or campaigns to
   `QUANTUM_CAMPAIGNS`. Each list only appears once it has an entry.
