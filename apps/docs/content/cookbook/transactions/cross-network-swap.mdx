@@ -1,0 +1,458 @@
+---
+title: How to Swap from Solana to Another Network
+description:
+  "Follow a cross-network swap from Solana through quote, source transaction,
+  fill, settlement, and refund, and compare how five providers handle each
+  stage."
+---
+
+A cross-network swap lets a user pay with a token on Solana and receive a token
+on another network, such as USDC on Arbitrum. The user signs one transaction on
+Solana, and a third party delivers the output on the destination network.
+
+This page explains the lifecycle these swaps share, then compares how deBridge,
+LI.FI, Mayan, Relay, and SODAX handle each stage. Providers are listed
+alphabetically. The comparison reflects each provider's public documentation and
+APIs as of December 2026, so check the linked docs before you build.
+
+## The swap lifecycle
+
+1. **Quote.** Your app sends the source token, destination token, amount, and
+   the sender and recipient addresses. The provider returns the expected output,
+   a minimum output, the fees, and the Solana transaction or instructions to
+   sign. Quotes are short-lived, so request a new one if the user waits.
+2. **Sign and submit on Solana.** The user signs one transaction that deposits
+   the input with the provider, usually into its onchain program, and records
+   the order. Nothing has happened on the destination network until this
+   transaction confirms.
+3. **Fill.** On intent-based routes, a solver (some providers say taker, driver,
+   or relayer) pays the recipient on the destination network from its own funds.
+   Bridge-based routes, such as Mayan's MCTP or some LI.FI routes, deliver the
+   output through the bridge instead.
+4. **Settlement.** The provider proves the fill back to the source side and
+   releases the user's input to the solver. The user already has the output, so
+   they don't wait for this step.
+5. **Track.** Your app polls a status endpoint with the order id or the Solana
+   transaction signature until it reaches a final state.
+6. **Refund or expiry.** If no solver fills the order, the funds are refunded,
+   usually to the sender on Solana. Providers differ on who starts the refund,
+   which network the user acts on, which token comes back, and what the refund
+   costs.
+
+<Warning>
+  A refund can arrive in a different token than the user sent. Several providers
+  swap the input into an asset such as USDC before they lock it, and they refund
+  that asset. Show the refund token and its network in your interface.
+</Warning>
+
+## Get a quote
+
+The examples quote 10 USDC on Solana for USDC on Arbitrum. They share these
+values:
+
+```ts title="Route"
+const SOLANA_USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const ARBITRUM_USDC = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831";
+const amount = "10000000"; // base units, USDC has 6 decimals
+const sender = "<SOLANA_WALLET_ADDRESS>";
+const recipient = "<ARBITRUM_WALLET_ADDRESS>";
+```
+
+The Mayan example uses its SDK, which Mayan documents as its primary integration
+path:
+
+```bash Terminal
+npm install @mayanfinance/swap-sdk
+```
+
+<CodeGroup>
+
+```ts title="deBridge"
+const params = new URLSearchParams({
+  srcChainId: "7565164", // Solana
+  srcChainTokenIn: SOLANA_USDC,
+  srcChainTokenInAmount: amount,
+  dstChainId: "42161", // Arbitrum
+  dstChainTokenOut: ARBITRUM_USDC,
+  dstChainTokenOutAmount: "auto",
+  dstChainTokenOutRecipient: recipient,
+  srcChainOrderAuthorityAddress: sender,
+  dstChainOrderAuthorityAddress: recipient,
+  prependOperatingExpenses: "true" // adds the solver's costs on top of amount
+});
+
+const response = await fetch(
+  `https://dln.debridge.finance/v1.0/dln/order/create-tx?${params}`
+);
+const quote = await response.json();
+
+console.log("Expected output:", quote.estimation.dstChainTokenOut.amount);
+console.log("Order id:", quote.orderId);
+// quote.tx.data is the hex-encoded transaction to sign
+```
+
+```ts title="LI.FI"
+const params = new URLSearchParams({
+  fromChain: "SOL",
+  fromToken: SOLANA_USDC,
+  fromAmount: amount,
+  fromAddress: sender,
+  toChain: "ARB",
+  toToken: ARBITRUM_USDC,
+  toAddress: recipient
+});
+
+const response = await fetch(`https://li.quest/v1/quote?${params}`);
+const quote = await response.json();
+
+console.log("Expected output:", quote.estimate.toAmount);
+console.log("Minimum output:", quote.estimate.toAmountMin);
+console.log("Routed through:", quote.tool);
+// quote.transactionRequest.data is the base64-encoded transaction to sign
+```
+
+```ts title="Mayan"
+import { fetchQuote } from "@mayanfinance/swap-sdk";
+
+const quotes = await fetchQuote({
+  amountIn64: amount,
+  fromChain: "solana",
+  fromToken: SOLANA_USDC,
+  toChain: "arbitrum",
+  toToken: ARBITRUM_USDC,
+  slippageBps: "auto",
+  swapperAddress: sender,
+  destinationAddress: recipient
+});
+const quote = quotes[0];
+
+console.log("Expected output:", quote.expectedAmountOutBaseUnits);
+console.log("Minimum output:", quote.minReceivedBaseUnits);
+console.log("Method:", quote.type);
+console.log("Refundable after:", quote.deadline64); // Blink quotes have no deadline
+// Pass the quote to swapFromSolana() to build and sign the transaction
+```
+
+```ts title="Relay"
+const response = await fetch("https://api.relay.link/quote/v3", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    "x-api-key": "<RELAY_API_KEY>"
+  },
+  body: JSON.stringify({
+    user: sender,
+    originChainId: 792703809, // Solana
+    originCurrency: SOLANA_USDC,
+    destinationChainId: 42161, // Arbitrum
+    destinationCurrency: ARBITRUM_USDC,
+    recipient,
+    refundTo: sender,
+    tradeType: "EXACT_INPUT",
+    amount
+  })
+});
+const quote = await response.json();
+
+console.log("Expected output:", quote.details.currencyOut.amount);
+console.log("Minimum output:", quote.details.currencyOut.minimumAmount);
+console.log("Request id:", quote.requestId);
+// quote.steps lists the transactions to sign, in order
+```
+
+```ts title="SODAX"
+const response = await fetch("https://api.sodax.com/v1/swaps/quote", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    tokenSrc: SOLANA_USDC,
+    tokenSrcChainKey: "solana",
+    tokenDst: ARBITRUM_USDC,
+    tokenDstChainKey: "0xa4b1.arbitrum",
+    amount,
+    quoteType: "exact_input"
+  })
+});
+const quote = await response.json();
+
+console.log("Expected output:", quote.quotedAmount);
+// POST /v1/swaps/intents builds the base64-encoded transaction to sign
+```
+
+</CodeGroup>
+
+## Sign and send the source transaction
+
+Each provider hands back the Solana transaction in its own form: a serialized
+transaction (deBridge as hex, LI.FI and SODAX as base64), a list of instructions
+to assemble (Relay), or an SDK call that builds and sends it (Mayan). The
+provider's docs, linked in the comparison below, cover its format.
+
+When you receive a serialized transaction, decode it, sign it with the user's
+key, and send it. deBridge returns it as `0x`-prefixed hex; LI.FI and SODAX
+return base64. This example uses a keypair signer; in a browser, the connected
+wallet signs instead.
+
+```bash Terminal
+npm install @solana/kit
+```
+
+```ts title="Sign and send"
+import {
+  createKeyPairSignerFromBytes,
+  createSolanaRpc,
+  getBase16Encoder,
+  getBase64EncodedWireTransaction,
+  getBase64Encoder,
+  getTransactionDecoder,
+  signTransaction
+} from "@solana/kit";
+
+const rpc = createSolanaRpc("https://api.mainnet-beta.solana.com");
+// keypairBytes is the user's 64-byte secret key
+const signer = await createKeyPairSignerFromBytes(keypairBytes);
+
+// deBridge returns 0x-prefixed hex; LI.FI and SODAX return base64
+const transactionBytes = serializedTransaction.startsWith("0x")
+  ? getBase16Encoder().encode(serializedTransaction.slice(2))
+  : getBase64Encoder().encode(serializedTransaction);
+const transaction = getTransactionDecoder().decode(transactionBytes);
+const signed = await signTransaction([signer.keyPair], transaction);
+
+const signature = await rpc
+  .sendTransaction(getBase64EncodedWireTransaction(signed), {
+    encoding: "base64"
+  })
+  .send();
+
+console.log("Source transaction:", signature);
+```
+
+Wait for the transaction to confirm before you start polling the provider. See
+[transaction confirmation](/developers/cookbook/transactions/confirmation) and
+[retrying transactions](/developers/cookbook/transactions/retry).
+
+## Track the swap
+
+Poll until the status is final. Store the order id or request id from the quote
+together with the Solana signature, because providers key their status endpoints
+differently.
+
+<CodeGroup>
+
+```ts title="deBridge"
+// orderId comes from the create-tx response
+const response = await fetch(
+  `https://dln.debridge.finance/v1.0/dln/order/${orderId}/status`
+);
+const { status } = await response.json();
+
+// Fulfilled, SentUnlock, and ClaimedUnlock mean the user was paid;
+// ClaimedOrderCancel means the refund was claimed on Solana
+console.log(status);
+```
+
+```ts title="LI.FI"
+// signature is the Solana transaction signature
+const params = new URLSearchParams({ txHash: signature, fromChain: "SOL" });
+const response = await fetch(`https://li.quest/v1/status?${params}`);
+const { status, substatus } = await response.json();
+
+// DONE and FAILED are final; substatus can be REFUNDED under either
+console.log(status, substatus);
+```
+
+```ts title="Mayan"
+// signature is the Solana transaction signature
+const response = await fetch(
+  `https://explorer-api.mayan.finance/v3/swap/trx/${signature}`
+);
+const { clientStatus } = await response.json();
+
+// INPROGRESS, then COMPLETED or REFUNDED
+console.log(clientStatus);
+```
+
+```ts title="Relay"
+// requestId comes from the quote response
+const response = await fetch(
+  `https://api.relay.link/intents/status/v3?requestId=${requestId}`
+);
+const { status } = await response.json();
+
+// success and refund are final
+console.log(status);
+```
+
+```ts title="SODAX"
+// signature is the Solana transaction signature, after POST /v1/swaps/submit-tx
+const params = new URLSearchParams({
+  txHash: signature,
+  srcChainKey: "solana"
+});
+const response = await fetch(
+  `https://api.sodax.com/v1/swaps/submit-tx/status?${params}`
+);
+const { data } = await response.json();
+
+// solved and failed are final
+console.log(data.status);
+```
+
+</CodeGroup>
+
+## Compare providers
+
+|                    | deBridge                                                                           | LI.FI                                  | Mayan                     | Relay                            | SODAX                   |
+| ------------------ | ---------------------------------------------------------------------------------- | -------------------------------------- | ------------------------- | -------------------------------- | ----------------------- |
+| Refund starts when | The order is cancelled on the destination network                                  | Depends on the routed bridge or solver | The order deadline passes | A solver can't complete the fill | The intent is cancelled |
+| Stop polling on    | `Fulfilled`, `SentUnlock`, `ClaimedUnlock` (paid); `ClaimedOrderCancel` (refunded) | `DONE`, `FAILED`                       | `COMPLETED`, `REFUNDED`   | `success`, `refund`              | `solved`, `failed`      |
+
+### deBridge
+
+- **Quote:** `GET /v1.0/dln/order/create-tx` on `dln.debridge.finance` returns
+  an `estimation`, plus a `tx` once the recipient and both order authority
+  addresses are set. deBridge recommends `prependOperatingExpenses=true`, which
+  adds the solver's operating costs on top of the input amount, and advises
+  refreshing a quote that isn't signed within about 30 seconds.
+- **Source transaction:** `tx.data` is a hex-encoded versioned transaction.
+- **Settlement:** A solver fulfils the order on the destination network from its
+  own funds, then sends a cross-network message that unlocks the input on Solana
+  for the solver.
+- **Refunds:** An unfilled order is cancelled with a transaction on the
+  destination network, signed by the `dstChainOrderAuthorityAddress` (build it
+  with `GET /v1.0/dln/order/{id}/cancel-tx`). That transaction costs
+  destination-network gas plus a `value` that covers deBridge's messaging fee
+  and the claim on Solana. The locked funds, including protocol fees, return to
+  the source network. Integrators that deBridge approves can enable automatic
+  cancellation after 5 minutes for unprofitable orders and 15 minutes for other
+  causes. If the input was swapped into a reserve asset when the order was
+  created, the refund is paid in that asset.
+- **Status:** `GET /v1.0/dln/order/{id}/status`. `Fulfilled`, `SentUnlock`, and
+  `ClaimedUnlock` mean the user was paid; `OrderCancelled`, `SentOrderCancel`,
+  and `ClaimedOrderCancel` trace a refund.
+- **Fees:** A flat fee in SOL plus 4 bps of the input. The solver's margin and
+  gas costs are part of the quote, itemized in `estimation.costsDetails`.
+
+Docs:
+[order creation](https://docs.debridge.com/dln-details/integration-guidelines/order-creation/creating-order/creating-order),
+[cancelling an order](https://docs.debridge.com/dln-details/integration-guidelines/order-creation/cancelling-order),
+[order states](https://docs.debridge.com/dln-details/integration-guidelines/order-creation/order-tracking-api/order-states),
+[fee structure](https://docs.debridge.com/dln-details/overview/fee-structure).
+
+### LI.FI
+
+- **Quote:** `GET /v1/quote` on `li.quest`, with Solana as `SOL`. LI.FI is an
+  aggregator: it picks a bridge or solver for the route and names it in the
+  response's `tool` field.
+- **Source transaction:** `transactionRequest.data` is a base64-encoded
+  transaction.
+- **Settlement:** Handled by the tool the route uses. LI.FI's Solana
+  integrations include Mayan and Allbridge.
+- **Refunds:** Handled by the routed tool, and reported through the status
+  endpoint: `REFUND_IN_PROGRESS` while pending, then `REFUNDED`.
+  `NOT_PROCESSABLE_REFUND_NEEDED` means the transfer failed and a refund still
+  has to be arranged.
+- **Status:** `GET /v1/status?txHash=` with the Solana signature. `DONE` and
+  `FAILED` are final; LI.FI suggests polling every 10 seconds at first, then
+  backing off.
+- **Fees:** A 0.25% service fee, plus the routed tool's fees. Both are itemized
+  in `estimate.feeCosts`.
+
+Docs:
+[Solana overview](https://docs.li.fi/introduction/lifi-architecture/solana-overview),
+[Solana transaction execution](https://docs.li.fi/introduction/user-flows-and-examples/solana-tx-execution),
+[status tracking](https://docs.li.fi/introduction/user-flows-and-examples/status-tracking),
+[fees](https://docs.li.fi/faqs/fees-monetization).
+
+### Mayan
+
+- **Quote:** `fetchQuote` in `@mayanfinance/swap-sdk`, or `GET /v3/quote` on
+  `price-api.mayan.finance`, which requires an `sdkVersion` parameter. Each
+  route names its method in `type`, such as `SWIFT`, `BLINK`, `FAST_MCTP`, or
+  `WH`.
+- **Source transaction:** `swapFromSolana` builds and sends the transaction with
+  your signing callback; `createSwapFromSolanaInstructions` returns the
+  instructions instead.
+- **Settlement:** On Swift, the Solana program locks the input, drivers submit
+  offers, and the driver with the best offer pays the user on the destination
+  network from its own funds before the locked input is released to it. MCTP
+  routes move USDC through Circle's CCTP instead.
+- **Refunds:** Each Swift and MCTP quote carries a `deadline64`; an order not
+  filled by then is refunded. Swift returns the locked asset to the sender on
+  Solana. MCTP pays USDC to the recipient on the destination network, minus a
+  refund fee. Blink quotes carry no deadline and refund on the source network.
+  The quote shows the refund's relayer fee before the user signs.
+- **Status:** `GET /v3/swap/trx/{signature}` on `explorer-api.mayan.finance`.
+  `clientStatus` is `INPROGRESS`, `COMPLETED`, or `REFUNDED`; Mayan suggests
+  polling every 2 seconds.
+- **Fees:** Swift has no protocol fee. Other methods return theirs as
+  `protocolBps`; Blink reports it as `protocolFeeUsd`. Relayer fees are listed
+  per quote.
+
+Docs: [fetching quotes](https://docs.mayan.finance/build/sdk/fetching-quotes),
+[Swift](https://docs.mayan.finance/architecture/swift),
+[refunds](https://docs.mayan.finance/how-mayan-works/refunds),
+[track transactions](https://docs.mayan.finance/build/track-transactions),
+[fees](https://docs.mayan.finance/build/fees-earning).
+
+### Relay
+
+- **Quote:** `POST /quote/v3` on `api.relay.link`, with an API key or access
+  token. The response holds a `requestId`, the `steps` to execute, `fees`, and
+  `details`.
+- **Source transaction:** Each step carries the Solana instructions for a
+  deposit transaction that your app assembles, signs, and sends.
+- **Settlement:** On routes that use Relay's settlement protocol, the user
+  deposits into a Depository contract and a solver fills on the destination
+  network from its own funds. The solver then submits an attestation of the
+  fill, which credits its balance for withdrawal from the Depository.
+- **Refunds:** When a fill can't complete, a solver returns the funds on the
+  origin network to `refundTo`, or to `user` when `refundTo` isn't set. The
+  refund's gas cost is deducted, and if the deposit included a swap, the refund
+  is paid in the swapped token. Relay keeps no platform fee on a refunded
+  request, and sends no refund when the amount doesn't cover that gas.
+- **Status:** `GET /intents/status/v3?requestId=`, which needs no API key. Only
+  `success` and `refund` are final; a `failure` can still be retried or
+  refunded.
+- **Fees:** An execution cost (a $0.02 flat fee plus destination gas), a swap
+  cost, and a platform fee of 0% to 0.15% depending on the token pair.
+
+Docs: [how Relay works](https://docs.relay.link/how-relay-works),
+[Solana support](https://docs.relay.link/references/api/api_guides/solana),
+[refunds](https://docs.relay.link/references/api/api_core_concepts/refunds),
+[status](https://docs.relay.link/references/api/get-intents-status-v3),
+[fees](https://docs.relay.link/references/api/api_core_concepts/fees).
+
+### SODAX
+
+- **Quote:** `POST /v1/swaps/quote` on `api.sodax.com`, or `swaps.getQuote` in
+  `@sodax/sdk`. Quotes are exact-input only.
+- **Source transaction:** `POST /v1/swaps/intents` builds the transaction that
+  creates the intent; `tx.data` is a base64-encoded transaction. After sending
+  it, pass the signature to `POST /v1/swaps/submit-tx`; the SDK's `swap` does
+  both.
+- **Settlement:** A relayer carries proof of the Solana transaction to SODAX's
+  hub network, Sonic, and a permissioned solver fills the intent on the
+  destination network.
+- **Refunds:** Each intent carries a deadline. When the status is `failed` and
+  the intent is still open, the user cancels it to recover the funds;
+  `POST /v1/swaps/intents/cancel` builds that transaction. Limit orders have no
+  deadline and stay open until cancelled.
+- **Status:** `GET /v1/swaps/submit-tx/status` with the Solana signature. It
+  moves through relay stages to `solved` or `failed`; SODAX suggests polling
+  about every 3 seconds.
+- **Fees:** A protocol fee of 0.01% to 0.1% of the input, already included in
+  the quote.
+
+Docs: [Swaps API](https://docs.sodax.com/developers/http-api/swaps),
+[swaps on Solana](https://docs.sodax.com/solana/swaps),
+[how execution works](https://docs.sodax.com/home/how-execution-works),
+[Solana FAQ](https://docs.sodax.com/solana/faq).
+
+## Related
+
+- [Transaction confirmation](/developers/cookbook/transactions/confirmation):
+  confirm the source transaction before you poll a provider
+- [Add priority fees](/developers/cookbook/transactions/add-priority-fees): help
+  the source transaction land while the quote is still valid
