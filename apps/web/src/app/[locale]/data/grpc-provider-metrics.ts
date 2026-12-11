@@ -32,7 +32,10 @@ const grpcSortParams: Record<string, GrpcSortState> = {
 };
 
 export function parseGrpcSort(value: string | null): GrpcSortState {
-  return grpcSortParams[value?.toLowerCase() ?? ""] ?? defaultGrpcSortKey;
+  const key = value?.toLowerCase() ?? "";
+  return Object.prototype.hasOwnProperty.call(grpcSortParams, key)
+    ? grpcSortParams[key]!
+    : defaultGrpcSortKey;
 }
 
 export function parseGrpcSortDirection(
