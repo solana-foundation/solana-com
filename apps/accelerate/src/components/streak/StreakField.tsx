@@ -49,6 +49,20 @@ const fragmentShader = /* glsl */ `
 
   void main() {
     vec2 point = vUv * uResolution;
+
+    // The march runs from this pixel to the far end of its trail. If the box
+    // around that path misses the artwork, no step can land on it.
+    vec2 reach = point - uDirection * uLength;
+    vec2 low = min(point, reach);
+    vec2 high = max(point, reach);
+    if (
+      high.x < uRect.x || low.x > uRect.x + uRect.z ||
+      high.y < uRect.y || low.y > uRect.y + uRect.w
+    ) {
+      gl_FragColor = vec4(0.0);
+      return;
+    }
+
     float jitter = hash(gl_FragCoord.xy);
 
     // Walk back toward the artwork. The first hit gives this pixel's distance
@@ -348,6 +362,16 @@ export function StreakField({
     intersectionObserver.observe(container);
     document.addEventListener("visibilitychange", resume);
     reducedMotion.addEventListener("change", resume);
+    // A restored context comes back with an empty canvas.
+    const onContextLost = (event: Event) => event.preventDefault();
+    const onContextRestored = () => {
+      maskTexture.needsUpdate = true;
+      invalidate();
+      resume();
+    };
+    const canvas = renderer.domElement;
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
 
     resize();
     schedule();
@@ -360,6 +384,8 @@ export function StreakField({
       intersectionObserver.disconnect();
       document.removeEventListener("visibilitychange", resume);
       reducedMotion.removeEventListener("change", resume);
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
       geometry.dispose();
       material.dispose();
       maskTexture.dispose();

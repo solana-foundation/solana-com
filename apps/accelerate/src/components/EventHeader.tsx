@@ -1,11 +1,17 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
 import Image from "next/image";
 import { useTranslations } from "@workspace/i18n/client";
 import { Link } from "@workspace/i18n/routing";
 import { LanguageSelector } from "@solana-com/ui-chrome";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+  DialogTrigger,
+} from "@workspace/ui";
 import { getImagePath } from "@/config";
 import { accelerateNavEvents, type AccelerateNavEventKey } from "@/data/events";
 import { LumaModal } from "./LumaModal";
@@ -96,18 +102,14 @@ export function EventHeader({
   const isHero = variant === "hero";
 
   useEffect(() => {
-    document.body.style.overflow = mobileMenuOpen ? "hidden" : "";
     if (!mobileMenuOpen) return;
-    // The menu is hidden from xl up, so close it there to release the lock.
+    // The menu is hidden from xl up, so close it there to release the page.
     const desktop = window.matchMedia("(min-width: 1280px)");
     const onDesktopChange = (event: MediaQueryListEvent) => {
       if (event.matches) setMobileMenuOpen(false);
     };
     desktop.addEventListener("change", onDesktopChange);
-    return () => {
-      document.body.style.overflow = "";
-      desktop.removeEventListener("change", onDesktopChange);
-    };
+    return () => desktop.removeEventListener("change", onDesktopChange);
   }, [mobileMenuOpen]);
 
   // Every Accelerate header lists the same events, so each page reaches the rest.
@@ -153,29 +155,31 @@ export function EventHeader({
         {showCta && ticketButton()}
       </nav>
 
-      <button
-        type="button"
-        aria-label={mobileMenuOpen ? t("nav.closeMenu") : t("nav.openMenu")}
-        aria-expanded={mobileMenuOpen}
-        className="flex h-10 w-10 items-center justify-center text-white xl:hidden"
-        onClick={() => setMobileMenuOpen(true)}
-      >
-        <svg
-          width="24"
-          height="24"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
+      <DialogTrigger asChild>
+        <button
+          type="button"
+          aria-label={t("nav.openMenu")}
+          className="flex h-10 w-10 items-center justify-center text-white xl:hidden"
         >
-          <path d="M4 6h16M4 12h16M4 18h16" />
-        </svg>
-      </button>
+          <svg
+            width="24"
+            height="24"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+          >
+            <path d="M4 6h16M4 12h16M4 18h16" />
+          </svg>
+        </button>
+      </DialogTrigger>
     </>
   );
 
   return (
-    <>
+    // Radix keeps focus inside the menu, closes it on Escape, returns focus to
+    // the menu button, and locks page scroll while it is open.
+    <Dialog open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
       {isHero ? (
         <header className="relative z-20 flex items-center justify-between gap-6 px-6 py-5 lg:px-[60px] min-[1680px]:px-[240px]">
           {headerContent}
@@ -188,65 +192,49 @@ export function EventHeader({
         </header>
       )}
 
-      <AnimatePresence>
-        {mobileMenuOpen && (
-          <div key="mobile-menu" className="fixed inset-0 z-30 xl:hidden">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.2 }}
-              className="absolute inset-0 bg-black/80 backdrop-blur-sm"
-              aria-hidden="true"
+      <DialogContent
+        aria-describedby={undefined}
+        showCloseButton={false}
+        className="left-auto right-0 top-0 flex h-full max-w-[320px] translate-x-0 translate-y-0 flex-col gap-0 rounded-none border-0 bg-accelerate-dark px-6 py-5 shadow-none data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right data-[state=closed]:!zoom-out-100 data-[state=open]:!zoom-in-100 sm:max-w-[320px] xl:hidden"
+      >
+        <div className="flex items-center justify-between">
+          <DialogTitle className="text-sm font-medium text-white/60">
+            {t("nav.menu")}
+          </DialogTitle>
+          <DialogClose asChild>
+            <button
+              type="button"
+              aria-label={t("nav.closeMenu")}
+              className="flex h-10 w-10 items-center justify-center text-white"
+            >
+              <svg
+                width="24"
+                height="24"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+              >
+                <path d="M18 6L6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </DialogClose>
+        </div>
+        <nav className="mt-8 flex flex-col gap-6">
+          {navigationLinks.map((link) => (
+            <NavigationItem
+              key={link.href}
+              link={link}
+              active={link.current}
               onClick={() => setMobileMenuOpen(false)}
             />
-            <motion.div
-              initial={{ opacity: 0, x: "100%" }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: "100%" }}
-              transition={{ type: "tween", duration: 0.25 }}
-              className="absolute right-0 top-0 z-40 flex h-full w-full max-w-[320px] flex-col bg-accelerate-dark px-6 py-5"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-medium text-white/60">
-                  {t("nav.menu")}
-                </span>
-                <button
-                  type="button"
-                  aria-label={t("nav.closeMenu")}
-                  className="flex h-10 w-10 items-center justify-center text-white"
-                  onClick={() => setMobileMenuOpen(false)}
-                >
-                  <svg
-                    width="24"
-                    height="24"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                  >
-                    <path d="M18 6L6 18M6 6l12 12" />
-                  </svg>
-                </button>
-              </div>
-              <nav className="mt-8 flex flex-col gap-6">
-                {navigationLinks.map((link) => (
-                  <NavigationItem
-                    key={link.href}
-                    link={link}
-                    active={link.current}
-                    onClick={() => setMobileMenuOpen(false)}
-                  />
-                ))}
-                <div className="mt-2">
-                  <LanguageSelector className="!text-white/60 hover:!text-white" />
-                </div>
-                {showCta && ticketButton(true)}
-              </nav>
-            </motion.div>
+          ))}
+          <div className="mt-2">
+            <LanguageSelector className="!text-white/60 hover:!text-white" />
           </div>
-        )}
-      </AnimatePresence>
-    </>
+          {showCta && ticketButton(true)}
+        </nav>
+      </DialogContent>
+    </Dialog>
   );
 }

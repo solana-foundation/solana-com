@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import {
   motion,
   useAnimationFrame,
@@ -14,12 +14,16 @@ import {
 
 /** Copies of the phrase per half; two halves make the loop seamless. */
 const COPIES = 6;
+/** How long the ticker keeps drifting once the page stops scrolling. */
+const IDLE_DRIFT_SECONDS = 4;
 
 /**
- * A ticker of the event's facts, split by green slashes, that drifts on its
- * own and is pushed along, and leaned over, by scroll speed. It fades out at
- * both edges. The phrase is read once by assistive technology; the repeats
- * are decorative. Holds still under reduced motion.
+ * A ticker of the event's facts, split by green slashes, that is pushed
+ * along, and leaned over, by scroll speed. It drifts for a few seconds after
+ * the page loads or stops scrolling, then eases to rest, so nothing on the
+ * page moves for long on its own. It fades out at both edges. The phrase is
+ * read once by assistive technology; the repeats are decorative. Holds still
+ * under reduced motion.
  */
 export function VelocityMarquee({
   items,
@@ -40,16 +44,33 @@ export function VelocityMarquee({
   });
   // Position within one half of the track, in percent of the track's width.
   const offset = useMotionValue(0);
-  const x = useTransform(offset, (value) => `${-value}%`);
+  const trackRef = useRef<HTMLDivElement>(null);
+  // The track is anchored to the page's start edge, so it travels the other
+  // way on right-to-left pages; otherwise a gap opens behind it.
+  const travel = useRef(-1);
+  const x = useTransform(offset, (value) => `${travel.current * value}%`);
   const direction = useRef(1);
+  const idleSeconds = useRef(0);
+
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    travel.current = getComputedStyle(track).direction === "rtl" ? 1 : -1;
+  }, []);
 
   useAnimationFrame((_, delta) => {
     if (reducedMotion) return;
     const speed = velocity.get();
     if (speed < -40) direction.current = -1;
     else if (speed > 40) direction.current = 1;
-    const step =
-      direction.current * (delta / 1000) * (0.3 + Math.abs(speed) / 900);
+    const seconds = delta / 1000;
+    idleSeconds.current =
+      Math.abs(speed) > 40 ? 0 : idleSeconds.current + seconds;
+    // Ease the drift out over its last second.
+    const drift =
+      0.3 * Math.min(Math.max(IDLE_DRIFT_SECONDS - idleSeconds.current, 0), 1);
+    const step = direction.current * seconds * (drift + Math.abs(speed) / 900);
+    if (step === 0) return;
     offset.set((((offset.get() + step) % 50) + 50) % 50);
   });
 
@@ -62,6 +83,7 @@ export function VelocityMarquee({
       <p className="sr-only">{items.join(" / ")}</p>
       <div className="[mask-image:linear-gradient(to_right,transparent,black_12%,black_88%,transparent)]">
         <motion.div
+          ref={trackRef}
           aria-hidden="true"
           className="flex w-max whitespace-nowrap text-sm uppercase leading-none tracking-[0.15em] text-accelerate-gray-light md:text-lg lg:text-xl"
           style={{ x, skewX: reducedMotion ? 0 : skew }}

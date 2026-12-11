@@ -12,6 +12,7 @@ import {
   motion,
   useMotionValue,
   useMotionValueEvent,
+  useReducedMotion,
   useScroll,
   useSpring,
   useTransform,
@@ -54,6 +55,7 @@ const HERO_EVENTS: Array<{
 
 export function HomepageHero() {
   const t = useTranslations("accelerate.homepage");
+  const reducedMotion = useReducedMotion();
   const sectionRef = useRef<HTMLElement>(null);
   const logoRef = useRef<HTMLImageElement>(null);
   const skylineRef = useRef<HTMLDivElement>(null);
@@ -302,14 +304,15 @@ export function HomepageHero() {
         </div>
       </div>
 
-      {/* City photo that follows the cursor over an event row (fine pointers only) */}
+      {/* City photo that follows the cursor over an event row (fine pointers
+          only). It stays hidden under reduced motion. */}
       <motion.div
         aria-hidden="true"
         className="pointer-events-none absolute left-0 top-0 z-[5] hidden h-[210px] w-[316px] overflow-hidden rounded-[14px] lg:block"
         style={{ x: previewX, y: previewY, rotate: previewTilt }}
         initial={false}
         animate={{
-          opacity: hoveredCity ? 1 : 0,
+          opacity: hoveredCity && !reducedMotion ? 1 : 0,
           scale: hoveredCity ? 1 : 0.86,
         }}
         transition={{ duration: 0.22, ease: "easeOut" }}
