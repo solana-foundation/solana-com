@@ -25,6 +25,10 @@ import {
 } from "@/app/[locale]/data/dashboard-providers";
 import { mapDefaultOff } from "@/app/[locale]/data/dashboard-query";
 import {
+  parseGrpcSort,
+  parseGrpcSortDirection,
+} from "@/app/[locale]/data/grpc-provider-metrics";
+import {
   getNextSenderComparison,
   getSenderComparisonSeries,
   sortSenderProviderItems,
@@ -148,6 +152,43 @@ describe("provider query state", () => {
 
     expect(params.get("tab")).toBe("defi");
     expect(params.has("providers")).toBe(false);
+  });
+
+  it("carries the gRPC table's sort in the URL, and leaves the default order out of it", () => {
+    const params = new URLSearchParams("tab=grpc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "P50", grpcSortDirection: "ascending" },
+      availableProviders,
+    );
+    expect(params.get("sort")).toBe("p50");
+    expect(params.get("dir")).toBe("asc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "P50", grpcSortDirection: "descending" },
+      availableProviders,
+    );
+    expect(params.get("dir")).toBe("desc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "ranking", grpcSortDirection: "ascending" },
+      availableProviders,
+    );
+    expect(params.has("sort")).toBe(false);
+    expect(params.has("dir")).toBe(false);
+  });
+
+  it("reads a shared sort from the URL and ignores one it does not know", () => {
+    expect(parseGrpcSort("p50")).toBe("P50");
+    expect(parseGrpcSort("miss")).toBe("Miss Rate");
+    expect(parseGrpcSort("P50")).toBe("P50");
+    expect(parseGrpcSort("nonsense")).toBe("ranking");
+    expect(parseGrpcSort(null)).toBe("ranking");
+    expect(parseGrpcSortDirection("desc")).toBe("descending");
+    expect(parseGrpcSortDirection("sideways")).toBe("ascending");
   });
 
   it("keeps the provider selection when the tab doesn't change", () => {
