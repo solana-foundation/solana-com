@@ -77,7 +77,7 @@ export default async function MiamiPage({ params }: PageProps) {
         logoImage={accelerateEvents.miami.logoImage}
         logoAlt={accelerateEvents.miami.logoAlt}
         currentEvent={accelerateEvents.miami.navKey}
-        trailMask="/images/miami-skyline.svg"
+        trailMask="/images/miami-symbols.svg"
         showCta={false}
         videoId="T6x_TIoZWPY"
         backgroundContent={<MiamiHeroSymbols />}

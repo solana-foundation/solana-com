@@ -135,6 +135,7 @@ export function StreakField({
   const sceneRef = useRef<{
     uniforms: Record<string, THREE.IUniform>;
     loadMask: (source: string, mode: "alpha" | "white") => void;
+    invalidate: () => void;
   } | null>(null);
 
   useEffect(() => {
@@ -189,6 +190,14 @@ export function StreakField({
     });
     scene.add(new THREE.Mesh(geometry, material));
 
+    // Under reduced motion the trail holds still, so a frame is drawn only
+    // when it would differ from the last one. This describes the last frame
+    // drawn; clearing it forces the next one.
+    let drawn = "";
+    const invalidate = () => {
+      drawn = "";
+    };
+
     // Rasterize artwork into an alpha mask. A newer request supersedes an
     // older one that is still loading.
     let maskAspect = 1;
@@ -234,11 +243,12 @@ export function StreakField({
         // New artwork arrives the way the page does: stretched, then settling.
         if (maskReady && !reducedMotion.matches) intro = 1;
         maskReady = true;
+        invalidate();
         resume();
       };
       image.src = getImagePath(source);
     };
-    sceneRef.current = { uniforms, loadMask };
+    sceneRef.current = { uniforms, loadMask, invalidate };
 
     let pixelRatio = 1;
     const resize = () => {
@@ -251,6 +261,8 @@ export function StreakField({
       renderer.setPixelRatio(pixelRatio);
       renderer.setSize(width, height, false);
       uniforms.uResolution.value.set(width * pixelRatio, height * pixelRatio);
+      // Resizing clears the canvas.
+      invalidate();
     };
 
     let lastScroll = window.scrollY;
@@ -301,7 +313,14 @@ export function StreakField({
           settings.speedLength * Math.max(speed, intro);
         uniforms.uLength.value = length * bounds.height * pixelRatio;
         uniforms.uTime.value = time;
-        renderer.render(scene, camera);
+        // The measuring above is cheap; the per-pixel march is not.
+        const frameKey = still
+          ? `${uniforms.uRect.value.toArray().join(",")}|${uniforms.uLength.value}`
+          : "";
+        if (!still || frameKey !== drawn) {
+          renderer.render(scene, camera);
+          drawn = frameKey;
+        }
       }
       schedule();
     };
@@ -365,6 +384,7 @@ export function StreakField({
       .normalize();
     (uniforms.uNear!.value as THREE.Color).set(nearColor);
     (uniforms.uFar!.value as THREE.Color).set(farColor);
+    sceneRef.current?.invalidate();
   }, [flipX, opacity, directionX, directionY, nearColor, farColor]);
 
   return <div ref={containerRef} className={className} />;

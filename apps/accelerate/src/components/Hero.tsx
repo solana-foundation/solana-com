@@ -35,8 +35,9 @@ interface HeroProps {
   currentEvent?: AccelerateNavEventKey;
   /**
    * City artwork that casts live speed trails behind the hero. Defaults to
-   * the skyline image; pass a different file when `backgroundContent` draws
-   * the city instead.
+   * the skyline image. When `backgroundContent` draws the city instead, pass
+   * that artwork laid out on its 1440×932 design frame, so the trails start
+   * at what is on screen.
    */
   trailMask?: string;
   /**
@@ -103,10 +104,10 @@ export function Hero({
         {/* Background content (Miami symbols) or default skyline */}
         {backgroundContent ? (
           <div className="pointer-events-none absolute inset-0 z-[1]">
-            {/* Invisible box the trail mask is aligned to */}
+            {/* The background's design frame, which the trail mask fills */}
             <div
               ref={artRef}
-              className="absolute left-1/2 top-0 h-[600px] w-[1187px] -translate-x-1/2 md:h-[750px] lg:h-[932px]"
+              className="absolute left-1/2 top-0 h-[932px] w-[1440px] -translate-x-1/2"
             />
             {backgroundContent}
           </div>
