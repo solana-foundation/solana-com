@@ -399,6 +399,37 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     companyId: "quicknode",
   },
   {
+    id: "solana-dad",
+    name: "solana.dad",
+    url: "https://solana.dad/",
+    features: {
+      free: {
+        sourceUrl: "https://solana.dad/docs/overview",
+        checkedOn: "2026-12-13",
+      },
+      websocket: {
+        sourceUrl: "https://solana.dad/docs/ws",
+        checkedOn: "2026-12-13",
+      },
+      grpc: {
+        sourceUrl: "https://solana.dad/docs/grpc",
+        checkedOn: "2026-12-13",
+      },
+      history: {
+        sourceUrl: "https://solana.dad/docs/limits",
+        checkedOn: "2026-12-13",
+      },
+      enhanced: {
+        sourceUrl: "https://solana.dad/docs/rpc",
+        checkedOn: "2026-12-13",
+      },
+      regions: {
+        sourceUrl: "https://solana.dad/status",
+        checkedOn: "2026-12-13",
+      },
+    },
+  },
+  {
     id: "solana-vibe-station",
     name: "Solana Vibe Station",
     url: "https://solanavibestation.com/",
