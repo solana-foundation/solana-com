@@ -919,7 +919,7 @@ export const chartDefinitions = [
   {
     id: "dex-volume",
     tab: "defi",
-    title: "DEX Volume",
+    title: "Filtered DEX Volume",
     valueLabel: "USD",
     metrics: ["DEX Volume"],
     aggregation: "avg",
@@ -928,7 +928,8 @@ export const chartDefinitions = [
     methodology: [
       {
         provider: "Allium",
-        description: "USD notional value of all Solana spot DEX trades.",
+        description:
+          "USD notional value of Solana spot DEX trades after Allium's wash-trading filter.",
       },
       {
         provider: "DeFiLlama",
@@ -939,6 +940,28 @@ export const chartDefinitions = [
         provider: "Token Terminal",
         description:
           "DEX trade volume varies by indexed venues, pricing, and filtering methodology.",
+      },
+    ],
+  },
+  {
+    id: "unfiltered-dex-volume",
+    tab: "defi",
+    title: "Unfiltered DEX Volume",
+    valueLabel: "USD",
+    metrics: ["Unfiltered DEX Volume"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+    methodology: [
+      {
+        provider: "Allium",
+        description:
+          "USD notional value of all Solana spot DEX trades, with no wash-trading filter.",
+      },
+      {
+        provider: "Token Terminal",
+        description:
+          "All indexed swap hops without wash-trading exclusions, priced at the daily input-token price.",
       },
     ],
   },
