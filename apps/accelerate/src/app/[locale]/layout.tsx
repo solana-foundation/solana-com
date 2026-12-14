@@ -98,7 +98,7 @@ export async function generateMetadata({ params }: Props) {
   const { locale } = await params;
   const t = await getTranslations({
     locale,
-    namespace: "accelerate.metadata.site",
+    namespace: "accelerate.metadata.series",
   });
 
   return getBaseMetadata(locale, {
