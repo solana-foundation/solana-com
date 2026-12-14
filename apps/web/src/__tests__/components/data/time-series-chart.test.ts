@@ -9,6 +9,7 @@ import {
   getSeriesDashPatterns,
   getValueDomain,
   getYAxisTickValues,
+  getZoomedOutValueDomain,
   type ChartSeries,
 } from "@/app/[locale]/data/time-series-chart";
 
@@ -174,6 +175,43 @@ describe("percent y-axis domain", () => {
     );
 
     expect(ticks).toEqual([99, 100]);
+  });
+});
+
+describe("zoomed-out y-axis domain", () => {
+  function getDomain(values: number[], valueLabel = "USD") {
+    return getZoomedOutValueDomain(makeSeries("a", values).points, valueLabel);
+  }
+
+  it("pads the min and max by 10% and rounds outward to whole display units", () => {
+    expect(getDomain([11e9, 15e9])).toEqual([9e9, 17e9]);
+    expect(getDomain([130, 140])).toEqual([117, 154]);
+  });
+
+  it("does not round up because of float noise", () => {
+    expect(getDomain([10e9, 10e9])).toEqual([9e9, 11e9]);
+  });
+
+  it("keeps small values readable instead of rounding to whole units", () => {
+    const [billionsMin, billionsMax] = getDomain([1.2e9, 1.3e9]);
+    expect(billionsMin).toBeCloseTo(1e9);
+    expect(billionsMax).toBeCloseTo(1.5e9);
+
+    const [feeMin, feeMax] = getDomain([0.0004, 0.0005]);
+    expect(feeMin).toBeGreaterThan(0.0003);
+    expect(feeMax).toBeLessThan(0.0006);
+  });
+
+  it("keeps percent values between 0 and 100", () => {
+    expect(getDomain([60, 70], "Percent")).toEqual([54, 77]);
+    expect(getDomain([80, 95], "Percent")).toEqual([72, 100]);
+  });
+
+  it("handles zero, negative and missing values", () => {
+    expect(getDomain([0, 50])).toEqual([0, 55]);
+    expect(getDomain([-20, 50])).toEqual([-22, 55]);
+    expect(getDomain([0, 0])).toEqual([0, 1]);
+    expect(getDomain([])).toEqual([0, 1]);
   });
 });
 
