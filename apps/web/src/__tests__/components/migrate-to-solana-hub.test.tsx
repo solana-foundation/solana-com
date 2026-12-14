@@ -16,6 +16,11 @@ import {
   MIGRATION_EXAMPLES,
   RESOURCE_GROUPS,
 } from "@/app/[locale]/developers/migrate-to-solana/migration-resources";
+import {
+  WHY_METRICS,
+  WHY_REASONS,
+  type WhyMetricKey,
+} from "@/app/[locale]/developers/migrate-to-solana/why-solana";
 
 // Background animations aren't part of what these tests cover.
 vi.mock("next/dynamic", () => ({ default: () => () => null }));
@@ -55,6 +60,65 @@ describe("Migrate to Solana hub", () => {
     expect(screen.queryByText(/\$1M/)).toBeNull();
     expect(screen.getByText("How do you measure TVL and users?")).toBeTruthy();
     expect(screen.getByText(/We check TVL, monthly active users/)).toBeTruthy();
+  });
+
+  it("shows the why-Solana reasons and registry stats with sources", () => {
+    const metric = (key: WhyMetricKey, value: string) => ({
+      key,
+      value,
+      status: "snapshot" as const,
+      source: {
+        name: `Source for ${key}`,
+        href: "https://solana.com/data",
+        period: "As of Oct 29, 2026",
+        status: "snapshot" as const,
+      },
+    });
+    const whyMetrics = Object.fromEntries(
+      WHY_METRICS.map((key, i) => [key, metric(key, `$${i + 1}B`)]),
+    ) as Record<WhyMetricKey, ReturnType<typeof metric>>;
+
+    render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <DevelopersChainMigrationPage whyMetrics={whyMetrics} />
+      </NextIntlClientProvider>,
+    );
+
+    const section = within(
+      screen
+        .getByRole("heading", { name: "Why teams migrate to Solana" })
+        .closest("section")!,
+    );
+    for (const value of ["$1B", "$2B", "$3B", "$4B"])
+      expect(section.getByText(value)).toBeTruthy();
+    for (const label of [
+      "in spot DEX volume over the last 12 months",
+      "in circulating stablecoins",
+      "in tokenized real-world assets",
+      "daily active signers, 30-day average",
+    ])
+      expect(section.getAllByText(label).length).toBeGreaterThan(0);
+    expect(section.queryByText(/developers-migrate-hub\./)).toBeNull();
+    expect(section.getAllByRole("heading", { level: 3 })).toHaveLength(
+      WHY_REASONS.length,
+    );
+    for (const title of [
+      "Liquidity from day one",
+      "A community that builds with you",
+      "Post-quantum on a dated roadmap",
+    ])
+      expect(section.getByRole("heading", { name: title })).toBeTruthy();
+    expect(
+      section.getByRole("link", { name: /Read the post-quantum roadmap/ }),
+    ).toBeTruthy();
+  });
+
+  it("leaves the stat tiles out without registry stats", () => {
+    renderPage();
+    expect(
+      screen.getByRole("heading", { name: "Why teams migrate to Solana" }),
+    ).toBeTruthy();
+    expect(screen.queryByText("in circulating stablecoins")).toBeNull();
   });
 
   it("lists visible partners once and leaves hidden ones out", () => {
