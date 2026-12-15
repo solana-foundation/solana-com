@@ -34,6 +34,14 @@ import {
   RESOURCE_GROUPS,
   type MigrationResource,
 } from "./migration-resources";
+import {
+  WHY_METRICS,
+  WHY_METRIC_LABELS,
+  WHY_REASONS,
+  type WhyMetricKey,
+} from "./why-solana";
+import { MetricSourcesFootnote } from "@/component-library/metric-source-note";
+import type { DisplayMetric } from "@/lib/metrics/present";
 
 const REFERRAL_STORAGE_KEY = "migrate-to-solana:ref";
 
@@ -324,7 +332,81 @@ function ResourceList({ items }: { items: MigrationResource[] }) {
   );
 }
 
-export function DevelopersChainMigrationPage() {
+function WhySolanaSection({
+  metrics,
+}: {
+  metrics?: Record<WhyMetricKey, DisplayMetric>;
+}) {
+  const t = useTranslations("developers-migrate-hub.why");
+  const stats = metrics
+    ? WHY_METRICS.map((key) => ({
+        label: t(`stats.${WHY_METRIC_LABELS[key]}`),
+        ...metrics[key],
+      }))
+    : [];
+
+  return (
+    <section id="why-solana" className={`${SECTION} scroll-mt-24 py-24`}>
+      <SectionHeading
+        eyebrow={t("eyebrow")}
+        headline={t("headline")}
+        body={t("body")}
+      />
+      {stats.length > 0 ? (
+        <>
+          <dl className="m-0 mt-12 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-white/10 bg-white/10 sm:grid-cols-2 xl:grid-cols-4">
+            {stats.map((stat) => (
+              <div
+                key={stat.key}
+                className="flex flex-col gap-3 bg-black p-6 md:p-8"
+              >
+                <dt className="nd-body-m order-2 text-[#ABABBA]">
+                  {stat.label}
+                </dt>
+                <dd className="order-1 m-0 font-brand text-4xl font-medium tracking-[-0.04em] text-white md:text-5xl">
+                  {stat.value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <MetricSourcesFootnote
+            className="mt-4"
+            items={stats.map(({ label, source }) => ({ label, source }))}
+          />
+        </>
+      ) : null}
+      <ul className="m-0 mt-4 grid list-none gap-4 p-0 md:grid-cols-2 xl:grid-cols-3">
+        {WHY_REASONS.map((reason) => (
+          <li key={reason.key} className={`flex flex-col gap-6 p-8 ${CARD}`}>
+            <div>
+              <h3 className="font-brand text-2xl font-medium leading-[1.2] text-white mb-3">
+                {t(`reasons.${reason.key}.title`)}
+              </h3>
+              <p className="nd-body-m text-[#ABABBA] mb-0">
+                {t(`reasons.${reason.key}.body`)}
+              </p>
+            </div>
+            {reason.href ? (
+              <div className="mt-auto">
+                <TextLink
+                  href={reason.href}
+                  label={t(`reasons.${reason.key}.link`)}
+                />
+              </div>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+export function DevelopersChainMigrationPage({
+  whyMetrics,
+}: {
+  /** Registry stats for the "Why Solana" section; the tiles are left out without them. */
+  whyMetrics?: Record<WhyMetricKey, DisplayMetric>;
+} = {}) {
   const t = useTranslations("developers-migrate-hub");
 
   const chainCards = CHAIN_GUIDES.map((group) => ({
@@ -415,6 +497,11 @@ export function DevelopersChainMigrationPage() {
         })}
         buttons={heroButtons}
       />
+
+      {/* Why Solana: live stats and reasons to migrate */}
+      <WhySolanaSection metrics={whyMetrics} />
+
+      <SectionDivider />
 
       {/* How it works: do it yourself, work with a partner, announce */}
       <section id="how-it-works" className={`${SECTION} scroll-mt-24 py-24`}>
