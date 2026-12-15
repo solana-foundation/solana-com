@@ -2039,25 +2039,6 @@ const walletRecords = {
     icon: phantomIcon,
     lastVerified: "2026-09-02",
   },
-  "phantom-connect": {
-    name: "Phantom SDK",
-    companyId: "phantom",
-    aliases: ["phantom-embedded-wallets", "phantom-wallet-sdk"],
-    category: "infrastructure",
-    platforms: ["sdk"],
-    features: [
-      "non_custodial",
-      "open_source",
-      "private_key_infrastructure",
-      "solana_native",
-      "social_recovery",
-    ],
-    description:
-      "Client SDKs for Phantom wallet creation and signing in web and React Native apps, with Solana support and social login; new Portal applications and App IDs are currently paused",
-    website: "https://docs.phantom.com/wallet-sdks-overview",
-    icon: phantomIcon,
-    lastVerified: "2026-09-02",
-  },
   pontem: {
     name: "Pontem",
     aliases: ["pontem-network", "pontem-wallet"],
