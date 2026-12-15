@@ -27,11 +27,10 @@ import {
 } from "@workspace/ecosystem-data/rpc";
 import {
   latestRpcLatency,
-  RPC_LATENCY_REGIONS,
+  RPC_LATENCY_DEFAULT_REGION,
   RPC_PROVIDERS,
   rpcDataHref,
   rpcLatencyUrl,
-  rpcProviderLatency,
   rpcRegionBadge,
   type RpcProvider,
 } from "./providers";
@@ -62,45 +61,52 @@ import { rpcButton, rpcFocus as focus } from "./ui";
 
 type RpcLatencyResponse = { rows: Parameters<typeof latestRpcLatency>[0] };
 
-async function fetchRegionLatency(region: RpcLatencyRegion) {
-  const response = await fetch(rpcLatencyUrl(region));
+async function fetchRpcLatency(url: string) {
+  const response = await fetch(url);
   if (!response.ok) throw new Error("RPC latency data is unavailable");
   const payload = (await response.json()) as Partial<RpcLatencyResponse>;
   if (!Array.isArray(payload.rows)) throw new Error("Invalid RPC latency data");
   return latestRpcLatency(payload.rows);
 }
 
-/** One failed region leaves the others measured; all failing is an error. */
-async function fetchRpcLatency(regions: readonly RpcLatencyRegion[]) {
-  const results = await Promise.allSettled(regions.map(fetchRegionLatency));
-  const byRegion = new Map(
-    regions.flatMap((region, index) => {
-      const result = results[index];
-      return result.status === "fulfilled" ? [[region, result.value]] : [];
-    }),
+const RPC_LATENCY_SWR_OPTIONS = {
+  revalidateOnFocus: false,
+  revalidateIfStale: false,
+  shouldRetryOnError: false,
+} as const;
+
+/**
+ * Latest latency from one region. Every reader of a region shares one
+ * request, and each region shows as soon as it loads, so a slow or failed
+ * region never hides another.
+ */
+function useRegionLatency(region: RpcLatencyRegion | undefined) {
+  const { data } = useSWR(
+    region ? rpcLatencyUrl(region) : null,
+    fetchRpcLatency,
+    RPC_LATENCY_SWR_OPTIONS,
   );
-  if (byRegion.size === 0) throw new Error("RPC latency data is unavailable");
-  return byRegion;
+  return data;
 }
 
 function LatencyLink({
   provider,
   label,
   medianLabel,
-  latency,
   stacked = false,
   className = "",
 }: {
   provider: RpcProvider;
   label: string;
   medianLabel: string;
-  /** Latest p50 latency in ms; the link falls back to its label without it. */
-  latency?: number;
   /** Card footer layout: the value sits above its label as a small stat. */
   stacked?: boolean;
   className?: string;
 }) {
+  // Only the provider's own region, so another region's value never stands in.
+  const latencyFor = useRegionLatency(provider.dataRegion);
   if (!provider.dataProvider || !provider.dataRegion) return null;
+  const latency = latencyFor?.(provider.dataProvider);
   const measured = latency !== undefined;
   const region = rpcRegionBadge(provider.dataRegion);
   return (
@@ -274,13 +280,8 @@ export function RpcProviderDirectory({
   const [diffOnly, setDiffOnly] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [resultAnnouncement, setResultAnnouncement] = useState("");
-  // One request per benchmark region covers every card; without one the
-  // links simply stay unlabelled.
-  const { data: latencyByRegion } = useSWR(
-    RPC_LATENCY_REGIONS,
-    fetchRpcLatency,
-    { revalidateOnFocus: false, shouldRetryOnError: false },
-  );
+  // The note describes the default region, so it waits for that region only.
+  const defaultLatency = useRegionLatency(RPC_LATENCY_DEFAULT_REGION);
   const latencyLink = (
     provider: RpcProvider,
     className?: string,
@@ -291,7 +292,6 @@ export function RpcProviderDirectory({
       provider={provider}
       label={copy.latencyData}
       medianLabel={copy.latencyMedian}
-      latency={rpcProviderLatency(latencyByRegion, provider)}
       className={className}
     />
   );
@@ -1318,7 +1318,7 @@ export function RpcProviderDirectory({
         )}
         <p className="nd-body-s !mt-6 max-w-3xl text-nd-mid-em-text">
           {copy.sourceCaveat}
-          {latencyByRegion && <> {copy.latencyNote}</>}
+          {defaultLatency && <> {copy.latencyNote}</>}
         </p>
       </Container>
     </section>

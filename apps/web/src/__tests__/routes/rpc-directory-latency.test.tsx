@@ -33,12 +33,15 @@ const p50 = (providerName: string, value: number) => ({
 const FRA_ROWS = [p50("fluxrpc", 6.58), p50("helius", 72.4)];
 const AMS_ROWS = [p50("fluxrpc", 0.58), p50("helius", 50)];
 
-type Reply = { status: number; body?: unknown };
+type Reply = { status: number; body?: unknown } | typeof STALLED;
+/** A region whose request never settles. */
+const STALLED = "stalled";
 
 function mockLatencyApi(replies: Record<string, Reply>) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const reply = replies[String(input)];
     if (!reply) throw new TypeError(`Unexpected fetch: ${String(input)}`);
+    if (reply === STALLED) return new Promise<Response>(() => {});
     return new Response(JSON.stringify(reply.body ?? {}), {
       status: reply.status,
     });
@@ -106,7 +109,10 @@ describe("RPC directory latency by provider region", () => {
   });
 
   it("shows the same value and region in the table and comparison", async () => {
-    mockLatencyApi({ [FRA_URL]: ok(FRA_ROWS), [AMS_URL]: ok(AMS_ROWS) });
+    const fetchMock = mockLatencyApi({
+      [FRA_URL]: ok(FRA_ROWS),
+      [AMS_URL]: ok(AMS_ROWS),
+    });
     renderDirectory("?pin=fluxrpc,helius");
 
     const compare = (
@@ -139,6 +145,43 @@ describe("RPC directory latency by provider region", () => {
     expect(
       within(table).getByRole("link", { name: measured(null, 72, "Helius") }),
     ).toBeInTheDocument();
+    // Switching views reuses each region's response.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a loaded region without waiting for a stalled one", async () => {
+    mockLatencyApi({ [FRA_URL]: ok(FRA_ROWS), [AMS_URL]: STALLED });
+    renderDirectory();
+
+    expect(
+      await within(card("Helius")).findByRole("link", {
+        name: measured(null, 72, "Helius"),
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(card("FluxRPC")).getByRole("link", {
+        name: unmeasured("FluxRPC"),
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(copy.latencyNote, { exact: false })).toBeVisible();
+  });
+
+  it("keeps a non-default region measured when the default region fails", async () => {
+    mockLatencyApi({ [FRA_URL]: { status: 502 }, [AMS_URL]: ok(AMS_ROWS) });
+    renderDirectory();
+
+    expect(
+      await within(card("FluxRPC")).findByRole("link", {
+        name: measured("AMS", 1, "FluxRPC"),
+      }),
+    ).toHaveTextContent("1ms · AMS");
+    expect(
+      within(card("Helius")).getByRole("link", { name: unmeasured("Helius") }),
+    ).not.toHaveTextContent("ms");
+    // The note describes the default region, so it stays hidden without it.
+    expect(
+      screen.queryByText(copy.latencyNote, { exact: false }),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps other regions measured when one region fails, without borrowing its value", async () => {

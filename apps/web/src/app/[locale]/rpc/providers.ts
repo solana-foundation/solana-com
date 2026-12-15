@@ -87,20 +87,6 @@ export function latestRpcLatency(rows: readonly RpcLatencyRow[]) {
     dataProvider ? latest.get(latencyKey(dataProvider))?.value : undefined;
 }
 
-export type RpcLatencyByRegion = ReadonlyMap<
-  RpcLatencyRegion,
-  ReturnType<typeof latestRpcLatency>
->;
-
-/** A provider's latency from its own region only, never another region's. */
-export function rpcProviderLatency(
-  byRegion: RpcLatencyByRegion | undefined,
-  provider: RpcProvider,
-) {
-  if (!provider.dataRegion) return undefined;
-  return byRegion?.get(provider.dataRegion)?.(provider.dataProvider);
-}
-
 /** App-owned composition; provider identity and evidence come from the shared registry. */
 export const RPC_PROVIDERS: readonly RpcProvider[] = rpcProviders
   .map((provider) => {
@@ -114,12 +100,3 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = rpcProviders
     };
   })
   .sort((a, b) => a.name.localeCompare(b.name));
-
-/** Each benchmark region the directory needs, fetched once. */
-export const RPC_LATENCY_REGIONS: readonly RpcLatencyRegion[] = [
-  ...new Set(
-    RPC_PROVIDERS.flatMap((provider) =>
-      provider.dataRegion ? [provider.dataRegion] : [],
-    ),
-  ),
-].sort();

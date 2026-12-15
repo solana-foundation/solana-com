@@ -21,11 +21,9 @@ import {
 import {
   latestRpcLatency,
   RPC_LATENCY_DEFAULT_REGION,
-  RPC_LATENCY_REGIONS,
   RPC_PROVIDERS,
   rpcDataHref,
   rpcLatencyUrl,
-  rpcProviderLatency,
   rpcRegionBadge,
   rpcRegionLabel,
 } from "@/app/[locale]/rpc/providers";
@@ -228,8 +226,7 @@ describe("RPC latency regions", () => {
     }
   });
 
-  it("fetches each region once, keeping the default request unchanged", () => {
-    expect(RPC_LATENCY_REGIONS).toEqual(["ams", "fra"]);
+  it("keeps the default request unchanged and names other regions", () => {
     expect(rpcLatencyUrl("fra")).toBe("/api/rpc/data?timeframe=30m");
     expect(rpcLatencyUrl("ams")).toBe("/api/rpc/data?timeframe=30m&region=ams");
     const parsed = parseRpcLatencyQueryOptions(
@@ -248,23 +245,5 @@ describe("RPC latency regions", () => {
     expect(href).toBe("/data?tab=rpc&providers=FluxRPC&region=ams");
     const params = new URL(href, "https://solana.com").searchParams;
     expect(parseRpcRegion(params.get("region"), defaultRpcInfra)).toBe("ams");
-  });
-
-  it("reads latency from the provider's region only", () => {
-    const row = (providerName: string, value: number) => ({
-      date: "2026-12-15T07:44:00Z",
-      metricName: "RPC P50 Latency",
-      providerName,
-      value,
-    });
-    const byRegion = new Map([
-      ["fra", latestRpcLatency([row("FluxRPC", 6.58), row("Helius", 0.52)])],
-      ["ams", latestRpcLatency([row("Helius", 0.5)])],
-    ] as const);
-    expect(rpcProviderLatency(byRegion, byId("helius"))).toBe(0.52);
-    // FluxRPC has no AMS row: its FRA value must not stand in.
-    expect(rpcProviderLatency(byRegion, byId("fluxrpc"))).toBeUndefined();
-    expect(rpcProviderLatency(undefined, byId("helius"))).toBeUndefined();
-    expect(rpcProviderLatency(byRegion, byId("ankr"))).toBeUndefined();
   });
 });
