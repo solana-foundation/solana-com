@@ -29,5 +29,5 @@ export const WHY_REASONS: readonly { key: string; href?: string }[] = [
   { key: "community", href: "/community" },
   { key: "postQuantum", href: "/news/solana-is-going-post-quantum" },
   { key: "performance", href: "/upgrades/alpenglow" },
-  { key: "clients" },
+  { key: "clients", href: "/validators" },
 ];

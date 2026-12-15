@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import type { AbstractIntlMessages } from "next-intl";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { NextIntlClientProvider } from "@workspace/i18n/client";
@@ -104,13 +104,22 @@ describe("Migrate to Solana hub", () => {
     );
     for (const title of [
       "Liquidity from day one",
-      "A community that builds with you",
-      "Post-quantum on a dated roadmap",
+      "A community that keeps shipping",
+      "Post-quantum readiness",
     ])
       expect(section.getByRole("heading", { name: title })).toBeTruthy();
     expect(
-      section.getByRole("link", { name: /Read the post-quantum roadmap/ }),
+      section.getByRole("link", { name: /Read the roadmap/ }),
     ).toBeTruthy();
+
+    fireEvent.click(section.getByRole("button", { name: /Sources/ }));
+    const sources = screen.getByRole("dialog");
+    for (const key of WHY_METRICS) {
+      const link = within(sources).getByRole("link", {
+        name: new RegExp(`Source for ${key.replace(".", "\\.")}`),
+      });
+      expect(link.closest("li")?.textContent).toContain("As of Oct 29, 2026");
+    }
   });
 
   it("leaves the stat tiles out without registry stats", () => {
