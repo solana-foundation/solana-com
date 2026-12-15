@@ -77,6 +77,9 @@ web3.js v3, and legacy web3.js.
   `@solana-program/token-2022`'s
   `getTransferCheckedWithTransferHookInstructionAsync`, legacy web3.js via
   `@solana/spl-token`'s `createTransferCheckedWithTransferHookInstruction`.
+- **Sending to a wallet with no token account yet** needs the `recipient` option
+  when the hook seeds an account from the destination's data. See
+  [Sending to a wallet without a token account](#sending-to-a-wallet-without-a-token-account).
 - **Always simulate before sending.** A hook program can fail the transfer for
   any reason it defines (an allowlist check, a paused state, a missing
   delegation), and the set of extra accounts can change if the issuer updates
@@ -436,6 +439,105 @@ export async function sendTokenTransfer({
 
 </CodeGroup>
 
+### Sending to a wallet without a token account
+
+A wallet usually sends to another wallet's address, and that wallet may not
+have an associated token account (ATA) for the mint yet. The usual pattern is to
+create the ATA idempotently in the same transaction, just before the transfer.
+That works onchain for every hook, because the hook reads the destination after
+the create instruction has run.
+
+Client-side resolution is where it can fail. If the hook seeds one of its extra
+accounts from the destination's data (a PDA keyed on the destination's owner is
+the common case), the client has to read that data to derive the address, and
+the destination doesn't exist yet. Resolution then throws before the
+transaction is built:
+
+```text
+Invalid transfer hook seed: account <destination> required by an account-data seed was not found
+```
+
+`@solana-program/token-2022` 0.20.1 and later handle this with a `recipient`
+option, the wallet that owns the destination ATA. The helper checks that
+`destination` is that wallet's ATA, then resolves seeds against the account
+state the ATA program writes when it creates the account. When the ATA already
+exists it uses the onchain data instead, so passing `recipient` is safe on every
+send to an ATA.
+
+```ts build-transfer-to-wallet-kit.ts
+import type {
+  Address,
+  GetAccountInfoApi,
+  Instruction,
+  Rpc,
+  TransactionSigner
+} from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenIdempotentInstructionAsync,
+  getTransferCheckedWithTransferHookInstructionAsync,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+/**
+ * Builds the instructions to send a Token-2022 token to a wallet, creating
+ * the wallet's ATA first if it doesn't exist. Send both in one transaction,
+ * simulating first as in sendTokenTransfer above.
+ */
+export async function buildTransferToWallet({
+  rpc,
+  source,
+  mint,
+  recipient,
+  owner,
+  payer,
+  amount,
+  decimals
+}: {
+  rpc: Rpc<GetAccountInfoApi>;
+  source: Address;
+  mint: Address;
+  recipient: Address; // The wallet receiving the tokens.
+  owner: TransactionSigner; // Authority over the source token account.
+  payer: TransactionSigner; // Pays rent if the ATA has to be created.
+  amount: bigint;
+  decimals: number;
+}): Promise<Instruction[]> {
+  const [destination] = await findAssociatedTokenPda({
+    mint,
+    owner: recipient,
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  const createDestination =
+    await getCreateAssociatedTokenIdempotentInstructionAsync({
+      payer,
+      owner: recipient,
+      mint,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  const transfer = await getTransferCheckedWithTransferHookInstructionAsync(
+    { rpc },
+    { source, mint, destination, authority: owner, amount, decimals },
+    { recipient }
+  );
+
+  return [createDestination, transfer];
+}
+```
+
+On web3.js v3 the same calls work with base58 addresses, as in the web3.js v3
+function above. `@solana/spl-token` has no equivalent option: on legacy
+web3.js, create the ATA in its own transaction
+(`createAssociatedTokenAccountIdempotentInstruction`) and send the transfer
+once it confirms.
+
+`recipient` covers ATAs only. The helper throws if `destination` isn't the
+recipient's ATA. A non-ATA destination (one set up with `initializeAccount3`)
+has to exist before the transfer is built, or have its extra accounts derived
+by hand.
+
 ## Detecting the extension
 
 All three functions above re-fetch the mint and check for the hook on every
@@ -529,7 +631,10 @@ ways: a fixed pubkey, a PDA off the hook program, a PDA off a different program
 named earlier in the account list, or a PDA seeded with bytes read from one of
 the transfer's own accounts (for example, the source token account's owner).
 Resolving the data-seeded case requires fetching account data over RPC, which is
-why resolution is asynchronous and can take more than one round trip.
+why resolution is asynchronous and can take more than one round trip. It is also
+why resolution fails when the seed reads a destination the same transaction
+creates; see
+[Sending to a wallet without a token account](#sending-to-a-wallet-without-a-token-account).
 
 ### Assembling accounts manually
 
@@ -546,9 +651,10 @@ from.
 - `resolveExtraAccountMeta(meta, previousAddresses, instructionData, hookProgramAddress, rpc)`:
   resolves one entry into an `AccountMeta`, given the addresses resolved so far
   (later entries can reference earlier ones).
-- `resolveExtraAccountMetasForExecute({ rpc, transferHookProgramAddress, source, mint, destination, owner, amount })`:
-  resolves every entry and returns the metas to append — the extra accounts, the
-  hook program, and the validation account. Kit instructions are immutable, so
+- `resolveExtraAccountMetasForExecute({ rpc, transferHookProgramAddress, source, mint, destination, owner, amount, recipient })`:
+  resolves every entry and returns the metas to append: the extra accounts, the
+  hook program, and the validation account. `recipient` is optional and works
+  as it does on the high-level helper. Kit instructions are immutable, so
   it returns the metas for you to spread onto the instruction rather than
   mutating it in place.
 
