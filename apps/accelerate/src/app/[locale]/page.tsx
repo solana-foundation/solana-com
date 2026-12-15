@@ -80,14 +80,6 @@ export default async function HomePage({ params }: PageProps) {
             },
             {
               event: {
-                ...config.events.miami2027,
-                name: t("miami2027.eventName"),
-                description: t("miami2027.eventDescription"),
-              },
-              path: "/",
-            },
-            {
-              event: {
                 ...config.events.hongKong,
                 name: t("hongKong.eventName"),
                 description: t("hongKong.eventDescription"),

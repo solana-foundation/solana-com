@@ -26,12 +26,12 @@ const StreakField = dynamic(
   { ssr: false },
 );
 
-type HeroCity = "hongKong" | "miami";
+type HeroCity = "hongKong";
 
 /** The 2027 events the hero lists. */
 const HERO_EVENTS: Array<{
   city: HeroCity;
-  messages: "hongKong2027" | "miami2027";
+  messages: "hongKong2027";
   href: string;
   photo: string;
   skyline: string;
@@ -43,14 +43,6 @@ const HERO_EVENTS: Array<{
     photo: "/images/homepage/hk-card-photo.jpg",
     skyline: "/images/hk-skyline.svg",
   },
-  // Miami 2027 has no event page yet, so it leads to the email signup.
-  {
-    city: "miami",
-    messages: "miami2027",
-    href: "#stay-updated",
-    photo: "/images/homepage/miami-card-photo.jpg",
-    skyline: "/images/miami-skyline.svg",
-  },
 ];
 
 export function HomepageHero() {
@@ -59,8 +51,6 @@ export function HomepageHero() {
   const sectionRef = useRef<HTMLElement>(null);
   const logoRef = useRef<HTMLImageElement>(null);
   const skylineRef = useRef<HTMLDivElement>(null);
-  // Without a hovered row the hero alternates between the two host cities.
-  const [cycledCity, setCycledCity] = useState<HeroCity>("hongKong");
   const { scrollY } = useScroll();
   // The event row under the pointer; its city photo follows the cursor.
   const [hoveredCity, setHoveredCity] = useState<HeroCity | null>(null);
@@ -76,18 +66,9 @@ export function HomepageHero() {
     damping: 22,
     mass: 0.4,
   });
-  const activeCity = hoveredCity ?? cycledCity;
+  const activeCity = hoveredCity ?? "hongKong";
   const activeEvent =
     HERO_EVENTS.find((event) => event.city === activeCity) ?? HERO_EVENTS[0]!;
-
-  useEffect(() => {
-    if (hoveredCity) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const timer = window.setInterval(() => {
-      setCycledCity((city) => (city === "hongKong" ? "miami" : "hongKong"));
-    }, 6000);
-    return () => window.clearInterval(timer);
-  }, [hoveredCity]);
 
   // The photo leans into its own motion, like everything else on the page.
   const previewTilt = useTransform(
@@ -175,7 +156,7 @@ export function HomepageHero() {
       }}
       className="relative z-[1] h-[500px] w-full bg-black md:h-[650px] lg:h-[850px]"
     >
-      {/* Host city skyline, alternating between Hong Kong and Miami */}
+      {/* Host city skyline */}
       <div
         ref={skylineRef}
         aria-hidden="true"
@@ -275,15 +256,9 @@ export function HomepageHero() {
 
             return (
               <li key={event.city}>
-                {event.href.startsWith("#") ? (
-                  <a href={event.href} className={className} {...handlers}>
-                    {content}
-                  </a>
-                ) : (
-                  <Link href={event.href} className={className} {...handlers}>
-                    {content}
-                  </Link>
-                )}
+                <Link href={event.href} className={className} {...handlers}>
+                  {content}
+                </Link>
               </li>
             );
           })}

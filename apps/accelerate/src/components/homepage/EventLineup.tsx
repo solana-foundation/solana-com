@@ -26,16 +26,6 @@ export function EventLineup({ edition = "upcoming" }: EventLineupProps) {
       external: false,
       active: true,
     },
-    {
-      image: getImagePath("/images/homepage/miami-card-photo.jpg"),
-      city: t("eventLineup.events.miami2027.city"),
-      subtitle: t("eventLineup.events.miami2027.subtitle"),
-      dateLocation: t("eventLineup.events.miami2027.dateLocation"),
-      href: "#stay-updated",
-      external: false,
-      active: true,
-      ctaLabel: t("eventCard.getUpdates"),
-    },
   ];
   const pastEvents = [
     {

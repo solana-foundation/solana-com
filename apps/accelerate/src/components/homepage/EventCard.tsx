@@ -19,8 +19,6 @@ interface EventCardProps {
   href: string;
   external?: boolean;
   active?: boolean;
-  /** Overrides the default button label when the destination differs. */
-  ctaLabel?: string;
 }
 
 function CardContent({
@@ -31,7 +29,6 @@ function CardContent({
   subtitle,
   dateLocation,
   active = true,
-  ctaLabel,
 }: Omit<EventCardProps, "href" | "external">) {
   const t = useTranslations("accelerate.homepage.eventCard");
 
@@ -124,7 +121,7 @@ function CardContent({
         {/* CTA button */}
         <div className="btn-outline-gradient flex w-[157px] items-center justify-between px-6 py-[13px] md:w-[186px] md:px-[28px] md:py-[16px]">
           <span className="whitespace-nowrap text-[13.5px] font-semibold uppercase tracking-[0.67px] leading-none text-white md:text-[16px] md:tracking-[0.8px]">
-            {ctaLabel ?? (active ? t("learnMore") : t("catchUp"))}
+            {active ? t("learnMore") : t("catchUp")}
           </span>
           <Image
             src={getImagePath("/images/homepage/header-arrow.svg")}
@@ -149,7 +146,6 @@ export function EventCard({
   href,
   external = false,
   active = true,
-  ctaLabel,
 }: EventCardProps) {
   const cardProps = {
     image,
@@ -159,17 +155,7 @@ export function EventCard({
     subtitle,
     dateLocation,
     active,
-    ctaLabel,
   };
-
-  // Same-page anchors skip the locale-aware Link so the hash scrolls in place.
-  if (href.startsWith("#")) {
-    return (
-      <a href={href} className="block w-full">
-        <CardContent {...cardProps} />
-      </a>
-    );
-  }
 
   if (external) {
     return (
