@@ -308,6 +308,7 @@ function ChartCard({
               series={series}
               timeGranularity={getPeriodTimeGranularity(chart, periodView)}
               valueLabel={chart.valueLabel}
+              zoomOutYAxis
             />
           )
         ) : (

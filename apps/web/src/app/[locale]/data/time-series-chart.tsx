@@ -50,6 +50,7 @@ type TimeSeriesChartProps = {
   xTickFormat?: (value: Date) => string;
   /** Override the tooltip header date label. Receives the Date used for the hovered position. */
   tooltipDateFormat?: (value: Date) => string;
+  zoomOutYAxis?: boolean;
 };
 
 type TooltipValue = {
@@ -81,6 +82,7 @@ const yAxisTickCount = 4;
 const percentDomainMin = 0;
 const percentDomainMax = 100;
 const percentMinimumDomainSpan = 1;
+const zoomOutRatio = 0.1;
 
 export function TimeSeriesChart({
   ariaLabel,
@@ -93,6 +95,7 @@ export function TimeSeriesChart({
   timeGranularity = "day",
   xTickFormat,
   tooltipDateFormat,
+  zoomOutYAxis = false,
 }: TimeSeriesChartProps) {
   const locale = useLocale();
   const t = useTranslations("dataDashboard");
@@ -136,6 +139,7 @@ export function TimeSeriesChart({
                 width={width}
                 xTickFormat={xTickFormat}
                 tooltipDateFormat={tooltipDateFormat}
+                zoomOutYAxis={zoomOutYAxis}
               />
             )}
           </ParentSize>
@@ -250,6 +254,7 @@ function ChartSvg({
   width,
   xTickFormat,
   tooltipDateFormat,
+  zoomOutYAxis,
 }: {
   ariaLabel?: string;
   height: number;
@@ -264,6 +269,7 @@ function ChartSvg({
   width: number;
   xTickFormat?: (value: Date) => string;
   tooltipDateFormat?: (value: Date) => string;
+  zoomOutYAxis: boolean;
 }) {
   const t = useTranslations("dataDashboard");
   const {
@@ -297,7 +303,9 @@ function ChartSvg({
   const yDomain =
     scaleType === "log"
       ? getLogValueDomain(definedPoints)
-      : getValueDomain(definedPoints, valueLabel);
+      : zoomOutYAxis
+        ? getZoomedOutValueDomain(definedPoints, valueLabel)
+        : getValueDomain(definedPoints, valueLabel);
   const xScale = scaleTime<number>({
     domain: xDomain,
     range: [0, innerWidth],
@@ -842,6 +850,51 @@ export function getValueDomain(
   return [
     minValue >= 0 ? Math.max(0, minValue - padding) : minValue - padding,
     maxValue + padding,
+  ];
+}
+
+/**
+ * Extends the domain to 10% below the min and 10% above the max, rounded
+ * outward to whole display units: 11B-15B becomes 9B-17B. Bounds below 10
+ * display units keep one decimal (1.2B-1.3B becomes 1B-1.5B), since whole units
+ * would flatten the lines.
+ */
+export function getZoomedOutValueDomain(
+  points: SeriesPoint[],
+  valueLabel?: string,
+): [number, number] {
+  const values = points
+    .map((point) => point.value)
+    .filter((value) => Number.isFinite(value));
+
+  if (values.length === 0) {
+    return [0, 1];
+  }
+
+  const minValue = Math.min(...values);
+  const maxValue = Math.max(...values);
+  const paddedMin = minValue - Math.abs(minValue) * zoomOutRatio;
+  const paddedMax = maxValue + Math.abs(maxValue) * zoomOutRatio;
+
+  if (valueLabel === "Percent") {
+    return roundPercentDomainToWholeNumbers([paddedMin, paddedMax]);
+  }
+
+  const largestBound = Math.max(Math.abs(paddedMin), Math.abs(paddedMax));
+
+  if (largestBound === 0) {
+    return [0, 1];
+  }
+
+  const power = Math.floor(Math.log10(largestBound));
+  const displayUnitPower = Math.floor(power / 3) * 3;
+  const step = 10 ** Math.min(displayUnitPower, power - 1);
+  // Drops float noise, so 10 * 1.1 = 11.000000000000002 doesn't round up to 12.
+  const toSteps = (value: number) => Number((value / step).toPrecision(12));
+
+  return [
+    Math.floor(toSteps(paddedMin)) * step,
+    Math.ceil(toSteps(paddedMax)) * step,
   ];
 }
 
