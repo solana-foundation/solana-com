@@ -18,6 +18,8 @@ export const fluxrpc = {
     },
     socials: {
       x: "https://x.com/FluxRPC",
+      github: "https://github.com/fluxrpc",
+      discord: "https://discord.com/invite/DtyqTx97kz",
     },
   },
   defaultLogoId: "mark-png",
