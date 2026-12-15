@@ -202,6 +202,10 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         sourceUrl: "https://fluxrpc.com/docs",
         checkedOn: "2026-12-03",
       },
+      history: {
+        sourceUrl: "https://fluxrpc.com/docs/rpc",
+        checkedOn: "2026-12-15",
+      },
       enhanced: {
         sourceUrl: "https://fluxrpc.com/docs/rpc/getTokenAccountsCount",
         checkedOn: "2026-12-03",
