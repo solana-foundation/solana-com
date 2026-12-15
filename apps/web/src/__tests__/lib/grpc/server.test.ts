@@ -538,6 +538,21 @@ describe("gRPC benchmark", () => {
     expect(filters.providers).toEqual(["Helius"]);
   });
 
+  it("leaves retired providers out of the filters, rollups and connection events", async () => {
+    const filter = "lower(provider) NOT IN ('chainstack')";
+    expect(buildGrpcDataQuery()).toContain(`AND ${filter}`);
+    // Both the lookback subquery and the transitions scan.
+    expect(buildGrpcConnectionQuery().split(`AND ${filter}`)).toHaveLength(3);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify({ data: [] })));
+    vi.stubGlobal("fetch", fetchMock);
+    await getGrpcFilters(config);
+    expect(fetchMock.mock.calls[0][1].body).toContain(
+      `kind = 'provider' AND ${filter}`,
+    );
+  });
+
   it("applies the cloud parameter to latency and connection metrics", async () => {
     const fetchMock = vi
       .fn()
