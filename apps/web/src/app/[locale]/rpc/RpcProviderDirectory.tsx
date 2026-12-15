@@ -27,11 +27,15 @@ import {
 } from "@workspace/ecosystem-data/rpc";
 import {
   latestRpcLatency,
-  RPC_LATENCY_URL,
+  RPC_LATENCY_REGIONS,
   RPC_PROVIDERS,
   rpcDataHref,
+  rpcLatencyUrl,
+  rpcProviderLatency,
+  rpcRegionBadge,
   type RpcProvider,
 } from "./providers";
+import type { RpcLatencyRegion } from "@/app/[locale]/data/data-config";
 import {
   filterRpcProviders,
   parseRpcFeatures,
@@ -58,12 +62,25 @@ import { rpcButton, rpcFocus as focus } from "./ui";
 
 type RpcLatencyResponse = { rows: Parameters<typeof latestRpcLatency>[0] };
 
-async function fetchRpcLatency(url: string) {
-  const response = await fetch(url);
+async function fetchRegionLatency(region: RpcLatencyRegion) {
+  const response = await fetch(rpcLatencyUrl(region));
   if (!response.ok) throw new Error("RPC latency data is unavailable");
   const payload = (await response.json()) as Partial<RpcLatencyResponse>;
   if (!Array.isArray(payload.rows)) throw new Error("Invalid RPC latency data");
   return latestRpcLatency(payload.rows);
+}
+
+/** One failed region leaves the others measured; all failing is an error. */
+async function fetchRpcLatency(regions: readonly RpcLatencyRegion[]) {
+  const results = await Promise.allSettled(regions.map(fetchRegionLatency));
+  const byRegion = new Map(
+    regions.flatMap((region, index) => {
+      const result = results[index];
+      return result.status === "fulfilled" ? [[region, result.value]] : [];
+    }),
+  );
+  if (byRegion.size === 0) throw new Error("RPC latency data is unavailable");
+  return byRegion;
 }
 
 function LatencyLink({
@@ -83,14 +100,15 @@ function LatencyLink({
   stacked?: boolean;
   className?: string;
 }) {
-  if (!provider.dataProvider) return null;
+  if (!provider.dataProvider || !provider.dataRegion) return null;
   const measured = latency !== undefined;
+  const region = rpcRegionBadge(provider.dataRegion);
   return (
     <Link
-      href={rpcDataHref(provider.dataProvider)}
+      href={rpcDataHref(provider.dataProvider, provider.dataRegion)}
       aria-label={
         measured
-          ? `${medianLabel}: ${Math.round(latency)} ms, ${provider.name}`
+          ? `${medianLabel}${region ? ` (${region})` : ""}: ${Math.round(latency)} ms, ${provider.name}`
           : `${label}: ${provider.name}`
       }
       className={`group/latency inline-flex text-xs text-nd-mid-em-text hover:text-nd-highlight-green ${stacked ? "flex-col items-start gap-1.5 font-brand" : "items-baseline gap-1.5 font-brand-mono"} ${focus} ${className}`}
@@ -112,7 +130,7 @@ function LatencyLink({
                 : "ms-1"
             }
           >
-            ms
+            ms{region && ` · ${region}`}
           </span>
         </bdi>
       )}
@@ -256,11 +274,13 @@ export function RpcProviderDirectory({
   const [diffOnly, setDiffOnly] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [resultAnnouncement, setResultAnnouncement] = useState("");
-  // One request covers every card; without it the links simply stay unlabelled.
-  const { data: latencyFor } = useSWR(RPC_LATENCY_URL, fetchRpcLatency, {
-    revalidateOnFocus: false,
-    shouldRetryOnError: false,
-  });
+  // One request per benchmark region covers every card; without one the
+  // links simply stay unlabelled.
+  const { data: latencyByRegion } = useSWR(
+    RPC_LATENCY_REGIONS,
+    fetchRpcLatency,
+    { revalidateOnFocus: false, shouldRetryOnError: false },
+  );
   const latencyLink = (
     provider: RpcProvider,
     className?: string,
@@ -271,7 +291,7 @@ export function RpcProviderDirectory({
       provider={provider}
       label={copy.latencyData}
       medianLabel={copy.latencyMedian}
-      latency={latencyFor?.(provider.dataProvider)}
+      latency={rpcProviderLatency(latencyByRegion, provider)}
       className={className}
     />
   );
@@ -1298,7 +1318,7 @@ export function RpcProviderDirectory({
         )}
         <p className="nd-body-s !mt-6 max-w-3xl text-nd-mid-em-text">
           {copy.sourceCaveat}
-          {latencyFor && <> {copy.latencyNote}</>}
+          {latencyByRegion && <> {copy.latencyNote}</>}
         </p>
       </Container>
     </section>
