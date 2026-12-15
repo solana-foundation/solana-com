@@ -82,23 +82,3 @@ demonstrate:
   transparent service status reporting.
 - **Compliance**: Review by the Solana Foundation to ensure technical, security,
   and operational standards are met.
-
-### Latency region
-
-The directory shows each benchmarked provider's median latency from Frankfurt
-(FRA). To show yours from another region, open a pull request that sets `region`
-on your entry in `RPC_DATA_PROVIDERS` in
-[`src/app/[locale]/rpc/providers.ts`](src/app/[locale]/rpc/providers.ts):
-
-```ts
-fluxrpc: { name: "FluxRPC", region: "ams" },
-```
-
-- Use a region the /data RPC tab reports for the default TSW infra: `ewr`,
-  `pit`, `lax`, `lon`, `fra`, `ams`, `tyo` or `sgp`. Type checks and tests
-  reject any other value.
-- Check your numbers first on
-  `https://solana.com/data?tab=rpc&providers=<name>&region=<region>`.
-- Only providers in the /data RPC benchmark show a latency value.
-- A non-default region is labelled next to the value (for example `1 ms · AMS`),
-  and the /data link opens in that region.
