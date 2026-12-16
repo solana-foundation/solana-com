@@ -1,6 +1,7 @@
 import {
   address,
   createClient,
+  createSolanaRpcSubscriptions,
   generateKeyPairSigner,
   lamports,
 } from "@solana/kit";
@@ -20,7 +21,7 @@ import {
   getMintToInstruction,
   getPreInitializeInstructionsForMintExtensions,
 } from "@solana-program/token-2022";
-import { buildTransferToWallet } from "./build-transfer-to-wallet";
+import { sendTokenTransfer } from "./send-token-transfer";
 
 // The SPL transfer hook example program, which runs any extra accounts the
 // mint's validation account lists.
@@ -120,19 +121,23 @@ await client.sendTransaction([
   }),
 ]);
 
-// Send to a wallet that has no token account for this mint.
-const instructions = await buildTransferToWallet({
-  rpc: client.rpc,
-  source,
-  mint: mint.address,
-  recipient: recipient.address,
-  owner: payer,
-  payer,
-  amount: 2_500n,
-  decimals: DECIMALS,
-});
-const { context } = await client.sendTransaction(instructions);
-console.log("Transaction Signature:", context.signature);
+const send = () =>
+  sendTokenTransfer({
+    rpc: client.rpc,
+    rpcSubscriptions: createSolanaRpcSubscriptions("ws://localhost:8900"),
+    source,
+    mint: mint.address,
+    recipient: recipient.address,
+    owner: payer,
+    feePayer: payer,
+    amount: 2_500n,
+    decimals: DECIMALS,
+  });
+
+// The first send goes to a wallet with no token account for this mint, so it
+// creates the ATA. The second goes to the ATA the first one created.
+console.log("New ATA:", await send());
+console.log("Existing ATA:", await send());
 
 const [destination] = await findAssociatedTokenPda({
   mint: mint.address,

@@ -16,7 +16,7 @@ related:
   - /developers/docs/tokens/extensions/confidential-transfer/integration-guide
 ---
 
-import BuildTransferToWallet from "/snippets/examples/cookbook/tokens/transfer-hook-to-new-wallet/build.mdx";
+import SendTokenTransfer from "/snippets/examples/cookbook/tokens/transfer-hook-to-new-wallet/send.mdx";
 
 ## Background
 
@@ -79,8 +79,10 @@ web3.js v3, and legacy web3.js.
   `@solana-program/token-2022`'s
   `getTransferCheckedWithTransferHookInstructionAsync`, legacy web3.js via
   `@solana/spl-token`'s `createTransferCheckedWithTransferHookInstruction`.
-- **Sending to a wallet with no token account yet** needs the `recipient` option
-  when the hook seeds an account from the destination's data. See
+- **Send to the recipient's wallet, not a token account.** Each function creates
+  the recipient's associated token account (ATA) idempotently in the same
+  transaction, and the Kit and web3.js v3 versions pass the `recipient` option
+  so hooks that read the destination resolve before the ATA exists. See
   [Sending to a wallet without a token account](#sending-to-a-wallet-without-a-token-account).
 - **Always simulate before sending.** A hook program can fail the transfer for
   any reason it defines (an allowlist check, a paused state, a missing
@@ -113,7 +115,10 @@ web3.js v3, and legacy web3.js.
 Every hook-enabled transfer has to do four things: detect that the mint has a
 transfer hook, resolve the extra accounts the hook's CPI needs, simulate, and
 only then send. Each function below does all four and is meant to be dropped in
-wherever your app currently builds a Token-2022 transfer.
+wherever your app currently builds a Token-2022 transfer. Each takes the
+recipient's wallet address, not a token account, and makes sure the recipient's
+ATA exists, since a wallet usually sends to a wallet that may not hold the token
+yet.
 
 ### Kit
 
@@ -122,111 +127,15 @@ The `@solana-program/token-2022` client resolves everything natively via
 detects whether a transfer hook is configured, resolves the
 `ExtraAccountMetaList`, and appends the hook's extra accounts. When the mint has
 no hook it returns a plain `transferChecked`, so the same call covers both cases
-with no bridging to the legacy client.
+with no bridging to the legacy client. The ATA create goes in the same
+transaction, and `recipient` lets the helper resolve hook accounts that read the
+destination before it exists.
 
-```ts send-transfer-hook-token-kit.ts
-import {
-  appendTransactionMessageInstructions,
-  assertIsTransactionWithBlockhashLifetime,
-  compileTransaction,
-  createTransactionMessage,
-  getBase64EncodedWireTransaction,
-  pipe,
-  sendAndConfirmTransactionFactory,
-  setTransactionMessageFeePayerSigner,
-  setTransactionMessageLifetimeUsingBlockhash,
-  signTransactionMessageWithSigners,
-  type Address,
-  type Rpc,
-  type RpcSubscriptions,
-  type SolanaRpcApi,
-  type SolanaRpcSubscriptionsApi,
-  type TransactionSigner
-} from "@solana/kit";
-import { getTransferCheckedWithTransferHookInstructionAsync } from "@solana-program/token-2022";
+<SendTokenTransfer />
 
-/**
- * Builds, simulates, and sends a Token-2022 transfer, resolving transfer
- * hook extra accounts when the mint requires them. Drop this in wherever
- * your app currently builds a Token-2022 transfer instruction with Kit.
- */
-export async function sendTokenTransfer({
-  rpc,
-  rpcSubscriptions,
-  source,
-  mint,
-  destination,
-  owner,
-  feePayer,
-  amount,
-  decimals
-}: {
-  rpc: Rpc<SolanaRpcApi>;
-  rpcSubscriptions: RpcSubscriptions<SolanaRpcSubscriptionsApi>;
-  source: Address;
-  mint: Address;
-  destination: Address;
-  owner: TransactionSigner; // Authority over the source token account.
-  feePayer: TransactionSigner;
-  amount: bigint;
-  decimals: number;
-}) {
-  // 1. Build the transfer instruction. When the mint has a transfer hook this
-  // fetches it, resolves the ExtraAccountMetaList, and appends the accounts the
-  // hook's CPI needs; when it doesn't, you get a plain transferChecked. Because
-  // it re-fetches the mint on every call, don't cache the result across sends
-  // -- the hook program and its extra accounts can both change.
-  const instruction = await getTransferCheckedWithTransferHookInstructionAsync(
-    { rpc },
-    {
-      source,
-      mint,
-      destination,
-      authority: owner,
-      amount,
-      decimals
-    }
-  );
-
-  const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
-  const message = pipe(
-    createTransactionMessage({ version: 0 }),
-    (tx) => setTransactionMessageFeePayerSigner(feePayer, tx),
-    (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
-    (tx) => appendTransactionMessageInstructions([instruction], tx)
-  );
-
-  // 2. Simulate before signing, so the user is never prompted to authorize a
-  // transfer the hook would reject. Compiling the message (rather than signing
-  // it) is enough to simulate, and sigVerify: false lets the network run it
-  // without signatures. This catches a hook rejecting the transfer (an
-  // allowlist check, a paused mint, ...) or a stale ExtraAccountMetaList before
-  // anyone signs or pays a fee.
-  const simulation = await rpc
-    .simulateTransaction(
-      getBase64EncodedWireTransaction(compileTransaction(message)),
-      { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true }
-    )
-    .send();
-  if (simulation.value.err) {
-    // The error can contain bigints, which JSON.stringify can't serialize.
-    const err = JSON.stringify(simulation.value.err, (_, value) =>
-      typeof value === "bigint" ? value.toString() : value
-    );
-    throw new Error(
-      `Transfer simulation failed: ${err}\n` + simulation.value.logs?.join("\n")
-    );
-  }
-
-  // 3. Sign only after a successful simulation, then send.
-  const signedMessage = await signTransactionMessageWithSigners(message);
-  assertIsTransactionWithBlockhashLifetime(signedMessage);
-  await sendAndConfirmTransactionFactory({ rpc, rpcSubscriptions })(
-    signedMessage,
-    { commitment: "confirmed" }
-  );
-}
-```
+The recorded output sends twice: once to a wallet with no token account for the
+mint, then again to the ATA the first send created. The mint's hook seeds a PDA
+from the destination's owner, so both sends depend on `recipient`.
 
 <Info>
   `getTransferCheckedWithTransferHookInstructionAsync` wraps the lower-level Kit
@@ -257,12 +166,17 @@ import {
   sendAndConfirmTransaction
 } from "@solana/web3.js";
 import { createSolanaRpc, type GetAccountInfoApi, type Rpc } from "@solana/kit";
-import { getTransferCheckedWithTransferHookInstructionAsync } from "@solana-program/token-2022";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenIdempotentInstructionAsync,
+  getTransferCheckedWithTransferHookInstructionAsync,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
 
 /**
- * Builds, simulates, and sends a Token-2022 transfer, resolving transfer
- * hook extra accounts when the mint requires them. Drop this in wherever
- * your app currently builds a Token-2022 transfer instruction directly.
+ * Builds, simulates, and sends a Token-2022 transfer to a wallet, creating
+ * the wallet's ATA if it doesn't exist yet and resolving transfer hook extra
+ * accounts when the mint requires them.
  */
 export async function sendTokenTransfer({
   connection,
@@ -270,7 +184,7 @@ export async function sendTokenTransfer({
   payer,
   source,
   mint,
-  destination,
+  recipient,
   owner,
   amount,
   decimals
@@ -280,29 +194,45 @@ export async function sendTokenTransfer({
   // for `connection.rpcEndpoint`; pass your own if `connection` relies on custom
   // headers, `fetch`, or `fetchMiddleware`, since those aren't carried over.
   rpc?: Rpc<GetAccountInfoApi>;
-  payer: Keypair; // Fee payer; can be the same signer as `owner`.
+  payer: Keypair; // Fee payer and ATA rent payer; can be the same as `owner`.
   source: PublicKey;
   mint: PublicKey;
-  destination: PublicKey;
+  recipient: PublicKey; // The wallet receiving the tokens.
   owner: Keypair; // Authority over the source token account.
   amount: bigint;
   decimals: number;
 }) {
-  // 1. Build the transfer instruction. When the mint has a transfer hook this
-  // fetches it, resolves the ExtraAccountMetaList, and appends the accounts the
-  // hook's CPI needs; when it doesn't, you get a plain transferChecked. Because
-  // it re-fetches the mint on every call, don't cache the result across sends
-  // -- the hook program and its extra accounts can both change.
-  const instruction = await getTransferCheckedWithTransferHookInstructionAsync(
+  const [destination] = await findAssociatedTokenPda({
+    mint: mint.toBase58(),
+    owner: recipient.toBase58(),
+    tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+  });
+
+  // 1. Create the recipient's ATA. Idempotent: a no-op if it already exists.
+  const createDestination =
+    await getCreateAssociatedTokenIdempotentInstructionAsync({
+      payer,
+      owner: recipient.toBase58(),
+      mint: mint.toBase58(),
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS
+    });
+
+  // 2. Build the transfer. When the mint has a transfer hook this fetches it,
+  // resolves the ExtraAccountMetaList, and appends the accounts the hook's CPI
+  // needs; when it doesn't, you get a plain transferChecked. `recipient` lets
+  // hook seeds that read the destination resolve before the ATA exists. It
+  // re-fetches the mint on every call, so don't cache the result across sends.
+  const transfer = await getTransferCheckedWithTransferHookInstructionAsync(
     { rpc },
     {
       source: source.toBase58(),
       mint: mint.toBase58(),
-      destination: destination.toBase58(),
+      destination,
       authority: owner,
       amount,
       decimals
-    }
+    },
+    { recipient: recipient.toBase58() }
   );
 
   const { blockhash, lastValidBlockHeight } =
@@ -311,9 +241,9 @@ export async function sendTokenTransfer({
     feePayer: payer.publicKey,
     blockhash,
     lastValidBlockHeight
-  }).add(instruction);
+  }).add(createDestination, transfer);
 
-  // 2. Simulate before signing, so the user is never prompted to authorize a
+  // 3. Simulate before signing, so the user is never prompted to authorize a
   // transfer the hook would reject. Simulating without signers runs the
   // transaction unsigned, which catches a hook rejecting the transfer (an
   // allowlist check, a paused mint, ...) or a stale ExtraAccountMetaList before
@@ -329,7 +259,7 @@ export async function sendTokenTransfer({
     );
   }
 
-  // 3. Sign and send only after a successful simulation.
+  // 4. Sign and send only after a successful simulation.
   return sendAndConfirmTransaction(connection, transaction, [payer, owner]);
 }
 ```
@@ -345,37 +275,64 @@ import {
   sendAndConfirmTransaction
 } from "@solana/web3.js";
 import {
+  createAssociatedTokenAccountIdempotentInstruction,
   createTransferCheckedInstruction,
   createTransferCheckedWithTransferHookInstruction,
+  getAssociatedTokenAddressSync,
   getMint,
   getTransferHook,
   TOKEN_2022_PROGRAM_ID
 } from "@solana/spl-token";
 
 /**
- * Builds, simulates, and sends a Token-2022 transfer, resolving transfer
- * hook extra accounts when the mint requires them. Drop this in wherever
- * your app currently builds a Token-2022 transfer instruction directly.
+ * Builds, simulates, and sends a Token-2022 transfer to a wallet, creating
+ * the wallet's ATA first if it doesn't exist yet and resolving transfer hook
+ * extra accounts when the mint requires them.
  */
 export async function sendTokenTransfer({
   connection,
   payer,
   source,
   mint,
-  destination,
+  recipient,
   owner,
   amount,
   decimals
 }: {
   connection: Connection;
-  payer: Signer; // Fee payer; can be the same signer as `owner`.
+  payer: Signer; // Fee payer and ATA rent payer; can be the same as `owner`.
   source: PublicKey;
   mint: PublicKey;
-  destination: PublicKey;
+  recipient: PublicKey; // The wallet receiving the tokens.
   owner: Signer; // Authority over the source token account.
   amount: bigint;
   decimals: number;
 }) {
+  // 0. Create the recipient's ATA in its own transaction if it's missing.
+  // @solana/spl-token has no `recipient` option, so hook resolution below
+  // fails if the destination doesn't exist yet and the hook reads its data.
+  const destination = getAssociatedTokenAddressSync(
+    mint,
+    recipient,
+    false,
+    TOKEN_2022_PROGRAM_ID
+  );
+  if (!(await connection.getAccountInfo(destination, "confirmed"))) {
+    await sendAndConfirmTransaction(
+      connection,
+      new Transaction().add(
+        createAssociatedTokenAccountIdempotentInstruction(
+          payer.publicKey,
+          destination,
+          recipient,
+          mint,
+          TOKEN_2022_PROGRAM_ID
+        )
+      ),
+      [payer]
+    );
+  }
+
   // 1. Re-check for a transfer hook on every send. The hook program and its
   // extra accounts can both change, so don't cache this across transfers.
   const mintInfo = await getMint(
@@ -443,45 +400,40 @@ export async function sendTokenTransfer({
 
 ### Sending to a wallet without a token account
 
-A wallet usually sends to another wallet's address, and that wallet may not
-have an associated token account (ATA) for the mint yet. The usual pattern is to
-create the ATA idempotently in the same transaction, just before the transfer.
-That works onchain for every hook, because the hook reads the destination after
-the create instruction has run.
-
-Client-side resolution is where it can fail. If the hook seeds one of its extra
-accounts from the destination's data (a PDA keyed on the destination's owner is
-the common case), the client has to read that data to derive the address, and
-the destination doesn't exist yet. Resolution then throws before the
-transaction is built:
+All three functions above create the recipient's ATA as part of the send. The
+create works onchain for every hook, because the hook reads the destination
+after the create instruction has run. Client-side resolution is where it can
+fail. If the hook seeds one of its extra accounts from the destination's data (a
+PDA keyed on the destination's owner is the common case), the client has to read
+that data to derive the address, and the destination doesn't exist yet:
 
 ```text
 Invalid transfer hook seed: account <destination> required by an account-data seed was not found
 ```
 
-`@solana-program/token-2022` 0.20.1 and later handle this with a `recipient`
-option, the wallet that owns the destination ATA. The helper checks that
-`destination` is that wallet's ATA, then resolves seeds against the account
-state the ATA program writes when it creates the account. When the ATA already
-exists it uses the onchain data instead, so passing `recipient` is safe on every
-send to an ATA.
+The `recipient` option in `@solana-program/token-2022` 0.20.1 and later fixes
+this. The helper checks that `destination` is the recipient's ATA, then resolves
+seeds against the account state the ATA program writes when it creates the
+account. When the ATA already exists it uses the onchain data instead, so the
+Kit and web3.js v3 functions pass it on every send. What it costs:
 
-<BuildTransferToWallet />
+- One extra `getAccountInfo` on the destination per send.
+- `destination` has to be the recipient's ATA, or the helper throws. To send to
+  a token account set up with `initializeAccount3`, drop the create instruction
+  and the `recipient` option, and make sure the account exists before you build
+  the transfer.
+- It resolves against the account as it's created. An instruction between the
+  create and the transfer that changes the destination (thawing it, say) isn't
+  reflected.
 
-Simulate the transaction before sending it, as `sendTokenTransfer` does above.
-The output is from a run that sends to a new wallet on a mint whose hook seeds a
-PDA from the destination's owner.
-
-On web3.js v3 the same calls work with base58 addresses, as in the web3.js v3
-function above. `@solana/spl-token` has no equivalent option: on legacy
-web3.js, create the ATA in its own transaction
-(`createAssociatedTokenAccountIdempotentInstruction`) and send the transfer
-once it confirms.
-
-`recipient` covers ATAs only. The helper throws if `destination` isn't the
-recipient's ATA. A non-ATA destination (one set up with `initializeAccount3`)
-has to exist before the transfer is built, or have its extra accounts derived
-by hand.
+`@solana/spl-token` has no equivalent option, which is why the legacy function
+creates the ATA in its own transaction first. Neither does Rust:
+`spl-token-2022`'s offchain `add_extra_account_metas` reads account data through
+the `fetch_account_data_fn` closure you pass it and fails with
+`AccountDataNotFound` when the destination doesn't exist. From Rust, create the
+ATA in a separate transaction, or have your closure return the bytes the new
+ATA will hold. If you build that, consider contributing it to
+[token-2022](https://github.com/solana-program/token-2022).
 
 ## Detecting the extension
 
