@@ -23,7 +23,7 @@ const DOCS = "/developers/docs/migrate-to-solana";
  * titles match the docs pages.
  */
 export const CHAIN_GUIDES: {
-  key: "ethereum" | "cosmos";
+  key: "ethereum" | "cosmos" | "starknet";
   url: string;
   guides: { title: string; url: string }[];
 }[] = [
@@ -49,6 +49,18 @@ export const CHAIN_GUIDES: {
       {
         title: "Bridge a running app chain over IBC",
         url: `${DOCS}/cosmos/app-chain/ibc-bridge`,
+      },
+    ],
+  },
+  {
+    key: "starknet",
+    url: `${DOCS}/starknet/complete-guide`,
+    guides: [
+      { title: "Complete guide", url: `${DOCS}/starknet/complete-guide` },
+      { title: "Privacy and ZK", url: `${DOCS}/starknet/privacy` },
+      {
+        title: "Signatures and cryptography",
+        url: `${DOCS}/starknet/cryptography`,
       },
     ],
   },
