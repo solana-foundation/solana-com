@@ -147,6 +147,13 @@ export const PARTNERS: MigrationPartner[] = [
     supports: ["engineering"],
   },
   {
+    id: "exo",
+    name: "Exo Technologies",
+    url: "https://exotechnologies.xyz",
+    supports: ["engineering"],
+    companyId: "exo-technologies",
+  },
+  {
     id: "ottersec",
     hidden: true,
     name: "OtterSec",
