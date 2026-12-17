@@ -47,9 +47,9 @@ const assetBaseUrl = siteUrl.replace(/\/accelerate$/, "");
 
 export const config = {
   siteMetadata: {
-    title: `Solana Accelerate 2026`,
-    description: `Solana Accelerate brings together the global Solana community at events in Hong Kong and Miami in 2026.`,
-    shortDescription: `Solana Accelerate 2026 — Global event series`,
+    title: `Solana Accelerate`,
+    description: `Solana Accelerate brings the Solana community together at events around the world. The 2027 series opens in Hong Kong on February 2–3.`,
+    shortDescription: `Solana Accelerate — Global event series`,
     keywords: [
       "Solana",
       "blockchain",
@@ -75,6 +75,18 @@ export const config = {
   },
   siteIcon: faviconPng.src,
   events: {
+    hongKong2027: {
+      name: "Solana Accelerate Hong Kong",
+      location: {
+        name: "Hong Kong Convention & Exhibition Centre",
+        city: "Hong Kong",
+        address: "1 Expo Drive, Wan Chai, Hong Kong",
+      },
+      startDate: "2027-02-02",
+      endDate: "2027-02-03",
+      description:
+        "Solana Accelerate returns to Hong Kong on 2–3 February 2027 at the Hong Kong Convention & Exhibition Centre.",
+    },
     hongKong: {
       name: "Solana Accelerate APAC",
       location: {
