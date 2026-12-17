@@ -125,6 +125,8 @@ export function SolanaDataDashboard() {
     grpcCloudProvider,
     grpcStream,
     grpcCommitment,
+    grpcSort,
+    grpcSortDirection,
     setQueryString,
   } = useDashboardQueryParams();
   const isRpcTab = activeTab === "rpc";
@@ -522,6 +524,8 @@ export function SolanaDataDashboard() {
               timeframe={rpcTimeframe}
               generatedAt={data?.generatedAt}
               selectedProviders={selectedProviders}
+              sortKey={grpcSort}
+              direction={grpcSortDirection}
               isLoading={isInitialLoading}
               isRefreshing={isRefreshing}
               onRegionChange={(region) => updateQuery({ grpcRegion: region })}
@@ -543,6 +547,9 @@ export function SolanaDataDashboard() {
                 updateQuery({ grpcCommitment: commitment })
               }
               onProvidersChange={(providers) => updateQuery({ providers })}
+              onSortChange={(grpcSort, grpcSortDirection) =>
+                updateQuery({ grpcSort, grpcSortDirection })
+              }
             />
           ) : (
             <>

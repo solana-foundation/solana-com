@@ -16,6 +16,41 @@ export type GrpcSortKey = "provider" | GrpcTableMetric;
 // The default ranking has no column of its own, so no header shows a sort arrow.
 export type GrpcSortState = GrpcSortKey | "ranking";
 export const defaultGrpcSortKey: GrpcSortState = "ranking";
+export const defaultGrpcSortDirection: GrpcSortDirection = "ascending";
+export type GrpcSortDirection = "ascending" | "descending";
+// Column names carry spaces and capitals, so the URL uses short slugs instead.
+const grpcSortParams: Record<string, GrpcSortState> = {
+  ranking: "ranking",
+  provider: "provider",
+  avg: "Avg",
+  p50: "P50",
+  p95: "P95",
+  p99: "P99",
+  miss: "Miss Rate",
+  downtime: "Downtime",
+  reconnects: "Reconnects",
+};
+
+export function parseGrpcSort(value: string | null): GrpcSortState {
+  const key = value?.toLowerCase() ?? "";
+  return Object.prototype.hasOwnProperty.call(grpcSortParams, key)
+    ? grpcSortParams[key]!
+    : defaultGrpcSortKey;
+}
+
+export function parseGrpcSortDirection(
+  value: string | null,
+): GrpcSortDirection {
+  if (value === "desc") return "descending";
+  if (value === "asc") return "ascending";
+  return defaultGrpcSortDirection;
+}
+
+export function getGrpcSortParam(sort: GrpcSortState) {
+  return Object.keys(grpcSortParams).find(
+    (key) => grpcSortParams[key] === sort,
+  );
+}
 export type GrpcProviderItem = {
   provider: string;
   values: Record<GrpcTableMetric, number | null>;
