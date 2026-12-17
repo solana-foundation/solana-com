@@ -983,6 +983,23 @@ export const chartDefinitions = [
     ],
   },
   {
+    id: "dex-traders",
+    tab: "defi",
+    title: "DEX Traders",
+    valueLabel: "Count",
+    metrics: ["DEX Traders"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: averagePeriodViews,
+    methodology: [
+      {
+        provider: "Allium",
+        description:
+          "Unique Solana DEX swap initiators; no bot filter applied.",
+      },
+    ],
+  },
+  {
     id: "dex-count",
     tab: "defi",
     title: "DEX Count",
@@ -1004,23 +1021,6 @@ export const chartDefinitions = [
         provider: "DeFiLlama",
         description:
           "Spot DEX protocols with volume adapters and non-zero Solana trading activity.",
-      },
-    ],
-  },
-  {
-    id: "dex-traders",
-    tab: "defi",
-    title: "DEX Traders",
-    valueLabel: "Count",
-    metrics: ["DEX Traders"],
-    aggregation: "avg",
-    seriesField: "provider",
-    periodViews: averagePeriodViews,
-    methodology: [
-      {
-        provider: "Allium",
-        description:
-          "Unique Solana DEX swap initiators; no bot filter applied.",
       },
     ],
   },
