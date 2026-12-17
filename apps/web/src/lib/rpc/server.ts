@@ -41,6 +41,7 @@ export const rpcLatencyProviders = [
   "alchemy",
   "carbium",
   "chainstack",
+  "erpc",
   "fluxrpc",
   "helius",
   "quicknode",

@@ -354,6 +354,13 @@ describe("available providers", () => {
       {
         date: "2026-06-01",
         metricName: "RPC Avg Latency",
+        providerName: "erpc",
+        unit: "Milliseconds",
+        value: 1,
+      },
+      {
+        date: "2026-06-01",
+        metricName: "RPC Avg Latency",
         providerName: "fluxrpc",
         unit: "Milliseconds",
         value: 1,
@@ -373,6 +380,7 @@ describe("available providers", () => {
       "Chainstack",
       "DeFiLlama",
       "Dune",
+      "eRPC",
       "FluxRPC",
     ]);
   });
