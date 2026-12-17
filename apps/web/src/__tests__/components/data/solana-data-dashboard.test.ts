@@ -191,6 +191,16 @@ describe("provider query state", () => {
     expect(parseGrpcSortDirection("sideways")).toBe("ascending");
   });
 
+  it("drops the gRPC table's sort when moving to another tab", () => {
+    const params = new URLSearchParams("tab=grpc&sort=p95&dir=asc");
+
+    applyQueryUpdates(params, { tab: "network" }, availableProviders);
+
+    expect(params.get("tab")).toBe("network");
+    expect(params.has("sort")).toBe(false);
+    expect(params.has("dir")).toBe(false);
+  });
+
   it("keeps the provider selection when the tab doesn't change", () => {
     const params = new URLSearchParams("tab=overview&providers=Allium");
 

@@ -31,6 +31,8 @@ export function applyQueryUpdates(
 
     if (currentTab !== updates.tab) {
       params.delete("providers");
+      params.delete("sort");
+      params.delete("dir");
     }
 
     params.set("tab", updates.tab);
