@@ -1,0 +1,384 @@
+---
+title: "Assinaturas e criptografia: da Starknet para a Solana"
+sidebarTitle: "Assinaturas e criptografia"
+description: "Compare esquemas de assinatura, verificação de assinaturas em programas, assinatura de mensagens, hashes e curvas na Starknet e na Solana."
+type: guide
+---
+
+As contas da Starknet verificam as próprias assinaturas e usam hash com Pedersen e Poseidon sobre o corpo Stark. A Solana verifica assinaturas Ed25519 no runtime e oferece um conjunto diferente de hashes e curvas. Este guia mapeia cada primitiva e mostra como um programa verifica uma assinatura.
+
+## Visão geral [#at-a-glance]
+
+Encontre a primitiva que você usa na Starknet e depois leia a seção sobre o que muda.
+
+| Necessidade | Starknet | Solana |
+| --- | --- | --- |
+| [Assinaturas de transação](#signing-model) | Verificadas pelo contrato da conta. Geralmente ECDSA na curva Stark. | Verificadas pelo runtime. Sempre Ed25519. |
+| [Verificação de assinatura em um contrato](#verify-in-program) | `is_valid_signature` ou uma verificação ECDSA em Cairo | Uma instrução de precompile mais introspecção de instruções |
+| [Assinatura de mensagens](#messages) | Dados tipados SNIP-12 | Assinatura de mensagens offchain |
+| [Passkeys](#verify-in-program) | secp256r1 no contrato da conta | O precompile secp256r1 e um programa de carteira |
+| [Hash compatível com ZK](#hashes) | Pedersen e Poseidon sobre o corpo Stark | Poseidon sobre BN254 |
+| [Hashes gerais](#hashes) | Keccak-256 e SHA-256 | SHA-256, Keccak-256 e Blake3 |
+| [Verificação de provas](#curves) | Groth16 e UltraHonk com Garaga | Groth16 sobre BN254 |
+
+## Quem verifica a assinatura [#signing-model]
+
+A maior diferença está em onde a verificação de assinatura acontece. Na Starknet, ela é código de contrato que você pode substituir. Na Solana, ela faz parte do runtime.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- O `__validate__` do contrato da conta verifica a assinatura.
+- O esquema é o que esse contrato implementar.
+- Uma conta pode trocar sua chave e manter o endereço.
+- Uma única conta assina uma transação.
+
+</Card>
+<Card title="Solana">
+
+- O runtime verifica todas as assinaturas antes de qualquer programa ser executado.
+- As assinaturas são Ed25519, e o endereço de uma carteira é a sua chave pública.
+- Uma carteira keypair não pode trocar sua chave. Mova os ativos para um novo endereço.
+- Uma transação pode ter vários signatários, e um deles paga a taxa.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Regras personalizadas exigem um programa de carteira**
+
+Rotação de chaves, guardiões, limites de gastos e outros esquemas de assinatura são recursos de um programa de carteira inteligente, que mantém fundos em uma PDA e decide quando assinar em nome dela. Veja [carteiras inteligentes com PDAs](/developers/docs/migrate-to-solana/ethereum/standards/erc4337) e [contas e carteiras](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts).
+
+</Note>
+
+## Verificar uma assinatura em um programa [#verify-in-program]
+
+Um contrato Cairo verifica uma assinatura chamando `is_valid_signature` em uma conta, ou com as funções ECDSA e secp256 da biblioteca principal. Um programa da Solana não verifica assinaturas por conta própria. A transação inclui uma instrução para um [precompile](/developers/docs/core/programs/precompiles), e o programa confirma que essa instrução está presente:
+
+<Steps>
+<Step title="Adicione uma instrução de precompile">
+
+O cliente coloca a assinatura, a chave pública e a mensagem em uma instrução para o precompile.
+
+</Step>
+<Step title="O runtime a verifica">
+
+Se a assinatura for inválida, toda a transação falha.
+
+</Step>
+<Step title="Sua instrução é executada">
+
+Ela carrega a instrução do precompile por meio da [introspecção de instruções](/developers/docs/core/instructions/instruction-introspection).
+
+</Step>
+<Step title="Verifique o que foi assinado">
+
+Compare a chave pública e a mensagem com os valores que seu programa espera.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Verificação de uma assinatura dentro de uma transação.</p>
+
+| Precompile | Curva | Use para |
+| --- | --- | --- |
+| Programa Ed25519 | Ed25519 | Assinaturas de chaves da Solana, como uma ordem assinada ou uma atestação de backend. |
+| Programa Secp256k1 | secp256k1 | Assinaturas de chaves da Ethereum. |
+| Programa Secp256r1 | secp256r1 (P-256) | Passkeys e enclaves seguros. Verifica até 8 assinaturas por instrução. |
+
+<Warning>
+
+**Verifique o que foi assinado**
+
+Um precompile prova que determinada chave assinou determinados bytes, e esses bytes podem vir de qualquer instrução da transação. Confirme que a instrução contém o número de assinaturas esperado e que o índice de instrução de cada offset aponta para a própria instrução de verificação. Cada precompile codifica isso de forma diferente, por isso consulte a [referência de precompiles](/developers/docs/core/programs/precompiles) do que você usa. Depois, compare a chave pública e a mensagem nesses offsets com os valores esperados e vincule a mensagem ao seu programa e às suas contas. Uma expiração, por si só, não impede replay, porque a mesma mensagem pode ser enviada novamente até expirar. Registre um nonce ou outro estado que marque cada mensagem como usada e adicione uma expiração se a autorização deve caducar. Precompiles não podem ser chamados por meio de uma CPI, portanto a instrução deve estar no nível superior da transação.
+
+</Warning>
+
+### O programa
+
+Esta função substitui uma verificação `is_valid_signature`. Ela lê a instrução Ed25519 colocada antes da atual e verifica todos os campos. O `anchor-lang` não reexporta esses helpers, então adicione os crates `solana-instructions-sysvar` e `solana-sdk-ids`:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+Uma instrução que a utiliza lista o sysvar Instructions, verificado pelo seu endereço. Ela verifica se o signatário é o proprietário armazenado na conta sobre a qual a permissão atua, e se a mensagem assinada nomeia essa conta. Também cria uma conta por proprietário e nonce. O `init` falha se essa conta já existir, de modo que cada mensagem assinada é executada apenas uma vez:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### O cliente
+
+O Kit não tem helper para instruções Ed25519, então o cliente monta os bytes manualmente. O proprietário pode assinar bytes brutos ou uma mensagem offchain. Com bytes brutos, o programa compara a mensagem diretamente, como acima. Com uma mensagem offchain, os bytes assinados incluem um envelope, então passe a mensagem completa para a instrução de verificação e faça o parsing dela no programa:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**Habilite os precompiles no LiteSVM**
+
+O LiteSVM carrega os programas Ed25519, secp256k1 e secp256r1 somente quando o recurso `precompiles` está ativado: `litesvm = { version = "0.18", features = ["precompiles"] }`. Sem ele, uma transação com uma instrução de verificação falha com `InvalidProgramForExecution` e sem logs do programa.
+
+</Note>
+
+## Assine mensagens offchain [#messages]
+
+Os dados tipados SNIP-12 tornam-se [assinatura de mensagens offchain](/developers/docs/frontend/messages-and-auth) na Solana. Use-a para autenticar usuários, registrar consentimento ou autorizar uma ação offchain, como uma ordem.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- A carteira assina um hash de dados tipados SNIP-12.
+- A verificação exige uma chamada RPC ao `is_valid_signature` da conta.
+- A assinatura é um array de elementos de campo cujo formato depende da conta.
+
+</Card>
+<Card title="Solana">
+
+- A carteira assina uma mensagem offchain ou, como alternativa, bytes brutos.
+- A verificação é uma checagem Ed25519 local, sem chamada RPC.
+- A assinatura tem sempre 64 bytes.
+
+</Card>
+</Columns>
+
+## Assinaturas da Starknet na Solana [#starknet-signatures]
+
+Durante uma migração, você pode querer que a Solana aceite algo que uma conta da Starknet assinou, como uma reivindicação de saldo. O runtime da Solana não tem suporte para a curva Stark, e uma assinatura da Starknet só tem significado para o contrato de conta que a valida. Não a verifique em um programa.
+
+<Note>
+
+**Verifique offchain e depois atteste**
+
+Verifique a assinatura na conta da Starknet com `is_valid_signature` e depois leve o resultado para a Solana em uma forma que um programa possa verificar: uma assinatura Ed25519 do seu backend ou uma raiz de Merkle de reivindicações verificadas. Veja [como migrar seu token e seus usuários](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users).
+
+</Note>
+
+## Hashes [#hashes]
+
+Os hashes na Solana são [syscalls](/developers/docs/core/programs/syscall-reference). Não há syscall de Pedersen, e o Poseidon usa um campo diferente, portanto os hashes Pedersen e Poseidon da Starknet não podem ser reproduzidos com os hashes nativos da Solana. SHA-256 e Keccak-256 produzem o mesmo resultado para os mesmos bytes de entrada.
+
+| Hash | Starknet | Solana | Crate Rust |
+| --- | --- | --- | --- |
+| Pedersen | Endereços de contratos e caminhos de armazenamento | Sem syscall | Nenhum no SDK da Solana |
+| Poseidon | Sobre o campo Stark | `sol_poseidon`, sobre BN254 | `solana-poseidon` |
+| Keccak-256 | Uma syscall, e `sn_keccak` para seletores | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | Uma syscall | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | Blake3, com `sol_blake3` | `solana-blake3-hasher` |
+
+<Warning>
+
+**Recalcule todos os hashes**
+
+Reconstrua árvores de Merkle, commitments e nullifiers com um hash compatível com a Solana e regenere todas as raízes que publicar. Se um circuito e um programa precisam concordar quanto ao hash, use Poseidon sobre BN254 em ambos.
+
+</Warning>
+
+## Curvas e sistemas de prova [#curves]
+
+A Solana expõe operações de curva como syscalls, o que torna a verificação de provas viável em termos de custo. Algumas dependem de feature gates, portanto confirme o que está ativo no seu cluster na [referência de syscalls](/developers/docs/core/programs/syscall-reference).
+
+| Curva | Na Solana | Use para |
+| --- | --- | --- |
+| BN254 (alt_bn128) | Syscalls para adição de pontos, multiplicação e verificações de pairing | Verificação Groth16. Veja [Noir com Sunspot](/developers/docs/migrate-to-solana/starknet/privacy#noir). |
+| Curve25519 e Ristretto | Syscalls para operações de grupo e multiplicação multiescalar | Criptografia ElGamal, como usada pelo Confidential Balances. |
+| secp256k1 | Uma syscall de recuperação e um precompile | Recuperação de chaves públicas no estilo Ethereum. |
+| Curva Stark | Não disponível | Veja [Assinaturas Starknet na Solana](#starknet-signatures). |
+
+## Lista de verificação da portabilidade [#checklist]
+
+Confira cada item em relação aos seus contratos e ao código do seu cliente.
+
+- Liste todos os pontos em que um contrato verifica uma assinatura e mova cada um deles para uma instrução de precompile.
+- Bloqueie o replay de toda mensagem assinada que um programa aceita, usando um nonce ou outro estado que o programa marque como usado. Adicione uma expiração onde uma autorização deva caducar.
+- Em cada instrução de verificação, confirme que o índice de instrução de cada offset aponta para essa instrução.
+- Substitua a assinatura SNIP-12 no seu app pela assinatura de mensagens offchain.
+- Substitua Pedersen e Poseidon sobre o campo Stark e regenere as raízes e os commitments armazenados.
+- Decida se os usuários precisam de rotação de chaves ou de passkeys e, se precisarem, escolha um programa de carteira.
+- Verifique as assinaturas Starknet offchain durante a migração, nunca em um programa.
+
+## Próximos passos [#next-steps]
+
+<Columns cols={3}>
+<Card title="Guia completo" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+Mapeie contratos, contas, taxas e ferramentas para a Solana.
+
+</Card>
+<Card title="Privacidade e ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Porte as integrações Tongo, STRK20 e Garaga.
+
+</Card>
+<Card title="EIP-712 na Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Assine mensagens tipadas e verifique-as em um programa.
+
+</Card>
+</Columns>
+
+## Referência de criptografia da Solana [#resources]
+
+<Columns cols={3}>
+<Card title="Programas precompilados" href="/developers/docs/core/programs/precompiles" arrow>
+
+Verifique assinaturas Ed25519, secp256k1 e secp256r1.
+
+</Card>
+<Card title="Referência de syscalls" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+Veja as syscalls de hash e de curva disponíveis para programas.
+
+</Card>
+<Card title="Mensagens e autenticação" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+Assine e verifique mensagens offchain com uma carteira.
+
+</Card>
+</Columns>

@@ -1,0 +1,384 @@
+---
+title: "Chữ ký và mật mã học: từ Starknet đến Solana"
+sidebarTitle: "Chữ ký và mật mã học"
+description: "So sánh các lược đồ chữ ký, xác minh chữ ký trong chương trình, ký thông điệp, hàm băm và đường cong trên Starknet và Solana."
+type: guide
+---
+
+Tài khoản Starknet tự xác minh chữ ký của mình và băm bằng Pedersen và Poseidon trên trường Stark. Solana xác minh chữ ký Ed25519 trong runtime và cung cấp một tập hàm băm và đường cong khác. Hướng dẫn này đối chiếu từng nguyên thủy mật mã và chỉ ra cách một chương trình xác minh chữ ký.
+
+## Tổng quan nhanh [#at-a-glance]
+
+Hãy tìm nguyên thủy mật mã bạn dùng trên Starknet, sau đó đọc phần tương ứng để biết điều gì thay đổi.
+
+| Nhu cầu | Starknet | Solana |
+| --- | --- | --- |
+| [Chữ ký giao dịch](#signing-model) | Được hợp đồng tài khoản xác minh. Thường là ECDSA trên đường cong Stark. | Được runtime xác minh. Luôn là Ed25519. |
+| [Kiểm tra chữ ký trong hợp đồng](#verify-in-program) | `is_valid_signature` hoặc kiểm tra ECDSA trong Cairo | Một lệnh precompile cùng với instruction introspection |
+| [Ký thông điệp](#messages) | Dữ liệu có kiểu SNIP-12 | Ký thông điệp ngoài chuỗi (offchain) |
+| [Passkey](#verify-in-program) | secp256r1 trong hợp đồng tài khoản | Precompile secp256r1 và một chương trình ví |
+| [Hàm băm thân thiện với ZK](#hashes) | Pedersen và Poseidon trên trường Stark | Poseidon trên BN254 |
+| [Hàm băm thông dụng](#hashes) | Keccak-256 và SHA-256 | SHA-256, Keccak-256 và Blake3 |
+| [Xác minh bằng chứng](#curves) | Groth16 và UltraHonk với Garaga | Groth16 trên BN254 |
+
+## Ai kiểm tra chữ ký [#signing-model]
+
+Khác biệt lớn nhất là nơi việc kiểm tra chữ ký diễn ra. Trên Starknet, đó là mã hợp đồng mà bạn có thể thay thế. Trên Solana, đó là một phần của runtime.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- `__validate__` của hợp đồng tài khoản kiểm tra chữ ký.
+- Lược đồ chữ ký là bất cứ thứ gì hợp đồng đó triển khai.
+- Tài khoản có thể xoay vòng khóa mà vẫn giữ nguyên địa chỉ.
+- Một tài khoản ký một giao dịch.
+
+</Card>
+<Card title="Solana">
+
+- Runtime xác minh mọi chữ ký trước khi bất kỳ chương trình nào chạy.
+- Chữ ký là Ed25519, và địa chỉ ví chính là khóa công khai của nó.
+- Ví keypair không thể xoay vòng khóa. Hãy chuyển tài sản sang một địa chỉ mới.
+- Một giao dịch có thể có nhiều người ký, và một trong số họ trả phí.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Quy tắc tùy chỉnh cần một chương trình ví**
+
+Xoay vòng khóa, người giám hộ, hạn mức chi tiêu và các lược đồ chữ ký khác là tính năng của chương trình ví thông minh, chương trình này giữ tiền trong một PDA và quyết định khi nào ký thay cho PDA đó. Xem [ví thông minh với PDA](/developers/docs/migrate-to-solana/ethereum/standards/erc4337) và [tài khoản và ví](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts).
+
+</Note>
+
+## Xác minh chữ ký trong chương trình [#verify-in-program]
+
+Hợp đồng Cairo xác minh chữ ký bằng cách gọi `is_valid_signature` trên một tài khoản, hoặc bằng các hàm ECDSA và secp256 trong thư viện lõi. Chương trình Solana không tự xác minh chữ ký. Giao dịch bao gồm một lệnh gửi đến một [precompile](/developers/docs/core/programs/precompiles), và chương trình xác nhận rằng lệnh đó có mặt:
+
+<Steps>
+<Step title="Thêm một lệnh precompile">
+
+Client đặt chữ ký, khóa công khai và thông điệp vào một lệnh gửi đến precompile.
+
+</Step>
+<Step title="Runtime xác minh lệnh đó">
+
+Nếu chữ ký không hợp lệ, toàn bộ giao dịch sẽ thất bại.
+
+</Step>
+<Step title="Lệnh của bạn chạy">
+
+Lệnh này tải lệnh precompile thông qua [instruction introspection](/developers/docs/core/instructions/instruction-introspection).
+
+</Step>
+<Step title="Kiểm tra nội dung đã được ký">
+
+So sánh khóa công khai và thông điệp với các giá trị mà chương trình của bạn mong đợi.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Xác minh chữ ký bên trong một giao dịch.</p>
+
+| Precompile | Đường cong | Dùng cho |
+| --- | --- | --- |
+| Chương trình Ed25519 | Ed25519 | Chữ ký từ khóa Solana, chẳng hạn như lệnh đặt hàng đã ký hoặc xác nhận từ backend. |
+| Chương trình Secp256k1 | secp256k1 | Chữ ký từ khóa Ethereum. |
+| Chương trình Secp256r1 | secp256r1 (P-256) | Passkey và secure enclave. Xác minh tối đa 8 chữ ký cho mỗi lệnh. |
+
+<Warning>
+
+**Kiểm tra nội dung đã được ký**
+
+Precompile chứng minh rằng một khóa nào đó đã ký một số byte, và các byte đó có thể đến từ bất kỳ instruction nào trong giao dịch. Hãy xác nhận rằng instruction chứa đúng số chữ ký bạn mong đợi, và chỉ số instruction của mỗi offset trỏ đến chính instruction xác minh. Mỗi precompile mã hóa phần này theo cách khác nhau, vì vậy hãy xem [tài liệu tham khảo về precompile](/developers/docs/core/programs/precompiles) cho loại bạn dùng. Sau đó, so sánh khóa công khai và thông điệp tại các offset đó với các giá trị bạn mong đợi, và gắn thông điệp với chương trình cùng các tài khoản của bạn. Chỉ riêng thời hạn hết hiệu lực không ngăn được tấn công phát lại, vì cùng một thông điệp có thể được gửi lại cho đến khi hết hạn. Hãy ghi lại một nonce hoặc trạng thái khác để đánh dấu mỗi thông điệp là đã dùng, và thêm thời hạn hết hiệu lực nếu việc ủy quyền cần hết hạn. Không thể gọi precompile thông qua CPI, vì vậy instruction phải nằm ở cấp cao nhất của giao dịch.
+
+</Warning>
+
+### Chương trình
+
+Hàm này thay thế một bước kiểm tra `is_valid_signature`. Nó đọc instruction Ed25519 được đặt trước instruction hiện tại và kiểm tra mọi trường. `anchor-lang` không re-export các hàm hỗ trợ này, vì vậy hãy thêm các crate `solana-instructions-sysvar` và `solana-sdk-ids`:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+Một instruction sử dụng hàm này sẽ liệt kê sysvar Instructions, được kiểm tra bằng địa chỉ của nó. Instruction kiểm tra rằng người ký là chủ sở hữu được lưu trong tài khoản mà permit tác động lên, và thông điệp được ký nêu tên tài khoản đó. Nó cũng tạo một tài khoản cho mỗi chủ sở hữu và nonce. `init` sẽ thất bại nếu tài khoản đó đã tồn tại, nên mỗi thông điệp đã ký chỉ chạy một lần:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### Client
+
+Kit không có hàm hỗ trợ cho các instruction Ed25519, vì vậy client tự sắp xếp các byte. Chủ sở hữu có thể ký các byte thô hoặc một offchain message. Với byte thô, chương trình so sánh trực tiếp thông điệp, như ở trên. Với offchain message, các byte được ký bao gồm một phần envelope, vì vậy hãy truyền toàn bộ thông điệp vào instruction xác minh và phân tích nó trong chương trình:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**Bật precompile trong LiteSVM**
+
+LiteSVM chỉ nạp các chương trình Ed25519, secp256k1 và secp256r1 khi tính năng `precompiles` của nó được bật: `litesvm = { version = "0.18", features = ["precompiles"] }`. Nếu không bật, giao dịch có instruction xác minh sẽ thất bại với lỗi `InvalidProgramForExecution` và không có log của chương trình.
+
+</Note>
+
+## Ký thông điệp offchain [#messages]
+
+Dữ liệu có kiểu SNIP-12 trở thành [ký offchain message](/developers/docs/frontend/messages-and-auth) trên Solana. Hãy dùng nó để đăng nhập cho người dùng, ghi nhận sự đồng ý hoặc ủy quyền một hành động offchain như một lệnh đặt hàng.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Ví ký một hash dữ liệu có kiểu SNIP-12.
+- Việc xác minh cần một lời gọi RPC đến `is_valid_signature` của tài khoản.
+- Chữ ký là một mảng các field element, có cấu trúc tùy thuộc vào tài khoản.
+
+</Card>
+<Card title="Solana">
+
+- Ví ký một offchain message, hoặc ký các byte thô làm phương án dự phòng.
+- Việc xác minh là một bước kiểm tra Ed25519 cục bộ, không cần lời gọi RPC.
+- Chữ ký luôn dài 64 byte.
+
+</Card>
+</Columns>
+
+## Chữ ký Starknet trên Solana [#starknet-signatures]
+
+Trong quá trình di chuyển, bạn có thể muốn Solana chấp nhận một nội dung đã được tài khoản Starknet ký, chẳng hạn như yêu cầu nhận một số dư. Runtime của Solana không hỗ trợ đường cong Stark, và chữ ký Starknet chỉ có ý nghĩa với hợp đồng tài khoản xác thực nó. Đừng xác minh chữ ký này trong một chương trình.
+
+<Note>
+
+**Xác minh offchain, rồi chứng thực**
+
+Hãy kiểm tra chữ ký với tài khoản Starknet bằng `is_valid_signature`, sau đó chuyển kết quả sang Solana dưới dạng mà chương trình có thể kiểm tra: một chữ ký Ed25519 từ backend của bạn, hoặc một Merkle root của các yêu cầu đã được xác minh. Xem [di chuyển token và người dùng của bạn](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users).
+
+</Note>
+
+## Hash [#hashes]
+
+Các hàm hash trên Solana là [syscall](/developers/docs/core/programs/syscall-reference). Không có syscall Pedersen, và Poseidon dùng một trường khác, vì vậy không thể tái tạo các hash Pedersen và Poseidon của Starknet bằng các hash gốc của Solana. SHA-256 và Keccak-256 cho cùng kết quả với cùng các byte đầu vào.
+
+| Hash | Starknet | Solana | Rust crate |
+| --- | --- | --- | --- |
+| Pedersen | Địa chỉ hợp đồng và đường dẫn lưu trữ | Không có syscall | Không có trong Solana SDK |
+| Poseidon | Trên trường Stark | `sol_poseidon`, trên BN254 | `solana-poseidon` |
+| Keccak-256 | Một syscall, và `sn_keccak` cho các selector | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | Một syscall | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | Blake3, với `sol_blake3` | `solana-blake3-hasher` |
+
+<Warning>
+
+**Tính lại mọi giá trị băm**
+
+Xây dựng lại các cây Merkle, commitment và nullifier bằng một hàm băm mà Solana hỗ trợ, đồng thời tạo lại mọi root bạn đã công bố. Nếu một circuit và một chương trình phải thống nhất về hàm băm, hãy dùng Poseidon trên BN254 ở cả hai.
+
+</Warning>
+
+## Đường cong và hệ thống chứng minh [#curves]
+
+Solana cung cấp các phép toán trên đường cong dưới dạng syscall, nhờ đó chi phí xác minh proof trở nên hợp lý. Một số syscall bị giới hạn bởi feature gate, vì vậy hãy kiểm tra những syscall nào đang được kích hoạt trên cluster của bạn trong [tài liệu tham khảo syscall](/developers/docs/core/programs/syscall-reference).
+
+| Đường cong | Trên Solana | Dùng cho |
+| --- | --- | --- |
+| BN254 (alt_bn128) | Các syscall cho phép cộng điểm, nhân điểm và kiểm tra pairing | Xác minh Groth16. Xem [Noir với Sunspot](/developers/docs/migrate-to-solana/starknet/privacy#noir). |
+| Curve25519 và Ristretto | Các syscall cho các phép toán nhóm và phép nhân đa vô hướng | Mã hóa ElGamal, như được dùng trong Confidential Balances. |
+| secp256k1 | Một syscall khôi phục khóa và một precompile | Khôi phục khóa công khai kiểu Ethereum. |
+| Đường cong Stark | Không khả dụng | Xem [Chữ ký Starknet trên Solana](#starknet-signatures). |
+
+## Danh sách kiểm tra khi chuyển đổi [#checklist]
+
+Hãy đối chiếu từng mục với các contract và mã client của bạn.
+
+- Liệt kê mọi vị trí mà contract kiểm tra chữ ký, rồi chuyển từng vị trí sang một instruction precompile.
+- Chặn tấn công phát lại đối với mọi thông điệp đã ký mà chương trình chấp nhận, bằng nonce hoặc trạng thái khác mà chương trình đánh dấu là đã dùng. Thêm thời hạn hết hiệu lực khi một ủy quyền cần tự hết hạn.
+- Trong mọi instruction xác minh, hãy xác nhận rằng chỉ mục instruction của mỗi offset trỏ đến chính instruction đó.
+- Thay việc ký SNIP-12 trong ứng dụng của bạn bằng ký thông điệp offchain.
+- Thay thế Pedersen và Poseidon trên trường Stark, đồng thời tạo lại các root và commitment đã lưu.
+- Quyết định xem người dùng có cần xoay vòng khóa hoặc passkey hay không, và nếu cần thì chọn một chương trình ví.
+- Hãy xác minh chữ ký Starknet offchain trong quá trình di chuyển, không bao giờ xác minh trong chương trình.
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="Hướng dẫn đầy đủ" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+Ánh xạ contract, tài khoản, phí và công cụ sang Solana.
+
+</Card>
+<Card title="Quyền riêng tư và ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Chuyển đổi các tích hợp Tongo, STRK20 và Garaga.
+
+</Card>
+<Card title="EIP-712 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Ký các thông điệp có kiểu và xác minh chúng trong chương trình.
+
+</Card>
+</Columns>
+
+## Tài liệu tham khảo về mật mã học của Solana [#resources]
+
+<Columns cols={3}>
+<Card title="Chương trình biên dịch sẵn" href="/developers/docs/core/programs/precompiles" arrow>
+
+Xác minh chữ ký Ed25519, secp256k1 và secp256r1.
+
+</Card>
+<Card title="Tài liệu tham khảo syscall" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+Xem các syscall băm và đường cong mà chương trình có thể dùng.
+
+</Card>
+<Card title="Thông điệp và xác thực" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+Ký và xác minh thông điệp offchain bằng ví.
+
+</Card>
+</Columns>

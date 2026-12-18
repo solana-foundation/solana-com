@@ -1,0 +1,1271 @@
+---
+title: "Hướng dẫn đầy đủ về phát triển Solana dành cho nhà phát triển Starknet"
+sidebarTitle: "Hướng dẫn đầy đủ"
+description: "Ánh xạ contract Cairo, account abstraction gốc, phí và công cụ trên Starknet sang Solana, đồng thời chuyển một contract Cairo sang Anchor từng bước."
+type: guide
+---
+
+Cairo vốn đã đọc giống Rust, và Starknet vốn đã tách mã của contract khỏi các instance của nó. Hướng dẫn này ánh xạ contract, tài khoản, phí và công cụ của bạn sang Solana, đồng thời chuyển một contract Cairo sang Anchor từng bước.
+
+## Tổng quan nhanh [#at-a-glance]
+
+Hãy dùng bảng này để tra cứu trong khi đọc. Mỗi hàng liên kết một khái niệm của Starknet với phần trình bày khái niệm tương ứng trên Solana.
+
+| Khái niệm | Starknet | Solana |
+| --- | --- | --- |
+| [Trạng thái](#mental-model) | Storage bên trong mỗi instance của contract | Tài khoản dữ liệu do các chương trình sở hữu |
+| [Mã](#programs) | Một class đã khai báo, được triển khai thành các instance | Một chương trình, triển khai một lần và dùng chung |
+| [Ngôn ngữ](#language) | Cairo | Rust, thường dùng với Anchor |
+| [Tài khoản người dùng](#accounts) | Một account contract có logic xác thực riêng | Một tài khoản keypair. Ví thông minh là các chương trình. |
+| [Phí được tài trợ](#accounts) | Dịch vụ paymaster | Bất kỳ người ký nào cũng có thể là người trả phí |
+| [Chi phí lưu trữ](#state) | Trả phí theo mỗi lần ghi. Storage tăng tự do. | Khoản đặt cọc có thể hoàn lại cho mỗi tài khoản, xác định kích thước trước |
+| [Gộp lệnh](#transactions) | Multicall thông qua account contract | Nhiều instruction trong một giao dịch |
+| [Tính toán](#transactions) | Thực thi được chứng minh, đo bằng gas | Tối đa 1,4M compute unit mỗi giao dịch |
+| [Phí](#transactions) | Giới hạn tài nguyên, trả bằng STRK | Phí cơ bản và phí ưu tiên, trả bằng SOL |
+| [Chữ ký](/developers/docs/migrate-to-solana/starknet/cryptography) | Bất cứ thứ gì account contract xác minh, thường là ECDSA trên đường cong Stark | Ed25519, kèm precompile cho secp256k1 và secp256r1 |
+| [Quyền riêng tử](/developers/docs/migrate-to-solana/starknet/privacy) | Tongo, STRK20, Garaga | Confidential Balances, shielded pool, Sunspot |
+| [Tính chung cuộc](#network) | Chung cuộc khi một validity proof được quyết toán trên Ethereum | Khoảng 150 mili giây |
+
+## Mô hình tư duy: chương trình và tài khoản [#mental-model]
+
+Mô hình tài khoản là thay đổi lớn nhất. Một instance contract Starknet giữ storage tại địa chỉ của chính nó. Chương trình Solana không có trạng thái: bản thân nó không lưu gì, và mỗi instruction truyền vào các tài khoản mà nó đọc và ghi.
+
+Vì mỗi giao dịch khai báo trước các tài khoản của mình, runtime thực thi song song các giao dịch ghi vào những tài khoản khác nhau.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+**Contract bộ đếm**: Một địa chỉ lưu giữ class hash và storage.
+
+- **Class**: `increment()`
+- **Storage**: `count`
+
+</Card>
+<Card title="Solana">
+
+**Chương trình bộ đếm**: instruction `increment`, không có trạng thái
+
+sở hữu:
+
+- **Tài khoản bộ đếm**: `count`: 3
+- **Tài khoản bộ đếm**: `count`: 12
+- **Tài khoản bộ đếm**: `count`: 40
+
+</Card>
+</Columns>
+
+<p className="sol-caption">Cùng một bộ đếm trên cả hai chuỗi. Một chương trình Solana phục vụ số lượng tài khoản bộ đếm bất kỳ.</p>
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[starknet::interface]
+trait ICounter<TContractState> {
+    fn increment(ref self: TContractState);
+    fn get(self: @TContractState) -> u128;
+}
+
+#[starknet::contract]
+mod Counter {
+    use starknet::storage::{
+        StoragePointerReadAccess, StoragePointerWriteAccess,
+    };
+
+    #[storage]
+    struct Storage {
+        count: u128,
+    }
+
+    #[abi(embed_v0)]
+    impl CounterImpl of super::ICounter<ContractState> {
+        fn increment(ref self: ContractState) {
+            self.count.write(self.count.read() + 1);
+        }
+        fn get(self: @ContractState) -> u128 {
+            self.count.read()
+        }
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+</CodeGroup>
+
+<Note>
+
+**Bạn vốn đã tách mã khỏi instance**
+
+Trên Starknet, bạn khai báo một class một lần rồi triển khai nhiều instance của nó. Solana đưa sự phân tách này đi xa hơn một bước: bạn triển khai chương trình một lần, và mỗi instance là một tài khoản dữ liệu do chương trình sở hữu. Tạo một instance mới là một giao dịch, không phải một lần triển khai.
+
+</Note>
+
+## Từ Cairo sang Rust [#language]
+
+Cairo vay mượn nhiều cú pháp và mô hình ownership từ Rust, nên ngôn ngữ là phần nhỏ nhất của quá trình chuyển đổi. Hầu hết chương trình Solana được viết bằng Rust với [Anchor](https://www.anchor-lang.com/), công cụ này tạo mã xác thực tài khoản và mã tuần tự hóa.
+
+<Columns cols={2}>
+<Card title="Những gì giữ nguyên">
+
+- Trait, generic, `Option`, `Result` và pattern matching.
+- Ownership và move. Rust bổ sung borrow checker đầy đủ và lifetime.
+- Attribute macro: `#[starknet::contract]` trở thành `#[program]`.
+
+</Card>
+<Card title="Những gì thay đổi">
+
+- Không có `felt252`. Dùng số nguyên và mảng byte có độ rộng cố định.
+- Không có struct `#[storage]`. Bạn tự định nghĩa các kiểu tài khoản và liệt kê chúng cho từng instruction.
+- Không có component. Chia sẻ mã dưới dạng Rust crate, hoặc gọi một chương trình đã triển khai.
+- Việc thực thi không được chứng minh. Tính toán được đo bằng compute unit và bị giới hạn trên mỗi giao dịch.
+
+</Card>
+</Columns>
+
+| Cairo | Rust trên Solana | Ghi chú |
+| --- | --- | --- |
+| `felt252` | `u64`, `[u8; 32]` | Chọn kiểu số nguyên hoặc kiểu byte mà giá trị cần. |
+| `u256` | `u64` cho số lượng token | Số lượng token là `u64`. Xem [token](#tokens). |
+| `ContractAddress` | `Pubkey` | Địa chỉ 32 byte. |
+| `ByteArray` | `String` | Dung lượng tài khoản là cố định, vì vậy hãy giới hạn độ dài. |
+
+## Tài khoản và ví [#accounts]
+
+Mỗi tài khoản Starknet là một hợp đồng chạy `__validate__` và `__execute__`. Trên Solana, ví là một keypair ký bằng Ed25519, và định dạng giao dịch đã hỗ trợ gộp lệnh theo lô và bảo trợ phí. Các quy tắc ký tùy chỉnh, như session key và passkey, nằm trong [chương trình ví thông minh](/developers/docs/migrate-to-solana/ethereum/standards/erc4337).
+
+| Trên Starknet | Trên Solana | Ghi chú |
+| --- | --- | --- |
+| Multicall | Nhiều instruction trong một giao dịch | Có tính nguyên tử, không cần hợp đồng tài khoản nào tham gia. |
+| Paymaster (SNIP-29) | [Người trả phí](/developers/docs/core/fees/fee-sponsorship) | Bất kỳ signer nào cũng có thể trả phí. [Kora](/developers/docs/tools/kora) cung cấp dịch vụ bảo trợ phí và chấp nhận phí bằng token SPL. |
+| Outside execution (SNIP-9) | [Ký một phần](/developers/docs/core/transactions/partial-signing) | Người dùng ký, rồi relayer thêm chữ ký của người trả phí và gửi giao dịch trước khi blockhash hết hạn. |
+| Session key | Một ví thông minh hoặc chương trình session | [Swig](https://build.onswig.com) có session authority. [MagicBlock session keys](https://docs.magicblock.gg/pages/tools/session-keys/introduction) giới hạn phạm vi của một khóa tạm thời trong chương trình của bạn. |
+| Passkey | [secp256r1 precompile](/developers/docs/core/programs/precompiles) | Một chương trình ví xác minh chữ ký passkey onchain. |
+| Multisig và guardian | Một chương trình multisig | [Squads](https://developers.squads.so) là lựa chọn phổ biến. |
+| Triển khai tài khoản | Không có | Một keypair mới có thể ký ngay. Nó chỉ cần SOL để trả phí hoặc rent của chính nó. |
+| Ký dữ liệu có kiểu (SNIP-12) | Ký thông điệp offchain | Xem [hướng dẫn EIP-712](/developers/docs/migrate-to-solana/ethereum/standards/eip712) để biết mẫu triển khai. |
+
+### Gộp nhiều lệnh gọi và bảo trợ phí
+
+Ví dụ này làm điều mà multicall qua paymaster thực hiện trên Starknet: `feePayer` trả phí, và một giao dịch chứa hai instruction. Ví dụ được rút gọn từ ví dụ [bảo trợ phí](/developers/docs/core/fees/fee-sponsorship), nơi có phần import và thiết lập.
+
+```typescript
+// The fee payer signs and pays for every transaction this client sends
+const client = await createClient()
+  .use(payer(feePayer))
+  .use(solanaRpc({ rpcUrl, rpcSubscriptionsUrl }))
+  .use(tokenProgram());
+
+// Two instructions in one atomic transaction: create a mint, then mint to the sender
+const createMintIx = await client.token.instructions.createMint({
+  newMint: mint,
+  decimals: 2,
+  mintAuthority: sender.address,
+});
+const mintToSenderIx = await client.token.instructions.mintToATA({
+  mint: mint.address,
+  owner: sender.address,
+  mintAuthority: sender,
+  amount: 100n,
+  decimals: 2,
+});
+
+await client.sendTransaction([createMintIx, mintToSenderIx]);
+```
+
+### Bảo trợ rent cùng với phí
+
+Paymaster của Starknet chi trả toàn bộ giao dịch. Người trả phí của Solana chỉ chi trả phí giao dịch. Rent cho tài khoản mà một instruction tạo ra được lấy từ tài khoản nêu trong `payer = …`. Nếu tài khoản đó là người dùng, người dùng không có SOL sẽ không thể gọi instruction. Trong chương trình, hãy cho instruction một tài khoản payer riêng, để bên bảo trợ có thể ký thay:
+
+```rust
+#[derive(Accounts)]
+pub struct OpenPosition<'info> {
+    // Pays rent for the accounts this instruction creates. A sponsor can sign here.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    // The position belongs to the user, who signs but pays nothing
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Position::INIT_SPACE,
+        seeds = [b"position", user.key().as_ref()],
+        bump
+    )]
+    pub position: Account<'info, Position>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+### Các hành động được relay và ký trước
+
+Trên Starknet, relayer hành động thay người dùng thông qua outside execution, hoặc gửi một thông điệp SNIP-12 mà hợp đồng sẽ kiểm tra. Trên Solana, hãy chọn dựa vào thứ người dùng ký: một giao dịch cụ thể, hoặc một intent mà chương trình của bạn kiểm tra.
+
+| Trên Starknet | Trên Solana | Người dùng ký gì |
+| --- | --- | --- |
+| Outside execution, khi người dùng đang online | [Ký một phần](/developers/docs/core/transactions/partial-signing) | Chính xác giao dịch đó. Chữ ký hết hạn cùng với blockhash, sau khoảng 30 giây. |
+| Giao dịch được ký ngay bây giờ và gửi sau | [Durable nonce](/developers/docs/core/transactions/durable-nonces) | Chính xác giao dịch đó. Giao dịch vẫn hợp lệ cho đến khi nonce account được chuyển sang giá trị mới. |
+| Một thông điệp SNIP-12 mà hợp đồng kiểm tra, chẳng hạn permit hoặc order | [Ed25519 precompile](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program) | Một intent, không phải giao dịch. Relayer tạo giao dịch, còn chương trình của bạn kiểm tra thông điệp, thời hạn hết hạn, và nonce hoặc bản ghi để chặn replay. |
+
+<Warning>
+
+**Khóa và địa chỉ không thể chuyển sang**
+
+Địa chỉ Starknet được tạo từ class hash, còn ví Solana là keypair Ed25519. Người dùng của bạn cần ví mới, vì vậy hãy lên kế hoạch cách họ nhận lại số dư. Xem [chuyển token và người dùng của bạn](#move-token-and-users).
+
+</Warning>
+
+## Chương trình và triển khai [#programs]
+
+[Chương trình](/developers/docs/core/programs) là một tài khoản chứa mã thực thi. Nó không có constructor và không có storage. Mỗi instruction nêu tên các tài khoản mà nó đọc và ghi, và runtime truyền chúng vào:
+
+<Steps>
+<Step title="Instruction đến nơi">
+
+Nó nêu ID chương trình, danh sách tài khoản và một mảng byte instruction data.
+
+</Step>
+<Step title="Runtime tải tài khoản">
+
+Runtime kiểm tra chữ ký và tải mọi tài khoản mà instruction liệt kê.
+
+</Step>
+<Step title="Chương trình thực thi">
+
+Một entrypoint nhận ID chương trình, các tài khoản và instruction data.
+
+</Step>
+<Step title="Các thay đổi được commit">
+
+Runtime chỉ giữ lại các thay đổi tài khoản nếu mọi instruction đều thành công.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Cách runtime thực thi một instruction.</p>
+
+### Triển khai
+
+Trên Starknet, bạn khai báo một class rồi triển khai một instance. Trên Solana, bạn triển khai chương trình một lần và nhận được một ID chương trình. Hãy kiểm thử trên validator cục bộ hoặc Devnet trước khi triển khai lên Mainnet.
+
+Việc triển khai cần một keypair đã được nạp tiền, vì sncast cần một tài khoản. Hãy tạo bằng `solana-keygen new`, rồi nạp tiền trên Devnet từ [Solana Faucet](https://faucet.solana.com). Xem [triển khai chương trình](/developers/docs/programs/deploying).
+
+<CodeGroup>
+
+```bash title="Starknet"
+scarb build
+
+# Declare the class, then deploy an instance of it
+sncast --account my_account declare \
+  --network sepolia \
+  --contract-name Counter
+sncast --account my_account deploy \
+  --network sepolia \
+  --class-hash <CLASS_HASH>
+```
+
+```bash title="Solana"
+anchor build
+
+# Deploy the program once
+anchor program deploy --provider.cluster devnet
+```
+
+</CodeGroup>
+
+### Nâng cấp
+
+Một hợp đồng Starknet tự nâng cấp bằng cách gọi `replace_class`. Một chương trình Solana có upgrade authority (quyền nâng cấp), tức là một địa chỉ được phép triển khai mã mới lên cùng program ID. Hãy triển khai lại để nâng cấp. Dữ liệu tài khoản không bị thay đổi, nên hãy lên kế hoạch di chuyển các tài khoản hiện có nếu bố cục thay đổi.
+
+Một lần nâng cấp thay đổi mã của mọi tài khoản mà chương trình sở hữu. Nếu các instance Starknet của bạn được nâng cấp độc lập, hãy chọn ai nắm giữ quyền nâng cấp.
+
+Để biến chương trình thành bất biến, hãy xóa quyền nâng cấp:
+
+```bash
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+### Factory
+
+Một factory Cairo gọi `deploy_syscall` hoặc Universal Deployer để tạo một hợp đồng cho mỗi pool, thị trường hoặc người dùng. Trên Solana, việc đó trở thành một instruction tạo tài khoản tại một PDA. Địa chỉ được suy ra từ các seed, nên bạn có thể tính nó trước khi tài khoản tồn tại, giống như địa chỉ counterfactual trên Starknet.
+
+Một factory và hợp đồng mà nó triển khai thường gộp thành một chương trình. Hãy giữ các hợp đồng trong các chương trình riêng khi chúng cần upgrade authority khác nhau.
+
+Tránh dùng registry hoặc bộ đếm dùng chung mà mọi lần tạo đều ghi vào. Các giao dịch ghi vào cùng một tài khoản chạy lần lượt, nên một tài khoản có thể ghi sẽ tuần tự hóa mọi lần tạo. Thay vào đó, client có thể liệt kê các instance bằng `getProgramAccounts` hoặc một indexer.
+
+## Trạng thái và lưu trữ [#state]
+
+Bộ nhớ Starknet là một map key-value tăng dần khi bạn ghi vào. Trạng thái Solana nằm trong các tài khoản, và bạn chọn kích thước của mỗi tài khoản khi tạo.
+
+<Columns cols={2}>
+<Card title="Bộ nhớ Starknet">
+
+- Tăng lên mỗi khi hợp đồng ghi vào một slot mới.
+- Mỗi lần ghi được trả bằng phí giao dịch.
+- Nằm lại onchain mà không có khoản đặt cọc và không có cách nào thu hồi chi phí.
+- `StorePacking` tiết kiệm phí bằng cách nén các giá trị vào ít slot hơn.
+
+</Card>
+<Card title="Tài khoản Solana">
+
+- Có kích thước cố định, được đặt khi tạo và chỉ thay đổi bằng thao tác resize tường minh.
+- Giữ một khoản đặt cọc [rent](/developers/docs/core/rent) tỷ lệ với kích thước.
+- Hoàn lại khoản đặt cọc cho bạn khi chương trình đóng chúng.
+- Chỉ chương trình sở hữu mới có thể ghi vào chúng.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="Kích thước tài khoản tối đa">
+
+**10 MiB.** Mỗi tài khoản. Một chương trình có thể sở hữu số lượng tài khoản bất kỳ.
+
+</Card>
+<Card title="Mức tăng trưởng mỗi instruction">
+
+**10.240 byte.** Mức tối đa mà một tài khoản có thể tăng trong một instruction.
+
+</Card>
+<Card title="Khoản đặt cọc">
+
+**Có thể hoàn lại.** Do tài khoản mà instruction chỉ định là payer chi trả, thường là người dùng.
+
+</Card>
+</Columns>
+
+### Thiết kế tài khoản
+
+- **Mỗi người dùng hoặc vị thế một tài khoản.** Các giao dịch ghi vào những tài khoản khác nhau sẽ chạy song song.
+- **Không dùng tập hợp không giới hạn.** Một danh sách tăng mãi không thể nằm vừa trong một tài khoản. Hãy cho mỗi mục một tài khoản riêng.
+- **Quyết định ai trả.** Payer của một instruction chi trả khoản đặt cọc cho các tài khoản mà nó tạo. Fee payer thì không, nên người dùng được tài trợ cần có nhà tài trợ làm payer. Xem [tài trợ rent cũng như phí](#accounts).
+- **Đóng những gì bạn không còn cần.** Đóng một tài khoản sẽ hoàn lại khoản đặt cọc của nó.
+- **Dùng zero-copy cho bố cục lớn.** [Tài khoản zero-copy](https://www.anchor-lang.com/docs/features/zero-copy) của Anchor đọc các tài khoản lớn mà không cần giải tuần tự hóa.
+
+## Giao dịch, phí và giới hạn [#transactions]
+
+Một [giao dịch](/developers/docs/core/transactions) Solana gói một hoặc nhiều instruction cùng các chữ ký cho phép chúng. Mỗi instruction gọi một chương trình và liệt kê các tài khoản mà nó đọc và ghi.
+
+<Columns cols={2}>
+<Card title="Giao dịch Starknet">
+
+- Chạy qua account contract của người gửi.
+- Được sắp thứ tự theo nonce tuần tự của tài khoản.
+- Đặt giới hạn tài nguyên cho L1 gas, L2 gas và L1 data gas.
+- Trả phí bằng STRK. Các token khác cần paymaster.
+
+</Card>
+<Card title="Giao dịch Solana">
+
+- Mang nhiều instruction và nhiều signer.
+- Dùng một blockhash gần đây và hết hạn sau 150 block, khoảng 30 giây.
+- Liệt kê mọi tài khoản mà nó đọc hoặc ghi trước khi thực thi.
+- Trả phí bằng SOL. Fee payer không nhất thiết phải là người dùng.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="Phí cơ bản">
+
+**5.000 lamport.** Tính theo mỗi chữ ký. 1 SOL là 1.000.000.000 lamport.
+
+</Card>
+<Card title="Phí ưu tiên">
+
+**Tùy chọn.** Giới hạn compute unit nhân với giá bạn đặt. Nó đóng vai trò như tiền tip.
+
+</Card>
+<Card title="Rent">
+
+**Khoản đặt cọc có thể hoàn lại.** Được trả khi một instruction tạo tài khoản. Xem [trạng thái và lưu trữ](#state).
+
+</Card>
+</Columns>
+
+### Các giới hạn cần lưu ý khi thiết kế
+
+Solana giới hạn mỗi giao dịch theo byte và compute unit. Hãy xác nhận các giá trị hiện tại trong tài liệu tham khảo [compute budget](/developers/docs/core/fees/compute-budget).
+
+<Columns cols={3}>
+<Card title="Kích thước giao dịch">
+
+**1.232 byte.** 4.096 byte với định dạng giao dịch v1.
+
+</Card>
+<Card title="Tính toán cho mỗi giao dịch">
+
+**1,4 triệu compute unit.** Mặc định là 200.000 cho mỗi instruction cho đến khi bạn yêu cầu thêm.
+
+</Card>
+<Card title="Độ sâu stack của instruction">
+
+**5.** Instruction cấp cao nhất cộng với bốn lệnh gọi lồng nhau tới các program khác. Giới hạn là 9 với [SIMD-0268](/developers/docs/core/cpi/cpi-execution).
+
+</Card>
+</Columns>
+
+### Tính toán nặng
+
+Việc thực thi có chứng minh giúp các phép tính dài có chi phí hợp lý trên Starknet, nên toán học AMM và logic game thường chạy hoàn toàn onchain. Hãy kiểm tra sớm hàm nặng nhất của bạn so với giới hạn compute:
+
+- **Đo lường.** Log giao dịch báo cáo số compute unit đã dùng, và [Mollusk](/developers/docs/programs/testing/mollusk) đo benchmark chúng trong các bài test.
+- **Chia nhỏ công việc.** Trải một vòng lặp dài qua nhiều giao dịch và lưu tiến độ trong một tài khoản.
+- **Tính toán offchain, xác minh onchain.** Kiểm tra một chữ ký, một Merkle proof hoặc một zero-knowledge proof thay vì lặp lại phép tính.
+- **Dùng toán số nguyên.** Số thực dấu phẩy động được mô phỏng bằng phần mềm, vì vậy hãy dùng số nguyên dấu phẩy cố định. Với các giá trị lớn hơn `u128`, hãy dùng kiểu số nguyên 256-bit từ một crate như [spl-math](https://docs.rs/spl-math).
+
+Xem [giới hạn của program](/developers/docs/programs/limitations) để biết danh sách đầy đủ.
+
+## Các mẫu Cairo trên Solana [#patterns]
+
+Hầu hết idiom của Cairo đều có tương đương trên Solana. Hãy dùng bảng đối chiếu này khi bạn đọc một contract định port.
+
+| Cairo | Solana | Cách ánh xạ |
+| --- | --- | --- |
+| `Map<K, V>` | Program Derived Addresses | Dẫn xuất một địa chỉ tài khoản cho mỗi key từ các seed, và lưu giá trị trong tài khoản đó. Key không tồn tại sẽ đọc ra giá trị 0, nhưng PDA phải tồn tại trước khi bạn ghi vào. Hãy tạo nó bằng `init`, hoặc bằng `init_if_needed` kèm kiểm tra tài khoản là mới trước khi ghi trạng thái ban đầu. Xem [tài khoản PDA](/developers/docs/core/pda/pda-accounts). |
+| `Vec` trong storage | Danh sách có giới hạn, các trang, hoặc mỗi mục một tài khoản | Một tài khoản không thể tăng kích thước vô hạn. Hãy giữ danh sách có độ dài tối đa cố định trong một tài khoản, chia nó ra nhiều tài khoản trang, tăng kích thước tài khoản bằng `realloc` của Anchor, hoặc cấp cho mỗi mục một PDA riêng. Client liệt kê các tài khoản theo từng mục bằng [`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts), hàm này trả về chúng theo thứ tự không xác định, vì vậy hãy lưu một chỉ số trong mỗi tài khoản nếu thứ tự quan trọng. |
+| `StorePacking` | Kiểu trường có kích thước phù hợp với từng giá trị | Cách serialize Borsh mặc định của Anchor ghi các trường của tài khoản liền nhau, không có padding, nên không có ô lưu trữ nào để đóng gói. Các tài khoản zero-copy dùng bố cục C có thể thêm padding căn chỉnh. Kích thước tài khoản quyết định khoản đặt cọc rent, vì vậy hãy chọn kiểu nhỏ nhất vừa với mỗi giá trị. |
+| `get_caller_address()` | Các tài khoản `Signer` | Liệt kê mỗi bên ký bắt buộc như một tài khoản và kiểm tra nó. Một giao dịch có thể có nhiều bên ký. |
+| `#[constructor]` | Một instruction initialize | Tạo và điền dữ liệu cho các tài khoản của program trong một instruction riêng, và chặn nó chạy hai lần. |
+| `OwnableComponent` | Kiểm tra signer và địa chỉ | Lưu địa chỉ của authority trong một tài khoản và yêu cầu địa chỉ đó phải ký. |
+| Dispatcher | Cross-Program Invocations | Gọi một program khác cùng các tài khoản mà nó cần. Giao dịch phải liệt kê tất cả. Một program có thể ký thay cho các PDA của mình, đó là cách nó di chuyển các token mà nó nắm giữ. |
+| `replace_class` | Upgrade authority | Triển khai code mới lên cùng program ID, hoặc gỡ authority để làm program bất biến. Một authority nâng cấp code cho mọi tài khoản mà program sở hữu. |
+| `self.emit(...)` | Anchor `emit!` | [Event](/developers/docs/programs/anchor-events) được ghi vào log giao dịch và không có các trường `#[key]` được lập chỉ mục. Không có truy vấn theo key onchain, vì vậy hãy lập chỉ mục log hoặc đọc trạng thái tài khoản. |
+| View function | Đọc tài khoản phía client | Dữ liệu tài khoản là công khai. Hãy lấy và giải mã nó qua RPC mà không cần gọi program. Với giá trị được tính từ trạng thái và thời gian, hãy lặp lại phép tính trong client hoặc mô phỏng một instruction trả về giá trị đó. |
+| Reentrancy guard | Xác thực tài khoản và CPI | Runtime chặn việc một program bị gọi lại (re-enter) thông qua một program khác. Hãy xác thực các account và program ID mà bạn nhận được. |
+| `assert(cond, 'msg')` | `require!` và `#[error_code]` | Định nghĩa một enum lỗi và trả về các variant của nó. Một instruction thất bại sẽ hoàn tác toàn bộ giao dịch. |
+| `get_block_timestamp()` | Sysvar `Clock` | Đọc thời gian bằng `Clock::get()?.unix_timestamp`, và đọc slot từ cùng struct đó. Timestamp là `i64`, trong khi của Cairo là `u64`. |
+| `deploy_syscall` | Một instruction tạo PDA | Tạo một account cho mỗi pool hoặc market thay vì một contract. |
+| Lệnh gọi thư viện | Một Rust crate dùng chung | Một CPI luôn chạy trong ngữ cảnh của program được gọi. Để tái sử dụng logic trên state của chính bạn, hãy biên dịch nó vào program. |
+| SRC5 introspection | Kiểm tra program ID và owner | Program không báo cáo interface của mình. Hãy kiểm tra program ID mà bạn gọi và owner của từng account. |
+| `#[l1_handler]` | Một program cầu nối hoặc nhắn tin | Solana là một layer 1, nên không có L1 nào để gửi tin nhắn tới. Các lệnh gọi cross-chain đi qua một giao thức nhắn tin. |
+
+### Map trở thành PDA
+
+Một [Program Derived Address (PDA)](/developers/docs/core/pda) cung cấp cho bạn khả năng tra cứu key-value mà `Map` mang lại. Các seed là key, còn account tại địa chỉ được dẫn xuất chứa value.
+
+Việc chọn seed cũng ảnh hưởng đến client gọi program. Một client TypeScript được tạo bằng [Codama](/developers/docs/programs/codama/clients) sẽ dẫn xuất địa chỉ của PDA cho bên gọi khi mọi seed đều đến từ các account hoặc đối số của instruction. Nếu một seed đọc một trường được lưu trong account, bên gọi sẽ tự dẫn xuất địa chỉ trong code của mình, vì client được tạo ra không tải dữ liệu account.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[storage]
+struct Storage {
+    balances: Map<ContractAddress, u256>,
+}
+
+// write
+self.balances.entry(get_caller_address()).write(amount);
+// read
+self.balances.entry(address).read()
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+</CodeGroup>
+
+### Dispatcher trở thành CPI
+
+Một [Cross-Program Invocation (CPI)](/developers/docs/core/cpi) là việc một program gọi một program khác. Ở đây, việc chuyển token đi qua Token Program thay cho dispatcher ERC20.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+let token = IERC20Dispatcher { contract_address: token_address };
+token.transfer_from(get_caller_address(), recipient, amount);
+```
+
+```rust title="Rust with Anchor"
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.from.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.to.to_account_info(),
+    authority: ctx.accounts.owner.to_account_info(),
+};
+let cpi_ctx = CpiContext::new(ctx.accounts.token_program.key(), cpi_accounts);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+### Contract nắm giữ token
+
+Một contract Cairo nắm giữ token dưới dạng số dư ERC20 tại địa chỉ của chính nó. Trên Solana, token của program nằm trong một token account có authority là một PDA. Token Program sở hữu mọi token account, và authority quyết định ai có thể di chuyển số dư. Để gửi token đi, program ký thay cho PDA bằng cách truyền các seed của nó vào `CpiContext::new_with_signer`. Xem [CPI với PDA signer](/developers/docs/core/cpi/cpi-with-pda).
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// The contract holds tokens at its own address and sends them out
+let token = IERC20Dispatcher { contract_address: self.token.read() };
+assert(token.transfer(recipient, amount), 'Transfer failed');
+```
+
+```rust title="Rust with Anchor"
+// Same transfer as above, but the vault PDA is the authority and the program signs for it
+let mint_key = ctx.accounts.mint.key();
+let signer_seeds: &[&[&[u8]]] = &[&[b"vault", mint_key.as_ref(), &[ctx.accounts.vault.bump]]];
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.vault_tokens.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.recipient_tokens.to_account_info(),
+    authority: ctx.accounts.vault.to_account_info(), // the PDA, not a user
+};
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.token_program.key(),
+    cpi_accounts,
+    signer_seeds, // the PDA's seeds stand in for its signature
+);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+Người xây dựng giao dịch chọn các account để truyền vào, nên struct account của instruction kiểm tra từng account. Ở đây vault phải nằm tại địa chỉ được dẫn xuất của nó và thuộc về signer, còn token account phải là của chính vault cho mint đó. Hãy kiểm tra đích đến theo cách tương tự, ví dụ bằng `token::mint`. Xem [account constraint](https://www.anchor-lang.com/docs/references/account-constraints) của Anchor.
+
+```rust
+#[derive(Accounts)]
+pub struct Withdraw<'info> {
+    pub authority: Signer<'info>,
+
+    // The vault sits at the address its seeds derive, and only its authority can withdraw
+    #[account(
+        seeds = [b"vault", mint.key().as_ref()],
+        bump = vault.bump,
+        has_one = authority,
+        has_one = mint,
+    )]
+    pub vault: Account<'info, Vault>,
+
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    // The vault's own token account for this mint
+    #[account(
+        mut,
+        associated_token::mint = mint,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program,
+    )]
+    pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
+
+    // The destination token account and the token program follow
+}
+```
+
+### View tính toán một giá trị
+
+Trên Starknet, client đọc bất kỳ view nào bằng `starknet_call`: node chạy hàm trên state hiện tại, không cần giao dịch. Solana không có thứ tương đương. Dữ liệu account là công khai, nên đọc một giá trị đã lưu không cần gọi program, nhưng một program chỉ chạy dưới dạng instruction bên trong một giao dịch. Một giá trị được suy ra từ state và thời gian hiện tại, chẳng hạn số lượng đã vest, không được cập nhật liên tục trong bất kỳ account nào, nên bạn có hai lựa chọn:
+
+- **Lặp lại phép tính trong client.** Tải các account và tính giá trị. Cách này chỉ cần một lần đọc account, nhưng program và client phải dùng chung một công thức.
+- **Mô phỏng một instruction trả về giá trị.** Logic vẫn nằm trong program. Client bọc instruction trong một giao dịch rồi mô phỏng nó; việc này không tính phí, không thay đổi state và bỏ qua kiểm tra chữ ký, nên client không cần ký.
+
+Các ví dụ minh họa lựa chọn thứ hai. Trong program, một instruction làm điều mà view của Cairo làm và trả về giá trị. Trong client, bước mô phỏng thay thế `starknet_call`. Hãy kiểm tra kết quả xem có lỗi không trước khi giải mã dữ liệu trả về. Runtime loại bỏ các byte 0 ở cuối dữ liệu trả về, và bỏ hẳn dữ liệu đó khi mọi byte đều bằng 0, nên hãy đệm lại cho đủ độ dài:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// A view: self is a read-only snapshot, and clients call it with starknet_call
+fn vested_amount(self: @ContractState) -> u256 {
+    let now = get_block_timestamp();
+    let start = self.start.read();
+    let duration = self.duration.read();
+    let elapsed = if now <= start { 0 } else { core::cmp::min(now - start, duration) };
+    self.total.read() * elapsed.into() / duration.into()
+}
+```
+
+```rust title="Rust with Anchor"
+// Anchor returns the value as the transaction's return data
+pub fn vested_amount(ctx: Context<VestedAmount>) -> Result<u64> {
+    let schedule = &ctx.accounts.schedule;
+    let now = Clock::get()?.unix_timestamp;
+    let elapsed = now.saturating_sub(schedule.start).clamp(0, schedule.duration);
+    let vested = (schedule.total as u128)
+        .checked_mul(elapsed as u128)
+        .and_then(|x| x.checked_div(schedule.duration as u128))
+        .ok_or(VestingError::MathOverflow)?;
+    Ok(vested as u64)
+}
+```
+
+</CodeGroup>
+
+<CodeGroup>
+
+```typescript title="starknet.js"
+// starknet_call runs the view without a transaction or a signature
+const vesting = new Contract({ abi, address: vestingAddress, providerOrAccount: provider });
+const vested = await vesting.call("vested_amount");
+```
+
+```typescript title="TypeScript with Kit"
+// Simulation skips signature checks, so compile the message without signing it.
+// Use any funded address as the fee payer. A simulation charges nothing.
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayer(feePayerAddress, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([vestedAmountInstruction], m),
+);
+const { value } = await rpc
+  .simulateTransaction(getBase64EncodedWireTransaction(compileTransaction(message)), {
+    encoding: "base64",
+  })
+  .send();
+if (value.err) {
+  throw new Error("Simulation failed: " + JSON.stringify(value.err));
+}
+const returnData = value.returnData;
+if (returnData && returnData.programId !== VESTING_PROGRAM_ADDRESS) {
+  throw new Error("Return data came from another program");
+}
+// Trailing zero bytes are dropped, so pad to the u64's 8 bytes. No return data means 0.
+const bytes = new Uint8Array(8);
+if (returnData) bytes.set(getBase64Encoder().encode(returnData.data[0]));
+const vested = getU64Decoder().decode(bytes);
+```
+
+</CodeGroup>
+
+## Port một contract Cairo [#port-a-contract]
+
+Bài hướng dẫn này port một contract bỏ phiếu nhỏ. Phiên bản Cairo lưu owner, một tập các ứng viên và số phiếu của mỗi ứng viên. Chỉ owner mới có thể thêm ứng viên, và ai cũng có thể bỏ phiếu:
+
+```cairo
+#[starknet::interface]
+pub trait IVoting<TContractState> {
+    fn add_candidate(ref self: TContractState, name: felt252);
+    fn vote(ref self: TContractState, name: felt252);
+    fn votes(self: @TContractState, name: felt252) -> u64;
+}
+
+#[starknet::contract]
+mod Voting {
+    use starknet::storage::{
+        Map, StoragePathEntry, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use starknet::{ContractAddress, get_caller_address};
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        is_candidate: Map<felt252, bool>,
+        votes: Map<felt252, u64>,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress) {
+        self.owner.write(owner);
+    }
+
+    #[abi(embed_v0)]
+    impl VotingImpl of super::IVoting<ContractState> {
+        fn add_candidate(ref self: ContractState, name: felt252) {
+            assert(get_caller_address() == self.owner.read(), 'Only owner');
+            self.is_candidate.entry(name).write(true);
+        }
+
+        fn vote(ref self: ContractState, name: felt252) {
+            assert(self.is_candidate.entry(name).read(), 'Unknown candidate');
+            let count = self.votes.entry(name).read();
+            self.votes.entry(name).write(count + 1);
+        }
+
+        fn votes(self: @ContractState, name: felt252) -> u64 {
+            self.votes.entry(name).read()
+        }
+    }
+}
+```
+
+<Steps>
+<Step title="Ánh xạ các hàm sang instruction">
+
+Hàm khởi tạo (constructor) trở thành `initialize`, và hai hàm external trở thành instruction. Mỗi instruction nhận một context liệt kê các account của nó. `add_candidate` có phần thân rỗng vì context của nó làm toàn bộ công việc.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        ctx.accounts.config.owner = ctx.accounts.owner.key();
+        Ok(())
+    }
+
+    pub fn add_candidate(_ctx: Context<AddCandidate>, _name: String) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote(ctx: Context<Vote>, _name: String) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes = candidate.votes.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Định nghĩa các account lưu state">
+
+Biến storage `owner` trở thành một account `Config`. Hai map được gộp thành một account `Candidate` cho mỗi ứng viên. `InitSpace` tính số byte mà mỗi account cần.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub owner: Pubkey,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes: u64,
+}
+```
+
+</Step>
+<Step title="Thay thế constructor">
+
+`init` tạo account config tại một PDA, và `payer` chi trả khoản rent đặt cọc cho account đó. Một PDA có seed cố định chỉ có thể được tạo một lần, nên `initialize` không thể chạy hai lần. Không giống constructor, bất kỳ ai cũng có thể gọi nó trước, vì vậy hãy gọi ngay sau khi deploy, hoặc kiểm tra signer với một địa chỉ đã biết.
+
+```rust
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Config::INIT_SPACE,
+        seeds = [b"config"],
+        bump
+    )]
+    pub config: Account<'info, Config>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Thêm ứng viên với vai trò owner">
+
+Tên ứng viên là một seed của PDA, nên mỗi tên sinh ra account riêng. `has_one = owner` thay thế assertion `get_caller_address()`: instruction sẽ thất bại trừ khi signer khớp với owner được lưu trong config. Một seed chứa tối đa 32 byte, vì vậy hãy băm các tên dài hơn.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct AddCandidate<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(seeds = [b"config"], bump, has_one = owner)]
+    pub config: Account<'info, Config>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Candidate::INIT_SPACE,
+        seeds = [b"candidate", name.as_bytes()],
+        bump
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Bỏ phiếu">
+
+Map `is_candidate` đã không còn. Nếu account của ứng viên không tồn tại, giao dịch sẽ thất bại trước khi code của bạn chạy. Bản port này giữ nguyên hành vi của bản gốc và không giới hạn mỗi cử tri chỉ được bỏ một phiếu. Để thêm giới hạn đó, hãy tạo một PDA với seed là cử tri và ứng viên.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct Vote<'info> {
+    #[account(mut, seeds = [b"candidate", name.as_bytes()], bump)]
+    pub candidate: Account<'info, Candidate>,
+}
+```
+
+</Step>
+<Step title="Build và test">
+
+`anchor test` build chương trình và chạy các test của nó. Xem [kiểm thử](#testing) để biết một bài test cho chương trình này.
+
+```bash
+anchor build
+anchor test
+```
+
+</Step>
+</Steps>
+
+<Note>
+
+**Hàm view đã đi đâu?**
+
+`votes` chuyển sang phía client. Hãy suy ra địa chỉ của ứng viên từ tên, lấy account qua RPC, và giải mã bằng client được tạo từ [IDL](/developers/docs/programs/idls) của chương trình. Một view tính toán giá trị từ state cần cách tiếp cận khác. Xem [view tính toán giá trị](#patterns).
+
+</Note>
+
+## Kiểm thử [#testing]
+
+Test của Starknet Foundry được viết bằng Cairo và chạy trên một chain mô phỏng. Test của Solana được viết bằng Rust hoặc TypeScript và nạp chương trình đã biên dịch vào một VM chạy trong cùng tiến trình. Các dự án Anchor mới kiểm thử bằng [LiteSVM](/developers/docs/tools/litesvm). Hầu hết cheatcode đều có tương đương:
+
+| Starknet Foundry | Solana | Ghi chú |
+| --- | --- | --- |
+| `start_cheat_caller_address` | Ký bằng bất kỳ keypair nào | Test có thể tạo keypair tùy ý, nên không cần cheatcode để đóng vai người dùng khác. |
+| `start_cheat_block_timestamp` | LiteSVM `set_sysvar`, `warp_to_slot` | Đặt đồng hồ hoặc nhảy tới một slot. |
+| `store`, `load` | LiteSVM `set_account`, `get_account` | Ghi và đọc trực tiếp bất kỳ account nào. |
+| `mock_call` | LiteSVM `set_account` | Nạp sẵn account mà chương trình của bạn đọc, chẳng hạn price feed. |
+| Deploy một ERC20 mock | [litesvm-token](/developers/docs/tools/litesvm/additional-crates/testing-with-spl-tokens) | Tạo mint account, token account và số dư, mỗi thứ chỉ bằng một lệnh gọi. Hãy chọn phiên bản khớp với `litesvm`. |
+| `spy_events` | Log của giao dịch | Kết quả của một giao dịch bao gồm các log của nó. |
+| `#[should_panic(expected: ...)]` | Assert mã lỗi | Lỗi tùy chỉnh của Anchor là 6000 cộng với chỉ số của variant. Lỗi từ chương trình bạn gọi mang mã của chương trình đó, và việc tạo một account đã tồn tại sẽ thất bại trong System Program. |
+| Lặp lại một lệnh gọi | LiteSVM `expire_blockhash` | LiteSVM từ chối giao dịch giống hệt một giao dịch đã xử lý. Hãy cho blockhash hết hạn giữa hai lần. |
+| Ký bằng `snforge_std::signature` | Instruction Ed25519 | Bật Cargo feature `precompiles` của LiteSVM (mặc định đang tắt), nếu không các instruction xác minh sẽ thất bại với `InvalidProgramForExecution`. |
+| Kiểm thử fork | [Surfpool](/developers/docs/tools/surfpool) | Mạng cục bộ lấy các account mainnet theo yêu cầu. |
+| Fuzzing | [Trident](https://github.com/Ackee-Blockchain/trident) | Công cụ fuzz cho các chương trình Solana. |
+| Báo cáo gas | [Mollusk](/developers/docs/programs/testing/mollusk) | Đo benchmark compute unit trên mỗi instruction. |
+
+Hai test này kiểm tra cùng một hành vi trên contract bỏ phiếu và bản port của nó. Owner thêm một ứng viên, người khác bỏ phiếu, và số phiếu là 1.
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{
+    ContractClassTrait, DeclareResultTrait, declare, start_cheat_caller_address,
+    stop_cheat_caller_address,
+};
+use starknet::ContractAddress;
+use voting::{IVotingDispatcher, IVotingDispatcherTrait};
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner: ContractAddress = 'owner'.try_into().unwrap();
+    let contract = declare("Voting").unwrap().contract_class();
+    let (address, _) = contract.deploy(@array![owner.into()]).unwrap();
+    let voting = IVotingDispatcher { contract_address: address };
+
+    // Pretend the next calls come from the owner
+    start_cheat_caller_address(address, owner);
+    voting.add_candidate('alice');
+    stop_cheat_caller_address(address);
+
+    voting.vote('alice');
+    assert(voting.votes('alice') == 1, 'wrong count');
+}
+```
+
+```rust title="Rust with LiteSVM"
+use {
+    anchor_lang::{
+        prelude::*, solana_program::instruction::Instruction, system_program,
+        InstructionData, ToAccountMetas,
+    },
+    litesvm::LiteSVM,
+    solana_keypair::Keypair,
+    solana_message::{Message, VersionedMessage},
+    solana_signer::Signer,
+    solana_transaction::versioned::VersionedTransaction,
+};
+
+// Build one instruction, sign it, and send it
+fn send(svm: &mut LiteSVM, signer: &Keypair, data: Vec<u8>, accounts: Vec<AccountMeta>) {
+    let ix = Instruction::new_with_bytes(voting::id(), &data, accounts);
+    let msg = Message::new_with_blockhash(&[ix], Some(&signer.pubkey()), &svm.latest_blockhash());
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[signer]).unwrap();
+    svm.send_transaction(tx).unwrap();
+}
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner = Keypair::new();
+    let voter = Keypair::new();
+    let name = "alice".to_string();
+    let config = Pubkey::find_program_address(&[b"config"], &voting::id()).0;
+    let candidate =
+        Pubkey::find_program_address(&[b"candidate", name.as_bytes()], &voting::id()).0;
+
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(voting::id(), "../../target/deploy/voting.so").unwrap();
+    svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
+    svm.airdrop(&voter.pubkey(), 1_000_000_000).unwrap();
+
+    // Any keypair can sign in a test, so no caller cheatcode is needed
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::Initialize {}.data(),
+        voting::accounts::Initialize {
+            owner: owner.pubkey(),
+            config,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::AddCandidate { _name: name.clone() }.data(),
+        voting::accounts::AddCandidate {
+            owner: owner.pubkey(),
+            config,
+            candidate,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &voter,
+        voting::instruction::Vote { _name: name }.data(),
+        voting::accounts::Vote { candidate }.to_account_metas(None),
+    );
+
+    // Read the account directly: there is no view function to call
+    let account = svm.get_account(&candidate).unwrap();
+    let state = voting::Candidate::try_deserialize(&mut account.data.as_slice()).unwrap();
+    assert_eq!(state.votes, 1);
+}
+```
+
+</CodeGroup>
+
+LiteSVM trả về log của giao dịch nhưng không giải mã sự kiện. Mỗi lệnh `emit!` của Anchor ghi một dòng log `Program data:`, vì vậy một hàm trợ giúp ngắn có thể giải mã sự kiện và cho phép bài kiểm thử xác nhận (assert) chúng giống như với `spy_events`. Hàm trợ giúp này chỉ khớp sự kiện theo discriminator, nên giả định rằng không có chương trình nào khác trong giao dịch phát ra sự kiện cùng tên:
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{EventSpyAssertionsTrait, spy_events};
+
+let mut spy = spy_events();
+vault.deposit(100);
+spy.assert_emitted(@array![
+    (vault.contract_address, Vault::Event::Deposited(Vault::Deposited { user, amount: 100 })),
+]);
+```
+
+```rust title="Rust with LiteSVM"
+use base64::Engine;
+
+// Replaces spy_events: decode Anchor events from "Program data:" log lines
+fn events<E: AnchorDeserialize + Discriminator>(meta: &TransactionMetadata) -> Vec<E> {
+    meta.logs
+        .iter()
+        .filter_map(|line| line.strip_prefix("Program data: "))
+        .filter_map(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .filter(|bytes| bytes.starts_with(E::DISCRIMINATOR))
+        .map(|bytes| E::deserialize(&mut &bytes[E::DISCRIMINATOR.len()..]).unwrap())
+        .collect()
+}
+
+// In a test
+let deposits: Vec<Deposited> = events(&meta);
+assert_eq!(deposits[0].amount, 100);
+```
+
+</CodeGroup>
+
+## Token và các tiêu chuẩn [#tokens]
+
+Token trên Starknet tuân theo các tiêu chuẩn ERC, thường thông qua các thành phần Cairo của OpenZeppelin. Trên Solana, bạn không triển khai mã token: một token là một mint account thuộc Token Program, và mỗi người nắm giữ có một token account. Các hướng dẫn về Ethereum đề cập từng tiêu chuẩn và áp dụng cho bản port sang Cairo mà không cần thay đổi.
+
+<Columns cols={3}>
+<Card title="ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Token có thể thay thế (fungible) dưới dạng mint account và token account.
+
+</Card>
+<Card title="ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+NFT dưới dạng mint account có metadata.
+
+</Card>
+<Card title="ERC1155" href="/developers/docs/migrate-to-solana/ethereum/standards/erc1155">
+
+Bộ sưu tập đa token.
+
+</Card>
+<Card title="ERC4626" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4626">
+
+Vault được token hóa với một mint đại diện cho phần sở hữu (share mint).
+
+</Card>
+<Card title="ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Paymaster và tài khoản thông minh.
+
+</Card>
+<Card title="EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Ký dữ liệu có kiểu, tương đương là SNIP-12.
+
+</Card>
+</Columns>
+
+### Token account
+
+- **Số dư của contract chuyển sang các token account do PDA kiểm soát.** Token mà contract từng nắm giữ sẽ chuyển đến một token account có authority là một trong các PDA của chương trình bạn. Xem [contract nắm giữ token](#patterns).
+- **Người nhận cần có tài khoản.** Số dư ERC20 tồn tại với mọi địa chỉ, nhưng token account phải tồn tại trước khi nhận token. Hãy tạo associated token account của người nhận ngay trong cùng instruction bằng `init_if_needed`.
+- **Bất kỳ ai cũng có thể tạo associated token account.** Nếu chương trình của bạn dùng `init` cho tài khoản này, bên thứ ba có thể tạo nó trước và khiến instruction thất bại. Hãy dùng `init_if_needed`.
+
+<Warning>
+
+**Làm lại phần tính toán token**
+
+Token Starknet thường dùng số lượng `u256` với 18 chữ số thập phân. Số lượng token Solana là `u64`, và hầu hết mint dùng 6 hoặc 9 chữ số thập phân. Hãy chọn số chữ số thập phân cho mint của bạn trước, rồi điều chỉnh lại tỷ lệ cho mọi hằng số và quy tắc làm tròn.
+
+</Warning>
+
+### Điều chỉnh lại thang đo cho phép toán dấu phẩy tĩnh
+
+Bộ tích lũy phần thưởng và lãi suất là phép toán phổ biến nhất cần chuyển đổi. Ví dụ này chuyển từ `u256` với thang 18 chữ số thập phân sang số lượng `u64` với giá trị trung gian `u128` và thang 12 chữ số thập phân. Hãy kiểm tra rằng tích lớn nhất, chẳng hạn `rate × elapsed × scale` hoặc `balance × reward_per_token`, vừa trong `u128` với số chữ số thập phân của bạn. Nếu không, hãy dùng kiểu 256-bit.
+
+Thang nhỏ hơn cũng làm thay đổi cách làm tròn. Số dư nhỏ hoặc khoảng thời gian ngắn có thể bị làm tròn về 0, điều này làm thay đổi ai nhận được bao nhiêu. Phép toán có kiểm tra (checked math) ngăn tràn số chứ không ngăn sai lệch do làm tròn, vì vậy trong bài kiểm thử, hãy so sánh kết quả với phiên bản Cairo trên cùng đầu vào:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+const PRECISION: u256 = 1_000_000_000_000_000_000; // 1e18
+
+fn reward_per_token(self: @ContractState) -> u256 {
+    let total = self.total_staked.read();
+    let stored = self.reward_per_token_stored.read();
+    if total == 0 {
+        return stored;
+    }
+    let elapsed: u256 = (get_block_timestamp() - self.last_update.read()).into();
+    stored + elapsed * self.reward_rate.read() * PRECISION / total
+}
+```
+
+```rust title="Rust"
+pub const PRECISION: u128 = 1_000_000_000_000; // 1e12
+
+pub fn reward_per_token(pool: &Pool, now: i64) -> Result<u128> {
+    if pool.total_staked == 0 {
+        return Ok(pool.reward_per_token_stored);
+    }
+    // u64 amounts, u128 intermediates, checked at every step
+    let elapsed = now.saturating_sub(pool.last_update).max(0) as u128;
+    let added = elapsed
+        .checked_mul(pool.reward_rate as u128)
+        .and_then(|x| x.checked_mul(PRECISION))
+        .and_then(|x| x.checked_div(pool.total_staked as u128))
+        .ok_or(PoolError::MathOverflow)?;
+    pool.reward_per_token_stored
+        .checked_add(added)
+        .ok_or_else(|| PoolError::MathOverflow.into())
+}
+```
+
+</CodeGroup>
+
+## Công cụ [#tooling]
+
+Hầu hết công cụ của Starknet đều có công cụ tương ứng trực tiếp trên Solana.
+
+| Công cụ Starknet | Công cụ tương đương trên Solana | Dùng cho |
+| --- | --- | --- |
+| Scarb | Cargo cùng với [Anchor CLI](/developers/docs/programs/anchor) | Xây dựng chương trình và quản lý các dependency. |
+| Cấu trúc dự án | `Anchor.toml`, `programs/<name>/src/lib.rs` | Thay cho `Scarb.toml` và `src/lib.cairo`. `anchor init` sẽ tạo ra chúng. |
+| Starknet Foundry (snforge) | [LiteSVM](/developers/docs/tools/litesvm), [Mollusk](/developers/docs/programs/testing/mollusk) | Kiểm thử chương trình. Xem [kiểm thử](#testing). |
+| starknet-devnet, Katana | [Surfpool](/developers/docs/tools/surfpool), Solana Test Validator | Mạng cục bộ. Surfpool có thể fork trạng thái mainnet, và phương thức [`surfnet_timeTravel`](/developers/docs/tools/surfpool/rpc/cheatcodes) thay thế `devnet_increaseTime`. Phương thức này nhận mốc thời gian tính bằng mili giây. |
+| sncast | Solana CLI | Triển khai chương trình bằng `anchor program deploy` hoặc `solana program deploy`, và gửi giao dịch. |
+| starknet.js | [@solana/kit](https://github.com/anza-xyz/kit) | Xây dựng, ký và gửi giao dịch từ JavaScript. |
+| starknet-react, get-starknet | [Các thư viện frontend của Solana](/developers/docs/frontend) | Kết nối ví thông qua Wallet Standard. |
+| ABI của contract | [IDL](/developers/docs/programs/idls), [Codama](/developers/docs/programs/codama/clients) | Mô tả chương trình ở dạng JSON. Codama tạo client TypeScript và Rust từ đó. Các client này không giải mã sự kiện, vì vậy hãy giải mã bằng discriminator của sự kiện trong IDL, hoặc dùng indexer. |
+| Voyager, Starkscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/) | Kiểm tra giao dịch, tài khoản và chương trình. |
+| Xác minh contract | [Bản build đã xác minh](/developers/docs/programs/verified-builds) | Chứng minh chương trình đã triển khai khớp với mã nguồn. |
+
+## Các thành phần tương đương trong hệ sinh thái [#ecosystem]
+
+Hầu hết các tích hợp chỉ cần đổi SDK. Hãy xem tài liệu và các báo cáo kiểm toán của từng dự án trước khi phụ thuộc vào dự án đó.
+
+| Bạn đã dùng | Trên Solana | Ghi chú |
+| --- | --- | --- |
+| AVNU, Ekubo | [Jupiter](https://developers.jup.ag/) | Tổng hợp và định tuyến giao dịch hoán đổi (swap) qua API. |
+| Vesu | [Kamino](https://kamino.com/) | Thị trường cho vay. |
+| Pragma | [Pyth](https://docs.pyth.network/price-feeds) | Nguồn cấp giá. |
+| Cartridge vRNG | [MagicBlock VRF](https://docs.magicblock.gg/pages/verifiable-randomness-functions-vrfs/introduction/technical-details), [ORAO VRF](https://github.com/orao-network/solana-vrf) | Tính ngẫu nhiên có thể xác minh. |
+| Apibara, Torii | API lập chỉ mục và streaming của nhà cung cấp RPC | Đăng ký theo dõi log của chương trình và các thay đổi của tài khoản. |
+| StarkGate, nhắn tin L1 | Cầu nối của bên thứ ba | USDC được chuyển nguyên bản giữa hai chain bằng [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains). |
+| Tài sản staking BTC | [Bitcoin on Solana](/solutions/btcfi) | Các tài sản BTC được wrap như cbBTC và WBTC. |
+| Bằng chứng lưu trữ (storage proof) của Herodotus | Nhắn tin xuyên chain hoặc oracle | Hiện chưa có cách trustless nào để đọc trạng thái của chain khác trên Solana, vì vậy hãy dựa vào các thông điệp đã được chứng thực. |
+
+### Game xây dựng bằng Dojo
+
+Game Dojo là trường hợp phải viết lại nhiều nhất, vì engine, indexer và ví đều thay đổi. [MagicBlock](https://docs.magicblock.gg) là bộ công nghệ gần nhất trên Solana. Framework BOLT của họ theo cùng mô hình entity-component-system, Ephemeral Rollups mang đến các vòng lặp game nhanh, chi phí thấp và được settle về Solana, còn session key thay thế các phiên của Cartridge Controller.
+
+## Quyền riêng tư và mật mã học [#privacy]
+
+Mỗi công cụ quyền riêng tư của Starknet đều có một công cụ tương ứng trên Solana, nhưng chúng không ẩn cùng một thứ. Chữ ký và hàm băm cũng khác nhau, vì các primitive của Starknet được xây dựng trên trường (field) riêng của nó.
+
+<Columns cols={2}>
+<Card title="Quyền riêng tư và ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+So sánh những gì mỗi công cụ che giấu và port một mạch Noir.
+
+</Card>
+<Card title="Chữ ký và mật mã học" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Xác minh chữ ký trong một chương trình và thay thế các hàm băm và đường cong của Starknet.
+
+</Card>
+</Columns>
+
+## Chuyển token và người dùng của bạn [#move-token-and-users]
+
+Một token đang hoạt động và những người nắm giữ nó cũng cần một lộ trình sang Solana.
+
+<Steps>
+<Step title="Chọn cách token chuyển sang">
+
+Nếu cả hai chain vẫn hoạt động, hãy bridge token để nguồn cung có thể di chuyển theo cả hai chiều. USDC được chuyển nguyên bản bằng [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains). Với token của riêng bạn, hãy dùng cầu nối hỗ trợ cả hai chain, như [Hyperlane](https://docs.hyperlane.xyz/) hoặc [LayerZero](https://docs.layerzero.network/), và xác nhận tuyến Starknet sang Solana trước khi cam kết. Nếu bạn rời bỏ Starknet, hãy chụp snapshot và để những người nắm giữ tự claim.
+
+</Step>
+<Step title="Tạo mint">
+
+[Tạo mint](/developers/docs/tokens/basics/create-mint) với số chữ số thập phân (decimals) mà bạn đã chọn trong phần [token](#tokens), rồi trao mint authority cho cầu nối hoặc chương trình claim.
+
+</Step>
+<Step title="Liên kết tài khoản cũ với ví mới">
+
+Yêu cầu mỗi người nắm giữ ký một thông điệp SNIP-12 từ tài khoản Starknet của họ, trong đó nêu địa chỉ Solana của họ. Tài khoản Starknet là contract, nên bạn không thể khôi phục khóa công khai từ chữ ký. Hãy xác minh từng chữ ký bằng hàm `is_valid_signature` của tài khoản, ví dụ với `verifyMessageInStarknet` trong starknet.js.
+
+</Step>
+<Step title="Phân phối bằng Merkle claim">
+
+Công bố Merkle root của danh sách claim trong một chương trình distributor, để mỗi người nắm giữ tự claim token của mình và bạn không phải gửi hàng nghìn giao dịch chuyển. [Distributor của Jito](https://github.com/jito-foundation/distributor) là một ví dụ mã nguồn mở.
+
+</Step>
+<Step title="Tài trợ các giao dịch đầu tiên">
+
+Người dùng mới không có SOL. Hãy chạy [Kora](/developers/docs/tools/kora) hoặc fee payer của riêng bạn để họ có thể claim và giao dịch ngay. Hãy để bên tài trợ cũng là người trả rent cho token account và claim record được tạo khi claim. Distributor của Jito tính rent của claim record cho người claim, nên một lần claim được tài trợ cần một chương trình chấp nhận payer riêng. Xem [tài trợ rent cũng như phí](#accounts).
+
+</Step>
+</Steps>
+
+## Danh sách kiểm tra bảo mật [#security]
+
+Trên Solana, bên gọi kiểm soát các tài khoản và instruction data mà họ truyền vào, nên hầu hết các mục cần rà soát đều liên quan đến việc xác thực. Hãy kiểm tra từng mục trước khi triển khai một chương trình đã port.
+
+- Xác thực owner, địa chỉ hoặc seed của PDA, và kiểu của mọi tài khoản.
+- Yêu cầu mỗi authority là một signer tường minh. Không có `get_caller_address()` ngầm định.
+- Cố định các program ID mà bạn gọi, để bên gọi không thể thay thế bằng một chương trình khác.
+- Từ chối các tài khoản có thể ghi bị trùng lặp khi instruction mong đợi các tài khoản riêng biệt.
+- Bảo vệ các instruction initialize khỏi việc bị chạy hai lần.
+- Dùng checked math, và xác nhận mọi số lượng đều vừa trong `u64` với decimals mới của bạn.
+- Thay thế các hàm băm Pedersen và Poseidon mà thiết kế của bạn phụ thuộc vào. Xem [hàm băm](/developers/docs/migrate-to-solana/starknet/cryptography#hashes).
+- Khi một chương trình kiểm tra chữ ký bằng precompile, hãy xác nhận rằng chỉ mục lệnh (instruction index) của mọi offset đều trỏ đến chính lệnh xác minh. Xem [xác minh chữ ký trong chương trình](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program).
+- Đọc hướng dẫn về [bảo mật chương trình](/developers/docs/tools/security) và kiểm thử việc thay thế tài khoản cũng như giả mạo signer.
+
+## Từ layer 2 sang layer 1 [#network]
+
+Starknet là một validity rollup: sequencer sắp xếp thứ tự các giao dịch, và Ethereum chốt giao dịch sau khi một proof được xác minh. Solana là layer 1, nên các validator tự thực thi và chốt giao dịch.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Sequencer xác nhận trước một giao dịch trong vài giây.
+- Giao dịch được chốt khi validity proof được thanh toán trên Ethereum, mất vài giờ.
+- Các contract trao đổi thông điệp với Ethereum thông qua core contract.
+- Tài sản được chuyển từ Ethereum sang thông qua StarkGate.
+
+</Card>
+<Card title="Solana">
+
+- Leader hiện tại thực thi giao dịch và thêm nó vào một block.
+- Các validator bỏ phiếu, và block được chốt khoảng 150 mili giây sau khi được tạo.
+- Không có lớp thanh toán nào để gửi thông điệp tới. Các chuỗi khác được kết nối thông qua bridge.
+- SOL và các token như USDC được phát hành natively.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Chọn mức commitment**
+
+Ở những nơi hiện nay bạn kiểm tra `ACCEPTED_ON_L2` hoặc `ACCEPTED_ON_L1`, hãy truyền mức [`commitment`](/developers/docs/core/transactions/confirmation) vào các lệnh gọi RPC. Hãy dùng `finalized` trước khi giải ngân hoặc ghi các bản ghi thanh toán.
+
+</Note>
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="Quyền riêng tư và ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Chuyển các tích hợp Tongo, STRK20 và Garaga.
+
+</Card>
+<Card title="Chữ ký và mật mã học" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Xác minh chữ ký và thay thế các hàm băm và đường cong.
+
+</Card>
+<Card title="Bắt đầu nhanh" href="/developers/docs/quickstart" arrow>
+
+Gửi các giao dịch đầu tiên của bạn trên Solana.
+
+</Card>
+</Columns>
+
+## Bắt đầu xây dựng trên Solana [#resources]
+
+<Columns cols={2}>
+<Card title="Bắt đầu nhanh" href="/developers/docs/quickstart" arrow>
+
+Gửi các giao dịch đầu tiên của bạn trên Solana từ dòng lệnh và từ mã.
+
+</Card>
+<Card title="Khái niệm cốt lõi" href="/developers/docs/core" arrow>
+
+Đọc tài liệu tham khảo về tài khoản, giao dịch, phí, chương trình, PDA và CPI.
+
+</Card>
+<Card title="Anchor" href="/developers/docs/programs/anchor" arrow>
+
+Viết, kiểm thử và triển khai chương trình bằng framework Anchor.
+
+</Card>
+<Card title="Tài nguyên cho nhà phát triển" href="/developers" arrow>
+
+Tìm tài liệu, hướng dẫn, công thức cookbook, công cụ và các kênh hỗ trợ.
+
+</Card>
+</Columns>

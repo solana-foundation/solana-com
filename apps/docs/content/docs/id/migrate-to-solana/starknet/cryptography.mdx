@@ -1,0 +1,384 @@
+---
+title: "Tanda Tangan dan Kriptografi: Starknet ke Solana"
+sidebarTitle: "Tanda tangan dan kriptografi"
+description: "Bandingkan skema tanda tangan, verifikasi tanda tangan di dalam program, penandatanganan pesan, hash, dan kurva pada Starknet dan Solana."
+type: guide
+---
+
+Akun Starknet memverifikasi tanda tangannya sendiri dan melakukan hash dengan Pedersen dan Poseidon di atas Stark field. Solana memverifikasi tanda tangan Ed25519 di runtime dan menawarkan kumpulan hash dan kurva yang berbeda. Panduan ini memetakan setiap primitif dan menunjukkan cara program memverifikasi tanda tangan.
+
+## Sekilas [#at-a-glance]
+
+Temukan primitif yang Anda gunakan di Starknet, lalu baca bagian yang menjelaskan apa yang berubah.
+
+| Kebutuhan | Starknet | Solana |
+| --- | --- | --- |
+| [Tanda tangan transaksi](#signing-model) | Diverifikasi oleh kontrak akun. Biasanya ECDSA pada kurva Stark. | Diverifikasi oleh runtime. Selalu Ed25519. |
+| [Pemeriksaan tanda tangan di dalam kontrak](#verify-in-program) | `is_valid_signature` atau pemeriksaan ECDSA di Cairo | Instruksi precompile ditambah instruction introspection |
+| [Penandatanganan pesan](#messages) | Data bertipe SNIP-12 | Penandatanganan pesan offchain |
+| [Passkey](#verify-in-program) | secp256r1 di kontrak akun | Precompile secp256r1 dan program wallet |
+| [Hash ramah ZK](#hashes) | Pedersen dan Poseidon di atas Stark field | Poseidon di atas BN254 |
+| [Hash umum](#hashes) | Keccak-256 dan SHA-256 | SHA-256, Keccak-256, dan Blake3 |
+| [Verifikasi proof](#curves) | Groth16 dan UltraHonk dengan Garaga | Groth16 di atas BN254 |
+
+## Siapa yang memeriksa tanda tangan [#signing-model]
+
+Perbedaan terbesar ada pada tempat pemeriksaan tanda tangan dilakukan. Di Starknet, pemeriksaan itu merupakan kode kontrak yang dapat Anda ganti. Di Solana, pemeriksaan itu bagian dari runtime.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- `__validate__` pada kontrak akun memeriksa tanda tangan.
+- Skemanya mengikuti apa pun yang diimplementasikan kontrak tersebut.
+- Akun dapat merotasi kuncinya dan tetap mempertahankan alamatnya.
+- Satu akun menandatangani satu transaksi.
+
+</Card>
+<Card title="Solana">
+
+- Runtime memverifikasi setiap tanda tangan sebelum program apa pun berjalan.
+- Tanda tangannya berupa Ed25519, dan alamat wallet adalah kunci publiknya.
+- Wallet keypair tidak dapat merotasi kuncinya. Pindahkan aset ke alamat baru.
+- Satu transaksi dapat membawa beberapa penanda tangan, dan salah satunya membayar biaya.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Aturan khusus memerlukan program wallet**
+
+Rotasi kunci, guardian, batas pengeluaran, dan skema tanda tangan lainnya merupakan fitur dari program smart wallet, yang menyimpan dana di PDA dan menentukan kapan harus menandatangani atas namanya. Lihat [smart wallet dengan PDA](/developers/docs/migrate-to-solana/ethereum/standards/erc4337) dan [akun dan wallet](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts).
+
+</Note>
+
+## Verifikasi tanda tangan di dalam program [#verify-in-program]
+
+Kontrak Cairo memverifikasi tanda tangan dengan memanggil `is_valid_signature` pada sebuah akun, atau dengan fungsi ECDSA dan secp256 di core library. Program Solana tidak memverifikasi tanda tangan sendiri. Transaksi menyertakan instruksi ke [precompile](/developers/docs/core/programs/precompiles), dan program memastikan instruksi tersebut ada:
+
+<Steps>
+<Step title="Tambahkan instruksi precompile">
+
+Klien memasukkan tanda tangan, kunci publik, dan pesan ke dalam instruksi untuk precompile.
+
+</Step>
+<Step title="Runtime memverifikasinya">
+
+Jika tanda tangan tidak valid, seluruh transaksi gagal.
+
+</Step>
+<Step title="Instruksi Anda berjalan">
+
+Instruksi ini memuat instruksi precompile melalui [instruction introspection](/developers/docs/core/instructions/instruction-introspection).
+
+</Step>
+<Step title="Periksa apa yang ditandatangani">
+
+Bandingkan kunci publik dan pesan dengan nilai yang diharapkan program Anda.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Memverifikasi tanda tangan di dalam transaksi.</p>
+
+| Precompile | Kurva | Gunakan untuk |
+| --- | --- | --- |
+| Program Ed25519 | Ed25519 | Tanda tangan dari kunci Solana, seperti order yang ditandatangani atau atestasi backend. |
+| Program Secp256k1 | secp256k1 | Tanda tangan dari kunci Ethereum. |
+| Program Secp256r1 | secp256r1 (P-256) | Passkey dan secure enclave. Memverifikasi hingga 8 tanda tangan per instruksi. |
+
+<Warning>
+
+**Periksa apa yang ditandatangani**
+
+Sebuah precompile membuktikan bahwa suatu kunci menandatangani sejumlah byte tertentu, dan byte tersebut bisa berasal dari instruksi mana pun dalam transaksi. Pastikan instruksi memuat jumlah tanda tangan yang Anda harapkan, dan bahwa indeks instruksi pada setiap offset menunjuk ke instruksi verifikasi itu sendiri. Setiap precompile mengodekan hal ini secara berbeda, jadi lihat [referensi precompile](/developers/docs/core/programs/precompiles) untuk precompile yang Anda gunakan. Lalu bandingkan kunci publik dan pesan pada offset tersebut dengan nilai yang Anda harapkan, dan ikat pesan ke program dan akun Anda. Masa berlaku saja tidak mencegah replay, karena pesan yang sama dapat dikirim lagi hingga kedaluwarsa. Catat nonce atau status lain yang menandai setiap pesan sebagai sudah digunakan, dan tambahkan masa kedaluwarsa jika otorisasi harus berakhir. Precompile tidak dapat dipanggil melalui CPI, sehingga instruksinya harus berada di level teratas transaksi.
+
+</Warning>
+
+### Program
+
+Fungsi ini menggantikan pemeriksaan `is_valid_signature`. Fungsi ini membaca instruksi Ed25519 yang ditempatkan sebelum instruksi saat ini dan memeriksa setiap field. `anchor-lang` tidak mengekspor ulang helper ini, jadi tambahkan crate `solana-instructions-sysvar` dan `solana-sdk-ids`:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+Instruksi yang menggunakannya mencantumkan sysvar Instructions, yang diperiksa berdasarkan alamatnya. Instruksi ini memeriksa bahwa penandatangan adalah pemilik yang tersimpan di akun yang menjadi sasaran izin, dan pesan yang ditandatangani menyebutkan akun tersebut. Instruksi ini juga membuat satu akun untuk setiap pemilik dan nonce. `init` gagal jika akun tersebut sudah ada, sehingga setiap pesan yang ditandatangani hanya berjalan sekali:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### Klien
+
+Kit tidak memiliki helper untuk instruksi Ed25519, jadi klien menyusun byte-nya sendiri. Pemilik dapat menandatangani byte mentah atau pesan offchain. Dengan byte mentah, program membandingkan pesan secara langsung, seperti di atas. Dengan pesan offchain, byte yang ditandatangani menyertakan envelope, jadi teruskan pesan lengkap ke instruksi verifikasi dan parsing di dalam program:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**Aktifkan precompile di LiteSVM**
+
+LiteSVM memuat program Ed25519, secp256k1, dan secp256r1 hanya jika fitur `precompiles` aktif: `litesvm = { version = "0.18", features = ["precompiles"] }`. Tanpa fitur ini, transaksi dengan instruksi verifikasi gagal dengan `InvalidProgramForExecution` dan tanpa log program.
+
+</Note>
+
+## Menandatangani pesan secara offchain [#messages]
+
+Data bertipe SNIP-12 menjadi [penandatanganan pesan offchain](/developers/docs/frontend/messages-and-auth) di Solana. Gunakan untuk memasukkan pengguna (sign in), mencatat persetujuan, atau mengotorisasi tindakan offchain seperti pesanan.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Wallet menandatangani hash data bertipe SNIP-12.
+- Verifikasi memerlukan panggilan RPC ke `is_valid_signature` milik akun.
+- Tanda tangan berupa array field element yang bentuknya bergantung pada akun.
+
+</Card>
+<Card title="Solana">
+
+- Wallet menandatangani pesan offchain, atau byte mentah sebagai alternatif.
+- Verifikasi berupa pemeriksaan Ed25519 lokal tanpa panggilan RPC.
+- Tanda tangan selalu berukuran 64 byte.
+
+</Card>
+</Columns>
+
+## Tanda tangan Starknet di Solana [#starknet-signatures]
+
+Selama migrasi, Anda mungkin ingin Solana menerima sesuatu yang ditandatangani oleh akun Starknet, seperti klaim atas suatu saldo. Runtime Solana tidak mendukung kurva Stark, dan tanda tangan Starknet hanya bermakna bagi kontrak akun yang memvalidasinya. Jangan verifikasi tanda tangan tersebut di dalam program.
+
+<Note>
+
+**Verifikasi offchain, lalu attest**
+
+Periksa tanda tangan terhadap akun Starknet dengan `is_valid_signature`, lalu bawa hasilnya ke Solana dalam bentuk yang dapat diperiksa oleh program: tanda tangan Ed25519 dari backend Anda, atau Merkle root dari klaim yang telah diverifikasi. Lihat [memindahkan token dan pengguna Anda](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users).
+
+</Note>
+
+## Hash [#hashes]
+
+Hash di Solana berupa [syscall](/developers/docs/core/programs/syscall-reference). Tidak ada syscall Pedersen, dan Poseidon menggunakan field yang berbeda, sehingga hash Pedersen dan Poseidon dari Starknet tidak dapat direproduksi dengan hash native Solana. SHA-256 dan Keccak-256 menghasilkan hasil yang sama untuk byte input yang sama.
+
+| Hash | Starknet | Solana | Crate Rust |
+| --- | --- | --- | --- |
+| Pedersen | Alamat kontrak dan path storage | Tidak ada syscall | Tidak ada di Solana SDK |
+| Poseidon | Atas field Stark | `sol_poseidon`, atas BN254 | `solana-poseidon` |
+| Keccak-256 | Sebuah syscall, dan `sn_keccak` untuk selector | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | Sebuah syscall | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | Blake3, dengan `sol_blake3` | `solana-blake3-hasher` |
+
+<Warning>
+
+**Hitung ulang setiap hash**
+
+Bangun ulang Merkle tree, commitment, dan nullifier dengan hash yang didukung Solana, lalu buat ulang setiap root yang Anda publikasikan. Jika sebuah circuit dan sebuah program harus menggunakan hash yang sama, gunakan Poseidon pada BN254 di keduanya.
+
+</Warning>
+
+## Kurva dan sistem bukti [#curves]
+
+Solana menyediakan operasi kurva sebagai syscall, sehingga verifikasi bukti menjadi terjangkau. Beberapa di antaranya dibatasi oleh feature gate, jadi pastikan apa saja yang aktif di cluster Anda pada [referensi syscall](/developers/docs/core/programs/syscall-reference).
+
+| Kurva | Di Solana | Digunakan untuk |
+| --- | --- | --- |
+| BN254 (alt_bn128) | Syscall untuk penjumlahan titik, perkalian, dan pemeriksaan pairing | Verifikasi Groth16. Lihat [Noir dengan Sunspot](/developers/docs/migrate-to-solana/starknet/privacy#noir). |
+| Curve25519 dan Ristretto | Syscall untuk operasi grup dan perkalian multi-skalar | Enkripsi ElGamal, seperti yang digunakan oleh Confidential Balances. |
+| secp256k1 | Sebuah syscall pemulihan dan sebuah precompile | Memulihkan kunci publik gaya Ethereum. |
+| Kurva Stark | Tidak tersedia | Lihat [Tanda tangan Starknet di Solana](#starknet-signatures). |
+
+## Daftar periksa porting [#checklist]
+
+Periksa setiap butir terhadap kontrak dan kode klien Anda.
+
+- Daftarkan setiap tempat kontrak memeriksa tanda tangan, lalu pindahkan masing-masing ke instruksi precompile.
+- Cegah replay pada setiap pesan bertanda tangan yang diterima program dengan nonce atau status lain yang ditandai program sebagai sudah digunakan. Tambahkan masa berlaku jika suatu otorisasi harus kedaluwarsa.
+- Pada setiap instruksi verifikasi, pastikan indeks instruksi pada setiap offset menunjuk ke instruksi tersebut.
+- Ganti penandatanganan SNIP-12 di aplikasi Anda dengan penandatanganan pesan offchain.
+- Ganti Pedersen dan Poseidon field Stark, lalu buat ulang root dan commitment yang tersimpan.
+- Tentukan apakah pengguna memerlukan rotasi kunci atau passkey, dan pilih program wallet jika memang diperlukan.
+- Verifikasi tanda tangan Starknet secara offchain selama migrasi, jangan pernah di dalam program.
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="Panduan Lengkap" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+Petakan kontrak, akun, biaya, dan tooling ke Solana.
+
+</Card>
+<Card title="Privasi dan ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Porting integrasi Tongo, STRK20, dan Garaga.
+
+</Card>
+<Card title="EIP-712 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Tanda tangani pesan bertipe dan verifikasi di dalam program.
+
+</Card>
+</Columns>
+
+## Referensi kriptografi Solana [#resources]
+
+<Columns cols={3}>
+<Card title="Program precompile" href="/developers/docs/core/programs/precompiles" arrow>
+
+Verifikasi tanda tangan Ed25519, secp256k1, dan secp256r1.
+
+</Card>
+<Card title="Referensi syscall" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+Lihat syscall hashing dan kurva yang tersedia untuk program.
+
+</Card>
+<Card title="Pesan dan autentikasi" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+Tanda tangani dan verifikasi pesan offchain dengan wallet.
+
+</Card>
+</Columns>

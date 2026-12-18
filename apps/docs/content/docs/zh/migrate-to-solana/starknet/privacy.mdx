@@ -1,0 +1,250 @@
+---
+title: "将 Starknet 的隐私与 ZK 功能移植到 Solana"
+sidebarTitle: "隐私与 ZK"
+description: "将 Starknet 上的 Tongo、STRK20、Garaga 和 STARK 证明映射到 Solana 上的 Confidential Balances、屏蔽池、Sunspot 和 Groth16 验证。"
+type: guide
+---
+
+Tongo、STRK20 和 Garaga 在 Solana 上都有对应方案,但没有任何一个能隐藏完全相同的内容。本指南会对比各方案会暴露哪些信息,列出实现匿名转账的几种选择,并使用 Sunspot 移植一个 Noir 电路。
+
+## 概览 [#at-a-glance]
+
+将你在 Starknet 上使用的工具与其最接近的对应方案匹配,然后阅读相应章节了解差异。
+
+| 在 Starknet 上 | 隐藏的内容 | 在 Solana 上 |
+| --- | --- | --- |
+| [Tongo](#encrypted-balances) | 余额和金额 | Confidential Balances |
+| [STRK20](#shielded-pools) | 池内的发送方、接收方和金额 | 屏蔽池。具体选择取决于你必须隐藏什么。 |
+| [影子账户](#shielded-pools) | 用户与其 DeFi 活动之间的关联 | 没有直接对应项。请参阅下文的隐私 DeFi。 |
+| [Noir 搭配 Garaga](#noir) | 电路中保持私密的任何内容 | Noir 搭配 Sunspot |
+| [链下 Cairo 证明](#stark-proofs) | 什么都不隐藏。它证明的是一次计算。 | 包装在 Groth16 中的 zkVM 证明 |
+
+## 加密余额:从 Tongo 到 Confidential Balances [#encrypted-balances]
+
+这是最接近的对应方案。Tongo 与 Solana 的[机密转账](/developers/docs/tokens/extensions/confidential-transfer)采用相同的设计:余额是 ElGamal 密文,并通过零知识证明来表明每笔转账有效。两者都会隐藏金额,而涉及的账户和代币仍然可见。
+
+<Columns cols={2}>
+<Card title="Tongo">
+
+- 每个 ERC20 代币对应一个封装合约。
+- 由单独的 Tongo 密钥持有加密余额。
+- 证明在客户端生成。
+- 支持审计方和查看密钥。
+
+</Card>
+<Card title="Confidential Balances">
+
+- 发行方在创建 mint 时启用的扩展。
+- 每个 token account 配置一个 ElGamal 密钥。
+- 证明在客户端生成,并由原生程序验证。
+- mint 可以设置一个审计方密钥,用于解密转账金额。
+
+</Card>
+</Columns>
+
+<Steps>
+<Step title="存入">
+
+将代币从公开余额转入待处理的机密余额。
+
+</Step>
+<Step title="应用">
+
+将待处理余额应用到可用的机密余额中。
+
+</Step>
+<Step title="转账">
+
+将加密金额发送到接收方待处理的机密余额。
+
+</Step>
+<Step title="应用收到的资金">
+
+接收方将其待处理余额应用到可用的机密余额中。
+
+</Step>
+<Step title="提取">
+
+接收方将代币从其可用的机密余额转回公开余额。
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Solana 上机密余额的生命周期。</p>
+
+由于该扩展是在 mint 上设置的,因此无法将其添加到现有代币:请在[创建 mint](/developers/docs/tokens/extensions/confidential-transfer/create-mint) 之前做好决定。发行方应阅读[发行方指南](/developers/docs/tokens/extensions/confidential-transfer/issuer-guide),应用开发者应阅读[集成指南](/developers/docs/tokens/extensions/confidential-transfer/integration-guide)。
+
+## 屏蔽池：Solana 上的 STRK20 [#shielded-pools]
+
+STRK20 会在其池内隐藏转账的发送方、接收方和金额。Solana 上有多个屏蔽池,它们在隐藏的内容和需要信任的对象上各不相同。撰写本指南时,没有任何一个能在所有方面与 STRK20 完全对应,因此请根据你的应用必须隐藏的内容来选择。
+
+| 方案 | 隐藏交易方 | 隐藏金额 | 集成之前 |
+| --- | --- | --- | --- |
+| [Privacy Rings:Default Ring](https://www.helius.dev/docs/privacy) | 否。发送方和接收方是公开的。 | 是,同时隐藏资产 | 已上线,无需许可。 |
+| [Privacy Rings:匿名 Custom Rings](https://www.helius.dev/docs/privacy) | 是。由中继方提交交易。 | 是,同时隐藏资产 | 请查看[安全页面](https://www.helius.dev/docs/privacy/security),了解它们是否已上线。 |
+| [Umbra](https://docs.nimbusprivacy.xyz/) | 是,在池内隐藏。接收方可以看到发送方。 | 是,同时隐藏代币 | 访问权限由团队授予,并由一组见证方共同签署每笔转账。 |
+| [Privacy Cash](https://github.com/Privacy-Cash/privacy-cash) | 切断存款与取款之间的关联。 | 否。存款和取款金额是公开的。 | 池内没有转账。请确认存款是否开放。 |
+| [MagicBlock 隐私支付](https://docs.magicblock.gg/pages/ephemeral-spl-token/private-payments) | 使接收方更难被关联。 | 否。金额在 Solana 上可见。 | 依赖可信执行环境的托管 API。 |
+
+<Warning>
+
+**检查信任模型**
+
+有些方案仅依赖零知识证明,另一些则增加了联署签名的委员会或可信硬件。无论哪种方案,存款和取款都是公开的,而且参与资金池的人数较少时,隐私性会减弱。请阅读各项目的审计报告,并确认谁可以暂停、升级该项目或解密其数据。
+
+</Warning>
+
+### 最接近的设计是 Privacy Rings
+
+[Solana Privacy Rings](https://www.helius.dev/docs/privacy) 采用与 STRK20 相同的设计。私密余额以 note 形式存在,花费 note 时会发布 nullifier,每位用户持有一个查看密钥(viewing key)。Custom Ring 是一种可添加自定义规则的程序,例如允许列表、冻结和审计员密钥,并且可以支持匿名。
+
+<Columns cols={2}>
+<Card title="STRK20">
+
+- 所有 ERC20 代币共用一个资金池合约。
+- 证明使用 S-two,由排序器(sequencer)验证。
+- 可由 paymaster 提交,从而使用户地址不出现在链下。
+
+</Card>
+<Card title="Privacy Rings">
+
+- 一个资金池同时支持 SOL、SPL 代币和 Token Extensions 代币。
+- 证明采用 Groth16,由 Solana 程序验证。
+- 默认由您的 RPC 提供商生成证明,您也可以在本地生成证明。
+
+</Card>
+</Columns>
+
+### 用私密 DeFi 替代影子账户
+
+STRK20 影子账户(shadow account)允许用户使用隐私资金持有 DeFi 头寸,而不会将其与主账户关联。Solana 上没有直接对应的方案。最接近的选项如下:
+
+- **从隐私余额进行兑换。** Privacy Cash 会先提取到临时钱包,在 Jupiter 上完成兑换,再将所得资金存回。
+- **调用资金池的程序。** Privacy Rings 允许程序通过 CPI 转移私密余额。请参阅[托管和兑换示例](https://github.com/helius-labs/zolana-examples)。
+- **私密程序状态。** [Arcium](https://docs.arcium.com) 通过多方计算对加密数据进行运算,[MagicBlock Private Ephemeral Rollups](https://docs.magicblock.gg/pages/tools/tee/introduction) 则在可信执行环境中运行程序逻辑。
+
+### 构建您自己的资金池
+
+如果没有合适的选项,运行时也已具备隐私资金池所需的能力:用于 Groth16 验证的 BN254 系统调用,以及用于 Merkle 树的 Poseidon 系统调用。您可以使用 [Sunspot](#noir) 通过 Noir 编写电路,也可以从开源的 [Privacy Rings 程序](https://github.com/helius-labs/zolana)入手。之后,可信设置、审计、中继器(relayer),以及吸引足够多用户以保障资金池隐私性的工作,都需要由您自己负责。
+
+## Noir 电路:从 Garaga 到 Sunspot [#noir]
+
+您的 Noir 电路可以原样迁移,需要更换的是证明后端和验证器。[Sunspot](https://github.com/reilabs/sunspot) 会将编译后的电路转换为 Groth16,并生成 Solana 验证器程序,因为 Solana 的 BN254 系统调用使 Groth16 证明的链上验证成本很低。
+
+<Columns cols={2}>
+<Card title="使用 Garaga 的 Starknet">
+
+- Barretenberg 生成 UltraHonk 证明。
+- Garaga 生成 Cairo 验证器合约。
+- Garaga 将证明格式化为带提示(hints)的 calldata。
+- 无需针对每个电路进行可信设置。
+
+</Card>
+<Card title="使用 Sunspot 的 Solana">
+
+- Sunspot 生成仅有几百字节的 Groth16 证明。
+- Sunspot 生成可供您部署的验证器程序。
+- 您的程序通过 CPI 调用验证器。
+- 每个电路都需要进行可信设置。
+
+</Card>
+</Columns>
+
+```bash
+# Compile the circuit and solve a witness with Noir
+nargo compile
+nargo execute
+
+# Convert the circuit, then generate proving and verifying keys
+sunspot compile target/my_circuit.json
+sunspot setup target/my_circuit.ccs
+
+# Prove, then check the proof locally
+sunspot prove target/my_circuit.json target/my_circuit.gz \
+  target/my_circuit.ccs target/my_circuit.pk
+sunspot verify target/my_circuit.vk target/my_circuit.proof \
+  target/my_circuit.pw
+
+# Build the verifier program and deploy it
+sunspot deploy target/my_circuit.vk
+solana program deploy target/my_circuit.so
+```
+
+<Warning>
+
+**上线之前**
+
+`sunspot setup` 执行的是单方可信设置,不适合用于生产环境。请改用[可信设置工具](https://github.com/reilabs/trusted-setup)运行多方仪式。Sunspot 还会固定 Noir 版本,请查看其 README。[Noir 示例](https://github.com/solana-foundation/noir-examples)展示了一个通过 CPI 验证证明的程序。
+
+</Warning>
+
+## STARK 证明与可验证计算 [#stark-proofs]
+
+大多数 Starknet 应用从不直接验证 STARK。如果您的应用需要这样做,例如在链下证明 Cairo 程序并在链上结算结果,那么在 Solana 上的模式有所不同。Solana 没有 STARK 验证器系统调用,而且原始 STARK 证明对于一笔交易来说太大。请在 zkVM 中证明计算过程,将证明封装为 Groth16,然后在链上验证。
+
+[Bonsol](https://docs.bonsol.org/) 将这一流程打包:您的程序发起执行请求,证明者在 RISC Zero zkVM 中运行它,Bonsol 则在 Solana 上验证封装后的证明,您的程序随后可以根据结果执行操作。您需要将已证明的逻辑从 Cairo 改写为 Rust。
+
+<Columns cols={2}>
+<Card title="groth16-solana" href="https://github.com/Lightprotocol/groth16-solana" arrow>
+
+在您自己的程序中验证来自 circom 或 gnark 电路的 Groth16 证明。
+
+</Card>
+<Card title="系统调用参考" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+查看程序可用的 BN254 和 Poseidon 系统调用。
+
+</Card>
+</Columns>
+
+## 迁移检查清单 [#checklist]
+
+在确定设计方案之前，请先完成以下事项。
+
+- 列出您的应用目前隐藏的内容：金额、交易对手或资产。
+- 选择隐藏程度至少相当的方案，检查其信任模型，并向用户说明存在的任何差距。
+- 在创建 mint 之前，确定是否使用 Confidential Balances。
+- 为每个 Groth16 电路规划可信设置仪式。
+- 在所有电路和程序中替换 Pedersen 和 Stark 域 Poseidon。请参阅[哈希](/developers/docs/migrate-to-solana/starknet/cryptography#hashes)。
+- 确定由谁持有审计密钥和查看密钥，以及如何披露这些密钥。
+- 对电路和验证器集成进行审计。
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="签名与密码学" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+替换 Starknet 的签名、哈希和曲线。
+
+</Card>
+<Card title="完整指南" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+将合约、账户、费用和工具映射到 Solana。
+
+</Card>
+<Card title="机密转账" href="/developers/docs/tokens/extensions/confidential-transfer" arrow>
+
+创建 mint 并发送加密转账。
+
+</Card>
+</Columns>
+
+## 在 Solana 上构建隐私应用 [#resources]
+
+<Columns cols={3}>
+<Card title="机密转账" href="/developers/docs/tokens/extensions/confidential-transfer" arrow>
+
+创建带有加密余额的 mint，并发送机密转账。
+
+</Card>
+<Card title="Solana Privacy Rings" href="https://www.helius.dev/docs/privacy" arrow>
+
+在带有加密余额的资金池中隐藏 SOL 和代币。
+
+</Card>
+<Card title="Noir 示例" href="https://github.com/solana-foundation/noir-examples" arrow>
+
+在 Devnet 上运行三个带有验证器程序的 Noir 电路。
+
+</Card>
+</Columns>

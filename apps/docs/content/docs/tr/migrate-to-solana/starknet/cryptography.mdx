@@ -1,0 +1,384 @@
+---
+title: "İmzalar ve Kriptografi: Starknet'ten Solana'ya"
+sidebarTitle: "İmzalar ve kriptografi"
+description: "Starknet ve Solana'daki imza şemalarını, program içi imza doğrulamayı, mesaj imzalamayı, hash'leri ve eğrileri karşılaştırın."
+type: guide
+---
+
+Starknet hesapları kendi imzalarını doğrular ve Stark alanı üzerinde Pedersen ve Poseidon ile hash işlemi yapar. Solana ise Ed25519 imzalarını runtime içinde doğrular ve farklı bir hash ve eğri kümesi sunar. Bu rehber her bir temel yapı taşının karşılığını gösterir ve bir programın imzayı nasıl doğruladığını açıklar.
+
+## Genel bakış [#at-a-glance]
+
+Starknet'te kullandığınız temel yapı taşını bulun, ardından nelerin değiştiğini ilgili bölümden okuyun.
+
+| İhtiyaç | Starknet | Solana |
+| --- | --- | --- |
+| [İşlem imzaları](#signing-model) | Hesap kontratı tarafından doğrulanır. Genellikle Stark eğrisi üzerinde ECDSA kullanılır. | Runtime tarafından doğrulanır. Her zaman Ed25519 kullanılır. |
+| [Kontratta imza kontrolü](#verify-in-program) | `is_valid_signature` veya Cairo'da bir ECDSA kontrolü | Bir precompile talimatı ve talimat introspection'ı |
+| [Mesaj imzalama](#messages) | SNIP-12 tipli veri | Zincir dışı mesaj imzalama |
+| [Passkey'ler](#verify-in-program) | Hesap kontratında secp256r1 | secp256r1 precompile'ı ve bir cüzdan programı |
+| [ZK uyumlu hash](#hashes) | Stark alanı üzerinde Pedersen ve Poseidon | BN254 üzerinde Poseidon |
+| [Genel amaçlı hash'ler](#hashes) | Keccak-256 ve SHA-256 | SHA-256, Keccak-256 ve Blake3 |
+| [Kanıt doğrulama](#curves) | Garaga ile Groth16 ve UltraHonk | BN254 üzerinde Groth16 |
+
+## İmzayı kim kontrol eder [#signing-model]
+
+En büyük fark, imza kontrolünün nerede yapıldığıdır. Starknet'te bu, değiştirebileceğiniz kontrat kodudur. Solana'da ise runtime'ın bir parçasıdır.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Hesap kontratının `__validate__` fonksiyonu imzayı kontrol eder.
+- Şema, söz konusu kontratın uyguladığı şemadır.
+- Bir hesap, adresini koruyarak anahtarını değiştirebilir.
+- Bir işlemi tek bir hesap imzalar.
+
+</Card>
+<Card title="Solana">
+
+- Runtime, herhangi bir program çalışmadan önce her imzayı doğrular.
+- İmzalar Ed25519'dur ve bir cüzdan adresi onun açık anahtarıdır.
+- Bir keypair cüzdanı anahtarını değiştiremez. Varlıkları yeni bir adrese taşıyın.
+- Bir işlem birden fazla imzalayan taşıyabilir ve bunlardan biri ücreti öder.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Özel kurallar için bir cüzdan programı gerekir**
+
+Anahtar rotasyonu, guardian'lar, harcama limitleri ve diğer imza şemaları, fonları bir PDA'da tutan ve onun adına ne zaman imza atılacağına karar veren akıllı cüzdan programının özellikleridir. Bkz. [PDA'larla akıllı cüzdanlar](/developers/docs/migrate-to-solana/ethereum/standards/erc4337) ve [hesaplar ve cüzdanlar](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts).
+
+</Note>
+
+## Bir programda imza doğrulama [#verify-in-program]
+
+Bir Cairo kontratı, bir hesap üzerinde `is_valid_signature` çağırarak veya çekirdek kütüphanedeki ECDSA ve secp256 fonksiyonlarıyla imzayı doğrular. Bir Solana programı ise imzaları kendisi doğrulamaz. İşlem, bir [precompile](/developers/docs/core/programs/precompiles)'a yönelik bir talimat içerir ve program bu talimatın mevcut olduğunu doğrular:
+
+<Steps>
+<Step title="Bir precompile talimatı ekleyin">
+
+İstemci, imzayı, açık anahtarı ve mesajı precompile'a yönelik bir talimata koyar.
+
+</Step>
+<Step title="Runtime imzayı doğrular">
+
+İmza geçersizse işlemin tamamı başarısız olur.
+
+</Step>
+<Step title="Talimatınız çalışır">
+
+Precompile talimatını [talimat introspection'ı](/developers/docs/core/instructions/instruction-introspection) aracılığıyla yükler.
+
+</Step>
+<Step title="Neyin imzalandığını kontrol edin">
+
+Açık anahtarı ve mesajı programınızın beklediği değerlerle karşılaştırın.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Bir işlem içinde imza doğrulama.</p>
+
+| Precompile | Eğri | Kullanım amacı |
+| --- | --- | --- |
+| Ed25519 programı | Ed25519 | İmzalı bir emir veya bir backend onayı gibi Solana anahtarlarından gelen imzalar. |
+| Secp256k1 programı | secp256k1 | Ethereum anahtarlarından gelen imzalar. |
+| Secp256r1 programı | secp256r1 (P-256) | Passkey'ler ve güvenli enclave'ler. Talimat başına en fazla 8 imzayı doğrular. |
+
+<Warning>
+
+**İmzalanan veriyi doğrulayın**
+
+Bir precompile, bir anahtarın bazı baytları imzaladığını kanıtlar; bu baytlar işlemdeki herhangi bir talimattan gelebilir. Talimatın beklediğiniz sayıda imza içerdiğini ve her ofsetin talimat dizininin doğrulama talimatının kendisini gösterdiğini doğrulayın. Her precompile bunu farklı kodlar; bu yüzden kullandığınız precompile için [precompile referansına](/developers/docs/core/programs/precompiles) bakın. Ardından bu ofsetlerdeki açık anahtarı ve mesajı beklediğiniz değerlerle karşılaştırın ve mesajı programınıza ve hesaplarınıza bağlayın. Tek başına bir son kullanma zamanı yeniden oynatmayı (replay) engellemez, çünkü aynı mesaj süresi dolana kadar tekrar gönderilebilir. Her mesajı kullanılmış olarak işaretleyen bir nonce veya başka bir durum kaydedin; yetkilendirmenin sona ermesini istiyorsanız bir son kullanma zamanı da ekleyin. Precompile'lar CPI üzerinden çağrılamaz, bu nedenle talimat işlemin en üst düzeyinde olmalıdır.
+
+</Warning>
+
+### Program
+
+Bu fonksiyon bir `is_valid_signature` kontrolünün yerini alır. Geçerli talimattan önce yerleştirilmiş Ed25519 talimatını okur ve her alanı kontrol eder. `anchor-lang` bu yardımcıları yeniden dışa aktarmaz, bu yüzden `solana-instructions-sysvar` ve `solana-sdk-ids` crate'lerini ekleyin:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+Bunu kullanan bir talimat, adresiyle doğrulanan Instructions sysvar'ını listeler. İmzalayanın, izin (permit) işleminin etki ettiği hesapta saklanan sahip olduğunu ve imzalanan mesajın bu hesabı belirttiğini kontrol eder. Ayrıca her sahip ve nonce için bir hesap oluşturur. Bu hesap zaten varsa `init` başarısız olur, böylece her imzalı mesaj yalnızca bir kez çalışır:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### İstemci
+
+Kit'in Ed25519 talimatları için bir yardımcısı yoktur, bu yüzden istemci baytları kendisi düzenler. Sahip ham baytları ya da bir offchain mesajı imzalayabilir. Ham baytlarda program, mesajı yukarıdaki gibi doğrudan karşılaştırır. Offchain mesajda imzalanan baytlar bir zarf (envelope) içerir; bu yüzden mesajın tamamını doğrulama talimatına geçirin ve programda ayrıştırın:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**LiteSVM'de precompile'ları etkinleştirin**
+
+LiteSVM, Ed25519, secp256k1 ve secp256r1 programlarını yalnızca `precompiles` özelliği açıkken yükler: `litesvm = { version = "0.18", features = ["precompiles"] }`. Bu özellik olmadan, doğrulama talimatı içeren bir işlem `InvalidProgramForExecution` hatasıyla ve program günlüğü olmadan başarısız olur.
+
+</Note>
+
+## Mesajları offchain imzalama [#messages]
+
+SNIP-12 türlendirilmiş verisi, Solana'da [offchain mesaj imzalama](/developers/docs/frontend/messages-and-auth) olur. Kullanıcı girişi yapmak, onayı kaydetmek veya sipariş gibi bir offchain işlemi yetkilendirmek için kullanın.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Cüzdan, bir SNIP-12 türlendirilmiş veri hash'ini imzalar.
+- Doğrulama için hesabın `is_valid_signature` fonksiyonuna bir RPC çağrısı gerekir.
+- İmza, yapısı hesaba bağlı olan bir alan elemanları dizisidir.
+
+</Card>
+<Card title="Solana">
+
+- Cüzdan bir offchain mesajı, yedek olarak da ham baytları imzalar.
+- Doğrulama, RPC çağrısı gerektirmeyen yerel bir Ed25519 kontrolüdür.
+- İmza her zaman 64 bayttır.
+
+</Card>
+</Columns>
+
+## Solana'da Starknet imzaları [#starknet-signatures]
+
+Bir geçiş sırasında Solana'nın, bir Starknet hesabının imzaladığı bir şeyi (örneğin bir bakiye üzerindeki talebi) kabul etmesini isteyebilirsiniz. Solana çalışma zamanı Stark eğrisini desteklemez ve bir Starknet imzası yalnızca onu doğrulayan hesap kontratı için anlamlıdır. Bunu bir programda doğrulamayın.
+
+<Note>
+
+**Offchain doğrulayın, sonra onaylayın**
+
+İmzayı `is_valid_signature` ile Starknet hesabına karşı kontrol edin, ardından sonucu Solana'ya bir programın kontrol edebileceği biçimde taşıyın: backend'inizden bir Ed25519 imzası veya doğrulanmış taleplerin bir Merkle kökü. Bkz. [token'ınızı ve kullanıcılarınızı taşıyın](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users).
+
+</Note>
+
+## Hash'ler [#hashes]
+
+Solana'da hash'ler [syscall](/developers/docs/core/programs/syscall-reference)'lardır. Pedersen syscall'ı yoktur ve Poseidon farklı bir alan kullanır; bu yüzden Starknet'teki Pedersen ve Poseidon hash'leri Solana'nın yerel hash'leriyle yeniden üretilemez. SHA-256 ve Keccak-256, aynı girdi baytları için aynı sonucu verir.
+
+| Hash | Starknet | Solana | Rust crate'i |
+| --- | --- | --- | --- |
+| Pedersen | Kontrat adresleri ve depolama yolları | Syscall yok | Solana SDK'sında yok |
+| Poseidon | Stark alanı üzerinde | `sol_poseidon`, BN254 üzerinde | `solana-poseidon` |
+| Keccak-256 | Bir syscall ve seçiciler (selector) için `sn_keccak` | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | Bir syscall | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | `sol_blake3` ile Blake3 | `solana-blake3-hasher` |
+
+<Warning>
+
+**Tüm hash'leri yeniden hesaplayın**
+
+Merkle ağaçlarını, taahhütleri (commitment) ve nullifier'ları Solana'nın desteklediği bir hash ile yeniden oluşturun ve yayımladığınız tüm root'ları yeniden üretin. Bir devre (circuit) ile bir programın aynı hash üzerinde uzlaşması gerekiyorsa, her ikisinde de BN254 üzerinde Poseidon kullanın.
+
+</Warning>
+
+## Eğriler ve kanıt sistemleri [#curves]
+
+Solana, eğri işlemlerini syscall'lar olarak sunar; kanıt doğrulamayı uygun maliyetli yapan da budur. Bazıları özellik bayrağıyla (feature gate) kontrol edilir, bu nedenle cluster'ınızda nelerin etkin olduğunu [syscall referansından](/developers/docs/core/programs/syscall-reference) kontrol edin.
+
+| Eğri | Solana'da | Kullanım amacı |
+| --- | --- | --- |
+| BN254 (alt_bn128) | Nokta toplama, çarpma ve pairing kontrolleri için syscall'lar | Groth16 doğrulaması. Bkz. [Sunspot ile Noir](/developers/docs/migrate-to-solana/starknet/privacy#noir). |
+| Curve25519 ve Ristretto | Grup işlemleri ve çoklu skaler çarpma için syscall'lar | Confidential Balances tarafından kullanılan ElGamal şifrelemesi. |
+| secp256k1 | Bir kurtarma syscall'ı ve bir precompile | Ethereum tarzı açık anahtarları kurtarma. |
+| Stark eğrisi | Mevcut değil | Bkz. [Solana'da Starknet imzaları](#starknet-signatures). |
+
+## Taşıma kontrol listesi [#checklist]
+
+Her maddeyi kontratlarınız ve istemci kodunuz açısından kontrol edin.
+
+- Bir kontratın imza kontrolü yaptığı her yeri listeleyin ve her birini bir precompile talimatına taşıyın.
+- Bir programın kabul ettiği her imzalı mesajın tekrar oynatılmasını (replay), bir nonce veya programın kullanılmış olarak işaretlediği başka bir durum bilgisiyle engelleyin. Bir yetkilendirmenin sona ermesi gereken yerlere son kullanma süresi ekleyin.
+- Her doğrulama talimatında, her offset'in talimat dizininin (instruction index) o talimatı gösterdiğini doğrulayın.
+- Uygulamanızdaki SNIP-12 imzalamayı offchain mesaj imzalama ile değiştirin.
+- Pedersen ve Stark alanı Poseidon'u değiştirin; saklanan root'ları ve taahhütleri yeniden üretin.
+- Kullanıcıların anahtar rotasyonuna veya passkey'lere ihtiyacı olup olmadığına karar verin; ihtiyaç varsa bir cüzdan programı seçin.
+- Taşıma sürecinde Starknet imzalarını offchain doğrulayın, asla bir program içinde doğrulamayın.
+
+## Sonraki adımlar [#next-steps]
+
+<Columns cols={3}>
+<Card title="Eksiksiz Kılavuz" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+Kontratları, hesapları, ücretleri ve araçları Solana'ya eşleyin.
+
+</Card>
+<Card title="Gizlilik ve ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Tongo, STRK20 ve Garaga entegrasyonlarını taşıyın.
+
+</Card>
+<Card title="Solana'da EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Tipli mesajları imzalayın ve bir program içinde doğrulayın.
+
+</Card>
+</Columns>
+
+## Solana kriptografisi referansı [#resources]
+
+<Columns cols={3}>
+<Card title="Precompiled programlar" href="/developers/docs/core/programs/precompiles" arrow>
+
+Ed25519, secp256k1 ve secp256r1 imzalarını doğrulayın.
+
+</Card>
+<Card title="Syscall referansı" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+Programların kullanabileceği hash ve eğri syscall'larına göz atın.
+
+</Card>
+<Card title="Mesajlar ve kimlik doğrulama" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+Bir cüzdanla offchain mesajları imzalayın ve doğrulayın.
+
+</Card>
+</Columns>
