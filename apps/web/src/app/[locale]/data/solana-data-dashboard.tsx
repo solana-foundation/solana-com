@@ -386,9 +386,14 @@ export function SolanaDataDashboard() {
     [isRpcTab, visibleCharts],
   );
   const kpiAggregation = isRpcTab ? "minimum" : "median";
+  // RPC cards keep the latest sample from any provider and show no dates.
+  const showKpiDates = !isRpcTab;
   const kpis = useMemo(
-    () => getKpis(kpiCharts, rows, selectedProviders, kpiAggregation),
-    [kpiAggregation, kpiCharts, rows, selectedProviders],
+    () =>
+      getKpis(kpiCharts, rows, selectedProviders, kpiAggregation, {
+        requireHalfOfProviders: showKpiDates,
+      }),
+    [kpiAggregation, kpiCharts, rows, selectedProviders, showKpiDates],
   );
   const hasKpiGrid = !isLiveInfrastructureTab;
   const isInitialLoading = (isLoading || isValidating) && rows.length === 0;
@@ -586,6 +591,7 @@ export function SolanaDataDashboard() {
                   aggregation={kpiAggregation}
                   isLoading={isInitialLoading}
                   kpis={kpis}
+                  showDates={showKpiDates}
                 />
               ) : null}
 

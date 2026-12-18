@@ -28,6 +28,19 @@ export function formatRangeDate(date: string, locale: string) {
   }).format(new Date(`${date}T00:00:00Z`));
 }
 
+/** Formats a KPI day, e.g. "Dec 15, 2026", in UTC so it matches the stored date. */
+export function formatKpiDate(date: Date, locale: string) {
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: "medium",
+    timeZone: "UTC",
+  }).format(date);
+}
+
+/** Whole days from `start` to `end`, for "vs 1 day ago". */
+export function getDaysBetween(start: Date, end: Date) {
+  return Math.round((end.getTime() - start.getTime()) / 86_400_000);
+}
+
 /** "Last 90 days" for a preset, "Apr 1, 2026 – Jun 30, 2026" for a custom range. */
 export function getRangeLabel(
   t: DashboardTranslator,

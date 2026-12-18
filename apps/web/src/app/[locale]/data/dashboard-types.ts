@@ -40,6 +40,10 @@ export type KpiAggregation = "median" | "minimum";
 
 export type KpiItem = {
   chart: ChartDefinition;
+  /** Day of `value`. */
+  date?: Date;
   delta: number;
+  /** Day `delta` compares against. */
+  previousDate?: Date;
   value: number;
 };
