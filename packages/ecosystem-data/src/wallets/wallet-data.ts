@@ -298,8 +298,8 @@ const walletRecords = {
     lastVerified: "2026-09-02",
   },
   bitget: {
-    name: "Bitget",
-    aliases: ["bitkeep"],
+    name: "Bitget Wallet",
+    aliases: ["bitget", "bitkeep"],
     category: "consumer",
     platforms: ["ios", "android", "chrome"],
     features: [
