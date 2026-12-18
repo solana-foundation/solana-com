@@ -88,15 +88,24 @@ export function filterRowsForCharts(
   return rows.filter((row) => isChartDataRow(row, metricSet));
 }
 
+export type KpiValueOptions = {
+  /**
+   * Use the latest day on which at least half of the selected providers with
+   * data for the chart reported, instead of the latest day any provider did.
+   */
+  requireHalfOfProviders?: boolean;
+};
+
 export function getKpis(
   charts: readonly ChartDefinition[],
   rows: MetricRow[],
   selectedProviders: Set<ProviderName>,
   aggregation: KpiAggregation,
+  options: KpiValueOptions = {},
 ): KpiItem[] {
   return charts.map((chart) => ({
     chart,
-    ...getKpiValue(chart, rows, selectedProviders, aggregation),
+    ...getKpiValue(chart, rows, selectedProviders, aggregation, options),
   }));
 }
 
@@ -255,15 +264,31 @@ export function getKpiValue(
   rows: MetricRow[],
   selectedProviders: Set<ProviderName>,
   aggregation: KpiAggregation = "median",
+  { requireHalfOfProviders = false }: KpiValueOptions = {},
 ) {
   const series = buildSeries(chart, rows, selectedProviders);
-  const dates = Array.from(
-    new Set(
-      series.flatMap((item) =>
-        item.points.map((point) => point.date.getTime()),
-      ),
-    ),
-  ).sort((a, b) => a - b);
+  const providerCountByDate = new Map<number, number>();
+
+  for (const item of series) {
+    for (const point of item.points) {
+      const time = point.date.getTime();
+      providerCountByDate.set(time, (providerCountByDate.get(time) ?? 0) + 1);
+    }
+  }
+
+  const allDates = Array.from(providerCountByDate.keys()).sort((a, b) => a - b);
+  const minProviders = Math.ceil(series.length / 2);
+  const datesWithHalf = allDates.filter(
+    (date) => (providerCountByDate.get(date) ?? 0) >= minProviders,
+  );
+  // Composite charts sum metrics, so the provider rule only applies to
+  // provider series. Fall back to every date if no day reaches half.
+  const dates =
+    requireHalfOfProviders &&
+    chart.seriesField === "provider" &&
+    datesWithHalf.length > 0
+      ? datesWithHalf
+      : allDates;
   const latestDate = dates.at(-1);
   const previousDate = dates.at(-2);
   const latestValue = latestDate
@@ -287,6 +312,9 @@ export function getKpiValue(
     value: latestValue,
     delta:
       previousValue === 0 ? 0 : (latestValue - previousValue) / previousValue,
+    date: latestDate === undefined ? undefined : new Date(latestDate),
+    previousDate:
+      previousDate === undefined ? undefined : new Date(previousDate),
   };
 }
 
