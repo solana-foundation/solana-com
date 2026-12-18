@@ -541,6 +541,7 @@ export const providerColors: Record<string, string> = {
   Chainstack: "#7B61FF",
   DeFiLlama: "#3B8CFF",
   Dune: "#F75F47",
+  eRPC: "#E5E7EB",
   FluxRPC: "#ff3ed2ff",
   Helius: "#E84125",
   Jito: "#A78BFA",
