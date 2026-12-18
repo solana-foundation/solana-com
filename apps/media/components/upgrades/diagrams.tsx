@@ -456,6 +456,284 @@ export function TxWireLayout() {
   );
 }
 
+export function PqTxV2Layout() {
+  const mono = "ui-monospace, monospace";
+  const messageFields = [
+    { x: 150, w: 55, label: "Hdr" },
+    { x: 205, w: 60, label: "Mask" },
+    { x: 265, w: 90, label: "Lifetime" },
+    { x: 355, w: 50, label: "Cnts" },
+    { x: 405, w: 130, label: "Addresses" },
+    { x: 535, w: 70, label: "Values" },
+    { x: 605, w: 75, label: "Ix" },
+  ];
+  const rows = [
+    { y: 46, name: "v1", version: "0x81", signatures: "Signatures", v2: false },
+    {
+      y: 126,
+      name: "v2",
+      version: "0x82",
+      signatures: "TypedSignatures",
+      v2: true,
+    },
+  ];
+
+  return (
+    <Figure
+      caption={
+        <>
+          v2 changes two things from v1: the version byte is <Mono>0x82</Mono>,
+          and each signature starts with a scheme byte. Every other field is
+          encoded as in v1. Below, one signer drawn to scale against the
+          8192-byte limit proposed in SIMD-0742, with today&apos;s 4096-byte
+          limit marked. The scheme and bump bytes are widened to stay visible.
+        </>
+      }
+      minWidth={700}
+    >
+      <svg
+        viewBox="0 0 900 372"
+        role="img"
+        aria-label="Byte layout of v1 and v2 transactions compared. Both carry the same message fields. v2 changes the version byte from 0x81 to 0x82 and replaces the Ed25519-only signatures with typed signatures that each start with a scheme byte. Drawn to scale against the 8192-byte limit proposed in SIMD-0742, with today's 4096-byte limit marked and the scheme and bump bytes widened to stay visible: an Ed25519 typed signature takes 65 bytes; an ML-DSA-44 typed signature takes 3734 bytes, made of a 1-byte scheme, a 1-byte bump, a 1312-byte public key and a 2420-byte signature, leaving 362 bytes for the message under the 4096-byte limit and 4458 bytes under 8192."
+      >
+        <text
+          x="110"
+          y="22"
+          fontFamily={mono}
+          fontSize="10.5"
+          fill="currentColor"
+          opacity=".62"
+        >
+          byte 0
+        </text>
+        <line
+          x1="112"
+          y1="28"
+          x2="112"
+          y2="170"
+          stroke="currentColor"
+          strokeWidth="1"
+          strokeDasharray="3 4"
+          opacity=".28"
+        />
+
+        {rows.map((row) => {
+          const stroke = row.v2 ? "#14F195" : "#79828F";
+          return (
+            <g key={row.name}>
+              <text
+                x="0"
+                y={row.y + 20}
+                fontFamily={mono}
+                fontSize="12"
+                fontWeight="600"
+                fill={row.v2 ? "#14F195" : "currentColor"}
+              >
+                {row.name}
+              </text>
+              <g fontFamily={mono} fontSize="10.5" textAnchor="middle">
+                <rect
+                  x="110"
+                  y={row.y}
+                  width="40"
+                  height="38"
+                  rx="3"
+                  fill={row.v2 ? "#14F195" : "#1D222A"}
+                  stroke={stroke}
+                />
+                <text
+                  x="130"
+                  y={row.y + 24}
+                  fill={row.v2 ? "#161A20" : "currentColor"}
+                  fontWeight={row.v2 ? "700" : undefined}
+                >
+                  {row.version}
+                </text>
+                {messageFields.map((field) => (
+                  <g key={field.label}>
+                    <rect
+                      x={field.x}
+                      y={row.y}
+                      width={field.w}
+                      height="38"
+                      rx="3"
+                      fill="#1D222A"
+                      stroke="#79828F"
+                    />
+                    <text
+                      x={field.x + field.w / 2}
+                      y={row.y + 24}
+                      fill="currentColor"
+                    >
+                      {field.label}
+                    </text>
+                  </g>
+                ))}
+                <rect
+                  x="680"
+                  y={row.y}
+                  width="200"
+                  height="38"
+                  rx="3"
+                  fill={row.v2 ? "#14F195" : "#1D222A"}
+                  stroke={stroke}
+                />
+                <text
+                  x="780"
+                  y={row.y + 24}
+                  fill={row.v2 ? "#161A20" : "currentColor"}
+                  fontWeight={row.v2 ? "700" : undefined}
+                >
+                  {row.signatures}
+                </text>
+              </g>
+            </g>
+          );
+        })}
+
+        <g
+          fontFamily={mono}
+          fontSize="10"
+          textAnchor="middle"
+          fill="currentColor"
+        >
+          <text x="780" y="102" opacity=".7">
+            Ed25519 only, 64 B each
+          </text>
+          <path
+            d="M 152 172 V 180 H 678 V 172"
+            fill="none"
+            stroke="currentColor"
+            opacity=".45"
+          />
+          <text x="415" y="196" opacity=".7">
+            unchanged from v1
+          </text>
+          <path
+            d="M 682 172 V 180 H 878 V 172"
+            fill="none"
+            stroke="#14F195"
+            opacity=".85"
+          />
+          <text x="780" y="196" fill="#14F195">
+            scheme byte first, one per signer
+          </text>
+        </g>
+
+        {/* 770px spans the 8192-byte limit, so 4096 bytes falls at x=495.
+            Prefix slivers are widened to stay visible and taken out of the
+            next box, so each total and remainder stays to scale. */}
+        <g fontFamily={mono} fontSize="10.5" fill="currentColor" opacity=".62">
+          <text x="110" y="240">
+            one signer, to scale; prefix bytes widened
+          </text>
+          <text x="495" y="240" textAnchor="middle">
+            4096 B today
+          </text>
+          <text x="880" y="240" textAnchor="end">
+            8192 B, SIMD-0742
+          </text>
+        </g>
+
+        {[
+          { y: 256, name: "Ed25519", v2: false },
+          { y: 316, name: "ML-DSA-44", v2: true },
+        ].map((row) => (
+          <g key={row.name}>
+            <text
+              x="0"
+              y={row.y + 19}
+              fontFamily={mono}
+              fontSize="12"
+              fontWeight="600"
+              fill={row.v2 ? "#14F195" : "currentColor"}
+            >
+              {row.name}
+            </text>
+            <rect
+              x="110"
+              y={row.y}
+              width="770"
+              height="30"
+              rx="3"
+              fill="none"
+              stroke="currentColor"
+              strokeDasharray="4 4"
+              opacity=".35"
+            />
+          </g>
+        ))}
+
+        <rect x="110" y="256" width="2" height="30" fill="#14F195" />
+        <rect
+          x="112"
+          y="256"
+          width="4"
+          height="30"
+          fill="#1D222A"
+          stroke="#79828F"
+        />
+        <text
+          x="124"
+          y="275"
+          fontFamily={mono}
+          fontSize="10"
+          fill="currentColor"
+        >
+          65 B: scheme + signature
+        </text>
+
+        <rect x="110" y="316" width="3" height="30" fill="#14F195" />
+        <g fontFamily={mono} fontSize="10" textAnchor="middle">
+          <rect
+            x="113"
+            y="316"
+            width="121"
+            height="30"
+            fill="#1D222A"
+            stroke="#14F195"
+          />
+          <text x="173.5" y="335" fill="currentColor">
+            public key 1312 B
+          </text>
+          <rect
+            x="234"
+            y="316"
+            width="227"
+            height="30"
+            fill="#0F2E24"
+            stroke="#14F195"
+          />
+          <text x="347.5" y="335" fill="currentColor">
+            signature 2420 B
+          </text>
+          <text x="687.5" y="335" fill="currentColor" opacity=".7">
+            4458 B left for the message
+          </text>
+        </g>
+
+        <line
+          x1="495"
+          y1="248"
+          x2="495"
+          y2="352"
+          stroke="currentColor"
+          strokeDasharray="3 3"
+          opacity=".5"
+        />
+        <g fontFamily={mono} fontSize="10" fill="currentColor" opacity=".7">
+          <text x="110" y="364">
+            scheme + bump 2 B
+          </text>
+          <text x="478" y="364" textAnchor="middle">
+            362 B at 4096 B
+          </text>
+        </g>
+      </svg>
+    </Figure>
+  );
+}
+
 export function TxSimulationTrace() {
   return (
     <Figure
