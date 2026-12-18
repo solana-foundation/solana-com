@@ -17,7 +17,7 @@ export const updownGo = {
       app: "https://app.updowngo.app/",
     },
     socials: {
-      x: "https://x.com/updowngo_xyz",
+      x: "https://x.com/updowngo_app",
     },
   },
   defaultLogoId: "mark",
