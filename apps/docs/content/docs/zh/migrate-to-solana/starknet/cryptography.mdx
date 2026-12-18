@@ -1,0 +1,384 @@
+---
+title: "签名与密码学:从 Starknet 到 Solana"
+sidebarTitle: "签名与密码学"
+description: "对比 Starknet 和 Solana 上的签名方案、程序内签名验证、消息签名、哈希和曲线。"
+type: guide
+---
+
+Starknet 账户自行验证签名,并在 Stark 域上使用 Pedersen 和 Poseidon 进行哈希。Solana 在运行时中验证 Ed25519 签名,并提供另一套哈希和曲线。本指南对应介绍每种原语,并演示程序如何验证签名。
+
+## 概览 [#at-a-glance]
+
+先找到你在 Starknet 上使用的原语,再阅读对应章节了解有哪些变化。
+
+| 需求 | Starknet | Solana |
+| --- | --- | --- |
+| [交易签名](#signing-model) | 由账户合约验证。通常是 Stark 曲线上的 ECDSA。 | 由运行时验证。始终为 Ed25519。 |
+| [合约中的签名检查](#verify-in-program) | `is_valid_signature` 或 Cairo 中的 ECDSA 检查 | 预编译指令加指令内省 |
+| [消息签名](#messages) | SNIP-12 类型化数据 | 链下消息签名 |
+| [通行密钥(Passkey)](#verify-in-program) | 账户合约中的 secp256r1 | secp256r1 预编译和钱包程序 |
+| [零知识友好哈希](#hashes) | Stark 域上的 Pedersen 和 Poseidon | BN254 上的 Poseidon |
+| [通用哈希](#hashes) | Keccak-256 和 SHA-256 | SHA-256、Keccak-256 和 Blake3 |
+| [证明验证](#curves) | 通过 Garaga 使用 Groth16 和 UltraHonk | BN254 上的 Groth16 |
+
+## 谁来检查签名 [#signing-model]
+
+最大的区别在于签名检查发生的位置。在 Starknet 上,它是可以替换的合约代码。在 Solana 上,它是运行时的一部分。
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- 账户合约的 `__validate__` 检查签名。
+- 签名方案取决于该合约的实现。
+- 账户可以轮换密钥而保持地址不变。
+- 一笔交易由一个账户签名。
+
+</Card>
+<Card title="Solana">
+
+- 运行时会在任何程序运行之前验证每个签名。
+- 签名为 Ed25519,钱包地址就是其公钥。
+- keypair 钱包无法轮换密钥。需要将资产转移到新地址。
+- 一笔交易可以包含多个签名者,其中一个支付手续费。
+
+</Card>
+</Columns>
+
+<Note>
+
+**自定义规则需要钱包程序**
+
+密钥轮换、守护者、支出限额以及其他签名方案,都是智能钱包程序的功能。该程序将资金存放在 PDA 中,并决定何时代表其签名。请参阅[使用 PDA 的智能钱包](/developers/docs/migrate-to-solana/ethereum/standards/erc4337)和[账户与钱包](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts)。
+
+</Note>
+
+## 在程序中验证签名 [#verify-in-program]
+
+Cairo 合约通过调用账户的 `is_valid_signature`,或使用核心库中的 ECDSA 和 secp256 函数来验证签名。Solana 程序本身不验证签名。交易中包含一条指向[预编译程序](/developers/docs/core/programs/precompiles)的指令,程序只需确认该指令存在:
+
+<Steps>
+<Step title="添加预编译指令">
+
+客户端将签名、公钥和消息放入发往预编译程序的指令中。
+
+</Step>
+<Step title="运行时进行验证">
+
+如果签名无效,整个交易将失败。
+
+</Step>
+<Step title="运行你的指令">
+
+它通过[指令内省](/developers/docs/core/instructions/instruction-introspection)加载预编译指令。
+
+</Step>
+<Step title="检查签名内容">
+
+将公钥和消息与程序预期的值进行比较。
+
+</Step>
+</Steps>
+
+<p className="sol-caption">在交易内验证签名。</p>
+
+| 预编译程序 | 曲线 | 用途 |
+| --- | --- | --- |
+| Ed25519 程序 | Ed25519 | 来自 Solana 密钥的签名,例如已签名的订单或后端证明。 |
+| Secp256k1 程序 | secp256k1 | 来自以太坊密钥的签名。 |
+| Secp256r1 程序 | secp256r1 (P-256) | 通行密钥(Passkey)和安全飞地。每条指令最多验证 8 个签名。 |
+
+<Warning>
+
+**检查签名内容**
+
+预编译程序只证明某个密钥对某些字节进行了签名,而这些字节可能来自交易中的任意指令。请确认该指令包含你预期数量的签名,并且每个偏移量中的指令索引都指向验证指令本身。每个预编译程序的编码方式各不相同,请参阅你所用预编译程序对应的[预编译程序参考](/developers/docs/core/programs/precompiles)。然后,将这些偏移量处的公钥和消息与你预期的值进行比对,并将消息与你的程序和账户绑定。仅设置过期时间无法防止重放,因为在过期之前,同一条消息可以被再次提交。请记录 nonce 或其他状态,将每条消息标记为已使用;如果授权应当失效,还需添加过期时间。预编译程序无法通过 CPI 调用,因此该指令必须位于交易的顶层。
+
+</Warning>
+
+### 程序
+
+此函数用于替代 `is_valid_signature` 检查。它会读取位于当前指令之前的 Ed25519 指令,并检查每个字段。`anchor-lang` 不会重新导出这些辅助函数,因此请添加 `solana-instructions-sysvar` 和 `solana-sdk-ids` 这两个 crate:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+使用该函数的指令会列出 Instructions sysvar,并通过其地址进行检查。它会检查签名者是否为该许可所作用账户中存储的所有者,并检查已签名消息是否指明了该账户。它还会为每个所有者和 nonce 创建一个账户。如果该账户已存在,`init` 会失败,因此每条已签名消息只会执行一次:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### 客户端
+
+Kit 没有适用于 Ed25519 指令的辅助函数,因此需要由客户端自行排布字节。所有者可以对原始字节或链下消息进行签名。对于原始字节,程序会像上文那样直接比较消息。对于链下消息,已签名的字节包含一个信封,因此请将完整消息传给验证指令,并在程序中解析:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**在 LiteSVM 中启用预编译程序**
+
+只有开启 `precompiles` 特性时,LiteSVM 才会加载 Ed25519、secp256k1 和 secp256r1 程序:`litesvm = { version = "0.18", features = ["precompiles"] }`。若未开启,包含验证指令的交易会失败并返回 `InvalidProgramForExecution`,且没有程序日志。
+
+</Note>
+
+## 链下签署消息 [#messages]
+
+SNIP-12 类型化数据在 Solana 上对应[链下消息签名](/developers/docs/frontend/messages-and-auth)。可用它来让用户登录、记录用户同意,或授权订单等链下操作。
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- 钱包对 SNIP-12 类型化数据的哈希进行签名。
+- 验证需要通过 RPC 调用账户的 `is_valid_signature`。
+- 签名是一个字段元素数组,其结构取决于账户。
+
+</Card>
+<Card title="Solana">
+
+- 钱包对链下消息签名,或在回退情况下对原始字节签名。
+- 验证是本地的 Ed25519 检查,无需 RPC 调用。
+- 签名始终为 64 字节。
+
+</Card>
+</Columns>
+
+## Solana 上的 Starknet 签名 [#starknet-signatures]
+
+迁移期间,你可能希望 Solana 接受由 Starknet 账户签名的内容,例如对某个余额的申领。Solana 运行时不支持 Stark 曲线,而 Starknet 签名只对负责验证它的账户合约有意义。请勿在程序中验证它。
+
+<Note>
+
+**先在链下验证,再进行证明**
+
+使用 `is_valid_signature` 对照 Starknet 账户检查签名,然后将结果以程序可以检查的形式带到 Solana:来自你后端的 Ed25519 签名,或已验证申领的默克尔根。请参阅[迁移你的代币和用户](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users)。
+
+</Note>
+
+## 哈希 [#hashes]
+
+Solana 上的哈希是[系统调用](/developers/docs/core/programs/syscall-reference)。Solana 没有 Pedersen 系统调用,而 Poseidon 使用的是不同的域,因此 Starknet 的 Pedersen 和 Poseidon 哈希无法用 Solana 的原生哈希复现。对于相同的输入字节,SHA-256 和 Keccak-256 会得到相同的结果。
+
+| 哈希 | Starknet | Solana | Rust crate |
+| --- | --- | --- | --- |
+| Pedersen | 合约地址和存储路径 | 无系统调用 | Solana SDK 中没有 |
+| Poseidon | 基于 Stark 域 | `sol_poseidon`,基于 BN254 | `solana-poseidon` |
+| Keccak-256 | 系统调用,选择器使用 `sn_keccak` | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | 系统调用 | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | Blake3，使用 `sol_blake3` | `solana-blake3-hasher` |
+
+<Warning>
+
+**重新计算所有哈希**
+
+使用 Solana 支持的哈希函数重建默克尔树、承诺和 nullifier，并重新生成你发布的所有根。如果电路和程序必须就某个哈希达成一致，请在两端都使用 BN254 上的 Poseidon。
+
+</Warning>
+
+## 曲线与证明系统 [#curves]
+
+Solana 以 syscall 的形式提供曲线运算，这使得证明验证的成本变得可以承受。其中部分功能受特性开关（feature gate）控制，请在[syscall 参考](/developers/docs/core/programs/syscall-reference)中确认你的集群上已激活哪些功能。
+
+| 曲线 | 在 Solana 上 | 用途 |
+| --- | --- | --- |
+| BN254 (alt_bn128) | 用于点加法、乘法和配对检查的 syscall | Groth16 验证。参见[Noir 与 Sunspot](/developers/docs/migrate-to-solana/starknet/privacy#noir)。 |
+| Curve25519 和 Ristretto | 用于群运算和多标量乘法的 syscall | ElGamal 加密，Confidential Balances 即采用此方式。 |
+| secp256k1 | 一个恢复 syscall 和一个预编译程序 | 恢复以太坊风格的公钥。 |
+| Stark 曲线 | 不可用 | 参见[Solana 上的 Starknet 签名](#starknet-signatures)。 |
+
+## 迁移检查清单 [#checklist]
+
+请对照你的合约和客户端代码逐项检查。
+
+- 列出合约中所有检查签名的位置，并将每一处迁移为预编译指令。
+- 对程序接受的每条已签名消息，使用 nonce 或程序标记为已使用的其他状态来防止重放。若授权应当失效，请添加过期时间。
+- 在每条验证指令中，确认每个偏移量的指令索引都指向该指令本身。
+- 将应用中的 SNIP-12 签名替换为链下消息签名。
+- 替换 Pedersen 和 Stark 域上的 Poseidon，并重新生成已存储的根和承诺。
+- 确定用户是否需要密钥轮换或通行密钥（passkey）；如果需要，请选择一个钱包程序。
+- 迁移期间请在链下验证 Starknet 签名，切勿在程序中验证。
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="完整指南" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+将合约、账户、费用和工具映射到 Solana。
+
+</Card>
+<Card title="隐私与 ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+迁移 Tongo、STRK20 和 Garaga 集成。
+
+</Card>
+<Card title="Solana 上的 EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+对类型化消息进行签名，并在程序中验证。
+
+</Card>
+</Columns>
+
+## Solana 密码学参考 [#resources]
+
+<Columns cols={3}>
+<Card title="预编译程序" href="/developers/docs/core/programs/precompiles" arrow>
+
+验证 Ed25519、secp256k1 和 secp256r1 签名。
+
+</Card>
+<Card title="Syscall 参考" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+查看程序可用的哈希和曲线 syscall。
+
+</Card>
+<Card title="消息与身份验证" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+使用钱包对链下消息进行签名和验证。
+
+</Card>
+</Columns>

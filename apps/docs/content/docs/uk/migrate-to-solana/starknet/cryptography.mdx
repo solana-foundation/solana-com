@@ -1,0 +1,384 @@
+---
+title: "Підписи та криптографія: від Starknet до Solana"
+sidebarTitle: "Підписи та криптографія"
+description: "Порівняння схем підпису, перевірки підписів у програмі, підписання повідомлень, геш-функцій і кривих у Starknet та Solana."
+type: guide
+---
+
+Акаунти Starknet самі перевіряють свої підписи та гешують за допомогою Pedersen і Poseidon над полем Stark. Solana перевіряє підписи Ed25519 у середовищі виконання й пропонує інший набір геш-функцій і кривих. Цей посібник зіставляє кожен примітив і показує, як програма перевіряє підпис.
+
+## Коротко [#at-a-glance]
+
+Знайдіть примітив, який ви використовуєте в Starknet, і прочитайте розділ про те, що змінюється.
+
+| Потреба | Starknet | Solana |
+| --- | --- | --- |
+| [Підписи транзакцій](#signing-model) | Перевіряються контрактом акаунта. Зазвичай ECDSA на кривій Stark. | Перевіряються середовищем виконання. Завжди Ed25519. |
+| [Перевірка підпису в контракті](#verify-in-program) | `is_valid_signature` або перевірка ECDSA в Cairo | Інструкція прекомпайла та інтроспекція інструкцій |
+| [Підписання повідомлень](#messages) | Типізовані дані SNIP-12 | Підписання офчейн-повідомлень |
+| [Ключі доступу](#verify-in-program) | secp256r1 у контракті акаунта | Прекомпайл secp256r1 і програма гаманця |
+| [ZK-дружня геш-функція](#hashes) | Pedersen і Poseidon над полем Stark | Poseidon над BN254 |
+| [Універсальні геш-функції](#hashes) | Keccak-256 і SHA-256 | SHA-256, Keccak-256 і Blake3 |
+| [Перевірка доказів](#curves) | Groth16 та UltraHonk з Garaga | Groth16 над BN254 |
+
+## Хто перевіряє підпис [#signing-model]
+
+Найбільша відмінність — де відбувається перевірка підпису. У Starknet це код контракту, який можна замінити. У Solana це частина середовища виконання.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- `__validate__` контракту акаунта перевіряє підпис.
+- Схема — це та, яку реалізує цей контракт.
+- Акаунт може змінити ключ і зберегти свою адресу.
+- Транзакцію підписує один акаунт.
+
+</Card>
+<Card title="Solana">
+
+- Середовище виконання перевіряє кожен підпис до запуску будь-якої програми.
+- Підписи — Ed25519, а адреса гаманця є його відкритим ключем.
+- Гаманець на основі keypair не може змінити свій ключ. Перенесіть активи на нову адресу.
+- Транзакція може мати кількох підписантів, і один із них сплачує комісію.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Власні правила потребують програми-гаманця**
+
+Зміна ключа, опікуни, ліміти витрат та інші схеми підпису — це можливості програми смарт-гаманця, яка зберігає кошти в PDA і вирішує, коли підписувати від його імені. Див. [смарт-гаманці з PDA](/developers/docs/migrate-to-solana/ethereum/standards/erc4337) та [акаунти й гаманці](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts).
+
+</Note>
+
+## Перевірка підпису в програмі [#verify-in-program]
+
+Контракт Cairo перевіряє підпис, викликаючи `is_valid_signature` в акаунті або за допомогою функцій ECDSA і secp256 з базової бібліотеки. Програма Solana сама підписи не перевіряє. Транзакція містить інструкцію до [прекомпайла](/developers/docs/core/programs/precompiles), а програма підтверджує, що ця інструкція присутня:
+
+<Steps>
+<Step title="Додайте інструкцію прекомпайла">
+
+Клієнт поміщає підпис, відкритий ключ і повідомлення в інструкцію до прекомпайла.
+
+</Step>
+<Step title="Середовище виконання перевіряє її">
+
+Якщо підпис недійсний, уся транзакція завершується помилкою.
+
+</Step>
+<Step title="Запускається ваша інструкція">
+
+Вона завантажує інструкцію прекомпайла через [інтроспекцію інструкцій](/developers/docs/core/instructions/instruction-introspection).
+
+</Step>
+<Step title="Перевірте, що було підписано">
+
+Порівняйте відкритий ключ і повідомлення зі значеннями, яких очікує ваша програма.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Перевірка підпису всередині транзакції.</p>
+
+| Прекомпайл | Крива | Для чого використовувати |
+| --- | --- | --- |
+| Програма Ed25519 | Ed25519 | Підписи ключів Solana, наприклад підписане замовлення або підтвердження від бекенда. |
+| Програма Secp256k1 | secp256k1 | Підписи ключів Ethereum. |
+| Програма Secp256r1 | secp256r1 (P-256) | Ключі доступу та захищені анклави. Перевіряє до 8 підписів в одній інструкції. |
+
+<Warning>
+
+**Перевірте, що саме було підписано**
+
+Прекомпайл доводить, що певний ключ підписав певні байти, а ці байти можуть походити з будь-якої інструкції в транзакції. Переконайтеся, що інструкція містить очікувану кількість підписів і що індекс інструкції в кожному зсуві вказує на саму інструкцію верифікації. Кожен прекомпайл кодує це по-своєму, тож для того, який ви використовуєте, дивіться [довідник із прекомпайлів](/developers/docs/core/programs/precompiles). Потім порівняйте публічний ключ і повідомлення за цими зсувами з очікуваними значеннями та прив’яжіть повідомлення до вашої програми й акаунтів. Сам лише термін дії не запобігає повторному відтворенню, оскільки те саме повідомлення можна подати знову, доки він не мине. Зберігайте nonce або інший стан, що позначає кожне повідомлення як використане, і додайте термін дії, якщо авторизація має втрачати чинність. Прекомпайли не можна викликати через CPI, тому інструкція має бути на верхньому рівні транзакції.
+
+</Warning>
+
+### Програма
+
+Ця функція замінює перевірку `is_valid_signature`. Вона зчитує інструкцію Ed25519, розміщену перед поточною, і перевіряє кожне поле. `anchor-lang` не реекспортує ці допоміжні функції, тому додайте крейти `solana-instructions-sysvar` і `solana-sdk-ids`:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+Інструкція, яка її використовує, вказує сисвар Instructions, що перевіряється за своєю адресою. Вона перевіряє, що підписувач є власником, збереженим в акаунті, на який поширюється дозвіл, і що підписане повідомлення називає цей акаунт. Вона також створює один акаунт на кожну пару «власник і nonce». `init` завершується помилкою, якщо такий акаунт уже існує, тож кожне підписане повідомлення виконується лише раз:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### Клієнт
+
+Kit не має допоміжної функції для інструкцій Ed25519, тому клієнт сам формує байти. Власник може підписати необроблені байти або офчейн-повідомлення. У разі необроблених байтів програма порівнює повідомлення напряму, як описано вище. У разі офчейн-повідомлення підписані байти містять конверт, тож передайте повне повідомлення в інструкцію верифікації та розберіть його в програмі:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**Увімкніть прекомпайли в LiteSVM**
+
+LiteSVM завантажує програми Ed25519, secp256k1 і secp256r1 лише за ввімкненої функції `precompiles`: `litesvm = { version = "0.18", features = ["precompiles"] }`. Без неї транзакція з інструкцією верифікації завершується помилкою `InvalidProgramForExecution` без журналів програми.
+
+</Note>
+
+## Підписуйте повідомлення офчейн [#messages]
+
+Типізовані дані SNIP-12 у Solana стають [підписанням офчейн-повідомлень](/developers/docs/frontend/messages-and-auth). Використовуйте його, щоб автентифікувати користувачів, фіксувати згоду або авторизувати офчейн-дію, наприклад ордер.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Гаманець підписує хеш типізованих даних SNIP-12.
+- Для верифікації потрібен RPC-виклик `is_valid_signature` акаунта.
+- Підпис — це масив елементів поля, чия структура залежить від акаунта.
+
+</Card>
+<Card title="Solana">
+
+- Гаманець підписує офчейн-повідомлення або, як запасний варіант, необроблені байти.
+- Верифікація — це локальна перевірка Ed25519 без RPC-виклику.
+- Підпис завжди має 64 байти.
+
+</Card>
+</Columns>
+
+## Підписи Starknet у Solana [#starknet-signatures]
+
+Під час міграції вам може знадобитися, щоб Solana приймала те, що підписав акаунт Starknet, наприклад заявку на баланс. Середовище виконання Solana не підтримує криву Stark, а підпис Starknet має сенс лише для контракту акаунта, який його валідує. Не верифікуйте його в програмі.
+
+<Note>
+
+**Верифікуйте офчейн, а потім засвідчте**
+
+Перевірте підпис за допомогою `is_valid_signature` в акаунті Starknet, а потім перенесіть результат у Solana у вигляді, який програма може перевірити: підпис Ed25519 від вашого бекенда або корінь Меркла верифікованих заявок. Див. [перенесення токена та користувачів](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users).
+
+</Note>
+
+## Хеші [#hashes]
+
+Хеші в Solana — це [сисколи](/developers/docs/core/programs/syscall-reference). Сисколу для Pedersen немає, а Poseidon використовує інше поле, тому хеші Pedersen і Poseidon зі Starknet не можна відтворити нативними хешами Solana. SHA-256 і Keccak-256 дають однаковий результат для тих самих вхідних байтів.
+
+| Хеш | Starknet | Solana | Rust-крейт |
+| --- | --- | --- | --- |
+| Pedersen | Адреси контрактів і шляхи сховища | Сисколу немає | Немає в Solana SDK |
+| Poseidon | Над полем Stark | `sol_poseidon`, над BN254 | `solana-poseidon` |
+| Keccak-256 | Сискол, а також `sn_keccak` для селекторів | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | Сискол | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | Blake3, з `sol_blake3` | `solana-blake3-hasher` |
+
+<Warning>
+
+**Перерахуйте всі хеші**
+
+Побудуйте заново дерева Меркла, зобов’язання (commitments) і нуліфікатори (nullifiers) за допомогою хеш-функції, яку підтримує Solana, і заново згенеруйте кожен опублікований корінь. Якщо схема (circuit) і програма мають узгоджувати хеш-функцію, використовуйте в обох Poseidon над BN254.
+
+</Warning>
+
+## Криві та системи доведення [#curves]
+
+Solana надає операції з кривими як сисколи (syscalls), і саме це робить перевірку доказів доступною за вартістю. Деякі з них залежать від feature-гейтів, тому перевірте, що активовано у вашому кластері, у [довіднику із сисколів](/developers/docs/core/programs/syscall-reference).
+
+| Крива | У Solana | Для чого використовувати |
+| --- | --- | --- |
+| BN254 (alt_bn128) | Сисколи для додавання точок, множення та перевірок спарювання (pairing) | Перевірка Groth16. Див. [Noir із Sunspot](/developers/docs/migrate-to-solana/starknet/privacy#noir). |
+| Curve25519 і Ristretto | Сисколи для групових операцій і мультискалярного множення | Шифрування ElGamal, яке використовують Confidential Balances. |
+| secp256k1 | Сискол відновлення та прекомпайл (precompile) | Відновлення публічних ключів у стилі Ethereum. |
+| Крива Stark | Недоступно | Див. [підписи Starknet у Solana](#starknet-signatures). |
+
+## Контрольний список перенесення [#checklist]
+
+Перевірте кожен пункт щодо ваших контрактів і клієнтського коду.
+
+- Перелічіть усі місця, де контракт перевіряє підпис, і перенесіть кожне з них на інструкцію прекомпайлу.
+- Заблокуйте повторне відтворення (replay) кожного підписаного повідомлення, яке приймає програма, за допомогою nonce або іншого стану, який програма позначає як використаний. Додайте термін дії там, де авторизація має спливати.
+- У кожній інструкції верифікації переконайтеся, що індекс інструкції для кожного зсуву (offset) вказує на саму цю інструкцію.
+- Замініть у своєму застосунку підпис SNIP-12 на підписання офчейн-повідомлень.
+- Замініть Pedersen і Poseidon над полем Stark та заново згенеруйте збережені корені й зобов’язання (commitments).
+- Вирішіть, чи потрібні користувачам ротація ключів або passkeys, і, якщо так, виберіть програму гаманця.
+- Під час міграції перевіряйте підписи Starknet офчейн, а не в програмі.
+
+## Наступні кроки [#next-steps]
+
+<Columns cols={3}>
+<Card title="Повний посібник" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+Зіставте контракти, акаунти, комісії та інструменти з Solana.
+
+</Card>
+<Card title="Приватність і ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Перенесіть інтеграції Tongo, STRK20 і Garaga.
+
+</Card>
+<Card title="EIP-712 у Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Підписуйте типізовані повідомлення та перевіряйте їх у програмі.
+
+</Card>
+</Columns>
+
+## Довідник з криптографії Solana [#resources]
+
+<Columns cols={3}>
+<Card title="Прекомпайл-програми" href="/developers/docs/core/programs/precompiles" arrow>
+
+Перевіряйте підписи Ed25519, secp256k1 і secp256r1.
+
+</Card>
+<Card title="Довідник із сисколів" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+Перегляньте сисколи для хешування та роботи з кривими, доступні програмам.
+
+</Card>
+<Card title="Повідомлення та автентифікація" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+Підписуйте й перевіряйте офчейн-повідомлення за допомогою гаманця.
+
+</Card>
+</Columns>

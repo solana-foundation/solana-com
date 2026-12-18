@@ -1,0 +1,1271 @@
+---
+title: "Panduan Lengkap Pengembangan Solana untuk Developer Starknet"
+sidebarTitle: "Panduan lengkap"
+description: "Petakan kontrak Cairo, abstraksi akun native, biaya, dan tooling di Starknet ke Solana, lalu porting kontrak Cairo ke Anchor langkah demi langkah."
+type: guide
+---
+
+Cairo sudah terasa seperti Rust, dan Starknet sudah memisahkan kode kontrak dari instance-nya. Panduan ini memetakan kontrak, akun, biaya, dan tooling Anda ke Solana, serta memporting kontrak Cairo ke Anchor langkah demi langkah.
+
+## Sekilas [#at-a-glance]
+
+Gunakan tabel ini sebagai acuan saat membaca. Setiap baris menautkan konsep Starknet ke bagian yang membahas padanannya di Solana.
+
+| Konsep | Starknet | Solana |
+| --- | --- | --- |
+| [State](#mental-model) | Storage di dalam setiap instance kontrak | Akun data yang dimiliki oleh program |
+| [Kode](#programs) | Class yang dideklarasikan, lalu di-deploy sebagai instance | Program yang di-deploy sekali dan digunakan bersama |
+| [Bahasa](#language) | Cairo | Rust, biasanya dengan Anchor |
+| [Akun pengguna](#accounts) | Kontrak akun dengan logika validasi sendiri | Akun keypair. Smart wallet adalah program. |
+| [Biaya yang disponsori](#accounts) | Layanan paymaster | Signer mana pun dapat menjadi pembayar biaya |
+| [Biaya storage](#state) | Dibayar per penulisan. Storage bertambah bebas. | Deposit yang dapat dikembalikan per akun, ukurannya ditentukan di awal |
+| [Batching](#transactions) | Multicall melalui kontrak akun | Beberapa instruksi dalam satu transaksi |
+| [Komputasi](#transactions) | Eksekusi yang dibuktikan, diukur dalam gas | Hingga 1,4 juta compute unit per transaksi |
+| [Biaya](#transactions) | Batas sumber daya, dibayar dalam STRK | Biaya dasar dan biaya prioritas, dibayar dalam SOL |
+| [Tanda tangan](/developers/docs/migrate-to-solana/starknet/cryptography) | Apa pun yang diverifikasi oleh kontrak akun, biasanya ECDSA kurva Stark | Ed25519, dengan precompile untuk secp256k1 dan secp256r1 |
+| [Privasi](/developers/docs/migrate-to-solana/starknet/privacy) | Tongo, STRK20, Garaga | Confidential Balances, shielded pool, Sunspot |
+| [Finalitas](#network) | Final ketika bukti validitas diselesaikan di Ethereum | Sekitar 150 milidetik |
+
+## Model mental: program dan akun [#mental-model]
+
+Model akun adalah perubahan terbesar. Instance kontrak Starknet menyimpan storage-nya di alamatnya sendiri. Program Solana bersifat stateless: program tidak menyimpan apa pun sendiri, dan setiap instruksi meneruskan akun yang dibaca dan ditulisnya.
+
+Karena setiap transaksi mendeklarasikan akunnya di awal, runtime mengeksekusi transaksi yang menulis ke akun berbeda secara paralel.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+**Kontrak Counter**: Satu alamat menyimpan class hash dan storage.
+
+- **Class**: `increment()`
+- **Storage**: `count`
+
+</Card>
+<Card title="Solana">
+
+**Program Counter**: instruksi `increment`, tanpa state
+
+memiliki:
+
+- **Akun Counter**: `count`: 3
+- **Akun Counter**: `count`: 12
+- **Akun Counter**: `count`: 40
+
+</Card>
+</Columns>
+
+<p className="sol-caption">Counter yang sama di kedua chain. Satu program Solana dapat melayani akun counter dalam jumlah berapa pun.</p>
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[starknet::interface]
+trait ICounter<TContractState> {
+    fn increment(ref self: TContractState);
+    fn get(self: @TContractState) -> u128;
+}
+
+#[starknet::contract]
+mod Counter {
+    use starknet::storage::{
+        StoragePointerReadAccess, StoragePointerWriteAccess,
+    };
+
+    #[storage]
+    struct Storage {
+        count: u128,
+    }
+
+    #[abi(embed_v0)]
+    impl CounterImpl of super::ICounter<ContractState> {
+        fn increment(ref self: ContractState) {
+            self.count.write(self.count.read() + 1);
+        }
+        fn get(self: @ContractState) -> u128 {
+            self.count.read()
+        }
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+</CodeGroup>
+
+<Note>
+
+**Anda sudah memisahkan kode dari instance**
+
+Di Starknet, Anda mendeklarasikan class sekali lalu men-deploy banyak instance darinya. Solana membawa pemisahan itu selangkah lebih jauh: Anda men-deploy program sekali, dan setiap instance adalah akun data yang dimiliki program tersebut. Membuat instance baru berarti membuat transaksi, bukan melakukan deployment.
+
+</Note>
+
+## Dari Cairo ke Rust [#language]
+
+Cairo meminjam banyak sintaksis dan model ownership-nya dari Rust, sehingga bahasa adalah bagian terkecil dari perpindahan ini. Sebagian besar program Solana ditulis dalam Rust dengan [Anchor](https://www.anchor-lang.com/), yang menghasilkan kode validasi dan serialisasi akun.
+
+<Columns cols={2}>
+<Card title="Yang tetap berlaku">
+
+- Trait, generic, `Option`, `Result`, dan pattern matching.
+- Ownership dan move. Rust menambahkan borrow checker lengkap dan lifetime.
+- Attribute macro: `#[starknet::contract]` menjadi `#[program]`.
+
+</Card>
+<Card title="Yang berubah">
+
+- Tidak ada `felt252`. Gunakan integer berukuran tetap dan byte array.
+- Tidak ada struct `#[storage]`. Anda mendefinisikan tipe akun dan mencantumkannya per instruksi.
+- Tidak ada komponen. Bagikan kode sebagai crate Rust, atau panggil program yang sudah di-deploy.
+- Eksekusi tidak dibuktikan. Komputasi diukur dalam compute unit dan dibatasi per transaksi.
+
+</Card>
+</Columns>
+
+| Cairo | Rust di Solana | Catatan |
+| --- | --- | --- |
+| `felt252` | `u64`, `[u8; 32]` | Pilih tipe integer atau byte yang sesuai dengan kebutuhan nilainya. |
+| `u256` | `u64` untuk jumlah token | Jumlah token bertipe `u64`. Lihat [token](#tokens). |
+| `ContractAddress` | `Pubkey` | Alamat 32 byte. |
+| `ByteArray` | `String` | Ruang akun bersifat tetap, jadi batasi panjangnya. |
+
+## Akun dan dompet [#accounts]
+
+Setiap akun Starknet adalah kontrak yang menjalankan `__validate__` dan `__execute__`. Di Solana, dompet adalah keypair yang menandatangani dengan Ed25519, dan format transaksinya mencakup batching serta sponsor biaya. Aturan penandatanganan kustom, seperti session key dan passkey, berada di [program smart wallet](/developers/docs/migrate-to-solana/ethereum/standards/erc4337).
+
+| Di Starknet | Di Solana | Catatan |
+| --- | --- | --- |
+| Multicall | Beberapa instruksi dalam satu transaksi | Atomik, tanpa melibatkan kontrak akun. |
+| Paymaster (SNIP-29) | [Fee payer](/developers/docs/core/fees/fee-sponsorship) | Penandatangan mana pun dapat membayar. [Kora](/developers/docs/tools/kora) menjalankan sponsor sebagai layanan dan menerima biaya dalam token SPL. |
+| Outside execution (SNIP-9) | [Penandatanganan parsial](/developers/docs/core/transactions/partial-signing) | Pengguna menandatangani, lalu relayer menambahkan tanda tangan fee payer dan mengirimkannya sebelum blockhash kedaluwarsa. |
+| Session key | Smart wallet atau program sesi | [Swig](https://build.onswig.com) memiliki otoritas sesi. [Session key MagicBlock](https://docs.magicblock.gg/pages/tools/session-keys/introduction) membatasi cakupan kunci sementara ke program Anda. |
+| Passkey | [Precompile secp256r1](/developers/docs/core/programs/precompiles) | Program dompet memverifikasi tanda tangan passkey secara onchain. |
+| Multisig dan guardian | Program multisig | [Squads](https://developers.squads.so) adalah pilihan yang umum. |
+| Deployment akun | Tidak ada | Keypair baru dapat langsung menandatangani. Keypair tersebut membutuhkan SOL hanya untuk membayar biayanya sendiri atau rent. |
+| Penandatanganan data bertipe (SNIP-12) | Penandatanganan pesan offchain | Lihat [panduan EIP-712](/developers/docs/migrate-to-solana/ethereum/standards/eip712) untuk polanya. |
+
+### Batch call dan sponsor biaya
+
+Contoh ini melakukan hal yang sama seperti multicall melalui paymaster di Starknet: `feePayer` membayar, dan satu transaksi membawa dua instruksi. Contoh ini dipangkas dari contoh [sponsor biaya](/developers/docs/core/fees/fee-sponsorship), yang menampilkan impor dan penyiapannya.
+
+```typescript
+// The fee payer signs and pays for every transaction this client sends
+const client = await createClient()
+  .use(payer(feePayer))
+  .use(solanaRpc({ rpcUrl, rpcSubscriptionsUrl }))
+  .use(tokenProgram());
+
+// Two instructions in one atomic transaction: create a mint, then mint to the sender
+const createMintIx = await client.token.instructions.createMint({
+  newMint: mint,
+  decimals: 2,
+  mintAuthority: sender.address,
+});
+const mintToSenderIx = await client.token.instructions.mintToATA({
+  mint: mint.address,
+  owner: sender.address,
+  mintAuthority: sender,
+  amount: 100n,
+  decimals: 2,
+});
+
+await client.sendTransaction([createMintIx, mintToSenderIx]);
+```
+
+### Sponsori rent selain biaya
+
+Paymaster Starknet menanggung seluruh transaksi. Fee payer Solana hanya menanggung biaya transaksi. Rent untuk akun yang dibuat oleh sebuah instruksi berasal dari akun yang disebutkan di `payer = …`. Jika akun tersebut adalah pengguna, pengguna tanpa SOL tidak dapat memanggil instruksi itu. Di dalam program, berikan instruksi tersebut akun payer terpisah, sehingga sponsor dapat menandatanganinya:
+
+```rust
+#[derive(Accounts)]
+pub struct OpenPosition<'info> {
+    // Pays rent for the accounts this instruction creates. A sponsor can sign here.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    // The position belongs to the user, who signs but pays nothing
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Position::INIT_SPACE,
+        seeds = [b"position", user.key().as_ref()],
+        bump
+    )]
+    pub position: Account<'info, Position>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+### Aksi relayed dan pra-tanda tangan
+
+Di Starknet, relayer bertindak atas nama pengguna melalui outside execution, atau mengirimkan pesan SNIP-12 yang diperiksa oleh kontrak. Di Solana, pilih berdasarkan apa yang ditandatangani pengguna: transaksi yang persis, atau intent yang diperiksa oleh program Anda.
+
+| Di Starknet | Di Solana | Yang ditandatangani pengguna |
+| --- | --- | --- |
+| Outside execution, dengan pengguna daring | [Penandatanganan parsial](/developers/docs/core/transactions/partial-signing) | Transaksi yang persis. Tanda tangan kedaluwarsa bersama blockhash, setelah sekitar 30 detik. |
+| Transaksi yang ditandatangani sekarang dan dikirim nanti | [Durable nonce](/developers/docs/core/transactions/durable-nonces) | Transaksi yang persis. Tanda tangan tetap berlaku sampai akun nonce maju. |
+| Pesan SNIP-12 yang diperiksa oleh kontrak, seperti permit atau order | [Precompile Ed25519](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program) | Sebuah intent, bukan transaksi. Relayer membuat transaksinya, dan program Anda memeriksa pesan, masa kedaluwarsa, serta nonce atau catatan yang mencegah replay. |
+
+<Warning>
+
+**Kunci dan alamat tidak ikut berpindah**
+
+Alamat Starknet diturunkan dari class hash, sedangkan dompet Solana adalah keypair Ed25519. Pengguna Anda membutuhkan dompet baru, jadi rencanakan cara mereka mengklaim saldo. Lihat [memindahkan token dan pengguna Anda](#move-token-and-users).
+
+</Warning>
+
+## Program dan deployment [#programs]
+
+[Program](/developers/docs/core/programs) adalah akun yang menyimpan kode yang dapat dieksekusi. Program tidak memiliki constructor dan storage. Setiap instruksi menyebutkan akun yang dibaca dan ditulisnya, lalu runtime meneruskannya:
+
+<Steps>
+<Step title="Instruksi tiba">
+
+Instruksi menyebutkan program ID, daftar akun, dan array byte berisi instruction data.
+
+</Step>
+<Step title="Runtime memuat akun">
+
+Runtime memeriksa tanda tangan dan memuat setiap akun yang tercantum dalam instruksi.
+
+</Step>
+<Step title="Program dieksekusi">
+
+Satu entrypoint menerima program ID, akun-akun, dan instruction data.
+
+</Step>
+<Step title="Perubahan di-commit">
+
+Runtime hanya menyimpan perubahan akun jika setiap instruksi berhasil.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Cara runtime mengeksekusi sebuah instruksi.</p>
+
+### Deployment
+
+Di Starknet, Anda mendeklarasikan class lalu men-deploy sebuah instance. Di Solana, Anda men-deploy program sekali dan mendapatkan program ID. Uji di validator lokal atau Devnet sebelum men-deploy ke Mainnet.
+
+Deployment memerlukan keypair yang sudah didanai, karena sncast membutuhkan sebuah akun. Buat dengan `solana-keygen new`, lalu danai di Devnet dari [Solana Faucet](https://faucet.solana.com). Lihat [cara men-deploy program](/developers/docs/programs/deploying).
+
+<CodeGroup>
+
+```bash title="Starknet"
+scarb build
+
+# Declare the class, then deploy an instance of it
+sncast --account my_account declare \
+  --network sepolia \
+  --contract-name Counter
+sncast --account my_account deploy \
+  --network sepolia \
+  --class-hash <CLASS_HASH>
+```
+
+```bash title="Solana"
+anchor build
+
+# Deploy the program once
+anchor program deploy --provider.cluster devnet
+```
+
+</CodeGroup>
+
+### Upgrade
+
+Kontrak Starknet melakukan upgrade sendiri dengan memanggil `replace_class`. Program Solana memiliki upgrade authority, yaitu alamat yang diizinkan men-deploy kode baru ke program ID yang sama. Deploy ulang untuk melakukan upgrade. Data akun tidak berubah, jadi rencanakan bagaimana akun yang sudah ada dimigrasikan jika layout berubah.
+
+Upgrade mengubah kode untuk setiap akun yang dimiliki program. Jika instance Starknet Anda di-upgrade secara independen, tentukan siapa yang memegang authority.
+
+Untuk membuat program immutable, hapus authority-nya:
+
+```bash
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+### Factory
+
+Factory Cairo memanggil `deploy_syscall` atau Universal Deployer untuk membuat satu kontrak per pool, pasar, atau pengguna. Di Solana, hal itu menjadi instruksi yang membuat akun pada sebuah PDA. Alamatnya diturunkan dari seed, sehingga Anda dapat menghitungnya sebelum akun ada, seperti halnya counterfactual address di Starknet.
+
+Factory dan kontrak yang di-deploy-nya biasanya menjadi satu program. Pisahkan kontrak ke dalam program tersendiri jika keduanya membutuhkan upgrade authority yang berbeda.
+
+Hindari registry atau counter bersama yang ditulis oleh setiap pembuatan. Transaksi yang menulis ke akun yang sama berjalan satu per satu, sehingga satu akun yang dapat ditulis membuat setiap pembuatan berjalan berurutan. Klien dapat mendaftar instance dengan `getProgramAccounts` atau indexer sebagai gantinya.
+
+## State dan storage [#state]
+
+Storage Starknet adalah peta key-value yang bertambah besar seiring Anda menulis ke dalamnya. State Solana berada di akun, dan Anda memilih ukuran setiap akun saat membuatnya.
+
+<Columns cols={2}>
+<Card title="Storage Starknet">
+
+- Bertambah setiap kali kontrak menulis slot baru.
+- Setiap penulisan dibayar melalui biaya transaksi.
+- Tetap berada onchain tanpa deposit dan tanpa cara untuk mengambil kembali biayanya.
+- `StorePacking` menghemat biaya dengan memadatkan nilai ke dalam lebih sedikit slot.
+
+</Card>
+<Card title="Akun Solana">
+
+- Berukuran tetap, ditentukan saat pembuatan dan hanya berubah lewat resize eksplisit.
+- Menyimpan deposit [rent](/developers/docs/core/rent) sebanding dengan ukurannya.
+- Mengembalikan deposit kepada Anda saat program menutupnya.
+- Hanya dapat ditulis oleh program yang memilikinya.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="Ukuran akun maksimum">
+
+**10 MiB.** Per akun. Sebuah program dapat memiliki akun dalam jumlah berapa pun.
+
+</Card>
+<Card title="Pertumbuhan per instruksi">
+
+**10.240 byte.** Pertumbuhan terbesar yang dapat dialami sebuah akun dalam satu instruksi.
+
+</Card>
+<Card title="Deposit">
+
+**Dapat dikembalikan.** Dibayar oleh akun yang disebut instruksi sebagai payer, sering kali pengguna.
+
+</Card>
+</Columns>
+
+### Merancang akun
+
+- **Satu akun per pengguna atau posisi.** Transaksi yang menulis ke akun berbeda berjalan secara paralel.
+- **Tanpa koleksi tak terbatas.** Daftar yang tumbuh tanpa henti tidak muat dalam satu akun. Beri setiap item akunnya sendiri.
+- **Tentukan siapa yang membayar.** Payer sebuah instruksi mendanai deposit untuk akun yang dibuatnya. Fee payer tidak melakukannya, sehingga pengguna yang disponsori memerlukan sponsor sebagai payer. Lihat [menanggung rent sekaligus biaya](#accounts).
+- **Tutup yang tidak lagi dibutuhkan.** Menutup akun akan mengembalikan depositnya.
+- **Gunakan zero-copy untuk layout besar.** [Akun zero-copy](https://www.anchor-lang.com/docs/features/zero-copy) milik Anchor membaca akun besar tanpa mendeserialisasinya.
+
+## Transaksi, biaya, dan batas [#transactions]
+
+[Transaksi](/developers/docs/core/transactions) Solana menggabungkan satu atau beberapa instruksi dengan tanda tangan yang mengotorisasinya. Setiap instruksi memanggil satu program dan mencantumkan akun yang dibaca dan ditulisnya.
+
+<Columns cols={2}>
+<Card title="Transaksi Starknet">
+
+- Dijalankan melalui kontrak akun milik pengirim.
+- Diurutkan berdasarkan nonce berurutan milik akun.
+- Menetapkan batas resource untuk L1 gas, L2 gas, dan L1 data gas.
+- Membayar biaya dalam STRK. Token lain memerlukan paymaster.
+
+</Card>
+<Card title="Transaksi Solana">
+
+- Membawa beberapa instruksi dan beberapa penanda tangan.
+- Menggunakan blockhash terbaru dan kedaluwarsa setelah 150 blok, sekitar 30 detik.
+- Mencantumkan setiap akun yang dibaca atau ditulisnya sebelum eksekusi.
+- Membayar biaya dalam SOL. Fee payer tidak harus pengguna.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="Biaya dasar">
+
+**5.000 lamport.** Dikenakan per tanda tangan. 1 SOL sama dengan 1.000.000.000 lamport.
+
+</Card>
+<Card title="Biaya prioritas">
+
+**Opsional.** Batas compute unit dikalikan harga yang Anda tetapkan. Berperan sebagai tip.
+
+</Card>
+<Card title="Rent">
+
+**Deposit yang dapat dikembalikan.** Dibayar saat sebuah instruksi membuat akun. Lihat [state dan penyimpanan](#state).
+
+</Card>
+</Columns>
+
+### Batasan yang perlu diperhitungkan dalam desain
+
+Solana membatasi setiap transaksi dalam byte dan compute unit. Pastikan nilai terkini di referensi [compute budget](/developers/docs/core/fees/compute-budget).
+
+<Columns cols={3}>
+<Card title="Ukuran transaksi">
+
+**1.232 byte.** 4.096 byte dengan format transaksi v1.
+
+</Card>
+<Card title="Compute per transaksi">
+
+**1,4 juta compute unit.** Defaultnya 200.000 per instruksi sampai Anda meminta lebih.
+
+</Card>
+<Card title="Kedalaman stack instruksi">
+
+**5.** Instruksi tingkat teratas ditambah empat panggilan bersarang ke program lain. Batasnya menjadi 9 dengan [SIMD-0268](/developers/docs/core/cpi/cpi-execution).
+
+</Card>
+</Columns>
+
+### Komputasi berat
+
+Eksekusi yang terbukti (proven execution) membuat komputasi panjang terjangkau di Starknet, sehingga matematika AMM dan logika game sering berjalan sepenuhnya onchain. Periksa fungsi Anda yang paling berat terhadap batas compute sejak awal:
+
+- **Ukur.** Log transaksi melaporkan compute unit yang digunakan, dan [Mollusk](/developers/docs/programs/testing/mollusk) melakukan benchmark terhadapnya dalam pengujian.
+- **Pecah pekerjaannya.** Bagi loop yang panjang ke beberapa transaksi dan simpan progresnya di sebuah akun.
+- **Hitung offchain, verifikasi onchain.** Periksa tanda tangan, Merkle proof, atau zero-knowledge proof alih-alih mengulang komputasinya.
+- **Gunakan matematika bilangan bulat.** Float diemulasikan lewat perangkat lunak, jadi gunakan bilangan bulat fixed-point. Untuk nilai yang lebih lebar dari `u128`, gunakan tipe bilangan bulat 256-bit dari crate seperti [spl-math](https://docs.rs/spl-math).
+
+Lihat [batasan program](/developers/docs/programs/limitations) untuk daftar lengkapnya.
+
+## Pola Cairo di Solana [#patterns]
+
+Sebagian besar idiom Cairo punya padanan di Solana. Gunakan peta ini saat Anda membaca kontrak yang berencana Anda port.
+
+| Cairo | Solana | Pemetaannya |
+| --- | --- | --- |
+| `Map<K, V>` | Program Derived Address | Turunkan satu alamat akun per key dari seed, lalu simpan nilainya di akun tersebut. Key yang tidak ada terbaca sebagai nol, tetapi PDA harus sudah ada sebelum Anda menulis ke dalamnya. Buat dengan `init`, atau dengan `init_if_needed` disertai pemeriksaan bahwa akun masih baru sebelum Anda menulis state awal. Lihat [akun PDA](/developers/docs/core/pda/pda-accounts). |
+| `Vec` storage | Daftar terbatas, halaman, atau satu akun per item | Sebuah akun tidak dapat tumbuh tanpa batas. Simpan daftar dengan panjang maksimum tetap dalam satu akun, bagi ke beberapa akun halaman, perbesar akun dengan `realloc` milik Anchor, atau beri setiap item PDA sendiri. Klien mendaftar akun per item dengan [`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts), yang mengembalikannya dalam urutan tidak tertentu, jadi simpan indeks di setiap akun jika urutan penting. |
+| `StorePacking` | Tipe field berukuran sesuai tiap nilai | Serialisasi Borsh default Anchor menulis field akun secara berurutan tanpa padding, sehingga tidak ada slot yang perlu dipadatkan. Akun zero-copy memakai layout C yang dapat menambah padding perataan. Ukuran akun menentukan deposit rent, jadi pilih tipe terkecil yang muat untuk setiap nilai. |
+| `get_caller_address()` | Akun `Signer` | Cantumkan setiap penanda tangan yang diperlukan sebagai akun dan periksa. Sebuah transaksi dapat memiliki beberapa penanda tangan. |
+| `#[constructor]` | Instruksi initialize | Buat dan isi akun-akun program dalam instruksi khusus, lalu cegah instruksi itu berjalan dua kali. |
+| `OwnableComponent` | Pemeriksaan signer dan alamat | Simpan alamat authority di sebuah akun dan wajibkan alamat tersebut untuk menandatangani. |
+| Dispatcher | Cross-Program Invocation | Panggil program lain beserta akun yang dibutuhkannya. Transaksi harus mencantumkan semuanya. Sebuah program dapat menandatangani atas nama PDA miliknya, dan begitulah cara program memindahkan token yang dipegangnya. |
+| `replace_class` | Upgrade authority | Deploy kode baru ke program ID yang sama, atau hapus authority agar program menjadi immutable. Satu authority meng-upgrade kode untuk setiap akun yang dimiliki program. |
+| `self.emit(...)` | Anchor `emit!` | [Event](/developers/docs/programs/anchor-events) ditulis ke log transaksi dan tidak memiliki field `#[key]` yang terindeks. Tidak ada kueri onchain berdasarkan key, jadi indeks lognya atau baca state akun. |
+| View function | Pembacaan akun di sisi klien | Data akun bersifat publik. Ambil dan dekode lewat RPC tanpa memanggil program. Untuk nilai yang dihitung dari state dan waktu, ulangi perhitungannya di klien atau simulasikan instruksi yang mengembalikannya. |
+| Reentrancy guard | Validasi akun dan CPI | Runtime memblokir program agar tidak dimasuki ulang (re-entered) melalui program lain. Validasi akun dan program ID yang diberikan kepada Anda. |
+| `assert(cond, 'msg')` | `require!` dan `#[error_code]` | Definisikan enum error dan kembalikan variannya. Instruksi yang gagal akan me-revert seluruh transaksi. |
+| `get_block_timestamp()` | Sysvar `Clock` | Baca waktu dengan `Clock::get()?.unix_timestamp`, dan slot dari struct yang sama. Timestamp bertipe `i64`, sedangkan di Cairo bertipe `u64`. |
+| `deploy_syscall` | Instruksi yang membuat PDA | Buat satu akun per pool atau market sebagai pengganti kontrak. |
+| Panggilan library | Crate Rust bersama | CPI selalu berjalan dalam konteks program yang dipanggil. Untuk menggunakan ulang logika terhadap state Anda sendiri, kompilasi logika tersebut ke dalam program. |
+| Introspeksi SRC5 | Pemeriksaan program ID dan owner | Program tidak melaporkan antarmukanya. Periksa program ID yang Anda panggil dan owner dari setiap akun. |
+| `#[l1_handler]` | Program bridge atau messaging | Solana adalah layer 1, sehingga tidak ada L1 yang dapat dikirimi pesan. Panggilan lintas chain melalui protokol messaging. |
+
+### Map menjadi PDA
+
+[Program Derived Address (PDA)](/developers/docs/core/pda) memberi Anda pencarian key-ke-value seperti yang disediakan `Map`. Seed berperan sebagai key, dan akun pada alamat turunan menyimpan value-nya.
+
+Pilihan seed juga memengaruhi client yang memanggil program. Client TypeScript yang dibuat dengan [Codama](/developers/docs/programs/codama/clients) menurunkan alamat PDA untuk pemanggil jika setiap seed berasal dari akun atau argumen instruksi. Jika sebuah seed membaca field yang tersimpan di dalam akun, pemanggil menurunkan alamat tersebut di kodenya sendiri, karena client yang dihasilkan tidak mengambil data akun.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[storage]
+struct Storage {
+    balances: Map<ContractAddress, u256>,
+}
+
+// write
+self.balances.entry(get_caller_address()).write(amount);
+// read
+self.balances.entry(address).read()
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+</CodeGroup>
+
+### Dispatcher menjadi CPI
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) adalah satu program yang memanggil program lain. Di sini transfer token dilakukan melalui Token Program sebagai pengganti dispatcher ERC20.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+let token = IERC20Dispatcher { contract_address: token_address };
+token.transfer_from(get_caller_address(), recipient, amount);
+```
+
+```rust title="Rust with Anchor"
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.from.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.to.to_account_info(),
+    authority: ctx.accounts.owner.to_account_info(),
+};
+let cpi_ctx = CpiContext::new(ctx.accounts.token_program.key(), cpi_accounts);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+### Kontrak yang menyimpan token
+
+Kontrak Cairo menyimpan token sebagai saldo ERC20 pada alamatnya sendiri. Di Solana, token milik program berada di token account yang authority-nya adalah sebuah PDA. Token Program memiliki setiap token account, dan authority menentukan siapa yang dapat memindahkan saldo. Untuk mengirim token keluar, program menandatangani atas nama PDA dengan meneruskan seed-nya ke `CpiContext::new_with_signer`. Lihat [CPI dengan penanda tangan PDA](/developers/docs/core/cpi/cpi-with-pda).
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// The contract holds tokens at its own address and sends them out
+let token = IERC20Dispatcher { contract_address: self.token.read() };
+assert(token.transfer(recipient, amount), 'Transfer failed');
+```
+
+```rust title="Rust with Anchor"
+// Same transfer as above, but the vault PDA is the authority and the program signs for it
+let mint_key = ctx.accounts.mint.key();
+let signer_seeds: &[&[&[u8]]] = &[&[b"vault", mint_key.as_ref(), &[ctx.accounts.vault.bump]]];
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.vault_tokens.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.recipient_tokens.to_account_info(),
+    authority: ctx.accounts.vault.to_account_info(), // the PDA, not a user
+};
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.token_program.key(),
+    cpi_accounts,
+    signer_seeds, // the PDA's seeds stand in for its signature
+);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+Pihak yang membangun transaksi memilih akun mana yang diteruskan, sehingga struct akun milik instruksi memeriksa masing-masing akun. Di sini vault harus berada di alamat turunannya dan dimiliki oleh signer, dan token account harus milik vault itu sendiri untuk mint tersebut. Periksa tujuan dengan cara yang sama, misalnya dengan `token::mint`. Lihat [account constraint](https://www.anchor-lang.com/docs/references/account-constraints) milik Anchor.
+
+```rust
+#[derive(Accounts)]
+pub struct Withdraw<'info> {
+    pub authority: Signer<'info>,
+
+    // The vault sits at the address its seeds derive, and only its authority can withdraw
+    #[account(
+        seeds = [b"vault", mint.key().as_ref()],
+        bump = vault.bump,
+        has_one = authority,
+        has_one = mint,
+    )]
+    pub vault: Account<'info, Vault>,
+
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    // The vault's own token account for this mint
+    #[account(
+        mut,
+        associated_token::mint = mint,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program,
+    )]
+    pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
+
+    // The destination token account and the token program follow
+}
+```
+
+### View yang menghitung sebuah nilai
+
+Di Starknet, client membaca view apa pun dengan `starknet_call`: node menjalankan fungsi terhadap state saat ini, tanpa transaksi. Solana tidak memiliki padanannya. Data akun bersifat publik, jadi membaca nilai yang tersimpan tidak memerlukan panggilan program, tetapi program hanya berjalan sebagai instruksi di dalam transaksi. Nilai yang diturunkan dari state dan waktu saat ini, seperti jumlah yang sudah vested, tidak selalu diperbarui di akun mana pun, sehingga Anda memiliki dua opsi:
+
+- **Ulangi perhitungan di client.** Ambil akun lalu hitung nilainya. Ini hanya memerlukan satu kali pembacaan akun, tetapi program dan client harus menggunakan rumus yang sama.
+- **Simulasikan instruksi yang mengembalikan nilai.** Logika tetap berada di program. Client membungkus instruksi dalam transaksi dan mensimulasikannya, yang tidak dikenai biaya, tidak mengubah state, dan melewati pemeriksaan tanda tangan, sehingga client tidak perlu menandatangani.
+
+Contoh menunjukkan opsi kedua. Di program, sebuah instruksi melakukan hal yang sama seperti view Cairo dan mengembalikan nilainya. Di client, simulasi menggantikan `starknet_call`. Periksa hasilnya untuk error sebelum Anda mendekode data return. Runtime membuang byte nol di bagian akhir data return, dan menghilangkannya sepenuhnya jika setiap byte bernilai nol, jadi tambahkan padding hingga panjang penuhnya:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// A view: self is a read-only snapshot, and clients call it with starknet_call
+fn vested_amount(self: @ContractState) -> u256 {
+    let now = get_block_timestamp();
+    let start = self.start.read();
+    let duration = self.duration.read();
+    let elapsed = if now <= start { 0 } else { core::cmp::min(now - start, duration) };
+    self.total.read() * elapsed.into() / duration.into()
+}
+```
+
+```rust title="Rust with Anchor"
+// Anchor returns the value as the transaction's return data
+pub fn vested_amount(ctx: Context<VestedAmount>) -> Result<u64> {
+    let schedule = &ctx.accounts.schedule;
+    let now = Clock::get()?.unix_timestamp;
+    let elapsed = now.saturating_sub(schedule.start).clamp(0, schedule.duration);
+    let vested = (schedule.total as u128)
+        .checked_mul(elapsed as u128)
+        .and_then(|x| x.checked_div(schedule.duration as u128))
+        .ok_or(VestingError::MathOverflow)?;
+    Ok(vested as u64)
+}
+```
+
+</CodeGroup>
+
+<CodeGroup>
+
+```typescript title="starknet.js"
+// starknet_call runs the view without a transaction or a signature
+const vesting = new Contract({ abi, address: vestingAddress, providerOrAccount: provider });
+const vested = await vesting.call("vested_amount");
+```
+
+```typescript title="TypeScript with Kit"
+// Simulation skips signature checks, so compile the message without signing it.
+// Use any funded address as the fee payer. A simulation charges nothing.
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayer(feePayerAddress, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([vestedAmountInstruction], m),
+);
+const { value } = await rpc
+  .simulateTransaction(getBase64EncodedWireTransaction(compileTransaction(message)), {
+    encoding: "base64",
+  })
+  .send();
+if (value.err) {
+  throw new Error("Simulation failed: " + JSON.stringify(value.err));
+}
+const returnData = value.returnData;
+if (returnData && returnData.programId !== VESTING_PROGRAM_ADDRESS) {
+  throw new Error("Return data came from another program");
+}
+// Trailing zero bytes are dropped, so pad to the u64's 8 bytes. No return data means 0.
+const bytes = new Uint8Array(8);
+if (returnData) bytes.set(getBase64Encoder().encode(returnData.data[0]));
+const vested = getU64Decoder().decode(bytes);
+```
+
+</CodeGroup>
+
+## Memigrasikan kontrak Cairo [#port-a-contract]
+
+Panduan ini memindahkan (port) sebuah kontrak voting kecil. Versi Cairo menyimpan pemilik, sekumpulan kandidat, dan jumlah suara per kandidat. Hanya pemilik yang dapat menambahkan kandidat, dan siapa pun dapat memberikan suara:
+
+```cairo
+#[starknet::interface]
+pub trait IVoting<TContractState> {
+    fn add_candidate(ref self: TContractState, name: felt252);
+    fn vote(ref self: TContractState, name: felt252);
+    fn votes(self: @TContractState, name: felt252) -> u64;
+}
+
+#[starknet::contract]
+mod Voting {
+    use starknet::storage::{
+        Map, StoragePathEntry, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use starknet::{ContractAddress, get_caller_address};
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        is_candidate: Map<felt252, bool>,
+        votes: Map<felt252, u64>,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress) {
+        self.owner.write(owner);
+    }
+
+    #[abi(embed_v0)]
+    impl VotingImpl of super::IVoting<ContractState> {
+        fn add_candidate(ref self: ContractState, name: felt252) {
+            assert(get_caller_address() == self.owner.read(), 'Only owner');
+            self.is_candidate.entry(name).write(true);
+        }
+
+        fn vote(ref self: ContractState, name: felt252) {
+            assert(self.is_candidate.entry(name).read(), 'Unknown candidate');
+            let count = self.votes.entry(name).read();
+            self.votes.entry(name).write(count + 1);
+        }
+
+        fn votes(self: @ContractState, name: felt252) -> u64 {
+            self.votes.entry(name).read()
+        }
+    }
+}
+```
+
+<Steps>
+<Step title="Petakan fungsi ke instruksi">
+
+Constructor menjadi `initialize`, dan dua fungsi eksternal menjadi instruksi. Masing-masing menerima context yang mencantumkan akun-akunnya. `add_candidate` memiliki isi kosong karena context-nya yang melakukan seluruh pekerjaan.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        ctx.accounts.config.owner = ctx.accounts.owner.key();
+        Ok(())
+    }
+
+    pub fn add_candidate(_ctx: Context<AddCandidate>, _name: String) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote(ctx: Context<Vote>, _name: String) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes = candidate.votes.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Definisikan akun yang menyimpan state">
+
+Variabel storage `owner` menjadi akun `Config`. Kedua map digabung menjadi satu akun `Candidate` per kandidat. `InitSpace` menghitung berapa byte yang dibutuhkan setiap akun.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub owner: Pubkey,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes: u64,
+}
+```
+
+</Step>
+<Step title="Ganti constructor">
+
+`init` membuat akun config pada sebuah PDA, dan `payer` mendanai deposit rent-nya. PDA dengan seed tetap hanya dapat dibuat sekali, sehingga `initialize` tidak dapat dijalankan dua kali. Tidak seperti constructor, siapa pun dapat memanggilnya lebih dulu, jadi panggil tepat setelah Anda melakukan deploy, atau periksa signer terhadap alamat yang diketahui.
+
+```rust
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Config::INIT_SPACE,
+        seeds = [b"config"],
+        bump
+    )]
+    pub config: Account<'info, Config>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Tambahkan kandidat sebagai pemilik">
+
+Nama kandidat adalah seed PDA, sehingga setiap nama menurunkan akunnya sendiri. `has_one = owner` menggantikan assertion `get_caller_address()`: instruksi gagal kecuali signer cocok dengan pemilik yang tersimpan di config. Sebuah seed menampung paling banyak 32 byte, jadi hash nama yang lebih panjang.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct AddCandidate<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(seeds = [b"config"], bump, has_one = owner)]
+    pub config: Account<'info, Config>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Candidate::INIT_SPACE,
+        seeds = [b"candidate", name.as_bytes()],
+        bump
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Beri suara">
+
+Map `is_candidate` sudah tidak ada. Jika akun kandidat tidak ada, transaksi gagal sebelum kode Anda berjalan. Port ini mempertahankan perilaku aslinya dan tidak membatasi pemilih hanya satu suara. Untuk menambahkannya, buat PDA dengan seed berupa pemilih dan kandidat.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct Vote<'info> {
+    #[account(mut, seeds = [b"candidate", name.as_bytes()], bump)]
+    pub candidate: Account<'info, Candidate>,
+}
+```
+
+</Step>
+<Step title="Build dan uji">
+
+`anchor test` membangun program dan menjalankan pengujiannya. Lihat [pengujian](#testing) untuk contoh pengujian program ini.
+
+```bash
+anchor build
+anchor test
+```
+
+</Step>
+</Steps>
+
+<Note>
+
+**Bagaimana dengan fungsi view?**
+
+`votes` pindah ke klien. Turunkan alamat kandidat dari namanya, ambil akun melalui RPC, lalu dekode dengan klien yang dihasilkan dari [IDL](/developers/docs/programs/idls) program. View yang menghitung nilai dari state memerlukan pendekatan lain. Lihat [view yang menghitung nilai](#patterns).
+
+</Note>
+
+## Pengujian [#testing]
+
+Pengujian Starknet Foundry ditulis dalam Cairo dan dijalankan pada chain simulasi. Pengujian Solana ditulis dalam Rust atau TypeScript dan memuat program yang telah dikompilasi ke VM in-process. Proyek Anchor baru diuji dengan [LiteSVM](/developers/docs/tools/litesvm). Sebagian besar cheatcode memiliki padanannya:
+
+| Starknet Foundry | Solana | Catatan |
+| --- | --- | --- |
+| `start_cheat_caller_address` | Tanda tangani dengan keypair apa pun | Pengujian dapat membuat keypair sebebasnya, sehingga tidak memerlukan cheatcode untuk bertindak sebagai pengguna lain. |
+| `start_cheat_block_timestamp` | LiteSVM `set_sysvar`, `warp_to_slot` | Atur clock atau lompat ke slot tertentu. |
+| `store`, `load` | LiteSVM `set_account`, `get_account` | Tulis dan baca akun apa pun secara langsung. |
+| `mock_call` | LiteSVM `set_account` | Muat lebih dulu akun yang dibaca program Anda, seperti price feed. |
+| Men-deploy mock ERC20 | [litesvm-token](/developers/docs/tools/litesvm/additional-crates/testing-with-spl-tokens) | Membuat mint account, token account, dan saldo, masing-masing dalam satu panggilan. Samakan versinya dengan `litesvm`. |
+| `spy_events` | Log transaksi | Hasil transaksi menyertakan lognya. |
+| `#[should_panic(expected: ...)]` | Assert kode error | Error kustom Anchor adalah 6000 ditambah indeks varian. Error dari program yang Anda panggil membawa kode program tersebut, dan pembuatan akun yang sudah ada gagal di System Program. |
+| Mengulang panggilan | LiteSVM `expire_blockhash` | LiteSVM menolak transaksi yang identik dengan transaksi yang sudah diproses. Kedaluwarsakan blockhash di antara keduanya. |
+| Penandatanganan dengan `snforge_std::signature` | Instruksi Ed25519 | Aktifkan fitur Cargo `precompiles` milik LiteSVM, yang nonaktif secara default, atau instruksi verifikasi akan gagal dengan `InvalidProgramForExecution`. |
+| Pengujian fork | [Surfpool](/developers/docs/tools/surfpool) | Jaringan lokal yang mengambil akun mainnet sesuai kebutuhan. |
+| Fuzzing | [Trident](https://github.com/Ackee-Blockchain/trident) | Fuzzer untuk program Solana. |
+| Laporan gas | [Mollusk](/developers/docs/programs/testing/mollusk) | Membenchmark compute unit per instruksi. |
+
+Kedua pengujian ini memeriksa perilaku yang sama pada kontrak voting dan port-nya. Pemilik menambahkan kandidat, orang lain memberikan suara, dan jumlah suara menjadi 1.
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{
+    ContractClassTrait, DeclareResultTrait, declare, start_cheat_caller_address,
+    stop_cheat_caller_address,
+};
+use starknet::ContractAddress;
+use voting::{IVotingDispatcher, IVotingDispatcherTrait};
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner: ContractAddress = 'owner'.try_into().unwrap();
+    let contract = declare("Voting").unwrap().contract_class();
+    let (address, _) = contract.deploy(@array![owner.into()]).unwrap();
+    let voting = IVotingDispatcher { contract_address: address };
+
+    // Pretend the next calls come from the owner
+    start_cheat_caller_address(address, owner);
+    voting.add_candidate('alice');
+    stop_cheat_caller_address(address);
+
+    voting.vote('alice');
+    assert(voting.votes('alice') == 1, 'wrong count');
+}
+```
+
+```rust title="Rust with LiteSVM"
+use {
+    anchor_lang::{
+        prelude::*, solana_program::instruction::Instruction, system_program,
+        InstructionData, ToAccountMetas,
+    },
+    litesvm::LiteSVM,
+    solana_keypair::Keypair,
+    solana_message::{Message, VersionedMessage},
+    solana_signer::Signer,
+    solana_transaction::versioned::VersionedTransaction,
+};
+
+// Build one instruction, sign it, and send it
+fn send(svm: &mut LiteSVM, signer: &Keypair, data: Vec<u8>, accounts: Vec<AccountMeta>) {
+    let ix = Instruction::new_with_bytes(voting::id(), &data, accounts);
+    let msg = Message::new_with_blockhash(&[ix], Some(&signer.pubkey()), &svm.latest_blockhash());
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[signer]).unwrap();
+    svm.send_transaction(tx).unwrap();
+}
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner = Keypair::new();
+    let voter = Keypair::new();
+    let name = "alice".to_string();
+    let config = Pubkey::find_program_address(&[b"config"], &voting::id()).0;
+    let candidate =
+        Pubkey::find_program_address(&[b"candidate", name.as_bytes()], &voting::id()).0;
+
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(voting::id(), "../../target/deploy/voting.so").unwrap();
+    svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
+    svm.airdrop(&voter.pubkey(), 1_000_000_000).unwrap();
+
+    // Any keypair can sign in a test, so no caller cheatcode is needed
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::Initialize {}.data(),
+        voting::accounts::Initialize {
+            owner: owner.pubkey(),
+            config,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::AddCandidate { _name: name.clone() }.data(),
+        voting::accounts::AddCandidate {
+            owner: owner.pubkey(),
+            config,
+            candidate,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &voter,
+        voting::instruction::Vote { _name: name }.data(),
+        voting::accounts::Vote { candidate }.to_account_metas(None),
+    );
+
+    // Read the account directly: there is no view function to call
+    let account = svm.get_account(&candidate).unwrap();
+    let state = voting::Candidate::try_deserialize(&mut account.data.as_slice()).unwrap();
+    assert_eq!(state.votes, 1);
+}
+```
+
+</CodeGroup>
+
+LiteSVM mengembalikan log transaksi tetapi tidak mendekode event. Setiap `emit!` Anchor menulis satu baris log `Program data:`, sehingga helper singkat dapat mendekode event dan memungkinkan pengujian melakukan assert terhadapnya seperti pada `spy_events`. Helper ini mencocokkan event hanya berdasarkan discriminator, sehingga diasumsikan tidak ada program lain dalam transaksi yang mengeluarkan event dengan nama yang sama:
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{EventSpyAssertionsTrait, spy_events};
+
+let mut spy = spy_events();
+vault.deposit(100);
+spy.assert_emitted(@array![
+    (vault.contract_address, Vault::Event::Deposited(Vault::Deposited { user, amount: 100 })),
+]);
+```
+
+```rust title="Rust with LiteSVM"
+use base64::Engine;
+
+// Replaces spy_events: decode Anchor events from "Program data:" log lines
+fn events<E: AnchorDeserialize + Discriminator>(meta: &TransactionMetadata) -> Vec<E> {
+    meta.logs
+        .iter()
+        .filter_map(|line| line.strip_prefix("Program data: "))
+        .filter_map(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .filter(|bytes| bytes.starts_with(E::DISCRIMINATOR))
+        .map(|bytes| E::deserialize(&mut &bytes[E::DISCRIMINATOR.len()..]).unwrap())
+        .collect()
+}
+
+// In a test
+let deposits: Vec<Deposited> = events(&meta);
+assert_eq!(deposits[0].amount, 100);
+```
+
+</CodeGroup>
+
+## Token dan standar [#tokens]
+
+Token Starknet mengikuti standar ERC, biasanya melalui komponen Cairo dari OpenZeppelin. Di Solana, Anda tidak men-deploy kode token: token adalah sebuah mint account di bawah Token Program, dan setiap pemegang token memiliki sebuah token account. Panduan Ethereum membahas setiap standar dan berlaku tanpa perubahan untuk port Cairo.
+
+<Columns cols={3}>
+<Card title="ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Token fungible sebagai mint dan token account.
+
+</Card>
+<Card title="ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+NFT sebagai mint dengan metadata.
+
+</Card>
+<Card title="ERC1155" href="/developers/docs/migrate-to-solana/ethereum/standards/erc1155">
+
+Koleksi multi-token.
+
+</Card>
+<Card title="ERC4626" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4626">
+
+Vault yang ditokenisasi dengan share mint.
+
+</Card>
+<Card title="ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Paymaster dan akun pintar.
+
+</Card>
+<Card title="EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Penandatanganan data bertipe, padanan SNIP-12.
+
+</Card>
+</Columns>
+
+### Token account
+
+- **Saldo kontrak berpindah ke token account yang dikendalikan PDA.** Token yang sebelumnya dipegang kontrak dipindahkan ke token account yang otoritasnya adalah salah satu PDA program Anda. Lihat [kontrak yang menyimpan token](#patterns).
+- **Penerima memerlukan akun.** Saldo ERC20 ada untuk setiap alamat, tetapi sebuah token account harus ada sebelum dapat menerima token. Buat associated token account milik penerima dalam instruksi yang sama dengan `init_if_needed`.
+- **Siapa pun dapat membuat associated token account.** Jika program Anda menggunakan `init` untuk membuatnya, pihak ketiga dapat membuatnya lebih dulu sehingga instruksi gagal. Gunakan `init_if_needed`.
+
+<Warning>
+
+**Rancang ulang perhitungan token Anda**
+
+Token Starknet biasanya menggunakan jumlah `u256` dengan 18 desimal. Jumlah token Solana bertipe `u64`, dan sebagian besar mint menggunakan 6 atau 9 desimal. Tentukan dulu jumlah desimal untuk mint Anda, lalu skalakan ulang setiap konstanta dan aturan pembulatan.
+
+</Warning>
+
+### Skalakan ulang matematika fixed-point
+
+Akumulator reward dan bunga adalah perhitungan yang paling sering dipindahkan. Contoh ini berubah dari `u256` dengan skala 18 desimal menjadi jumlah `u64` dengan perantara `u128` dan skala 12 desimal. Pastikan hasil kali terbesar, seperti `rate × elapsed × scale` atau `balance × reward_per_token`, muat dalam `u128` untuk jumlah desimal Anda. Jika tidak, gunakan tipe 256-bit.
+
+Skala yang lebih kecil juga mengubah pembulatan. Saldo kecil atau interval pendek dapat terbulatkan menjadi nol, sehingga mengubah siapa yang memperoleh berapa. Checked math mencegah overflow, tetapi tidak mencegah pergeseran pembulatan, jadi dalam pengujian Anda, bandingkan hasilnya dengan versi Cairo pada input yang sama:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+const PRECISION: u256 = 1_000_000_000_000_000_000; // 1e18
+
+fn reward_per_token(self: @ContractState) -> u256 {
+    let total = self.total_staked.read();
+    let stored = self.reward_per_token_stored.read();
+    if total == 0 {
+        return stored;
+    }
+    let elapsed: u256 = (get_block_timestamp() - self.last_update.read()).into();
+    stored + elapsed * self.reward_rate.read() * PRECISION / total
+}
+```
+
+```rust title="Rust"
+pub const PRECISION: u128 = 1_000_000_000_000; // 1e12
+
+pub fn reward_per_token(pool: &Pool, now: i64) -> Result<u128> {
+    if pool.total_staked == 0 {
+        return Ok(pool.reward_per_token_stored);
+    }
+    // u64 amounts, u128 intermediates, checked at every step
+    let elapsed = now.saturating_sub(pool.last_update).max(0) as u128;
+    let added = elapsed
+        .checked_mul(pool.reward_rate as u128)
+        .and_then(|x| x.checked_mul(PRECISION))
+        .and_then(|x| x.checked_div(pool.total_staked as u128))
+        .ok_or(PoolError::MathOverflow)?;
+    pool.reward_per_token_stored
+        .checked_add(added)
+        .ok_or_else(|| PoolError::MathOverflow.into())
+}
+```
+
+</CodeGroup>
+
+## Tooling [#tooling]
+
+Sebagian besar tool Starknet memiliki padanan langsung di Solana.
+
+| Tool Starknet | Padanan di Solana | Kegunaan |
+| --- | --- | --- |
+| Scarb | Cargo dengan [Anchor CLI](/developers/docs/programs/anchor) | Membangun program dan mengelola dependensi. |
+| Struktur proyek | `Anchor.toml`, `programs/<name>/src/lib.rs` | Menggantikan `Scarb.toml` dan `src/lib.cairo`. `anchor init` membuatnya. |
+| Starknet Foundry (snforge) | [LiteSVM](/developers/docs/tools/litesvm), [Mollusk](/developers/docs/programs/testing/mollusk) | Pengujian program. Lihat [pengujian](#testing). |
+| starknet-devnet, Katana | [Surfpool](/developers/docs/tools/surfpool), Solana Test Validator | Jaringan lokal. Surfpool dapat melakukan fork state mainnet, dan metode [`surfnet_timeTravel`](/developers/docs/tools/surfpool/rpc/cheatcodes) miliknya menggantikan `devnet_increaseTime`. Metode ini menerima timestamp dalam milidetik. |
+| sncast | Solana CLI | Men-deploy program dengan `anchor program deploy` atau `solana program deploy`, serta mengirim transaksi. |
+| starknet.js | [@solana/kit](https://github.com/anza-xyz/kit) | Membangun, menandatangani, dan mengirim transaksi dari JavaScript. |
+| starknet-react, get-starknet | [Library frontend Solana](/developers/docs/frontend) | Menghubungkan wallet melalui Wallet Standard. |
+| ABI kontrak | [IDL](/developers/docs/programs/idls), [Codama](/developers/docs/programs/codama/clients) | Deskripsi JSON dari sebuah program. Codama membuat klien TypeScript dan Rust darinya. Klien tersebut tidak mendekode event, jadi dekode event dengan discriminator event di IDL, atau gunakan indexer. |
+| Voyager, Starkscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/) | Memeriksa transaksi, akun, dan program. |
+| Verifikasi kontrak | [Verified build](/developers/docs/programs/verified-builds) | Membuktikan bahwa program yang telah di-deploy sesuai dengan kode sumbernya. |
+
+## Padanan ekosistem [#ecosystem]
+
+Sebagian besar integrasi hanyalah penggantian SDK. Periksa dokumentasi dan audit setiap proyek sebelum Anda bergantung padanya.
+
+| Yang Anda gunakan | Di Solana | Catatan |
+| --- | --- | --- |
+| AVNU, Ekubo | [Jupiter](https://developers.jup.ag/) | Agregasi dan routing swap melalui API. |
+| Vesu | [Kamino](https://kamino.com/) | Pasar pinjaman. |
+| Pragma | [Pyth](https://docs.pyth.network/price-feeds) | Price feed. |
+| Cartridge vRNG | [MagicBlock VRF](https://docs.magicblock.gg/pages/verifiable-randomness-functions-vrfs/introduction/technical-details), [ORAO VRF](https://github.com/orao-network/solana-vrf) | Keacakan yang dapat diverifikasi. |
+| Apibara, Torii | API indexing dan streaming dari penyedia RPC | Berlangganan log program dan perubahan akun. |
+| StarkGate, L1 messaging | Bridge pihak ketiga | USDC berpindah secara native antara kedua chain dengan [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains). |
+| Aset staking BTC | [Bitcoin di Solana](/solutions/btcfi) | Aset BTC terbungkus (wrapped) seperti cbBTC dan WBTC. |
+| Storage proof Herodotus | Pesan lintas chain atau oracle | Belum ada cara trustless untuk membaca state chain lain yang aktif di Solana, jadi andalkan pesan yang diatestasi. |
+
+### Game yang dibangun dengan Dojo
+
+Game Dojo membutuhkan penulisan ulang terbesar, karena engine, indexer, dan wallet semuanya berubah. [MagicBlock](https://docs.magicblock.gg) adalah stack terdekat di Solana. Framework BOLT-nya mengikuti model entity-component-system yang sama, Ephemeral Rollups memberi Anda game loop yang cepat dan murah yang diselesaikan (settle) ke Solana, dan session key menggantikan sesi Cartridge Controller.
+
+## Privasi dan kriptografi [#privacy]
+
+Setiap alat privasi Starknet memiliki padanannya di Solana, tetapi keduanya tidak menyembunyikan hal yang sama. Tanda tangan dan hash juga berbeda, karena primitif Starknet dibangun di atas field-nya sendiri.
+
+<Columns cols={2}>
+<Card title="Privasi dan ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Bandingkan apa yang disembunyikan setiap alat dan porting sirkuit Noir.
+
+</Card>
+<Card title="Tanda tangan dan kriptografi" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Verifikasi tanda tangan di dalam program dan gantikan hash serta kurva milik Starknet.
+
+</Card>
+</Columns>
+
+## Pindahkan token dan pengguna Anda [#move-token-and-users]
+
+Token yang sudah aktif beserta para pemegangnya juga membutuhkan jalur menuju Solana.
+
+<Steps>
+<Step title="Pilih cara token berpindah chain">
+
+Jika kedua chain tetap aktif, lakukan bridge token agar suplai dapat berpindah ke kedua arah. USDC berpindah secara native dengan [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains). Untuk token Anda sendiri, gunakan bridge yang mendukung kedua chain, seperti [Hyperlane](https://docs.hyperlane.xyz/) atau [LayerZero](https://docs.layerzero.network/), dan pastikan rute Starknet ke Solana sebelum Anda berkomitmen. Jika Anda meninggalkan Starknet, ambil snapshot dan biarkan para pemegang melakukan klaim.
+
+</Step>
+<Step title="Buat mint">
+
+[Buat mint](/developers/docs/tokens/basics/create-mint) dengan desimal yang Anda pilih di [token](#tokens), lalu berikan mint authority kepada bridge atau program klaim.
+
+</Step>
+<Step title="Tautkan akun lama ke wallet baru">
+
+Minta setiap pemegang menandatangani pesan SNIP-12 dari akun Starknet mereka yang menyebutkan alamat Solana mereka. Akun Starknet adalah kontrak, sehingga Anda tidak dapat memulihkan public key dari tanda tangan tersebut. Verifikasi masing-masing terhadap fungsi `is_valid_signature` milik akun, misalnya dengan `verifyMessageInStarknet` di starknet.js.
+
+</Step>
+<Step title="Distribusikan dengan klaim Merkle">
+
+Publikasikan Merkle root dari daftar klaim di program distributor, sehingga setiap pemegang mengklaim token miliknya sendiri dan Anda tidak perlu mengirim ribuan transfer. [Distributor Jito](https://github.com/jito-foundation/distributor) adalah contoh sumber terbuka.
+
+</Step>
+<Step title="Sponsori transaksi pertama">
+
+Pengguna baru tidak memiliki SOL. Jalankan [Kora](/developers/docs/tools/kora) atau fee payer Anda sendiri agar mereka dapat langsung mengklaim dan bertransaksi. Jadikan sponsor sebagai pembayar rent juga, untuk token account dan catatan klaim yang dibuat oleh sebuah klaim. Distributor Jito membebankan rent catatan klaim kepada pengklaim, sehingga klaim yang disponsori memerlukan program yang menerima payer terpisah. Lihat [sponsori rent, bukan hanya biaya](#accounts).
+
+</Step>
+</Steps>
+
+## Daftar periksa keamanan [#security]
+
+Di Solana, pemanggil mengendalikan akun dan instruction data yang mereka berikan, sehingga sebagian besar poin tinjauan berkaitan dengan validasi. Periksa masing-masing sebelum Anda men-deploy program hasil porting.
+
+- Validasi owner, alamat atau seed PDA, dan tipe setiap akun.
+- Wajibkan setiap authority sebagai signer eksplisit. Tidak ada `get_caller_address()` implisit.
+- Pin ID program yang Anda panggil, agar pemanggil tidak dapat menggantinya dengan program lain.
+- Tolak akun mutable duplikat jika instruksi mengharapkan akun yang terpisah.
+- Lindungi instruksi initialize agar tidak berjalan dua kali.
+- Gunakan checked math, dan pastikan setiap jumlah muat dalam `u64` dengan desimal baru Anda.
+- Gantikan hash Pedersen dan Poseidon yang menjadi dependensi desain Anda. Lihat [hash](/developers/docs/migrate-to-solana/starknet/cryptography#hashes).
+- Jika program memeriksa tanda tangan dengan precompile, pastikan indeks instruksi pada setiap offset menunjuk ke instruksi verifikasi itu sendiri. Lihat [verifikasi tanda tangan di dalam program](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program).
+- Baca panduan [keamanan program](/developers/docs/tools/security) dan uji penggantian akun serta pemalsuan signer.
+
+## Dari Layer 2 ke Layer 1 [#network]
+
+Starknet adalah validity rollup: sequencer mengurutkan transaksi, dan Ethereum memfinalisasinya setelah bukti diverifikasi. Solana adalah layer 1, sehingga validator mengeksekusi dan memfinalisasi transaksi sendiri.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Sequencer melakukan pra-konfirmasi transaksi dalam hitungan detik.
+- Transaksi bersifat final setelah bukti validitas diselesaikan di Ethereum, yang memakan waktu berjam-jam.
+- Kontrak bertukar pesan dengan Ethereum melalui kontrak inti.
+- Aset masuk dari Ethereum melalui StarkGate.
+
+</Card>
+<Card title="Solana">
+
+- Leader saat ini mengeksekusi transaksi dan menambahkannya ke dalam blok.
+- Validator memberikan suara, dan blok menjadi final sekitar 150 milidetik setelah dibuat.
+- Tidak ada lapisan penyelesaian untuk dikirimi pesan. Rantai lain dijangkau melalui bridge.
+- SOL dan token seperti USDC diterbitkan secara native.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Pilih level commitment**
+
+Di tempat Anda memeriksa `ACCEPTED_ON_L2` atau `ACCEPTED_ON_L1` saat ini, teruskan level [`commitment`](/developers/docs/core/transactions/confirmation) ke panggilan RPC. Gunakan `finalized` sebelum Anda mencairkan dana atau menulis catatan penyelesaian.
+
+</Note>
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="Privasi dan ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Porting integrasi Tongo, STRK20, dan Garaga.
+
+</Card>
+<Card title="Tanda tangan dan kriptografi" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Verifikasi tanda tangan serta ganti hash dan kurva.
+
+</Card>
+<Card title="Panduan Memulai" href="/developers/docs/quickstart" arrow>
+
+Kirim transaksi pertama Anda di Solana.
+
+</Card>
+</Columns>
+
+## Mulai membangun di Solana [#resources]
+
+<Columns cols={2}>
+<Card title="Panduan Memulai" href="/developers/docs/quickstart" arrow>
+
+Kirim transaksi pertama Anda di Solana dari command line dan dari kode.
+
+</Card>
+<Card title="Konsep inti" href="/developers/docs/core" arrow>
+
+Baca referensi untuk akun, transaksi, biaya, program, PDA, dan CPI.
+
+</Card>
+<Card title="Anchor" href="/developers/docs/programs/anchor" arrow>
+
+Tulis, uji, dan deploy program dengan framework Anchor.
+
+</Card>
+<Card title="Sumber daya developer" href="/developers" arrow>
+
+Temukan dokumentasi, panduan, resep cookbook, alat, dan kanal dukungan.
+
+</Card>
+</Columns>
