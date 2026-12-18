@@ -92,6 +92,14 @@ describe("RPC latency query options", () => {
     }
   });
 
+  it("accepts eRPC provider filters", () => {
+    for (const provider of ["erpc", "eRPC", "ERPC"]) {
+      expect(
+        parseRpcLatencyQueryOptions(new URLSearchParams({ provider })).provider,
+      ).toBe("erpc");
+    }
+  });
+
   it("caps every time frame at 200 Prometheus range samples", () => {
     for (const option of rpcTimeframeOptions) {
       expect(
@@ -594,7 +602,7 @@ describe("RPC latency cache identity", () => {
 
   it("scopes cached data to the RPC provider allowlist", () => {
     expect(getRpcLatencyCacheKey(config, {})).toContain(
-      "|alchemy,carbium,chainstack,fluxrpc,helius,quicknode,solanavibestation,triton|",
+      "|alchemy,carbium,chainstack,erpc,fluxrpc,helius,quicknode,solanavibestation,triton|",
     );
   });
 });
