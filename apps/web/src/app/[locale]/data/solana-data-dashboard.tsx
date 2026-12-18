@@ -40,6 +40,7 @@ import { DashboardControls } from "./dashboard-controls";
 import { ChartGrid, DataError, KpiGrid } from "./dashboard-charts";
 import {
   fetchData,
+  fetchDefiCoverage,
   fetchRpcFilters,
   fetchStablecoinCoverage,
   fetchValidatorStats,
@@ -73,10 +74,13 @@ import {
 import { DataResourceCarousel } from "./dashboard-resources";
 import { ProviderLinkTable } from "./provider-link-table";
 import { SenderProviderExperience } from "./sender-provider-experience";
-import {
-  getVisibleCoverageProviders,
-  StablecoinCoverageTable,
-} from "./stablecoin-coverage";
+import { getVisibleCoverageProviders } from "./coverage-table";
+import { DefiCoverageTable } from "./defi-coverage";
+import type {
+  DefiCoverageResponse,
+  DefiCoverageRow,
+} from "./defi-coverage-data";
+import { StablecoinCoverageTable } from "./stablecoin-coverage";
 import type {
   StablecoinCoverageResponse,
   StablecoinCoverageRow,
@@ -106,6 +110,7 @@ export type { KpiAggregation } from "./dashboard-types";
 
 const emptyRows: MetricRow[] = [];
 const emptyCoverageRows: StablecoinCoverageRow[] = [];
+const emptyDefiCoverageRows: DefiCoverageRow[] = [];
 const emptyCoverageProviders: string[] = [];
 
 export function SolanaDataDashboard() {
@@ -133,6 +138,7 @@ export function SolanaDataDashboard() {
   const isGrpcTab = activeTab === "grpc";
   const isSendersTab = activeTab === "senders";
   const isStablecoinsTab = activeTab === "stablecoins";
+  const isDefiTab = activeTab === "defi";
   const isNetworkTab = activeTab === "network";
   const isLiveInfrastructureTab = isRpcTab || isSendersTab || isGrpcTab;
   const { data: grpcFilters, error: grpcFiltersError } =
@@ -193,6 +199,19 @@ export function SolanaDataDashboard() {
     fetchCoverage,
     dataSWRConfig,
   );
+  const fetchDefiCoverageData = useCallback(
+    (url: string) => fetchDefiCoverage(url, errorMessages),
+    [errorMessages],
+  );
+  const {
+    data: defiCoverage,
+    error: defiCoverageError,
+    isLoading: isDefiCoverageLoading,
+  } = useSWR<DefiCoverageResponse>(
+    isDefiTab ? "/api/databricks/defi-coverage" : null,
+    fetchDefiCoverageData,
+    dataSWRConfig,
+  );
   const fetchValidatorStatsData = useCallback(
     (url: string) => fetchValidatorStats(url, errorMessages),
     [errorMessages],
@@ -248,6 +267,15 @@ export function SolanaDataDashboard() {
         availableProviders,
       ),
     [availableProviders, selectedProviders, stablecoinCoverage?.providers],
+  );
+  const defiCoverageProviders = useMemo(
+    () =>
+      getVisibleCoverageProviders(
+        defiCoverage?.providers ?? emptyCoverageProviders,
+        selectedProviders,
+        availableProviders,
+      ),
+    [availableProviders, selectedProviders, defiCoverage?.providers],
   );
   const updateQuery = useDashboardQueryUpdater(
     availableProviders,
@@ -587,6 +615,15 @@ export function SolanaDataDashboard() {
                   isLoading={isStablecoinCoverageLoading}
                   providers={coverageProviders}
                   rows={stablecoinCoverage?.rows ?? emptyCoverageRows}
+                />
+              ) : null}
+
+              {isDefiTab ? (
+                <DefiCoverageTable
+                  error={defiCoverageError}
+                  isLoading={isDefiCoverageLoading}
+                  providers={defiCoverageProviders}
+                  rows={defiCoverage?.rows ?? emptyDefiCoverageRows}
                 />
               ) : null}
             </>
