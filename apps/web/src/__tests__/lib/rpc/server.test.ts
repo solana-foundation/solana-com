@@ -92,6 +92,18 @@ describe("RPC latency query options", () => {
     }
   });
 
+  it("accepts Digital Energy provider filters", () => {
+    for (const provider of [
+      "digitalenergy",
+      "Digital Energy",
+      "digital-energy",
+    ]) {
+      expect(
+        parseRpcLatencyQueryOptions(new URLSearchParams({ provider })).provider,
+      ).toBe("digitalenergy");
+    }
+  });
+
   it("accepts eRPC provider filters", () => {
     for (const provider of ["erpc", "eRPC", "ERPC"]) {
       expect(
@@ -602,7 +614,7 @@ describe("RPC latency cache identity", () => {
 
   it("scopes cached data to the RPC provider allowlist", () => {
     expect(getRpcLatencyCacheKey(config, {})).toContain(
-      "|alchemy,carbium,chainstack,erpc,fluxrpc,helius,quicknode,solanavibestation,triton|",
+      "|alchemy,carbium,chainstack,digitalenergy,erpc,fluxrpc,helius,quicknode,solanavibestation,triton|",
     );
   });
 });
