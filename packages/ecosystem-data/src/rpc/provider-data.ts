@@ -471,4 +471,41 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     },
     companyId: "triton",
   },
+  {
+    id: "zan",
+    name: "ZAN",
+    url: "https://zan.top/blockchain/solana",
+    features: {
+      websocket: {
+        sourceUrl:
+          "https://docs.zan.top/reference/best-practices-for-using-websockets-in-solana",
+        checkedOn: "2026-12-08",
+      },
+      grpc: {
+        sourceUrl: "https://docs.zan.top/reference/yellowstone-grpc",
+        checkedOn: "2026-12-08",
+      },
+      free: {
+        sourceUrl: "https://docs.zan.top/docs/new-credit-costs",
+        checkedOn: "2026-12-08",
+      },
+      trial: {
+        sourceUrl: "https://docs.zan.top/docs/quick-start-guide",
+        checkedOn: "2026-12-08",
+      },
+      dedicated: {
+        sourceUrl: "https://docs.zan.top/docs/introduction-dedicated-node",
+        checkedOn: "2026-12-08",
+      },
+      regions: {
+        sourceUrl: "https://zan.top/home/node-service",
+        checkedOn: "2026-12-08",
+      },
+      sla: {
+        sourceUrl: "https://docs.zan.top/docs/welcome-to-zan",
+        checkedOn: "2026-12-08",
+      },
+    },
+    companyId: "zan",
+  },
 ];
