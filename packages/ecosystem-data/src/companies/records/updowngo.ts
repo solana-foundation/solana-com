@@ -4,10 +4,10 @@ import updownGoMark from "../../../assets/companies/updowngo/mark.svg";
 export const updownGo = {
   id: "updowngo",
   slug: "updowngo",
-  name: "UpdownGo",
+  name: "UpDownGo",
   profile: {
     tagline: "Perpetual markets for price feeds",
-    summary: "UpdownGo is a perpetual futures trading platform on Solana.",
+    summary: "UpDownGo is a perpetual futures trading platform on Solana.",
     description:
       "Traders can open long or short positions on markets that use price feeds. In markets with Stake enabled, unpaid profit converts into non-transferable shares that earn a portion of future trading fees. Claiming those fees burns the shares and forfeits the unpaid profit.",
     sector: "DeFi",
