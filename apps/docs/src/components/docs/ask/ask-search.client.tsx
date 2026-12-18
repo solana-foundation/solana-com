@@ -54,6 +54,20 @@ const AGENT_SEARCH_TIMEOUT_MS = 5000;
 /** At most this many rows from the docs' own index. */
 const INDEX_RESULTS = 10;
 
+/**
+ * Solana Explorer's page for `query` when it is an address (32 to 44 base58
+ * characters) or a transaction signature (86 to 88). People paste both into
+ * the docs search, which finds no page for them.
+ */
+export function explorerHref(query: string): string | null {
+  if (!/^[1-9A-HJ-NP-Za-km-z]+$/.test(query)) return null;
+  if (query.length >= 32 && query.length <= 44)
+    return `https://explorer.solana.com/address/${query}`;
+  if (query.length >= 86 && query.length <= 88)
+    return `https://explorer.solana.com/tx/${query}`;
+  return null;
+}
+
 /** Lucide search (ISC). */
 function SearchIcon({ className }: { className?: string }) {
   return (
@@ -254,6 +268,7 @@ function SearchBody({ initialQuery }: { initialQuery: string }) {
   const field = useRef<HTMLInputElement>(null);
   const { results, state } = useDocsSearch(query);
   const trimmed = query.trim();
+  const explorer = explorerHref(trimmed);
 
   useEffect(() => {
     field.current?.focus();
@@ -337,6 +352,22 @@ function SearchBody({ initialQuery }: { initialQuery: string }) {
               {t("askAIAbout", { query: trimmed })}
             </span>
           </button>
+          {explorer ? (
+            <a
+              href={explorer}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-search-row=""
+              className={cn(rowClass, "items-center")}
+            >
+              <span aria-hidden="true" className={cn(iconTile, "size-7")}>
+                <SearchIcon className="size-4" />
+              </span>
+              <span className="min-w-0 flex-1 truncate text-[14px] font-medium leading-5 text-[var(--sol-text)]">
+                {t("openInExplorer")}
+              </span>
+            </a>
+          ) : null}
           {state === "loading" ? (
             <p
               role="status"
@@ -349,7 +380,7 @@ function SearchBody({ initialQuery }: { initialQuery: string }) {
             <p className="m-0 py-2 text-[13px] leading-5 text-[var(--sol-red)]">
               {t("errorGeneric")}
             </p>
-          ) : state === "done" && results.length === 0 ? (
+          ) : state === "done" && results.length === 0 && !explorer ? (
             <p className="m-0 py-2 text-[13px] leading-5 text-[var(--sol-dim)]">
               {t("noResults")}
             </p>
