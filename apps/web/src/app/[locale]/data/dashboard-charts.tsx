@@ -596,21 +596,13 @@ function KpiCell({
 }) {
   const locale = useLocale();
   const isFavorableTrend = lowerIsBetter ? delta <= 0 : delta >= 0;
+  const deltaLabel = `${delta >= 0 ? "↑" : "↓"} ${formatPercent(Math.abs(delta), locale)}`;
+  const deltaColor = isFavorableTrend
+    ? "text-nd-highlight-green"
+    : "text-nd-highlight-orange";
   const valueText = (
     <p className="text-[28px] xl:text-[40px] leading-[1.0] font-light uppercase tabular-nums tracking-normal text-nd-high-em-text">
       {value}
-    </p>
-  );
-  const deltaText = (
-    <p
-      className={cn(
-        "shrink-0 whitespace-nowrap font-brand-mono text-[12px] md:text-[14px] leading-[1.42] font-bold uppercase tabular-nums",
-        isFavorableTrend
-          ? "text-nd-highlight-green"
-          : "text-nd-highlight-orange",
-      )}
-    >
-      {delta >= 0 ? "↑" : "↓"} {formatPercent(Math.abs(delta), locale)}
     </p>
   );
   const hasDates = Boolean(date || deltaReference);
@@ -629,28 +621,30 @@ function KpiCell({
         </span>
       </div>
       {hasDates ? (
-        <div className="flex flex-col items-start gap-1.5">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            {valueText}
-            <div className="flex flex-col items-start">
-              {deltaText}
-              {deltaReference ? (
-                <span className="whitespace-nowrap text-[11px] md:text-[12px] leading-[1.42] text-nd-mid-em-text/60">
-                  {deltaReference}
-                </span>
-              ) : null}
-            </div>
-          </div>
-          {date ? (
-            <p className="text-[12px] md:text-[14px] leading-[1.42] tabular-nums text-nd-mid-em-text/60">
-              {date}
-            </p>
-          ) : null}
+        <div className="flex flex-col items-start gap-2">
+          {valueText}
+          <p className="flex flex-wrap items-baseline gap-x-1.5 font-brand-mono text-[12px] leading-[1.42] tabular-nums text-nd-mid-em-text/60">
+            <span className={cn("whitespace-nowrap font-bold", deltaColor)}>
+              {deltaLabel}
+            </span>
+            {deltaReference ? (
+              <span className="whitespace-nowrap">{deltaReference}</span>
+            ) : null}
+            {deltaReference && date ? <span aria-hidden="true">·</span> : null}
+            {date ? <span className="whitespace-nowrap">{date}</span> : null}
+          </p>
         </div>
       ) : (
         <div className="flex flex-col items-start gap-1 md:flex-row md:items-end md:justify-between md:gap-2">
           {valueText}
-          {deltaText}
+          <p
+            className={cn(
+              "shrink-0 whitespace-nowrap font-brand-mono text-[12px] md:text-[14px] leading-[1.42] font-bold uppercase tabular-nums",
+              deltaColor,
+            )}
+          >
+            {deltaLabel}
+          </p>
         </div>
       )}
     </article>
