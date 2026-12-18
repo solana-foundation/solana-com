@@ -5,9 +5,9 @@
 - New code: Kit types and Kit-first APIs.
 - Legacy dependencies: isolate web3.js-shaped types behind an adapter boundary.
 
-## Preferred bridge: @solana/web3-compat
+## Preferred bridge: @solana/web3.js v3
 
-Use `@solana/web3-compat` when:
+Use `@solana/web3.js` v3 (replaces the deprecated `@solana/web3-compat` package) when:
 
 - A dependency expects `PublicKey`, `Keypair`, `Transaction`,
   `VersionedTransaction`, `Connection`, etc.
@@ -15,7 +15,7 @@ Use `@solana/web3-compat` when:
 
 ### Why this approach works
 
-- web3-compat re-exports web3.js-like types and delegates to Kit where possible.
+- `@solana/web3.js` v3 rebuilds the classic class-based API (`Connection`, `Keypair`, `Transaction`, `PublicKey`) as thin wrappers over Kit internals.
 - It includes helper conversions to move between web3.js and Kit
   representations.
 
