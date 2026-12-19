@@ -11,6 +11,7 @@ export const WALLET_VERIFICATION_DATES = {
   walletResearch20261105: "2026-11-05",
   samsungWallet20261124: "2026-11-24",
   walletResearch20261202: "2026-12-02",
+  kinbay20261205: "2026-12-05",
 } as const satisfies Record<string, `${number}-${number}-${number}`>;
 
 export type WalletVerificationDate =
