@@ -158,6 +158,7 @@ import { triton } from "./records/triton";
 import { trojan } from "./records/trojan";
 import { truther } from "./records/truther";
 import { unclaimedSol } from "./records/unclaimed-sol";
+import { updownGo } from "./records/updowngo";
 import { veliaNet } from "./records/velia-net";
 import { visa } from "./records/visa";
 import { vybeNetwork } from "./records/vybe-network";
@@ -332,6 +333,7 @@ export const companies = [
   trojan,
   truther,
   unclaimedSol,
+  updownGo,
   veliaNet,
   visa,
   vybeNetwork,
