@@ -9,6 +9,7 @@ import {
 } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Surfnet } from "@solana/surfpool";
 
 // SURFPOOL_RPC_PORT / SURFPOOL_WS_PORT move the proxies off the defaults
@@ -43,6 +44,7 @@ export async function setup(): Promise<void> {
   // because that is what a reader would type. Proxy the canonical ports onto
   // the SDK's actual ports so example code runs as-shipped.
   installDevnetUsdcMint(surfnet);
+  deployTransferHookExample(surfnet);
 
   const { host: rpcHost, port: rpcPort } = parseUrl(surfnet.rpcUrl);
   const { host: wsHost, port: wsPort } = parseUrl(surfnet.wsUrl);
@@ -78,6 +80,20 @@ function installDevnetUsdcMint(net: Surfnet): void {
     new Uint8Array(Buffer.from(fixture.dataBase64, "base64")),
     fixture.owner,
   );
+}
+
+/**
+ * The SPL transfer hook example program (built without default features, from
+ * solana-program/token-2022 clients/rust-legacy/tests/fixtures). It is not on
+ * mainnet, so the transfer hook examples deploy it at its usual address.
+ */
+function deployTransferHookExample(net: Surfnet): void {
+  net.deploy({
+    programId: "TokenHookExampLe8smaVNrxTBezWTRbEwxwb1Zykrb",
+    soPath: fileURLToPath(
+      new URL("./fixtures/spl_transfer_hook_example.so", import.meta.url),
+    ),
+  });
 }
 
 function startProxy(
