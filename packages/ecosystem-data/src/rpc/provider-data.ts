@@ -182,6 +182,10 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         sourceUrl: "https://rpc-landing.digital-energy.io/",
         checkedOn: "2026-12-03",
       },
+      grpc: {
+        sourceUrl: "https://rpc-landing.digital-energy.io/#pricing",
+        checkedOn: "2026-12-16",
+      },
     },
     companyId: "digital-energy",
   },
