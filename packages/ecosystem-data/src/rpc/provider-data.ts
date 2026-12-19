@@ -439,6 +439,21 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     companyId: "solana-vibe-station",
   },
   {
+    id: "swiftnodes",
+    name: "SwiftNodes",
+    url: "https://swiftnodes.io/solana-rpc",
+    features: {
+      websocket: {
+        sourceUrl: "https://swiftnodes.io/solana-rpc",
+        checkedOn: "2026-12-10",
+      },
+      free: {
+        sourceUrl: "https://swiftnodes.io/solana-rpc",
+        checkedOn: "2026-12-10",
+      },
+    },
+  },
+  {
     id: "triton-rpc-pool",
     name: "Triton / RPC Pool",
     url: "https://triton.one/",
