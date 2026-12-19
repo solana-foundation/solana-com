@@ -27,11 +27,14 @@ import {
 } from "@workspace/ecosystem-data/rpc";
 import {
   latestRpcLatency,
-  RPC_LATENCY_URL,
+  RPC_LATENCY_DEFAULT_REGION,
   RPC_PROVIDERS,
   rpcDataHref,
+  rpcLatencyUrl,
+  rpcRegionBadge,
   type RpcProvider,
 } from "./providers";
+import type { RpcLatencyRegion } from "@/app/[locale]/data/data-config";
 import {
   filterRpcProviders,
   parseRpcFeatures,
@@ -66,31 +69,52 @@ async function fetchRpcLatency(url: string) {
   return latestRpcLatency(payload.rows);
 }
 
+const RPC_LATENCY_SWR_OPTIONS = {
+  revalidateOnFocus: false,
+  revalidateIfStale: false,
+  shouldRetryOnError: false,
+} as const;
+
+/**
+ * Latest latency from one region. Every reader of a region shares one
+ * request, and each region shows as soon as it loads, so a slow or failed
+ * region never hides another.
+ */
+function useRegionLatency(region: RpcLatencyRegion | undefined) {
+  const { data } = useSWR(
+    region ? rpcLatencyUrl(region) : null,
+    fetchRpcLatency,
+    RPC_LATENCY_SWR_OPTIONS,
+  );
+  return data;
+}
+
 function LatencyLink({
   provider,
   label,
   medianLabel,
-  latency,
   stacked = false,
   className = "",
 }: {
   provider: RpcProvider;
   label: string;
   medianLabel: string;
-  /** Latest p50 latency in ms; the link falls back to its label without it. */
-  latency?: number;
   /** Card footer layout: the value sits above its label as a small stat. */
   stacked?: boolean;
   className?: string;
 }) {
-  if (!provider.dataProvider) return null;
+  // Only the provider's own region, so another region's value never stands in.
+  const latencyFor = useRegionLatency(provider.dataRegion);
+  if (!provider.dataProvider || !provider.dataRegion) return null;
+  const latency = latencyFor?.(provider.dataProvider);
   const measured = latency !== undefined;
+  const region = rpcRegionBadge(provider.dataRegion);
   return (
     <Link
-      href={rpcDataHref(provider.dataProvider)}
+      href={rpcDataHref(provider.dataProvider, provider.dataRegion)}
       aria-label={
         measured
-          ? `${medianLabel}: ${Math.round(latency)} ms, ${provider.name}`
+          ? `${medianLabel}${region ? ` (${region})` : ""}: ${Math.round(latency)} ms, ${provider.name}`
           : `${label}: ${provider.name}`
       }
       className={`group/latency inline-flex text-xs text-nd-mid-em-text hover:text-nd-highlight-green ${stacked ? "flex-col items-start gap-1.5 font-brand" : "items-baseline gap-1.5 font-brand-mono"} ${focus} ${className}`}
@@ -112,7 +136,7 @@ function LatencyLink({
                 : "ms-1"
             }
           >
-            ms
+            ms{region && ` · ${region}`}
           </span>
         </bdi>
       )}
@@ -256,11 +280,8 @@ export function RpcProviderDirectory({
   const [diffOnly, setDiffOnly] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [resultAnnouncement, setResultAnnouncement] = useState("");
-  // One request covers every card; without it the links simply stay unlabelled.
-  const { data: latencyFor } = useSWR(RPC_LATENCY_URL, fetchRpcLatency, {
-    revalidateOnFocus: false,
-    shouldRetryOnError: false,
-  });
+  // The note describes the default region, so it waits for that region only.
+  const defaultLatency = useRegionLatency(RPC_LATENCY_DEFAULT_REGION);
   const latencyLink = (
     provider: RpcProvider,
     className?: string,
@@ -271,7 +292,6 @@ export function RpcProviderDirectory({
       provider={provider}
       label={copy.latencyData}
       medianLabel={copy.latencyMedian}
-      latency={latencyFor?.(provider.dataProvider)}
       className={className}
     />
   );
@@ -1298,7 +1318,7 @@ export function RpcProviderDirectory({
         )}
         <p className="nd-body-s !mt-6 max-w-3xl text-nd-mid-em-text">
           {copy.sourceCaveat}
-          {latencyFor && <> {copy.latencyNote}</>}
+          {defaultLatency && <> {copy.latencyNote}</>}
         </p>
       </Container>
     </section>
