@@ -6,7 +6,7 @@ import { Linkedin } from "@boxicons/react/Linkedin";
 import { Send } from "@boxicons/react/Send";
 import { Link as Link2 } from "@boxicons/react/Link";
 import { Check } from "@boxicons/react/Check";
-import { X as FaXTwitter } from "@boxicons/react/X";
+import { TwitterX } from "@boxicons/react/TwitterX";
 
 import { cn } from "@/lib/utils";
 
@@ -107,7 +107,7 @@ export function SocialShare({
   const socialItems: SocialItem[] = items || [
     {
       label: "Share on X",
-      icon: FaXTwitter,
+      icon: TwitterX,
       href: `https://twitter.com/intent/tweet?url=${encodeURIComponent(shareUrl)}&text=${encodeURIComponent(shareTitle)}`,
     },
     {
