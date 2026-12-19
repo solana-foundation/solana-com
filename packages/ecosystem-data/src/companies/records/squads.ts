@@ -1,5 +1,6 @@
 import type { CompanyRecord } from "../../types";
 import squadsLogo from "../../../assets/companies/squads/logo.svg";
+import squadsMark from "../../../assets/companies/squads/mark.svg";
 
 export const squads = {
   id: "squads",
@@ -29,6 +30,14 @@ export const squads = {
       fileName: "logo.svg",
       format: "svg",
       source: squadsLogo,
+      kind: "logo",
+    },
+    {
+      id: "mark",
+      fileName: "mark.svg",
+      format: "svg",
+      source: squadsMark,
+      kind: "mark",
     },
   ],
 } satisfies CompanyRecord;
