@@ -11,8 +11,8 @@
 
 - [Solana Documentation](https://solana.com/docs) (Core, RPC, Frontend,
   Programs)
-- [Next.js + Solana React Hooks](https://solana.com/docs/frontend/nextjs-solana)
-- [@solana/web3-compat](https://solana.com/docs/frontend/web3-compat)
+- [Next.js + Solana React](https://solana.com/docs/frontend/nextjs-solana)
+- [Migrating to Kit (@solana/web3.js v3)](https://solana.com/docs/frontend/web3-compat)
 - [RPC API Reference](https://solana.com/docs/rpc)
 
 ## Modern JS/TS SDK
@@ -23,8 +23,7 @@
 
 ## UI and Wallet Infrastructure
 
-- [framework-kit Repository](https://github.com/solana-foundation/framework-kit)
-  (@solana/client, @solana/react-hooks)
+- [Solana Kit Plugins & React](https://solana.com/docs/frontend/nextjs-solana) (@solana/kit, @solana/react; replaces archived framework-kit)
 - [ConnectorKit](https://github.com/civic-io/connector-kit) (headless Wallet
   Standard connector)
 
