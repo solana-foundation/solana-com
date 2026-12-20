@@ -15,6 +15,10 @@
  * - Anchor aliases: headings also answer to the ids older links use (see
  *   anchorAliases below).
  */
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { frontmatter } from "fumadocs-core/content/md/frontmatter";
+import { VFile } from "vfile";
 import { docsSlugBase } from "./remark-docs-compat.mjs";
 import { smartPunctuation, smartQuotes } from "./smart-quotes.mjs";
 function isWhitespace(node) {
@@ -213,12 +217,16 @@ function isHeading(node) {
  * - `anchorAliases` in the page's frontmatter (`old-id: current-id`), for
  *   headings and steps that were renamed. A `<Step>` target gets the
  *   attribute too (StepItem renders the targets).
+ * - On a translated page, the id of the matching section of the English
+ *   page (see translatedAliases). Headings take their ids from their text,
+ *   so a translated heading's id is in its language, while the links on the
+ *   page, and links shared from the English page, use the English id.
  *
  * An alias that any element on the page already uses as its id is skipped,
  * so aliases never take an anchor from another section. Step titles were
  * not headings before, so they get no github-slugger alias.
  */
-function anchorAliases(tree, file) {
+function anchorAliases(tree, file, englishIds) {
   const taken = new Set();
   const headings = [];
   // id -> the heading or <Step> that renders aliases for it.
@@ -255,6 +263,14 @@ function anchorAliases(tree, file) {
     const alias = slug(plainText(heading).trim());
     if (alias !== id) add(heading, alias);
   }
+  // A translated page answers to the ids of its English page's sections.
+  if (englishIds) {
+    const targets = sectionTargets(tree);
+    if (sameLayout(targets, englishIds))
+      targets.forEach((target, i) => {
+        if (englishIds[i].id !== target.id) add(target.node, englishIds[i].id);
+      });
+  }
   const renamed = file?.data?.frontmatter?.anchorAliases;
   if (renamed && typeof renamed === "object") {
     for (const [alias, target] of Object.entries(renamed)) {
@@ -274,12 +290,107 @@ function anchorAliases(tree, file) {
   }
 }
 
+/**
+ * The sections a link can target, in page order: each heading (but a
+ * <Step>'s title heading) and each <Step> with an id, with its kind.
+ */
+function sectionTargets(tree) {
+  const targets = [];
+  walk(tree, (node) => {
+    if (isHeading(node)) {
+      const id = node.properties?.id;
+      if (typeof id === "string" && !("dataStepTitle" in node.properties))
+        targets.push({ kind: node.tagName, id, node });
+    } else if (node.type === "mdxJsxFlowElement" && node.name === "Step") {
+      const id = attr(node, "id") ?? attr(node, "data-step-id");
+      if (typeof id === "string") targets.push({ kind: "step", id, node });
+    }
+  });
+  return targets;
+}
+
+/** Same sections, in the same order, with the same heading levels. */
+function sameLayout(targets, english) {
+  return (
+    targets.length === english.length &&
+    targets.every((t, i) => t.kind === english[i].kind)
+  );
+}
+
+/**
+ * Thrown by the plugin when it compiles an English page only to read its
+ * section ids (translatedAliases): the rest of the pipeline is not needed.
+ */
+class EnglishSections {
+  constructor(ids) {
+    this.ids = ids;
+  }
+}
+
+/** content/docs/<locale>/<page>.mdx -> content/docs/en/<page>.mdx */
+const TRANSLATED =
+  /^((?:.*[\\/])?content[\\/]docs[\\/])([^\\/]+)([\\/].+\.mdx)$/;
+
+// English page path -> its source and section ids, for the 18 locales.
+const englishCache = new Map();
+
+/**
+ * The section ids of the English page a translated page was made from, in
+ * page order, or undefined for an English page or one without an English
+ * twin. Translations keep the English page's sections, so the n-th section
+ * of the translation is the n-th of the English page; anchorAliases checks
+ * that the layouts match before it pairs them. The English page is compiled
+ * by this same processor up to this plugin, so its ids are exactly the ones
+ * it publishes (inlined snippets and <Step> ids included).
+ */
+async function translatedAliases(processor, file) {
+  const match = TRANSLATED.exec(file?.path ?? "");
+  if (!match || match[2] === "en") return undefined;
+  // fumadocs compiles translations by their path from the app folder.
+  const path = resolve(file.cwd ?? "", `${match[1]}en${match[3]}`);
+  if (!existsSync(path)) return undefined;
+  const source = readFileSync(path, "utf8");
+  const cached = englishCache.get(path);
+  if (cached?.source === source) return cached.ids;
+  const { content, data } = frontmatter(source);
+  const english = new VFile({
+    value: content,
+    path,
+    cwd: file.cwd,
+    // Only what the pipeline needs: the page's own data (its exports) must
+    // not be shared with this run.
+    data: {
+      frontmatter: data,
+      _compiler: file.data._compiler,
+      _getProcessor: file.data._getProcessor,
+      englishSectionsOnly: true,
+    },
+  });
+  let ids;
+  try {
+    await processor.run(processor.parse(english), english);
+  } catch (error) {
+    if (error instanceof EnglishSections) ids = error.ids;
+    // The translation still renders, without the English ids.
+    else console.warn(`[docs] English sections of ${path} unread:`, error);
+  }
+  if (!ids) return undefined;
+  englishCache.set(path, { source, ids });
+  return ids;
+}
+
 export function rehypeDocsCompat() {
-  return (tree, file) => {
+  const processor = this;
+  return async (tree, file) => {
     strip(tree);
     stepTitles(tree);
+    if (file?.data?.englishSectionsOnly)
+      throw new EnglishSections(
+        sectionTargets(tree).map(({ kind, id }) => ({ kind, id })),
+      );
+    const englishIds = await translatedAliases(processor, file);
     // Before quotes(): the github-slugger ids come from the source text.
-    anchorAliases(tree, file);
+    anchorAliases(tree, file, englishIds);
     quotes(tree);
     markMarkdown(tree);
   };
