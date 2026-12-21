@@ -6,6 +6,7 @@ import {
   BREAKPOINT_APP_URL,
   BREAKPOINT_BADGE_URL,
   BUILDER_APP_URL,
+  QUANTUM_READINESS_URL,
 } from "./apps-urls";
 import { locales } from "@workspace/i18n/config";
 
@@ -661,9 +662,36 @@ const chainMigrationRedirects: RedirectInput[] = [
   },
 ];
 
+/** The Quantum Readiness Challenges site is English only, like the badge site. */
+const quantumReadinessLocaleRedirects: LocaleRedirect[] = [
+  {
+    source: `/:locale(${LOCALE_REGEX})/quantum/readiness-challenge`,
+    destination: "/quantum/readiness-challenge",
+    locale: false,
+    permanent: false,
+  },
+  {
+    source: `/:locale(${LOCALE_REGEX})/quantum/readiness-challenge/:path*`,
+    destination: "/quantum/readiness-challenge/:path*",
+    locale: false,
+    permanent: false,
+  },
+];
+
 export default {
   rewrites: {
     beforeFiles: [
+      // Quantum Readiness Challenges (a separate Vercel project, path kept)
+      {
+        source: "/quantum/readiness-challenge",
+        destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenge`,
+        locale: false,
+      },
+      {
+        source: "/quantum/readiness-challenge/:path*",
+        destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenge/:path*`,
+        locale: false,
+      },
       // Breakpoint badge site, before the Breakpoint app's catch-all below
       {
         source: "/breakpoint/badge",
@@ -2345,5 +2373,7 @@ export default {
         "/developers/cookbook/development/using-mainnet-accounts-programs",
       destination: "/docs/intro/installation/surfpool-cli-basics",
     },
-  ]).concat(breakpointBadgeLocaleRedirects),
+  ])
+    .concat(breakpointBadgeLocaleRedirects)
+    .concat(quantumReadinessLocaleRedirects),
 };
