@@ -56,6 +56,7 @@ import { dmcc } from "./records/dmcc";
 import { doublezero } from "./records/doublezero";
 import { drpc } from "./records/drpc";
 import { dynamic } from "./records/dynamic";
+import { erpc } from "./records/erpc";
 import { fenwick } from "./records/fenwick";
 import { fidelity } from "./records/fidelity";
 import { fireblocks } from "./records/fireblocks";
@@ -230,6 +231,7 @@ export const companies = [
   doublezero,
   drpc,
   dynamic,
+  erpc,
   fenwick,
   fidelity,
   fireblocks,
