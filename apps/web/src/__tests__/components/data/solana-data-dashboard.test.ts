@@ -361,6 +361,13 @@ describe("available providers", () => {
       {
         date: "2026-06-01",
         metricName: "RPC Avg Latency",
+        providerName: "digitalenergy",
+        unit: "Milliseconds",
+        value: 1,
+      },
+      {
+        date: "2026-06-01",
+        metricName: "RPC Avg Latency",
         providerName: "fluxrpc",
         unit: "Milliseconds",
         value: 1,
@@ -379,6 +386,7 @@ describe("available providers", () => {
       "Carbium",
       "Chainstack",
       "DeFiLlama",
+      "Digital Energy",
       "Dune",
       "eRPC",
       "FluxRPC",
