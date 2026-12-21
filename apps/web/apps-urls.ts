@@ -79,13 +79,12 @@ export const BUILDER_APP_URL =
 // Quantum Readiness Challenges: a static SvelteKit site, the Vercel project
 // solana-quantum-challenges (repo solana-foundation/quantum-readiness-challenges, apps/web).
 // It serves its pages and files under /quantum/readiness-challenge itself.
-const vercelQuantumReadinessUrl = withRelatedProject({
-  projectName: "solana-quantum-challenges",
-  defaultHost: "https://solana-quantum-challenges.vercel.app",
-});
-
+// Not a related project: Vercel allows three per project and apps/web already has
+// three. This project has no branch previews, so its production alias is the only
+// host anyway.
 export const QUANTUM_READINESS_URL =
-  process.env.NEXT_PUBLIC_QUANTUM_READINESS_URL || vercelQuantumReadinessUrl;
+  process.env.NEXT_PUBLIC_QUANTUM_READINESS_URL ||
+  "https://solana-quantum-challenges.vercel.app";
 
 // Breakpoint badge site (BP26 badges): a Bun server on Google Cloud Run, not a
 // Vercel project, behind its own load balancer at badge-api.solana.com. It
