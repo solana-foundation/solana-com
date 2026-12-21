@@ -7,17 +7,17 @@ const beforeFiles = rewritesAndRedirects.rewrites.beforeFiles;
 const redirects = rewritesAndRedirects.redirects;
 
 describe("Quantum Readiness Challenges", () => {
-  it("proxies /quantum/readiness-challenge to its Vercel project, path kept", () => {
+  it("proxies /quantum/readiness-challenges to its Vercel project, path kept", () => {
     expect(beforeFiles).toEqual(
       expect.arrayContaining([
         {
-          source: "/quantum/readiness-challenge",
-          destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenge`,
+          source: "/quantum/readiness-challenges",
+          destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenges`,
           locale: false,
         },
         {
-          source: "/quantum/readiness-challenge/:path*",
-          destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenge/:path*`,
+          source: "/quantum/readiness-challenges/:path*",
+          destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenges/:path*`,
           locale: false,
         },
       ]),
@@ -27,13 +27,13 @@ describe("Quantum Readiness Challenges", () => {
   it("bypasses the main app middleware, so player addresses keep their case", () => {
     const appRouteMatcher = new RegExp(`^${config.matcher.at(-1)}$`);
 
-    expect(isProxiedPath("/quantum/readiness-challenge")).toBe(true);
+    expect(isProxiedPath("/quantum/readiness-challenges")).toBe(true);
     expect(
-      isProxiedPath("/quantum/readiness-challenge/u/DZHS8ULyJq6gD9r8aLHTaPA4"),
+      isProxiedPath("/quantum/readiness-challenges/u/DZHS8ULyJq6gD9r8aLHTaPA4"),
     ).toBe(true);
-    expect(appRouteMatcher.test("/quantum/readiness-challenge")).toBe(false);
+    expect(appRouteMatcher.test("/quantum/readiness-challenges")).toBe(false);
     expect(
-      appRouteMatcher.test("/quantum/readiness-challenge/challenge/1"),
+      appRouteMatcher.test("/quantum/readiness-challenges/challenge/1"),
     ).toBe(false);
   });
 
@@ -42,16 +42,33 @@ describe("Quantum Readiness Challenges", () => {
       expect.arrayContaining([
         expect.objectContaining({
           source:
-            "/:locale(en|ar|de|el|es|fi|fr|id|it|ja|ko|nl|pl|pt|ru|tr|uk|vi|zh)/quantum/readiness-challenge/:path*",
-          destination: "/quantum/readiness-challenge/:path*",
+            "/:locale(en|ar|de|el|es|fi|fr|id|it|ja|ko|nl|pl|pt|ru|tr|uk|vi|zh)/quantum/readiness-challenges/:path*",
+          destination: "/quantum/readiness-challenges/:path*",
           permanent: false,
         }),
       ]),
     );
     expect(
       redirects.filter((r) =>
-        r.source.startsWith("/quantum/readiness-challenge"),
+        r.source.startsWith("/quantum/readiness-challenges"),
       ),
     ).toEqual([]);
+  });
+
+  it("moves links from the launch path, /quantum/readiness-challenge", () => {
+    expect(redirects).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          source: "/quantum/readiness-challenge",
+          destination: "/quantum/readiness-challenges",
+          permanent: true,
+        }),
+        expect.objectContaining({
+          source: "/quantum/readiness-challenge/:path*",
+          destination: "/quantum/readiness-challenges/:path*",
+          permanent: true,
+        }),
+      ]),
+    );
   });
 });
