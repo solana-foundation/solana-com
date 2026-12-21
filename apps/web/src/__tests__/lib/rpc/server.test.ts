@@ -92,7 +92,7 @@ describe("RPC latency query options", () => {
     }
   });
 
-  it("accepts eRPC provider filters", () => {
+  it("accepts ERPC provider filters", () => {
     for (const provider of ["erpc", "eRPC", "ERPC"]) {
       expect(
         parseRpcLatencyQueryOptions(new URLSearchParams({ provider })).provider,
