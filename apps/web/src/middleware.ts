@@ -58,7 +58,7 @@ export function isProxiedPath(normalizedPathname: string) {
     normalizedPathname.startsWith("/accelerate") ||
     normalizedPathname.startsWith("/breakpoint") ||
     normalizedPathname.startsWith("/builder") ||
-    normalizedPathname.startsWith("/quantum/readiness-challenge") ||
+    normalizedPathname.startsWith("/quantum/readiness-challenges") ||
     normalizedPathname === "/developers" ||
     normalizedPathname.startsWith("/developers/templates") ||
     normalizedPathname.startsWith("/developers/cookbook") ||
@@ -207,7 +207,7 @@ export const config = {
     "/:locale/agents.md",
     "/learn/:path*.md",
     "/:locale/learn/:path*.md",
-    "/((?!api|opengraph|_next|_vercel|accelerate|breakpoint|builder|quantum/readiness-challenge|changelog|docs|news(?!letter)|reports|podcasts|upgrade|upgrades|media-assets|templates-assets|.*\\..*).*)",
+    "/((?!api|opengraph|_next|_vercel|accelerate|breakpoint|builder|quantum/readiness-challenges|changelog|docs|news(?!letter)|reports|podcasts|upgrade|upgrades|media-assets|templates-assets|.*\\..*).*)",
   ],
   runtime: "nodejs",
 };

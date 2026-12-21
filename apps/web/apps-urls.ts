@@ -78,7 +78,7 @@ export const BUILDER_APP_URL =
 
 // Quantum Readiness Challenges: a static SvelteKit site, the Vercel project
 // solana-quantum-challenges (repo solana-foundation/quantum-readiness-challenges, apps/web).
-// It serves its pages and files under /quantum/readiness-challenge itself.
+// It serves its pages and files under /quantum/readiness-challenges itself.
 // Not a related project: Vercel allows three per project and apps/web already has
 // three. This project has no branch previews, so its production alias is the only
 // host anyway.

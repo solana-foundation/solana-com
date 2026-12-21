@@ -662,17 +662,32 @@ const chainMigrationRedirects: RedirectInput[] = [
   },
 ];
 
-/** The Quantum Readiness Challenges site is English only, like the badge site. */
+/**
+ * The Quantum Readiness Challenges site is English only, like the badge site.
+ * It first launched at /quantum/readiness-challenge (no "s"); those links move too.
+ */
 const quantumReadinessLocaleRedirects: LocaleRedirect[] = [
   {
-    source: `/:locale(${LOCALE_REGEX})/quantum/readiness-challenge`,
-    destination: "/quantum/readiness-challenge",
+    source: "/quantum/readiness-challenge",
+    destination: "/quantum/readiness-challenges",
+    locale: false,
+    permanent: true,
+  },
+  {
+    source: "/quantum/readiness-challenge/:path*",
+    destination: "/quantum/readiness-challenges/:path*",
+    locale: false,
+    permanent: true,
+  },
+  {
+    source: `/:locale(${LOCALE_REGEX})/quantum/readiness-challenges`,
+    destination: "/quantum/readiness-challenges",
     locale: false,
     permanent: false,
   },
   {
-    source: `/:locale(${LOCALE_REGEX})/quantum/readiness-challenge/:path*`,
-    destination: "/quantum/readiness-challenge/:path*",
+    source: `/:locale(${LOCALE_REGEX})/quantum/readiness-challenges/:path*`,
+    destination: "/quantum/readiness-challenges/:path*",
     locale: false,
     permanent: false,
   },
@@ -683,13 +698,13 @@ export default {
     beforeFiles: [
       // Quantum Readiness Challenges (a separate Vercel project, path kept)
       {
-        source: "/quantum/readiness-challenge",
-        destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenge`,
+        source: "/quantum/readiness-challenges",
+        destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenges`,
         locale: false,
       },
       {
-        source: "/quantum/readiness-challenge/:path*",
-        destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenge/:path*`,
+        source: "/quantum/readiness-challenges/:path*",
+        destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenges/:path*`,
         locale: false,
       },
       // Breakpoint badge site, before the Breakpoint app's catch-all below
