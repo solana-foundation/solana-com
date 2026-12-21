@@ -380,9 +380,15 @@ describe("available providers", () => {
       "Chainstack",
       "DeFiLlama",
       "Dune",
-      "eRPC",
+      "ERPC",
       "FluxRPC",
     ]);
+  });
+
+  it("selects ERPC from links shared under its former eRPC label", () => {
+    expect(parseProviders("eRPC", ["Alchemy", "ERPC"])).toEqual(
+      new Set(["ERPC"]),
+    );
   });
 });
 
