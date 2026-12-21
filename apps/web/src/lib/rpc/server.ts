@@ -3,7 +3,7 @@ import "server-only";
 import {
   defaultRpcInfra,
   defaultRpcMethod,
-  getDefaultRpcRegion,
+  defaultRpcRegion,
   getRpcErrorKindOption,
   getRpcInfraSourceValue,
   getRpcRegionSourceValue,
@@ -24,6 +24,7 @@ import {
   type RpcLatencyFiltersResponse,
   type RpcLatencyMethod,
   type RpcLatencyRegion,
+  type RpcRegionSelection,
   type RpcTimeframe,
 } from "@/app/[locale]/data/data-config";
 
@@ -55,7 +56,7 @@ export type RpcLatencyQueryOptions = {
   infra?: RpcLatencyInfra;
   method?: RpcLatencyMethod;
   provider?: RpcLatencyProvider;
-  region?: RpcLatencyRegion;
+  region?: RpcRegionSelection;
   timeframe?: RpcTimeframe;
 };
 
@@ -219,8 +220,7 @@ export async function getRpcLatencyMetricRows(
     infra: options.infra ?? defaultRpcInfra,
     method: options.method ?? defaultRpcMethod,
     provider: options.provider,
-    region:
-      options.region ?? getDefaultRpcRegion(options.infra ?? defaultRpcInfra),
+    region: options.region ?? defaultRpcRegion,
     timeframe: timeframe.value,
   };
   const end = Math.floor(Date.now() / MS_PER_SECOND);
@@ -356,15 +356,18 @@ function buildLabelSelector(
     infra = defaultRpcInfra,
     method = defaultRpcMethod,
     provider,
-    region = getDefaultRpcRegion(infra),
+    region = defaultRpcRegion,
   }: RpcLatencyQueryOptions,
   extraMatchers: readonly PrometheusLabelMatcher[] = [],
 ) {
   const matchers: PrometheusLabelMatcher[] = [
     ["method", "=", method],
-    ["region", "=~", getRpcRegionMatcher(infra, region)],
     ["infra", "=~", getRpcInfraMatcher(infra)],
   ];
+
+  if (region !== "all") {
+    matchers.push(["region", "=~", getRpcRegionMatcher(infra, region)]);
+  }
 
   if (provider) {
     matchers.push(["provider", "=~", getRpcProviderMatcher(provider)]);

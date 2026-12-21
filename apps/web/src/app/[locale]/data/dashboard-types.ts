@@ -4,7 +4,7 @@ import type {
   ProviderName,
   RpcLatencyInfra,
   RpcLatencyMethod,
-  RpcLatencyRegion,
+  RpcRegionSelection,
   RpcTimeframe,
 } from "./data-config";
 import { useTranslations } from "@workspace/i18n/client";
@@ -31,7 +31,7 @@ export type QueryUpdates = {
   providers?: Set<ProviderName>;
   /** A custom From/To range; replaces `days` in the URL. */
   range?: DateBounds;
-  region?: RpcLatencyRegion;
+  region?: RpcRegionSelection;
   tab?: DashboardTab;
   timeframe?: RpcTimeframe;
 };

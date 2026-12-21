@@ -7,7 +7,7 @@ import {
   type ProviderName,
   type RpcLatencyInfra,
   type RpcLatencyMethod,
-  type RpcLatencyRegion,
+  type RpcRegionSelection,
   type RpcTimeframe,
 } from "./data-config";
 import { type DashboardRange } from "./date-range";
@@ -169,7 +169,7 @@ export function getDashboardDataUrl({
   range: DashboardRange;
   rpcInfra: RpcLatencyInfra;
   rpcMethod: RpcLatencyMethod;
-  rpcRegion: RpcLatencyRegion;
+  rpcRegion: RpcRegionSelection;
   rpcTimeframe: RpcTimeframe;
   grpcRegion?: string;
   grpcCloudProvider?: string;
