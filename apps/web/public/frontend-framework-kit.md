@@ -1,4 +1,5 @@
 # Frontend with framework-kit (Next.js / React)
+> Note: `framework-kit` (`@solana/client` and `@solana/react-hooks`) is archived and no longer maintained. For new apps, prefer `@solana/kit` plugins and `@solana/react` (see https://solana.com/docs/frontend/nextjs-solana and https://solana.com/docs/frontend/web3-compat).
 
 ## Goals
 

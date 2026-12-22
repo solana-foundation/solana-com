@@ -5,9 +5,9 @@
 - New code: Kit types and Kit-first APIs.
 - Legacy dependencies: isolate web3.js-shaped types behind an adapter boundary.
 
-## Preferred bridge: @solana/web3-compat
+## Preferred bridge: @solana/web3.js v3
 
-Use `@solana/web3-compat` when:
+Use `@solana/web3.js` v3 (replaces the deprecated `@solana/web3-compat` package) when:
 
 - A dependency expects `PublicKey`, `Keypair`, `Transaction`,
   `VersionedTransaction`, `Connection`, etc.
@@ -15,7 +15,7 @@ Use `@solana/web3-compat` when:
 
 ### Why this approach works
 
-- web3-compat re-exports web3.js-like types and delegates to Kit where possible.
+- `@solana/web3.js` v3 rebuilds the classic class-based API (`Connection`, `Keypair`, `Transaction`, `PublicKey`) as thin wrappers over Kit internals.
 - It includes helper conversions to move between web3.js and Kit
   representations.
 
@@ -35,7 +35,7 @@ Keep these modules separate:
 
 ## Conversion helpers (examples)
 
-Use web3-compat helpers such as:
+Keep boundary conversion helpers isolated in `src/solana/web3/`, such as:
 
 - `toAddress(...)`
 - `toPublicKey(...)`
@@ -44,8 +44,7 @@ Use web3-compat helpers such as:
 
 ## When you still need @solana/web3.js
 
-Some methods outside web3-compat's compatibility surface may fall back to a
-legacy web3.js implementation. If that happens:
+Some legacy dependencies may still require classic `@solana/web3.js` classes outside Kit's native API. If that happens:
 
 - keep `@solana/web3.js` as an explicit dependency
 - isolate fallback usage to adapter modules only
@@ -65,5 +64,5 @@ legacy web3.js implementation. If that happens:
 If you're about to add web3.js:
 
 1. Is there a Kit-native equivalent? Prefer Kit.
-2. Is the only reason a dependency? Use web3-compat at the boundary.
+2. Is the only reason a legacy dependency? Isolate `@solana/web3.js` v3 at the boundary.
 3. Can you generate a Kit-native client (Codama) instead? Prefer codegen.

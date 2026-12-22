@@ -326,4 +326,4 @@ Additionally, if you encounter warnings about `solana-program` conflicts, add
 
 - Treat the program's IDL as a product artifact
 - Prefer generating Kit-native clients via Codama
-- If using Anchor TS client in Kit-first app, put it behind web3-compat boundary
+- If using Anchor TS client in Kit-first app, isolate it behind a `@solana/web3.js` v3 boundary
