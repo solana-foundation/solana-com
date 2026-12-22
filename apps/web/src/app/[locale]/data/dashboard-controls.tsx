@@ -16,7 +16,7 @@ import {
 } from "@/app/components/ui/select";
 import { cn } from "@/app/components/utils";
 import {
-  getDefaultRpcRegion,
+  defaultRpcRegion,
   getRpcRegionOptions,
   rangeOptions,
   rpcInfraOptions,
@@ -27,7 +27,7 @@ import {
   type RpcLatencyInfra,
   type RpcLatencyFiltersResponse,
   type RpcLatencyMethod,
-  type RpcLatencyRegion,
+  type RpcRegionSelection,
   type RpcTimeframe,
 } from "./data-config";
 import {
@@ -80,7 +80,7 @@ export function DashboardControls({
   range: DashboardRange;
   rpcInfra: RpcLatencyInfra;
   rpcMethod: RpcLatencyMethod;
-  rpcRegion: RpcLatencyRegion;
+  rpcRegion: RpcRegionSelection;
   rpcRegionsByInfra: RpcLatencyFiltersResponse["regionsByInfra"];
   rpcTimeframe: RpcTimeframe;
   selectedProviders: Set<ProviderName>;
@@ -160,7 +160,13 @@ export function DashboardControls({
               <FilterSelect
                 ariaLabel={t("controls.rpcRegionAriaLabel")}
                 label={t("controls.rpcRegionLabel")}
-                options={getRpcRegionOptions(rpcInfra, rpcRegionsByInfra)}
+                options={[
+                  {
+                    label: t("controls.grpcAllRegions"),
+                    value: defaultRpcRegion,
+                  },
+                  ...getRpcRegionOptions(rpcInfra, rpcRegionsByInfra),
+                ]}
                 value={rpcRegion}
                 onChange={(value) => onUpdateQuery({ region: value })}
               />
@@ -178,7 +184,7 @@ export function DashboardControls({
                     (option) => option.value === rpcRegion,
                   )
                     ? rpcRegion
-                    : getDefaultRpcRegion(value, rpcRegionsByInfra);
+                    : defaultRpcRegion;
 
                   onUpdateQuery({ infra: value, region: nextRegion });
                 }}

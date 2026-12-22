@@ -13,7 +13,7 @@ import {
 import useSWR from "swr";
 import { useLocale, useTranslations } from "@workspace/i18n/client";
 import {
-  getDefaultRpcRegion,
+  defaultRpcRegion,
   getRpcRegionOptions,
   getRpcRegionsByInfra,
   senderEconomicsMetricNames,
@@ -361,22 +361,16 @@ export function SolanaDataDashboard() {
   useEffect(() => {
     if (
       !isRpcTab ||
+      rpcRegion === defaultRpcRegion ||
       availableRpcRegionOptions.some((option) => option.value === rpcRegion)
     ) {
       return;
     }
 
     updateQuery({
-      region: getDefaultRpcRegion(rpcInfra, rpcRegionsByInfra),
+      region: defaultRpcRegion,
     });
-  }, [
-    availableRpcRegionOptions,
-    isRpcTab,
-    rpcInfra,
-    rpcRegion,
-    rpcRegionsByInfra,
-    updateQuery,
-  ]);
+  }, [availableRpcRegionOptions, isRpcTab, rpcRegion, updateQuery]);
   const visibleCharts = useMemo(
     () => getVisibleCharts(activeCharts, rows),
     [activeCharts, rows],
@@ -424,7 +418,10 @@ export function SolanaDataDashboard() {
         {t("footer.rpcFilter", {
           infra: getRpcInfraLabel(rpcInfra),
           method: rpcMethod,
-          region: getRpcRegionLabel(rpcRegion),
+          region:
+            rpcRegion === defaultRpcRegion
+              ? t("controls.grpcAllRegions")
+              : getRpcRegionLabel(rpcRegion),
         })}
       </span>
     ) : isSendersTab || isGrpcTab ? null : (

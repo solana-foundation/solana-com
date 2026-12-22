@@ -93,7 +93,8 @@ export type RpcTimeframe = (typeof rpcTimeframeOptions)[number]["value"];
 export type ProviderName = string;
 
 export const defaultRpcInfra = "tsw" satisfies RpcLatencyInfra;
-export const defaultRpcRegion = "fra" satisfies RpcLatencyRegion;
+export type RpcRegionSelection = RpcLatencyRegion | "all";
+export const defaultRpcRegion = "all" satisfies RpcRegionSelection;
 export const defaultRpcMethod = "getLatestBlockhash" satisfies RpcLatencyMethod;
 export const defaultRpcTimeframe = "6h" satisfies RpcTimeframe;
 
@@ -291,17 +292,6 @@ export function getRpcRegionOptions(
   );
 }
 
-export function getDefaultRpcRegion(
-  infra: RpcLatencyInfra,
-  regionsByInfra = fallbackRpcRegionsByInfra,
-): RpcLatencyRegion {
-  const options = getRpcRegionOptions(infra, regionsByInfra);
-
-  return options.some((option) => option.value === defaultRpcRegion)
-    ? defaultRpcRegion
-    : (options[0]?.value ?? defaultRpcRegion);
-}
-
 export function parseRpcInfra(value: string | null | undefined) {
   const normalizedValue = normalizeRpcInfraParam(value);
 
@@ -318,13 +308,13 @@ export function parseRpcMethod(value: string | null | undefined) {
 export function parseRpcRegion(
   value: string | null | undefined,
   infra: RpcLatencyInfra,
-) {
+): RpcRegionSelection {
   const normalizedValue = normalizeRpcRegionParam(value);
   const matchingRegion = getRpcRegionOptions(infra).find(
     (option) => option.value === normalizedValue,
   );
 
-  return matchingRegion?.value ?? getDefaultRpcRegion(infra);
+  return matchingRegion?.value ?? defaultRpcRegion;
 }
 
 export function parseRpcTimeframe(value: string | null | undefined) {
