@@ -136,6 +136,7 @@ export function SolanaDataDashboard() {
   const isSendersTab = activeTab === "senders";
   const isStablecoinsTab = activeTab === "stablecoins";
   const isDefiTab = activeTab === "defi";
+  const isPerpsTab = activeTab === "perps";
   const isNetworkTab = activeTab === "network";
   const isLiveInfrastructureTab = isRpcTab || isSendersTab || isGrpcTab;
   const { data: grpcFilters, error: grpcFiltersError } =
@@ -209,6 +210,15 @@ export function SolanaDataDashboard() {
     fetchAppCoverageData,
     dataSWRConfig,
   );
+  const {
+    data: perpsCoverage,
+    error: perpsCoverageError,
+    isLoading: isPerpsCoverageLoading,
+  } = useSWR<AppCoverageResponse>(
+    isPerpsTab ? "/api/databricks/perps-coverage" : null,
+    fetchAppCoverageData,
+    dataSWRConfig,
+  );
   const fetchValidatorStatsData = useCallback(
     (url: string) => fetchValidatorStats(url, errorMessages),
     [errorMessages],
@@ -273,6 +283,15 @@ export function SolanaDataDashboard() {
         availableProviders,
       ),
     [availableProviders, selectedProviders, defiCoverage?.providers],
+  );
+  const perpsCoverageProviders = useMemo(
+    () =>
+      getVisibleCoverageProviders(
+        perpsCoverage?.providers ?? emptyCoverageProviders,
+        selectedProviders,
+        availableProviders,
+      ),
+    [availableProviders, selectedProviders, perpsCoverage?.providers],
   );
   const updateQuery = useDashboardQueryUpdater(
     availableProviders,
@@ -626,6 +645,17 @@ export function SolanaDataDashboard() {
                   messages="defiCoverage"
                   providers={defiCoverageProviders}
                   rows={defiCoverage?.rows ?? emptyAppCoverageRows}
+                />
+              ) : null}
+
+              {isPerpsTab ? (
+                <AppCoverageTable
+                  error={perpsCoverageError}
+                  idPrefix="perps-coverage"
+                  isLoading={isPerpsCoverageLoading}
+                  messages="perpsCoverage"
+                  providers={perpsCoverageProviders}
+                  rows={perpsCoverage?.rows ?? emptyAppCoverageRows}
                 />
               ) : null}
             </>

@@ -125,6 +125,55 @@ describe("AppCoverageTable", () => {
   });
 });
 
+describe("AppCoverageTable for perps", () => {
+  it("uses the perps copy for its caption, description and loading state", () => {
+    const perpsRows: AppCoverageRow[] = [
+      {
+        app: "Jupiter",
+        appSlug: "jupiter",
+        coverage: { Blockworks: true, DeFiLlama: true, "Top Ledger": false },
+      },
+    ];
+    const { rerender } = render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <AppCoverageTable
+          idPrefix="perps-coverage"
+          messages="perpsCoverage"
+          providers={["Blockworks", "DeFiLlama", "Top Ledger"]}
+          rows={perpsRows}
+        />
+      </NextIntlClientProvider>,
+    );
+
+    const table = screen.getByRole("table", {
+      name: "Perps apps on Solana with a median daily trading volume above $1M, and the data providers that include each one in their trading volume",
+    });
+    expect(table.closest("section")).toHaveAccessibleDescription(
+      "Apps with a median daily perps trading volume above $1M across providers.",
+    );
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((header) => header.textContent),
+    ).toEqual(["#", "App", "Blockworks", "DeFiLlama", "Top Ledger"]);
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <AppCoverageTable
+          idPrefix="perps-coverage"
+          isLoading
+          messages="perpsCoverage"
+          providers={["Blockworks", "DeFiLlama", "Top Ledger"]}
+          rows={[]}
+        />
+      </NextIntlClientProvider>,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Loading perps volume coverage",
+    );
+  });
+});
+
 describe("filterAppRows", () => {
   it("matches app name or slug, case-insensitively", () => {
     expect(filterAppRows(rows, "  RAYDIUM ")).toHaveLength(1);

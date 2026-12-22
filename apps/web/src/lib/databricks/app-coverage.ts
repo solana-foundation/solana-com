@@ -8,13 +8,13 @@ import { fetchCoverage, toCoverageFlags } from "./coverage";
 import type { DataApiConfig } from "./server";
 
 /** data-api endpoints that report provider coverage per app. */
-export type AppCoveragePath = "/defi-coverage";
+export type AppCoveragePath = "/defi-coverage" | "/perps-coverage";
 
 /**
  * Which providers report a metric for each Solana app, from one of data-api's
- * per-app coverage endpoints (/defi-coverage for DEX volume). Rows keep
- * data-api's order (largest median value first); the values themselves never
- * leave data-api.
+ * per-app coverage endpoints (/defi-coverage for DEX volume, /perps-coverage
+ * for perps trading volume). Rows keep data-api's order (largest median value
+ * first); the values themselves never leave data-api.
  */
 export async function getAppCoverage(
   config: DataApiConfig,

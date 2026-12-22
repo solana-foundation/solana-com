@@ -139,6 +139,51 @@ describe("data-api app coverage client", () => {
     ]);
   });
 
+  it("fetches /perps-coverage with the providers data-api lists", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(200, {
+        data: {
+          generatedAt: "2026-12-22T10:00:00+00:00",
+          providers: ["Blockworks", "DefiLlama", "Top Ledger"],
+          rows: [
+            {
+              app: "Jupiter",
+              app_slug: "jupiter",
+              coverage: {
+                Blockworks: true,
+                DefiLlama: true,
+                "Top Ledger": false,
+              },
+            },
+          ],
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getAppCoverage(
+      config,
+      "/perps-coverage",
+      "Perps coverage",
+    );
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://data.solana.com/perps-coverage",
+      { cache: "no-store", headers: { "x-api-key": "test-key" } },
+    );
+    expect(result).toEqual({
+      generatedAt: "2026-12-22T10:00:00+00:00",
+      providers: ["Blockworks", "DeFiLlama", "Top Ledger"],
+      rows: [
+        {
+          app: "Jupiter",
+          appSlug: "jupiter",
+          coverage: { Blockworks: true, DeFiLlama: true, "Top Ledger": false },
+        },
+      ],
+    });
+  });
+
   it("throws a DataApiResponseError when data-api fails", async () => {
     vi.stubGlobal(
       "fetch",

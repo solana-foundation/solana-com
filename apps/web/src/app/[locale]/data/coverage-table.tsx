@@ -21,7 +21,10 @@ const visibleRowCount = 6;
  * description, searchLabel, searchPlaceholder, clearSearch, tableCaption,
  * rowNumber, covered, notCovered, noSearchResults, loading and noData.
  */
-export type CoverageTableMessages = "stablecoinCoverage" | "defiCoverage";
+export type CoverageTableMessages =
+  | "stablecoinCoverage"
+  | "defiCoverage"
+  | "perpsCoverage";
 
 type CoverageTableProps<Row extends { coverage: Record<string, boolean> }> = {
   /** Optional column between the label and the providers, e.g. mint address. */
