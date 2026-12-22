@@ -137,6 +137,7 @@ export function SolanaDataDashboard() {
   const isStablecoinsTab = activeTab === "stablecoins";
   const isDefiTab = activeTab === "defi";
   const isPerpsTab = activeTab === "perps";
+  const isLendingTab = activeTab === "lending";
   const isNetworkTab = activeTab === "network";
   const isLiveInfrastructureTab = isRpcTab || isSendersTab || isGrpcTab;
   const { data: grpcFilters, error: grpcFiltersError } =
@@ -219,6 +220,15 @@ export function SolanaDataDashboard() {
     fetchAppCoverageData,
     dataSWRConfig,
   );
+  const {
+    data: lendingCoverage,
+    error: lendingCoverageError,
+    isLoading: isLendingCoverageLoading,
+  } = useSWR<AppCoverageResponse>(
+    isLendingTab ? "/api/databricks/lending-coverage" : null,
+    fetchAppCoverageData,
+    dataSWRConfig,
+  );
   const fetchValidatorStatsData = useCallback(
     (url: string) => fetchValidatorStats(url, errorMessages),
     [errorMessages],
@@ -292,6 +302,15 @@ export function SolanaDataDashboard() {
         availableProviders,
       ),
     [availableProviders, selectedProviders, perpsCoverage?.providers],
+  );
+  const lendingCoverageProviders = useMemo(
+    () =>
+      getVisibleCoverageProviders(
+        lendingCoverage?.providers ?? emptyCoverageProviders,
+        selectedProviders,
+        availableProviders,
+      ),
+    [availableProviders, selectedProviders, lendingCoverage?.providers],
   );
   const updateQuery = useDashboardQueryUpdater(
     availableProviders,
@@ -656,6 +675,17 @@ export function SolanaDataDashboard() {
                   messages="perpsCoverage"
                   providers={perpsCoverageProviders}
                   rows={perpsCoverage?.rows ?? emptyAppCoverageRows}
+                />
+              ) : null}
+
+              {isLendingTab ? (
+                <AppCoverageTable
+                  error={lendingCoverageError}
+                  idPrefix="lending-coverage"
+                  isLoading={isLendingCoverageLoading}
+                  messages="lendingCoverage"
+                  providers={lendingCoverageProviders}
+                  rows={lendingCoverage?.rows ?? emptyAppCoverageRows}
                 />
               ) : null}
             </>

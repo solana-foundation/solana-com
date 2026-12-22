@@ -24,7 +24,8 @@ const visibleRowCount = 6;
 export type CoverageTableMessages =
   | "stablecoinCoverage"
   | "defiCoverage"
-  | "perpsCoverage";
+  | "perpsCoverage"
+  | "lendingCoverage";
 
 type CoverageTableProps<Row extends { coverage: Record<string, boolean> }> = {
   /** Optional column between the label and the providers, e.g. mint address. */

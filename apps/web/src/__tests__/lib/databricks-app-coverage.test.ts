@@ -184,6 +184,57 @@ describe("data-api app coverage client", () => {
     });
   });
 
+  it("fetches /lending-coverage with the providers data-api lists", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(200, {
+        data: {
+          generatedAt: "2026-12-22T10:00:00+00:00",
+          providers: ["Allium", "Blockworks", "DefiLlama", "Token Terminal"],
+          rows: [
+            {
+              app: "Kamino",
+              app_slug: "kamino",
+              coverage: {
+                Allium: true,
+                Blockworks: true,
+                DefiLlama: true,
+                "Token Terminal": false,
+              },
+            },
+          ],
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getAppCoverage(
+      config,
+      "/lending-coverage",
+      "Lending coverage",
+    );
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://data.solana.com/lending-coverage",
+      { cache: "no-store", headers: { "x-api-key": "test-key" } },
+    );
+    expect(result).toEqual({
+      generatedAt: "2026-12-22T10:00:00+00:00",
+      providers: ["Allium", "Blockworks", "DeFiLlama", "Token Terminal"],
+      rows: [
+        {
+          app: "Kamino",
+          appSlug: "kamino",
+          coverage: {
+            Allium: true,
+            Blockworks: true,
+            DeFiLlama: true,
+            "Token Terminal": false,
+          },
+        },
+      ],
+    });
+  });
+
   it("throws a DataApiResponseError when data-api fails", async () => {
     vi.stubGlobal(
       "fetch",

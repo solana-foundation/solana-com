@@ -174,6 +174,66 @@ describe("AppCoverageTable for perps", () => {
   });
 });
 
+describe("AppCoverageTable for lending", () => {
+  it("uses the lending copy for its caption, description and loading state", () => {
+    const lendingProviders = [
+      "Allium",
+      "Blockworks",
+      "DeFiLlama",
+      "Token Terminal",
+    ];
+    const lendingRows: AppCoverageRow[] = [
+      {
+        app: "Kamino",
+        appSlug: "kamino",
+        coverage: {
+          Allium: true,
+          Blockworks: true,
+          DeFiLlama: true,
+          "Token Terminal": false,
+        },
+      },
+    ];
+    const { rerender } = render(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <AppCoverageTable
+          idPrefix="lending-coverage"
+          messages="lendingCoverage"
+          providers={lendingProviders}
+          rows={lendingRows}
+        />
+      </NextIntlClientProvider>,
+    );
+
+    const table = screen.getByRole("table", {
+      name: "Lending apps on Solana with median total deposits above $1M, and the data providers that include each one in their total deposits",
+    });
+    expect(table.closest("section")).toHaveAccessibleDescription(
+      "Lending apps with median total deposits above $1M across providers.",
+    );
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((header) => header.textContent),
+    ).toEqual(["#", "App", ...lendingProviders]);
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <AppCoverageTable
+          idPrefix="lending-coverage"
+          isLoading
+          messages="lendingCoverage"
+          providers={lendingProviders}
+          rows={[]}
+        />
+      </NextIntlClientProvider>,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Loading lending deposits coverage",
+    );
+  });
+});
+
 describe("filterAppRows", () => {
   it("matches app name or slug, case-insensitively", () => {
     expect(filterAppRows(rows, "  RAYDIUM ")).toHaveLength(1);
