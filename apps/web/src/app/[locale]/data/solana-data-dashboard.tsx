@@ -40,7 +40,7 @@ import { DashboardControls } from "./dashboard-controls";
 import { ChartGrid, DataError, KpiGrid } from "./dashboard-charts";
 import {
   fetchData,
-  fetchDefiCoverage,
+  fetchAppCoverage,
   fetchRpcFilters,
   fetchStablecoinCoverage,
   fetchValidatorStats,
@@ -75,11 +75,8 @@ import { DataResourceCarousel } from "./dashboard-resources";
 import { ProviderLinkTable } from "./provider-link-table";
 import { SenderProviderExperience } from "./sender-provider-experience";
 import { getVisibleCoverageProviders } from "./coverage-table";
-import { DefiCoverageTable } from "./defi-coverage";
-import type {
-  DefiCoverageResponse,
-  DefiCoverageRow,
-} from "./defi-coverage-data";
+import { AppCoverageTable } from "./app-coverage";
+import type { AppCoverageResponse, AppCoverageRow } from "./app-coverage-data";
 import { StablecoinCoverageTable } from "./stablecoin-coverage";
 import type {
   StablecoinCoverageResponse,
@@ -110,7 +107,7 @@ export type { KpiAggregation } from "./dashboard-types";
 
 const emptyRows: MetricRow[] = [];
 const emptyCoverageRows: StablecoinCoverageRow[] = [];
-const emptyDefiCoverageRows: DefiCoverageRow[] = [];
+const emptyAppCoverageRows: AppCoverageRow[] = [];
 const emptyCoverageProviders: string[] = [];
 
 export function SolanaDataDashboard() {
@@ -199,17 +196,17 @@ export function SolanaDataDashboard() {
     fetchCoverage,
     dataSWRConfig,
   );
-  const fetchDefiCoverageData = useCallback(
-    (url: string) => fetchDefiCoverage(url, errorMessages),
+  const fetchAppCoverageData = useCallback(
+    (url: string) => fetchAppCoverage(url, errorMessages),
     [errorMessages],
   );
   const {
     data: defiCoverage,
     error: defiCoverageError,
     isLoading: isDefiCoverageLoading,
-  } = useSWR<DefiCoverageResponse>(
+  } = useSWR<AppCoverageResponse>(
     isDefiTab ? "/api/databricks/defi-coverage" : null,
-    fetchDefiCoverageData,
+    fetchAppCoverageData,
     dataSWRConfig,
   );
   const fetchValidatorStatsData = useCallback(
@@ -622,11 +619,13 @@ export function SolanaDataDashboard() {
               ) : null}
 
               {isDefiTab ? (
-                <DefiCoverageTable
+                <AppCoverageTable
                   error={defiCoverageError}
+                  idPrefix="defi-coverage"
                   isLoading={isDefiCoverageLoading}
+                  messages="defiCoverage"
                   providers={defiCoverageProviders}
-                  rows={defiCoverage?.rows ?? emptyDefiCoverageRows}
+                  rows={defiCoverage?.rows ?? emptyAppCoverageRows}
                 />
               ) : null}
             </>

@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 
 import { getDataApiConfig, isProduction } from "@/lib/databricks/server";
-import { getDefiCoverage } from "@/lib/databricks/defi-coverage";
+import { getAppCoverage } from "@/lib/databricks/app-coverage";
 import {
   DATA_API_DEFI_COVERAGE_TTL_SECONDS,
   getEdgeMaxAgeSeconds,
 } from "@/lib/databricks/cache-control";
-import type { DefiCoverageResponse } from "@/app/[locale]/data/defi-coverage-data";
+import type { AppCoverageResponse } from "@/app/[locale]/data/app-coverage-data";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -43,9 +43,13 @@ export async function GET() {
   }
 
   try {
-    const result = await getDefiCoverage(configResult.config);
+    const result = await getAppCoverage(
+      configResult.config,
+      "/defi-coverage",
+      "DeFi coverage",
+    );
 
-    return json<DefiCoverageResponse>(
+    return json<AppCoverageResponse>(
       result,
       200,
       getSuccessCacheControl(result.generatedAt),

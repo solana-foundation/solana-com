@@ -5,10 +5,10 @@ import { NextIntlClientProvider } from "@workspace/i18n/client";
 import { loadMergedMessages } from "@workspace/i18n/messages";
 
 import {
-  DefiCoverageTable,
-  filterDefiRows,
-} from "@/app/[locale]/data/defi-coverage";
-import type { DefiCoverageRow } from "@/app/[locale]/data/defi-coverage-data";
+  AppCoverageTable,
+  filterAppRows,
+} from "@/app/[locale]/data/app-coverage";
+import type { AppCoverageRow } from "@/app/[locale]/data/app-coverage-data";
 
 let messages: AbstractIntlMessages;
 
@@ -21,7 +21,7 @@ const tableName =
 
 const providers = ["Allium", "DeFiLlama", "Dune", "Top Ledger"];
 
-const rows: DefiCoverageRow[] = [
+const rows: AppCoverageRow[] = [
   {
     app: "Raydium",
     appSlug: "raydium",
@@ -55,12 +55,18 @@ function renderTable(
 ) {
   render(
     <NextIntlClientProvider locale="en" messages={messages}>
-      <DefiCoverageTable providers={providers} rows={tableRows} {...props} />
+      <AppCoverageTable
+        idPrefix="defi-coverage"
+        messages="defiCoverage"
+        providers={providers}
+        rows={tableRows}
+        {...props}
+      />
     </NextIntlClientProvider>,
   );
 }
 
-describe("DefiCoverageTable", () => {
+describe("AppCoverageTable", () => {
   it("lists apps in the given order with an App and provider columns", () => {
     renderTable();
 
@@ -119,10 +125,10 @@ describe("DefiCoverageTable", () => {
   });
 });
 
-describe("filterDefiRows", () => {
+describe("filterAppRows", () => {
   it("matches app name or slug, case-insensitively", () => {
-    expect(filterDefiRows(rows, "  RAYDIUM ")).toHaveLength(1);
-    expect(filterDefiRows(rows, "pump")).toHaveLength(1);
-    expect(filterDefiRows(rows, "")).toHaveLength(3);
+    expect(filterAppRows(rows, "  RAYDIUM ")).toHaveLength(1);
+    expect(filterAppRows(rows, "pump")).toHaveLength(1);
+    expect(filterAppRows(rows, "")).toHaveLength(3);
   });
 });

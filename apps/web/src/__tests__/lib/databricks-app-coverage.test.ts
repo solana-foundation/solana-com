@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
-import { getDefiCoverage } from "@/lib/databricks/defi-coverage";
+import { getAppCoverage } from "@/lib/databricks/app-coverage";
 import { DataApiResponseError } from "@/lib/databricks/server";
 
 const config = { baseUrl: "https://data.solana.com", apiKey: "test-key" };
@@ -25,7 +25,11 @@ function jsonResponse(status: number, body: unknown) {
   } as Response;
 }
 
-describe("data-api DeFi coverage client", () => {
+function getDefiCoverage(dataApiConfig: typeof config) {
+  return getAppCoverage(dataApiConfig, "/defi-coverage", "DeFi coverage");
+}
+
+describe("data-api app coverage client", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
