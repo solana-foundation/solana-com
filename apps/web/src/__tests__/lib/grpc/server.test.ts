@@ -288,39 +288,23 @@ describe("gRPC benchmark", () => {
     );
   });
 
-  it("computes win rates per location and configuration, merging provider aliases", async () => {
+  it("turns per-bucket wins and decided comparisons into win rates", async () => {
     const t1 = now / 1000 - 120;
     const t2 = now / 1000 - 60;
-    const fra = {
-      region: "fra",
-      cloud_provider: "AWS",
-      subscription_id: "s1",
-      data_type: "account",
-      commitment: "processed",
-    };
-    const ewr = {
-      ...fra,
-      region: "ewr",
-      cloud_provider: "Teraswitch",
-      subscription_id: "s2",
-    };
     const winRows = [
-      { ...fra, provider: "helius", timestamp: t1, wins: 3 },
-      { ...fra, provider: "quicknode", timestamp: t1, wins: 1 },
-      { ...fra, provider: "QuickNode", timestamp: t1, wins: 1 },
-      { ...fra, provider: "alchemy", timestamp: t1, wins: 0 },
-      // Helius does not run in this location: its absence must not lower its rate.
-      { ...ewr, provider: "quicknode", timestamp: t1, wins: 5 },
-      { ...ewr, provider: "alchemy", timestamp: t1, wins: 5 },
+      { provider: "Alchemy", timestamp: t1, wins: 5, decided: 15 },
+      // Helius competed in fewer comparisons: it is measured against those only.
+      { provider: "Helius", timestamp: t1, wins: 3, decided: 5 },
+      { provider: "Quicknode", timestamp: t1, wins: 7, decided: 15 },
       // Only ties or uncontested updates in this bucket: no winner, no rate.
-      { ...fra, provider: "helius", timestamp: t2, wins: 0 },
-      { ...fra, provider: "alchemy", timestamp: t2, wins: 0 },
+      { provider: "Alchemy", timestamp: t2, wins: 0, decided: 0 },
+      { provider: "Helius", timestamp: t2, wins: 0, decided: 0 },
     ];
     const fetchMock = vi.fn().mockImplementation((_url, init) =>
       Promise.resolve(
         new Response(
           JSON.stringify({
-            data: init.body.includes("sum(wins) AS wins") ? winRows : [],
+            data: init.body.includes("AS minute_decided") ? winRows : [],
           }),
         ),
       ),
@@ -338,7 +322,7 @@ describe("gRPC benchmark", () => {
           .map((row) => [row.providerName, row.value]),
       );
     const whole = values("gRPC Win Rate");
-    expect(Object.keys(whole)).toEqual(["Helius", "Quicknode", "Alchemy"]);
+    expect(Object.keys(whole)).toEqual(["Alchemy", "Helius", "Quicknode"]);
     expect(whole.Helius).toBeCloseTo(60);
     expect(whole.Quicknode).toBeCloseTo((7 / 15) * 100);
     expect(whole.Alchemy).toBeCloseTo((5 / 15) * 100);
@@ -361,80 +345,75 @@ describe("gRPC benchmark", () => {
     expect(
       result.rows.find((row) => row.metricName === "gRPC Win Rate")?.date,
     ).toBe("2026-10-26T17:30:00.000Z");
-
-    const bodies = fetchMock.mock.calls.map(([, init]) => init.body as string);
-    expect(bodies[0]).not.toContain("wins");
-    const winQuery = bodies.find((body) => body.includes("sum(wins) AS wins"))!;
-    expect(winQuery).toContain(
-      "GROUP BY bucket, region, cloud_provider, subscription_id, data_type, commitment, provider",
-    );
-    expect(winQuery).toContain("AND kind = 'provider'");
-    expect(winQuery).toContain("HAVING sum(delivered) + sum(missed) > 0");
-    expect(winQuery).toContain("(SELECT arrayJoin(committed))");
-    expect(winQuery).not.toContain("benchmark_event_lags");
+    expect(fetchMock.mock.calls[0][1].body).not.toContain("wins");
   });
 
-  it("matches the benchmark's win share in a single location, where rates sum to 100%", async () => {
-    const location = {
-      region: "fra",
-      cloud_provider: "AWS",
-      subscription_id: "s1",
-      data_type: "transaction",
-      commitment: "processed",
-      timestamp: now / 1000 - 60,
-    };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation((_url, init) =>
-        Promise.resolve(
-          new Response(
-            JSON.stringify({
-              data: init.body.includes("sum(wins) AS wins")
-                ? [
-                    { ...location, provider: "helius", wins: 6 },
-                    { ...location, provider: "alchemy", wins: 3 },
-                    { ...location, provider: "quicknode", wins: 1 },
-                  ]
-                : [],
-            }),
-          ),
-        ),
-      ),
+  it("counts decided comparisons per minute, location and configuration before combining minutes", () => {
+    const query = buildGrpcWinQuery();
+    const comparison =
+      "bucket, region, cloud_provider, subscription_id, data_type, commitment";
+    expect(query).toContain(`GROUP BY ${comparison}, label`);
+    expect(query).toContain(
+      `sum(won) OVER (PARTITION BY ${comparison}) AS minute_decided`,
     );
-    const result = await getGrpcMetricRows(
-      config,
-      parseGrpcQueryOptions(new URLSearchParams("region=FRA")),
-      now,
+    // A provider with no updates in a minute did not compete in it.
+    expect(query).toContain("HAVING sum(delivered) + sum(missed) > 0");
+    // Minutes become chart buckets only after each minute has its own count.
+    expect(query.indexOf("AS minute_decided")).toBeLessThan(
+      query.indexOf("toStartOfInterval(bucket"),
     );
-    const rates = result.rows
-      .filter((row) => row.metricName === "gRPC Win Rate")
-      .map((row) => row.value);
-    expect(rates).toEqual([60, 30, 10]);
-    expect(rates.reduce((total, rate) => total + rate, 0)).toBeCloseTo(100);
+    expect(query.split("toStartOfInterval(bucket")).toHaveLength(2);
+    expect(query).toContain("sum(won) AS wins, sum(minute_decided) AS decided");
+    expect(query).toContain("AND kind = 'provider'");
+    expect(query).toContain("(SELECT arrayJoin(committed))");
+    expect(query).not.toContain("benchmark_event_lags");
+  });
+
+  it("merges provider aliases in the win query, before comparisons are counted", () => {
+    const query = buildGrpcWinQuery();
+    const [, from, to] =
+      /transform\(provider, \[(.*?)\], \[(.*?)\], provider\) AS label/.exec(
+        query,
+      )!;
+    const labels = to.split(", ");
+    const aliases = Object.fromEntries(
+      from.split(", ").map((alias, index) => [alias, labels[index]]),
+    );
+    expect(aliases["'QuickNode'"]).toBe("'Quicknode'");
+    expect(aliases["'quicknode'"]).toBe("'Quicknode'");
+    expect(aliases["'erpc'"]).toBe("'ERPC'");
+    expect(query).toContain("GROUP BY provider, timestamp");
+  });
+
+  it("keeps a retired provider's wins in the decided comparisons and leaves out its own rows", () => {
+    const query = buildGrpcWinQuery();
+    const counted = query.slice(0, query.indexOf("AS minute_decided"));
+    expect(counted).not.toContain("NOT IN ('chainstack')");
+    expect(query.slice(query.indexOf("AS minute_decided"))).toContain(
+      "WHERE lower(label) NOT IN ('chainstack')",
+    );
   });
 
   it("shows no win rate at all when any win row is malformed", () => {
     const row = {
-      provider: "helius",
+      provider: "Helius",
       timestamp: now / 1000,
-      region: "fra",
-      cloud_provider: "AWS",
-      subscription_id: "s1",
-      data_type: "slot",
-      commitment: "processed",
       wins: 2,
+      decided: 4,
     };
     expect(getGrpcWinRows([row], now / 1000)).toHaveLength(3);
     for (const bad of [
       { wins: -1 },
       { wins: 1.5 },
       { wins: "2" },
-      { region: null },
+      { wins: 5 },
+      { decided: null },
+      { decided: "4" },
       { provider: 7 },
     ])
       expect(
         getGrpcWinRows(
-          [row, { ...row, provider: "alchemy", ...bad } as typeof row],
+          [row, { ...row, provider: "Alchemy", ...bad } as typeof row],
           now / 1000,
         ),
       ).toEqual([]);
@@ -705,10 +684,9 @@ describe("gRPC benchmark", () => {
     expect(filters.providers).toEqual(["Helius"]);
   });
 
-  it("leaves retired providers out of the filters, rollups, wins and connection events", async () => {
+  it("leaves retired providers out of the filters, rollups and connection events", async () => {
     const filter = "lower(provider) NOT IN ('chainstack')";
     expect(buildGrpcDataQuery()).toContain(`AND ${filter}`);
-    expect(buildGrpcWinQuery()).toContain(`AND ${filter}`);
     // Both the lookback subquery and the transitions scan.
     expect(buildGrpcConnectionQuery().split(`AND ${filter}`)).toHaveLength(3);
     const fetchMock = vi
