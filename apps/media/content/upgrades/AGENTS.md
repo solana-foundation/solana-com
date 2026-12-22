@@ -83,10 +83,13 @@ affected audience's panel and fuller detail under `## Technical Details`.
    <FeatureActivationStatus featureAddress="<gate address>" />
    ```
 
-   Repeat the component once per gate for an upgrade with several. The component
-   reads live cluster state, so do not restate per-cluster activation status in
-   prose ("As of December, the gate is not active on mainnet"); it goes stale
-   within days.
+   Repeat the component once per gate for an upgrade with several, and name each
+   with `label` instead of a caption above it:
+   `<FeatureActivationStatus featureAddress="<gate address>" label="SIMD-0670, invoke_signed_v2" />`.
+   Labels are plain text: no backticks or links. Each gate renders as one line.
+   The component reads live cluster state, so do not restate per-cluster
+   activation status in prose ("As of December, the gate is not active on
+   mainnet"); it goes stale within days.
 
 5. **`## Does This Affect Me?`**: an `<AudienceGroup>` with one `<Audience>`
    panel per role, in this order: `For Users`, `For Developers`,
@@ -179,6 +182,10 @@ order: <integer, e.g. 1> # optional, manual sort within the protocol version
 metrics:
   - value: <e.g. "150ms">
     label: <e.g. "Target finality">
+simds: # the proposals this article covers, shown behind a button on /upgrades
+  - number: <e.g. SIMD-0648>
+    title: <e.g. Unbound LoaderV3 instruction data>
+    url: <proposal path, or its pull request while open>
 additionalResources: # optional, renders as link cards in the hero
   - label: <e.g. "SIMD-0500 — Disable Deployment of sBPF v0, v1, and v2">
     url: <relative solana.com path or absolute URL>
@@ -370,6 +377,30 @@ Name a version's overview after the protocol version, not a client:
 `Solana 1.0 Overview` (`solana-1-0-overview.mdx`). Do not list client versions
 in the body; they come from the protocol version record and render above it.
 `agave-4-2-release-overview.mdx` predates protocol versions and keeps its name.
+
+### SIMDs and Undecided Versions
+
+`/upgrades` is written for people who are not protocol engineers, so it never
+lists a SIMD as a row of its own. One article can cover several related SIMDs
+when they add up to one change a reader would care about (cheaper program
+deploys, faster disinflation). Give the article a plain-language title and
+subtitle, and lead with what changes for the reader, not with the proposals.
+
+List the SIMDs an article covers in its `simds` frontmatter: `number`
+(`SIMD-0648`), a short `title`, and `url`, following the linking rules under
+[Accuracy](#accuracy). Quote a title that contains a colon. The article's row on
+`/upgrades` does not show them: they appear in the version's "All SIMDs" list,
+linked to the article, so the article body must link each SIMD itself.
+
+A SIMD in a version that no article covers goes in the protocol version record's
+`simds` (labelled "Other SIMDs" in Keystatic). Every version ends with an "All
+SIMDs in <version>" list: its articles' SIMDs, each linking to its article, and
+the version's own. When an article picks up a SIMD from that list, remove it
+from the version record in the same change.
+
+Set `tentative: true` on a protocol version record while its scope is still
+undecided. `/upgrades` dims the whole version and replaces its Planned badge
+with "To be decided".
 
 ## Keeping an Article Current
 

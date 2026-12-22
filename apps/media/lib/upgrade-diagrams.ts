@@ -88,6 +88,12 @@ export const upgradeDiagramOptions = [
     value: "tx-wire-layout",
     description: "Byte layout of legacy, v0 and v1 transactions compared",
   },
+  {
+    label: "v1 vs v2 transaction layout",
+    value: "pq-tx-v2-layout",
+    description:
+      "Where v2 differs from v1, and one ML-DSA-44 signer to scale against the size limit",
+  },
 ] as const;
 
 export type UpgradeDiagramId = (typeof upgradeDiagramOptions)[number]["value"];

@@ -93,11 +93,32 @@ export function getGrpcRegionParam(region: string) {
 const grpcCloudFilter =
   "({cloudProvider:String} = 'all' OR cloud_provider = {cloudProvider:String})";
 
-// Slots have one stream for all lifecycle statuses, stored as processed.
-// Apply the selected commitment only to account and transaction streams;
-// retired finalized slot duplicates must never enter metrics or outages.
-const grpcCommitmentFilter =
+// Providers the benchmark no longer measures. Their rows stay in ClickHouse and
+// inside the tab's 30-day window, so leave them out of every gRPC query.
+const retiredGrpcProviders = ["chainstack"];
+const grpcProviderFilter =
+  retiredGrpcProviders.length === 0
+    ? "1"
+    : `lower(provider) NOT IN (${retiredGrpcProviders.map(quoteClickHouseString).join(", ")})`;
+
+// Slot updates are classified into processed (shred/execution lifecycle) and
+// finalized (Confirmed and Finalized consensus statuses) when stored.
+const grpcCommitmentFilter = "commitment = {commitment:String}";
+
+// Slots still use one physical gRPC subscription whose connection transitions
+// are stored under processed, so apply that single stream's outages and
+// reconnects in either commitment view.
+const grpcConnectionCommitmentFilter =
   "((data_type = 'slot' AND commitment = 'processed') OR (data_type != 'slot' AND commitment = {commitment:String}))";
+
+const grpcLagAndMissMetrics = `
+      quantilesTDigestIfMerge(0.001, 0.01, 0.05, 0.5, 0.95, 0.99, 0.999)(percentiles) AS quantiles,
+      if(sum(delivered) > 0, quantiles[4] / 1e6, NULL) AS p50_ms,
+      if(sum(delivered) > 0, quantiles[5] / 1e6, NULL) AS p95_ms,
+      if(sum(delivered) > 0, quantiles[6] / 1e6, NULL) AS p99_ms,
+      if(sum(delivered) > 0, quantiles[7] / 1e6, NULL) AS p999_ms,
+      toFloat64(sum(lag_sum)) / nullIf(sum(delivered), 0) / 1e6 AS avg_ms,
+      toFloat64(sum(missed)) / (sum(delivered) + sum(missed)) * 100 AS miss_rate`;
 
 export function buildGrpcDataQuery() {
   const timeFilter =
@@ -109,20 +130,14 @@ export function buildGrpcDataQuery() {
     selected AS (
       SELECT bucket, provider, delivered, missed, lag_sum, percentiles FROM benchmark_minute_rollups
       WHERE ${timeFilter} AND ${locationFilter} AND kind = 'provider'
+        AND ${grpcProviderFilter}
         AND ({stream:String} = 'all' OR data_type = {stream:String})
         AND ${grpcCommitmentFilter}
         AND (region, cloud_provider, bucket, generation) IN
           (SELECT arrayJoin(committed))
     )
     SELECT provider, toUnixTimestamp(toStartOfInterval(bucket, INTERVAL {step:UInt32} SECOND)) AS timestamp,
-      grouping(bucket) AS entire_period,
-      quantilesTDigestIfMerge(0.001, 0.01, 0.05, 0.5, 0.95, 0.99, 0.999)(percentiles) AS quantiles,
-      if(sum(delivered) > 0, quantiles[4] / 1e6, NULL) AS p50_ms,
-      if(sum(delivered) > 0, quantiles[5] / 1e6, NULL) AS p95_ms,
-      if(sum(delivered) > 0, quantiles[6] / 1e6, NULL) AS p99_ms,
-      if(sum(delivered) > 0, quantiles[7] / 1e6, NULL) AS p999_ms,
-      toFloat64(sum(lag_sum)) / nullIf(sum(delivered), 0) / 1e6 AS avg_ms,
-      toFloat64(sum(missed)) / (sum(delivered) + sum(missed)) * 100 AS miss_rate
+      grouping(bucket) AS entire_period, ${grpcLagAndMissMetrics}
     FROM (SELECT toStartOfInterval(bucket, INTERVAL {step:UInt32} SECOND) AS bucket,
       provider, delivered, missed, lag_sum, percentiles FROM selected)
     GROUP BY GROUPING SETS ((provider, bucket), (provider))
@@ -143,6 +158,7 @@ export function buildGrpcWinQuery() {
       SELECT bucket, region, cloud_provider, subscription_id, data_type, commitment,
         provider, delivered, missed, wins FROM benchmark_minute_rollups
       WHERE ${timeFilter} AND ${locationFilter} AND kind = 'provider'
+        AND ${grpcProviderFilter}
         AND ({stream:String} = 'all' OR data_type = {stream:String})
         AND ${grpcCommitmentFilter}
         AND (region, cloud_provider, bucket, generation) IN
@@ -284,6 +300,83 @@ type GrpcResult = {
   avg_ms: number | null;
   miss_rate: number;
 };
+
+const grpcSnapshotWindowSeconds = 5 * 60;
+
+type GrpcSnapshotRow = Pick<
+  GrpcResult,
+  | "provider"
+  | "p50_ms"
+  | "p95_ms"
+  | "p99_ms"
+  | "p999_ms"
+  | "avg_ms"
+  | "miss_rate"
+> & {
+  region: string;
+  cloud_provider: string;
+  data_type: string;
+  commitment: string;
+  latest_bucket: number;
+  delivered_count: number;
+  missed_count: number;
+};
+
+export async function getGrpcSnapshot(config: GrpcConfig, now = Date.now()) {
+  const end = Math.floor(now / 60_000) * 60;
+  const start = end - grpcSnapshotWindowSeconds;
+  const timeFilter =
+    "bucket >= toDateTime({start:UInt32}, 'UTC') AND bucket < toDateTime({end:UInt32}, 'UTC')";
+  const locationFilter =
+    "NOT has({retiredClouds:Array(String)}, lower(cloud_provider))";
+  const rows = await queryClickHouse<GrpcSnapshotRow>(
+    config,
+    `SELECT region, cloud_provider, data_type, commitment, provider,
+      toUnixTimestamp(max(bucket)) AS latest_bucket,
+      sum(delivered) AS delivered_count, sum(missed) AS missed_count,
+      ${grpcLagAndMissMetrics}
+    FROM benchmark_minute_rollups
+    WHERE ${timeFilter} AND ${locationFilter} AND kind = 'provider'
+      AND (region, cloud_provider, bucket, generation) IN
+        (${committedGrpcMinutes(timeFilter, locationFilter)})
+    GROUP BY region, cloud_provider, data_type, commitment, provider
+    HAVING sum(delivered) + sum(missed) > 0
+    ORDER BY region, cloud_provider, data_type, commitment, provider`,
+    {
+      start,
+      end,
+      retiredClouds: `[${[...retiredGrpcCloudProviders].map(quoteClickHouseString).join(",")}]`,
+    },
+  );
+
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date(now).toISOString(),
+    window: {
+      start: new Date(start * 1000).toISOString(),
+      end: new Date(end * 1000).toISOString(),
+    },
+    rows: rows.map((row) => ({
+      region: normalizeGrpcRegion(row.region),
+      sourceRegion: row.region,
+      cloudProvider: row.cloud_provider,
+      stream: row.data_type,
+      commitment: row.commitment,
+      provider: normalizeProviderName(row.provider),
+      latestBucketAt: new Date(row.latest_bucket * 1000).toISOString(),
+      delivered: row.delivered_count,
+      missed: row.missed_count,
+      missRatePercent: row.miss_rate,
+      lagMs: {
+        mean: row.avg_ms,
+        p50: row.p50_ms,
+        p95: row.p95_ms,
+        p99: row.p99_ms,
+        p999: row.p999_ms,
+      },
+    })),
+  };
+}
 
 const grpcMetricFields = [
   ["p50_ms", "P50"],
@@ -458,8 +551,9 @@ export function buildGrpcConnectionQuery() {
   const local = "('arrival queue full', 'control queue full')";
   const filters = `${grpcRegionFilter}
         AND ${grpcCloudFilter}
+        AND ${grpcProviderFilter}
         AND ({stream:String} = 'all' OR data_type = {stream:String})
-        AND ${grpcCommitmentFilter}`;
+        AND ${grpcConnectionCommitmentFilter}`;
   return `WITH
     toDateTime64({start:UInt32}, 9, 'UTC') AS range_start,
     toDateTime64({end:UInt32}, 9, 'UTC') AS range_end,
@@ -586,8 +680,7 @@ export async function getGrpcFilters(
   }>(
     config,
     `SELECT DISTINCT region, cloud_provider, provider, data_type, commitment FROM benchmark_minute_rollups
-     WHERE ${timeFilter} AND kind = 'provider'
-       AND (data_type != 'slot' OR commitment = 'processed')
+     WHERE ${timeFilter} AND kind = 'provider' AND ${grpcProviderFilter}
        AND (region, cloud_provider, bucket, generation)
        IN (${committedGrpcMinutes(timeFilter, "1")})`,
   );

@@ -13,7 +13,7 @@ import {
 import useSWR from "swr";
 import { useLocale, useTranslations } from "@workspace/i18n/client";
 import {
-  getDefaultRpcRegion,
+  defaultRpcRegion,
   getRpcRegionOptions,
   getRpcRegionsByInfra,
   senderEconomicsMetricNames,
@@ -40,6 +40,7 @@ import { DashboardControls } from "./dashboard-controls";
 import { ChartGrid, DataError, KpiGrid } from "./dashboard-charts";
 import {
   fetchData,
+  fetchDefiCoverage,
   fetchRpcFilters,
   fetchStablecoinCoverage,
   fetchValidatorStats,
@@ -73,10 +74,13 @@ import {
 import { DataResourceCarousel } from "./dashboard-resources";
 import { ProviderLinkTable } from "./provider-link-table";
 import { SenderProviderExperience } from "./sender-provider-experience";
-import {
-  getVisibleCoverageProviders,
-  StablecoinCoverageTable,
-} from "./stablecoin-coverage";
+import { getVisibleCoverageProviders } from "./coverage-table";
+import { DefiCoverageTable } from "./defi-coverage";
+import type {
+  DefiCoverageResponse,
+  DefiCoverageRow,
+} from "./defi-coverage-data";
+import { StablecoinCoverageTable } from "./stablecoin-coverage";
 import type {
   StablecoinCoverageResponse,
   StablecoinCoverageRow,
@@ -106,6 +110,7 @@ export type { KpiAggregation } from "./dashboard-types";
 
 const emptyRows: MetricRow[] = [];
 const emptyCoverageRows: StablecoinCoverageRow[] = [];
+const emptyDefiCoverageRows: DefiCoverageRow[] = [];
 const emptyCoverageProviders: string[] = [];
 
 export function SolanaDataDashboard() {
@@ -125,12 +130,15 @@ export function SolanaDataDashboard() {
     grpcCloudProvider,
     grpcStream,
     grpcCommitment,
+    grpcSort,
+    grpcSortDirection,
     setQueryString,
   } = useDashboardQueryParams();
   const isRpcTab = activeTab === "rpc";
   const isGrpcTab = activeTab === "grpc";
   const isSendersTab = activeTab === "senders";
   const isStablecoinsTab = activeTab === "stablecoins";
+  const isDefiTab = activeTab === "defi";
   const isNetworkTab = activeTab === "network";
   const isLiveInfrastructureTab = isRpcTab || isSendersTab || isGrpcTab;
   const { data: grpcFilters, error: grpcFiltersError } =
@@ -191,6 +199,19 @@ export function SolanaDataDashboard() {
     fetchCoverage,
     dataSWRConfig,
   );
+  const fetchDefiCoverageData = useCallback(
+    (url: string) => fetchDefiCoverage(url, errorMessages),
+    [errorMessages],
+  );
+  const {
+    data: defiCoverage,
+    error: defiCoverageError,
+    isLoading: isDefiCoverageLoading,
+  } = useSWR<DefiCoverageResponse>(
+    isDefiTab ? "/api/databricks/defi-coverage" : null,
+    fetchDefiCoverageData,
+    dataSWRConfig,
+  );
   const fetchValidatorStatsData = useCallback(
     (url: string) => fetchValidatorStats(url, errorMessages),
     [errorMessages],
@@ -246,6 +267,15 @@ export function SolanaDataDashboard() {
         availableProviders,
       ),
     [availableProviders, selectedProviders, stablecoinCoverage?.providers],
+  );
+  const defiCoverageProviders = useMemo(
+    () =>
+      getVisibleCoverageProviders(
+        defiCoverage?.providers ?? emptyCoverageProviders,
+        selectedProviders,
+        availableProviders,
+      ),
+    [availableProviders, selectedProviders, defiCoverage?.providers],
   );
   const updateQuery = useDashboardQueryUpdater(
     availableProviders,
@@ -331,22 +361,16 @@ export function SolanaDataDashboard() {
   useEffect(() => {
     if (
       !isRpcTab ||
+      rpcRegion === defaultRpcRegion ||
       availableRpcRegionOptions.some((option) => option.value === rpcRegion)
     ) {
       return;
     }
 
     updateQuery({
-      region: getDefaultRpcRegion(rpcInfra, rpcRegionsByInfra),
+      region: defaultRpcRegion,
     });
-  }, [
-    availableRpcRegionOptions,
-    isRpcTab,
-    rpcInfra,
-    rpcRegion,
-    rpcRegionsByInfra,
-    updateQuery,
-  ]);
+  }, [availableRpcRegionOptions, isRpcTab, rpcRegion, updateQuery]);
   const visibleCharts = useMemo(
     () => getVisibleCharts(activeCharts, rows),
     [activeCharts, rows],
@@ -356,9 +380,14 @@ export function SolanaDataDashboard() {
     [isRpcTab, visibleCharts],
   );
   const kpiAggregation = isRpcTab ? "minimum" : "median";
+  // RPC cards keep the latest sample from any provider and show no dates.
+  const showKpiDates = !isRpcTab;
   const kpis = useMemo(
-    () => getKpis(kpiCharts, rows, selectedProviders, kpiAggregation),
-    [kpiAggregation, kpiCharts, rows, selectedProviders],
+    () =>
+      getKpis(kpiCharts, rows, selectedProviders, kpiAggregation, {
+        requireHalfOfProviders: showKpiDates,
+      }),
+    [kpiAggregation, kpiCharts, rows, selectedProviders, showKpiDates],
   );
   const hasKpiGrid = !isLiveInfrastructureTab;
   const isInitialLoading = (isLoading || isValidating) && rows.length === 0;
@@ -389,7 +418,10 @@ export function SolanaDataDashboard() {
         {t("footer.rpcFilter", {
           infra: getRpcInfraLabel(rpcInfra),
           method: rpcMethod,
-          region: getRpcRegionLabel(rpcRegion),
+          region:
+            rpcRegion === defaultRpcRegion
+              ? t("controls.grpcAllRegions")
+              : getRpcRegionLabel(rpcRegion),
         })}
       </span>
     ) : isSendersTab || isGrpcTab ? null : (
@@ -522,6 +554,8 @@ export function SolanaDataDashboard() {
               timeframe={rpcTimeframe}
               generatedAt={data?.generatedAt}
               selectedProviders={selectedProviders}
+              sortKey={grpcSort}
+              direction={grpcSortDirection}
               isLoading={isInitialLoading}
               isRefreshing={isRefreshing}
               onRegionChange={(region) => updateQuery({ grpcRegion: region })}
@@ -543,6 +577,9 @@ export function SolanaDataDashboard() {
                 updateQuery({ grpcCommitment: commitment })
               }
               onProvidersChange={(providers) => updateQuery({ providers })}
+              onSortChange={(grpcSort, grpcSortDirection) =>
+                updateQuery({ grpcSort, grpcSortDirection })
+              }
             />
           ) : (
             <>
@@ -551,6 +588,7 @@ export function SolanaDataDashboard() {
                   aggregation={kpiAggregation}
                   isLoading={isInitialLoading}
                   kpis={kpis}
+                  showDates={showKpiDates}
                 />
               ) : null}
 
@@ -580,6 +618,15 @@ export function SolanaDataDashboard() {
                   isLoading={isStablecoinCoverageLoading}
                   providers={coverageProviders}
                   rows={stablecoinCoverage?.rows ?? emptyCoverageRows}
+                />
+              ) : null}
+
+              {isDefiTab ? (
+                <DefiCoverageTable
+                  error={defiCoverageError}
+                  isLoading={isDefiCoverageLoading}
+                  providers={defiCoverageProviders}
+                  rows={defiCoverage?.rows ?? emptyDefiCoverageRows}
                 />
               ) : null}
             </>

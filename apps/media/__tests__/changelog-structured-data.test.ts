@@ -49,7 +49,7 @@ describe("buildChangelogJsonLd", () => {
     );
   });
 
-  it("uses the localized canonical URL", () => {
+  it("uses localized listing URLs and canonical article URLs", () => {
     const data = buildChangelogJsonLd({
       posts: POSTS,
       locale: "de",
@@ -59,7 +59,7 @@ describe("buildChangelogJsonLd", () => {
 
     expect(data["@graph"][0].url).toBe("https://solana.com/de/changelog");
     expect(data["@graph"][3].url).toBe(
-      "https://solana.com/de/news/solana-changelog-july-23-2026",
+      "https://solana.com/news/solana-changelog-july-23-2026",
     );
   });
 });

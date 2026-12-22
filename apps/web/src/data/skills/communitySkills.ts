@@ -52,14 +52,6 @@ export const COMMUNITY_SKILLS: CommunitySkill[] = [
     category: DEFI,
   },
   {
-    slug: "dflow-phantom-connect-skill",
-    title: "DFlow Phantom Connect Skill",
-    description:
-      "Official DFlow + Phantom Connect skill for wallet-connected Solana apps with swaps and prediction market trading.",
-    url: "https://github.com/DFlowProtocol/dflow_phantom-connect-skill/tree/a0a06f522b51893cbebe4f03597538093c668e4c",
-    category: DEFI,
-  },
-  {
     slug: "dflow-skill",
     title: "DFlow Skill",
     description:

@@ -84,7 +84,3 @@ export function walkFiles(dirPath: string): string[] {
 
   return entries;
 }
-
-export function getFileLastModified(filePath: string) {
-  return fs.statSync(filePath).mtime.toISOString();
-}

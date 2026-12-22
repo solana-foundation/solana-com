@@ -10,7 +10,9 @@ import { STAGE_BADGE_CLASSES } from "@/lib/upgrades/stage";
 import { SupportedClients } from "@/components/upgrades/supported-clients";
 import type {
   ReleaseGroup,
+  ReleaseSimd,
   UpgradeListItem,
+  UpgradeSimd,
   UpgradeStage,
 } from "@/lib/upgrades/group-by-release";
 import {
@@ -54,6 +56,83 @@ function StageBadge({ stage }: { stage: UpgradeListItem["stage"] }) {
     >
       {t(stage)}
     </span>
+  );
+}
+
+const SUMMARY_CLASSES =
+  "inline-flex cursor-pointer list-none items-center gap-1 rounded text-xs font-medium text-white/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#14F195] [&::-webkit-details-marker]:hidden";
+
+/** A SIMD's number, linking to the proposal in a new tab when it has one. */
+function SimdLink({ simd }: { simd: UpgradeSimd }) {
+  const t = useTranslations("upgrades.listing");
+
+  if (!simd.url) {
+    return <span className="font-mono text-white/70">{simd.number}</span>;
+  }
+
+  return (
+    <a
+      href={simd.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="group/simd inline-flex w-fit items-center gap-0.5 font-mono text-white/70 hover:text-white hover:underline"
+    >
+      {simd.number}
+      <ArrowUpRight
+        aria-hidden
+        className="size-3 shrink-0 transition-transform group-hover/simd:-translate-y-0.5 group-hover/simd:translate-x-0.5"
+      />
+      <span className="sr-only">{t("opensInNewTab")}</span>
+    </a>
+  );
+}
+
+/**
+ * Every SIMD in the version, including the ones no article covers, at the
+ * end of the version's frame.
+ */
+function ReleaseSimds({ name, simds }: { name: string; simds: ReleaseSimd[] }) {
+  const t = useTranslations("upgrades.listing");
+
+  if (simds.length === 0) {
+    return null;
+  }
+
+  return (
+    <details className="group/all border-t border-white/10 px-5 py-3">
+      <summary className={SUMMARY_CLASSES}>
+        {t("allSimds", { version: name, count: simds.length })}
+        <ChevronDown
+          aria-hidden="true"
+          className="size-3.5 transition-transform group-open/all:rotate-180"
+        />
+      </summary>
+      <ul className="m-0 mt-3 flex list-none flex-col gap-1.5 p-0 text-xs">
+        {simds.map(({ guide, ...simd }) => (
+          <li
+            key={simd.number}
+            className="flex flex-wrap gap-x-2 md:grid md:grid-cols-[6.5rem_minmax(0,1fr)_minmax(0,1fr)]"
+          >
+            <SimdLink simd={simd} />
+            <span className="text-[#ABABBA]">{simd.title}</span>
+            <span className="text-white/50">
+              {guide &&
+                t.rich("coveredIn", {
+                  title: guide.title,
+                  guide: (chunks) => (
+                    <Link
+                      href={`/upgrades/${guide.slug}`}
+                      className="text-white/70 hover:text-white hover:underline"
+                    >
+                      {chunks}
+                    </Link>
+                  ),
+                })}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
@@ -119,18 +198,23 @@ function ReleaseHeader({
       <Heading className="m-0 text-lg font-semibold tracking-[-0.3px] md:text-xl">
         {group.status === null ? t("unscheduled") : group.name}
       </Heading>
-      {group.status && (
-        <span
-          className={cn(
-            "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
-            group.status === "planned"
-              ? "border-[#14F195]/35 bg-[#14F195]/[0.08] text-[#14F195]"
-              : "border-white/10 bg-white/[0.04] text-white/70",
-          )}
-        >
-          {t(group.status)}
-        </span>
-      )}
+      {group.status &&
+        (group.tentative ? (
+          <span className="rounded-full border border-dashed border-white/25 px-2 py-0.5 text-[11px] font-semibold text-white/60">
+            {t("tentative")}
+          </span>
+        ) : (
+          <span
+            className={cn(
+              "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
+              group.status === "planned"
+                ? "border-[#14F195]/35 bg-[#14F195]/[0.08] text-[#14F195]"
+                : "border-white/10 bg-white/[0.04] text-white/70",
+            )}
+          >
+            {t(group.status)}
+          </span>
+        ))}
       {dateLabel && <span className="text-sm text-white/50">{dateLabel}</span>}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 md:ms-auto">
         {group.kind === "protocol" &&
@@ -211,6 +295,7 @@ function UpgradeRows({ group }: { group: ReleaseGroup }) {
           })}
         </ul>
       )}
+      <ReleaseSimds name={group.name} simds={group.simds} />
     </>
   );
 }
@@ -236,7 +321,12 @@ function ReleaseCard({
 
   if (!group.isCompleted) {
     return (
-      <section className={FRAME_CLASSES}>
+      <section
+        className={cn(
+          FRAME_CLASSES,
+          group.tentative && "border-dashed border-white/20 opacity-60",
+        )}
+      >
         <div className={cn(HEADER_CLASSES, "border-b border-white/10")}>
           <ReleaseHeader group={group} headingLevel="h2" />
         </div>

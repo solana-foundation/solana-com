@@ -38,7 +38,9 @@ import {
 import { FilterSelect } from "./dashboard-controls";
 import { canLinkToChart, getChartLinkUrl } from "./dashboard-query";
 import {
+  formatKpiDate,
   formatPercent,
+  getDaysBetween,
   getChartCaption,
   getChartNote,
   getChartTitle,
@@ -63,10 +65,12 @@ export function KpiGrid({
   aggregation,
   isLoading,
   kpis,
+  showDates = false,
 }: {
   aggregation: KpiAggregation;
   isLoading: boolean;
   kpis: KpiItem[];
+  showDates?: boolean;
 }) {
   const locale = useLocale();
   const t = useTranslations("dataDashboard");
@@ -88,7 +92,19 @@ export function KpiGrid({
             ))
           : kpis.map((kpi, index) => (
               <KpiCell
+                date={
+                  showDates && kpi.date
+                    ? formatKpiDate(kpi.date, locale)
+                    : undefined
+                }
                 delta={kpi.delta}
+                deltaReference={
+                  showDates && kpi.date && kpi.previousDate
+                    ? t("kpis.deltaReference", {
+                        days: getDaysBetween(kpi.previousDate, kpi.date),
+                      })
+                    : undefined
+                }
                 index={index}
                 key={kpi.chart.id}
                 label={getChartTitle(t, kpi.chart)}
@@ -308,6 +324,7 @@ function ChartCard({
               series={series}
               timeGranularity={getPeriodTimeGranularity(chart, periodView)}
               valueLabel={chart.valueLabel}
+              zoomOutYAxis
             />
           )
         ) : (
@@ -555,7 +572,9 @@ function ChartRefreshingOverlay() {
 }
 
 function KpiCell({
+  date,
   delta,
+  deltaReference,
   index,
   label,
   lowerIsBetter,
@@ -563,7 +582,11 @@ function KpiCell({
   unit,
   value,
 }: {
+  /** Day of the value, e.g. "Dec 15, 2026". Not shown when undefined. */
+  date?: string;
   delta: number;
+  /** What the delta compares against, e.g. "vs 1 day ago". Not shown when undefined. */
+  deltaReference?: string;
   index: number;
   label: string;
   lowerIsBetter?: boolean;
@@ -573,6 +596,16 @@ function KpiCell({
 }) {
   const locale = useLocale();
   const isFavorableTrend = lowerIsBetter ? delta <= 0 : delta >= 0;
+  const deltaLabel = `${delta >= 0 ? "↑" : "↓"} ${formatPercent(Math.abs(delta), locale)}`;
+  const deltaColor = isFavorableTrend
+    ? "text-nd-highlight-green"
+    : "text-nd-highlight-orange";
+  const valueText = (
+    <p className="text-[28px] xl:text-[40px] leading-[1.0] font-light uppercase tabular-nums tracking-normal text-nd-high-em-text">
+      {value}
+    </p>
+  );
+  const hasDates = Boolean(date || deltaReference);
 
   return (
     <article className={getKpiCellClassName(index)}>
@@ -587,21 +620,33 @@ function KpiCell({
           {unit}
         </span>
       </div>
-      <div className="flex flex-col items-start gap-1 md:flex-row md:items-end md:justify-between md:gap-2">
-        <p className="text-[28px] xl:text-[40px] leading-[1.0] font-light uppercase tabular-nums tracking-normal text-nd-high-em-text">
-          {value}
-        </p>
-        <p
-          className={cn(
-            "shrink-0 whitespace-nowrap font-brand-mono text-[12px] md:text-[14px] leading-[1.42] font-bold uppercase tabular-nums",
-            isFavorableTrend
-              ? "text-nd-highlight-green"
-              : "text-nd-highlight-orange",
-          )}
-        >
-          {delta >= 0 ? "↑" : "↓"} {formatPercent(Math.abs(delta), locale)}
-        </p>
-      </div>
+      {hasDates ? (
+        <div className="flex flex-col items-start gap-2">
+          {valueText}
+          <p className="flex flex-wrap items-baseline gap-x-1.5 font-brand-mono text-[12px] leading-[1.42] tabular-nums text-nd-mid-em-text/60">
+            <span className={cn("whitespace-nowrap font-bold", deltaColor)}>
+              {deltaLabel}
+            </span>
+            {deltaReference ? (
+              <span className="whitespace-nowrap">{deltaReference}</span>
+            ) : null}
+            {deltaReference && date ? <span aria-hidden="true">·</span> : null}
+            {date ? <span className="whitespace-nowrap">{date}</span> : null}
+          </p>
+        </div>
+      ) : (
+        <div className="flex flex-col items-start gap-1 md:flex-row md:items-end md:justify-between md:gap-2">
+          {valueText}
+          <p
+            className={cn(
+              "shrink-0 whitespace-nowrap font-brand-mono text-[12px] md:text-[14px] leading-[1.42] font-bold uppercase tabular-nums",
+              deltaColor,
+            )}
+          >
+            {deltaLabel}
+          </p>
+        </div>
+      )}
     </article>
   );
 }

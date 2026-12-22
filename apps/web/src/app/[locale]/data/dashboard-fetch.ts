@@ -3,6 +3,7 @@ import {
   type DataApiResponse,
 } from "./data-config";
 import type { DataFetchErrorMessages } from "./dashboard-types";
+import { isDefiCoverageResponse } from "./defi-coverage-data";
 import { isStablecoinCoverageResponse } from "./stablecoin-coverage-data";
 import { isValidatorStatsResponse } from "./validator-stats-data";
 import { isGrpcFiltersResponse } from "./grpc-config";
@@ -30,6 +31,13 @@ export function fetchStablecoinCoverage(
   errorMessages: DataFetchErrorMessages,
 ) {
   return fetchValidated(url, errorMessages, isStablecoinCoverageResponse);
+}
+
+export function fetchDefiCoverage(
+  url: string,
+  errorMessages: DataFetchErrorMessages,
+) {
+  return fetchValidated(url, errorMessages, isDefiCoverageResponse);
 }
 
 export function fetchValidatorStats(

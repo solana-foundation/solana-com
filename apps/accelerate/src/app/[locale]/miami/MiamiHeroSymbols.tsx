@@ -11,8 +11,9 @@ import { getImagePath } from "@/config";
 export function MiamiHeroSymbols() {
   return (
     <div className="absolute inset-0 overflow-hidden">
-      {/* Centered reference container matching the 1440px design frame */}
-      <div className="absolute left-1/2 top-0 h-full w-[1440px] -translate-x-1/2">
+      {/* Centered reference container matching the 1440×932 design frame. It
+          stands on the hero's bottom edge once the hero is taller. */}
+      <div className="absolute left-1/2 top-[max(0px,calc(100%_-_932px))] h-[932px] w-[1440px] -translate-x-1/2">
         {/* Freedom Tower — centered, nearly full height */}
         <div
           className="absolute"

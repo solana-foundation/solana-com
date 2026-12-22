@@ -20,14 +20,14 @@ import {
 } from "@/lib/rpc/server";
 
 describe("RPC latency query options", () => {
-  it("defaults to TSW in Frankfurt", () => {
+  it("defaults to all TSW regions", () => {
     const options = parseRpcLatencyQueryOptions(
       new URLSearchParams("method=getTransactionRecent"),
     );
 
     expect(options.infra).toBe("tsw");
     expect(options.method).toBe("getTransactionRecent");
-    expect(options.region).toBe("fra");
+    expect(options.region).toBe("all");
     expect(options.timeframe).toBe("6h");
   });
 
@@ -89,6 +89,14 @@ describe("RPC latency query options", () => {
       expect(
         parseRpcLatencyQueryOptions(new URLSearchParams({ provider })).provider,
       ).toBe("carbium");
+    }
+  });
+
+  it("accepts ERPC provider filters", () => {
+    for (const provider of ["erpc", "eRPC", "ERPC"]) {
+      expect(
+        parseRpcLatencyQueryOptions(new URLSearchParams({ provider })).provider,
+      ).toBe("erpc");
     }
   });
 
@@ -168,13 +176,13 @@ describe("RPC latency query options", () => {
   });
 
   it.each(["lat", "latitude"])(
-    "falls back to TSW in Frankfurt for legacy %s links to NYC",
+    "falls back to all TSW regions for legacy %s links to NYC",
     (infra) => {
       const options = parseRpcLatencyQueryOptions(
         new URLSearchParams({ infra, region: "nyc" }),
       );
 
-      expect(options).toMatchObject({ infra: "tsw", region: "fra" });
+      expect(options).toMatchObject({ infra: "tsw", region: "all" });
     },
   );
 
@@ -199,11 +207,11 @@ describe("RPC latency query options", () => {
     ).toBe("pit");
     expect(
       parseRpcLatencyQueryOptions(new URLSearchParams("region=unknown")).region,
-    ).toBe("fra");
+    ).toBe("all");
     expect(
       parseRpcLatencyQueryOptions(new URLSearchParams("infra=aws&region=lax"))
         .region,
-    ).toBe("fra");
+    ).toBe("all");
   });
 });
 
@@ -594,15 +602,26 @@ describe("RPC latency cache identity", () => {
 
   it("scopes cached data to the RPC provider allowlist", () => {
     expect(getRpcLatencyCacheKey(config, {})).toContain(
-      "|alchemy,carbium,chainstack,fluxrpc,helius,quicknode,solanavibestation,triton|",
+      "|alchemy,carbium,chainstack,erpc,fluxrpc,helius,quicknode,solanavibestation,triton|",
     );
   });
 });
 
 describe("RPC Prometheus queries", () => {
-  it("threads the default TSW colo into latency queries", () => {
+  it("combines all regions within the selected infrastructure", () => {
     expect(buildRpcAvgLatencyQuery()).toContain('infra=~"tsw"');
-    expect(buildRpcAvgLatencyQuery()).toContain('region=~"fra2"');
+    expect(buildRpcAvgLatencyQuery()).not.toContain("region=");
+    const options = parseRpcLatencyQueryOptions(
+      new URLSearchParams("infra=aws&region=all"),
+    );
+    for (const buildQuery of [
+      buildRpcP95LatencyQuery,
+      buildRpcErrorRateQuery,
+      buildRpcErrorRateBreakdownQuery,
+    ]) {
+      expect(buildQuery(options)).toContain('infra=~"aws"');
+      expect(buildQuery(options)).not.toContain("region=");
+    }
     expect(buildRpcAvgLatencyQuery()).not.toContain("geo=");
   });
 

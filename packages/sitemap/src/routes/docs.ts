@@ -1,12 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { repoRoot } from "../constants";
+import { DEFAULT_LOCALE, LOCALES, repoRoot } from "../constants";
 import type { RouteGenerator } from "../types";
 import {
   createEntry,
   createLocalizedEntries,
   dedupeEntries,
-  getFileLastModified,
   normalizePath,
   walkFiles,
 } from "../utils";
@@ -41,7 +40,9 @@ function isNoindex(filePath: string) {
   const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(
     fs.readFileSync(filePath, "utf8"),
   );
-  return /^noindex:\s*true\s*$/m.test(frontmatter?.[1] ?? "");
+  return /^(?:noindex:[ \t]*true\b|robots:[ \t]*[^\n]*\bnoindex\b)/m.test(
+    frontmatter?.[1] ?? "",
+  );
 }
 
 function getLocalizedContentEntries(contentDir: string, baseRoute: string) {
@@ -51,10 +52,10 @@ function getLocalizedContentEntries(contentDir: string, baseRoute: string) {
 
   const entries = [];
 
-  for (const locale of fs.readdirSync(contentDir)) {
+  for (const locale of LOCALES) {
     const localeDir = path.join(contentDir, locale);
 
-    if (!fs.statSync(localeDir).isDirectory()) {
+    if (!fs.existsSync(localeDir)) {
       continue;
     }
 
@@ -66,11 +67,10 @@ function getLocalizedContentEntries(contentDir: string, baseRoute: string) {
       const relativePath = path.relative(localeDir, filePath);
       const routePath = toRoutePath(baseRoute, relativePath);
       const localizedPath =
-        locale === "en" ? routePath : `/${locale}${routePath}`;
+        locale === DEFAULT_LOCALE ? routePath : `/${locale}${routePath}`;
 
       entries.push(
         createEntry(localizedPath, {
-          lastModified: getFileLastModified(filePath),
           changeFrequency: "weekly",
           priority: routePath === baseRoute ? 0.8 : 0.7,
         }),
@@ -93,7 +93,6 @@ function getDefaultLocaleContentEntries(contentDir: string, baseRoute: string) {
       const routePath = toRoutePath(baseRoute, relativePath);
 
       return createEntry(routePath, {
-        lastModified: getFileLastModified(filePath),
         changeFrequency: "weekly",
         priority: routePath === baseRoute ? 0.8 : 0.7,
       });
@@ -117,10 +116,6 @@ export const docsRoutes: RouteGenerator = () => {
           priority: 0.8,
         }),
       ),
-      ...createLocalizedEntries("/developers/cookbook", {
-        changeFrequency: "weekly",
-        priority: 0.8,
-      }),
       ...createLocalizedEntries("/data", {
         changeFrequency: "daily",
         priority: 0.8,

@@ -38,8 +38,8 @@ import {
   getGrpcProviderItems,
   getGrpcTrendSeries,
   sortGrpcProviderItems,
-  defaultGrpcSortKey,
   grpcTableMetrics,
+  type GrpcSortDirection,
   type GrpcSortKey,
   type GrpcSortState,
   type GrpcProviderItem,
@@ -61,6 +61,8 @@ export function GrpcProviderExperience({
   timeframe,
   generatedAt,
   selectedProviders,
+  sortKey,
+  direction,
   isLoading,
   isRefreshing,
   onRegionChange,
@@ -68,6 +70,7 @@ export function GrpcProviderExperience({
   onStreamChange,
   onCommitmentChange,
   onProvidersChange,
+  onSortChange,
 }: {
   rows: MetricRow[];
   filters?: GrpcFiltersResponse;
@@ -78,6 +81,8 @@ export function GrpcProviderExperience({
   timeframe: RpcTimeframe;
   generatedAt?: string;
   selectedProviders: Set<string>;
+  sortKey: GrpcSortState;
+  direction: GrpcSortDirection;
   isLoading: boolean;
   isRefreshing: boolean;
   onRegionChange: (_region: string) => void;
@@ -85,14 +90,11 @@ export function GrpcProviderExperience({
   onStreamChange: (_stream: GrpcStream) => void;
   onCommitmentChange: (_commitment: GrpcCommitment) => void;
   onProvidersChange: (_providers: Set<string>) => void;
+  onSortChange: (_sort: GrpcSortState, _direction: GrpcSortDirection) => void;
 }) {
   const t = useTranslations("dataDashboard");
   const locale = useLocale();
   const [percentile, setPercentile] = useState<GrpcChartMetric>("P50");
-  const [sortKey, setSortKey] = useState<GrpcSortState>(defaultGrpcSortKey);
-  const [direction, setDirection] = useState<"ascending" | "descending">(
-    "ascending",
-  );
   const regions = filters
     ? getGrpcRegions(filters, cloudProvider)
     : region === "all"
@@ -123,14 +125,14 @@ export function GrpcProviderExperience({
   const allSelected = items.length > 0 && selectedCount === items.length;
 
   function updateSort(key: GrpcSortKey) {
-    if (key === sortKey)
-      setDirection((current) =>
-        current === "ascending" ? "descending" : "ascending",
-      );
-    else {
-      setSortKey(key);
-      setDirection(getGrpcSortDirection(key));
-    }
+    onSortChange(
+      key,
+      key !== sortKey
+        ? getGrpcSortDirection(key)
+        : direction === "ascending"
+          ? "descending"
+          : "ascending",
+    );
   }
 
   function compareButton(item: GrpcProviderItem) {
@@ -312,22 +314,16 @@ export function GrpcProviderExperience({
                 value={stream}
                 onChange={onStreamChange}
               />
-              {stream === "slot" ? (
-                <span className="font-brand-mono text-[11px] text-nd-mid-em-text">
-                  {t("controls.grpcAllSlotStatuses")}
-                </span>
-              ) : (
-                <FilterSelect
-                  ariaLabel={t("controls.grpcCommitmentAriaLabel")}
-                  label={t("controls.grpcCommitmentLabel")}
-                  options={grpcCommitmentOptions.filter(
-                    (option) =>
-                      !filters || filters.commitments.includes(option.value),
-                  )}
-                  value={commitment}
-                  onChange={onCommitmentChange}
-                />
-              )}
+              <FilterSelect
+                ariaLabel={t("controls.grpcCommitmentAriaLabel")}
+                label={t("controls.grpcCommitmentLabel")}
+                options={grpcCommitmentOptions.filter(
+                  (option) =>
+                    !filters || filters.commitments.includes(option.value),
+                )}
+                value={commitment}
+                onChange={onCommitmentChange}
+              />
               <span className="font-brand-mono text-[11px] uppercase text-nd-mid-em-text">
                 {t("grpcExperience.tableScope", { timeframe })}
               </span>
@@ -725,6 +721,7 @@ const grpcColumnMessageKeys = {
 
 const grpcMethodologyItems = [
   "setup",
+  "slots",
   "lag",
   "missRate",
   "winRate",

@@ -298,8 +298,8 @@ const walletRecords = {
     lastVerified: "2026-09-02",
   },
   bitget: {
-    name: "Bitget",
-    aliases: ["bitkeep"],
+    name: "Bitget Wallet",
+    aliases: ["bitget", "bitkeep"],
     category: "consumer",
     platforms: ["ios", "android", "chrome"],
     features: [
@@ -2036,25 +2036,6 @@ const walletRecords = {
     description:
       "Self-custody wallet for Solana and other networks with mobile apps and Chromium browser extensions, Google and Apple account recovery, gasless Solana transactions, and in-app crypto purchases plus bank cash-out for eligible US users",
     website: "https://phantom.com/",
-    icon: phantomIcon,
-    lastVerified: "2026-09-02",
-  },
-  "phantom-connect": {
-    name: "Phantom SDK",
-    companyId: "phantom",
-    aliases: ["phantom-embedded-wallets", "phantom-wallet-sdk"],
-    category: "infrastructure",
-    platforms: ["sdk"],
-    features: [
-      "non_custodial",
-      "open_source",
-      "private_key_infrastructure",
-      "solana_native",
-      "social_recovery",
-    ],
-    description:
-      "Client SDKs for Phantom wallet creation and signing in web and React Native apps, with Solana support and social login; new Portal applications and App IDs are currently paused",
-    website: "https://docs.phantom.com/wallet-sdks-overview",
     icon: phantomIcon,
     lastVerified: "2026-09-02",
   },

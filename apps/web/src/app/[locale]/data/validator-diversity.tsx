@@ -143,6 +143,7 @@ function DiversityPanel({
           tooltipDateFormat={epochTickFormat}
           valueLabel="Percent"
           xTickFormat={epochTickFormat}
+          zoomOutYAxis
         />
       )}
     </article>

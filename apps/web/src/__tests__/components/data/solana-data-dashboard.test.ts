@@ -25,6 +25,10 @@ import {
 } from "@/app/[locale]/data/dashboard-providers";
 import { mapDefaultOff } from "@/app/[locale]/data/dashboard-query";
 import {
+  parseGrpcSort,
+  parseGrpcSortDirection,
+} from "@/app/[locale]/data/grpc-provider-metrics";
+import {
   getNextSenderComparison,
   getSenderComparisonSeries,
   sortSenderProviderItems,
@@ -148,6 +152,54 @@ describe("provider query state", () => {
 
     expect(params.get("tab")).toBe("defi");
     expect(params.has("providers")).toBe(false);
+  });
+
+  it("carries the gRPC table's sort in the URL, and leaves the default order out of it", () => {
+    const params = new URLSearchParams("tab=grpc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "P50", grpcSortDirection: "ascending" },
+      availableProviders,
+    );
+    expect(params.get("sort")).toBe("p50");
+    expect(params.get("dir")).toBe("asc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "P50", grpcSortDirection: "descending" },
+      availableProviders,
+    );
+    expect(params.get("dir")).toBe("desc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "ranking", grpcSortDirection: "ascending" },
+      availableProviders,
+    );
+    expect(params.has("sort")).toBe(false);
+    expect(params.has("dir")).toBe(false);
+  });
+
+  it("reads a shared sort from the URL and ignores one it does not know", () => {
+    expect(parseGrpcSort("p50")).toBe("P50");
+    expect(parseGrpcSort("miss")).toBe("Miss Rate");
+    expect(parseGrpcSort("win")).toBe("Win Rate");
+    expect(parseGrpcSort("P50")).toBe("P50");
+    expect(parseGrpcSort("nonsense")).toBe("ranking");
+    expect(parseGrpcSort(null)).toBe("ranking");
+    expect(parseGrpcSortDirection("desc")).toBe("descending");
+    expect(parseGrpcSortDirection("sideways")).toBe("ascending");
+  });
+
+  it("drops the gRPC table's sort when moving to another tab", () => {
+    const params = new URLSearchParams("tab=grpc&sort=p95&dir=asc");
+
+    applyQueryUpdates(params, { tab: "network" }, availableProviders);
+
+    expect(params.get("tab")).toBe("network");
+    expect(params.has("sort")).toBe(false);
+    expect(params.has("dir")).toBe(false);
   });
 
   it("keeps the provider selection when the tab doesn't change", () => {
@@ -303,6 +355,13 @@ describe("available providers", () => {
       {
         date: "2026-06-01",
         metricName: "RPC Avg Latency",
+        providerName: "erpc",
+        unit: "Milliseconds",
+        value: 1,
+      },
+      {
+        date: "2026-06-01",
+        metricName: "RPC Avg Latency",
         providerName: "fluxrpc",
         unit: "Milliseconds",
         value: 1,
@@ -322,8 +381,15 @@ describe("available providers", () => {
       "Chainstack",
       "DeFiLlama",
       "Dune",
+      "ERPC",
       "FluxRPC",
     ]);
+  });
+
+  it("selects ERPC from links shared under its former eRPC label", () => {
+    expect(parseProviders("eRPC", ["Alchemy", "ERPC"])).toEqual(
+      new Set(["ERPC"]),
+    );
   });
 });
 
@@ -638,6 +704,107 @@ describe("KPI aggregation", () => {
     expect(
       getKpiValue(latencyChart, rows, selectedProviders, "minimum").value,
     ).toBe(40);
+  });
+});
+
+describe("KPI day with at least half of the providers", () => {
+  const row = (
+    date: string,
+    providerName: ProviderName,
+    value: number,
+  ): MetricRow => ({
+    date: `${date}T00:00:00.000Z`,
+    metricName: "RPC Avg Latency",
+    providerName,
+    unit: "Milliseconds",
+    value,
+  });
+  // Four providers have data. Jun 3 has one provider, Jun 2 has two, Jun 1 has four.
+  const rows: MetricRow[] = [
+    row("2026-06-01", "Alchemy", 100),
+    row("2026-06-01", "Helius", 100),
+    row("2026-06-01", "QuickNode", 100),
+    row("2026-06-01", "Triton", 100),
+    row("2026-06-02", "Alchemy", 110),
+    row("2026-06-02", "Helius", 130),
+    row("2026-06-03", "Alchemy", 500),
+  ];
+  const selectedProviders = new Set<ProviderName>([
+    "Alchemy",
+    "Helius",
+    "QuickNode",
+    "Triton",
+  ]);
+
+  it("keeps the latest day from any provider by default", () => {
+    const kpi = getKpiValue(latencyChart, rows, selectedProviders);
+
+    expect(kpi.value).toBe(500);
+    expect(kpi.date?.toISOString()).toBe("2026-06-03T00:00:00.000Z");
+    expect(kpi.previousDate?.toISOString()).toBe("2026-06-02T00:00:00.000Z");
+  });
+
+  it("skips days on which fewer than half of the providers reported", () => {
+    const kpi = getKpiValue(latencyChart, rows, selectedProviders, "median", {
+      requireHalfOfProviders: true,
+    });
+
+    expect(kpi.value).toBe(120);
+    expect(kpi.delta).toBeCloseTo(0.2);
+    expect(kpi.date?.toISOString()).toBe("2026-06-02T00:00:00.000Z");
+    expect(kpi.previousDate?.toISOString()).toBe("2026-06-01T00:00:00.000Z");
+  });
+
+  it("counts only the selected providers", () => {
+    const kpi = getKpiValue(
+      latencyChart,
+      rows,
+      new Set<ProviderName>(["Alchemy", "Helius"]),
+      "median",
+      { requireHalfOfProviders: true },
+    );
+
+    expect(kpi.date?.toISOString()).toBe("2026-06-03T00:00:00.000Z");
+    expect(kpi.value).toBe(500);
+  });
+
+  it("counts only selected providers that have data for the chart", () => {
+    // QuickNode and Triton are selected but have no rows, so half of the two
+    // providers with data is enough. Counting all four would pick Jun 1.
+    const kpi = getKpiValue(
+      latencyChart,
+      [
+        row("2026-06-01", "Alchemy", 100),
+        row("2026-06-01", "Helius", 100),
+        row("2026-06-02", "Alchemy", 110),
+      ],
+      selectedProviders,
+      "median",
+      { requireHalfOfProviders: true },
+    );
+
+    expect(kpi.date?.toISOString()).toBe("2026-06-02T00:00:00.000Z");
+    expect(kpi.previousDate?.toISOString()).toBe("2026-06-01T00:00:00.000Z");
+    expect(kpi.value).toBe(110);
+  });
+
+  it("falls back to the latest day when no day reaches half", () => {
+    // Four providers with data, but each day has only one of them.
+    const kpi = getKpiValue(
+      latencyChart,
+      [
+        row("2026-06-01", "Alchemy", 100),
+        row("2026-06-02", "Helius", 120),
+        row("2026-06-03", "QuickNode", 90),
+        row("2026-06-04", "Triton", 80),
+      ],
+      selectedProviders,
+      "median",
+      { requireHalfOfProviders: true },
+    );
+
+    expect(kpi.date?.toISOString()).toBe("2026-06-04T00:00:00.000Z");
+    expect(kpi.value).toBe(80);
   });
 });
 

@@ -8,6 +8,10 @@ import type {
   GrpcStream,
   GrpcCommitment,
 } from "@/app/[locale]/data/grpc-config";
+import type {
+  GrpcSortDirection,
+  GrpcSortState,
+} from "@/app/[locale]/data/grpc-provider-metrics";
 import { GrpcProviderExperience } from "@/app/[locale]/data/grpc-provider-experience";
 
 class ResizeObserverStub {
@@ -126,10 +130,15 @@ function renderExperience(
     stream: "transaction",
     commitment: "processed",
   },
+  sort: { key: GrpcSortState; direction: GrpcSortDirection } = {
+    key: "ranking",
+    direction: "ascending",
+  },
 ) {
   const onRegionChange = vi.fn();
   const onCloudProviderChange = vi.fn();
   const onProvidersChange = vi.fn();
+  const onSortChange = vi.fn();
   render(
     <NextIntlClientProvider locale="en" messages={messages}>
       <GrpcProviderExperience
@@ -152,6 +161,8 @@ function renderExperience(
         timeframe="6h"
         generatedAt="2026-10-26T20:10:00.000Z"
         selectedProviders={selectedProviders}
+        sortKey={sort.key}
+        direction={sort.direction}
         isLoading={false}
         isRefreshing={false}
         onRegionChange={onRegionChange}
@@ -159,10 +170,16 @@ function renderExperience(
         onStreamChange={vi.fn()}
         onCommitmentChange={vi.fn()}
         onProvidersChange={onProvidersChange}
+        onSortChange={onSortChange}
       />
     </NextIntlClientProvider>,
   );
-  return { onRegionChange, onCloudProviderChange, onProvidersChange };
+  return {
+    onRegionChange,
+    onCloudProviderChange,
+    onProvidersChange,
+    onSortChange,
+  };
 }
 
 describe("gRPC provider experience", () => {
@@ -206,9 +223,35 @@ describe("gRPC provider experience", () => {
     ).toBeInTheDocument();
     expect(within(table).getAllByRole("row")[1]).toHaveTextContent("0s");
     expect(within(table).getAllByRole("row")[2]).toHaveTextContent("1.5m");
+  });
+
+  it("asks for the clicked column, then for the opposite direction on a second click", () => {
+    const { onSortChange } = renderExperience();
+    const table = screen.getByRole("table");
     fireEvent.click(within(table).getByRole("button", { name: "P50" }));
-    expect(within(table).getAllByRole("row")[1]).toHaveTextContent("Helius");
-    fireEvent.click(within(table).getByRole("button", { name: "P50" }));
+    expect(onSortChange).toHaveBeenLastCalledWith("P50", "ascending");
+
+    const sorted = renderExperience(undefined, undefined, {
+      key: "P50",
+      direction: "ascending",
+    });
+    const sortedTable = screen.getAllByRole("table")[1];
+    expect(within(sortedTable).getAllByRole("row")[1]).toHaveTextContent(
+      "Helius",
+    );
+    expect(
+      within(sortedTable).getByRole("columnheader", { name: "P50" }),
+    ).toHaveAttribute("aria-sort", "ascending");
+    fireEvent.click(within(sortedTable).getByRole("button", { name: "P50" }));
+    expect(sorted.onSortChange).toHaveBeenLastCalledWith("P50", "descending");
+  });
+
+  it("orders the table by a sort chosen before it rendered, as a shared link does", () => {
+    renderExperience(undefined, undefined, {
+      key: "P50",
+      direction: "descending",
+    });
+    const table = screen.getByRole("table");
     expect(within(table).getAllByRole("row")[1]).toHaveTextContent("Alchemy");
   });
 
@@ -225,15 +268,20 @@ describe("gRPC provider experience", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("shows all slot statuses without a commitment selector when viewing slots", () => {
+  it("keeps the commitment selector enabled when viewing slots and explains slot classification", () => {
     renderExperience(undefined, { stream: "slot", commitment: "finalized" });
     expect(
       screen.getByRole("combobox", { name: "gRPC stream" }),
     ).toHaveTextContent("Slot");
     expect(
-      screen.queryByRole("combobox", { name: "gRPC commitment" }),
-    ).not.toBeInTheDocument();
-    expect(screen.getByText("All slot statuses")).toBeInTheDocument();
+      screen.getByRole("combobox", { name: "gRPC commitment" }),
+    ).toHaveTextContent("Finalized");
+    expect(screen.getByText("Slot updates")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Each provider's single slot stream emits every status. Shred and execution updates (FirstShredReceived, CreatedBank, Completed, Processed, and Dead) count under Processed; Confirmed and Finalized count under Finalized.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("lets table buttons select providers", () => {
@@ -297,7 +345,7 @@ describe("gRPC provider experience", () => {
   });
 
   it("shows miss rates and switches the comparison to miss rate over time", () => {
-    renderExperience();
+    const { onSortChange } = renderExperience();
     const table = screen.getByRole("table");
     const providerRows = within(table).getAllByRole("row").slice(1);
     expect(within(providerRows[0]).getAllByRole("cell")[5]).toHaveTextContent(
@@ -307,9 +355,7 @@ describe("gRPC provider experience", () => {
       /^0\.25%$/,
     );
     fireEvent.click(within(table).getByRole("button", { name: "Miss rate" }));
-    expect(
-      within(table).getByRole("columnheader", { name: "Miss rate" }),
-    ).toHaveAttribute("aria-sort", "ascending");
+    expect(onSortChange).toHaveBeenLastCalledWith("Miss Rate", "ascending");
     const controls = screen.getByRole("group", { name: "Chart metric" });
     fireEvent.click(
       within(controls).getByRole("button", { name: "Miss rate" }),
@@ -326,11 +372,11 @@ describe("gRPC provider experience", () => {
   });
 
   it("shows win rates with their sample size, sorts them best first and charts them", () => {
-    renderExperience();
+    const { onSortChange } = renderExperience();
     const table = screen.getByRole("table");
     const winRateCell = (row: HTMLElement) =>
       within(row).getAllByRole("cell")[6];
-    let providerRows = within(table).getAllByRole("row").slice(1);
+    const providerRows = within(table).getAllByRole("row").slice(1);
     expect(providerRows[0]).toHaveTextContent("Helius");
     expect(winRateCell(providerRows[0])).toHaveTextContent(
       /^75%of 4,000 comparisons$/,
@@ -339,15 +385,27 @@ describe("gRPC provider experience", () => {
       /^25%of 3,500 comparisons$/,
     );
     fireEvent.click(within(table).getByRole("button", { name: "Win rate" }));
+    expect(onSortChange).toHaveBeenLastCalledWith("Win Rate", "descending");
+
+    const sorted = renderExperience(undefined, undefined, {
+      key: "Win Rate",
+      direction: "descending",
+    });
+    const sortedTable = screen.getAllByRole("table")[1];
     expect(
-      within(table).getByRole("columnheader", { name: "Win rate" }),
+      within(sortedTable).getByRole("columnheader", { name: "Win rate" }),
     ).toHaveAttribute("aria-sort", "descending");
-    providerRows = within(table).getAllByRole("row").slice(1);
-    expect(providerRows[0]).toHaveTextContent("Helius");
-    fireEvent.click(within(table).getByRole("button", { name: "Win rate" }));
-    providerRows = within(table).getAllByRole("row").slice(1);
-    expect(providerRows[0]).toHaveTextContent("Alchemy");
-    const controls = screen.getByRole("group", { name: "Chart metric" });
+    expect(within(sortedTable).getAllByRole("row")[1]).toHaveTextContent(
+      "Helius",
+    );
+    fireEvent.click(
+      within(sortedTable).getByRole("button", { name: "Win rate" }),
+    );
+    expect(sorted.onSortChange).toHaveBeenLastCalledWith(
+      "Win Rate",
+      "ascending",
+    );
+    const controls = screen.getAllByRole("group", { name: "Chart metric" })[0];
     fireEvent.click(within(controls).getByRole("button", { name: "Win rate" }));
     expect(
       screen.getByRole("heading", { name: "Win rate over time" }),

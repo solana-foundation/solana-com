@@ -23,6 +23,7 @@ import {
   parseGrpcCommitment,
   parseGrpcTimeframe,
 } from "./grpc-config";
+import { parseGrpcSort, parseGrpcSortDirection } from "./grpc-provider-metrics";
 
 export function useDashboardQueryParams() {
   const [queryString, setQueryString] = useState("");
@@ -71,6 +72,8 @@ export function useDashboardQueryParams() {
     grpcCloudProvider: searchParams.get("cloud") || "all",
     grpcStream: parseGrpcStream(searchParams.get("stream")),
     grpcCommitment: parseGrpcCommitment(searchParams.get("commitment")),
+    grpcSort: parseGrpcSort(searchParams.get("sort")),
+    grpcSortDirection: parseGrpcSortDirection(searchParams.get("dir")),
     setQueryString,
   };
 }

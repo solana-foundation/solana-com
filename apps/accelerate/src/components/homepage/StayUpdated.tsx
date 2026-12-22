@@ -16,7 +16,12 @@ const ITERABLE_ACTION_URL = getIterableActionUrl(SOLANA_NEWSLETTER_FORM_ID);
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export function StayUpdated() {
+export function StayUpdated({
+  placement = "homepage_stay_updated",
+}: {
+  /** Analytics placement for the lead event. */
+  placement?: string;
+} = {}) {
   const t = useTranslations("accelerate.homepage");
   const [email, setEmail] = useState("");
   const [consent, setConsent] = useState(false);
@@ -55,14 +60,14 @@ export function StayUpdated() {
           appName: "accelerate",
           leadType: "newsletter",
           formId: "solana_newsletter",
-          placement: "homepage_stay_updated",
+          placement,
         });
       } catch {
         setStatus("error");
         setErrorMsg(t("stayUpdated.error"));
       }
     },
-    [consent, email, t],
+    [consent, email, placement, t],
   );
 
   const handleEmailChange = useCallback((e: ChangeEvent<HTMLInputElement>) => {
@@ -72,7 +77,10 @@ export function StayUpdated() {
   }, []);
 
   return (
-    <section className="relative overflow-hidden bg-black py-16 lg:py-24">
+    <section
+      id="stay-updated"
+      className="relative overflow-hidden bg-black py-16 lg:py-24"
+    >
       <div className="pointer-events-none absolute inset-0 opacity-25">
         <Image
           src={getImagePath("/images/homepage/acc-hero-bg.webp")}

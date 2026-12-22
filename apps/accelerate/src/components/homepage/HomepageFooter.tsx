@@ -70,7 +70,7 @@ export function HomepageFooter() {
                 href="/accelerate/miami"
                 className="text-[20px] font-semibold uppercase leading-none tracking-[1px] text-white transition-colors hover:text-white/80"
               >
-                {t("nav.miami")}
+                {t("nav.miami2026Recap")}
               </Link>
             </div>
           </div>

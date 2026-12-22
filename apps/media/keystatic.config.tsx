@@ -39,6 +39,43 @@ export const githubStorage: GitHubConfig["storage"] = {
 
 const DEFAULT_AUTHOR = "solana-foundation";
 
+/**
+ * The SIMDs behind an upgrade article, or the ones in a protocol version
+ * that no article covers. /upgrades lists them behind a disclosure, so the
+ * page reads in plain language and the proposals stay one click away.
+ */
+function simdsField(label: string, description: string) {
+  return fields.array(
+    fields.object({
+      number: fields.text({
+        label: "Number",
+        description: 'Zero-padded, e.g. "SIMD-0326".',
+        validation: {
+          isRequired: true,
+          pattern: { regex: /^SIMD-\d{4}$/, message: "Use SIMD-0000" },
+        },
+      }),
+      title: fields.text({
+        label: "Title",
+        description: "The proposal's title, shortened if needed.",
+        validation: { isRequired: true },
+      }),
+      url: fields.text({
+        label: "Link",
+        description: "The proposal, or its pull request while it is open.",
+      }),
+    }),
+    {
+      label,
+      description,
+      itemLabel: (props) =>
+        [props.fields.number.value, props.fields.title.value]
+          .filter(Boolean)
+          .join(": ") || "SIMD",
+    },
+  );
+}
+
 const defaultAuthorRelationship = () => {
   const author = fields.relationship({
     label: "Author",
@@ -230,6 +267,10 @@ export default config({
             itemLabel: (props) => props.fields.value.value || "Metric",
           },
         ),
+        simds: simdsField(
+          "SIMDs",
+          "The proposals this article covers. /upgrades lists them under All SIMDs at the end of the version, each linking to this article. Link each one in the article body as well.",
+        ),
         additionalResources: fields.array(
           fields.object({
             label: fields.text({
@@ -406,6 +447,16 @@ export default config({
           ],
           defaultValue: "planned",
         }),
+        tentative: fields.checkbox({
+          label: "To Be Decided",
+          description:
+            "Check while the version's scope is still undecided. /upgrades dims the whole version and labels it To be decided.",
+          defaultValue: false,
+        }),
+        simds: simdsField(
+          "Other SIMDs",
+          "SIMDs in this version that no upgrade article covers. /upgrades lists them, with every article's SIMDs, under All SIMDs at the end of the version.",
+        ),
         overview: fields.relationship({
           label: "Overview Article",
           collection: "upgrades",

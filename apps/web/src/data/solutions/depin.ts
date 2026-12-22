@@ -111,6 +111,10 @@ export const LOGOS = [
     alt: "",
   },
   {
+    src: "/src/img/logos-eco/sentinel.png",
+    alt: "Sentinel",
+  },
+  {
     src: "/src/img/logos-eco/wayru.png",
     alt: "Wayru",
   },

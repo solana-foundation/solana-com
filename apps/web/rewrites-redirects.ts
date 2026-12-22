@@ -6,6 +6,7 @@ import {
   BREAKPOINT_APP_URL,
   BREAKPOINT_BADGE_URL,
   BUILDER_APP_URL,
+  QUANTUM_READINESS_URL,
 } from "./apps-urls";
 import { locales } from "@workspace/i18n/config";
 
@@ -661,9 +662,51 @@ const chainMigrationRedirects: RedirectInput[] = [
   },
 ];
 
+/**
+ * The Quantum Readiness Challenges site is English only, like the badge site.
+ * It first launched at /quantum/readiness-challenge (no "s"); those links move too.
+ */
+const quantumReadinessLocaleRedirects: LocaleRedirect[] = [
+  {
+    source: "/quantum/readiness-challenge",
+    destination: "/quantum/readiness-challenges",
+    locale: false,
+    permanent: true,
+  },
+  {
+    source: "/quantum/readiness-challenge/:path*",
+    destination: "/quantum/readiness-challenges/:path*",
+    locale: false,
+    permanent: true,
+  },
+  {
+    source: `/:locale(${LOCALE_REGEX})/quantum/readiness-challenges`,
+    destination: "/quantum/readiness-challenges",
+    locale: false,
+    permanent: false,
+  },
+  {
+    source: `/:locale(${LOCALE_REGEX})/quantum/readiness-challenges/:path*`,
+    destination: "/quantum/readiness-challenges/:path*",
+    locale: false,
+    permanent: false,
+  },
+];
+
 export default {
   rewrites: {
     beforeFiles: [
+      // Quantum Readiness Challenges (a separate Vercel project, path kept)
+      {
+        source: "/quantum/readiness-challenges",
+        destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenges`,
+        locale: false,
+      },
+      {
+        source: "/quantum/readiness-challenges/:path*",
+        destination: `${QUANTUM_READINESS_URL}/quantum/readiness-challenges/:path*`,
+        locale: false,
+      },
       // Breakpoint badge site, before the Breakpoint app's catch-all below
       {
         source: "/breakpoint/badge",
@@ -2345,5 +2388,7 @@ export default {
         "/developers/cookbook/development/using-mainnet-accounts-programs",
       destination: "/docs/intro/installation/surfpool-cli-basics",
     },
-  ]).concat(breakpointBadgeLocaleRedirects),
+  ])
+    .concat(breakpointBadgeLocaleRedirects)
+    .concat(quantumReadinessLocaleRedirects),
 };

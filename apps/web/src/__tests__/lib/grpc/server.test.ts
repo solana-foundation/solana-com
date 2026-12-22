@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildGrpcConnectionQuery,
   buildGrpcDataQuery,
+  buildGrpcWinQuery,
   getGrpcConfig,
   getGrpcFilters,
   getGrpcMetricRows,
@@ -704,6 +705,22 @@ describe("gRPC benchmark", () => {
     expect(filters.providers).toEqual(["Helius"]);
   });
 
+  it("leaves retired providers out of the filters, rollups, wins and connection events", async () => {
+    const filter = "lower(provider) NOT IN ('chainstack')";
+    expect(buildGrpcDataQuery()).toContain(`AND ${filter}`);
+    expect(buildGrpcWinQuery()).toContain(`AND ${filter}`);
+    // Both the lookback subquery and the transitions scan.
+    expect(buildGrpcConnectionQuery().split(`AND ${filter}`)).toHaveLength(3);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify({ data: [] })));
+    vi.stubGlobal("fetch", fetchMock);
+    await getGrpcFilters(config);
+    expect(fetchMock.mock.calls[0][1].body).toContain(
+      `kind = 'provider' AND ${filter}`,
+    );
+  });
+
   it("applies the cloud parameter to latency and connection metrics", async () => {
     const fetchMock = vi
       .fn()
@@ -727,7 +744,7 @@ describe("gRPC benchmark", () => {
   });
 
   it.each(["slot", "all"])(
-    "uses the single slot stream in the finalized %s view",
+    "filters slot rollups by commitment while keeping shared slot connection history in the finalized %s view",
     async (stream) => {
       const fetchMock = vi
         .fn()
@@ -740,13 +757,22 @@ describe("gRPC benchmark", () => {
       );
       await getGrpcMetricRows(config, options, now, true);
       expect(fetchMock).toHaveBeenCalledTimes(3);
-      for (const [url, init] of fetchMock.mock.calls) {
+      const [rollupCall, winCall, connectionCall] = fetchMock.mock.calls;
+      for (const [url, init] of [rollupCall, winCall]) {
         expect(url.searchParams.get("param_stream")).toBe(stream);
         expect(url.searchParams.get("param_commitment")).toBe("finalized");
-        expect(init.body).toContain(
-          "((data_type = 'slot' AND commitment = 'processed') OR (data_type != 'slot' AND commitment = {commitment:String}))",
+        expect(init.body).toContain("AND commitment = {commitment:String}");
+        expect(init.body).not.toContain(
+          "(data_type = 'slot' AND commitment = 'processed')",
         );
       }
+      expect(connectionCall[0].searchParams.get("param_stream")).toBe(stream);
+      expect(connectionCall[0].searchParams.get("param_commitment")).toBe(
+        "finalized",
+      );
+      expect(connectionCall[1].body).toContain(
+        "((data_type = 'slot' AND commitment = 'processed') OR (data_type != 'slot' AND commitment = {commitment:String}))",
+      );
     },
   );
 

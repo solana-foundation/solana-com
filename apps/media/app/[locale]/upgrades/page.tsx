@@ -11,6 +11,7 @@ import {
   type UpgradeListItem,
 } from "@/lib/upgrades/group-by-release";
 import { getReleases } from "@/lib/upgrades/releases";
+import { normalizeSimds } from "@/lib/upgrades/simds";
 import UpgradesClientPage from "./client-page";
 
 export const revalidate = 300;
@@ -96,6 +97,7 @@ async function getPublishedUpgrades(): Promise<UpgradeListItem[]> {
         release: toStringValue(entry.release) || null,
         order: typeof entry.order === "number" ? entry.order : null,
         phases: normalizePhases(entry.phases),
+        simds: normalizeSimds(entry.simds),
       } satisfies UpgradeListItem;
     }),
   );

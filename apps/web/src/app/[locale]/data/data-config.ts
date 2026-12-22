@@ -93,7 +93,8 @@ export type RpcTimeframe = (typeof rpcTimeframeOptions)[number]["value"];
 export type ProviderName = string;
 
 export const defaultRpcInfra = "tsw" satisfies RpcLatencyInfra;
-export const defaultRpcRegion = "fra" satisfies RpcLatencyRegion;
+export type RpcRegionSelection = RpcLatencyRegion | "all";
+export const defaultRpcRegion = "all" satisfies RpcRegionSelection;
 export const defaultRpcMethod = "getLatestBlockhash" satisfies RpcLatencyMethod;
 export const defaultRpcTimeframe = "6h" satisfies RpcTimeframe;
 
@@ -291,17 +292,6 @@ export function getRpcRegionOptions(
   );
 }
 
-export function getDefaultRpcRegion(
-  infra: RpcLatencyInfra,
-  regionsByInfra = fallbackRpcRegionsByInfra,
-): RpcLatencyRegion {
-  const options = getRpcRegionOptions(infra, regionsByInfra);
-
-  return options.some((option) => option.value === defaultRpcRegion)
-    ? defaultRpcRegion
-    : (options[0]?.value ?? defaultRpcRegion);
-}
-
 export function parseRpcInfra(value: string | null | undefined) {
   const normalizedValue = normalizeRpcInfraParam(value);
 
@@ -318,13 +308,13 @@ export function parseRpcMethod(value: string | null | undefined) {
 export function parseRpcRegion(
   value: string | null | undefined,
   infra: RpcLatencyInfra,
-) {
+): RpcRegionSelection {
   const normalizedValue = normalizeRpcRegionParam(value);
   const matchingRegion = getRpcRegionOptions(infra).find(
     (option) => option.value === normalizedValue,
   );
 
-  return matchingRegion?.value ?? getDefaultRpcRegion(infra);
+  return matchingRegion?.value ?? defaultRpcRegion;
 }
 
 export function parseRpcTimeframe(value: string | null | undefined) {
@@ -534,7 +524,6 @@ export const providerColors: Record<string, string> = {
   Allium: "#DFA3DA",
   Alchemy: "#2196F3",
   Astralane: "#EAB308",
-  Artemis: "#14F195",
   BlockRazor: "#FACC15",
   Blockworks: "#E32EE9",
   bloXroute: "#86EFAC",
@@ -542,6 +531,7 @@ export const providerColors: Record<string, string> = {
   Chainstack: "#7B61FF",
   DeFiLlama: "#3B8CFF",
   Dune: "#F75F47",
+  ERPC: "#E5E7EB",
   FluxRPC: "#ff3ed2ff",
   Helius: "#E84125",
   Jito: "#A78BFA",
@@ -567,6 +557,9 @@ const providerAliases: Record<string, ProviderName> = {
   chainstack: "Chainstack",
   DefiLama: "DeFiLlama",
   DefiLlama: "DeFiLlama",
+  erpc: "ERPC",
+  // Former label, kept so shared ?providers=eRPC links still select it.
+  eRPC: "ERPC",
   fluxrpc: "FluxRPC",
   helius: "Helius",
   jito: "Jito",
@@ -642,10 +635,6 @@ export const chartDefinitions = [
         provider: "Allium",
         description:
           "Net mints minus burns, excluding treasury and locked balances.",
-      },
-      {
-        provider: "Artemis",
-        description: "Circulating stablecoin supply on Solana.",
       },
       {
         provider: "Birdeye",
@@ -801,13 +790,6 @@ export const chartDefinitions = [
     aggregation: "avg",
     seriesField: "provider",
     periodViews: averagePeriodViews,
-    methodology: [
-      {
-        provider: "Artemis",
-        description:
-          "Distinct signers of successful transactions, not just fee payers, capturing fee-sponsored users.",
-      },
-    ],
   },
   {
     id: "sol-price",
@@ -931,7 +913,7 @@ export const chartDefinitions = [
   {
     id: "dex-volume",
     tab: "defi",
-    title: "DEX Volume",
+    title: "Filtered DEX Volume",
     valueLabel: "USD",
     metrics: ["DEX Volume"],
     aggregation: "avg",
@@ -940,7 +922,8 @@ export const chartDefinitions = [
     methodology: [
       {
         provider: "Allium",
-        description: "USD notional value of all Solana spot DEX trades.",
+        description:
+          "USD notional value of Solana spot DEX trades after Allium's wash-trading filter.",
       },
       {
         provider: "DeFiLlama",
@@ -951,6 +934,28 @@ export const chartDefinitions = [
         provider: "Token Terminal",
         description:
           "DEX trade volume varies by indexed venues, pricing, and filtering methodology.",
+      },
+    ],
+  },
+  {
+    id: "unfiltered-dex-volume",
+    tab: "defi",
+    title: "Unfiltered DEX Volume",
+    valueLabel: "USD",
+    metrics: ["Unfiltered DEX Volume"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
+    methodology: [
+      {
+        provider: "Allium",
+        description:
+          "USD notional value of all Solana spot DEX trades, with no wash-trading filter.",
+      },
+      {
+        provider: "Token Terminal",
+        description:
+          "All indexed swap hops without wash-trading exclusions, priced at the daily input-token price.",
       },
     ],
   },
@@ -968,6 +973,23 @@ export const chartDefinitions = [
         provider: "Allium",
         description:
           "Unique Solana DEX swap transactions; multi-hop swaps count once.",
+      },
+    ],
+  },
+  {
+    id: "dex-traders",
+    tab: "defi",
+    title: "DEX Traders",
+    valueLabel: "Count",
+    metrics: ["DEX Traders"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: averagePeriodViews,
+    methodology: [
+      {
+        provider: "Allium",
+        description:
+          "Unique Solana DEX swap initiators; no bot filter applied.",
       },
     ],
   },
@@ -993,23 +1015,6 @@ export const chartDefinitions = [
         provider: "DeFiLlama",
         description:
           "Spot DEX protocols with volume adapters and non-zero Solana trading activity.",
-      },
-    ],
-  },
-  {
-    id: "dex-traders",
-    tab: "defi",
-    title: "DEX Traders",
-    valueLabel: "Count",
-    metrics: ["DEX Traders"],
-    aggregation: "avg",
-    seriesField: "provider",
-    periodViews: averagePeriodViews,
-    methodology: [
-      {
-        provider: "Allium",
-        description:
-          "Unique Solana DEX swap initiators; no bot filter applied.",
       },
     ],
   },

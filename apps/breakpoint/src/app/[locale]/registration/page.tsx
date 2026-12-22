@@ -12,15 +12,25 @@ export async function generateMetadata({
   params: Promise<{ locale: string }>;
 }): Promise<Metadata> {
   const { locale } = await params;
-  const t = await getTranslations({ locale, namespace: "breakpoint.pages" });
-  return getPageMetadata(locale, {
+  const t = await getTranslations({
+    locale,
+    namespace: "breakpoint.pages.registration.next",
+  });
+  const title = t("heroTitle", { year: NEXT_EDITION.year });
+  const metadata = await getPageMetadata(locale, {
     path: "/registration",
-    title: t("registration.title"),
-    description: t("registration.next.metadataDescription", {
+    title,
+    description: t("metadataDescription", {
       year: NEXT_EDITION.year,
       price: NEXT_EDITION.flashSalePrice,
     }),
   });
+  return {
+    ...metadata,
+    title: { absolute: title },
+    openGraph: { ...metadata.openGraph, title },
+    twitter: { ...metadata.twitter, title },
+  };
 }
 
 export default async function LocaleRegistrationPage({
