@@ -1,6 +1,6 @@
 ---
 title: トランザクション
-description: トランザクションを処理するためのメソッド
+description: トランザクションを扱うためのメソッド
 ---
 
 ## send_transaction
@@ -9,7 +9,7 @@ description: トランザクションを処理するためのメソッド
 pub fn send_transaction(&mut self, tx: impl Into<VersionedTransaction>) -> Result<TransactionMetadata, FailedTransactionMetadata>
 ```
 
-トランザクションを実行し、状態を変更します。
+トランザクションを実行し、ステートを変更します。
 
 ```rust
 let tx = Transaction::new_signed_with_payer(
@@ -38,12 +38,12 @@ match svm.send_transaction(tx) {
 pub fn simulate_transaction(&self, tx: impl Into<VersionedTransaction>) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata>
 ```
 
-状態を変更せずにトランザクションをシミュレートします。
+ステートを変更せずにトランザクションをシミュレートします。
 
-`SimulatedTransactionInfo` を返します。これには以下が含まれます：
+次の内容を含む `SimulatedTransactionInfo` を返します:
 
 - `meta`: トランザクションのメタデータ（ログ、コンピュートユニット、署名など）
-- `post_accounts`: シミュレーション後のアカウント状態
+- `post_accounts`: シミュレーション後のアカウントの状態
 
 ```rust
 // State before simulation
@@ -61,6 +61,7 @@ if let Ok(sim_info) = result {
     println!("Compute units: {}", sim_info.meta.compute_units_consumed);
 
     // Can inspect post_accounts to see what would change
+    // (needs `use solana_sdk::account::ReadableAccount;` for `.lamports()`)
     for (pubkey, account) in sim_info.post_accounts {
         println!("Account {} would have {} lamports", pubkey, account.lamports());
     }
@@ -70,14 +71,14 @@ if let Ok(sim_info) = result {
 }
 ```
 
-## シミュレーションを使用するタイミング
+## シミュレーションを使用する場面
 
-`simulate_transaction()` の用途：
+`simulate_transaction()` は次の目的で使用します:
 
-- 状態を変更せずにトランザクションの有効性をテストする
+- ステートを変更せずにトランザクションの有効性をテストする
 - コンピュートユニットの消費量を確認する
-- コミットなしでトランザクションログを検証する
-- エラー処理パスをテストする
+- コミットせずにトランザクションログを検証する
+- エラー処理のパスをテストする
 
 ```rust
 // Test if transaction would succeed
@@ -100,20 +101,41 @@ match result {
 
 ## エラーケースのテスト
 
+ここでは、`invalid_tx` の手数料を、それを負担できないアカウントが支払う設定になっています。1,000 lamports しか保有していない支払者は `InsufficientFundsForFee` で失敗し、そもそも存在しない支払者はそれより前の段階で `AccountNotFound` により失敗します。
+
 ```rust
+use solana_sdk::{account::Account, transaction::TransactionError};
+
+// A payer with too few lamports to pay the fee
+let poor_payer = Keypair::new();
+svm.set_account(poor_payer.pubkey(), Account {
+    lamports: 1_000,
+    data: vec![],
+    owner: Pubkey::default(),
+    executable: false,
+    rent_epoch: 0,
+}).unwrap();
+
+let invalid_tx = Transaction::new_signed_with_payer(
+    &[instruction],
+    Some(&poor_payer.pubkey()),
+    &[&poor_payer],
+    svm.latest_blockhash(),
+);
+
 // Simulate expected failure
 let result = svm.simulate_transaction(invalid_tx);
 assert!(result.is_err());
 
 match result.unwrap_err().err {
-    TransactionError::InsufficientFundsForFee => {
+    TransactionError::InsufficientFundsForFee | TransactionError::AccountNotFound => {
         println!("Expected error occurred");
     }
     _ => panic!("Unexpected error"),
 }
 ```
 
-## 状態は変更されません
+## ステートは変更されない
 
 ```rust
 let balance_before = svm.get_balance(&pubkey).unwrap_or(0);
@@ -129,9 +151,7 @@ assert_eq!(svm.get_balance(&pubkey).unwrap_or(0), balance_before);
 
 ## トランザクションのメタデータ
 
-`send_transaction()` は `TransactionMetadata` を直接返しますが、
-`simulate_transaction()` は `SimulatedTransactionInfo` を返し、これには
-`meta: TransactionMetadata` が含まれます：
+`send_transaction()` は `TransactionMetadata` を直接返します。一方、`simulate_transaction()` は `SimulatedTransactionInfo` を返し、その中に `meta: TransactionMetadata` が含まれます:
 
 ```rust
 pub struct TransactionMetadata {
@@ -141,6 +161,7 @@ pub struct TransactionMetadata {
     pub compute_units_consumed: u64,
     pub return_data: TransactionReturnData,
     pub fee: u64,
+    pub loaded_accounts_data_size: u32,
 }
 ```
 
@@ -161,8 +182,8 @@ for log in &result.logs {
 println!("CU consumed: {}", result.compute_units_consumed);
 
 // Return data
-if let Some(data) = result.return_data.data {
-    println!("Program returned: {:?}", data);
+if !result.return_data.data.is_empty() {
+    println!("Program returned: {:?}", result.return_data.data);
 }
 
 // Inner instructions (CPIs)
@@ -180,14 +201,13 @@ println!("Fee paid: {} lamports", result.fee);
 pub fn get_transaction(&self, signature: &Signature) -> Option<&TransactionResult>
 ```
 
-パラメータ
-`TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`。
+ここで、
+`TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>` です。
 
-履歴からトランザクションを照会します。`with_transaction_history()`
-の設定が必要です。
+履歴からトランザクションを取得します。`LiteSVM::new()` はデフォルトで直近 32 件のトランザクションを保持します。より多く保持するには `with_transaction_history(n)` を呼び出してください。`with_transaction_history(0)` を指定すると履歴は無効になり、`get_transaction` は常に `None` を返します。
 
 ```rust
-let mut svm = LiteSVM::default()
+let mut svm = LiteSVM::new()
     .with_transaction_history(100);
 
 let result = svm.send_transaction(tx).unwrap();
@@ -227,7 +247,7 @@ let tx = Transaction::new_signed_with_payer(
 pub fn expire_blockhash(&mut self)
 ```
 
-現在のブロックハッシュを強制的に期限切れにします。
+現在のブロックハッシュを強制的に失効させます。
 
 ```rust
 let old_hash = svm.latest_blockhash();
@@ -239,9 +259,9 @@ assert_ne!(old_hash, new_hash);
 // Transactions with old_hash will now fail
 ```
 
-## よくあるパターン
+## よく使うパターン
 
-### 実行前の検証
+### 実行前に検証する
 
 ```rust
 // Simulate first to check validity
@@ -253,7 +273,7 @@ if svm.simulate_transaction(tx.clone()).is_ok() {
 }
 ```
 
-### コンピュートユニットの追跡
+### コンピュートユニットを追跡する
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();
@@ -266,7 +286,7 @@ assert!(
 );
 ```
 
-### トランザクションログの確認
+### トランザクションログを確認する
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();

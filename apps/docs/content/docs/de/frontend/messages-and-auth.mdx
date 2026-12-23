@@ -1,0 +1,374 @@
+---
+title: Nachrichten signieren & Nutzer authentifizieren
+description:
+  Signiere Nachrichten mit einer Solana-Wallet, um Nutzer zu authentifizieren, Zustimmungen festzuhalten oder Offchain-Aktionen zu autorisieren – mit Offchain-Nachrichtensignierung und einem Fallback für Wallets, die sie noch nicht unterstützen.
+sidebarTitle: "Nachrichten & Auth"
+---
+
+Das Signieren einer Nachricht beweist, dass ein Nutzer eine Wallet kontrolliert – ohne Transaktion, ohne Fee und ohne Netzwerkaufruf. Apps verwenden signierte Nachrichten, um Nutzer anzumelden, festzuhalten, dass ein Nutzer Bedingungen akzeptiert hat, eine Wallet mit bestehenden Konten zu verknüpfen oder eine Offchain-Aktion wie das Aufgeben einer Bestellung zu autorisieren.
+
+Solana-Wallets signieren Nachrichten auf zwei Arten:
+
+- **Offchain-Nachrichten** (`solana:signOffchainMessage`) verpacken deinen Text in ein Standardformat, das durch die [Spezifikation](https://docs.anza.xyz/proposals/off-chain-message-signing) für das Signieren von Offchain-Nachrichten (OCMS) definiert ist. Dieses Format kann nie mit einer Transaktion verwechselt werden, benennt die Konten, die es signieren müssen, und ist das Format, das Hardware-Wallets signieren.
+- **Rohe Nachrichten** (`solana:signMessage`) signieren exakt die Bytes, die deine App übergibt – ohne Präfix und ohne deklarierte Signer. Die meisten Software-Wallets unterstützen sie, doch nichts in den Bytes kennzeichnet sie als Nachricht statt als Transaktion.
+
+Verwende Offchain-Nachrichten, wo die Wallet sie unterstützt, und weiche auf rohe Nachrichten aus, wo sie es nicht tut. Der Rest dieser Anleitung nutzt die Anmeldung als durchgängiges Beispiel, doch dieselben Schritte zum Signieren und Verifizieren gelten für jede Nachricht.
+
+## Nachrichtenformat wählen
+
+|                           | Offchain-Nachricht     | Rohe Nachricht   | Transaktion                   |
+| ------------------------- | --------------------- | ------------- | ----------------------------- |
+| Wallet-Feature            | `signOffchainMessage` | `signMessage` | `signTransaction`             |
+| Hardware-Wallet-Unterstützung   | Abhängig vom Gerät     | Nein            | Ja                           |
+| Für den Nutzer lesbar      | Ja                   | Nur Software | Abhängig vom Gerät             |
+| Deklariert erforderliche Signer | Ja                   | Nein            | Ja                           |
+| RPC-Aufrufe und Fee        | Keine                  | Keine          | Blockhash, Senden, Fee, Bestätigung |
+
+### Warum nicht einfach eine Transaktion?
+
+Früher gab es für Hardware-Wallets keine Möglichkeit, eine lesbare Nachricht zu signieren. Viele Apps wichen darauf aus, diese Nutzer stattdessen um die Signatur einer wirkungslosen Transaktion zu bitten. Das funktioniert, bringt aber zusätzliche Latenz, Kosten und Risiken mit sich:
+
+- **Netzwerk-Fee.** Eine Transaktion kostet eine Fee, selbst wenn sie nichts bewirkt.
+- **Mehrere RPC-Aufrufe.** Deine App ruft einen Blockhash ab, simuliert, sendet und fragt dann die Bestätigung ab.
+- **Zusätzliche Latenz.** Jeder dieser Aufrufe ist ein Roundtrip, bevor der Nutzer angemeldet ist.
+- **Nichts Lesbares.** Der Nutzer genehmigt Transaktionsbytes, keine Erklärung dessen, wozu er zustimmt.
+- **Verhaltensrisiko.** Wer Nutzer bittet, nur zum Anmelden eine Transaktion zu signieren, macht es leichter, sie zum Signieren einer schädlichen Transaktion zu verleiten.
+
+Eine Offchain-Nachricht erspart dir all das. Der einzige Roundtrip geht zu deinem eigenen Server.
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-comparison-light.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-comparison.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-comparison-sm-light.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-comparison-sm.svg" alt="A sign-in transaction fetches a blockhash, signs, simulates, sends, and polls for confirmation before the server can verify it. An offchain message goes from a server challenge to a wallet signature to a server-side check, with no RPC calls and no fee." />
+</Frame>
+
+## Was die Wallet signiert
+
+Eine Offchain-Nachricht beginnt mit einer festen Signaturdomäne, `\xffsolana offchain`. Keine gültige Transaktion beginnt mit diesen Bytes, daher kann eine signierte Nachricht nie als Transaktion verwendet werden. Version 1 des Formats listet anschließend die erforderlichen Signer auf und enthält die Nachricht als UTF-8-Text ohne Längenbegrenzung.
+
+Die Wallet erstellt diese Bytes, signiert sie und gibt sie zusammen mit der Signatur zurück. Die [Spezifikation](https://docs.anza.xyz/proposals/off-chain-message-signing) beschreibt das vollständige Format, einschließlich der älteren Version 0.
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/offchain-message-layout-light.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/offchain-message-layout.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/offchain-message-layout-sm-light.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/offchain-message-layout-sm.svg" alt="A version 1 offchain message is a 16-byte signing domain, a version byte, a signer count, each signer's 32-byte public key in sorted order, and the UTF-8 content. The envelope prefixes it with a signature count and one 64-byte signature per signer." />
+</Frame>
+
+## Anmeldemethode wählen
+
+Noch nicht jede Wallet unterstützt Offchain-Nachrichten. Prüfe vor der Signaturanfrage die Features der verbundenen Konten und weiche auf eine Alternative aus, wenn das Feature fehlt:
+
+1. Unterstützen die Konten `solana:signOffchainMessage` mit Nachrichtenversion 1, signiere eine Offchain-Nachricht.
+2. Andernfalls signiere dieselbe Challenge mit `solana:signMessage`. Die meisten Software-Wallets unterstützen dies.
+3. Biete Hardware-Wallet-Nutzern ohne Nachrichtenunterstützung ein ausdrückliches Opt-in an, etwa einen Schalter „Ich verwende eine Hardware-Wallet“, der stattdessen eine Anmelde-Transaktion signiert. Leite sie nicht standardmäßig auf diesen Weg.
+
+<Frame>
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-decision-light.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-decision.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/frontend/sign-in-decision-sm-light.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/frontend/sign-in-decision-sm.svg" alt="When a wallet connects, check whether its account supports solana:signOffchainMessage version 1. If it does, sign an offchain message. If not, sign a raw message with solana:signMessage, and let hardware wallet users opt into signing a sign-in transaction." />
+</Frame>
+
+## Eine Nachricht im Browser signieren
+
+<Tabs>
+  <Tab title="Wallet Standard (Kit)">
+    Installiere die Wallet-Standard-Pakete zusammen mit Kit:
+
+    ```bash Terminal
+    npm install @solana/kit @solana/wallet-standard-features @wallet-standard/ui @wallet-standard/ui-features @wallet-standard/ui-registry
+    ```
+
+    Diese Helfer erwarten einen `UiWalletAccount`, etwa den `account`, den `useConnectedWallet` in der [React-Anleitung](/developers/docs/frontend/react-hooks) zurückgibt:
+
+    ```ts offchain-message.ts
+    import {
+      SolanaSignOffchainMessage,
+      type SolanaSignOffchainMessageFeature
+    } from "@solana/wallet-standard-features";
+    import type { UiWalletAccount } from "@wallet-standard/ui";
+    import { getWalletAccountFeature } from "@wallet-standard/ui-features";
+    import { getWalletAccountForUiWalletAccount } from "@wallet-standard/ui-registry";
+
+    type OffchainMessageFeature =
+      SolanaSignOffchainMessageFeature[typeof SolanaSignOffchainMessage];
+
+    export function supportsOffchainMessages(account: UiWalletAccount) {
+      if (!account.features.includes(SolanaSignOffchainMessage)) return false;
+      const feature = getWalletAccountFeature(
+        account,
+        SolanaSignOffchainMessage
+      ) as OffchainMessageFeature;
+      return feature.supportedMessageVersions.includes(1);
+    }
+
+    export async function signOffchainMessage(
+      account: UiWalletAccount,
+      message: string
+    ) {
+      const feature = getWalletAccountFeature(
+        account,
+        SolanaSignOffchainMessage
+      ) as OffchainMessageFeature;
+      const [output] = await feature.signOffchainMessage({
+        messageVersion: 1,
+        account: getWalletAccountForUiWalletAccount(account),
+        message,
+        requiredSigners: [account.publicKey]
+      });
+      return output;
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Wallet Adapter">
+    `useWallet` aus `@solana/wallet-adapter` stellt `signOffchainMessage` nur bereit, wenn die verbundenen Konten `solana:signOffchainMessage` unterstützen. Es signiert eine Nachricht der Version 1 mit den verbundenen Konten als erforderlichen Signern und wird mit `WalletNotReadyError` abgelehnt, wenn die Wallet Version 1 nicht signieren kann:
+
+    ```bash Terminal
+    npm install @solana/web3.js @solana/wallet-adapter
+    ```
+
+    ```tsx SignOffchainMessage.tsx
+    "use client";
+
+    import { useWallet } from "@solana/wallet-adapter";
+
+    export function SignOffchainMessage({ challenge }: { challenge: string }) {
+      const { publicKey, signOffchainMessage } = useWallet();
+
+      const onClick = async () => {
+        if (!publicKey || !signOffchainMessage) return;
+        const { signature, signedOffchainMessage } =
+          await signOffchainMessage(challenge);
+        const valid = await publicKey.verifySignature(
+          signature,
+          signedOffchainMessage
+        );
+        // Server logic
+      };
+
+      return (
+        <button onClick={onClick} disabled={!signOffchainMessage}>
+          Sign in
+        </button>
+      );
+    }
+    ```
+
+    `publicKey.verifySignature` prüft die Signatur im Browser anhand der signierten Bytes. Dein Server muss weiterhin bestätigen, dass diese Bytes die von ihm ausgestellte Challenge sind. Ist `signOffchainMessage` `undefined`, weiche auf `signMessage` aus demselben Hook aus.
+
+  </Tab>
+</Tabs>
+
+`signOffchainMessage` gibt `signedOffchainMessage` zurück, die vollständigen von der Wallet signierten Bytes, sowie `signature`. Kodiere beides in Base64 und sende es zusammen mit der Wallet-Adresse an deinen Server.
+
+Formuliere die Challenge so, dass sie sich auf einem kleinen Bildschirm gut lesen lässt. Nenne deine App und Domain, erkläre, was das Signieren bewirkt, und füge eine einmalig verwendbare Nonce sowie einen Ausstellungszeitpunkt von deinem Server hinzu:
+
+```text
+swap.app wants you to sign in with your Solana account.
+
+Signing in costs nothing and does not submit a transaction.
+
+Nonce: 8f3a1c9e
+Issued at: 2026-09-29T17:04:00Z
+```
+
+## Die Signatur auf deinem Server verifizieren
+
+Die Verifizierung ist eine lokale Signaturprüfung und benötigt keine RPC-Verbindung. Dekodiere die von der Wallet signierten Bytes, bestätige, dass sie mit der von dir ausgestellten Challenge übereinstimmen, und prüfe dann die Signatur:
+
+```ts verify-sign-in.ts
+import {
+  address,
+  assertOffchainMessageV1Equal,
+  getBase64Encoder,
+  getOffchainMessageDecoder,
+  verifyOffchainMessageEnvelope,
+  type OffchainMessageBytes,
+  type SignatureBytes
+} from "@solana/kit";
+
+export async function verifySignIn(input: {
+  walletAddress: string;
+  expectedMessage: string;
+  signedOffchainMessage: string;
+  signature: string;
+}) {
+  const signer = address(input.walletAddress);
+  const base64 = getBase64Encoder();
+  const content = base64.encode(
+    input.signedOffchainMessage
+  ) as OffchainMessageBytes;
+  const signature = base64.encode(input.signature) as SignatureBytes;
+
+  const received = getOffchainMessageDecoder().decode(content);
+  if (received.version !== 1) {
+    throw new Error(`Expected a v1 message, got v${received.version}`);
+  }
+  assertOffchainMessageV1Equal(received, {
+    version: 1,
+    requiredSignatories: [{ address: signer }],
+    content: input.expectedMessage
+  });
+
+  await verifyOffchainMessageEnvelope({
+    content,
+    signatures: { [signer]: signature }
+  });
+}
+```
+
+`assertOffchainMessageV1Equal` löst einen Fehler aus, wenn Inhalt oder Signer von deinen Erwartungen abweichen. `verifyOffchainMessageEnvelope` löst einen Fehler aus, wenn die Signatur fehlt oder ungültig ist. Ermittle `expectedMessage` auf deinem Server anhand der Nonce, statt der vom Client zurückgesendeten Kopie zu vertrauen. Verbrauche die Nonce, sobald die Verifizierung erfolgreich war, damit dieselbe Signatur nicht zweimal zur Anmeldung dienen kann.
+
+### Eine rohe Nachricht verifizieren
+
+Eine `signMessage`-Signatur deckt die Challenge-Bytes direkt ab, daher muss der Client nur die Signatur und die Wallet-Adresse senden. Prüfe sie gegen die von dir ausgestellte Challenge:
+
+```ts verify-raw-sign-in.ts
+import {
+  address,
+  getBase64Encoder,
+  getPublicKeyFromAddress,
+  getUtf8Encoder,
+  signatureBytes,
+  verifySignature
+} from "@solana/kit";
+
+export async function verifyRawSignIn(input: {
+  walletAddress: string;
+  expectedMessage: string;
+  signature: string;
+}) {
+  const publicKey = await getPublicKeyFromAddress(address(input.walletAddress));
+  const signature = signatureBytes(getBase64Encoder().encode(input.signature));
+  const message = getUtf8Encoder().encode(input.expectedMessage);
+  if (!(await verifySignature(publicKey, signature, message))) {
+    throw new Error("Invalid signature");
+  }
+}
+```
+
+Es gelten dieselben Nonce-Regeln: Ermittle `expectedMessage` anhand der Nonce und verbrauche sie, sobald die Verifizierung erfolgreich war.
+
+<Info>
+  `@solana/kit` exportiert diese Helfer aus `@solana/offchain-messages` erneut. Verwende das eigenständige Paket, wenn dein Server nicht von Kit abhängt.
+</Info>
+
+<Security title="A signed challenge doesn't say which site asked">
+  `signMessage` und `signOffchainMessage` signieren jeden Text, den die Seite übergibt, daher beweist eine Signatur allein nicht, dass der Nutzer auf deiner Website war. Verwende für die Anmeldung bevorzugt [Sign In With Solana](#sign-in-with-solana), damit die Wallet den Nutzer warnen kann, wenn `domain` nicht zur anfragenden Website passt.
+</Security>
+
+## Sign In With Solana
+
+[Sign In With Solana](https://github.com/phantom/sign-in-with-solana) (SIWS) standardisiert die Challenge selbst. Deine App übergibt strukturierte Felder wie `domain`, `statement`, `nonce` und `issuedAt` an das Feature `solana:signIn` der Wallet. Die Wallet formatiert sie zu einer Standardnachricht, stellt bei Bedarf eine Verbindung her und signiert sie in einem Schritt.
+
+Version `1.1.0` von `solana:signIn` fügt die Option `useOffchainMessage` hinzu. Wenn du `useOffchainMessage: { messageVersion: 1 }` übergibst, verpackt die Wallet den SIWS-Text in eine Offchain-Nachricht der Version 1 mit den signierenden Konten als einzigem erforderlichen Signer. Hardware-Wallets können sie anzeigen und signieren, und die Ausgabe meldet `signedMessageFormat: { kind: "offchainMessage", messageVersion: 1 }`. Wallets, die Version `1.0.0` angeben, kennen die Option nicht. Prüfe daher zuerst die Feature-Version und lasse die Option andernfalls weg.
+
+<Tabs>
+  <Tab title="Wallet Standard">
+    `solana:signIn` ist ein Wallet-Feature, kein Konten-Feature, daher erwarten diese Helfer ein `UiWallet`:
+
+    ```ts sign-in.ts
+    import {
+      SolanaSignIn,
+      type SolanaSignInFeature,
+      type SolanaSignInInput
+    } from "@solana/wallet-standard-features";
+    import type { UiWallet } from "@wallet-standard/ui";
+    import { getWalletFeature } from "@wallet-standard/ui-features";
+
+    type SignInFeature = SolanaSignInFeature[typeof SolanaSignIn];
+
+    export function supportsOffchainSignIn(wallet: UiWallet) {
+      if (!wallet.features.includes(SolanaSignIn)) return false;
+      const feature = getWalletFeature(wallet, SolanaSignIn) as SignInFeature;
+      return feature.version === "1.1.0";
+    }
+
+    export async function signIn(wallet: UiWallet, input: SolanaSignInInput) {
+      const feature = getWalletFeature(wallet, SolanaSignIn) as SignInFeature;
+      const [output] = await feature.signIn({
+        ...input,
+        ...(supportsOffchainSignIn(wallet) && {
+          useOffchainMessage: { messageVersion: 1 }
+        })
+      });
+      return output;
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Wallet Adapter">
+    `useWallet` stellt `signIn` bereit, wenn die ausgewählte Wallet `solana:signIn` unterstützt, und `supportsSignInWithOffchainMessage`, wenn sie Version `1.1.0` angibt. Wird `useOffchainMessage` an eine Wallet übergeben, die es nicht unterstützt, wird die Anfrage mit `WalletNotReadyError` abgelehnt:
+
+    ```tsx SignIn.tsx
+    "use client";
+
+    import {
+      useWallet,
+      verifySignIn,
+      type SolanaSignInInput
+    } from "@solana/wallet-adapter";
+
+    export function SignIn({ input }: { input: SolanaSignInInput }) {
+      const { signIn, supportsSignInWithOffchainMessage } = useWallet();
+
+      const onClick = async () => {
+        if (!signIn) return;
+        const output = await signIn({
+          ...input,
+          ...(supportsSignInWithOffchainMessage && {
+            useOffchainMessage: { messageVersion: 1 }
+          })
+        });
+        const valid = await verifySignIn(input, output);
+      };
+
+      return (
+        <button onClick={onClick} disabled={!signIn}>
+          Sign in with Solana
+        </button>
+      );
+    }
+    ```
+
+    `verifySignIn` prüft, dass die signierte Nachricht jedes Feld der Eingabe reproduziert und eine gültige Signatur der signierenden Konten trägt – unabhängig davon, ob die Wallet reinen SIWS-Text oder eine Offchain-Nachricht signiert hat. Führe dieselbe Prüfung auf deinem Server aus, indem du sie aus `@solana/wallet-adapter/core` importierst, das keine React-Abhängigkeit hat.
+
+  </Tab>
+</Tabs>
+
+Erstelle die Eingabe auf deinem Server mit einer einmalig verwendbaren `nonce` und einem `issuedAt`-Zeitpunkt und bewahre eine nach der Nonce indizierte Kopie auf. Verbrauche die Nonce, sobald die Anmeldung verifiziert ist.
+
+Ohne Wallet Adapter prüft `verifySignIn` aus `@solana/wallet-standard-util` nur reine SIWS-Ausgaben. Meldet `signedMessageFormat` eine Offchain-Nachricht, ist `signedMessage` eine Offchain-Nachricht, deren Inhalt der SIWS-Text ist. Erzeuge den erwarteten Text aus deiner gespeicherten Eingabe und der signierenden Adresse mit `createSignInMessageText` aus `@solana/wallet-standard-util` neu und verifiziere ihn dann wie jede andere Offchain-Nachricht, wie unter [Die Signatur auf deinem Server verifizieren](#verify-the-signature-on-your-server) beschrieben. Die [README von `@solana/offchain-messages`](https://github.com/anza-xyz/kit/tree/main/packages/offchain-messages#verifying-a-signed-offchain-message) behandelt diesen Ablauf in Kit.
+
+<Security title="Check the sign-in on your server">
+  Eine gültige Signatur beweist, dass die Wallet die Nachricht signiert hat. Dein Server entscheidet weiterhin, ob er sie akzeptiert:
+
+  - Setze `domain` in der Eingabe, die du erstellst. `verifySignIn` vergleicht sie nur, wenn die Eingabe sie enthält. Lässt du sie weg, trägt die Wallet die jeweils anfragende Website ein, und die Signatur wird trotzdem verifiziert.
+  - Setze `expirationTime` wenige Minuten nach `issuedAt` und prüfe die aktuelle Uhrzeit selbst gegen beide Werte. Der Vergleich der Felder prüft nicht die Uhr.
+  - Starte nach erfolgreicher Verifizierung der Anmeldung deine eigene Sitzung, etwa mit einem `HttpOnly`-, `Secure`-, `SameSite`-Cookie. Verwende weder die Signatur noch die Wallet-Adresse als Bearer-Token.
+</Security>
+
+## Für Wallets
+
+Wallets ergänzen die Unterstützung, indem sie das Wallet-Standard-Feature `solana:signOffchainMessage` aus `@solana/wallet-standard-features` implementieren:
+
+- Melde `version: "1.0.0"` und liste die Nachrichtenversionen, die du signieren kannst, in `supportedMessageVersions` auf. Derzeit ist das `[1]`.
+- Erstelle die Präambel der Version 1 aus `requiredSigners`, die du sortierst und auf Duplikate prüfst. Lehne die Anfrage ab, wenn die Konten nicht zu den erforderlichen Signern gehören.
+- Zeige dem Nutzer den Nachrichtentext vor dem Signieren vollständig an, auch auf Hardware-Geräten.
+- Gib die exakt signierten Bytes als `signedOffchainMessage` zusammen mit der Ed25519-`signature` zurück.
+- Um Offchain-Sign-In-With-Solana zu unterstützen, melde `version: "1.1.0"` für `solana:signIn`. Enthält die Eingabe `useOffchainMessage`, signiere den SIWS-Text als Offchain-Nachricht der Version 1, gib ihre Bytes als `signedMessage` zurück und setze `signedMessageFormat`.
+- Unterstütze `solana:signMessage` weiterhin. Es bleibt unverändert, und Apps nutzen es nach wie vor als Fallback.

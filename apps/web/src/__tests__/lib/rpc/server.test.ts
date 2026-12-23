@@ -20,14 +20,14 @@ import {
 } from "@/lib/rpc/server";
 
 describe("RPC latency query options", () => {
-  it("defaults to TSW in Frankfurt", () => {
+  it("defaults to all TSW regions", () => {
     const options = parseRpcLatencyQueryOptions(
       new URLSearchParams("method=getTransactionRecent"),
     );
 
     expect(options.infra).toBe("tsw");
     expect(options.method).toBe("getTransactionRecent");
-    expect(options.region).toBe("fra");
+    expect(options.region).toBe("all");
     expect(options.timeframe).toBe("6h");
   });
 
@@ -84,6 +84,22 @@ describe("RPC latency query options", () => {
     ).toBe("chainstack");
   });
 
+  it("accepts Carbium provider filters", () => {
+    for (const provider of ["carbium", "Carbium"]) {
+      expect(
+        parseRpcLatencyQueryOptions(new URLSearchParams({ provider })).provider,
+      ).toBe("carbium");
+    }
+  });
+
+  it("accepts ERPC provider filters", () => {
+    for (const provider of ["erpc", "eRPC", "ERPC"]) {
+      expect(
+        parseRpcLatencyQueryOptions(new URLSearchParams({ provider })).provider,
+      ).toBe("erpc");
+    }
+  });
+
   it("caps every time frame at 200 Prometheus range samples", () => {
     for (const option of rpcTimeframeOptions) {
       expect(
@@ -109,7 +125,6 @@ describe("RPC latency query options", () => {
   it("exposes the reviewed RPC infrastructure filters in preference order", () => {
     expect(rpcInfraOptions.map((option) => option.value)).toEqual([
       "tsw",
-      "lat",
       "aws",
       "gcp",
     ]);
@@ -150,12 +165,6 @@ describe("RPC latency query options", () => {
         .infra,
     ).toBe("tsw");
     expect(
-      parseRpcLatencyQueryOptions(new URLSearchParams("infra=lat")).infra,
-    ).toBe("lat");
-    expect(
-      parseRpcLatencyQueryOptions(new URLSearchParams("infra=latitude")).infra,
-    ).toBe("lat");
-    expect(
       parseRpcLatencyQueryOptions(new URLSearchParams("infra=aws")).infra,
     ).toBe("aws");
     expect(
@@ -165,6 +174,17 @@ describe("RPC latency query options", () => {
       parseRpcLatencyQueryOptions(new URLSearchParams("infra=unknown")).infra,
     ).toBe("tsw");
   });
+
+  it.each(["lat", "latitude"])(
+    "falls back to all TSW regions for legacy %s links to NYC",
+    (infra) => {
+      const options = parseRpcLatencyQueryOptions(
+        new URLSearchParams({ infra, region: "nyc" }),
+      );
+
+      expect(options).toMatchObject({ infra: "tsw", region: "all" });
+    },
+  );
 
   it("maps provider-specific regions to canonical regions", () => {
     expect(
@@ -178,10 +198,6 @@ describe("RPC latency query options", () => {
       ).region,
     ).toBe("dub");
     expect(
-      parseRpcLatencyQueryOptions(new URLSearchParams("infra=lat&region=tyo"))
-        .region,
-    ).toBe("tyo");
-    expect(
       parseRpcLatencyQueryOptions(new URLSearchParams("infra=tsw&region=ewr2"))
         .region,
     ).toBe("ewr");
@@ -191,11 +207,11 @@ describe("RPC latency query options", () => {
     ).toBe("pit");
     expect(
       parseRpcLatencyQueryOptions(new URLSearchParams("region=unknown")).region,
-    ).toBe("fra");
+    ).toBe("all");
     expect(
       parseRpcLatencyQueryOptions(new URLSearchParams("infra=aws&region=lax"))
         .region,
-    ).toBe("fra");
+    ).toBe("all");
   });
 });
 
@@ -363,6 +379,52 @@ describe("RPC latency query ranges", () => {
         value: 18,
       },
     ]);
+  });
+
+  it("keeps Carbium samples across every RPC chart", async () => {
+    const timestamp = 1_800_000_000;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({
+              status: "success",
+              data: {
+                result: [
+                  {
+                    metric: { provider: "carbium" },
+                    values: [[timestamp, "12"]],
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          ),
+      ),
+    );
+
+    const result = await getRpcLatencyMetricRows({
+      baseUrl: "https://prometheus.example.com",
+      token: "test-token",
+    });
+
+    expect(result.rows).toHaveLength(5);
+    for (const metricName of [
+      "RPC Error Rate",
+      "RPC Avg Latency",
+      "RPC P50 Latency",
+      "RPC P95 Latency",
+      "RPC P99 Latency",
+    ]) {
+      expect(result.rows).toContainEqual({
+        date: new Date(timestamp * 1000).toISOString(),
+        metricName,
+        providerName: "carbium",
+        unit: metricName === "RPC Error Rate" ? "Percent" : "Milliseconds",
+        value: 12,
+      });
+    }
   });
 
   it("keeps Flux range samples when Prometheus uses a branded provider label", async () => {
@@ -540,15 +602,26 @@ describe("RPC latency cache identity", () => {
 
   it("scopes cached data to the RPC provider allowlist", () => {
     expect(getRpcLatencyCacheKey(config, {})).toContain(
-      "|alchemy,chainstack,fluxrpc,helius,quicknode,triton|",
+      "|alchemy,carbium,chainstack,erpc,fluxrpc,helius,quicknode,solanavibestation,triton|",
     );
   });
 });
 
 describe("RPC Prometheus queries", () => {
-  it("threads the default TSW colo into latency queries", () => {
+  it("combines all regions within the selected infrastructure", () => {
     expect(buildRpcAvgLatencyQuery()).toContain('infra=~"tsw"');
-    expect(buildRpcAvgLatencyQuery()).toContain('region=~"fra2"');
+    expect(buildRpcAvgLatencyQuery()).not.toContain("region=");
+    const options = parseRpcLatencyQueryOptions(
+      new URLSearchParams("infra=aws&region=all"),
+    );
+    for (const buildQuery of [
+      buildRpcP95LatencyQuery,
+      buildRpcErrorRateQuery,
+      buildRpcErrorRateBreakdownQuery,
+    ]) {
+      expect(buildQuery(options)).toContain('infra=~"aws"');
+      expect(buildQuery(options)).not.toContain("region=");
+    }
     expect(buildRpcAvgLatencyQuery()).not.toContain("geo=");
   });
 
@@ -558,19 +631,14 @@ describe("RPC Prometheus queries", () => {
   });
 
   it("threads selected infra into percentile queries", () => {
-    expect(buildRpcP95LatencyQuery({ infra: "lat" })).toContain(
-      'infra=~"latitude"',
-    );
-    expect(buildRpcP95LatencyQuery({ infra: "lat" })).toContain(
-      "histogram_quantile(0.95",
-    );
+    const query = buildRpcP95LatencyQuery({ infra: "gcp" });
+
+    expect(query).toContain('infra=~"gcp"');
+    expect(query).toContain("histogram_quantile(0.95");
   });
 
   it("maps dropdown infra values to source infra labels", () => {
     expect(buildRpcAvgLatencyQuery({ infra: "tsw" })).toContain('infra=~"tsw"');
-    expect(buildRpcAvgLatencyQuery({ infra: "lat" })).toContain(
-      'infra=~"latitude"',
-    );
     expect(buildRpcAvgLatencyQuery({ infra: "aws" })).toContain('infra=~"aws"');
     expect(buildRpcAvgLatencyQuery({ infra: "gcp" })).toContain('infra=~"gcp"');
   });
@@ -589,9 +657,6 @@ describe("RPC Prometheus queries", () => {
 
     expect(buildRpcAvgLatencyQuery({ infra: "gcp", region: "fra" })).toContain(
       'region=~"europe-west3"',
-    );
-    expect(buildRpcAvgLatencyQuery({ infra: "lat", region: "fra" })).toContain(
-      'region=~"fra"',
     );
     expect(buildRpcAvgLatencyQuery({ infra: "tsw", region: "fra" })).toContain(
       'region=~"fra2"',
@@ -651,7 +716,7 @@ describe("RPC filter options", () => {
     vi.unstubAllGlobals();
   });
 
-  it("derives infra-specific canonical regions in display order", async () => {
+  it("derives canonical regions in display order for supported infra only", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify({
@@ -662,10 +727,6 @@ describe("RPC filter options", () => {
               { metric: { infra: "tsw", region: "ewr2" }, value: [1, "1"] },
               { metric: { infra: "tsw", region: "pit1" }, value: [1, "1"] },
               { metric: { infra: "tsw", region: "ams3" }, value: [1, "1"] },
-              {
-                metric: { infra: "latitude", region: "sgp" },
-                value: [1, "1"],
-              },
               {
                 metric: { infra: "latitude", region: "nyc" },
                 value: [1, "1"],
@@ -695,7 +756,6 @@ describe("RPC filter options", () => {
     ).resolves.toEqual({
       regionsByInfra: {
         tsw: ["ewr", "pit", "lon", "ams"],
-        lat: ["nyc", "sgp"],
         aws: ["fra"],
         gcp: ["fra"],
       },

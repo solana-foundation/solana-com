@@ -1,0 +1,321 @@
+---
+title: "Jembatani app chain yang masih berjalan melalui IBC"
+sidebarTitle: "Jembatan IBC"
+description: "Biarkan chain Cosmos SDK tetap berjalan dan jembatani token-nya ke Solana dengan program light client Tendermint, modul escrow, dan mint yang diverifikasi dengan proof. Mencakup arsitektur, operator, otoritas, batasan, dan desain referensi Akash."
+type: guide
+---
+
+Gunakan panduan ini ketika chain Cosmos tetap berjalan dan Anda ingin token-nya ada di
+Solana. Panduan ini mencakup [program](/developers/docs/core/programs), modul
+Cosmos, operator, dan otoritas yang dibutuhkan jembatan berbasis light client, dengan
+desain yang dipublikasikan Akash sebagai referensi.
+
+**Pertahankan chain. Buktikan setiap mint.** Token dikunci di Cosmos dan di-mint di
+Solana hanya berdasarkan proof yang diverifikasi sendiri oleh program Solana, melalui
+light client dari chain Anda.
+
+<Columns cols={3}>
+<Card title="Diverifikasi, bukan sekadar diatestasi">
+
+Program light client memeriksa tanda tangan validator pada header Cosmos, dan
+program token memeriksa storage proof dari setiap deposit.
+
+</Card>
+<Card title="Suplai tetap di Cosmos">
+
+Setiap token di Solana dijamin oleh escrow di Cosmos. Pantau invarian tersebut
+secara terus-menerus.
+
+</Card>
+<Card title="Operasi yang berkelanjutan">
+
+Relayer, reporter, pause guardian, dan otoritas upgrade membutuhkan pemilik
+selama jembatan beroperasi.
+
+</Card>
+</Columns>
+
+## Kapan menjembatani, bukan menghentikan chain [#when-to-use]
+
+Jembatani chain jika chain Cosmos tetap berjalan tetapi Anda ingin token-nya ada di Solana: demi
+likuiditas, wallet, dan aplikasi di Solana, sementara validator, tata kelola, dan
+sisa produk tetap berada di tempatnya.
+
+Dalam desain ini, suplai kanonis tetap berada di Cosmos. Setiap token di Solana
+dijamin oleh token yang dikunci dalam escrow di Cosmos, dan sisi Solana hanya melakukan mint
+setelah memverifikasi penguncian itu secara onchain, melalui light client dari chain Cosmos.
+Tidak ada multisig atau oracle yang mengatestasi deposit.
+
+Jika Anda berencana menghentikan chain, gunakan [halt and
+claim](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim)
+sebagai gantinya, atau jembatani terlebih dahulu lalu jalankan klaim akhir nanti.
+[Ikhtisar](/developers/docs/migrate-to-solana/cosmos/app-chain) membandingkan
+berbagai jalur tersebut.
+
+Panduan ini mengikuti desain yang
+dipublikasikan [Akash](https://github.com/akash-network/node/tree/main/contracts/solana)
+untuk menjembatani AKT, yang merupakan contoh open-source paling lengkap. Desain tersebut
+belum berjalan di mainnet saat panduan ini ditulis.
+
+## Versi IBC yang harus digunakan [#ibc-version]
+
+Solana dapat berkomunikasi dengan Cosmos melalui IBC v2 (IBC Eureka) atau IBC klasik, dan
+pilihan tersebut menentukan apa saja yang dapat dibawa dari chain Anda yang sudah ada.
+
+|  | IBC v2 | IBC klasik |
+| --- | --- | --- |
+| Program Solana | Open source di [ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana): light client Tendermint, router, ICS-27 General Message Passing (GMP), dan Interchain Fungible Token (IFT). | Belum ada implementasi Solana open source yang dipublikasikan saat panduan ini ditulis, sehingga Anda harus membangunnya sendiri. |
+| Channel, token ICS-20, dan aplikasi IBC yang sudah ada | Tidak ikut terbawa. Token berpindah melalui IFT, yang melakukan burn di chain pengirim dan mint di chain penerima. | Tetap kompatibel: client, connection, channel, dan ICS-20 bekerja seperti di antara chain Cosmos. |
+| Panggilan lintas chain | GMP: pemanggil di sisi Cosmos menentukan program tujuan, setiap akun yang disentuh, dan instruction data, lalu PDA akun GMP mengeksekusinya. | Aplikasi IBC di Solana yang menerima paket dalam format yang Anda tentukan. |
+| Sisi Cosmos | Memerlukan rilis ibc-go yang mendukung IBC v2. | Berfungsi dengan stack IBC yang sudah dijalankan chain. |
+
+Untuk bridge token satu arah seperti milik Akash, Anda hanya membutuhkan light client dan
+access manager dari ibc-solana, ditambah modul escrow dan program token Anda sendiri.
+Panduan ini selanjutnya mengikuti desain tersebut.
+
+Jika kontrak Cosmos Anda akan menjalankan program Solana, pertimbangkan seberapa banyak detail Solana
+yang dibebankan ke sisi Cosmos oleh setiap opsi. Dengan GMP, Anda dapat menargetkan
+program milik Anda sendiri dan menjaga instruction data tetap pada level bisnis, tetapi
+pemanggil tetap harus mencantumkan setiap akun di awal, sehingga perubahan tata letak akun di Solana
+berdampak pada kontrak Anda. Pola [tetap simpan kontrak di
+Cosmos](/developers/docs/migrate-to-solana/cosmos/app-chain#keep-logic-on-cosmos)
+membahas tradeoff ini.
+
+## Arsitektur [#architecture]
+
+Tiga program Solana dan satu modul Cosmos menjalankan tugasnya, dihubungkan oleh
+relayer off-chain yang dapat dijalankan siapa pun. Sebuah transfer melalui enam langkah:
+
+| Langkah | Lokasi | Yang terjadi |
+| --- | --- | --- |
+| 1 | Cosmos | Pemegang token mengirim pesan deposit yang menyebutkan penerima di Solana dan jumlahnya. |
+| 2 | Cosmos | Modul escrow mengunci token dan menyimpan catatan transfer di state chain. |
+| 3 | Relayer ke Solana | Relayer mengirimkan header Cosmos yang lebih baru. Program light client memverifikasi tanda tangan validator dan menyimpan consensus root. |
+| 4 | Relayer ke Solana | Relayer mengunggah membership proof untuk catatan transfer ke akun proof buffer. |
+| 5 | Relayer ke Solana | Relayer memanggil mint. Program token memeriksa proof terhadap root yang tersimpan. Program mencatat void permanen jika penerima tidak valid; jika valid, program memeriksa batas mint dan melakukan mint token SPL. |
+| 6 | Reporter ke Cosmos | Reporter membaca hasil final di Solana dan melaporkannya kembali. Modul escrow menyelesaikan transfer atau mengembalikan dananya. |
+
+- **Modul escrow di Cosmos** mengunci deposit dan menyimpan catatan setiap
+  transfer, dengan kunci berupa ID unik, di state chain.
+- **Program light client di Solana** melacak chain Cosmos. Program ini menerima
+  header baru hanya jika ditandatangani oleh cukup banyak anggota validator set yang sudah
+  dipercayainya, lalu menyimpan state root dari blok tersebut.
+- **Program token di Solana** memegang mint. Program ini hanya melakukan mint jika diberi
+  storage proof bahwa catatan transfer ada di bawah root yang telah diverifikasi
+  light client.
+- **Access manager** mengontrol siapa yang boleh mengirimkan pembaruan header ke
+  light client.
+
+Relayer memindahkan header dan proof, tetapi tidak dapat memalsukan keduanya, sehingga
+relayer berbahaya hanya bisa menunda transfer, bukan membuat token.
+
+## Program Solana [#solana-programs]
+
+### Light client
+
+Anda tidak perlu menulis light client sendiri. Proyek IBC contracts memublikasikan
+program Solana, termasuk light client Tendermint ICS-07 dan access
+manager, di
+[ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana).
+Akash men-deploy fork dari program-program ini yang dikunci pada commit tertentu.
+
+Storage proof berukuran lebih besar daripada yang diizinkan satu transaksi Solana, sehingga relayer
+mengunggahnya secara bertahap ke akun proof buffer sebelum memanggil mint. Biaya verifikasi
+header bertambah seiring ukuran validator set, jadi ukurlah
+terhadap jumlah validator riil chain Anda sebelum menentukan besaran biaya relayer.
+
+### Program token
+
+Program token memegang mint authority sebagai PDA, sehingga tidak ada key yang dapat melakukan mint di luar
+pemeriksaan program. Instruksi mint-nya terlihat seperti ini:
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **Satu akun status per transfer** mencegah replay. Mint dan void membuat
+  akun yang sama, sehingga begitu salah satunya berhasil, yang lain tidak bisa dilakukan.
+- **Penerima yang tidak valid menjadi void** dan bukan error. Void permanen adalah
+  hasil yang dapat dibuktikan dan bisa digunakan sisi Cosmos untuk mengembalikan deposit.
+- **Batas mint** per transfer dan per hari membatasi kerugian akibat bug atau
+  verifier yang disusupi.
+- **Hanya panggilan tingkat atas.** Akash menerima panggilan mint hanya sebagai instruksi
+  tingkat atas, yang tidak didahului apa pun selain instruksi compute budget, sehingga
+  mempersempit hal yang dapat dikomposisikan penyerang.
+- **Tanpa freeze authority.** Akash membuat mint dengan Token Program klasik,
+  enam desimal, suplai awal nol, dan metadata Metaplex.
+
+## Modul escrow Cosmos [#cosmos-module]
+
+Sisi Cosmos membutuhkan modul yang melakukan lebih dari sekadar mengunci token. Pada
+modul `x/sink` milik Akash, setiap transfer melalui state yang eksplisit:
+
+| State | Arti |
+| --- | --- |
+| Pending | Dikunci di Cosmos, belum di-mint atau di-void di Solana |
+| Minted | Sudah di-mint di Solana; escrow terus menjaminnya |
+| Voided | Terbukti void di Solana; memenuhi syarat untuk pengembalian dana |
+| Refund pending | Pengembalian dana diminta dan sedang menunggu challenge window |
+| Refunded | Dikembalikan kepada penyetor di Cosmos |
+
+Saldo escrow modul harus selalu sama dengan jumlah dari nominal pending, minted,
+voided, dan refund-pending, dan escrow di balik mint harus sama dengan
+suplai di Solana. Pantau kedua invarian ini secara terus-menerus.
+
+Dalam desain ini, Cosmos tidak dapat memverifikasi state Solana secara langsung. Sebagai gantinya, sekumpulan
+reporter independen membaca hasil final di Solana dan melaporkannya kembali, dan
+modul hanya bertindak berdasarkan kuorum lebih dari dua pertiga dari mereka, setelah
+challenge window. Tata kelola juga dapat mengonfirmasi atau me-void transfer. Inilah
+asumsi kepercayaan yang perlu dijelaskan kepada para pemegang token: pengembalian dana bergantung pada reporter dan
+tata kelola, sedangkan mint hanya bergantung pada verifikasi onchain.
+
+Detail lain yang ditangani Akash di modul: alamat escrow diblokir dari
+menerima transfer bank biasa, pesan deposit harus menjadi satu-satunya pesan dalam
+transaksinya, dan deposit, pengembalian dana, serta akun memiliki rate limit masing-masing.
+
+## Operator off-chain [#operators]
+
+- **Relayer** memantau deposit di Cosmos, menjaga light client tetap mutakhir, mengunggah
+  proof, dan memanggil mint. Panggilan mint dan void bersifat permissionless. Pembaruan header
+  membutuhkan peran relayer dari access manager, kecuali Anda membuka relaying untuk
+  semua orang.
+- **Reporter** masing-masing menjalankan node Cosmos dan Solana sendiri, sehingga satu penyedia
+  RPC yang buruk tidak dapat menyesatkan kuorum. Mereka menandatangani laporan di Cosmos dan tidak memegang
+  key Solana. Akash merencanakan tujuh reporter dengan kuorum lima.
+
+### Apa yang terjadi saat mereka berhenti
+
+Relayer memengaruhi liveness, bukan keamanan. Jika tidak ada yang memperbarui light client selama
+lebih lama dari trusting period-nya, client akan kedaluwarsa, mint berhenti, dan pemulihan
+memerlukan re-pin ke client baru melalui tata kelola. Jeda deposit di Cosmos sebelum hal itu
+terjadi, agar para pemegang token tidak mengunci token yang tidak dapat di-mint. Reporter yang menjadi
+diam tidak pernah memicu pengembalian dana atau veto dengan sendirinya.
+
+Danai fee payer relayer untuk beberapa hari pembaruan header, proof buffer, dan
+rent token account, dan pasang alert untuk saldo rendah.
+
+## Otoritas dan batasan [#authorities]
+
+Siapa pun yang dapat meng-upgrade program token, light client, atau access manager
+dapat melakukan mint tanpa batas, dengan mengganti program atau verifier yang dipercayainya.
+Perlakukan ketiga otoritas upgrade tersebut sebagai satu tingkat keamanan.
+
+| Kewenangan | Pemegang yang direkomendasikan |
+| --- | --- |
+| Upgrade authority untuk ketiga program, dan instruksi admin program token | Multisig dengan time lock, seperti [Squads](https://squads.xyz), dengan anggota yang menggunakan hardware wallet |
+| Pause guardian di Solana | Key on-call yang hanya dapat menjeda mint; hanya multisig yang dapat melanjutkannya |
+| Pause guardian di Cosmos | Key atau grup yang ditetapkan oleh tata kelola yang dapat menonaktifkan deposit atau pengembalian dana; hanya tata kelola yang dapat mengaktifkannya kembali |
+| Peran relayer | Satu hot key per relayer, dapat memperbarui header tetapi tidak dapat memalsukannya |
+| Parameter modul escrow | Tata kelola Cosmos |
+
+Mulailah dengan batas mint per transfer dan harian yang rendah, dan naikkan hanya setelah
+jembatan berjalan di bawah beban nyata. Akash menetapkan batas lebih tinggi untuk satu transfer
+awal yang direncanakan dan menurunkannya setelahnya.
+
+## Batasan desain [#design-limits]
+
+- **Satu arah.** Desain Akash melakukan mint di Solana tetapi tidak memiliki jalur burn-and-release
+  kembali ke Cosmos; satu-satunya jalur kembali adalah pengembalian dana atas deposit yang
+  tidak pernah di-mint. Jalur kembali mengharuskan Cosmos memverifikasi state Solana, melalui
+  light client Solana di Cosmos atau atestasi lain yang bersedia Anda percayai.
+- **Suplai di dua chain.** Situs data pasar, explorer, dan exchange perlu
+  mengetahui bahwa suplai Solana dijamin oleh escrow Cosmos dan bukan penerbitan
+  tambahan. Publikasikan alamat mint dan alamat escrow bersamaan.
+- **Pilihan program token.** Program Akash hanya mendukung Token Program
+  klasik. Jika Anda membutuhkan Token Extensions, rancang jalur mint dan batasannya
+  sejak awal.
+- **Operasi berkelanjutan.** Tidak seperti program klaim, jembatan tidak pernah selesai.
+  Rencanakan staf untuk relayer, reporter, pemantauan, dan penanganan insiden selama
+  jembatan beroperasi.
+
+## Studi kasus: Akash [#case-study-akash]
+
+Akash, chain Cosmos SDK untuk komputasi terdesentralisasi, memublikasikan jembatan AKT-nya di
+[akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana),
+bersama modul `x/sink` di repositori yang sama. Isinya mencakup program
+AKT, build light client dan access manager, relayer dan
+reporter berbasis TypeScript dengan release build, runbook deployment, dan cakupan audit.
+
+Dokumentasinya sendiri menyatakan bahwa jembatan ini belum berjalan di mainnet dan bahwa audit
+terhadap program, modul, dan layanannya masih diperlukan sebelum peluncuran.
+Perlakukan sebagai desain referensi dan periksa repositori untuk status terkini.
+
+### Pilihan desain yang layak ditiru
+
+- **Proof diverifikasi di program token.** Program AKT memeriksa storage
+  proof terhadap root yang tersimpan di light client secara langsung, alih-alih memercayai
+  program atestasi terpisah.
+- **Mint dan void berbagi satu akun status,** sehingga setiap transfer diselesaikan
+  tepat satu kali.
+- **Jeda dipisahkan dari lanjut.** Key on-call dapat menghentikan mint atau deposit
+  secara langsung, tetapi hanya multisig atau tata kelola yang dapat mengaktifkannya kembali.
+- **Invarian tertulis.** Runbook deployment menyebutkan persamaan suplai yang
+  harus dipantau operator, sehingga ketidakcocokan menjadi alert, bukan latihan forensik.
+
+## Daftar periksa peluncuran [#launch-checklist]
+
+- Audit program token, build light client yang Anda deploy, modul Cosmos,
+  serta layanan relayer dan reporter.
+- Hasilkan build yang dapat diverifikasi dan catat hash program, commit, dan IDL
+  secara bersamaan.
+- Pindahkan ketiga upgrade authority ke multisig ber-time lock dan verifikasi secara
+  onchain.
+- Inisialisasi light client dari checkpoint yang Anda verifikasi secara independen.
+- Tetapkan batas mint yang rendah, tunjuk pause guardian di kedua chain, dan latih proses jeda
+  dan lanjut.
+- Jalankan setidaknya dua relayer dan seluruh set reporter pada infrastruktur
+  yang independen.
+- Pantau invarian escrow dan suplai, kesegaran light client, dan saldo fee
+  payer, dengan alert.
+- Publikasikan alamat mint, alamat escrow, dan metadata token ke wallet,
+  explorer, exchange, dan situs data pasar sebelum deposit pertama.
+- Latih seluruh alur di devnet atau testnet dengan salinan chain Anda,
+  termasuk void dan pengembalian dana.

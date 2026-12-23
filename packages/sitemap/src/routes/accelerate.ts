@@ -2,11 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { repoRoot } from "../constants";
 import type { RouteGenerator } from "../types";
-import {
-  createLocalizedEntries,
-  dedupeEntries,
-  getFileLastModified,
-} from "../utils";
+import { createLocalizedEntries, dedupeEntries } from "../utils";
 
 type AccelerateSitemapRoute = {
   path: string;
@@ -32,7 +28,6 @@ const accelerateRoutesPath = path.join(
 
 export const accelerateRoutes: RouteGenerator = () => {
   try {
-    const routeFileLastModified = getFileLastModified(accelerateRoutesPath);
     const routes = JSON.parse(
       fs.readFileSync(accelerateRoutesPath, "utf8"),
     ) as AccelerateSitemapRoute[];
@@ -40,7 +35,6 @@ export const accelerateRoutes: RouteGenerator = () => {
     return dedupeEntries(
       routes.flatMap((route) =>
         createLocalizedEntries(`/accelerate${route.path || ""}`, {
-          lastModified: routeFileLastModified,
           changeFrequency: route.changeFrequency,
           priority: route.priority,
         }),

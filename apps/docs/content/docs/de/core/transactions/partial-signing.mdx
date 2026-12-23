@@ -1,0 +1,136 @@
+---
+title: Partielles Signieren
+sidebarTitle: "Partielles Signieren"
+description:
+  Erstellen Sie eine unveränderliche Solana-Transaktionsnachricht, sammeln Sie deren Signaturen von unabhängigen Signern, prüfen und führen Sie sie zusammen und senden Sie die Transaktion anschließend ab.
+type: guide
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/signing-in-production
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/transactions/versioned-transactions
+---
+
+import PartialSigning from "/snippets/examples/cookbook/transactions/partial-signing/partial-signing.mdx";
+
+Beim partiellen Signieren können mehrere Parteien dieselbe Transaktion zu
+unterschiedlichen Zeitpunkten oder auf verschiedenen Geräten signieren. Ein
+Koordinator erstellt die Nachricht, jeder erforderliche Signer signiert die
+exakten serialisierten Nachrichtenbytes, und der Koordinator verifiziert und
+führt die Signaturen vor dem Absenden zusammen.
+
+<Warning>
+  **Signaturen autorisieren Bytes, keine Absichten**
+
+  Wenn Sie den Fee Payer, den Blockhash, die Reihenfolge der Anweisungen, die
+  Kontenliste oder beliebige instruction data ändern, entsteht eine andere
+  Nachricht, und alle bereits gesammelten Signaturen werden ungültig.
+</Warning>
+
+## Ablauf des partiellen Signierens
+
+1. Einigen Sie sich auf die Anweisungen der Transaktion und darauf, wer die Fee zahlt.
+2. Legen Sie die Gültigkeitsdauer der Transaktion und den Fee Payer fest.
+3. Serialisieren Sie die Nachricht einmalig. Behandeln Sie diese Bytes als unveränderlich.
+4. Verteilen Sie die Nachrichtenbytes und eine für Menschen lesbare Zusammenfassung an jeden Signer.
+5. Sammeln Sie jede Ed25519-Signatur und verifizieren Sie sie anhand derselben Nachrichtenbytes.
+6. Ordnen Sie die Signaturen den jeweils erforderlichen Signer-Adressen zu.
+7. Vergewissern Sie sich, dass jede erforderliche Signatur vorhanden und gültig ist, und senden Sie die Transaktion dann ab.
+
+## Vollständiges Beispiel
+
+Der Fee Payer und der SOL-Sender unten signieren unabhängig voneinander. Der
+Koordinator verifiziert beide Signaturen, führt sie zusammen und sendet die
+vervollständigte Transaktion ab.
+
+<PartialSigning />
+
+Das Beispiel verwendet rohes Ed25519-Signieren, um die Grenze zwischen dem
+Koordinator und jedem Signer deutlich zu machen. Eine Wallet, ein
+Hardware-Gerät, ein Custody-Dienst oder ein Offline-Signer kann jedes lokale
+keypair ersetzen, solange er exakt dieselben Nachrichtenbytes signiert.
+
+## Die Nachricht vor dem Signieren einfrieren
+
+Jede Signatur deckt die serialisierte Transaktionsnachricht ab. Die Nachricht
+enthält Folgendes:
+
+- den Fee Payer
+- den aktuellen Blockhash oder den Durable Nonce
+- jede Programm- und Konten-Adresse
+- Signer- und Schreibberechtigungen der Konten
+- Reihenfolge der Anweisungen und instruction data
+
+Erstellen Sie zunächst diese Felder, serialisieren Sie die Nachricht einmalig
+und verteilen Sie dieses Byte-Array an jeden Signer. Es empfiehlt sich, zu jeder
+Signaturanfrage einen Digest der Nachricht zu speichern, damit der Koordinator
+eine Signatur ablehnen kann, die für eine andere Nachricht zurückgegeben wurde.
+
+Deserialisieren Sie eine Nachricht nicht, um sie zu ändern, und erwarten Sie
+nicht, dass bereits gesammelte Signaturen gültig bleiben. Selbst eine scheinbar
+rein operative Änderung, etwa das Ersetzen eines abgelaufenen Blockhashs oder
+das Ändern des Fee Payers, erfordert, dass alle Signer erneut signieren.
+
+## Den Fee Payer abstimmen
+
+Der Fee Payer ist stets ein erforderlicher Signer und muss festgelegt werden,
+bevor die Nachricht eingefroren wird. Prüfen Sie, ob die Konten genügend SOL für
+die Basis-Fee und eine etwaige priority fee enthalten. Wenn ein Sponsor oder ein
+Backend die Fee übernimmt, tragen Sie dessen Adresse in die Nachricht ein,
+bevor Sie die Signatur des Nutzers einholen; wird der Sponsor erst später
+hinzugefügt, ändern sich die signierten Bytes.
+
+Der Koordinator sollte prüfen, ob eine eingehende Signatur zu einer Adresse
+gehört, die als erforderlicher Signer aufgeführt ist. Akzeptieren Sie niemals
+einen beliebigen öffentlichen Schlüssel, um ihn an die Transaktion anzuhängen.
+
+<Security title="Check what your fee payer signs">
+  Der Fee Payer signiert die gesamte Nachricht, sodass jede darin enthaltene
+  Anweisung die Signatur des Fee Payers nutzen kann. Ein Sponsor, der alles
+  signiert, was ein Client sendet, riskiert, dass sein SOL durch eine Anweisung
+  abgezogen wird, die den Fee Payer als Quelle angibt. Bevor Ihr Backend als Fee Payer signiert:
+
+  - Dekodieren Sie die Nachricht und erlauben Sie nur die Programme und
+    Anweisungen, die Ihre App verwendet.
+  - Lehnen Sie Anweisungen ab, die die Adresse des Fee Payers in einer anderen
+    Rolle verwenden, es sei denn, Sie wollen auch diese Kosten tragen, etwa rent
+    für ein neues Konto.
+  - Begrenzen Sie den Compute-Unit-Preis und das Compute-Unit-Limit.
+  - Begrenzen Sie die Anfragerate pro Nutzer oder API-Schlüssel.
+
+  [Kora](/developers/docs/tools/kora/operators/fees) wendet diese Prüfungen
+  über seine Fee-Payer-Richtlinie und Validierungseinstellungen an.
+</Security>
+
+## Gültigkeitsdauer der Transaktion verwalten
+
+Eine Transaktion mit aktuellem Blockhash ist nur gültig, solange ihr Blockhash
+in der Warteschlange aktueller Blockhashes der Validatoren verbleibt. Schätzen Sie vor dem Start
+eines Signierablaufs mit mehreren Parteien ab, ob alle Signer vor
+`lastValidBlockHeight` antworten können.
+
+Läuft der Blockhash ab, erstellen Sie eine neue Nachricht mit einem frischen
+Blockhash und sammeln Sie alle Signaturen erneut. Für Abläufe, die länger dauern
+oder Offline-Signer einbeziehen, verwenden Sie einen [Durable Nonce](/developers/docs/core/transactions/durable-nonces). Ein
+Durable Nonce umgeht das Fenster des aktuellen Blockhashs, doch wenn dieser
+Nonce weitergeschaltet oder anderweitig verbraucht wird, wird die ausstehende
+Transaktion trotzdem ungültig.
+
+## Vor dem Absenden verifizieren
+
+Für jede zurückgegebene Signatur:
+
+1. Verifizieren Sie die Signatur anhand der eingefrorenen Nachrichtenbytes und des
+   öffentlichen Schlüssels des erwarteten Signers.
+2. Fügen Sie sie an der Position dieses Signers im Signatur-Array der Transaktion ein.
+3. Prüfen Sie, ob die zusammengesetzte Transaktion für jeden erforderlichen
+   Signer gültige Signaturen enthält.
+4. Senden Sie die serialisierte Transaktion ab, ohne ihre Nachricht neu zu erstellen.
+
+Bestätigen Sie die Transaktion nach dem Absenden anhand derselben
+Gültigkeitsinformationen, die in der signierten Nachricht enthalten waren. Meldet
+die Bestätigung einen abgelaufenen Blockhash oder einen verbrauchten Nonce,
+wiederholen Sie den Versuch nicht mit einer geänderten Transaktion, sondern
+starten Sie den Signierablauf neu.

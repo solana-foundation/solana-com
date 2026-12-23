@@ -1,0 +1,154 @@
+---
+title: ゲート付きトークンを発行する
+sidebarTitle: "概要"
+description:
+  アカウントが凍結状態で始まる Token-2022 ミントを構築し、オンチェーンのアローリストで保有できる対象を制限して、発行者が日常的に行う管理操作を実行します。
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/design/choosing-controls
+related:
+  - /developers/docs/tokenization/tutorials/issuing/create-the-mint
+  - /developers/docs/tokens/extensions
+  - /developers/cookbook/tokens/create-mint-with-extensions
+"og:title": Issue a Gated Token-2022 Mint on Solana
+"twitter:title": Issue a Gated Token-2022 Mint on Solana
+---
+
+import Common from "/snippets/examples/paths/assets/gated-token/common.mdx";
+import Gate from "/snippets/examples/paths/assets/gated-token/gate.mdx";
+
+このチュートリアルでは、3つのステップで1つのトークンを構築します。最終的に、アカウントが凍結状態で始まり、保有者がオンチェーンのアローリストで制限され、一時停止・強制転送・バーン・メタデータの権限がそれぞれ別のキーに分かれた Token-2022 ミントが完成します。このミントの設計判断については、[トークン制御の選び方](/developers/docs/tokenization/design/choosing-controls)で説明しています。
+
+<Columns cols={2}>
+  <Card title="1. ミントを作成する" href="/developers/docs/tokenization/tutorials/issuing/create-the-mint">
+    メタデータ、一時停止、パーマネントデリゲート、許可制バーン、オンチェーンのアローリスト、デフォルトで凍結されるアカウントを備えたミントを作成します。運用権限はそれぞれ別のキーに割り当てます。
+  </Card>
+  <Card title="2. 保有者を制限する" href="/developers/docs/tokenization/tutorials/issuing/gate-the-holders">
+    アドレスをアローリストに追加し、そのアカウントの凍結が解除される様子を確認します。また、リストにないアドレスがトークンを保有できないことも確かめます。
+  </Card>
+  <Card title="3. トークンを運用する" href="/developers/docs/tokenization/tutorials/issuing/operate-the-token">
+    1つのアカウントを凍結し、トークンを一時停止し、強制転送を行い、保有者の関与あり・なしでバーンを実行し、ウォレットをオフボーディングします。
+  </Card>
+</Columns>
+
+各ステップは短いスクリプトで、キーファイルを `~/.config/solana` から、ミントのアドレスを環境変数から読み込むため、ターミナルから順番に実行します。これらのページのコードブロックはすべてテスト済みです。ほとんどのステップは4つの実装すべてで示しています。一部の実装でのみ示すステップには、ページにその旨を記載しています。その下の出力は、ローカルテストネットワーク（[Surfpool](/developers/docs/tools/surfpool)）でそのスクリプトが出力した内容です。
+
+## 始める前に
+
+キーファイルと送金には [Solana CLI](/developers/docs/quickstart) が必要です。また、TypeScript 実装には Node.js 20.18 以降、Rust 実装には Rust ツールチェーンが必要です。
+
+### 1. プロジェクトを作成する
+
+<Tabs>
+  <Tab title="Mosaic SDK">
+    スクリプトはトップレベルの `await` を使うため、プロジェクトは ES モジュールプロジェクトである必要があります。Mosaic SDK とそれが使用する Token ACL クライアントは、`@solana/kit` 6 と古い Token-2022 クライアントを宣言しています。`overrides` により、プロジェクトは Kit 8 とその `@solana/sysvars` のコピー1つに統一され、Token ACL クライアントには Kit 8 向けにビルドされた Token-2022 クライアントが渡されます。
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/sysvars]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=^0.19.0'
+    npm install @solana/kit@8 @solana/mosaic-sdk@0.2.0
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Kit">
+    スクリプトはトップレベルの `await` を使うため、プロジェクトは ES モジュールプロジェクトである必要があります。Token ACL クライアントは、`@solana/kit` 6 と古い `@solana-program/token-2022` を宣言しています。`overrides` により、プロジェクトはそれぞれ1つのコピーに統一されます。
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=$@solana-program/token-2022'
+    npm install @solana/kit@8 @solana-program/system@0.15 \
+      @solana-program/token-2022@0.19 @solana/token-acl-sdk @solana/token-acl-gate-sdk
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Web3.js v3">
+    スクリプトはトップレベルの `await` を使うため、プロジェクトは ES モジュールプロジェクトである必要があります。Token ACL クライアントは、`@solana/kit` 6 と古い `@solana-program/token-2022` を宣言しています。`overrides` により、プロジェクトは web3.js v3 が使用する Kit のコピーと、1つの Token-2022 クライアントのコピーに統一されます。
+
+    ```bash Terminal
+    mkdir gated-token && cd gated-token
+    npm init -y && npm pkg set type=module
+    npm pkg set 'overrides[@solana/kit]=$@solana/kit' \
+      'overrides[@solana/token-acl-sdk][@solana-program/token-2022]=$@solana-program/token-2022'
+    npm install @solana/web3.js @solana/kit@8 @solana-program/system@0.15 \
+      @solana-program/token-2022@0.19 @solana/token-acl-sdk @solana/token-acl-gate-sdk
+    npm install --save-dev tsx
+    ```
+  </Tab>
+  <Tab title="Rust">
+    公開されている Token ACL とそのゲートプログラム用の Rust クライアントは `spl-token-2022-interface` 2.x に固定されており、このミントが使用する Permissioned Burn 拡張より前のバージョンです。そのため、クレート側でこれらの instructions を自前で構築します（下記の `src/acl.rs`）。
+
+    ```bash Terminal
+    cargo new --lib gated-token && cd gated-token && mkdir src/bin
+    cargo add anyhow tokio --features tokio/full
+    cargo add solana-client@=4.2.2 solana-sdk@4 solana-commitment-config@3 \
+      solana-system-interface@3 solana-account-decoder-client-types@4 \
+      spl-token-2022-interface@3 spl-token-metadata-interface@1
+    ```
+
+    各ステップは `src/bin` 内のバイナリで、`cargo run --release --bin <step> -- <arguments>` で実行します。
+  </Tab>
+</Tabs>
+
+<Warning>
+Mosaic SDK と Token ACL クライアントは 1.0 未満のバージョンであり、マイナーリリースで API が変更される可能性があります。これらのチュートリアルは `@solana/mosaic-sdk` 0.2.0、`@solana/token-acl-sdk` 0.4.0、`@solana/token-acl-gate-sdk` 0.3.1 でテストしています。これらに依存するプロジェクトではバージョンを固定し、アップグレードする前に [Mosaic](https://github.com/solana-foundation/mosaic) と [Token ACL](https://github.com/solana-foundation/token-acl) のリポジトリを確認してください。
+</Warning>
+
+### 2. 発行者のキーを生成する
+
+手数料支払者の `tokenization-demo.json` がミントを作成し、ミント権限を保持します。ここで4つの運用キーも作成しておきましょう。それぞれが何を制御するかは、次のページで説明します。
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/tokenization-demo.json
+mkdir -p ~/.config/solana/demo-authorities
+for role in metadata pause delegate burn; do
+  solana-keygen new --no-bip39-passphrase --silent \
+    --outfile ~/.config/solana/demo-authorities/$role.json
+done
+```
+
+### 3. ネットワークを選択する
+
+スクリプトは2つの環境変数からネットワークを読み取り、未設定の場合は devnet を使用します。
+
+- **ローカル:** [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)（1.6 以降）をインストールし、`surfpool start` を実行します。スクリプトを実行するターミナルで、2つの変数を設定します:
+
+  ```bash Terminal
+  export RPC_URL=http://127.0.0.1:8899 RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+  ```
+
+- **Devnet:** どちらも未設定のままにします。
+
+次に、手数料支払者に資金を入れます。
+
+- **ローカル:** Surfpool から SOL をエアドロップします:
+
+  ```bash Terminal
+  solana airdrop 2 $(solana-keygen pubkey ~/.config/solana/tokenization-demo.json) \
+    --url $RPC_URL
+  ```
+
+- **Devnet:** 公開 devnet RPC ではエアドロップが提供されなくなりました。`solana-keygen pubkey ~/.config/solana/tokenization-demo.json` で手数料支払者のアドレスを表示し、[Solana Faucet](https://faucet.solana.com/) からそのアドレス宛に devnet の SOL をリクエストしてください。
+
+### 4. 共有ヘルパーを追加する
+
+これを `common.ts`（Rust では `src/lib.rs`）として保存します。すべてのスクリプトがこのファイルをインポートします。接続の作成、キーファイルの読み込み、`$MINT` と `$LIST` の読み取り、トランザクションの送信を行います。トランザクションが拒否されると、失敗したプログラムのエラーを出力し、ゼロ以外のコードで終了します。
+
+<Common />
+
+Kit、Web3.js v3、Rust の各実装は Token ACL の instructions を自前で構築するため、もう1つファイルが必要です。これを `gate.ts`（Rust では `src/acl.rs`）として保存します。ミント上の新しいアカウントは凍結状態で始まり、`openThroughGate`（Rust では `open_through_gate`）は、保有者のアカウントを作成し、ゲート経由でその凍結を解除する instructions を返します。凍結解除は許可不要で、誰でも送信できますが、ゲートプログラムはアローリストに載っているウォレットに対してのみ承認します。Mosaic SDK は、トランザクションビルダーの内部で同じ処理を行います。
+
+<Gate />
+
+<Note>
+Mosaic は CLI の `@solana/mosaic-cli` も公開しています。バージョン 0.2.0（2026年10月）では、その書き込みコマンドはトランザクションを送信しないため、これらのチュートリアルでは SDK を使用します。
+</Note>
+
+## 次のステップ
+
+- [ミントを作成する](/developers/docs/tokenization/tutorials/issuing/create-the-mint): 運用権限がそれぞれ別のキーに分かれた Token-2022 ミント

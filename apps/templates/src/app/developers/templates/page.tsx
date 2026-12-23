@@ -7,7 +7,6 @@ import { TemplatesUiLayoutList } from "@/components/templates/templates-ui-layou
 import { TemplatesUiHeroVisual } from "@/components/templates/templates-ui-hero-visual";
 import { fetchTemplatesFromGitHub } from "@/lib/fetch-templates";
 import { AppProviders } from "@/components/app-providers";
-import { TemplatesProviderWrapper } from "@/components/providers/templates-provider-wrapper";
 import { createDefaultSocialImage } from "@solana-com/ui-chrome/social-image";
 
 export const revalidate = 3600;
@@ -37,23 +36,21 @@ export const metadata: Metadata = {
 };
 
 export default async function TemplatesPage() {
-  const templates = await fetchTemplatesFromGitHub();
+  const templates = await fetchTemplatesFromGitHub({ readme: false });
   const t = await getTranslations("templates");
 
   return (
     <div className="relative min-h-screen bg-nd-inverse text-nd-high-em-text">
       <BackgroundShapes />
       <AppProviders>
-        <TemplatesProviderWrapper>
+        <div className="relative z-10">
+          <AppHero title={t("title")} subtitle={t("subtitle")}>
+            <TemplatesUiHeroVisual templates={templates.slice(0, 3)} />
+          </AppHero>
           <Suspense>
-            <div className="relative z-10">
-              <AppHero title={t("title")} subtitle={t("subtitle")}>
-                <TemplatesUiHeroVisual templates={templates.slice(0, 3)} />
-              </AppHero>
-              <TemplatesUiLayoutList templates={templates} />
-            </div>
+            <TemplatesUiLayoutList templates={templates} />
           </Suspense>
-        </TemplatesProviderWrapper>
+        </div>
       </AppProviders>
     </div>
   );

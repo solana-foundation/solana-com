@@ -1,22 +1,24 @@
 ---
 title: Ferramentas de verificação
+sidebarTitle: "Ferramentas de verificação"
 description:
-  Verifique pagamentos de stablecoin recebidos e reconcilie-os com os seus pedidos.
+  Verifique pagamentos recebidos em stablecoins e concilie-os com os seus pedidos.
 ---
 
-Os tokens chegam à sua carteira no momento em que uma transação é confirmada.
-Não é necessária qualquer ação por parte do destinatário. A Solana incrementa
-atomicamente o saldo da conta de token do destinatário e decrementa o saldo do
-remetente. Neste guia, abordamos algumas ferramentas úteis para compreender o
-saldo da sua conta de token e monitorizar pagamentos recebidos.
+Os tokens chegam à sua carteira assim que uma transação é confirmada. O destinatário não precisa realizar nenhuma ação. A Solana incrementa atomicamente o saldo da token account do destinatário e decrementa o saldo do remetente. Neste guia, abordamos algumas ferramentas úteis para entender o saldo da sua token account e monitorar os pagamentos recebidos.
 
-## Consultar saldo de token
+## Consultar o saldo de tokens
 
-Verifique o seu saldo de stablecoin utilizando o método RPC
-[`getTokenAccountBalance`](/docs/rpc/http/gettokenaccountbalance):
+Consulte o saldo da sua stablecoin usando o método RPC
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance):
 
 ```typescript
-import { createSolanaRpc, address, type Address } from "@solana/kit";
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
 import {
   findAssociatedTokenPda,
   TOKEN_PROGRAM_ADDRESS
@@ -44,12 +46,21 @@ async function getBalance(walletAddress: Address) {
 }
 ```
 
-## Monitorizar transferências recebidas
+## Monitorar transferências recebidas
 
-Subscreva a sua conta de token para receber notificações de pagamento em tempo
-real utilizando o método RPC `accountNotifications`:
+Inscreva-se na sua token account para receber notificações de pagamento em tempo real usando o método RPC
+`accountNotifications`:
 
 ```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
 const rpcSubscriptions = createSolanaRpcSubscriptions(
   "wss://api.mainnet.solana.com"
 );
@@ -60,14 +71,19 @@ async function watchPayments(
 ) {
   const abortController = new AbortController();
 
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
   const subscription = await rpcSubscriptions
     .accountNotifications(tokenAccountAddress, {
       commitment: "confirmed",
       encoding: "base64"
     })
     .subscribe({ abortSignal: abortController.signal });
-
-  let previousBalance = 0n;
 
   for await (const notification of subscription) {
     const [data] = notification.value.data;
@@ -83,34 +99,34 @@ async function watchPayments(
 }
 ```
 
-Note que aqui estamos a utilizar subscrições RPC e uma ligação websocket à rede
-Solana.
+Observe que aqui estamos usando RPC Subscriptions e uma conexão websocket com a rede Solana.
 
-Cada notificação contém uma string codificada em base64 dos dados da conta de
-token. Como sabemos que a conta que estamos a observar é uma conta de token,
-podemos descodificar os dados utilizando o método `getTokenCodec` do pacote
-`@solana-program/token`.
+Cada notificação contém uma string codificada em base64 com os dados da token account. Como sabemos que a conta que estamos observando é uma token account, podemos decodificar os dados usando o método `getTokenCodec` do pacote `@solana-program/token`.
 
-Note que para aplicações de produção, deve considerar uma solução de streaming
-mais robusta. Algumas opções incluem:
+A função lê o saldo atual antes de se inscrever, de modo que cada pagamento corresponde à diferença em relação ao saldo anterior, e não ao saldo total da conta. Uma alteração de saldo indica que chegaram fundos, mas não quem os enviou nem a qual pedido se referem, e duas transferências que chegam em momentos próximos podem aparecer como uma única alteração. Para associar cada pagamento a um pedido, leia a respetiva transação, como em [Análise do histórico de transações](#parsing-transaction-history) abaixo.
+
+Observe que, em aplicações de produção, convém considerar uma solução de streaming mais robusta. Algumas opções incluem:
 
 - [Alchemy](https://docs.alchemy.com/reference/subscription-api)
 - [Triton](https://docs.triton.one/chains/solana/streaming)
 - [Helius](https://www.helius.dev/docs/data-streaming)
 - [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
 
-## Analisar histórico de transações
+## Análise do histórico de transações
 
-A Solana possui métodos RPC que permitem obter o histórico de transações de uma
-conta ([`getSignaturesForAddress`](/docs/rpc/http/getsignaturesforaddress)) e
-obter os detalhes de uma transação
-([`getTransaction`](/docs/rpc/http/gettransaction)). Para analisar o histórico
-de transações, obtemos as assinaturas recentes da nossa conta de token e, em
-seguida, recuperamos os saldos de token pré/pós de cada transação. Ao comparar o
-saldo da nossa ATA antes e depois de cada transação, podemos determinar o valor
-do pagamento e a direção (recebido vs enviado).
+A Solana possui métodos RPC que permitem obter o histórico de transações de uma conta
+([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)) e os detalhes de uma transação
+([`getTransaction`](/developers/docs/rpc/http/gettransaction)). Para analisar o histórico de transações, buscamos as assinaturas recentes da nossa token account e, em seguida, recuperamos os saldos de tokens pré/pós de cada transação. Comparando o saldo da nossa ATA antes e depois de cada transação, podemos determinar o valor e a direção do pagamento (recebido ou enviado).
 
 ```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
 async function getRecentPayments(
   tokenAccountAddress: Address,
   limit = 100
@@ -118,18 +134,21 @@ async function getRecentPayments(
   const signatures = await rpc
     .getSignaturesForAddress(tokenAccountAddress, { limit })
     .send();
-  const payments: ParsedPayment[] = [];
+  const payments: Payment[] = [];
 
   for (const sig of signatures) {
     const tx = await rpc
-      .getTransaction(sig.signature, { maxSupportedTransactionVersion: 1 })
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
       .send();
 
     if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
 
     // Find our ATA's index in the transaction
     const accountKeys = tx.transaction.message.accountKeys;
-    const ataIndex = accountKeys.findIndex((key) => key === ata);
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
     if (ataIndex === -1) continue;
 
     // Compare pre/post balances for our ATA
@@ -158,47 +177,48 @@ async function getRecentPayments(
 }
 ```
 
-Para identificar a contraparte, você pode verificar os saldos de tokens da
-transação em busca de outra conta cujo saldo mudou na direção oposta—se você
-recebeu fundos, procure por uma conta cujo saldo diminuiu pelo mesmo valor.
+Para identificar a contraparte, você pode examinar os saldos de tokens da transação em busca de outra conta cujo saldo tenha mudado na direção oposta — se você recebeu fundos, procure uma conta cujo saldo tenha diminuído no mesmo valor.
 
-Como as transferências de tokens SPL podem existir além de apenas pagamentos
-entre utilizadores, esta abordagem pode gerar algumas transações que não são
-pagamentos. Uma boa alternativa aqui é usar Memos.
+Como as transferências de tokens SPL podem ir além de pagamentos entre usuários, essa abordagem pode retornar algumas transações que não são pagamentos. Uma boa alternativa é usar Memos.
 
 ### Limitações da análise de saldos pré/pós
 
-A abordagem acima funciona bem para fluxos de pagamento simples. No entanto,
-empresas que processam pagamentos em escala frequentemente precisam de dados
-mais granulares e em tempo real:
+A abordagem acima funciona bem para fluxos de pagamento simples. No entanto, empresas que processam pagamentos em grande escala geralmente precisam de dados mais granulares e em tempo real:
 
-- **Divisão por instrução:** Uma única transação pode conter múltiplas
-  transferências. Os saldos pré/pós mostram apenas a mudança líquida, não as
-  transferências individuais.
-- **Transações multipartes:** Transações complexas (trocas, pagamentos em lote)
-  envolvem múltiplas contas. As diferenças de saldo não revelam o fluxo completo
-  de fundos.
-- **Requisitos de auditoria:** A conformidade financeira frequentemente requer a
-  reconstrução de sequências exatas de transferências, não apenas saldos finais.
+- **Detalhamento por instrução:** Uma única transação pode conter várias transferências. Os saldos pré/pós mostram apenas a variação líquida, não as transferências individuais.
+- **Transações com várias partes:** Transações complexas (swaps, pagamentos em lote) envolvem várias contas. As diferenças de saldo não revelam o fluxo completo de fundos.
+- **Requisitos de auditoria:** A conformidade financeira muitas vezes exige reconstruir as sequências exatas de transferências, e não apenas os saldos finais.
 
-Para sistemas de produção que lidam com grandes volumes, considere
-[soluções de indexação](/docs/payments/accept-payments/indexing) dedicadas que
-analisam instruções de transferência individuais e fornecem detalhes ao nível da
-transação.
+Para sistemas de produção com grandes volumes, considere
+[soluções de indexação](/developers/docs/payments/accept-payments/indexing) dedicadas que analisem instruções de transferência individuais e forneçam detalhes no nível da transação.
 
-## Reconciliar pagamentos com Memos
+## Conciliar pagamentos com memos
 
-Quando os remetentes incluem memos (IDs de fatura, números de pedido), você pode
-extraí-los da mensagem da transação usando o método RPC `getTransaction` e a
-codificação `jsonParsed`:
+Quando os remetentes incluem memos (IDs de fatura, números de pedido), você pode extraí-los da mensagem da transação usando o método RPC `getTransaction` e a codificação `jsonParsed`. O RPC só analisa memos de algumas versões do programa Memo. Para outras, como a que o `@solana-program/memo` usa, a instrução traz apenas `programId` e `data` em base58, portanto identifique-a pelo id do programa e decodifique os dados você mesmo:
 
 ```typescript
-function extractMemos(transaction): string | null {
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
   const { instructions } = transaction.transaction.message;
   let memos = "";
   for (const instruction of instructions) {
-    if (instruction.program !== "spl-memo") continue;
-    memos += instruction.parsed + "; ";
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
   }
   return memos;
 }
@@ -219,22 +239,15 @@ async function getTransactionMemo(
 
 ## Proteções
 
-Alguns modos de falha a evitar:
+Alguns modos de falha a evitar. A etapa [Confirme pagamentos a partir do seu backend](/developers/docs/payments/checkout/backend) do tutorial de checkout implementa todos eles em um único endpoint de confirmação, e a [etapa de go-live](/developers/docs/payments/checkout/go-live) cobre os casos extremos que clientes reais encontram.
 
-- **Confiar no frontend.** Uma página de checkout diz "pagamento concluído"—mas
-  a transação realmente foi registada? Sempre verifique do lado do servidor
-  consultando o RPC. Confirmações do frontend podem ser falsificadas.
+- **Confiar no frontend.** Uma página de checkout diz "pagamento concluído" — mas a transação foi mesmo registrada? Verifique sempre no servidor, consultando o RPC. As confirmações do frontend podem ser falsificadas.
 
-- **Agir com base no estado "processado".** As transações Solana passam por três
-  estágios: processado → confirmado → finalizado. Uma transação "processada"
-  ainda pode ser descartada durante forks. Aguarde por "confirmado" (1-2
-  segundos) antes de enviar pedidos, ou "finalizado" (~13 segundos) para
-  transações de alto valor.
+- **Agir com base no estado "processed".** As transações Solana passam por três estágios: processed → confirmed → finalized. Uma transação "processed" ainda pode ser descartada se o seu bloco for ignorado. Só dê seguimento a um pedido quando o pagamento estiver `finalized`. Na mainnet isso leva cerca de 150 milissegundos, e `confirmed` reporta o mesmo bloco, portanto o código que verifica `confirmed` (como faz o tutorial de checkout) é igualmente seguro. Veja
+  [liquidação e finalidade](/developers/docs/defi/finality).
 
-- **Ignorar o mint.** Qualquer pessoa pode criar um token chamado "USDC". Valide
-  que o mint da token account corresponde ao endereço real do mint da stablecoin
-  e ao programa de token, não apenas ao nome do token.
+- **Ignorar o mint.** Qualquer pessoa pode criar um token chamado "USDC". Valide que o mint da token account corresponde ao endereço de mint e ao programa de tokens reais da stablecoin, e não apenas ao nome do token.
 
-- **Cumprimento duplo.** O seu webhook é acionado, você envia o pedido. Falha na
-  rede, o webhook é acionado novamente. Agora você enviou duas vezes. Armazene
-  as assinaturas de transação processadas e verifique antes de cumprir.
+- **Processamento duplicado.** O seu webhook dispara e você envia o pedido. Há uma instabilidade de rede e o webhook dispara novamente. Agora você enviou duas vezes. Armazene as assinaturas das transações já processadas e verifique-as antes de dar seguimento ao pedido.
+
+- **Associar apenas pelo valor.** As transações são públicas, portanto qualquer pessoa que veja um pagamento com o valor certo para o seu endereço poderia reivindicá-lo para o seu próprio pedido. Associe cada pagamento ao respetivo pedido por meio de uma [referência](/developers/docs/tools/solana-pay/specification/version1-1#reference) única (um endereço novo adicionado à transferência como conta somente de leitura), e não pelo valor.

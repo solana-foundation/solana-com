@@ -1,0 +1,868 @@
+---
+title: "دليل شامل لتطوير تطبيقات سولانا لمطوري إيثريوم"
+sidebarTitle: "الدليل الشامل"
+description: "طابق بين حسابات إيثريوم وعقودها ومعاملاتها ورسومها وأدواتها ونظائرها في سولانا، وانقل عقد Solidity إلى Anchor، وقارن آلية الإجماع في الشبكتين."
+type: guide
+---
+
+لا تحتفظ برامج سولانا بأي حالة، ويمكن لمعاملة واحدة استدعاء عدة برامج، ويبقى ضغط الرسوم محصورًا في الحسابات التي تكتب إليها المعاملة. يطابق هذا الدليل بين حسابات إيثريوم وعقودها ومعاملاتها ورسومها وأدواتها ونظائرها في سولانا، وينقل عقد Solidity خطوة بخطوة، ويقارن كيف تصل الشبكتان إلى الإجماع.
+
+## نظرة سريعة [#at-a-glance]
+
+استخدم هذا الجدول مرجعًا أثناء القراءة. يربط كل صف مفهومًا في إيثريوم بالقسم الذي يشرح نظيره في سولانا.
+
+| المفهوم | إيثريوم | سولانا |
+| --- | --- | --- |
+| [الإجماع](#consensus) | Gasper: Casper-FFG مع LMD-GHOST | Alpenglow: التصويت والنهائية عبر Votor |
+| [النهائية](#consensus) | نحو 13 دقيقة (2 epochs) | نحو 150 مللي ثانية |
+| [الحالة](#accounts) | التخزين داخل حساب كل عقد | حسابات بيانات تملكها البرامج |
+| [حساب المستخدم](#accounts) | حساب مملوك خارجيًا (EOA) | حساب يملكه System Program ويتحكم فيه keypair |
+| [العقد الذكي](#programs) | حساب عقد يحتوي على الشيفرة والتخزين | البرنامج: حساب قابل للتنفيذ دون حالة خاصة به |
+| [تجريد الحساب](#accounts) | ERC4337 وEIP-7702 | دافعو الرسوم وتعدد الموقّعين وPDAs ضمن البروتوكول الأساسي |
+| [برنامج validator](#clients-and-nodes) | عميل تنفيذ وعميل إجماع | عميل validator واحد |
+
+## النموذج الذهني: البرامج والحسابات [#mental-model]
+
+نموذج الحسابات هو أكبر تغيير عند الانتقال من إيثريوم. يحتفظ عقد Solidity بشيفرته وتخزينه في عنوان واحد. أما برنامج سولانا فلا يحتفظ بحالة: لا يخزّن شيئًا بنفسه، وتمرّر كل تعليمة الحسابات التي يقرؤها ويكتب إليها.
+
+تعتمد سولانا هذا التصميم لتشغيل المعاملات بالتوازي. تعلن كل معاملة حساباتها مسبقًا، فتستطيع بيئة التشغيل تنفيذ المعاملات التي لا تكتب إلى الحسابات نفسها في الوقت نفسه على أنوية منفصلة.
+
+```mermaid
+flowchart TD
+    C["Counter contract<br/>One address holds everything."]
+    C -->|holds| C0["Code<br/>increment()"]
+    C -->|holds| C1["Storage<br/>count"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2afeb6ff4fa7">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm.svg" alt="On Ethereum, one contract address holds the code and the count." />
+</div>
+
+<p className="sol-caption">في إيثريوم، يحتفظ عنوان عقد واحد بالشيفرة وبقيمة العدّاد.</p>
+
+```mermaid
+flowchart TD
+    P["Counter program<br/>increment instruction, no state"]
+    P -->|owns| P0["Counter account<br/>count: 3"]
+    P -->|owns| P1["Counter account<br/>count: 12"]
+    P -->|owns| P2["Counter account<br/>count: 40"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="4c02a197edd1">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+</div>
+
+<p className="sol-caption">في سولانا، يخدم برنامج عدّاد واحد أي عدد من حسابات العدّاد.</p>
+
+في الشيفرة، يعلن عقد Solidity المتغير `count` متغير حالة. ويعلن برنامج Anchor نوع حساب `Counter` ويدرج ذلك الحساب في سياق `Increment`. ويختار المستدعي حساب العدّاد الذي يمرّره.
+
+```solidity Solidity
+contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+### برنامج واحد، حسابات كثيرة
+
+البرامج عديمة الحالة قابلة لإعادة الاستخدام. في إيثريوم، كل رمز ERC20 جديد هو عملية نشر عقد جديدة. وفي سولانا، الرمز الجديد هو **mint account** جديد ضمن Token Program المنشور مسبقًا. يسجّل الـ mint account المعروض والخانات العشرية ومن يحق له سكّ الرموز أو تجميدها.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once"]
+    P -->|owns| P0["Mint account<br/>Token A: supply, decimals, authorities"]
+    P -->|owns| P1["Mint account<br/>Token B: supply, decimals, authorities"]
+    P -->|owns| P2["Token accounts<br/>Each holder's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="3a0cc634824c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+</div>
+
+<p className="sol-caption">يرسل إنشاء الرمز معاملة واحدة إلى Token Program. لا تكتب أي شيفرة Rust ولا تنشر أي عقد.</p>
+
+```bash Terminal
+spl-token create-token
+```
+
+## الحسابات [#accounts]
+
+لدى إيثريوم نوعان من الحسابات، ويحتفظ حساب العقد بتخزينه الخاص. وفي سولانا، كل جزء من الحالة هو حساب له الحقول الخمسة نفسها. يقارن هذا القسم بين النموذجين حقلًا بحقل.
+
+### حسابات إيثريوم
+
+لكل من نوعي حسابات إيثريوم عنوان، ويمكنه الاحتفاظ بـ ETH. ويختلفان فيما يتحكم بهما:
+
+<Columns cols={2}>
+<Card title="حساب مملوك خارجيًا: يتحكم فيه مفتاح خاص">
+
+- يوقّع المعاملات ويبدؤها.
+- يحتفظ برصيد وnonce.
+- لا يحتوي على شيفرة ما لم يفوّض إلى عقد عبر EIP-7702.
+
+</Card>
+<Card title="حساب عقد: تتحكم فيه شيفرته">
+
+- يعمل عندما تستدعيه معاملة أو عقد آخر.
+- يحتفظ بالشيفرة والتخزين.
+- ليس له مفتاح خاص، لذا لا يستطيع بدء معاملة.
+
+</Card>
+</Columns>
+
+| الحقل | الوصف |
+| --- | --- |
+| `nonce` | عدد المعاملات التي أرسلها الحساب. وبالنسبة للعقد، عدد العقود التي أنشأها. |
+| `balance` | كمية ETH التي يحتفظ بها الحساب، بوحدة wei. |
+| `codeHash` | تجزئة شيفرة EVM الخاصة بالحساب. يحمل EOA غير المفوَّض تجزئة شيفرة فارغة. |
+| `storageRoot` | تجزئة الجذر لشجرة Merkle Patricia trie التي تحتفظ بتخزين العقد. |
+
+### حسابات سولانا
+
+في سولانا، المحافظ والبرامج وأرصدة الرموز وحالة التطبيقات كلها [حسابات](/developers/docs/core/accounts). يعمل الحساب مثل الملف: له عنوان، ويحتفظ ببايتات، ويحمل بيانات وصفية تخبر بيئة التشغيل بمن يحق له تغييره. لكل حساب الحقول الخمسة نفسها:
+
+| الحقل | الوصف |
+| --- | --- |
+| `lamports` | الرصيد بوحدة lamports، وهي أصغر وحدة من SOL. يعادل `balance`. |
+| `data` | مصفوفة البايتات التي يخزنها الحساب. وبالنسبة للبرنامج، هي الشيفرة القابلة للتنفيذ أو مؤشر إليها. |
+| `owner` | البرنامج الذي يملك الحساب. يستطيع المالك وحده تغيير `data` أو خصم lamports. |
+| `executable` | هل الحساب برنامج. |
+| `rent_epoch` | حقل قديم. تحصيل rent معطّل، لذا لم يعد الحقل يتغير. |
+
+تنتج ثلاث قواعد عن هذه الحقول:
+
+- **البرامج تملك البيانات.** يخزّن البرنامج الحالة في حسابات يملكها، وترفض بيئة التشغيل عمليات الكتابة من أي برنامج آخر. المحفظة حساب يملكه System Program.
+- **يمكن للبرامج التحكم في العناوين.** يُشتق [Program Derived Address (PDA)](/developers/docs/core/pda) من معرّف برنامج ومجموعة من seeds، وليس له مفتاح خاص. وحده البرنامج الذي اشتقه يستطيع التوقيع نيابةً عنه. تحل PDAs محل mappings في Solidity: اشتق عنوانًا واحدًا لكل مفتاح وخزّن القيمة في ذلك الحساب.
+- **التخزين يتطلب وديعة.** يحتفظ كل حساب برصيد أدنى من lamports يتناسب مع حجم بياناته، ويسمى [rent](/developers/docs/core/rent). الـ rent وديعة قابلة للاسترداد وليست رسمًا متكررًا: تدفعها عند إنشاء الحساب وتستردها عند إغلاقه.
+
+### حقلًا بحقل
+
+لمعظم حقول حسابات إيثريوم نظير في سولانا. ولا يوجد تناظر مباشر لحقلين: الـ nonce وجذر التخزين.
+
+| إيثريوم | سولانا | ملاحظات |
+| --- | --- | --- |
+| `balance` | `lamports` | كلاهما يحتفظ برصيد العملة الأصلية. |
+| `nonce` | لا يوجد نظير | تنتهي صلاحية معاملات سولانا مع blockhash حديث، لا مع nonce للحساب. |
+| `codeHash` | `executable` و`data` | يُعلَّم program account بأنه قابل للتنفيذ ويخزّن الشيفرة. |
+| `storageRoot` | `data` في حسابات منفصلة | تعيش الحالة في حسابات بيانات يملكها البرنامج. |
+| لا يوجد نظير | `owner` | يحدد كل حساب في سولانا البرنامج الذي يتحكم فيه. |
+
+### تجريد الحساب
+
+في إيثريوم، لا يستطيع بدء معاملة ودفع الغاز إلا EOA، لذا تحتاج الرسوم المموَّلة من طرف آخر والتجميع في دفعات وقواعد التوقيع المخصصة إلى آلية إضافية. أضاف ERC4337 هذه الآلية عبر عقد EntryPoint منفصل وbundlers وpaymasters، وبدأ العمل به على mainnet إيثريوم في مارس 2023. أما EIP-7702، وهو جزء من ترقية Pectra في مايو 2025، فيتيح لـ EOA التفويض إلى شيفرة عقد.
+
+يغطي تنسيق معاملات سولانا رعاية الرسوم والتجميع في دفعات دون معيار منفصل. أما قواعد التوقيع المخصصة فما زالت تحتاج إلى برنامج محفظة يوقّع عبر PDA:
+
+<Columns cols={3}>
+<Card title="يمكن لأي محفظة دفع الرسوم" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+دافع الرسوم هو أحد الموقّعين على المعاملة ويجب أن يكون حسابًا يملكه System Program. ولا يشترط أن يكون المستخدم نفسه، لذا لا تحتاج المعاملات المموَّلة من طرف آخر إلى عقد paymaster.
+
+</Card>
+<Card title="عدة تعليمات وعدة موقّعين" href="/developers/docs/core/transactions" arrow>
+
+يمكن لمعاملة واحدة أن تحمل عدة تعليمات وعدة توقيعات، لذا لا يحتاج التجميع في دفعات ولا التوقيع متعدد الأطراف إلى bundler.
+
+</Card>
+<Card title="البرامج توقّع نيابةً عن PDAs" href="/developers/docs/core/pda" arrow>
+
+يوقّع البرنامج نيابةً عن PDAs الخاصة به باستخدام `invoke_signed`، ما يتيح له الاحتفاظ بالرموز وفرض قواعد تفويض مخصصة.
+
+</Card>
+</Columns>
+
+<Note>
+
+**يبقى قيد واحد**
+
+لا يستطيع البرنامج بدء معاملة. يقدّم موقّع خارجي كل معاملة ويدفع رسومها: مستخدم أو relayer أو خدمة خلفية.
+
+</Note>
+
+## البرامج [#programs]
+
+[البرنامج](/developers/docs/core/programs) هو الحساب الذي يحتفظ بالشيفرة القابلة للتنفيذ. تحدد كل تعليمة الحسابات التي تقرؤها وتكتب إليها، وتمرّر بيئة التشغيل تلك الحسابات إلى البرنامج:
+
+<Steps>
+<Step title="وصول التعليمة">
+
+تحدد التعليمة معرّف برنامج وقائمة حسابات ومصفوفة بايتات من instruction data.
+
+</Step>
+<Step title="تحميل الحسابات بواسطة بيئة التشغيل">
+
+تتحقق بيئة التشغيل من التوقيعات وتحمّل كل حساب تدرجه التعليمة.
+
+</Step>
+<Step title="تنفيذ البرنامج">
+
+تستقبل نقطة دخول واحدة معرّف البرنامج والحسابات وinstruction data.
+
+</Step>
+<Step title="تثبيت التغييرات">
+
+لا تحتفظ بيئة التشغيل بتغييرات الحسابات إلا إذا تحققت قواعد الملكية ونجحت كل تعليمة.
+
+</Step>
+</Steps>
+
+- البرنامج حساب تكون قيمة `executable` فيه true. ويملكه برنامج loader.
+- تُصرَّف البرامج إلى sBPF، وهو تنسيق bytecode في سولانا. تُكتب معظمها بلغة Rust، ويعمل أي لغة لها LLVM backend يستهدف sBPF.
+- لأن الحالة تعيش في الحسابات، يخدم برنامج منشور واحد أي عدد من المستخدمين والأصول دون نشره مجددًا.
+
+### البرامج الأصلية ومكتبة برامج سولانا
+
+تأتي سولانا مزودة ببرامج تستدعيها معظم التطبيقات بدل إعادة كتابتها. توفر البرامج الأصلية الوظائف الأساسية: ينشئ System Program الحسابات وينقل SOL. وتغطي مكتبة برامج سولانا (SPL) الرموز والوظائف ذات الصلة: يسكّ Token Program الرموز وينقلها، وينشئ Associated Token Account Program الـ token account الخاص بكل محفظة عند عنوان مشتق.
+
+### كتابة البرامج
+
+يكتب معظم الفرق البرامج بلغة Rust باستخدام [Anchor](https://www.anchor-lang.com/)، وهو إطار عمل يولّد شيفرة التحقق من الحسابات والتسلسل.
+
+عادةً ما ينقسم برنامج Rust مكتوب دون إطار عمل إلى هذه الملفات:
+
+| الملف | الغرض |
+| --- | --- |
+| `lib.rs` | يسجّل الوحدات |
+| `entrypoint.rs` | نقطة الدخول إلى البرنامج |
+| `instruction.rs` | واجهة برمجة البرنامج وتسلسل instruction data وفك تسلسلها |
+| `processor.rs` | منطق البرنامج |
+| `state.rs` | أنواع الحسابات وتسلسل الحالة وفك تسلسلها |
+| `error.rs` | الأخطاء الخاصة بالبرنامج |
+
+### النشر والترقية
+
+طوّر واختبر على validator محلي أو Devnet، ثم انشر على Mainnet. تصل التطبيقات العميلة إلى كل شبكة عبر نقطة RPC الخاصة بها. نقاط الوصول العامة مشتركة ومحدودة المعدل، لذا استخدم مزوّد RPC في بيئة الإنتاج:
+
+| الشبكة | نقطة RPC |
+| --- | --- |
+| Mainnet | `https://api.mainnet.solana.com` |
+| Testnet | `https://api.testnet.solana.com` |
+| Devnet | `https://api.devnet.solana.com` |
+| Localhost | `http://localhost:8899` |
+
+```bash Terminal
+solana program deploy <PROGRAM_FILEPATH>
+```
+
+يرفع النشر البرنامج المُصرَّف وينشئ program account. عنوان ذلك الحساب هو معرّف البرنامج الذي تشير إليه كل تعليمة.
+
+البرامج قابلة للترقية افتراضيًا. تستطيع upgrade authority الخاصة بالبرنامج استبدال الشيفرة مع بقاء معرّف البرنامج كما هو، لذا لا تحتاج إلى عقد proxy. لجعل البرنامج غير قابل للتغيير، أزل upgrade authority:
+
+```bash Terminal
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+## المعاملات والتعليمات [#transactions]
+
+[التعليمة](/developers/docs/core/instructions) هي استدعاء واحد لبرنامج واحد، وتعادل استدعاء دالة في عقد إيثريوم. وتجمع [المعاملة](/developers/docs/core/transactions) تعليمة واحدة أو أكثر مع التوقيعات التي تأذن بها.
+
+```mermaid
+flowchart LR
+    SIG["Signatures<br/>One per required signer. The first signer pays the fee."]
+    MSG["Message<br/>Everything the signers sign."]
+    MSG --> M0["Account addresses<br/>Every account the instructions read or write."]
+    MSG --> M1["Recent blockhash<br/>Expires the transaction after 150 blocks, about 30 seconds."]
+    MSG --> I0["Instruction 1: transfer tokens<br/>Program: Token Program<br/>Accounts: Source, destination, owner<br/>Data: Amount"]
+    MSG --> I1["Instruction 2: call your program<br/>Program: Your program ID<br/>Accounts: Accounts your program needs<br/>Data: Arguments"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9e5d95b775fd">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+</div>
+
+<p className="sol-caption">تنفّذ المعاملة تعليماتها بالترتيب. وإذا فشلت إحداها، تفشل المعاملة كلها.</p>
+
+<Columns cols={2}>
+<Card title="معاملة إيثريوم">
+
+- تستدعي عقدًا واحدًا. يتطلب التجميع في دفعات عقد multicall.
+- لها مرسل واحد. يرى كل عقد مستدعيه المباشر بوصفه `msg.sender`.
+- تُرتَّب حسب nonce حساب المرسل.
+- لا يشترط أن تعلن الوصول إلى الحالة مسبقًا.
+
+</Card>
+<Card title="معاملة سولانا">
+
+- تحمل عدة تعليمات، كل منها موجّه إلى أي برنامج، وتنفّذها بشكل ذري.
+- يمكن أن يكون لها عدة موقّعين، ولا يشترط أن يكون دافع الرسوم هو المستخدم.
+- تستخدم blockhash حديثًا وتنتهي صلاحيتها بعد 150 كتلة، أي نحو 30 ثانية.
+- تدرج كل حساب تقرؤه أو تكتب إليه قبل التنفيذ.
+
+</Card>
+</Columns>
+
+### من المحفظة إلى النهائية
+
+ليس لدى سولانا mempool عام. تعيد عقدة RPC توجيه المعاملة مباشرةً إلى القائد الحالي والقادة التاليين في الجدول. وإذا لم تُدرج المعاملة قبل انتهاء صلاحية blockhash الخاص بها، يوقّع العميل معاملة جديدة بـ blockhash جديد.
+
+<Steps>
+<Step title="البناء والتوقيع">
+
+يبني تطبيقك المعاملة وتوقّعها المحفظة.
+
+</Step>
+<Step title="الإرسال عبر RPC">
+
+تعيد عقدة RPC توجيهها إلى القائد الحالي والقادة القادمين.
+
+</Step>
+<Step title="التنفيذ">
+
+ينفّذ القائد التعليمات ويضيف المعاملة إلى كتلة.
+
+</Step>
+<Step title="الإنهاء">
+
+تصوّت validators وتصبح الكتلة نهائية بعد نحو 150 مللي ثانية من إنتاجها.
+
+</Step>
+</Steps>
+
+<Note>
+
+**اختر مستوى التأكيد**
+
+تقبل قراءات RPC وعمليات التأكيد مستوى [`commitment`](/developers/docs/core/transactions/confirmation)، وهو يحل محل عدّ تأكيدات الكتل في إيثريوم. `processed` هو أحدث كتلة لدى العقدة ويمكن أن يتم تخطيها. `finalized` كتلة لها شهادة إنهاء. يعيد `confirmed` الكتلة نفسها التي يعيدها `finalized` ويُبقى عليه للتوافق. استخدم `finalized` قبل شحن البضائع أو صرف الأموال أو كتابة سجلات التسوية.
+
+</Note>
+
+### استدعاء برامج أخرى
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) هو استدعاء برنامج لتعليمة في برنامج آخر، كما يستدعي عقد Solidity عقدًا آخر. وتختلف ثلاث قواعد عن EVM:
+
+- يجب أن تدرج المعاملة كل حساب تلمسه سلسلة الاستدعاء بأكملها قبل بدء التنفيذ.
+- لا يتلقى المستدعى سوى صلاحيات التوقيع والكتابة التي يملكها المستدعي، وينفق من ميزانية الحوسبة نفسها.
+- استخدم `invoke` عندما يغطي الموقّعون الأصليون الاستدعاء. واستخدم `invoke_signed` عندما يوقّع برنامجك نيابةً عن أحد PDAs الخاصة به.
+
+## الرسوم وأسواق الرسوم المحلية [#fees]
+
+تدفع معاملة سولانا حتى ثلاثة أنواع من التكاليف. المبالغ بوحدة lamports: 1 SOL يساوي 1,000,000,000 lamports. وتؤدي وحدات الحوسبة دور الغاز.
+
+<Columns cols={3}>
+<Card title="الرسم الأساسي">
+
+**5,000 lamports.** تُحتسب لكل توقيع. يُحرق نصفها ويذهب النصف الآخر إلى validator.
+
+</Card>
+<Card title="رسم الأولوية">
+
+**اختياري.** حد وحدات الحوسبة مضروبًا في سعر وحدة الحوسبة الذي تحدده، بوحدة micro-lamports لكل وحدة حوسبة. يذهب كله إلى validator الذي ينتج الكتلة.
+
+</Card>
+<Card title="Rent">
+
+**وديعة قابلة للاسترداد.** يُحدَّد حجمها بعدد البايتات التي يخزنها الحساب. تستردها عند إغلاق الحساب.
+
+</Card>
+</Columns>
+
+### أسواق الرسوم المحلية
+
+لأن كل معاملة تعلن الحسابات التي تكتب إليها، تسعّر سولانا التنافس لكل حساب. يرفع سكّ NFT شائع رسوم الأولوية للمعاملات التي تكتب إلى حسابات السك. أما تحويل USDC الذي يلمس حسابات أخرى في الكتلة نفسها فيستمر في دفع الرسم المعتاد. وفي إيثريوم، يمكن لعقد مزدحم واحد أن يرفع الرسم الأساسي لكل معاملة في الكتلة.
+
+راجع [الرسوم](/developers/docs/core/fees) لمعرفة كيفية تعيين حد وحدات الحوسبة وسعرها.
+
+## حدود يجب أن يراعيها تصميمك [#limits]
+
+تضع سولانا حدًا لما يمكن أن تفعله معاملة واحدة وكتلة واحدة. تحقق من أي تصميم منقول مقابل هذه الأرقام قبل كتابة الشيفرة. حدود الكتلة خاضعة لـ feature gates، لذا تأكد من القيم الحالية في مرجع [ميزانية الحوسبة](/developers/docs/core/fees/compute-budget).
+
+<Columns cols={3}>
+<Card title="حجم المعاملة">
+
+**1,232 بايت.** و4,096 بايت مع تنسيق المعاملات v1.
+
+</Card>
+<Card title="الحوسبة لكل معاملة">
+
+**1.4M وحدة حوسبة.** الافتراضي هو 200,000 لكل تعليمة إلى أن تطلب المزيد.
+
+</Card>
+<Card title="الحوسبة لكل كتلة">
+
+**50M وحدة حوسبة.** تتشاركها كل معاملات الكتلة. يتغير هذا الحد تبعًا لزمن slot.
+
+</Card>
+<Card title="الحوسبة لكل حساب">
+
+**20M وحدة حوسبة.** لكل كتلة، للمعاملات التي تكتب إلى الحساب نفسه. يتغير هذا الحد تبعًا لزمن slot.
+
+</Card>
+<Card title="عمق مكدس التعليمات">
+
+**5.** التعليمة ذات المستوى الأعلى بالإضافة إلى أربعة CPIs متداخلة. يرفع SIMD-0268 الحد إلى 9 بمجرد تفعيله.
+
+</Card>
+<Card title="عمر blockhash">
+
+**150 كتلة.** نحو 30 ثانية. بعد ذلك لا يمكن إدراج المعاملة.
+
+</Card>
+</Columns>
+
+### إعادة الدخول (Reentrancy)
+
+تحظر بيئة التشغيل مسار إعادة الدخول الشائع `A -> B -> A` بخطأ `ReentrancyNotAllowed`، لذا لا تحتاج إلى حارس `nonReentrant` له. ولا يزال بإمكان البرنامج استدعاء نفسه مباشرةً ضمن حدود عمق المكدس والحوسبة. ينتقل الخطر إلى مكان آخر: يختار المستدعون الحسابات وinstruction data التي يمرّرونها إلى برنامجك، لذا تحقق من كل حساب ومن كل هدف CPI. راجع القائمة الكاملة لـ [قيود البرامج](/developers/docs/programs/limitations).
+
+## اللغات والأدوات [#tooling]
+
+لمعظم أدوات EVM نظير مباشر في سولانا.
+
+| أداة EVM | النظير في سولانا | الاستخدام |
+| --- | --- | --- |
+| Hardhat node وAnvil | [سولانا Test Validator](https://docs.anza.xyz/cli/examples/test-validator) و[Surfpool](https://github.com/txtx/surfpool) | شبكة محلية. يستطيع Surfpool عمل fork لحالة mainnet. |
+| اختبارات Foundry | [LiteSVM](https://github.com/LiteSVM/litesvm) و[Mollusk](https://github.com/anza-xyz/mollusk) | اختبارات سريعة للبرامج داخل العملية. |
+| Ethers وviem | [@solana/kit](https://github.com/anza-xyz/kit) | بناء المعاملات وتوقيعها وإرسالها من JavaScript. |
+| Remix | [سولانا Playground](https://playground.solana.com) | كتابة البرامج ونشرها في المتصفح. |
+| ABI | Anchor IDL | وصف بصيغة JSON لتعليمات البرنامج وحساباته، يُستخدم لتوليد العملاء. |
+| Etherscan | [سولانا Explorer](https://explorer.solana.com/) و[Solscan](https://solscan.io/) و[Orb](https://orbmarkets.io/) | فحص المعاملات والحسابات والبرامج. |
+| scaffold-eth | [create-solana-dapp](https://github.com/solana-foundation/create-solana-dapp) | توليد هيكل تطبيق متكامل (full-stack). |
+
+### لغات البرمجة
+
+تُكتب معظم برامج سولانا بلغة Rust، وعادةً مع [إطار عمل Anchor](https://www.anchor-lang.com/)، الذي يتولى التحقق من الحسابات والتسلسل.
+
+على جانب العميل، تتوفر SDKs لمعظم اللغات:
+
+| اللغة | SDK |
+| --- | --- |
+| JavaScript وTypeScript | [@solana/kit](https://github.com/anza-xyz/kit) (القديم: [@solana/web3.js](https://github.com/solana-foundation/solana-web3.js)) |
+| Rust | [solana_sdk](https://docs.rs/solana-sdk/latest/solana_sdk/) |
+| Python | [solana-py](https://github.com/michaelhly/solana-py) |
+| Go | [solana-go](https://github.com/solana-foundation/solana-go) |
+| Java | [solanaj](https://github.com/skynetcap/solanaj) |
+| C# | [Solnet](https://github.com/bmresearch/Solnet) |
+| C++ | [solcpp](https://github.com/mschneider/solcpp) |
+
+### قراءة الشيفرة المصدرية للبرامج
+
+على إيثريوم، تقرأ الشيفرة المصدرية للعقد على Etherscan بعد أن يتحقق منها الناشر.
+ونظيرها في سولانا هو [عمليات البناء الموثّقة](/developers/docs/programs/verified-builds). يبني المطوّر
+البرنامج بطريقة حتمية ويسجّل المستودع ورقم الإيداع (commit) على السلسلة.
+ثم تعيد [خدمة التحقق من OtterSec](https://github.com/otter-sec/solana-verified-programs-api) إنتاج
+عملية البناء من ذلك المستودع، وتعرض المستكشفات النتيجة في صفحة
+البرنامج. أما البرنامج الذي لا يملك عملية بناء موثّقة فلا يظهر له سوى البايت كود. تعامل معه كما تتعامل مع عقد
+غير موثّق.
+
+## أنماط Solidity على سولانا [#patterns]
+
+لمعظم أنماط Solidity ما يقابلها في سولانا، لكن القليل منها يُنقل سطرًا بسطر.
+استخدم هذا الجدول عند قراءة عقد تنوي نقله.
+
+| Solidity | سولانا | كيف يقابله |
+| --- | --- | --- |
+| `mapping` | Program Derived Addresses | اشتق عنوان حساب واحدًا لكل مفتاح من seeds، ثم خزّن القيمة في ذلك الحساب. |
+| `msg.sender` | حسابات `Signer` | يمكن أن يكون للمعاملة عدة موقّعين، وقد يكون دافع الرسوم شخصًا آخر. أدرج كل موقّع مطلوب كحساب وتحقق منه. |
+| `constructor` | تعليمة تهيئة (initialize) | أنشئ حسابات البرنامج واملأها في تعليمة مخصصة، وامنع تشغيلها مرتين. |
+| `onlyOwner` | التحقق من الموقّع والعنوان | خزّن عنوان الجهة صاحبة الصلاحية في حساب أو في ثابت، واشترط أن يوقّع هذا العنوان. |
+| دوال `view` | قراءة الحسابات من جهة العميل | بيانات الحساب عامة. اجلبها وفكّ ترميزها عبر RPC دون استدعاء البرنامج. |
+| ترقيات الوكيل (Proxy) | صلاحية الترقية (Upgrade authority) | البرامج قابلة للترقية افتراضيًا. أعد النشر إلى معرّف البرنامج نفسه، أو أزل الصلاحية لجعل البرنامج غير قابل للتغيير. |
+| `nonReentrant` | التحقق من الحسابات ومن CPI | تمنع بيئة التشغيل إعادة الدخول غير المباشر. تحقق من مالكي الحسابات، ومن seeds الخاصة بـ PDA، ومن معرّفات البرامج التي تستدعيها. |
+| عقد ERC20 | mint account | أنشئ mint ضمن Token Program بدلًا من نشر شيفرة الرمز. |
+
+### تتحول Mappings إلى PDAs
+
+يمنحك [Program Derived Address (PDA)](/developers/docs/core/pda) عملية
+البحث عن قيمة بواسطة مفتاح التي يوفرها `mapping`. تمثّل seeds المفتاح، ويحتفظ
+الحساب الموجود عند العنوان المشتق بالقيمة. في هذا المثال، تشتق السلسلة
+`balance` والمفتاح العام للموقّع حساب رصيد واحدًا لكل مستخدم:
+
+```solidity Solidity
+mapping(address => uint256) public balances;
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+## نقل عقد Solidity [#port-a-contract]
+
+يشرح هذا الدليل نقل عقد تصويت صغير. تخزّن نسخة Solidity
+عدد الأصوات لكل مرشح في mapping، وتحدد قائمة المرشحين في
+المُنشئ (constructor)، وتتيح دالة واحدة للتصويت:
+
+```solidity
+contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}
+```
+
+<Steps>
+<Step title="ربط الدوال بالتعليمات">
+
+يصبح المُنشئ `init_candidate`، وتصبح `voteForCandidate`
+`vote_for_candidate`. تأخذ كل تعليمة سياقًا يسرد حساباتها.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="تعريف الحساب الذي يخزّن الأصوات">
+
+استبدل mapping المسمى `votesReceived` بنوع حساب `Candidate`. يحسب `InitSpace`
+عدد البايتات التي يحتاجها الحساب.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}
+```
+
+</Step>
+<Step title="اشتقاق حساب لكل مرشح">
+
+استخدم اسم المرشح كـ seed للـ PDA. ينشئ `init` الحساب، ويموّل `payer`
+وديعة rent الخاصة به، ويضيف `space` ثمانية بايتات للـ discriminator، وهو الوسم
+الذي يكتبه Anchor في بداية كل حساب لتحديد نوعه. يتسع الـ seed لما لا يزيد على 32
+بايتًا، لذا طبّق دالة تجزئة على الأسماء الأطول. يستخدم سياق `VoteCandidate`، غير الظاهر هنا،
+الـ seeds نفسها مع `mut` بدلًا من `init`.
+
+```rust
+#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="تقييد من يمكنه إضافة مرشحين">
+
+يعمل مُنشئ Solidity مرة واحدة، لصالح الناشر. ويمكن لأي شخص استدعاء تعليمة
+في سولانا، لذا تتحقق `init_candidate` من أن الموقّع هو المالك. يحل هذا التحقق
+محل المُنشئ و`onlyOwner` معًا. أما `OnlyOwnerError` فهو enum خطأ
+مخصص، غير ظاهر هنا.
+
+```rust
+const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}
+```
+
+</Step>
+<Step title="النشر والتصويت">
+
+أنشئ مشروعًا بالأمر `anchor init`، وأضف شيفرة البرنامج، واضبط الثابت `OWNER`
+على عنوان المحفظة التي تشغّل اختباراتك. شغّل `anchor build`،
+ثم `anchor test` للنشر على validator محلي واستدعاء `init_candidate` و
+`vote_for_candidate` من اختبار. يشرح دليل [ابنِ برنامجك الأول](/developers/docs/programs/build-first-program)
+سير العمل هذا خطوة بخطوة.
+
+</Step>
+<Step title="قراءة النتائج">
+
+اجلب حسابات `Candidate` من جهة العميل. في اختبار Anchor،
+تعيد `program.account.candidate.all()` كل مرشح مع عدد أصواته.
+
+</Step>
+</Steps>
+
+<Note>
+
+**ماذا حدث لدوال view؟**
+
+لم تعد `validCandidate` مطلوبة: إذ تفشل `vote_for_candidate` عندما
+لا يكون حساب المرشح موجودًا. وتنتقل دالة الجلب `votesReceived` إلى
+العميل، الذي يقرأ حساب `Candidate` مباشرة.
+
+</Note>
+
+## قائمة التحقق الأمنية [#security]
+
+تُعد إعادة الدخول (Reentrancy) بندًا معتادًا في المراجعة الأمنية لـ EVM. أما على سولانا، فأهم
+البنود هي التحقق من الحسابات ومن CPI، لأن المستدعين يتحكمون في الحسابات و
+بيانات التعليمة (instruction data) التي يمررونها. تحقق من كل بند قبل نشر
+برنامج منقول.
+
+- تحقق من مالك كل حساب، وعنوانه أو seeds الخاصة بالـ PDA، والـ discriminator، وطول
+  البيانات، وعلاقته بالحسابات الأخرى في التعليمة.
+- اشترط أن تكون كل جهة صاحبة صلاحية موقّعًا صريحًا أو PDA تم التحقق منه. لا يوجد
+  `msg.sender` ضمني.
+- ارفض الحسابات القابلة للتعديل المكررة عندما تتوقع التعليمة أرصدة
+  أو خزائن أو حسابات إعدادات منفصلة.
+- ثبّت أهداف CPI على معرّفات البرامج المتوقعة حتى لا يتمكن المستدعي من استبدال
+  برنامج أو حساب.
+- احمِ التهيئة من التشغيل مرتين، خاصة عند استخدام دوال مساعدة مثل
+  `init_if_needed`.
+- أغلق الحسابات بسحب lamports الخاصة بها ووسم الحالة بأنها مغلقة، حتى
+  لا يمكن إعادة إحيائها في المعاملة نفسها.
+- استخدم العمليات الحسابية المفحوصة (checked math)، وتأكد من أن خانات الرمز العشرية وعناوين mint وبرنامج
+  الرمز تطابق افتراضات Solidity لديك.
+- اختبر استبدال الحسابات، وانتحال الموقّع، ومعرّفات برامج CPI العشوائية،
+  والحسابات القابلة للكتابة المكررة، وإعادة التهيئة، وإغلاق الحسابات، والقراءات
+  القديمة بعد CPI.
+
+## الإجماع والنهائية [#consensus]
+
+تستخدم إيثريوم وسولانا كلتاهما إثبات الحصة (PoS): يودع validators الرموز (staking)
+ليكسبوا حق إنتاج الكتل والتصويت عليها. وتختلف الشبكتان في كيفية توصل
+الـ validators إلى اتفاق، وفي المدة التي تستغرقها الكتلة لتصبح نهائية.
+
+<Columns cols={2}>
+<Card title="نهائية إيثريوم">
+
+**نحو 13 دقيقة.** إقرارات على مدى اثنين من epochs ضمن Gasper.
+
+</Card>
+<Card title="نهائية سولانا">
+
+**نحو 150 ميلي ثانية.** جولة أو جولتان من أصوات Votor ضمن Alpenglow.
+
+</Card>
+</Columns>
+
+### إيثريوم: Gasper
+
+أُطلقت إيثريوم بإثبات العمل ثم انتقلت إلى إثبات الحصة مع الدمج (Merge) في
+سبتمبر 2022. وتجمع خوارزمية الإجماع فيها، Gasper، بين جزأين:
+
+- **LMD-GHOST** هي قاعدة اختيار الفرع. عندما تتنافس عدة كتل، ينشر الـ validators
+  إقرارات، وتتبع السلسلة الفرع الذي يحظى بأكبر حصة
+  خلفه، مع احتساب أحدث إقرار لكل validator.
+- **Casper-FFG** هي آلية النهائية. فهي تعلّم كتل نقاط التحقق بأنها مُبرَّرة (justified)
+  ثم نهائية بعد أن يُقرّ ثلثا الحصة عبر اثنين من epochs.
+
+### سولانا: Alpenglow
+
+Alpenglow هو بروتوكول الإجماع في سولانا. ويُنهي مكوّن التصويت فيه، **Votor**،
+الكتلة في جولة أو جولتين من التصويت:
+
+<Steps>
+<Step title="القائد ينتج كتلة">
+
+يبني الـ validator المجدول لهذا الـ slot كتلة ويبثها باستخدام
+Turbine.
+
+</Step>
+<Step title="الـ validators يصوّتون">
+
+يرسل الـ validators الأصوات مباشرة بعضهم إلى بعض. والأصوات ليست معاملات داخل
+الكتل.
+
+</Step>
+<Step title="تشكّل الأصوات شهادة">
+
+تتجمع الأصوات في شهادة موزونة بالحصة: 80% من الحصة في جولة واحدة، أو
+60% من الحصة في كل جولة من جولتين.
+
+</Step>
+<Step title="الكتلة نهائية">
+
+الكتلة التي لها شهادة إنهاء تصبح نهائية. ويتطلب عكسها أكثر
+من 20% من الحصة تعمل ضد البروتوكول.
+
+</Step>
+</Steps>
+
+حلّ Alpenglow محل Tower BFT على الشبكة الرئيسية (Mainnet) في أكتوبر 2026. كان Tower BFT صيغة معدّلة
+من تحمّل الأعطال البيزنطية العملي (PBFT) استخدمت إثبات التاريخ (PoH)
+كساعة مشتركة وسجّلت الأصوات كمعاملات على السلسلة. وقد حلّ Votor محل
+طبقة التصويت تلك، ولم يعد إثبات التاريخ جزءًا من كيفية توصل الـ validators
+إلى الاتفاق.
+
+لدى Alpenglow مكوّن ثانٍ، **Rotor**، وهو مخطط له ولم يُطلق بعد.
+ما زالت سولانا تنشر الكتل عبر Turbine، وهو بروتوكول البث الشجري الخاص بها.
+وسيحل Rotor محله بطبقة ترحيل واحدة تقلّص قفزات الشبكة
+بين القائد وبقية الـ validators.
+
+<Note>
+
+**ما الذي يتغير في تطبيقك**
+
+يبقى توقيع المعاملات وإرسالها وقراءتها كما هو، وتصل النهائية
+أبكر. راجع [مستويات الالتزام (commitment levels)](#transactions) لمعرفة المستوى الذي
+ينبغي انتظاره.
+
+</Note>
+
+| الدور | إيثريوم | سولانا |
+| --- | --- | --- |
+| مقاومة هجمات Sybil | إثبات الحصة (إثبات العمل قبل 2022) | إثبات الحصة |
+| النهائية | نقاط تحقق Casper-FFG | شهادات Votor |
+| التصويت واختيار الفرع | إقرارات LMD-GHOST | أصوات Votor (Tower BFT مع PoH قبل Alpenglow) |
+| نشر الكتل | Gossip | Turbine (Rotor مخطط له) |
+
+## العملاء والعُقد [#clients-and-nodes]
+
+لدى الشبكتين أكثر من عميل validator واحد، مما يحدّ من الضرر الذي قد يسببه خلل
+في أحد التنفيذات. لكنهما تختلفان في كيفية تقسيم البرمجيات.
+
+<Columns cols={2}>
+<Card title="إيثريوم: عميلان لكل validator">
+
+- عميل التنفيذ يستقبل المعاملات، وينفذها في EVM، ويحتفظ
+  بالحالة.
+- عميل الإجماع يشغّل إثبات الحصة ويتفق على الكتل التي تحقق منها عميل
+  التنفيذ.
+
+</Card>
+<Card title="سولانا: عميل واحد لكل validator">
+
+- عميل validator واحد ينفذ المعاملات، وينتج الكتل، ويصوّت.
+
+</Card>
+</Columns>
+
+### عملاء validator
+
+تُتابَع نسبة validators إيثريوم التي تشغّل كل عميل على
+[clientdiversity.org](https://clientdiversity.org/#distribution).
+
+| الشبكة والدور | العملاء |
+| --- | --- |
+| تنفيذ إيثريوم | Geth (Go)، Nethermind (C#)، Besu (Java)، Erigon (Go)، Reth (Rust) |
+| إجماع إيثريوم | Lighthouse (Rust)، Prysm (Go)، Teku (Java)، Nimbus (Nim)، Lodestar (TypeScript) |
+| validator سولانا | Agave (Rust)، Jito-Solana (Rust، نسخة متفرعة من Agave)، Firedancer (C)، Sig (Zig) |
+
+### أنواع العُقد
+
+تصنّف إيثريوم العُقد بحسب حجم السجل التاريخي الذي تخزنه: كاملة وأرشيفية
+وخفيفة. أما سولانا فتصنفها بحسب مشاركتها في التصويت. ويجعل حجم معاملاتها
+من غير العملي أن تحتفظ كل عقدة بالسجل الكامل، لذا يُقدَّم التاريخ من
+أرشيفات خارجية.
+
+| الدور | إيثريوم | سولانا |
+| --- | --- | --- |
+| يصوّت في الإجماع | validator يشغّل عقدة كاملة | validator مصوِّت |
+| يخدم قراءات التطبيقات ويرسل المعاملات | عقدة كاملة أو أرشيفية خلف نقطة نهاية RPC | عقدة RPC: تتحقق من كل كتلة ولا تصوّت |
+| تحتفظ بالتاريخ الكامل | عقدة أرشيفية | أرشيفات خارجية مثل مستودعات البيانات المعتمدة على Bigtable أو Old Faithful |
+| تتحقق من ترويسات الكتل فقط | عقدة خفيفة | لا يوجد مكافئ منتشر على نطاق واسع |
+
+تقرأ التطبيقات وتكتب عادةً على الشبكتين عبر مزوّد RPC. وبعض
+المزوّدين يخدمون إيثريوم وسولانا معًا. راجع [قائمة مزوّدي RPC
+لسولانا](https://solana.com/rpc).
+
+## الخطوات التالية [#next-steps]
+
+<Columns cols={3}>
+<Card title="معايير ERC" href="/developers/docs/migrate-to-solana/ethereum/standards">
+
+اعثر على مكافئ المعيار الذي تنقله في سولانا.
+
+</Card>
+<Card title="ERC20 على سولانا" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+أنشئ الرموز وحوّلها باستخدام Token Program.
+
+</Card>
+<Card title="البدء السريع" href="/developers/docs/quickstart" arrow>
+
+أرسل أولى معاملاتك على سولانا.
+
+</Card>
+</Columns>

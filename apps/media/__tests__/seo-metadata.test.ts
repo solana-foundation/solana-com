@@ -298,9 +298,18 @@ describe("newsPostMetadata", () => {
     expectCanonical(meta.alternates, `/news/${slug}`);
   });
 
-  it("sets localized alternates for post pages", async () => {
+  it("uses the same canonical for all locale URLs of a post", async () => {
     const meta = await newsPostMetadata(slug, "fr");
-    expectLocalizedAlternates(meta.alternates, `/news/${slug}`, "fr");
+    expectCanonical(meta.alternates, `/news/${slug}`);
+    expect(meta.alternates?.languages).toBeUndefined();
+    expect(meta.openGraph?.url).toBe(meta.alternates?.canonical);
+  });
+
+  it("uses the same canonical for all locale URLs of a show", async () => {
+    mockFetchPodcast.mockResolvedValue(MOCK_PODCAST);
+    const meta = await podcastShowMetadata("validated", "es");
+    expectCanonical(meta.alternates, "/podcasts/validated");
+    expect(meta.alternates?.languages).toBeUndefined();
   });
 
   it("uses only public URLs", async () => {

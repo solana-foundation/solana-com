@@ -1,52 +1,58 @@
 ---
 title: Фіксоване делегування
-description: Посібник з налаштування транзакцій фіксованого делегування.
+sidebarTitle: "Фіксоване делегування"
+description: Посібник із налаштування транзакцій фіксованого делегування.
 ---
 
-Фіксоване делегування дозволяє користувачеві схвалити інший гаманець або сервіс
-для виведення до визначеної фіксованої суми токенів. Кожна успішна передача
-зменшує залишковий ліміт. Використовуйте `expiryTs = 0` для відсутності терміну
-дії.
+Фіксоване делегування дозволяє користувачеві схвалити іншому гаманцю або сервісу
+списання коштів у межах фіксованої кількості токенів. Кожен успішний переказ
+зменшує залишок дозволеної суми.
+Використовуйте `expiryTs = 0`, якщо термін дії необмежений.
 
-Цей посібник зберігає прозорість процесу. Кожен фрагмент використовує функції
-SDK безпосередньо, тож ви можете бачити, який обліковий запис виводиться, яка
-інструкція надсилається і який підписувач оплачує або авторизує кожен крок.
+Цей посібник показує весь процес наочно. Кожен фрагмент напряму використовує
+функції SDK, тож ви бачите, який акаунт виводиться, яка інструкція надсилається
+і який підписант платить за кожен крок або авторизує його.
+
+Щоб запускати ці фрагменти в локальній мережі, спершу
+[налаштуйте локальне середовище](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
 
 ## Встановлення
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
+
+<Note>
+  `@solana/subscriptions` 0.5.0 оголошує peer-залежність від `@solana/kit` 7, тому
+  команди встановлення фіксують відповідні версії `@solana/kit`, плагіна та token program.
+  Якщо встановити найновіші версії кожного пакета, підтягнеться `@solana/kit` 8,
+  і npm завершиться помилкою `ERESOLVE`.
+</Note>
 
 ## Створення делегування
 
 Налаштування складається з чотирьох частин:
 
-1. Створити клієнт з підписувачем користувача та плагіном підписок.
-2. Вивести token account користувача та PDA Subscription Authority.
-3. Ініціалізувати Subscription Authority, якщо він ще не існує.
-4. Створити фіксоване делегування та вивести його PDA для подальших передач.
+1. Створіть клієнт із підписантом користувача та плагіном subscriptions.
+2. Виведіть token account користувача та PDA Subscription Authority.
+3. Ініціалізуйте Subscription Authority, якщо його ще не існує.
+4. Створіть фіксоване делегування та виведіть його PDA для подальших переказів.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -116,11 +122,15 @@ SDK безпосередньо, тож ви можете бачити, який 
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -131,7 +141,9 @@ SDK безпосередньо, тож ви можете бачити, який 
     let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
     let nonce = 0u64;
     let amount = 1_000_000u64;
-    let expiry_ts = 1_734_249_600i64;
+    // Expire 30 days from now. A past expiry fails with FixedDelegationExpiryInPast.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let expiry_ts = now + 60 * 60 * 24 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -158,26 +170,34 @@ SDK безпосередньо, тож ви можете бачити, який 
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateFixedDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
         .delegation_account(delegation_pda)
         .delegatee(delegatee)
-        .fixed_delegation(CreateFixedDelegationData { nonce, amount, expiry_ts })
+        .fixed_delegation(CreateFixedDelegationData {
+            nonce,
+            amount,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
         .instruction();
     ```
 
   </Tab>
 </Tabs>
 
-## Передача з делегування
+## Переказ із делегування
 
-Делегат підписує передачу. SDK потребує той самий PDA делегування, token account
-користувача та token account отримувача.
+Переказ підписує отримувач делегування. SDK потрібні той самий PDA делегування,
+token account користувача та token account отримувача.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -197,20 +217,23 @@ SDK безпосередньо, тож ви можете бачити, який 
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferFixedBuilder};
+    use subscriptions::generated::{instructions::TransferFixedBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferFixedBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -221,11 +244,10 @@ SDK безпосередньо, тож ви можете бачити, який 
 ## Відкликання делегування
 
 Делегатор може відкликати делегування в будь-який момент. Відкликання закриває
-PDA делегування та повертає його rent підписанту.
+PDA делегування та повертає його rent підписантові.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -237,8 +259,7 @@ PDA делегування та повертає його rent підписан�
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -253,12 +274,10 @@ PDA делегування та повертає його rent підписан�
 
 ## Примітки
 
-- token account користувача повинен існувати до ініціалізації.
-- Суми вказуються в базових одиницях. Для токена з 6 десятковими знаками
-  `1_000_000` означає `1` токен.
-- Запускайте `initSubscriptionAuthority` лише тоді, коли обліковий запис
-  Subscription Authority ще не існує.
-- `expiryTs` є жорстким обмеженням: після його настання перекази не виконуються,
-  а спонсор може повернути rent. Пільгового періоду витрат немає.
-- Користувач підписує транзакції налаштування та відкликання. Делегат підписує
-  перекази.
+- Token account користувача має існувати до ініціалізації.
+- Суми вказуються в базових одиницях. Для токена з 6 десятковими знаками `1_000_000` означає `1` токен.
+- Запускайте `initSubscriptionAuthority` лише тоді, коли акаунта Subscription Authority
+  ще не існує.
+- `expiryTs` — це жорстка межа: після її настання перекази завершуються помилкою,
+  а спонсор може повернути rent. Пільгового періоду на момент витрати немає.
+- Користувач підписує транзакції налаштування та відкликання. Перекази підписує отримувач делегування.

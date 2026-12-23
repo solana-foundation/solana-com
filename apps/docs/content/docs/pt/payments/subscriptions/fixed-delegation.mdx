@@ -1,51 +1,57 @@
 ---
-title: Delegação Fixa
+title: Delegação fixa
+sidebarTitle: "Delegação fixa"
 description: Guia para configurar transações de delegação fixa.
 ---
 
-Uma delegação fixa permite que um usuário aprove outra carteira ou serviço para
-sacar até um valor fixo de tokens. Cada transferência bem-sucedida reduz o saldo
-restante permitido. Use `expiryTs = 0` para sem expiração.
+Uma delegação fixa permite que um usuário autorize outra carteira ou serviço a retirar até
+um valor fixo de tokens. Cada transferência bem-sucedida reduz o limite restante.
+Use `expiryTs = 0` para não ter expiração.
 
-Este guia mantém o fluxo visível. Cada trecho usa as funções do SDK diretamente
-para que você possa ver qual conta é derivada, qual instrução é enviada e qual
+Este guia mantém o fluxo visível. Cada trecho usa diretamente as funções do SDK,
+para que você veja qual conta é derivada, qual instrução é enviada e qual
 assinante paga ou autoriza cada etapa.
 
-## Instalação
+Para executar estes trechos em uma rede local, primeiro
+[configure um ambiente local](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
+## Instalar
 
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
-## Criar a Delegação
+<Note>
+  `@solana/subscriptions` 0.5.0 declara uma peer dependency em `@solana/kit` 7, portanto
+  os comandos de instalação fixam as versões correspondentes de `@solana/kit`, do plugin e do token program.
+  Instalar a versão mais recente de cada um traz o `@solana/kit` 8 e falha com
+  `ERESOLVE` no npm.
+</Note>
+
+## Criar a delegação
 
 A configuração tem quatro partes:
 
-1. Criar um cliente com o assinante do usuário e o plugin de assinaturas.
-2. Derivar a token account do usuário e o PDA da Subscription Authority.
-3. Inicializar a Subscription Authority se ela ainda não existir.
-4. Criar a delegação fixa e derivar seu PDA para transferências posteriores.
+1. Crie um cliente com o assinante do usuário e o plugin de assinaturas.
+2. Derive a token account do usuário e a PDA da Subscription Authority.
+3. Inicialize a Subscription Authority, caso ela ainda não exista.
+4. Crie a delegação fixa e derive sua PDA para as transferências posteriores.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -115,11 +121,15 @@ A configuração tem quatro partes:
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -130,7 +140,9 @@ A configuração tem quatro partes:
     let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
     let nonce = 0u64;
     let amount = 1_000_000u64;
-    let expiry_ts = 1_734_249_600i64;
+    // Expire 30 days from now. A past expiry fails with FixedDelegationExpiryInPast.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let expiry_ts = now + 60 * 60 * 24 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -157,26 +169,34 @@ A configuração tem quatro partes:
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateFixedDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
         .delegation_account(delegation_pda)
         .delegatee(delegatee)
-        .fixed_delegation(CreateFixedDelegationData { nonce, amount, expiry_ts })
+        .fixed_delegation(CreateFixedDelegationData {
+            nonce,
+            amount,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
         .instruction();
     ```
 
   </Tab>
 </Tabs>
 
-## Transferir da Delegação
+## Transferir a partir da delegação
 
-O delegatário assina a transferência. O SDK precisa do mesmo PDA de delegação,
-da token account do usuário e da token account do destinatário.
+O delegatário assina a transferência. O SDK precisa da mesma PDA de delegação, da
+token account do usuário e da token account do destinatário.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -196,20 +216,23 @@ da token account do usuário e da token account do destinatário.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferFixedBuilder};
+    use subscriptions::generated::{instructions::TransferFixedBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferFixedBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -217,14 +240,13 @@ da token account do usuário e da token account do destinatário.
   </Tab>
 </Tabs>
 
-## Revogar a Delegação
+## Revogar a delegação
 
-O delegador pode revogar a delegação a qualquer momento. A revogação fecha o PDA
-de delegação e devolve o rent ao signatário.
+O delegante pode revogar a delegação a qualquer momento. A revogação fecha a
+PDA da delegação e devolve o rent ao assinante.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -236,8 +258,7 @@ de delegação e devolve o rent ao signatário.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -250,15 +271,12 @@ de delegação e devolve o rent ao signatário.
   </Tab>
 </Tabs>
 
-## Observações
+## Notas
 
-- O token account do usuário deve existir antes da inicialização.
-- Os valores estão em unidades base. Para um token de 6 decimais, `1_000_000`
-  significa `1` token.
-- Execute `initSubscriptionAuthority` somente quando a conta Subscription
-  Authority ainda não existir.
-- `expiryTs` é um limite absoluto: uma vez ultrapassado, as transferências
-  falham e o patrocinador pode recuperar o rent. Não há período de carência para
-  gastos.
-- O usuário assina as transações de configuração e revogação. O delegado assina
-  as transferências.
+- A token account do usuário deve existir antes da inicialização.
+- Os valores são expressos em unidades base. Para um token com 6 casas decimais, `1_000_000` equivale a `1` token.
+- Execute `initSubscriptionAuthority` somente quando a conta Subscription Authority
+  ainda não existir.
+- `expiryTs` é um limite rígido: depois que ele passa, as transferências falham e o patrocinador pode
+  recuperar o rent. Não há período de tolerância no momento do gasto.
+- O usuário assina as transações de configuração e de revogação. O delegatário assina as transferências.

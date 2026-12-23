@@ -1,0 +1,1304 @@
+---
+title: "Portowanie kontraktów CosmWasm"
+sidebarTitle: "Kontrakty CosmWasm"
+description: "Przewodnik dla deweloperów po przepisywaniu inteligentnych kontraktów CosmWasm na programy Solana z użyciem Anchor: modele myślenia, mapowanie storage, CPI, testowanie, aktualizacje i bezpieczeństwo."
+type: guide
+---
+
+Skorzystaj z tego przewodnika, gdy portujesz logikę inteligentnych kontraktów z CosmWasm
+na program Solana. Jest on oparty na realnej pracy przy przepisywaniu: zmianach
+modelu myślenia, [kontach Solana](/developers/docs/core/accounts) jako obiektach stanu,
+które odczytuje i zapisuje Twój program, [wzorcach CPI](/developers/docs/core/cpi) dla
+wywołań między programami, testowaniu, [aktualizacjach
+programów](/developers/docs/core/programs/program-deployment) oraz
+regułach bezpieczeństwa specyficznych dla Solana.
+
+## Przegląd projektu [#philosophy-scaling]
+
+Ten przewodnik jest przeznaczony dla deweloperów inteligentnych kontraktów w Rust, którzy znają już CosmWasm i
+chcą podejmować trafne decyzje architektoniczne na Solana, zamiast próbować zachować
+wzorce, które nie przekładają się czysto na ten ekosystem.
+
+Cztery koncepcje Solana kształtują cały proces przepisywania: [program](/developers/docs/core/programs)
+to wykonywalny kod onchain, [konto](/developers/docs/core/accounts) (account) to obiekt stanu, który runtime przechowuje
+i ładuje, [instrukcja](/developers/docs/core/instructions) (instruction) to żądanie uruchomienia jednego handlera programu, a [transakcja](/developers/docs/core/transactions)
+to podpisany pakiet instrukcji, który kończy się sukcesem lub porażką w sposób atomowy.
+
+Zanim dotkniesz kodu, przyswój sobie podstawowe założenia obu łańcuchów:
+
+| Wymiar | CosmWasm | Solana / Anchor |
+| --- | --- | --- |
+| Strategia skalowania | Horyzontalny ekosystem app-chainów połączonych przez IBC | Jeden łańcuch o wysokiej przepustowości z równoległym wykonywaniem |
+| Typowa częstotliwość bloków | Sekundy | Slots trwające poniżej sekundy, czyli okna czasowe Solana planowane przez lidera |
+| Maszyna wirtualna (VM) | Bytecode WASM | Bytecode sBPF, format wykonywalnych programów Solana |
+| Niedeterminizm | Niedozwolony | Niedozwolony |
+| Instancje kontraktów | Wiele instancji na jeden wgrany kod | Jeden wdrożony program; wiele kont stanu |
+| Konsekwencja skalowania | Izolacja aplikacji przez łańcuch | Wykonywanie równoległe dzięki jawnym blokadom kont |
+
+Największą praktyczną konsekwencją jest równoległy runtime Solana: transakcje
+deklarują z góry każde konto, którego dotkną. Runtime może wtedy blokować tylko
+te konta i jednocześnie uruchamiać transakcje, które nie zapisują do tego samego konta.
+To wymaganie kształtuje resztę modelu programowania.
+
+## Fundamentalna zmiana: model kont [#account-model]
+
+To najtrudniejsza do przyswojenia koncepcja i ta, która wyjaśnia niemal
+wszystkie pozostałe różnice.
+
+### Model myślenia CosmWasm
+
+```bash Terminal
+Code Upload (code_id: 42)
+      |
+      |-- instantiate() -> Contract Address A  [owns its own key-value store]
+      |-- instantiate() -> Contract Address B  [owns its own key-value store]
+      '-- instantiate() -> Contract Address C  [owns its own key-value store]
+```
+
+Każda instancja kontraktu jest samodzielna. Logika i stan znajdują się razem pod
+tym samym adresem, a `deps.storage` jest prywatną przestrzenią nazw kontraktu.
+
+### Model myślenia Solana
+
+```bash Terminal
+Deployed Program (address: Program111...)
+      |
+      |-- Pool Account A   (PDA)
+      |-- Pool Account B   (PDA)
+      '-- User Account C   (PDA)
+```
+
+[Program Solana](/developers/docs/core/programs) to logika bez stanu. Stan
+znajduje się w oddzielnych [kontach](/developers/docs/core/accounts) należących do
+programu. Własność ma znaczenie, ponieważ tylko program będący właścicielem może modyfikować
+dane konta, a klient lub program wywołujący musi jawnie przekazać każde wymagane
+konto do każdej instrukcji.
+
+### Dlaczego ma to znaczenie w praktyce
+
+- Fabryka CosmWasm często przechowuje adresy wdrożonych kontraktów potomnych. Program Solana
+  zazwyczaj wyprowadza adresy deterministycznie zamiast je przechowywać.
+- Kontrakt CosmWasm posiada jeden odizolowany magazyn KV. Program Solana przypomina raczej
+  silnik bazy danych, który definiuje schematy i reguły dla wielu wierszy przechowywanych jako
+  oddzielne konta.
+- [Transakcje](/developers/docs/core/transactions) deklarują wszystkie konta, które
+  będą odczytywać lub zapisywać. Ta deklaracja umożliwia równoległość.
+
+### Program Derived Addresses
+
+[Program Derived Addresses (PDAs)](/developers/docs/core/pda) są
+fundamentem zarządzania stanem na Solana. Są to deterministyczne adresy kont poza krzywą (off-curve),
+wyprowadzane z seeds oraz identyfikatora programu i bump seed.
+„Off-curve” oznacza, że dla adresu nie istnieje klucz prywatny, więc tylko program
+wyprowadzający może go podpisać za pośrednictwem runtime.
+
+Uwaga przed pierwszym fragmentem kodu programu: Solana ma kilka frameworków do
+pisania programów. Przykłady w Rust w tym przewodniku używają
+[Anchor](https://www.anchor-lang.com/docs), frameworka, który rozwija deklaratywne
+makra, takie jak `#[derive(Accounts)]` i `#[account(...)]`, do kodu
+walidacji kont i serializacji, który w przeciwnym razie musiałbyś napisać ręcznie.
+Anchor jest najczęściej używanym wyborem, ale nie jedynym: możesz też budować
+za pomocą niższopoziomowego [Pinocchio](https://github.com/anza-xyz/pinocchio) lub bez
+żadnego frameworka; [sekcja Toolchain](#project-structure) porównuje
+te opcje.
+
+#### PDA w Solana
+
+```rust
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    pub user: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"counter", user.key().as_ref()],
+        bump,
+    )]
+    pub counter: Account<'info, Counter>,
+}
+```
+
+#### Wyszukiwanie w mapie Cosmos
+
+```rust
+pub const USER_COUNTERS: Map<&Addr, u64> = Map::new("user_counters");
+let count = USER_COUNTERS.load(deps.storage, &info.sender)?;
+```
+
+To wyszukiwanie w mapie CosmWasm staje się na Solana [wyprowadzeniem
+PDA](/developers/docs/core/pda/pda-derivation) oraz
+deserializacją konta. Kluczem jest adres.
+
+#### Wyprowadzanie po stronie klienta
+
+Wyprowadzanie nie jest zarezerwowane dla programu: każdy klient może obliczyć ten sam adres
+off-chain i pobrać konto bezpośrednio, więc frontendy i indeksery nigdy nie potrzebują
+rejestru on-chain. Z [@solana/kit](https://github.com/anza-xyz/kit) odpowiednik
+wyżej przedstawionych seeds w TypeScript wygląda tak:
+
+```ts
+import { getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+
+const [counterPda, bump] = await getProgramDerivedAddress({
+  programAddress: COUNTER_PROGRAM_ADDRESS,
+  seeds: ["counter", getAddressEncoder().encode(userAddress)],
+});
+```
+
+## Struktura projektu i toolchain [#project-structure]
+
+CosmWasm i Solana są ekosystemami Rust, ale potok budowania, model wdrażania
+i przepływ testowania różnią się znacząco. Programy Solana kompilują się do
+[sBPF](/developers/docs/core/programs/program-execution), formatu bytecode Solana
+wykonywanego przez runtime.
+
+### Toolchain CosmWasm
+
+```bash Terminal
+rustup target add wasm32-unknown-unknown
+cargo generate --git https://github.com/CosmWasm/cw-template
+cargo build --target wasm32-unknown-unknown --release
+```
+
+Kluczowe crate'y: `cosmwasm-std`, `cw-storage-plus`, `cw-multi-test` i `thiserror`.
+
+### Opcje toolchaina Solana
+
+Większość zespołów Rust na Solana wybiera między [Anchor](https://www.anchor-lang.com/docs)
+a [Pinocchio](https://github.com/anza-xyz/pinocchio). Oba są przeznaczone dla runtime
+Solana, ale optymalizują inne kompromisy.
+
+#### Toolchain Anchor
+
+```bash Terminal
+sh -c "$(curl -sSfL https://release.solana.com/stable/install)"
+cargo install --git https://github.com/solana-foundation/anchor anchor-cli
+
+anchor init my_program
+cd my_program
+anchor build
+anchor test
+```
+
+Anchor to framework wyższego poziomu. Dodaje makra walidacji kont,
+generowanie [IDL](/developers/docs/references/terminology#idl), powiązania klienckie
+oraz kompletny przepływ testowania.
+
+IDL to czytelny maszynowo opis instrukcji, kont
+i typów programu. Klienci mogą go używać do bezpiecznego budowania transakcji, co czyni Anchor
+wyborem domyślnym, gdy zależy Ci na szybkiej iteracji, lepszej ergonomii i większym
+ekosystemie przykładów.
+
+Kluczowe crate'y: `solana-program`, `anchor-lang`, `anchor-spl` oraz biblioteki [SPL
+Token](/developers/docs/tokens), takie jak `spl-token`.
+
+#### Toolchain Pinocchio
+
+```bash Terminal
+cargo add pinocchio
+cargo build-sbf
+```
+
+Pinocchio to framework niższego poziomu ze znacznie cieńszą warstwą abstrakcji. Trzyma
+Cię bliżej natywnej struktury programu Solana, co może się przydać, gdy
+chcesz mieć ściślejszą kontrolę nad dyspozycją instrukcji, obsługą kont, rozmiarem
+binarnym lub zachowaniem [compute budget](/developers/docs/core/fees/compute-budget).
+
+Compute budget to limit pracy wykonawczej na transakcję w Solana, mierzony w
+jednostkach obliczeniowych (compute units). Używaj Anchor, gdy potrzebujesz wsparcia frameworka dla ograniczeń kont,
+IDL i generowania klientów. Używaj Pinocchio, gdy chcesz lżejszej
+abstrakcji i jesteś gotów samodzielnie napisać więcej boilerplate'u i kontroli bezpieczeństwa.
+
+Ograniczenia kont (account constraints) to deklaratywne kontrole, które mówią Anchor, które konta muszą
+podpisać, być zapisywalne, pasować do seeds lub spełniać reguły własności.
+
+### Porównanie układu katalogów
+
+<CodeGroup>
+
+```bash CosmWasm
+src/
+  contract.rs
+  msg.rs
+  state.rs
+  error.rs
+tests/
+```
+
+```bash title="Anchor / Pinocchio"
+programs/my_program/src/
+  lib.rs
+  instructions/
+    initialize.rs
+    update_position.rs
+    settle.rs
+  state.rs
+  error.rs
+tests/
+  initialize.rs
+  settle.rs
+```
+
+</CodeGroup>
+
+## Punkty wejścia: komunikaty a instrukcje [#entry-points]
+
+CosmWasm udostępnia osobne punkty wejścia dla różnych klas zadań. Natywna
+Solana udostępnia jeden procesor [instrukcji](/developers/docs/core/instructions),
+który samodzielnie dyspozytujesz, a Anchor odbudowuje na nim abstrakcję
+wielu handlerów.
+
+Na Solana nie ma osobnego kroku instantiate. Inicjalizacja to po prostu kolejna
+instrukcja, zwykle taka, która tworzy konta stanu i wyprowadza adresy PDA,
+których używają. Zapytania to [odczyty RPC
+off-chain](/developers/docs/rpc/http/getaccountinfo), a nie handlery on-chain; klienci
+pobierają dane konta z węzła RPC i dekodują je lokalnie. [Kodeki
+Kit](https://github.com/anza-xyz/kit#codecs) dają klientom TypeScript
+dekodery do składania, które zamieniają surowe bajty konta z powrotem w ustrukturyzowane
+dane.
+
+#### Porównanie punktów wejścia
+
+<CodeGroup>
+
+```rust CosmWasm
+#[entry_point]
+pub fn instantiate(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: InstantiateMsg,
+) -> Result<Response, ContractError> { ... }
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> Result<Response, ContractError> { ... }
+
+#[entry_point]
+pub fn query(
+    deps: Deps,
+    env: Env,
+    msg: QueryMsg,
+) -> StdResult<Binary> { ... }
+```
+
+```rust Pinocchio
+use pinocchio::{entrypoint, AccountView, Address, ProgramResult};
+use solana_program_error::ProgramError;
+
+entrypoint!(process_instruction);
+
+fn process_instruction(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    match instruction_data.first() {
+        Some(0) => instructions::initialize::process(program_id, accounts, instruction_data),
+        Some(1) => instructions::increment::process(program_id, accounts, instruction_data),
+        Some(2) => instructions::reset::process(program_id, accounts, instruction_data),
+        _ => Err(ProgramError::InvalidInstructionData),
+    }
+}
+```
+
+</CodeGroup>
+
+Ten `match` na pierwszym bajcie zastępuje na Solana dyspozycję enum `ExecuteMsg` z CosmWasm:
+instruction data zaczyna się od dyskryminatora, który
+przypisuje ładunek do handlera. W Pinocchio sam go definiujesz i odczytujesz:
+tutaj jest to pojedynczy bajt. Anchor abstrahuje ten sam mechanizm: wyprowadza 8-bajtowy
+dyskryminator z nazwy każdego handlera i automatycznie według niego kieruje wywołania, dlatego
+w poniższym fragmencie nie widać dyspozycji.
+
+```rust Anchor
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>, start_value: i64) -> Result<()> {
+        ctx.accounts.counter.count = start_value;
+        ctx.accounts.counter.authority = ctx.accounts.user.key();
+        ctx.accounts.counter.bump = ctx.bumps.counter;
+        Ok(())
+    }
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        ctx.accounts.counter.count = ctx.accounts.counter.count
+            .checked_add(1)
+            .ok_or(CounterError::Overflow)?;
+        Ok(())
+    }
+}
+```
+
+## Zarządzanie stanem: storage kontraktu a PDA [#state-management]
+
+Każdy `Item` lub `Map`, którego używałeś w CosmWasm, wymaga jawnego modelu kont na
+Solana. W praktyce każdy wpis logiczny często staje się osobnym kontem należącym do programu:
+kontem, którego [pole
+owner](/developers/docs/core/accounts/account-structure) jest ustawione na identyfikator
+Twojego programu, co pozwala programowi zapisywać dane tego konta.
+
+#### Porównanie zarządzania stanem
+
+<CodeGroup>
+
+```rust CosmWasm
+use cw_storage_plus::{Item, Map};
+
+pub const CONFIG: Item<Config> = Item::new("config");
+pub const BALANCES: Map<&Addr, Uint128> = Map::new("balances");
+pub const ALLOWANCES: Map<(&Addr, &Addr), Uint128> = Map::new("allowances");
+```
+
+```rust Anchor
+#[account]
+#[derive(InitSpace)]
+pub struct UserBalance {
+    pub owner: Pubkey,
+    pub amount: u64,
+    pub bump: u8,
+}
+
+#[derive(Accounts)]
+pub struct TransferTokens<'info> {
+    pub sender: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"balance", sender.key().as_ref()],
+        bump = sender_balance.bump,
+    )]
+    pub sender_balance: Account<'info, UserBalance>,
+}
+```
+
+```rust Pinocchio
+#[repr(C)]
+pub struct UserBalance {
+    pub owner: Address,
+    pub amount: u64,
+    pub bump: u8,
+}
+
+pub fn process_transfer(
+    program_id: &Address,
+    accounts: &[AccountView],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let [sender, sender_balance, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let (expected_balance, _bump) =
+        Address::derive_program_address(&[b"balance", sender.address().as_ref()], program_id)
+            .ok_or(ProgramError::InvalidSeeds)?;
+
+    if sender_balance.address() != &expected_balance {
+        return Err(ProgramError::InvalidArgument);
+    }
+
+    let balance_data = sender_balance.try_borrow()?;
+    let sender_balance_state = UserBalance::try_from_bytes(&balance_data)?;
+
+    if sender_balance_state.owner != *sender.address() {
+        return Err(ProgramError::IllegalOwner);
+    }
+
+    Ok(())
+}
+```
+
+</CodeGroup>
+
+### Rent i alokacja miejsca
+
+Storage w Solana nie jest ukryty za abstrakcją. Konta muszą zawierać wystarczającą liczbę
+[lamports](/developers/docs/references/terminology#lamport), najmniejszej jednostki
+SOL, aby pozostać
+[rent-exempt](/developers/docs/references/terminology#rent-exempt). Zwolnienie
+z rent oznacza, że konto ma minimalne saldo wymagane, by pozostać onchain dla
+przydzielonego rozmiaru danych, a miejsce na układ, który zamierzasz przechowywać, musisz zaalokować z góry.
+Mimo nazwy rent jest zwrotnym depozytem, a nie
+opłatą: lamports pozostają zdeponowane na koncie, aby utrzymać jego stan, i wracają
+w całości po zamknięciu konta.
+
+CLI wypisuje depozyt dla dowolnego rozmiaru danych: tutaj 49 bajtów, czyli 8-bajtowy
+dyskryminator plus `UserBalance::INIT_SPACE`:
+
+```bash Terminal
+solana rent 49 -um
+# Rent-exempt minimum: 0.00123192 SOL
+```
+
+```rust
+#[account(
+    init,
+    payer = user,
+    space = 8 + UserBalance::INIT_SPACE,
+)]
+pub user_balance: Account<'info, UserBalance>
+```
+
+Ta sama alokacja w Pinocchio to jawne CPI do System Program: odczytaj
+sysvar rent, oblicz minimalne saldo dla danego rozmiaru i utwórz konto
+z Twoim programem jako właścicielem.
+
+```rust
+use pinocchio::sysvars::{rent::Rent, Sysvar};
+use pinocchio_system::instructions::CreateAccount;
+
+let lamports = Rent::get()?.try_minimum_balance(space)?;
+
+CreateAccount {
+    from: payer,
+    to: user_balance,
+    lamports,
+    space: space as u64,
+    owner: program_id,
+}
+.invoke()?;
+```
+
+W Anchor początkowe 8 bajtów to dyskryminator konta, identyfikator typu,
+który Anchor zapisuje przed danymi konta, aby móc odrzucić konto niewłaściwego typu.
+W Pinocchio lub innych frameworkach niższego poziomu sam definiujesz i walidujesz układ
+binarny. Pola o zmiennej długości, takie jak stringi i wektory, wymagają
+w obu przypadkach jawnej dyscypliny w określaniu rozmiaru.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Metadata {
+    #[max_len(32)]
+    pub name: String,
+    #[max_len(200)]
+    pub uri: String,
+}
+```
+
+Jeśli możesz później dodawać pola, albo zaalokuj z góry zapas miejsca, albo zaplanuj
+ścieżkę [`realloc`](/developers/docs/core/accounts/modification-rules) lub migracji:
+[przykład programu realloc](https://github.com/solana-developers/program-examples/tree/main/basics/realloc)
+pokazuje przepływ zmiany rozmiaru.
+
+Realokacja zmienia długość danych istniejącego konta, ale ma limity runtime
+i może wymagać dodatkowych lamports, aby konto pozostało rent-exempt. Istniejące
+konta Solana nie rosną automatycznie tak, jak może się wydawać, że robi to lokalny
+storage kontraktu w CosmWasm.
+
+## Komunikacja między kontraktami: sub-messages a CPI [#cross-program]
+
+CosmWasm komponuje kontrakty za pomocą komunikatów asynchronicznych. Solana komponuje
+programy za pomocą synchronicznych [wywołań między programami
+(CPI)](/developers/docs/core/cpi). CPI to sytuacja, w której jeden program Solana wywołuje
+instrukcję innego programu w trakcie tej samej transakcji.
+
+#### Porównanie wywołań kontraktów
+
+<CodeGroup>
+
+```rust CosmWasm
+let exec = WasmMsg::Execute {
+    contract_addr: pool_contract.to_string(),
+    msg: to_json_binary(&PoolExecuteMsg::Swap { amount_in, min_amount_out })?,
+    funds: coins(amount_in.u128(), "uatom"),
+};
+
+let sub_msg = SubMsg::reply_on_success(exec, SWAP_REPLY_ID);
+Ok(Response::new().add_submessage(sub_msg))
+```
+
+```rust Solana
+let cpi_ctx = CpiContext::new(
+    ctx.accounts.pool_program.to_account_info(),
+    pool_program::cpi::accounts::Swap {
+        pool: ctx.accounts.pool.to_account_info(),
+        user_src: ctx.accounts.user_src.to_account_info(),
+        user_dst: ctx.accounts.user_dst.to_account_info(),
+        authority: ctx.accounts.user.to_account_info(),
+    },
+);
+
+pool_program::cpi::swap(cpi_ctx, amount_in, min_amount_out)?;
+```
+
+</CodeGroup>
+
+| Wymiar | CosmWasm | Solana |
+| --- | --- | --- |
+| Wykonanie | Asynchroniczna kolejka komunikatów | Synchroniczny stos wywołań |
+| Wartości zwracane | Obserwowane przez `reply` | Dostępne natychmiast |
+| Konta znane z góry | Nie | Tak, w całym łańcuchu wywołań |
+| Limit zagnieżdżenia | Elastyczny projekt na poziomie aplikacji | [Głębokość CPI jest ograniczona](/developers/docs/core/cpi/cpi-cost-model) |
+
+Praktyczna konsekwencja: na Solana wywołujący musi zebrać wszystkie konta, których
+potrzebuje cały łańcuch CPI, i dołączyć je do transakcji.
+
+Uprawnienia kont, takie jak status signer i writable, przepływają od wywołującego do
+wywoływanego, więc wywoływany nie może użyć konta z uprawnieniami, których pierwotna
+transakcja nie przyznała. Nagrodą jest bardziej przewidywalna powierzchnia wykonania.
+
+## Obsługa tokenów: moduł Bank / CW20 a tokeny SPL [#token-handling]
+
+CosmWasm rozdziela przepływy natywnych denom i przepływy CW20. Solana standaryzuje tokeny
+fungible wokół [SPL Token program](/developers/docs/tokens), gdzie mint
+account definiuje token, a token accounts przechowują salda dla jednego właściciela i jednego
+mint.
+
+Sam SOL jest przesyłany przez [System
+Program](/developers/docs/core/programs/builtin-programs#the-system-program),
+wbudowany program, który tworzy konta, przelewa SOL, alokuje dane i
+przypisuje własność.
+
+Każdy poniższy fragment dla Solana to [CPI](/developers/docs/core/cpi) z
+poprzedniej sekcji do System Program lub Token Program. Drugim terminem wartym znajomości jest
+[authority](/developers/docs/references/terminology#authority): konto lub
+PDA, które program uznaje za uprawnione do wykonania akcji, takiej jak
+przelew tokenów, mintowanie tokenów lub zmiana ustawień.
+
+Poniższe przykłady obejmują trzy typowe przypadki przelewów: przesyłanie SOL przez
+System Program, przesyłanie tokenów SPL przez Token Program oraz przesyłanie tokenów z
+vaulta kontrolowanego przez program przez podpisanie seeds PDA.
+
+#### Porównanie obsługi tokenów
+
+<CodeGroup>
+
+```rust CosmWasm
+let payment = info.funds.iter()
+    .find(|c| c.denom == "uatom")
+    .ok_or(ContractError::NoFundsProvided {})?;
+
+let transfer_msg = Cw20ExecuteMsg::TransferFrom {
+    owner: info.sender.to_string(),
+    recipient: env.contract.address.to_string(),
+    amount,
+};
+```
+
+```rust title="Anchor SOL"
+system_program::transfer(
+    CpiContext::new(
+        ctx.accounts.system_program.to_account_info(),
+        system_program::Transfer {
+            from: ctx.accounts.sender.to_account_info(),
+            to: ctx.accounts.recipient.to_account_info(),
+        },
+    ),
+    lamport_amount,
+)?;
+```
+
+```rust title="Anchor SPL"
+token::transfer(
+    CpiContext::new(
+        ctx.accounts.token_program.to_account_info(),
+        Transfer {
+            from: ctx.accounts.sender_token_account.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.sender.to_account_info(),
+        },
+    ),
+    amount,
+)?;
+```
+
+```rust title="Anchor Vault"
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.user_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+```rust title="Native SOL"
+let transfer_ix = system_instruction::transfer(
+    sender.key(),
+    recipient.key(),
+    lamport_amount,
+);
+
+invoke(
+    &transfer_ix,
+    &[
+        sender.clone(),
+        recipient.clone(),
+        system_program.clone(),
+    ],
+)?;
+```
+
+```rust title="Native SPL"
+let transfer_ix = spl_token::instruction::transfer(
+    token_program.key(),
+    sender_token_account.key(),
+    recipient_token_account.key(),
+    sender.key(),
+    &[],
+    amount,
+)?;
+
+invoke(
+    &transfer_ix,
+    &[
+        sender_token_account.clone(),
+        recipient_token_account.clone(),
+        sender.clone(),
+        token_program.clone(),
+    ],
+)?;
+```
+
+```rust title="Native Vault"
+let signer_seeds: [&[u8]; 2] = [b"vault_authority", &[vault_bump]];
+let transfer_ix = spl_token::instruction::transfer(
+    token_program.key(),
+    vault.key(),
+    user_token_account.key(),
+    vault_authority.key(),
+    &[],
+    amount,
+)?;
+
+invoke_signed(
+    &transfer_ix,
+    &[
+        vault.clone(),
+        user_token_account.clone(),
+        vault_authority.clone(),
+        token_program.clone(),
+    ],
+    &[&signer_seeds],
+)?;
+```
+
+</CodeGroup>
+
+| Zagadnienie | CosmWasm | Solana |
+| --- | --- | --- |
+| Odbieranie tokenów | `info.funds` lub hook odbioru CW20 | Token account użytkownika lub [ATA](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account) jest przekazywane jawnie |
+| Wysyłanie tokenów | `BankMsg::Send` lub execute CW20 | CPI do System Program lub CPI SPL Token |
+| Standard tokenów | Kontrakt CW20 na każdy token | Współdzielony program tokenów oraz mint accounts |
+| Escrow programu | Saldo kontraktu lub śledzone allowances | Vault token accounts kontrolowane przez PDA |
+
+[Associated Token Account
+(ATA)](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)
+to konwencjonalny adres token account dla portfela i mint. Jest wyprowadzany
+deterministycznie, co pozwala klientom znaleźć lub utworzyć oczekiwane token account
+bez konieczności zarządzania przez użytkowników adresami token accounts bezpośrednio.
+
+Jedna różnica, która zaskakuje deweloperów Cosmos: bank send księguje środki na dowolny adres
+niejawnie, ale przelew SPL kończy się błędem, jeśli token account odbiorcy nie został
+jeszcze zainicjalizowany. Utwórz ATA przed przelewem; każdy może zapłacić za
+jego utworzenie dla dowolnego portfela, a idempotentne tworzenie (instrukcja
+create-idempotent programu ATA lub ograniczenie `init_if_needed` w Anchor) sprawia, że
+bezpiecznie jest dołączać je do każdego przepływu przelewu.
+
+Vault token account to zwykłe token account, którego authority jest PDA zamiast
+portfela użytkownika. Twój program może przenosić tokeny z tego vaulta tylko wtedy, gdy
+udowodni runtime seeds PDA za pomocą
+[`invoke_signed`](/developers/docs/core/cpi#invoke-vs-invoke_signed) lub pomocników Anchor
+do podpisywania seeds.
+
+## Serializacja: JSON / serde a dane binarne [#serialization]
+
+Komunikaty CosmWasm są przede wszystkim w JSON i przyjazne dla CLI. [instruction
+data](/developers/docs/core/instructions/instruction-structure) w Solana oraz dane kont
+są przede wszystkim binarne: programy otrzymują tablice bajtów i interpretują je
+zgodnie z własnym układem programu.
+
+Anchor dodaje 8-bajtowy dyskryminator na początku każdej instrukcji i każdego typu
+konta, aby automatycznie kierować wywołania do handlerów i walidować układy. Dla
+instrukcji dyskryminator wskazuje, który handler ma zostać uruchomiony; dla kont
+wskazuje, jaki typ konta jest dekodowany.
+
+Jedną praktyczną zaletą w porównaniu z JSON jest to, że liczby całkowite pozostają liczbami całkowitymi. Nie potrzebujesz
+konwencji `Uint128` kodowanej jako string, która istnieje, by chronić precyzję w narzędziach
+JSON.
+
+Jeśli piszesz natywne enumy instrukcji Solana bez warstwy IDL Anchor,
+wybierz deterministyczny kodek binarny, taki jak `wincode` lub `borsh`, a następnie udokumentuj
+ten format, aby klienci mogli kodować te same bajty.
+
+Kompromisem jest możliwość debugowania: bajty instrukcji nie są naturalnie
+czytelne dla człowieka na poziomie CLI, więc Twój klient, IDL i testy stają się częścią
+kontraktu interfejsu.
+
+#### Porównanie serializacji
+
+<CodeGroup>
+
+```rust CosmWasm
+#[cw_serde]
+pub enum ExecuteMsg {
+    Transfer { recipient: String, amount: Uint128 },
+    Burn { amount: Uint128 },
+}
+```
+
+```rust Solana
+#[derive(SchemaWrite, SchemaRead)]
+pub enum CounterInstruction {
+    Initialize { start_value: i64 },
+    Increment,
+    Reset { value: i64 },
+}
+```
+
+</CodeGroup>
+
+#### Deserializacja
+
+Deserializacja odzwierciedla to po obu stronach granicy RPC. Wewnątrz
+programu `Account<'info, T>` z Anchor sprawdza dyskryminator i dekoduje bajty za pomocą borsh
+przed uruchomieniem handlera, więc deserializacja jest częścią walidacji
+kont. W Pinocchio lub kodzie natywnym robisz to sam, albo za pomocą `try_from_slice` z borsh,
+albo przez reinterpretację surowych bajtów względem układu `#[repr(C)]`,
+tak jak w przykładzie `try_from_bytes` z sekcji State.
+
+Po stronie klienta dane konta wracają z RPC jako surowe bajty i muszą zostać
+zdekodowane względem tego samego układu. Klienci Anchor dekodują przez IDL
+(`program.account.userBalance.fetch(pda)`); klienci Kit składają układ z
+tych samych [kodeków](https://github.com/anza-xyz/kit#codecs), których używa się do kodowania, a
+[Codama](https://github.com/codama-idl/codama) może generować te dekodery z
+Twojego IDL.
+
+```ts
+import { getAddressCodec, getStructCodec, getU64Codec, getU8Codec } from "@solana/kit";
+
+const userBalanceCodec = getStructCodec([
+  ["owner", getAddressCodec()],
+  ["amount", getU64Codec()],
+  ["bump", getU8Codec()],
+]);
+
+// Skip Anchor's 8-byte account discriminator, then decode the layout.
+const state = userBalanceCodec.decode(accountData.slice(8));
+```
+
+## Wywoływanie programu: generowani klienci [#client-generation]
+
+W Cosmos klient wysyła komunikat JSON przez CosmJS, a łańcuch kieruje go
+do kontraktu. W Solana klient składa całą transakcję: wybiera
+instrukcję, koduje jej dane i wymienia każde konto, którego instrukcja
+dotyka. Nikt nie pisze tego ręcznie dla każdej instrukcji; klienci są generowani z
+[IDL](/developers/docs/references/terminology#idl), a wygenerowany kod
+zajmuje się za Ciebie księgowaniem kont.
+
+#### Porównanie wywołań
+
+```ts
+const client = await SigningCosmWasmClient.connectWithSigner(rpcUrl, signer);
+await client.execute(sender, contractAddress, { increment: {} }, "auto");
+```
+
+```ts
+const program = new Program(idl, provider);
+
+await program.methods
+  .increment()
+  .accounts({ user: wallet.publicKey })
+  .rpc();
+```
+
+Klient Anchor odczytuje kształty instrukcji, listy kont i metadane seeds PDA
+z IDL, więc sam wyprowadza PDA licznika i uzupełnia znane programy;
+Ty przekazujesz tylko to, czego nie może wywnioskować. Wcześniejsza reguła, że wywołujący musi wymienić
+każde konto, nadal obowiązuje na poziomie transmisji; to wygenerowany klient
+sporządza tę listę.
+
+### Samodzielni klienci z Codama
+
+[Codama](/developers/docs/programs/codama/clients) generuje klientów niezależnych
+od frameworka z tego samego IDL: buildery TypeScript zgodne z
+[@solana/kit](https://github.com/anza-xyz/kit) przez `@codama/renderers-js`
+oraz klientów Rust przez `@codama/renderers-rust`. Każdy wygenerowany builder
+instrukcji waliduje dane wejściowe, rozwiązuje konta domyślne i możliwe do wyprowadzenia, koduje
+argumenty i zwraca gotową do wysłania instrukcję, a obok dostępne są dekodery kont i
+pomocniki PDA; własni klienci programów Kit są generowani w ten sposób.
+
+```bash Terminal
+npx codama init
+npx codama run js
+```
+
+Projekty Anchor mogą włączyć to do budowania: uruchom `anchor codama generate -l
+js,rust -p clients target/idl/counter.json` lub ustaw `[clients] auto = true` w
+Anchor.toml, aby każde `anchor build` regenerowało klientów.
+
+## Obsługa błędów [#error-handling]
+
+Oba ekosystemy opierają się na typach błędów Rust, ale w Solana ważniejsze jest unikanie
+paniki, ponieważ panika często kończy się mało pomocnym błędem runtime.
+Preferuj jawne wartości Anchor `#[error_code]` lub natywne warianty `ProgramError`,
+aby wywołujący i testy mogły zidentyfikować ścieżkę błędu.
+
+#### Porównanie obsługi błędów
+
+```rust CosmWasm
+#[derive(Error, Debug, PartialEq)]
+pub enum ContractError {
+    #[error("Unauthorized")]
+    Unauthorized {},
+}
+```
+
+```rust Anchor
+#[error_code]
+pub enum CounterError {
+    #[msg("You are not authorized to perform this action")]
+    Unauthorized,
+    #[msg("Arithmetic overflow")]
+    Overflow,
+}
+```
+
+```rust Anchor
+require!(
+    ctx.accounts.counter.authority == ctx.accounts.user.key(),
+    CounterError::Unauthorized
+);
+```
+
+## Czas i informacje o blokach [#time-block]
+
+CosmWasm udostępnia czas konsensusu i wysokość bloku w `env`. Solana udostępnia dane o czasie
+i slot przez [sysvars](/developers/docs/references/terminology#sysvar),
+czyli konta systemowe tylko do odczytu, które udostępniają programom stan klastra. Najczęściej
+używanym tutaj jest `Clock`.
+
+<CodeGroup>
+
+```rust CosmWasm
+let now_secs = env.block.time.seconds();
+let height = env.block.height;
+```
+
+```rust Solana
+let clock = Clock::get()?;
+
+require!(
+    clock.unix_timestamp >= unlock_time,
+    LockError::NotYetUnlockable
+);
+```
+
+</CodeGroup>
+
+Używaj [`clock.slot`](/developers/docs/references/terminology#slot) do
+uporządkowania i sekwencjonowania. slot to logiczna jednostka czasu Solana dla planowanej przez lidera
+produkcji bloków. Używaj `clock.unix_timestamp` do przybliżonych kontroli czasu zegarowego, takich jak
+okna odblokowania lub terminy wygaśnięcia. Traktuj timestamp jako wystarczająco dobry dla UX
+opartego na czasie, a nie jako idealnie monotoniczny zegar.
+
+## Testowanie [#testing]
+
+Na Solanie składanie transakcji jest częścią interfejsu produktu. Dobre testy
+obejmują konta, signerów, wyprowadzanie PDA, token accounts i zachowanie CPI,
+a nie tylko czystą logikę biznesową. Signer to konto, którego klucz prywatny
+autoryzował transakcję, a status signera jest jednym z uprawnień konta,
+które runtime sprawdza przed wykonaniem.
+
+```rust CosmWasm
+let mut app = App::default();
+let code = ContractWrapper::new(execute, instantiate, query);
+let code_id = app.store_code(Box::new(code));
+```
+
+### LiteSVM
+
+```bash LiteSVM
+cargo add --dev litesvm
+cargo add --dev litesvm-utils
+cargo add --dev litesvm-token
+cargo add --dev anchor-litesvm
+```
+
+```rust LiteSVM
+let mut svm = LiteSVM::new();
+svm.add_program_from_file(PROGRAM_ID, "target/deploy/counter.so")?;
+```
+
+[LiteSVM](https://www.litesvm.com/) to solidny domyślny wybór dla testów Solany pisanych w pierwszej
+kolejności w Rust. Wykonanie odbywa się w tym samym procesie, dzięki czemu jest
+szybkie przy testach na poziomie instrukcji, przepływach PDA, konfiguracji kont
+i pokryciu ścieżek błędów.
+
+- `litesvm`: główna maszyna wirtualna działająca w procesie.
+- `litesvm-utils`: ogólne narzędzia pomocnicze do konfiguracji, asercji i
+  powtarzalnego kodu pomocniczego w testach.
+- `litesvm-token`: narzędzia pomocnicze dla scenariuszy SPL token: mint, kont i transferów.
+- `anchor-litesvm`: narzędzia pomocnicze obsługujące Anchor, gdy Twój program i konta
+  korzystają z typów i wzorców Anchor.
+
+Działające przykłady: każdy projekt w [repozytorium program-examples](https://github.com/solana-developers/program-examples)
+dostarcza zestaw testów obok każdej implementacji we frameworku, a [katalog
+testów](https://github.com/LiteSVM/litesvm/tree/master/crates/litesvm/tests) samego LiteSVM
+pokazuje harness przećwiczony od początku do końca.
+
+### Surfpool
+
+```bash Surfpool
+surfpool start
+```
+
+[Surfpool](https://docs.surfpool.run/) przydaje się, gdy potrzebujesz lokalnego środowiska przypominającego
+validator, z przepływami RPC, inspekcją w stylu debuggera i dostępem na żądanie
+do stanu klastra. Lokalne środowisko validator daje Ci prywatny klaster Solany
+do testów integracyjnych bez polegania na RPC devnetu czy mainnetu.
+Zobacz też [repozytorium Surfpool na
+GitHubie](https://github.com/solana-foundation/surfpool).
+
+Przenieś swoje stare testy kontraktów koncepcyjnie, a następnie dodaj przypadki specyficzne
+dla Solany: podszywanie się pod signera, podmianę kont, nieaktualne odczyty po CPI,
+tworzenie kont finansowane z rent oraz zachowanie przy zamykaniu kont.
+
+Zamknięcie konta przenosi lamport poza konto i sprawia, że nie nadaje się ono do
+użycia ze starym układem stanu, więc testuj to wszędzie tam, gdzie Twój program
+zwalnia escrow lub usuwa stan.
+
+## Wdrażanie i aktualizacje [#deployment-upgrades]
+
+CosmWasm oddziela wgranie kodu od instancjonowania i obsługuje jawne handlery
+migrate. Solana wdraża jeden [adres
+programu](/developers/docs/core/programs/program-deployment) i aktualizuje go w miejscu
+pod kontrolą upgrade authority. Upgrade authority to signer uprawniony do
+podmiany bytecode'u programu; jego unieważnienie czyni program niezmiennym.
+
+<CodeGroup>
+
+```bash CosmWasm
+# CosmWasm
+cargo build --target wasm32-unknown-unknown --release
+wasmd tx wasm store counter_opt.wasm --from wallet
+wasmd tx wasm instantiate CODE_ID '{"count":0}' --from wallet
+```
+
+```bash Anchor
+# Solana / Anchor programs
+anchor build
+anchor deploy
+
+solana program show PROGRAM_ID
+solana program set-upgrade-authority PROGRAM_ID --final
+```
+
+```bash Pinocchio
+# Solana / Pinocchio programs with the Solana CLI
+cargo build-sbf
+solana program deploy ./target/deploy/my_program.so
+
+solana program show PROGRAM_ID
+solana program deploy --program-id PROGRAM_ID ./target/deploy/my_program.so
+solana program set-upgrade-authority PROGRAM_ID --final
+```
+
+</CodeGroup>
+
+### Koszty, adresy i darmowe próby na devnecie
+
+Wdrożenie blokuje depozyt rent proporcjonalny do rozmiaru binarki programu: zwykle
+kilka SOL i zdecydowanie największy koszt uruchomienia. Sprawdź go z góry i pamiętaj,
+że zamknięcie programu poleceniem `solana program close` zwraca depozyt:
+
+```bash Terminal
+solana rent $(wc -c < ./target/deploy/my_program.so)
+```
+
+Program ID jest zwykłym keypair, dopóki się do niego nie wdroży, więc zespoły często
+najpierw generują rozpoznawalny adres vanity i wdrażają program pod nim:
+
+```bash Terminal
+solana-keygen grind --starts-with CNTR:1
+solana program deploy ./target/deploy/my_program.so --program-id CNTR_KEYPAIR.json
+```
+
+Dla prób na devnecie
+[kora-deploy](https://github.com/solana-foundation/kora/tree/main/crates/kora-deploy)
+całkowicie usuwa wymóg posiadania SOL: hostowany paymaster Kora pokrywa rent i
+opłaty, Twój portfel jest rejestrowany jako jedyny klucz uprawniony do aktualizacji
+programu, a programy nieaktywne dłużej niż siedem dni są automatycznie odzyskiwane.
+
+```bash Terminal
+cargo install kora-deploy
+kora-deploy --program-so ./target/deploy/my_program.so
+```
+
+| Zagadnienie | CosmWasm | Solana |
+| --- | --- | --- |
+| Wgranie a instancjonowanie | Oddzielne kroki | Jeden wdrożony program, wiele kont ze stanem |
+| Mechanizm aktualizacji | Punkt wejścia `migrate` | Podmiana bytecode'u programu w miejscu |
+| Upgrade authority | Adres admina w instancji | Klucz upgrade authority programu |
+| Niezmienność | Usunięcie admina | Sfinalizowanie upgrade authority |
+
+Migracja stanu na Solanie jest Twoją odpowiedzialnością. Jeśli stare konta wymagają
+nowego układu, albo zarezerwuj z góry miejsce dla zgodności w przód, albo dodaj
+chronioną jednorazową instrukcję migracji. Instrukcja migracji to po prostu kolejna
+instrukcja programu, ale powinna być ściśle autoryzowana i zwykle zabezpieczona
+polem z wersją stanu.
+
+## Pełny przykład porównawczy: kontrakt Counter [#counter-example]
+
+Kontrakt licznika to dobry punkt wyjścia do migracji, ponieważ zmusza do zamodelowania
+układu stanu, authority, inicjalizacji i odczytów off-chain bez zbędnego
+szumu. Authority oznacza konto lub PDA, które Twój program uznaje za uprawnione do
+wykonania akcji, zwykle egzekwowane przez sprawdzenie signera, sprawdzenie seed PDA
+lub porównanie zapisanego klucza publicznego.
+
+```rust CosmWasm
+pub const COUNTS: Map<&Addr, i32> = Map::new("counts");
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    _env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> Result<Response, ContractError> {
+    match msg {
+        ExecuteMsg::Increment {} => {
+            let count = COUNTS
+                .may_load(deps.storage, &info.sender)?
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(ContractError::Overflow {})?;
+            COUNTS.save(deps.storage, &info.sender, &count)?;
+            Ok(Response::new())
+        }
+        ExecuteMsg::Reset { count } => {
+            COUNTS.save(deps.storage, &info.sender, &count)?;
+            Ok(Response::new())
+        }
+    }
+}
+```
+
+Poniższy przykład Anchor używa `init_if_needed`, co tworzy konto PDA, jeśli
+nie istnieje, a w przeciwnym razie wczytuje istniejące konto. Jest to wygodne
+w małym przykładzie, ale kod produkcyjny powinien nadal weryfikować authority,
+seed i wersję stanu istniejącego konta, zanim mu zaufa.
+
+```rust Anchor
+#[account]
+#[derive(InitSpace)]
+pub struct Counter {
+    pub count: i64,
+    pub authority: Pubkey,
+    pub bump: u8,
+}
+
+#[derive(Accounts)]
+pub struct ModifyCounter<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        init_if_needed,
+        payer = user,
+        space = 8 + Counter::INIT_SPACE,
+        seeds = [b"counter", user.key().as_ref()],
+        bump,
+    )]
+    pub counter: Account<'info, Counter>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+```rust Anchor
+pub fn increment(ctx: Context<ModifyCounter>) -> Result<()> {
+    let counter = &mut ctx.accounts.counter;
+    if counter.authority == Pubkey::default() {
+        counter.authority = ctx.accounts.user.key();
+        counter.bump = ctx.bumps.counter;
+    }
+    counter.count = counter.count
+        .checked_add(1)
+        .ok_or(CounterError::Overflow)?;
+    Ok(())
+}
+```
+
+```rust Pinocchio
+#[repr(C)]
+pub struct Counter {
+    pub count: i64,
+    pub authority: Address,
+    pub bump: u8,
+}
+
+pub fn process_increment(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let [user, counter, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let (expected_counter, bump) =
+        Address::derive_program_address(&[b"counter", user.address().as_ref()], program_id)
+            .ok_or(ProgramError::InvalidSeeds)?;
+
+    if counter.address() != &expected_counter {
+        return Err(ProgramError::InvalidArgument);
+    }
+
+    let mut counter_data = counter.try_borrow_mut()?;
+    let counter_state = Counter::try_from_bytes_mut(&mut counter_data)?;
+
+    if counter_state.authority == Address::default() {
+        counter_state.authority = *user.address();
+        counter_state.bump = bump;
+    }
+
+    counter_state.count = counter_state
+        .count
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+
+    Ok(())
+}
+```
+
+Ważne w tym tłumaczeniu nie jest działanie arytmetyczne, lecz to, że wpis mapy
+per użytkownik w CosmWasm staje się kontem PDA per użytkownik na Solanie,
+a odczyty polegają na wyprowadzeniu tego PDA off-chain i pobraniu konta.
+
+## Portowanie DEX-a: lekcje z prawdziwego świata [#dex-lessons]
+
+Porty DEX-ów szybko ujawniają największe różnice architektoniczne, ponieważ
+dotykają fabryk, pul, vaultów, tokenów LP, stanu cen i wieloetapowych grafów kont.
+
+W programach Solany vault to zwykle token account kontrolowany przez PDA, który
+przechowuje aktywa puli lub escrow. Multi-hop account graph to pełna lista kont
+potrzebnych dla każdego etapu swapu w jednej transakcji.
+
+| Wzorzec | CosmWasm | Solana |
+| --- | --- | --- |
+| Fabryka | Przechowuje adresy kontraktów potomnych | Wyprowadza PDA puli z seed tokenów mint |
+| Tworzenie puli | Instancjonowanie jednego kontraktu na pulę | Utworzenie jednego konta puli oraz kont vault |
+| Token LP | Instancjonowanie kontraktu CW20 | Utworzenie SPL mint, często kontrolowanego przez PDA |
+| Wykrywanie puli | Odczyt stanu fabryki | Filtrowanie kont programu off-chain |
+
+Złożoność po stronie klienta wyraźnie rośnie. Na Solanie klient musi wyprowadzać
+PDA, tworzyć ATA w razie potrzeby i składać wszystkie konta dla całej
+transakcji. W przepływach wykrywania klienci często używają
+[`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts) lub
+indeksera, aby znaleźć konta należące do programu. Zyskujemy jawność
+i wykonanie przyjazne dla równoległości.
+
+Dlatego port fabryki to nie tylko przepisanie kontraktu. To także przepisanie
+klienta i przepisanie mechanizmu wykrywania stanu.
+
+## Częste pułapki i mentalne puapki myślowe [#pitfalls]
+
+1. Nie zapomnij dołączyć do transakcji każdego wymaganego konta. Jeśli konto
+   nie zostanie przekazane, program nie może go dotknąć.
+2. Nie próbuj wdrażać nowego programu na użytkownika ani na pulę. Jeden program zwykle
+   obsługuje wiele kont.
+3. Traktuj `init_if_needed` jak ostre narzędzie. To ograniczenie Anchor inicjalizuje
+   konto tylko wtedy, gdy go brakuje, więc połącz je z jasną walidacją authority,
+   seed i wersji stanu, aby nie mogło po cichu ponownie użyć konta w nieprawidłowym
+   stanie.
+4. Przechowuj bump seed, który będzie potrzebny później do podpisywania PDA, zamiast
+   przeliczać go wszędzie od nowa.
+5. Zawsze uwzględniaj 8-bajtowy discriminator Anchor w obliczeniach rozmiaru.
+6. Nie używaj arytmetyki zmiennoprzecinkowej. Używaj liczb całkowitych i jednostek skalowanych, takich jak
+   punkty bazowe.
+7. Przekładaj kontrole uprawnień na ograniczenia kont, a nie tylko na kod inline w handlerze.
+8. Pamiętaj, że [zagnieżdżanie CPI jest
+   ograniczone](/developers/docs/core/cpi/cpi-cost-model). Bardzo głębokie grafy wywołań mogą
+   wymagać spłaszczenia lub podziału na kilka transakcji.
+9. Rozmiar konta jest stały, chyba że jawnie
+   [zmienisz jego alokację](/developers/docs/core/accounts/modification-rules).
+10. Używaj `clock.slot` do sekwencjonowania, a `clock.unix_timestamp` do przybliżonej
+    logiki opartej na czasie zegarowym.
+
+## Lista kontrolna migracji [#migration-checklist]
+
+Skorzystaj z tej listy kontrolnej podczas portowania kontraktu CosmWasm na Solanę z użyciem Anchor.
+
+### Architektura
+
+- Zidentyfikuj każdy `Item` i `Map` i zdecyduj, który PDA lub typ konta
+  je zastąpi.
+- Zastąp `instantiate` jedną lub kilkoma instrukcjami inicjalizacji.
+- Usuń założenia o zapytaniach on-chain. Odczyty odbywają się przez
+  [RPC](/developers/docs/rpc).
+- Przypisz każdy wariant `ExecuteMsg` do handlera instrukcji i grafu kont.
+
+### Stan
+
+- Zdefiniuj struktury `#[account]` z jawnym określeniem rozmiaru.
+- Dodaj pola bump tam, gdzie będą potrzebne do podpisywania lub walidacji PDA.
+- Zaplanuj budżet na rent i na dane o zmiennej długości.
+- Zaplanuj realokację lub zapasowe miejsce zgodne w przód, jeśli układy mogą ewoluować.
+
+### Tokeny
+
+- Zastąp bank sends transferami System Program tam, gdzie aktywem jest SOL.
+- Zastąp przepływy CW20 wywołaniami CPI do [SPL Token](/developers/docs/tokens) i modelowaniem
+  token account.
+- Dodaj
+  tworzenie [ATA](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)
+  dla posiadaczy, którzy potrzebują token accounts.
+- Zastąp kontrakty tokenów LP kontami SPL mint wraz z polityką mint authority.
+- Dla aktywów w stylu CW721 wybierz, czy wersja na Solanie użyje [metadanych
+  Metaplex](/developers/docs/tokens/metaplex), [Metaplex
+  Core](https://www.metaplex.com/docs/smart-contracts/core) czy innego standardu NFT,
+  zanim sfinalizujesz układy kont.
+
+### Bezpieczeństwo, testowanie i wdrażanie
+
+- Przenieś kontrole `info.sender` do ograniczeń signera i kont, gdy to możliwe.
+- Przetestuj wyprowadzanie PDA, odporność na podmianę kont, nieaktualne odczyty po CPI
+  oraz ścieżki inicjalizacji kont.
+- Zdefiniuj strategię migracji stanu przed pierwszą aktualizacją produkcyjną.
+- Zdecyduj, czy upgrade authority pozostanie aktywne, zostanie przeniesione do multisig, czy
+  zostanie ostatecznie wyłączone.
+- Przejdź przez [przewodnik gotowości produkcyjnej](/developers/docs/tools/transaction-landing#rpc-infrastructure) przed
+  startem: redundantne RPC, opłaty priorytetowe i budżety obliczeniowe dla
+  doręczenia transakcji, strategia ponowień i potwierdzeń, zarządzanie kluczami oraz monitoring.
+
+## Tabela szybkiego odniesienia [#quick-reference]
+
+Użyj jej jako szybkiej mapy tłumaczeń podczas przenoszenia znanych prymitywów
+CosmWasm do natywnych dla Solany wzorców kont i instrukcji. Powyższe linkowane
+sekcje definiują terminy Solany użyte w tej tabeli.
+
+| CosmWasm | Anchor / Solana |
+| --- | --- |
+| `Item<T>` | Singleton – konto PDA |
+| `Map<K, V>` | PDA na klucz z deterministycznymi seed |
+| `IndexedMap` | PDA plus filtrowanie off-chain lub pomocnicze konta indeksów |
+| `SnapshotMap` | Wersjonowane konta lub niestandardowy model historii |
+| `instantiate` | instrukcja initialize z init lub init_if_needed |
+| `execute` | Handlery instrukcji w #[program] |
+| `query` | Odczyty kont przez RPC i dekodowanie po stronie klienta |
+| `migrate` | Aktualizacja programu plus jawna instrukcja migracji |
+| `reply` | Zwykle zbędne, ponieważ CPI jest synchroniczne |
+| `BankMsg::Send` | CPI transferu System Program lub CPI SPL Token |
+| `WasmMsg::Execute` | CPI Anchor lub surowy invoke |
+| `ContractError` | Enum Anchor #[error_code] lub ProgramError |
+| `env.block.time` | Clock::get()?.unix_timestamp |
+| `env.block.height` | Clock::get()?.slot |
+| `info.sender` | Signer plus ograniczenia kont |
+| `CW20` | SPL mint plus token accounts lub ATA |
+| `CW721` | SPL mint plus metadane Metaplex lub Core |
+| `cw-multi-test` | anchor test, lokalny validator, LiteSVM |
+| `Contract instance` | Program plus jedno lub więcej kont będących jego własnością |
+| `Contract admin` | Zapisane authority plus polityka upgrade authority |

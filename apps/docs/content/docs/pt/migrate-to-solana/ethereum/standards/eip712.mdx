@@ -1,0 +1,168 @@
+---
+title: "EIP-712 na Solana: assinatura e verificação de mensagens"
+sidebarTitle: "EIP-712: assinatura de dados tipados"
+description: "Substitua o EIP-712 (dados tipados) e o ERC1271 pela assinatura de mensagens offchain da Solana, pela verificação Ed25519 e pela assinatura de PDAs."
+type: guide
+---
+
+O EIP-712 define como as carteiras Ethereum assinam dados estruturados, para que os usuários possam ler
+o que estão aprovando e os contratos possam verificá-lo. As carteiras Solana assinam mensagens com
+a chave Ed25519 da conta, e os programas verificam essas assinaturas por meio de uma
+instrução de verificação de assinatura.
+
+## O que o EIP-712 define [#what-eip712-defines]
+
+O EIP-712 gera o hash de uma struct tipada junto com um separador de domínio que identifica o
+app, o ID da chain e o contrato verificador. As carteiras exibem os campos, e um
+contrato recupera o signatário com `ecrecover`. Ele é a base de permits, order
+books e fluxos sem gas. O ERC1271 estende a verificação a carteiras de contrato
+por meio de `isValidSignature`.
+
+## Assinatura de mensagens na Solana [#signing-on-solana]
+
+As carteiras Solana [assinam mensagens](/developers/docs/frontend/messages-and-auth) de
+duas formas. Use mensagens offchain quando a carteira as suportar e recorra a
+mensagens brutas quando não suportar.
+
+<Columns cols={2}>
+<Card title="Mensagens offchain: solana:signOffchainMessage">
+
+- Envolve seu texto em um formato padrão.
+- Não pode ser confundida com uma transação.
+- Nomeia as contas que devem assinar. É o formato que as carteiras de hardware podem assinar,
+  embora o suporte dependa do dispositivo.
+
+</Card>
+<Card title="Mensagens brutas: solana:signMessage">
+
+- Assina exatamente os bytes que seu app envia.
+- Suportada pela maioria das carteiras de software.
+- Nada nos bytes indica que se trata de uma mensagem.
+
+</Card>
+</Columns>
+
+| Componente | EIP-712 | Solana |
+| --- | --- | --- |
+| Esquema de assinatura | secp256k1 | Ed25519 |
+| Formato da mensagem | Structs tipadas com hash e separador de domínio | Um envelope de mensagem offchain em torno do seu texto |
+| Vinculação ao domínio | ID da chain e contrato verificador no domínio | Campos que você inclui na mensagem, como seu domínio e o ID do programa |
+| Verificação onchain | `ecrecover` no contrato | Uma instrução de verificação Ed25519 que seu programa inspeciona |
+| Carteiras de contrato | ERC1271 `isValidSignature` | PDAs assinam onchain por meio de CPIs |
+
+## Verifique uma assinatura no seu servidor [#verify-offchain]
+
+Para login e outras ações offchain, seu backend verifica a assinatura. Nenhuma
+transação ou taxa está envolvida.
+
+<Steps>
+<Step title="O servidor emite um desafio">
+
+Ele inclui seu domínio, um nonce e um prazo de expiração.
+
+</Step>
+<Step title="A carteira assina">
+
+O usuário aprova a mensagem na carteira.
+
+</Step>
+<Step title="O servidor verifica">
+
+Ele confere a assinatura Ed25519 com o endereço do usuário.
+
+</Step>
+<Step title="O servidor consome o nonce">
+
+Ele rejeita um segundo uso da mesma mensagem.
+
+</Step>
+</Steps>
+
+## Verifique uma assinatura em um programa [#verify-onchain]
+
+Verificar uma assinatura Ed25519 dentro de um programa consome computação demais, e o
+programa de verificação não pode ser chamado por meio de uma CPI. Em vez disso, a transação
+inclui uma instrução para o programa de verificação de assinatura Ed25519, e seu
+programa usa a [introspecção de
+instruções](/developers/docs/core/instructions/instruction-introspection) para
+confirmar que a instrução verificou o signatário e a mensagem esperados. Em uma mensagem
+offchain, os bytes assinados incluem, antes do seu texto, o domínio de assinatura, a versão e
+a lista de signatários; portanto, passe a mensagem assinada completa para a
+instrução de verificação e faça o parsing dela no seu programa.
+
+<Steps>
+<Step title="O usuário assina uma mensagem">
+
+Por exemplo, uma ordem com preço e prazo de expiração.
+
+</Step>
+<Step title="O relayer monta uma transação">
+
+Ele adiciona a instrução de verificação e, em seguida, a instrução do seu programa.
+
+</Step>
+<Step title="O runtime verifica">
+
+A transação falha se a assinatura for inválida.
+
+</Step>
+<Step title="O programa inspeciona">
+
+Ele lê a instrução de verificação e compara o signatário e os bytes
+assinados com os valores esperados.
+
+</Step>
+</Steps>
+
+<Warning>
+
+**Verifique o conteúdo da instrução de verificação**
+
+Uma instrução de verificação pode apontar para dados em outra instrução, então sua
+presença não prova nada. Confirme o ID do programa, se ela contém exatamente o
+número de assinaturas esperado e se o índice de instrução de cada offset aponta
+para a própria instrução de verificação. Depois, compare a chave pública e os
+bytes da mensagem nesses offsets com os valores esperados. Carregue instruções
+somente a partir do endereço real do sysvar Instructions.
+
+</Warning>
+
+## Projete a mensagem [#message-design]
+
+O separador de domínio do EIP-712 impede que uma assinatura seja reutilizada em outro
+app ou chain. Na Solana, coloque as mesmas proteções na própria mensagem.
+
+- Inclua o domínio do seu app e o ID do programa que consumirá a assinatura.
+- Inclua o cluster, para que uma assinatura da Devnet não possa ser usada na Mainnet.
+- Inclua um nonce que seu programa ou servidor marque como usado.
+- Inclua um prazo de expiração e rejeite mensagens após ele.
+- Escreva a mensagem de modo que uma pessoa consiga ler o que está aprovando.
+
+## Assinaturas de programas [#contract-signatures]
+
+O ERC1271 existe porque uma carteira de contrato não tem chave privada. Um programa
+Solana também não tem e não precisa de uma assinatura offchain: ele autoriza
+ações onchain assinando em nome de seus [PDAs](/developers/docs/core/pda) em uma
+cross-program invocation. Se uma multisig ou carteira inteligente precisar aprovar uma
+mensagem offchain, faça com que seus membros assinem e verifique as assinaturas deles com os
+proprietários armazenados da carteira.
+
+## Próximos passos [#next-steps]
+
+<Columns cols={3}>
+<Card title="Mensagens e autenticação" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+Assine e verifique mensagens com código testado.
+
+</Card>
+<Card title="EIP-2612 na Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/eip2612">
+
+Substitua assinaturas de permit por uma única transação.
+
+</Card>
+<Card title="ERC4337 na Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Crie uma carteira inteligente com PDAs.
+
+</Card>
+</Columns>

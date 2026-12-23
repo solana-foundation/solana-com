@@ -1,6 +1,6 @@
 ---
 title: Транзакції
-description: Методи для обробки транзакцій
+description: Методи для роботи з транзакціями
 ---
 
 ## send_transaction
@@ -9,7 +9,7 @@ description: Методи для обробки транзакцій
 pub fn send_transaction(&mut self, tx: impl Into<VersionedTransaction>) -> Result<TransactionMetadata, FailedTransactionMetadata>
 ```
 
-Виконати транзакцію та змінити стан.
+Виконує транзакцію та змінює стан.
 
 ```rust
 let tx = Transaction::new_signed_with_payer(
@@ -38,12 +38,12 @@ match svm.send_transaction(tx) {
 pub fn simulate_transaction(&self, tx: impl Into<VersionedTransaction>) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata>
 ```
 
-Симулювати транзакцію без зміни стану.
+Симулює транзакцію без зміни стану.
 
 Повертає `SimulatedTransactionInfo`, який містить:
 
-- `meta`: Метадані транзакції (логи, обчислювальні одиниці, підпис тощо)
-- `post_accounts`: Стани акаунтів після симуляції
+- `meta`: метадані транзакції (логи, обчислювальні одиниці, підпис тощо)
+- `post_accounts`: стани акаунтів після симуляції
 
 ```rust
 // State before simulation
@@ -61,6 +61,7 @@ if let Ok(sim_info) = result {
     println!("Compute units: {}", sim_info.meta.compute_units_consumed);
 
     // Can inspect post_accounts to see what would change
+    // (needs `use solana_sdk::account::ReadableAccount;` for `.lamports()`)
     for (pubkey, account) in sim_info.post_accounts {
         println!("Account {} would have {} lamports", pubkey, account.lamports());
     }
@@ -74,7 +75,7 @@ if let Ok(sim_info) = result {
 
 Використовуйте `simulate_transaction()`, щоб:
 
-- Перевірити дійсність транзакції без зміни стану
+- Перевірити коректність транзакції без зміни стану
 - Перевірити споживання обчислювальних одиниць
 - Переглянути логи транзакції без підтвердження
 - Протестувати шляхи обробки помилок
@@ -98,15 +99,38 @@ match result {
 }
 ```
 
-## Тестування помилкових випадків
+## Тестування випадків помилок
+
+Тут `invalid_tx` оплачується акаунтом, який не може покрити комісію. Платник
+з балансом лише 1 000 lamports завершується помилкою `InsufficientFundsForFee`; платник, який
+взагалі не існує, завершується помилкою раніше — `AccountNotFound`.
 
 ```rust
+use solana_sdk::{account::Account, transaction::TransactionError};
+
+// A payer with too few lamports to pay the fee
+let poor_payer = Keypair::new();
+svm.set_account(poor_payer.pubkey(), Account {
+    lamports: 1_000,
+    data: vec![],
+    owner: Pubkey::default(),
+    executable: false,
+    rent_epoch: 0,
+}).unwrap();
+
+let invalid_tx = Transaction::new_signed_with_payer(
+    &[instruction],
+    Some(&poor_payer.pubkey()),
+    &[&poor_payer],
+    svm.latest_blockhash(),
+);
+
 // Simulate expected failure
 let result = svm.simulate_transaction(invalid_tx);
 assert!(result.is_err());
 
 match result.unwrap_err().err {
-    TransactionError::InsufficientFundsForFee => {
+    TransactionError::InsufficientFundsForFee | TransactionError::AccountNotFound => {
         println!("Expected error occurred");
     }
     _ => panic!("Unexpected error"),
@@ -141,6 +165,7 @@ pub struct TransactionMetadata {
     pub compute_units_consumed: u64,
     pub return_data: TransactionReturnData,
     pub fee: u64,
+    pub loaded_accounts_data_size: u32,
 }
 ```
 
@@ -161,8 +186,8 @@ for log in &result.logs {
 println!("CU consumed: {}", result.compute_units_consumed);
 
 // Return data
-if let Some(data) = result.return_data.data {
-    println!("Program returned: {:?}", data);
+if !result.return_data.data.is_empty() {
+    println!("Program returned: {:?}", result.return_data.data);
 }
 
 // Inner instructions (CPIs)
@@ -180,12 +205,16 @@ println!("Fee paid: {} lamports", result.fee);
 pub fn get_transaction(&self, signature: &Signature) -> Option<&TransactionResult>
 ```
 
-Де `TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`.
+Де
+`TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`.
 
-Запит транзакції з історії. Потребує встановлення `with_transaction_history()`.
+Отримання транзакції з історії. `LiteSVM::new()` за замовчуванням зберігає останні 32
+транзакції; викличте `with_transaction_history(n)`, щоб зберігати більше.
+За `with_transaction_history(0)` історію вимкнено, і `get_transaction`
+завжди повертає `None`.
 
 ```rust
-let mut svm = LiteSVM::default()
+let mut svm = LiteSVM::new()
     .with_transaction_history(100);
 
 let result = svm.send_transaction(tx).unwrap();
@@ -206,7 +235,7 @@ if let Some(tx_result) = svm.get_transaction(&signature) {
 pub fn latest_blockhash(&self) -> Hash
 ```
 
-Отримати поточний blockhash для транзакцій.
+Повертає поточний blockhash для транзакцій.
 
 ```rust
 let blockhash = svm.latest_blockhash();
@@ -225,7 +254,7 @@ let tx = Transaction::new_signed_with_payer(
 pub fn expire_blockhash(&mut self)
 ```
 
-Примусово завершити термін дії поточного blockhash.
+Примусово завершує термін дії поточного blockhash.
 
 ```rust
 let old_hash = svm.latest_blockhash();
@@ -237,9 +266,9 @@ assert_ne!(old_hash, new_hash);
 // Transactions with old_hash will now fail
 ```
 
-## Загальні патерни
+## Типові шаблони
 
-### Валідація перед виконанням
+### Перевірка перед виконанням
 
 ```rust
 // Simulate first to check validity
@@ -251,7 +280,7 @@ if svm.simulate_transaction(tx.clone()).is_ok() {
 }
 ```
 
-### Відстеження одиниць обчислення
+### Відстеження обчислювальних одиниць
 
 ```rust
 let result = svm.send_transaction(tx).unwrap();

@@ -1,12 +1,25 @@
 ---
-title: Guthaben abheben
+title: Gelder abheben
 description:
-  Token von einer Private Channels-Instanz zurück in Ihre Solana-Wallet abheben
+  Tokens aus einer Private-Channels-Instanz zurück in Ihre Solana-Wallet abheben
 ---
 
-## Übersicht
+<Info>
+  Diese Seite dokumentiert das Sparse-Merkle-Tree-Design im solana-private-channels-Commit `c9e2240`, der Quelle des auf devnet bereitgestellten Programms (siehe
+  [Installation](/developers/docs/tools/private-channels/quickstart/installation)).
+  Seit Commit `46a8e24` (2026-09-09) verwendet das Upstream-`main` stattdessen eine Onchain-
+  Withdrawal-Bitmap, und aus `main` generierte Clients enthalten weder
+  die SMT-Parameter noch `ResetSmtRoot`.
+</Info>
 
-Das Abheben aus Private Channels ist ein zweistufiger Prozess. Zunächst verbrennt der Nutzer sein kanalseitiges Token-Guthaben, indem er `WithdrawFunds` im Withdraw Program aufruft. Anschließend ruft ein Operator `ReleaseFunds` im Escrow Program (Devnet, in dieser Anleitung) mit einem gültigen Sparse Merkle Tree-Ausschlussbeweis auf, um die Mittel freizugeben. Der SMT-Beweis stellt sicher, dass jede Auszahlungs-Nonce nur einmal verwendet werden kann, um Doppelausgaben zu verhindern.
+## Überblick
+
+Das Abheben von Private Channels erfolgt in zwei Schritten. Zuerst verbrennt der Nutzer
+sein Token-Guthaben im Channel, indem er `WithdrawFunds` im Withdraw
+Program aufruft. Anschließend ruft ein Operator `ReleaseFunds` im Escrow Program (in dieser Anleitung auf devnet)
+mit einem gültigen Sparse-Merkle-Tree-Exklusionsnachweis auf, um
+die Gelder freizugeben. Der SMT-Nachweis stellt sicher, dass jede Withdrawal-Nonce nur einmal verwendet werden kann,
+und verhindert so Double-Spending.
 
 ```mermaid
 sequenceDiagram
@@ -16,7 +29,7 @@ sequenceDiagram
     participant Devnet as Solana Devnet
 
     User->>Channel: WithdrawFunds (burns channel-side balance)
-    Channel-->>User: Burn confirmed off-chain
+    Channel-->>User: Burn confirmed offchain
 
     Operator->>Channel: Poll for burn events
     Operator->>Operator: Write pending withdrawal to database
@@ -24,14 +37,33 @@ sequenceDiagram
     Devnet-->>User: Tokens released to devnet ATA
 ```
 
-## Schritt 1: Auszahlung im Kanal initiieren
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
 
-Rufen Sie `WithdrawFunds` im Withdraw Program auf, um Ihr kanalseitiges Guthaben zu verbrennen.
-Verwenden Sie die `Async`-Variante, die das `tokenAccount`-PDA automatisch ableitet und die
-empfohlene Form für den Produktionseinsatz ist:
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## Schritt 1: Abhebung im Channel starten
+
+Rufen Sie `WithdrawFunds` im Withdraw Program auf, um Ihr Guthaben im Channel zu verbrennen.
+Verwenden Sie die `Async`-Variante, die das `tokenAccount`-PDA automatisch ableitet und für den
+Produktiveinsatz empfohlen wird:
+
+<Note>
+  `userSigner` muss ein `TransactionSendingSigner` sein, zum Beispiel ein Wallet-Signer aus
+  `@solana/kit-plugin-wallet`. Bei einem gewöhnlichen `KeyPairSigner` löst
+  `assertIsTransactionMessageWithSingleSendingSigner` den Fehler `No
+  TransactionSendingSigner was identified` aus, und es wird nichts gesendet. Ersetzen Sie bei keypair-
+  Skripten die letzten beiden Aufrufe durch `signTransactionMessageWithSigners`
+  und `sendAndConfirmTransactionFactory`, oder verwenden Sie `client.sendTransaction([...])`.
+</Note>
 
 ```typescript
-import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated";
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
 import {
   createSolanaRpc,
   address,
@@ -76,50 +108,51 @@ const signature = getBase58Decoder().decode(signatureBytes);
 console.log("Withdrawal initiated:", signature);
 ```
 
-- Withdraw Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- Withdraw-Program-ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
 - Senden Sie diese Transaktion an das Gateway (`http://localhost:8899`), nicht an einen
   öffentlichen Solana-RPC
-- Wenn `destination` angegeben ist, gehen die freigegebenen Mittel an diese Wallet anstatt an die
-  des Signer
+- Wenn `destination` angegeben ist, gehen die freigegebenen Gelder an diese Wallet statt an die des
+  Signers
 
-## Was zu erwarten ist
+## Was Sie erwarten können
 
 Nach dem Aufruf von `WithdrawFunds` sind keine weiteren Aktionen erforderlich. Die Operator-Dienste
-übernehmen die Abrechnung automatisch:
+übernehmen die Abwicklung automatisch:
 
-1. `indexer-private-channel` fragt den Kanal jede Sekunde nach Burn-Ereignissen ab
-   und schreibt einen ausstehenden Auszahlungsdatensatz, wenn Ihrer erkannt wird
+1. `indexer-private-channel` fragt den Channel jede Sekunde nach Burn-Ereignissen ab
+   und schreibt einen ausstehenden Abhebungseintrag, sobald Ihre Abhebung erkannt wird
 2. `operator-private-channel` fragt die Datenbank jede Sekunde nach ausstehenden
-   Datensätzen ab und sendet `ReleaseFunds` an das Escrow Program auf Solana Devnet
-   mit dem erforderlichen SMT-Ausschlussbeweis; es fragt bis zu 5 Mal in Abständen
-   von 400 ms nach einer Devnet-Bestätigung, bevor es erneut versucht
+   Einträgen ab und sendet `ReleaseFunds` mit dem erforderlichen SMT-Exklusionsnachweis an das Escrow Program auf Solana devnet
+   ; vor einem erneuten Versuch prüft er bis zu
+   5-mal im Abstand von 400 ms, ob die devnet-Bestätigung vorliegt
 
-Mittel erscheinen unter normalen Bedingungen typischerweise innerhalb weniger Sekunden in Ihrer Devnet-Wallet.
+Unter normalen Bedingungen erscheinen die Gelder in der Regel innerhalb weniger Sekunden in Ihrer devnet-Wallet.
 
-## Wie der Operator abrechnet (Referenz)
+## Wie der Operator die Abwicklung durchführt (Referenz)
 
-Nach dem kanalseitigen Burn muss ein bereitgestellter Operator `ReleaseFunds` im Escrow Program
-mit einem gültigen SMT-Ausschlussbeweis aufrufen; der Operator kann die Mittel nicht freigeben,
-ohne nachzuweisen, dass die Auszahlungs-Nonce zuvor nicht verwendet wurde. Dieser Schritt
-wird automatisch von `operator-private-channel` übernommen; Sie müssen ihn nicht selbst aufrufen.
+Nach dem Burn im Channel muss ein bereitgestellter Operator `ReleaseFunds` im
+Escrow Program mit einem gültigen SMT-Exklusionsnachweis aufrufen; der Operator kann die
+Gelder nicht freigeben, ohne nachzuweisen, dass die Withdrawal-Nonce noch nie verwendet wurde. Dieser Schritt
+wird automatisch von `operator-private-channel` erledigt; Sie müssen
+ihn nicht selbst aufrufen.
 
-Der Operator stellt Folgendes bereit:
+Der Operator übergibt:
 
 - `amount`: muss dem verbrannten Betrag entsprechen
-- `user`: Empfänger-Wallet im Devnet
-- `new_withdrawal_root`: aktualisierte SMT-Root nach dieser Auszahlung
+- `user`: Empfänger-Wallet auf devnet
+- `new_withdrawal_root`: aktualisierte SMT-Root nach dieser Abhebung
 - `transaction_nonce`: eindeutige Nonce für dieses Blatt
-- `sibling_proofs`: 512 Bytes (16 x 32-Byte-Geschwister-Hashes für den Baumbeweis)
+- `sibling_proofs`: 512 Bytes (16 x 32-Byte-Sibling-Hashes für den Baumnachweis)
 
 ## Überprüfen
 
-Nachdem der Operator-Aufruf bestätigt wurde, prüfen Sie Ihr Devnet-Token-Guthaben:
+Nachdem der Operator-Aufruf bestätigt wurde, prüfen Sie Ihr devnet-Token-Guthaben:
 
 ```bash
 spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
 ```
 
-Oder per RPC:
+Oder über RPC:
 
 ```typescript
 import { createSolanaRpc, address } from "@solana/kit";
@@ -142,33 +175,35 @@ const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
 console.log(balance.value.uiAmountString);
 ```
 
-## Sie haben den Schnellstart abgeschlossen
+## Sie haben die Schnellstartanleitung abgeschlossen
 
-Sie haben den vollständigen Private Channels-Zyklus im Devnet durchlaufen: SPL-Token in das Escrow eingezahlt, eine Off-Chain-Übertragung über das Gateway gesendet und Mittel zurück in Ihre Devnet-Wallet abgehoben.
+Sie haben den vollständigen Private-Channels-Zyklus auf devnet durchlaufen: SPL-Tokens in
+das Escrow eingezahlt, eine Offchain-Überweisung über das Gateway gesendet und Gelder
+zurück in Ihre devnet-Wallet abgehoben.
 
-<Cards>
+<Columns cols={2}>
   <Card
-    title="Kanal-Lebenszyklus"
-    href="/docs/tools/private-channels/concepts/channels"
+    title="Channel-Lebenszyklus"
+    href="/developers/docs/tools/private-channels/concepts/channels"
   >
-    Verstehen Sie die Teilnehmer und den vollständigen Ablauf von der Einzahlung bis zur Auszahlung im Detail.
+    Lernen Sie die Teilnehmer und den gesamten Ablauf von der Einzahlung bis zur Abhebung im Detail kennen.
   </Card>
   <Card
     title="Authentifizierung & Rollen"
-    href="/docs/tools/private-channels/concepts/auth"
+    href="/developers/docs/tools/private-channels/concepts/auth"
   >
-    Fügen Sie JWT-Authentifizierung zu Ihrer Integration hinzu.
+    Fügen Sie Ihrer Integration eine JWT-Authentifizierung hinzu.
   </Card>
   <Card
-    title="Referenz: Mittel freigeben"
-    href="/docs/tools/private-channels/instructions/release-funds"
+    title="Referenz zur Freigabe von Geldern"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
   >
-    Vollständige ReleaseFunds- Anweisungen-Referenz für Operator-Werkzeuge.
+    Vollständige Referenz zur ReleaseFunds-Anweisung für Operator-Tools.
   </Card>
   <Card
     title="Sparse Merkle Tree"
-    href="/docs/tools/private-channels/concepts/smt"
+    href="/developers/docs/tools/private-channels/concepts/smt"
   >
-    Verstehen Sie, wie Auszahlungsbeweise Doppelausgaben verhindern.
+    Erfahren Sie, wie Abhebungsnachweise Double-Spending verhindern.
   </Card>
-</Cards>
+</Columns>

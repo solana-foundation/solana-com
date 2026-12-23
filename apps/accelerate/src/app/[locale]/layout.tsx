@@ -16,6 +16,7 @@ import { Space_Grotesk } from "next/font/google";
 import localFont from "next/font/local";
 import { getBaseMetadata } from "../metadata";
 import "@@/src/scss/index.scss";
+import "@workspace/ui/scrollbar.css";
 import "../globals.css";
 
 // Load Space Grotesk font from Google Fonts
@@ -97,7 +98,7 @@ export async function generateMetadata({ params }: Props) {
   const { locale } = await params;
   const t = await getTranslations({
     locale,
-    namespace: "accelerate.metadata.site",
+    namespace: "accelerate.metadata.series",
   });
 
   return getBaseMetadata(locale, {

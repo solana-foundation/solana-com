@@ -1,0 +1,166 @@
+name: Tokenized fund demo — sync programs
+
+# Keeps the tokenized-fund demo in step with the anchor-mmf programs in
+# solana-foundation/solana-enterprise-training. Once a day it asks GitHub for
+# the newest commit that touched the programs. If that differs from
+# apps/web/scripts/tokenized-fund/programs.lock.json, it rebuilds the programs,
+# regenerates the clients, type-checks the app, runs the demo's lifecycle test
+# against the new builds, and only then opens a pull request. A program change
+# that breaks the demo fails here and no pull request is opened.
+
+on:
+  schedule:
+    # Every day at 05:17 UTC.
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the pinned commit is current
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tokenized-fund-sync
+  cancel-in-progress: false
+
+env:
+  SOLANA_CLI_VERSION: v4.4.0
+  SOLANA_CLI_INSTALL_SHA256: 0569f5dbd72c9439fe654c7309dc9e50e048379dead79e8c7bc47eafdac4adb7
+  ANCHOR_VERSION: 1.2.1
+  ANCHOR_SHA256: 5c899379cbd9a843fa4a730a37ba7ab61357571ffc535036a9afa08e5cd0b99b
+  NODE_OPTIONS: --max-old-space-size=8192
+
+jobs:
+  sync:
+    name: Sync programs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+          cache: "pnpm"
+
+      - name: Install Safe Chain
+        run: |
+          npm install --global @aikidosec/safe-chain@1.5.26
+          safe-chain setup-ci
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check for a newer program commit
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set +e
+          out=$(pnpm --filter solana-com --silent tokenized-fund:sync-programs --check)
+          code=$?
+          set -e
+          echo "$out"
+          if [ "$code" = "10" ] || [ "$FORCE" = "true" ]; then
+            echo "update=true" >> "$GITHUB_OUTPUT"
+          elif [ "$code" != "0" ]; then
+            exit "$code"
+          fi
+
+      - name: Install the Solana toolchain and Anchor
+        if: steps.check.outputs.update == 'true'
+        # Pinned releases; the installer script and the Anchor binary are
+        # checksum-verified before they run. Bump each version with its
+        # checksum. To recompute:
+        #   curl -sSfL https://release.anza.xyz/${SOLANA_CLI_VERSION}/install | shasum -a 256
+        #   curl -sSfL https://github.com/solana-foundation/anchor/releases/download/v${ANCHOR_VERSION}/anchor-${ANCHOR_VERSION}-x86_64-unknown-linux-gnu | shasum -a 256
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/agave-install.sh" \
+            "https://release.anza.xyz/${SOLANA_CLI_VERSION}/install"
+          echo "${SOLANA_CLI_INSTALL_SHA256}  $RUNNER_TEMP/agave-install.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/agave-install.sh"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL -o "$HOME/.local/bin/anchor" \
+            "https://github.com/solana-foundation/anchor/releases/download/v${ANCHOR_VERSION}/anchor-${ANCHOR_VERSION}-x86_64-unknown-linux-gnu"
+          echo "${ANCHOR_SHA256}  $HOME/.local/bin/anchor" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/anchor"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build the programs and regenerate the clients
+        if: steps.check.outputs.update == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: pnpm --filter solana-com tokenized-fund:sync-programs --latest
+
+      - name: Type check
+        if: steps.check.outputs.update == 'true'
+        run: pnpm --filter solana-com check-types
+
+      - name: Run the demo lifecycle against the new programs
+        if: steps.check.outputs.update == 'true'
+        run:
+          pnpm --filter solana-com exec vitest run
+          src/__tests__/lib/mmf-demo-lifecycle.test.ts
+
+      - name: Read the pinned commit
+        if: steps.check.outputs.update == 'true'
+        id: pinned
+        run: |
+          commit=$(node -p "require('./apps/web/scripts/tokenized-fund/programs.lock.json').commit.slice(0, 7)")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Create Pull Request
+        if: steps.check.outputs.update == 'true'
+        id: create-pr
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
+        with:
+          branch-token: ${{ secrets.GITHUB_TOKEN }}
+          sign-commits: true
+          add-paths: |
+            apps/web/scripts/tokenized-fund/programs.lock.json
+            apps/web/scripts/tokenized-fund/idl
+            apps/web/public/tokenized-fund/programs
+            apps/web/src/lib/mmf-demo/generated
+            apps/web/src/lib/mmf-demo/programs-source.json
+          commit-message:
+            "chore(web): sync tokenized fund demo programs to
+            solana-enterprise-training@${{ steps.pinned.outputs.commit }}"
+          title:
+            "chore(web): sync tokenized fund demo programs to
+            solana-enterprise-training@${{ steps.pinned.outputs.commit }}"
+          body: |
+            Rebuilds the tokenized-fund demo's programs from
+            solana-foundation/solana-enterprise-training@${{ steps.pinned.outputs.commit }}
+            and regenerates their clients. The workflow type-checked the app and
+            ran the demo lifecycle test on the new builds before opening this
+            pull request.
+          branch: "automated-tokenized-fund-sync"
+          base: main
+          maintainer-can-modify: true
+          delete-branch: true
+
+      - name: Verify pull request commits
+        if:
+          steps.check.outputs.update == 'true' &&
+          steps.create-pr.outputs.pull-request-operation != 'none' &&
+          steps.create-pr.outputs.pull-request-commits-verified != 'true'
+        run: |
+          echo "Pull request commits were not verified by GitHub."
+          exit 1

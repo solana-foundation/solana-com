@@ -1,0 +1,164 @@
+---
+title: "ERC1155 trên Solana: Bộ sưu tập đa token"
+sidebarTitle: "ERC1155: Bộ sưu tập đa token"
+description: "Ánh xạ ID token, số dư và các giao dịch chuyển theo lô của ERC1155 sang mint, token account và giao dịch nhiều instruction trên Solana."
+type: guide
+---
+
+ERC1155 cho phép một contract quản lý nhiều loại token, cả fungible lẫn non-fungible,
+và chuyển nhiều loại trong một lệnh gọi. Trên Solana, mỗi loại token là một mint thuộc
+Token Program, và một giao dịch có thể chuyển bất kỳ số lượng loại token nào.
+
+## ERC1155 định nghĩa những gì [#what-erc1155-defines]
+
+Một contract ERC1155 lưu số dư theo ID token và chủ sở hữu. Một ID có thể là một
+loại tiền tệ với nguồn cung lớn, còn một ID khác có thể là một vật phẩm duy nhất.
+`safeBatchTransferFrom` chuyển nhiều ID cùng lúc, giúp tiết kiệm gas so với việc
+gọi ERC20 hoặc ERC721 một lần cho mỗi token.
+
+<Columns cols={2}>
+<Card title="ERC1155: Một contract, nhiều ID token">
+
+- Số dư nằm trong một mapping lồng nhau theo ID và chủ sở hữu.
+- Một ID là fungible hoặc duy nhất, tùy theo nguồn cung của nó.
+- Các hàm theo lô chuyển nhiều ID trong một lệnh gọi.
+
+</Card>
+<Card title="Solana: Một chương trình, một mint cho mỗi ID">
+
+- Mỗi loại token là một mint thuộc Token Program.
+- Nguồn cung và số chữ số thập phân của mint quyết định nó có phải fungible hay không.
+- Một giao dịch chứa một instruction chuyển cho mỗi mint.
+
+</Card>
+</Columns>
+
+## ID token trở thành mint [#token-ids-as-mints]
+
+Hãy tạo một mint cho mỗi ID token ERC1155. Mọi mint đều dùng cùng một Token
+Program, vì vậy thêm một loại token chỉ là một giao dịch và không cần triển khai. Nếu bạn
+chưa đọc [hướng dẫn ERC20](/developers/docs/migrate-to-solana/ethereum/standards/erc20), bài đó giải thích
+về mint và token account.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Shared by every token type"]
+    P -->|owns| P0["Mint: gold<br/>Supply 1,000,000, fungible"]
+    P -->|owns| P1["Mint: potion<br/>Supply 500, 0 decimals"]
+    P -->|owns| P2["Mint: sword<br/>Supply 1, unique"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="67e6100a05df">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm.svg" alt="Three ERC1155 token IDs as three mints." />
+</div>
+
+<p className="sol-caption">Ba ID token ERC1155 tương ứng với ba mint.</p>
+
+| Loại token ERC1155 | Mint trên Solana |
+| --- | --- |
+| ID fungible, chẳng hạn như một loại tiền tệ | Một mint có chữ số thập phân và nguồn cung lớn |
+| ID semi-fungible, chẳng hạn như vật phẩm có thể xếp chồng | Một mint có 0 chữ số thập phân và nguồn cung lớn hơn 1 |
+| ID non-fungible | Một mint có 0 chữ số thập phân và nguồn cung bằng 1, hoặc một asset Metaplex Core |
+
+## Các hàm ERC1155 trên Solana [#function-map]
+
+Hãy thay đối số ID token bằng địa chỉ mint.
+
+| ERC1155 | Solana | Cách ánh xạ |
+| --- | --- | --- |
+| `balanceOf(owner, id)` | Số lượng trong token account | Đọc associated token account của chủ sở hữu cho mint đó. |
+| `balanceOfBatch()` | Nhiều lần đọc account | Lấy nhiều token account trong một lệnh gọi RPC bằng `getMultipleAccounts`. |
+| `safeTransferFrom()` | `TransferChecked` | Chuyển giữa các token account của hai chủ sở hữu cho mint đó. Solana không có callback phía người nhận, vì vậy bạn cần tự xác minh địa chỉ người nhận. |
+| `safeBatchTransferFrom()` | Nhiều instruction | Thêm một instruction chuyển cho mỗi mint vào cùng một giao dịch. |
+| `setApprovalForAll()` | Không có tương đương | Phê duyệt một delegate cho từng token account. Không có operator nào bao quát mọi token mà một ví nắm giữ. |
+| `uri(id)` | `uri` của metadata | Mỗi mint có metadata riêng gồm tên, ký hiệu và URI. |
+
+## Chuyển theo lô [#batch-transfers]
+
+Chuyển theo lô là một danh sách các instruction chuyển trong một giao dịch. Chúng chạy
+theo thứ tự và mang tính nguyên tử: nếu một instruction thất bại, không instruction nào được áp dụng.
+
+```ts
+const instructions = [
+  // Token ID 1: a stackable item with 0 decimals
+  getTransferCheckedInstruction({
+    source: potionSource,
+    mint: potionMint,
+    destination: potionDestination,
+    authority: sender,
+    amount: 50n,
+    decimals: 0,
+  }),
+  // Token ID 2: a unique item
+  getTransferCheckedInstruction({
+    source: swordSource,
+    mint: swordMint,
+    destination: swordDestination,
+    authority: sender,
+    amount: 1n,
+    decimals: 0,
+  }),
+];
+```
+
+<Note>
+
+**Lưu ý kích thước giao dịch**
+
+Mỗi lần chuyển sẽ thêm một account nguồn, một account đích và một mint vào
+giao dịch. Một giao dịch legacy hoặc v0 chứa được 1.232 byte, còn giao dịch v1
+chứa được 4.096 byte. Hãy chia một lô rất lớn thành nhiều giao dịch. Trong giao dịch
+v0, bạn cũng có thể dùng bảng tra cứu địa chỉ (address lookup table), nơi lưu các địa chỉ
+onchain để giao dịch tham chiếu đến chúng theo chỉ mục.
+
+</Note>
+
+## Bộ sưu tập và metadata [#collections-and-metadata]
+
+Địa chỉ contract ERC1155 nhóm các ID token của nó lại. Trên Solana, các mint
+độc lập với nhau, vì vậy bạn liên kết chúng bằng metadata:
+
+<Columns cols={3}>
+<Card title="Metadata Metaplex" href="/developers/docs/tokens/metaplex" arrow>
+
+Cấp cho mỗi mint một metadata account tham chiếu đến cùng một NFT bộ sưu tập, và
+để authority của bộ sưu tập xác minh từng mint.
+
+</Card>
+<Card title="Extension metadata" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+Lưu tên, ký hiệu và URI trên một mint Token Extensions.
+
+</Card>
+<Card title="Token group" href="/developers/docs/tokens/extensions/group-member" arrow>
+
+Chọn một mint làm group và đăng ký các mint khác làm thành viên của group đó.
+
+</Card>
+</Columns>
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Tìm hiểu về mint account, token account và các giao dịch chuyển.
+
+</Card>
+<Card title="ERC721 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+So sánh các tiêu chuẩn NFT có sẵn trên Solana.
+
+</Card>
+<Card title="Chuyển token" href="/developers/docs/tokens/basics/transfer-tokens" arrow>
+
+Xem toàn bộ mã dùng để ký và gửi một giao dịch chuyển.
+
+</Card>
+</Columns>

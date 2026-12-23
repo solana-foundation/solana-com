@@ -1,0 +1,183 @@
+---
+title: "EIP-2612 Solanassa: hyväksy ja toimi yhdessä transaktiossa"
+sidebarTitle: "EIP-2612: Permit-hyväksynnät"
+description: "Katso, miksi Solana ei tarvitse permit-funktiota: yhdistä hyväksyntä ja toiminto yhteen transaktioon ja anna sponsorin maksaa maksu."
+type: guide
+---
+
+EIP-2612 lisää ERC20:een `permit`-funktion, jonka avulla haltija voi hyväksyä
+kuluttajan (spender) offchain-allekirjoituksella. Se poistaa erillisen
+hyväksyntätransaktion ja antaa jonkun muun maksaa gasin. Solanan transaktiot
+tarjoavat molemmat ominaisuudet ilman token-laajennusta.
+
+## Mitä permit ratkaisee Ethereumissa [#what-permit-solves]
+
+Tavallinen ERC20-kulku vaatii kaksi transaktiota: haltija hyväksyy sopimuksen
+ja kutsuu sen jälkeen sopimusta, joka kuluttaa tokenit. Haltija maksaa gasin
+molemmista. EIP-2612:ssa haltija allekirjoittaa EIP-712-viestin, ja yksi
+`permit`-kutsu asettaa allowancen tämän allekirjoituksen perusteella.
+
+<Columns cols={2}>
+<Card title="ERC20 ilman permitiä">
+
+- Transaktio 1: `approve(spender, amount)`.
+- Transaktio 2: toiminto, joka kutsuu `transferFrom`-funktiota.
+- Haltija tarvitsee ETH:ta molempiin.
+
+</Card>
+<Card title="ERC20 ja EIP-2612">
+
+- Haltija allekirjoittaa tyypitetyn viestin offchain.
+- Yksi transaktio kutsuu `permit`-funktiota ja sen jälkeen toimintoa.
+- Relayer voi lähettää sen ja maksaa gasin.
+
+</Card>
+</Columns>
+
+## Miten Solana kattaa samat tarpeet [#solana-equivalents]
+
+Kolme protokollan ominaisuutta korvaa permit-laajennuksen, eikä Token
+Program -ohjelmaa tarvitse muuttaa:
+
+<Columns cols={3}>
+<Card title="Useita instruktioita yhdessä transaktiossa" href="/developers/docs/core/transactions" arrow>
+
+Laita hyväksyntä ja toiminto samaan transaktioon. Joko molemmat onnistuvat tai molemmat epäonnistuvat.
+
+</Card>
+<Card title="Erillinen maksun maksaja" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Relayer tai oma backendisi maksaa maksun, ja haltija allekirjoittaa vain valtuuttaakseen.
+
+</Card>
+<Card title="Delegaatit" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+Kun kuluttajan on toimittava myöhemmin, hyväksy se delegaatiksi kiinteällä summalla.
+
+</Card>
+</Columns>
+
+| Tarve | EIP-2612 | Solana |
+| --- | --- | --- |
+| Hyväksyntä ja toiminto yhdellä askeleella | `permit` ja toiminto yhdessä kutsussa | Kaksi instruktiota yhdessä transaktiossa |
+| Haltija ei maksa maksua | Relayer lähettää allekirjoitetun permitin | Relayer allekirjoittaa maksun maksajana |
+| Toistohyökkäyksen esto | Omistajakohtainen nonce ja määräaika allekirjoitetussa viestissä | Transaktion tuore blockhash, joka määrittää myös sen vanhenemisen |
+| Allekirjoitusmuoto | Tokenin domainiin sidottu EIP-712-tyypitetty data | Haltijan allekirjoitus itse transaktiossa |
+| Tokeniin tehtävät muutokset | Tokenin on toteutettava laajennus | Ei mitään. Jokainen token toimii samalla tavalla. |
+
+## Hyväksy ja toimi yhdessä transaktiossa [#approve-and-act]
+
+Lisää [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)-instruktio
+ja ohjelmasi instruktio samaan transaktioon. Hyväksy täsmälleen se määrä, jonka
+seuraava instruktio kuluttaa, jotta allowancea ei jää yli. Jos se voi kuluttaa
+vähemmän, lisää loppuun `Revoke`-instruktio. Yhdellä token account -tilillä on
+vain yksi delegaatti, joten hyväksyntä korvaa mahdollisen aiemman.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**Usein hyväksynnän voi ohittaa**
+
+Haltijan allekirjoitus pätee jokaiseen instruktioon, jossa haltija on listattu
+allekirjoittajaksi, ja se ulottuu myös kyseisen instruktion tekemiin CPI-kutsuihin.
+Ohjelmasi voi siksi siirtää haltijan tokenit suoraan ilman delegaattia. Käytä
+hyväksyntää, kun haluat rajata, kuinka paljon ohjelma voi siirtää.
+
+</Note>
+
+## Anna sponsorin maksaa maksu [#sponsored-transactions]
+
+Jotta haltijalle saadaan gasiton kulku, aseta sponsori maksun maksajaksi.
+Haltija ja sponsori allekirjoittavat saman transaktion, eikä haltija tarvitse
+SOL-varoja maksun maksamiseen. Sponsori voi myös rahoittaa rent-talletuksen
+jokaiselle tilille, jonka transaktio luo.
+
+<Steps>
+<Step title="Rakenna">
+
+Aseta sponsori maksun maksajaksi ja lisää haltijan instruktiot.
+
+</Step>
+<Step title="Haltija allekirjoittaa">
+
+Allekirjoitus valtuuttaa hyväksynnän ja toiminnon.
+
+</Step>
+<Step title="Sponsori allekirjoittaa">
+
+Allekirjoitus valtuuttaa maksun maksamisen.
+
+</Step>
+<Step title="Lähetä">
+
+Verkko veloittaa sponsoria.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## Kun tarvitset yhä offchain-allekirjoituksen [#offchain-signatures]
+
+Jotkin ratkaisut keräävät allekirjoituksen nyt ja toimivat sen perusteella
+myöhemmin, esimerkiksi tilauskirja (order book) tai intent-järjestelmä. Tähän on
+kaksi työkalua:
+
+- **Allekirjoitetut viestit:** haltija allekirjoittaa offchain-viestin
+  lompakollaan, ja ohjelmasi varmentaa sen tarkistamalla saman transaktion
+  Ed25519-allekirjoituksen varmennusinstruktion. Sisällytä viestiin nonce tai
+  tilaustunnus ja anna ohjelmasi merkitä se käytetyksi, jotta jokainen
+  allekirjoitettu viesti toimii vain kerran. Lisää vanhenemisaika rajoittamaan
+  sitä, kuinka kauan käyttämätön allekirjoitus pysyy voimassa.
+- **[Durable nonce -arvot](/developers/docs/core/transactions/durable-nonces):**
+  transaktio, joka käyttää durable noncea tuoreen blockhashin sijaan, ei
+  vanhene, joten relayer voi lähettää sen myöhemmin. Se vaatii nonce-tilin ja
+  pysyy voimassa, kunnes nonce authority etenee noncea. Durable nonce -arvot on
+  suunniteltu korvattavaksi noin vuoden 2027 alussa, joten tarkista linkitetty
+  sivu, ennen kuin rakennat niiden varaan.
+
+## Seuraavat askeleet [#next-steps]
+
+<Columns cols={3}>
+<Card title="Hyväksynnät ERC20-oppaassa" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+Vertaa ERC20-allowanceja Solanan delegaatteihin.
+
+</Card>
+<Card title="ERC4337 Solanassa" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Katso, mitä paymasterit ja smart accountit vastaavat Solanassa.
+
+</Card>
+<Card title="Maksun sponsorointi" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Katso testattu esimerkki sponsoroidusta siirrosta.
+
+</Card>
+</Columns>

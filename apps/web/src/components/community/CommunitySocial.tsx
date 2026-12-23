@@ -147,7 +147,7 @@ const CommunitySocial = ({ data }: { data: SocialData }) => {
           >
             <a
               href={item.link}
-              className="group rounded-[0.5rem] cursor-pointer p-4 text-[#f9f9fb] bg-[#232323] transition-colors duration-[350ms] flex flex-col items-start no-underline hover:no-underline hover:bg-[#f9f9fb] hover:text-[#232323]"
+              className="group rounded-[0.5rem] cursor-pointer p-4 text-[#f9f9fb] bg-[#232323] transition-colors [transition-duration:350ms] flex flex-col items-start no-underline hover:no-underline hover:bg-[#f9f9fb] hover:text-[#232323]"
             >
               <Badge className="bg-black font-light" title={item.category} />
               <div className="w-8 h-8 mt-6 mb-2 [&_svg]:fill-[#f9f9fb] [&_svg]:stroke-[#232323] [&_svg]:[stroke-width:0] [&_svg]:[transition:fill_0.3s] group-hover:[&_svg]:fill-[#232323] group-hover:[&_svg]:stroke-[#f9f9fb]">

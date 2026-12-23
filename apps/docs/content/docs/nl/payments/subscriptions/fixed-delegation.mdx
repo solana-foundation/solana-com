@@ -1,53 +1,56 @@
 ---
-title: Vaste Delegatie
-description: Handleiding voor het instellen van vaste delegatietransacties.
+title: Vaste delegatie
+sidebarTitle: "Vaste delegatie"
+description: Gids voor het instellen van transacties met een vaste delegatie.
 ---
 
-Een vaste delegatie stelt een gebruiker in staat om een andere wallet of service
-goed te keuren om tot een vast tokenbedrag op te halen. Elke geslaagde
-overdracht vermindert de resterende toelage. Gebruik `expiryTs = 0` voor geen
-vervaldatum.
+Met een vaste delegatie kan een gebruiker een andere wallet of service toestemming geven om tot een
+vast tokenbedrag op te nemen. Elke succesvolle overdracht verlaagt het resterende tegoed.
+Gebruik `expiryTs = 0` voor een delegatie zonder vervaldatum.
 
-Deze handleiding houdt de flow zichtbaar. Elk fragment gebruikt de SDK-functies
-rechtstreeks zodat u kunt zien welk account wordt afgeleid, welke instructie
-wordt verzonden, en welke ondertekenaar voor elke stap betaalt of autoriseert.
+Deze gids houdt de flow overzichtelijk. Elk codefragment gebruikt de SDK-functies rechtstreeks,
+zodat je kunt zien welk account wordt afgeleid, welke instructie wordt verzonden en welke
+ondertekenaar elke stap betaalt of autoriseert.
 
-## Installatie
+Om deze codefragmenten op een lokaal netwerk uit te voeren, [zet je eerst een lokale omgeving op](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
+## Installeren
 
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
-## Maak De Delegatie Aan
+<Note>
+  `@solana/subscriptions` 0.5.0 declareert een peer dependency op `@solana/kit` 7, dus
+  de installatieopdrachten pinnen de bijbehorende versies van `@solana/kit`, de plugin en het token program.
+  Als je van elk de nieuwste versie installeert, wordt `@solana/kit` 8 binnengehaald en mislukt de installatie met
+  `ERESOLVE` onder npm.
+</Note>
+
+## De delegatie aanmaken
 
 De setup bestaat uit vier onderdelen:
 
-1. Maak een client aan met de ondertekenaar van de gebruiker en de
-   subscripties-plugin.
+1. Maak een client aan met de gebruikerssigner en de subscriptions-plugin.
 2. Leid het token account van de gebruiker en de Subscription Authority PDA af.
 3. Initialiseer de Subscription Authority als deze nog niet bestaat.
-4. Maak de vaste delegatie aan en leid de PDA ervan af voor latere overdrachten.
+4. Maak de vaste delegatie aan en leid de bijbehorende PDA af voor latere overdrachten.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -117,11 +120,15 @@ De setup bestaat uit vier onderdelen:
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -132,7 +139,9 @@ De setup bestaat uit vier onderdelen:
     let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
     let nonce = 0u64;
     let amount = 1_000_000u64;
-    let expiry_ts = 1_734_249_600i64;
+    // Expire 30 days from now. A past expiry fails with FixedDelegationExpiryInPast.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let expiry_ts = now + 60 * 60 * 24 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -159,26 +168,34 @@ De setup bestaat uit vier onderdelen:
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateFixedDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
         .delegation_account(delegation_pda)
         .delegatee(delegatee)
-        .fixed_delegation(CreateFixedDelegationData { nonce, amount, expiry_ts })
+        .fixed_delegation(CreateFixedDelegationData {
+            nonce,
+            amount,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
         .instruction();
     ```
 
   </Tab>
 </Tabs>
 
-## Overdracht Vanuit De Delegatie
+## Overdragen vanuit de delegatie
 
-De gedelegeerde ondertekent de overdracht. De SDK heeft dezelfde delegatie-PDA
-nodig, het token account van de gebruiker en het token account van de ontvanger.
+De delegatee ondertekent de overdracht. De SDK heeft dezelfde delegatie-PDA, het
+token account van de gebruiker en het token account van de ontvanger nodig.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -198,20 +215,23 @@ nodig, het token account van de gebruiker en het token account van de ontvanger.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferFixedBuilder};
+    use subscriptions::generated::{instructions::TransferFixedBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferFixedBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -219,14 +239,13 @@ nodig, het token account van de gebruiker en het token account van de ontvanger.
   </Tab>
 </Tabs>
 
-## Delegatie Intrekken
+## De delegatie intrekken
 
-De delegant kan de delegatie op elk moment intrekken. Het intrekken sluit de
-delegatie-PDA en retourneert de rent aan de ondertekenaar.
+De delegator kan de delegatie op elk moment intrekken. Bij het intrekken wordt de
+delegatie-PDA gesloten en gaat de rent terug naar de ondertekenaar.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -238,8 +257,7 @@ delegatie-PDA en retourneert de rent aan de ondertekenaar.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -254,13 +272,10 @@ delegatie-PDA en retourneert de rent aan de ondertekenaar.
 
 ## Opmerkingen
 
-- De token account van de gebruiker moet bestaan vóór initialisatie.
-- Bedragen zijn in basiseenheden. Voor een token met 6 decimalen betekent
-  `1_000_000` `1` token.
-- Voer `initSubscriptionAuthority` alleen uit wanneer de Subscription
-  Authority-account nog niet bestaat.
-- `expiryTs` is een harde grens: zodra deze is verstreken, mislukken
-  overdrachten en kan de sponsor rent terugvorderen. Er is geen respijtperiode
-  voor uitgaven.
-- De gebruiker ondertekent setup- en intrekkingstransacties. De gemachtigde
-  ondertekent overdrachten.
+- Het token account van de gebruiker moet bestaan vóór de initialisatie.
+- Bedragen zijn in basiseenheden. Bij een token met 6 decimalen betekent `1_000_000` `1` token.
+- Voer `initSubscriptionAuthority` alleen uit als het Subscription Authority-account
+  nog niet bestaat.
+- `expiryTs` is een harde grens: zodra die verstrijkt, mislukken overdrachten en kan de sponsor de
+  rent terugvorderen. Er is geen respijtperiode op het moment van uitgeven.
+- De gebruiker ondertekent setup- en intrektransacties. De delegatee ondertekent overdrachten.

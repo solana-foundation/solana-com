@@ -1,41 +1,64 @@
 ---
 title: Добавление новых подписантов
 description:
-  Руководство для поставщиков кошельков по интеграции новых решений для
-  управления ключами
+  Руководство для провайдеров кошельков по интеграции новых решений для управления ключами
+anchorAliases:
+  step-5-add-api-types-optional: step-5-add-api-types
 ---
 
-Это руководство предназначено для поставщиков сервисов кошельков и
-разработчиков, которые хотят интегрировать новые решения для управления ключами
-в библиотеку `solana-keychain`. Добавив реализацию вашего подписанта, вы
-позволите разработчикам использовать ваш сервис для безопасной подписи
-транзакций Solana через единый интерфейс.
+Это руководство предназначено для провайдеров кошельков и разработчиков, которые хотят интегрировать
+новые решения для управления ключами в библиотеку `solana-keychain`. Добавив
+свою реализацию подписанта, вы позволите разработчикам использовать ваш сервис для безопасной
+подписи транзакций Solana через единый интерфейс.
 
-_Используете LLM? Ознакомьтесь с
-[навыком добавления подписантов](https://github.com/solana-foundation/solana-keychain/tree/main/.claude/skills/add-signer)._
+Keychain поддерживает паритет своих реализаций на Rust, TypeScript, Python и Go.
+PR, включающие все четыре, предпочтительны. Если вы можете внести вклад только в
+одну, это тоже нормально, но остальные потребуются до того, как подписант попадёт
+в релиз.
+
+_Используете Claude Code? [Навык `add-signer-ci`](https://github.com/solana-foundation/solana-keychain/tree/main/.claude/skills/add-signer-ci)
+из репозитория настраивает CI-воркфлоу для нового подписанта, добавляемого через PR из форка._
 
 ## Обзор архитектуры
 
-Библиотека использует архитектуру на основе трейтов, где все подписанты
-реализуют трейт `SolanaSigner`, определенный в `src/traits.rs`. Библиотека также
-предоставляет единое перечисление `Signer`, которое оборачивает все реализации,
-позволяя выбирать бэкенды для подписи во время выполнения при сохранении
-согласованного API.
+Библиотека использует архитектуру на основе трейтов, определённых в `src/traits.rs`. Каждый
+подписант реализует базовый трейт `SolanaSigner` (`pubkey`, `sign_message`,
+`is_available`) и ровно один трейт возможностей, соответствующий устройству провайдера:
 
-## Краткий контрольный список интеграции
+- `TransactionSigner` (`sign_transaction`): провайдер подписывает байты вызывающей стороны,
+  а вызывающая сторона сама рассылает транзакцию. Большинство бэкендов.
+- `ModifyingSigner` (`modify_and_sign_transaction`): провайдер переписывает
+  транзакцию, затем подписывает её без рассылки.
+- `SendingSigner` (`sign_and_send_transaction`): провайдер подписывает и
+  рассылает транзакцию на стороне сервера.
 
-- Создайте модуль вашего подписанта с реализацией
-- Реализуйте трейт `SolanaSigner` (3 асинхронных метода + `pubkey()`)
-- Добавьте флаг функции в `Cargo.toml`
-- Обновите перечисление `Signer` в `src/lib.rs` (4 ветви match)
-- Обновите cfg-ограничение для реализации reqwest `From` в `src/error.rs` (если
-  ваш подписант использует reqwest)
-- Обеспечьте HTTPS и настройте таймауты для HTTP-клиентов
-- Добавьте комплексные тесты
+Библиотека также предоставляет единое перечисление `Signer`, которое оборачивает все
+реализации и позволяет выбирать бэкенд подписи во время выполнения. Оно реализует
+только базовый трейт; доступ к возможностям осуществляется через `as_transaction_signer()`,
+`as_modifying_signer()` и `as_sending_signer()`.
+
+## Краткий чек-лист интеграции
+
+- Создайте модуль подписанта с реализацией
+- Реализуйте базовый трейт `SolanaSigner` (`pubkey`, `sign_message`,
+  `is_available`) и один трейт возможностей, соответствующий устройству вашего провайдера
+  (обычно `TransactionSigner`)
+- Добавьте feature-флаг в `Cargo.toml`, включая внутренний маркер `_remote`, если
+  ваш подписант использует reqwest
+- Обновите перечисление `Signer` в `src/lib.rs` (вариант, ветку `dispatch_signer!` и
+  ветку в аксессоре возможностей, соответствующую вашему типу)
+- Создавайте HTTP-клиенты из `HttpClientConfig` (только HTTPS, таймауты, без
+  редиректов)
+- Подписывайте байты сообщения и проверяйте возвращённую подпись перед её прикреплением
+- Добавьте исчерпывающие модульные тесты (на основе wiremock, в вашем модуле)
+- Добавьте файл интеграционных тестов и обновите `.env.example`
+- Добавьте реализации на TypeScript, Python и Go
 - Обновите документацию
+- Обновления CI-воркфлоу (согласуйте с мейнтейнерами, см.
+  [Обновления CI-воркфлоу](#ci-workflow-updates-fork-prs))
 - Отправьте PR
 
-## Шаг 1: Создайте модуль вашего подписанта
+## Шаг 1: создайте модуль подписанта
 
 Создайте новую директорию в `src/` для вашей реализации:
 
@@ -46,16 +69,20 @@ src/
 │   └── types.rs    # API request/response types (if needed)
 ```
 
-## Шаг 2: Определите структуру вашего подписанта
+## Шаг 2: определите структуру подписанта
 
 В `src/your_service/mod.rs` определите структуру вашего подписанта:
 
 ```rust
 //! YourService API signer integration
 
+mod types;
+
+use crate::sdk_adapter::{Pubkey, Signature, VersionedTransaction};
 use crate::{error::SignerError, traits::SolanaSigner};
-use solana_sdk::{pubkey::Pubkey, signature::Signature, transaction::Transaction};
+use base64::Engine;
 use std::str::FromStr;
+use types::{SignRequest, SignResponse};
 
 /// YourService-based signer using YourService's API
 #[derive(Clone)]
@@ -77,10 +104,14 @@ impl std::fmt::Debug for YourServiceSigner {
 }
 ```
 
-## Шаг 3: Реализуйте конструктор и вспомогательные методы
+## Шаг 3: реализуйте конструктор и вспомогательные методы
 
-Удаленные подписанты **должны** обеспечивать HTTPS и настраивать таймауты HTTP.
-Используйте общую структуру `HttpClientConfig` для настройки таймаутов.
+Удалённые подписанты **обязаны** создавать свой HTTP-клиент из общего
+`HttpClientConfig`. Его метод `build_client()` возвращает клиент, который работает только по
+HTTPS, применяет таймауты запроса и соединения и отклоняет любые редиректы. Клиент,
+следующий редиректам, повторно отправляет заголовки с учётными данными провайдера на
+целевой адрес редиректа, поэтому никогда не начинайте с `reqwest::Client::builder()`. Если вам нужны
+дополнительные настройки, начните с `client_builder()` и добавьте их.
 
 ```rust
 use crate::http_client_config::HttpClientConfig;
@@ -96,18 +127,8 @@ impl YourServiceSigner {
         let pubkey = Pubkey::from_str(&public_key)
             .map_err(|e| SignerError::InvalidPublicKey(format!("Invalid public key: {e}")))?;
 
-        let http = http_config.unwrap_or_default();
-        let builder = reqwest::Client::builder()
-            .timeout(http.resolved_request_timeout())
-            .connect_timeout(http.resolved_connect_timeout());
-
-        // Enforce HTTPS in production; wiremock uses HTTP in tests
-        #[cfg(not(test))]
-        let builder = builder.https_only(true);
-
-        let client = builder.build().map_err(|e| {
-            SignerError::ConfigError(format!("Failed to build HTTP client: {e}"))
-        })?;
+        // HTTPS only, request and connect timeouts, and no redirects
+        let client = http_config.unwrap_or_default().build_client()?;
 
         Ok(Self {
             api_key,
@@ -128,22 +149,23 @@ impl YourServiceSigner {
             .client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&serde_json::json!({
-                "wallet_id": self.wallet_id,
-                "message": encoded_message,
-            }))
+            .header("X-Api-Secret", &self.api_secret)
+            .json(&SignRequest {
+                wallet_id: self.wallet_id.clone(),
+                message: encoded_message,
+            })
             .send()
             .await?;
 
-        // Use generic error messages — never expose raw API response text
+        // Use generic error messages: never expose raw API response text
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            return Err(SignerError::RemoteApiError(format!(
+            return Err(SignerError::remote_api(format!(
                 "YourService API returned status {status}"
             )));
         }
 
-        // Parse response — always use map_err, never .expect() or .unwrap()
+        // Parse response: always use map_err, never .expect() or .unwrap()
         let response_data: SignResponse = response
             .json()
             .await
@@ -161,18 +183,22 @@ impl YourServiceSigner {
 }
 ```
 
-## Шаг 4: Реализуйте трейт SolanaSigner
+## Шаг 4: реализуйте трейты подписанта
 
-Трейт имеет 3 асинхронных метода (`sign_transaction`, `sign_message`,
-`is_available`) плюс `pubkey()`. Обратите внимание, что `sign_transaction`
-возвращает `SignTransactionResult` — тегированное перечисление, указывающее,
-является ли транзакция полностью подписанной или частично подписанной.
+Базовый трейт `SolanaSigner` содержит 2 асинхронных метода (`sign_message`,
+`is_available`), а также `pubkey()`. Подпись транзакций выносится в трейт возможностей;
+большинство провайдеров реализуют `TransactionSigner`, чей `sign_transaction` возвращает
+`SignTransactionResult` (размеченное перечисление, показывающее, что транзакция подписана полностью или
+частично).
 
-Используйте общие `TransactionUtil` хелперы для подписи и сериализации.
+Подписывайте байты сообщения, а не всю транзакцию в сетевом формате, и проверяйте
+подпись провайдера по ним перед прикреплением. Используйте общие
+вспомогательные функции `TransactionUtil` для подписи и сериализации.
 
 ```rust
+use crate::signature_util::verify_or_reject;
+use crate::traits::{SignTransactionResult, TransactionSigner};
 use crate::transaction_util::TransactionUtil;
-use crate::traits::SignTransactionResult;
 
 #[async_trait::async_trait]
 impl SolanaSigner for YourServiceSigner {
@@ -180,28 +206,10 @@ impl SolanaSigner for YourServiceSigner {
         self.public_key
     }
 
-    async fn sign_transaction(
-        &self,
-        tx: &mut Transaction,
-    ) -> Result<SignTransactionResult, SignerError> {
-        let tx_bytes = bincode::serialize(tx)
-            .map_err(|e| SignerError::SerializationError(format!("Failed to serialize: {e}")))?;
-
-        let signature = self.sign(&tx_bytes).await?;
-
-        // Add the signature at the correct position
-        TransactionUtil::add_signature_to_transaction(tx, &self.public_key, signature)?;
-
-        // Serialize and classify as Complete or Partial
-        let serialized = TransactionUtil::serialize_transaction(tx)?;
-        Ok(TransactionUtil::classify_signed_transaction(
-            tx,
-            (serialized, signature),
-        ))
-    }
-
     async fn sign_message(&self, message: &[u8]) -> Result<Signature, SignerError> {
-        self.sign(message).await
+        let signature = self.sign(message).await?;
+        verify_or_reject(&signature, &self.public_key, message)?;
+        Ok(signature)
     }
 
     async fn is_available(&self) -> bool {
@@ -214,12 +222,37 @@ impl SolanaSigner for YourServiceSigner {
             .unwrap_or(false)
     }
 }
+
+#[async_trait::async_trait]
+impl TransactionSigner for YourServiceSigner {
+    async fn sign_transaction(
+        &self,
+        tx: &mut VersionedTransaction,
+    ) -> Result<SignTransactionResult, SignerError> {
+        let message = tx.message.serialize();
+        let signature = self.sign(&message).await?;
+        verify_or_reject(&signature, &self.public_key, &message)?;
+
+        TransactionUtil::add_signature_to_transaction(tx, &self.public_key, signature)?;
+        let serialized = TransactionUtil::serialize_transaction(tx)?;
+        Ok(TransactionUtil::classify_signed_transaction(
+            tx,
+            (serialized, signature),
+        ))
+    }
+}
 ```
 
-## Шаг 5: Добавьте типы API (опционально)
+Если ваш провайдер переписывает транзакцию перед подписью, реализуйте
+`ModifyingSigner` и полностью замените транзакцию вызывающей стороны
+байтами провайдера. Если он рассылает транзакцию на стороне сервера, реализуйте `SendingSigner`
+и оставьте транзакцию вызывающей стороны нетронутой. Никогда не реализуйте возможность, которую
+ваш провайдер не может обеспечить.
 
-Если вашему API требуются пользовательские типы, создайте
-`src/your_service/types.rs`:
+## Шаг 5: добавьте типы API
+
+Поместите типы запросов и ответов в `src/your_service/types.rs` (объявляется
+через `mod types;` на шаге 2):
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -236,27 +269,30 @@ pub struct SignResponse {
 }
 ```
 
-## Шаг 6: Добавьте флаг функции
+## Шаг 6: добавьте feature-флаг
 
-Обновите `Cargo.toml`, чтобы добавить ваш подписывающий модуль как опциональную
-функцию:
+Обновите `Cargo.toml`, добавив ваш подписант как необязательную функцию. Удалённые бэкенды
+включают внутренний маркер `_remote`, который управляет реализацией `From<reqwest::Error>`
+в `src/error.rs`; без него `?` при вызовах reqwest не скомпилируется, если включена только
+ваша функция.
 
 ```toml
 [features]
-default = ["memory"]
+default = ["memory", "sdk-v2"]
 memory = []
-vault = ["dep:reqwest", "dep:vaultrs", "dep:base64"]
-privy = ["dep:reqwest", "dep:base64"]
-turnkey = ["dep:reqwest", "dep:base64", "dep:p256", "dep:hex", "dep:chrono"]
-your_service = ["dep:reqwest", "dep:base64"]  # Add your feature
-all = ["memory", "vault", "privy", "turnkey", "your_service"]  # Update all
+vault = ["dep:reqwest", "_remote"]
+privy = ["dep:reqwest", "dep:p256", "_remote"]
+your_service = ["dep:reqwest", "_remote"]  # Add your feature
+all = ["memory", "vault", "privy", "...", "your_service"]  # Update all
 ```
 
-## Шаг 7: Обновите перечисление Signer
+## Шаг 7: обновите перечисление Signer
 
-Добавьте ваш подписывающий модуль в `src/lib.rs`. Вам понадобятся 4 ветки
-сопоставления в реализации `SolanaSigner`: `pubkey`, `sign_transaction`,
-`sign_message` и `is_available`.
+Добавьте ваш подписант в `src/lib.rs`. Базовая реализация `SolanaSigner` диспетчеризуется через
+макрос `dispatch_signer!`, поэтому добавьте туда одну ветку. Доступ к возможностям находится в
+аксессорах `as_transaction_signer()`, `as_modifying_signer()` и `as_sending_signer()`:
+добавьте ветку `Some(s)` в тот, который соответствует вашему трейту возможностей (а
+для рассылающего или изменяющего бэкенда — ещё и ветку `None` в `as_transaction_signer()`).
 
 ```rust
 // Add feature-gated module
@@ -298,54 +334,31 @@ impl Signer {
     }
 }
 
-// Update trait implementation — 4 match arms
-#[async_trait::async_trait]
-impl SolanaSigner for Signer {
-    fn pubkey(&self) -> sdk_adapter::Pubkey {
-        match self {
+// Update the dispatch macro: the base SolanaSigner impl uses it for
+// pubkey, sign_message and is_available
+macro_rules! dispatch_signer {
+    ($self:ident, $signer:pat => $body:expr) => {
+        match $self {
             // ... existing variants
             #[cfg(feature = "your_service")]
-            Signer::YourService(s) => s.pubkey(),
+            Signer::YourService($signer) => $body,
         }
-    }
+    };
+}
 
-    async fn sign_transaction(
-        &self,
-        tx: &mut sdk_adapter::Transaction,
-    ) -> Result<SignTransactionResult, SignerError> {
+// Add your arm to the capability accessor matching your shape
+impl Signer {
+    pub fn as_transaction_signer(&self) -> Option<&dyn TransactionSigner> {
         match self {
             // ... existing variants
             #[cfg(feature = "your_service")]
-            Signer::YourService(s) => s.sign_transaction(tx).await,
-        }
-    }
-
-    async fn sign_message(
-        &self,
-        message: &[u8],
-    ) -> Result<sdk_adapter::Signature, SignerError> {
-        match self {
-            // ... existing variants
-            #[cfg(feature = "your_service")]
-            Signer::YourService(s) => s.sign_message(message).await,
-        }
-    }
-
-    async fn is_available(&self) -> bool {
-        match self {
-            // ... existing variants
-            #[cfg(feature = "your_service")]
-            Signer::YourService(s) => s.is_available().await,
+            Signer::YourService(s) => Some(s),
         }
     }
 }
 ```
 
-Если ваш подписывающий модуль использует `reqwest`, добавьте вашу функцию в
-условие `#[cfg(any(...))]` для реализации `From<reqwest::Error>` в
-`src/error.rs`.
-
-## Шаг 8: Добавьте комплексные тесты
+## Шаг 8: добавьте исчерпывающие тесты
 
 Добавьте тесты в ваш модуль (в конце `src/your_service/mod.rs`):
 
@@ -381,6 +394,7 @@ mod tests {
 
         Mock::given(method("POST"))
             .and(path("/sign"))
+            .and(header("Authorization", "Bearer test-key"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "signature": base64::engine::general_purpose::STANDARD.encode(signature.as_ref())
             })))
@@ -396,6 +410,8 @@ mod tests {
             None,
         ).unwrap();
         signer.api_base_url = mock_server.uri();
+        // wiremock serves plain HTTP, which the production client refuses
+        signer.client = reqwest::Client::new();
 
         let result = signer.sign_message(message).await;
         assert!(result.is_ok());
@@ -421,6 +437,7 @@ mod tests {
             None,
         ).unwrap();
         signer.api_base_url = mock_server.uri();
+        signer.client = reqwest::Client::new();
 
         let result = signer.sign_message(b"test").await;
         assert!(result.is_err());
@@ -428,19 +445,59 @@ mod tests {
 }
 ```
 
-## Шаг 9: Обновите документацию
+Также покройте случай неудачной проверки подписи: замоканный ответ, подпись в котором
+не проходит проверку, должен возвращать ошибку.
 
-Добавьте ваш подписывающий модуль в таблицу поддерживаемых бэкендов в README.md:
+## Шаг 9: добавьте интеграционные тесты
 
-| Бэкенд          | Сценарий использования                             | Флаг функции   |
-| --------------- | -------------------------------------------------- | -------------- |
-| **Memory**      | Локальные пары ключей, разработка, тестирование    | `memory`       |
+Создайте `rust/src/tests/test_<name>_integration.rs`. Интеграционные тесты запускаются
+с реальным API сервиса (не wiremock) и скрыты за
+функцией `integration-tests`. Каждому файлу нужны:
+
+- объявления `pub const` для имён переменных окружения
+- вспомогательная функция `get_signer()`, читающая переменные окружения через `dotenvy`
+- Три тестовые функции: `test_<name>_sign_message`,
+  `test_<name>_sign_transaction` и `test_<name>_is_available`
+- Feature-гейты: `#[cfg(feature = "your_service")]` на модуле и
+  `#[cfg(feature = "integration-tests")]` на каждом тесте
+
+Полный пример см. в `rust/src/tests/test_para_integration.rs`; объявите свой модуль
+в `rust/src/tests/mod.rs`:
+
+```rust
+pub mod test_your_service_integration;
+```
+
+## Шаг 10: обновите переменные окружения
+
+Обновите корневой `.env.example`, добавив переменные окружения вашего подписанта по
+существующему образцу:
+
+```bash
+# YourService Configuration (for SIGNER_TYPE=your_service)
+YOUR_SERVICE_API_KEY=your-api-key
+YOUR_SERVICE_WALLET_ID=your-wallet-id
+# YOUR_SERVICE_API_BASE_URL=https://api.yourservice.com/v1  # Optional, defaults to this
+```
+
+Сначала перечислите обязательные переменные с placeholder-значениями, а необязательные закомментируйте
+с указанием значений по умолчанию. Каждая переменная окружения, используемая в интеграционных тестах, должна присутствовать в
+`.env.example`, а наборы тестов на TypeScript, Python и Go используют те же имена.
+
+## Шаг 11: обновите документацию
+
+Добавьте ваш подписант в таблицу поддерживаемых бэкендов в README.md:
+
+| Бэкенд         | Сценарий использования                                       | Feature-флаг   |
+| --------------- | ---------------------------------------------- | -------------- |
+| **Memory**      | Локальные keypair, разработка, тестирование           | `memory`       |
 | **Vault**       | Корпоративное управление ключами с HashiCorp Vault | `vault`        |
-| **Privy**       | Встроенные кошельки с инфраструктурой Privy        | `privy`        |
-| **Turnkey**     | Управление ключами без хранения через Turnkey      | `turnkey`      |
-| **YourService** | Краткое описание вашего сервиса                    | `your_service` |
+| **Privy**       | Встроенные кошельки на инфраструктуре Privy     | `privy`        |
+| **Turnkey**     | Некастодиальное управление ключами через Turnkey       | `turnkey`      |
+| **YourService** | Краткое описание вашего сервиса              | `your_service` |
 
-Добавьте пример использования:
+Также добавьте ваш бэкенд в таблицу возможностей подписантов в README каждого
+языка. Добавьте пример использования:
 
 ```rust
 use solana_keychain::{Signer, SolanaSigner};
@@ -463,105 +520,249 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Тестирование вашей интеграции
 
-Запустите тесты для вашей функции:
+Используйте рецепты `just`, а не «голый» `cargo`. Функции SDK (`sdk-v2`,
+`sdk-v3`, `sdk-v4`) взаимоисключающие, поэтому `cargo test --all-features`
+завершится ошибкой.
 
 ```bash
-# Test only your signer
-cargo test --features your_service
+# Unit tests across the sdk-v2, sdk-v3 and sdk-v4 matrices
+just rust-test
 
-# Test with all features
-cargo test --all-features
+# Live integration tests (require credentials in .env)
+just rust-test-integration
 ```
 
-## Подписывающий модуль TypeScript
+## Обновления CI-воркфлоу (PR из форков)
 
-Если вы также добавляете пакет подписывающего модуля TypeScript, создайте его в
-`typescript/packages/your-signer/`. Ключевые паттерны:
+CI — это двухфазный процесс. Согласуйте с мейнтейнерами подготовку `main`, прежде чем
+ваш PR можно будет протестировать: они обновляют `fork-external-live-manual.yml`, добавляют переменные окружения
+в `ci.yml` и настраивают GitHub Secrets.
 
-- Фабричная функция `createYourSigner()` возвращает `SolanaSigner<TAddress>`
-- Экспортировать интерфейс конфигурации (`YourSignerConfig`)
-- Обеспечить использование HTTPS для полей конфигурации `apiBaseUrl`
-- Очистить текст ошибок удалённого API с помощью `sanitizeRemoteErrorResponse()`
-  из `@solana/keychain-core`
-- Защититься от некорректного JSON с помощью optional chaining и try/catch
-- Использовать `throwSignerError(SignerErrorCode.*, { cause, message })` из
+Ваш PR должен включать эти изменения фазы 2 вместе с кодом вашего подписанта:
+
+- **`ci.yml`**: добавьте вашу Rust-функцию в матрицу `backend` (перед `all`) и
+  вашу функцию интеграционного теста в матрицу `test`
+- **`typescript-ci.yml`**: добавьте ваш пакет в матрицы модульных и интеграционных
+  тестов, а также добавьте переменные окружения на шаг интеграционных тестов
+- **`typescript-publish.yml`**: добавьте ваш пакет в `PUBLISH_PACKAGES`, массив
+  `packages` в GitHub Release и сводную таблицу
+- **`python-ci.yml`**: добавьте бэкенд в гейтинг `CI_SIGNER_*` в
+  `resolve-signers` и в матрицу интеграционных тестов
+- **`go-ci.yml`**: добавьте бэкенд в гейтинг `CI_SIGNER_*` и в
+  `moduleBySigner`
+
+## Подписант на TypeScript
+
+Если вы также добавляете пакет подписанта на TypeScript, создайте его в
+`typescript/packages/your-signer/`. Основные паттерны:
+
+- Фабричная функция `createYourSigner()` возвращает
+  `SolanaTransactionSigner<TAddress> & SolanaMessageSigner<TAddress>`; держите
+  класс подписанта внутренним и экспортируйте только фабрику и тип её конфигурации
+- Экспортируйте интерфейс конфигурации (`YourSignerConfig`)
+- Если ваш бэкенд не умеет подписывать сообщения, опустите `SolanaMessageSigner` и вообще не добавляйте
+  метод `signMessages`: Kit классифицирует подписантов по наличию методов, поэтому
+  метод-заглушка, выбрасывающий ошибку, приведёт к неверной классификации подписанта
+- Обеспечивайте HTTPS в полях конфигурации `apiBaseUrl` с помощью `assertHttpsUrl()` из
   `@solana/keychain-core`
-- Добавить JSDoc `@throws` к фабричным функциям со списком кодов ошибок
+- Выполняйте удалённые вызовы через `fetchSignerJson()` из `@solana/keychain-core`,
+  которая отвечает за маппинг ошибок, санитизацию ответов, отклонение редиректов и
+  таймаут по умолчанию
+- Санитизируйте любой другой текст ошибок удалённого API с помощью `sanitizeRemoteErrorResponse()`
+  из `@solana/keychain-core`
+- Используйте `throwSignerError(SignerErrorCode.*, { cause, message })` из
+  `@solana/keychain-core`
+- Учитывайте `config?.abortSignal` в каждом методе подписи, передавая его в
+  `fetchSignerJson()` и `signBatchStaggered()`
+- Проверяйте `requestDelayMs` с помощью `validateRequestDelayMs()` и выполняйте пакетную обработку через
+  `signBatchStaggered()`
+- Добавьте `@throws` JSDoc к фабричным функциям с перечислением кодов ошибок
+- Объявите пакеты `@solana/*` как peer-зависимости версии `>=8.1.0`
+- Модульные тесты на vitest с замоканным `fetch`; интеграционные тесты с
+  `runSignerIntegrationTest` из `@solana/keychain-test-utils`
 
-### Обновление основного пакета
+### Рассылающие подписанты
 
-Обновить `typescript/packages/keychain/` — необходимо изменить 6 файлов:
+Если ваш провайдер переписывает транзакцию или рассылает её на стороне сервера, его
+подпись нельзя применить к транзакции вызывающей стороны, поэтому это должен быть
+`SolanaSendingSigner`, а не `SolanaTransactionSigner`:
 
-1. `src/types.ts` — Добавить `YourSignerConfig` в размеченное объединение
+- Реализуйте `signAndSendTransactions()` и **не** добавляйте `signTransactions`
+  (как и `signMessages`, если только бэкенд действительно не подписывает сообщения)
+- Учитывайте `config?.abortSignal`. Как только провайдер принял создание, сообщайте
+  о любой ошибке (включая прерывание) как о `BROADCAST_UNCONFIRMED`, передавая
+  идентификатор транзакции провайдера, а причину прерывания сохраняйте в `cause`
+- Добавьте типизированную перегрузку `createKeychainSigner`, возвращающую тип вашего рассылающего подписанта
+- Исключите ваш бэкенд из `KeychainKitPluginConfig` в
+  `typescript/packages/kit-plugin/src/keychain-plugin.ts`, поскольку рассылающий
+  подписант не может выступать в роли `payer` или `identity` клиента Kit
+- Проверьте в модульных тестах, что `isTransactionPartialSigner()` возвращает false, а
+  `isTransactionSendingSigner()` — true для ваших экземпляров
+
+### Обновление зонтичного пакета
+
+Обновите `typescript/packages/keychain/` (нужно изменить 7 файлов):
+
+1. `src/types.ts`: добавьте `YourSignerConfig` в размеченное объединение
    `KeychainSignerConfig`
-2. `src/create-keychain-signer.ts` — Импортировать фабрику, добавить ветку
-   switch
-3. `src/resolve-address.ts` — Добавить в ветку switch для быстрого или
-   fetch-пути
-4. `src/index.ts` — Добавить экспорт типа конфигурации, пространства имён,
-   фабричной функции и класса
-5. `package.json` — Добавить зависимость
-   `@solana/keychain-your-signer: "workspace:*"`
-6. `tsconfig.json` — Добавить ссылку `{ "path": "../your-signer" }`
+2. `src/create-keychain-signer.ts`: добавьте ветку switch (каждый пакет бэкенда
+   загружается через динамический `import()`)
+3. `src/resolve-address.ts`: добавьте в ветку switch для быстрого пути или пути с запросом
+4. `src/index.ts`: добавьте экспорты типа конфигурации, пространства имён и фабричной функции
+5. `package.json`: добавьте зависимость `@solana/keychain-your-signer: "workspace:*"`
+6. `tsconfig.json`: добавьте ссылку `{ "path": "../your-signer" }`
+7. `typescript/scripts/test-treeshake-umbrella.mjs`: добавьте ваш пакет в
+   `SIGNER_MARKERS`, а вашу фабрику — в `FACTORIES`
 
-Операторы switch имеют исчерпывающие проверки `never` — TypeScript выдаст
-ошибку, если вы добавите элемент в объединение, но пропустите соответствующую
-ветку.
+Операторы switch содержат исчерпывающие проверки `never`, поэтому TypeScript выдаст ошибку,
+если вы добавите вариант в объединение, но пропустите ветку. После этого запустите `just ts-treeshake`:
+каждый пакет и зонтичный пакет должны оставаться пригодными для tree-shaking.
 
-## Контрольный список перед отправкой
+## Подписант на Python
 
-Перед отправкой pull request:
+Создайте модуль в `python/src/solana_keychain/your_signer/` (`__init__.py`
+и `signer.py`). Основные паттерны:
+
+- Наследуйтесь от `SolanaSigner` из `solana_keychain.core` (свойство `pubkey`,
+  `async sign_message()`, `async is_available()`) и ровно от одного класса возможностей:
+  `TransactionSigner` (`async sign_transaction()`), `ModifyingSigner`
+  (`async modify_and_sign_transaction()`) или `SendingSigner`
+  (`async sign_and_send_transaction()`)
+- Экспортируйте фабрику `async create_your_signer()`, которая ожидает `init()`, когда
+  бэкенд определяет свой адрес удалённо; до инициализации подпись вызывает
+  `SignerErrorCode.NOT_INITIALIZED`
+- Экспортируйте датакласс конфигурации (`YourSignerConfig`), в котором секреты помечены
+  `field(repr=False)`
+- Обеспечивайте HTTPS в полях базового URL с помощью `assert_https_url()` и направляйте каждый
+  запрос через `fetch_signer_json()`
+- Проверяйте подпись провайдера перед её возвратом; используйте
+  `signed_message_bytes()` для байтов, которые покрывает подпись, а не самодельный
+  префикс версии
+- Зарегистрируйте бэкенд в `_BACKENDS` в
+  `python/src/solana_keychain/keychain.py`
+- Если бэкенду нужен SDK провайдера, защитите импорт, выбрасывайте `ImportError`
+  с указанием `pip install 'solana-keychain[your-signer]'`, объявите extra в
+  `python/pyproject.toml` и никогда не импортируйте бэкенд жадно из корня
+  пакета
+- Модульные тесты на pytest: `respx` для HTTP-бэкендов, клиенты-заглушки для
+  бэкендов на SDK и проверка того, что ни один секрет не появляется в `str()` или `repr()` выброшенных
+  ошибок
+- Добавьте фабрику `make_your_signer()` в
+  `python/tests/integration/test_live_signers.py` и зарегистрируйте её в
+  `_MESSAGE_CAPABLE` (или `_TRANSACTION_ONLY` для бэкендов без
+  `sign_message`)
+
+## Подписант на Go
+
+Каждый бэкенд на Go — отдельный модуль в `go/signers/yoursigner/` с путём модуля
+`github.com/solana-foundation/solana-keychain/go/signers/yoursigner/v2`. Образец см. в
+`go/signers/para/`. Основные паттерны:
+
+- Реализуйте `core.SolanaSigner` (`Pubkey()`, `SignMessage(ctx, message)`,
+  `IsAvailable(ctx)`) и ровно один интерфейс возможностей:
+  `core.TransactionSigner`, `core.ModifyingSigner` или `core.SendingSigner`.
+  Возможность определяется приведением типа, поэтому бэкенд, не умеющий подписывать
+  транзакцию, вообще не должен иметь метода `SignTransaction`
+- Экспортируйте структуру `Config` и конструктор `New` (`New(ctx, cfg)`, когда
+  бэкенд определяет свой адрес удалённо; до этого возвращайте
+  `core.NewNotInitializedError`)
+- Создавайте HTTP-клиенты с помощью `core.NewHTTPClient` или `core.ResolveHTTPClient` и
+  проверяйте базовые URL с помощью `core.NormalizeHTTPSBaseURL`
+- Подписывайте транзакции через `core.SignTransactionWith`, который подписывает байты
+  сообщения и прикрепляет подпись; проверяйте подписи провайдера через
+  `core.VerifySignature`
+- Возвращайте ошибки через `core.NewSignerError` / `core.WrapSignerError` со стабильными
+  кодами, например `core.CodeSigningFailed`
+- Модульные тесты с `httptest`; интеграционные тесты в `integration_test.go` за
+  тегом `//go:build integration`
+
+## Чек-лист перед отправкой
+
+Перед отправкой PR:
 
 - Код компилируется без предупреждений (`just build`)
 - Все тесты проходят (`just test`)
-- Код отформатирован и проходит проверку линтером (`just fmt`)
-- В коде нет жёстко заданных значений или секретов
-- Сообщения об ошибках являются общими (без необработанного текста ответов API)
-- Для удалённых HTTP-клиентов обеспечено использование HTTPS
-- Тайм-ауты HTTP настроены через `HttpClientConfig`
-- Соблюдаются соглашения об именовании Rust (snake_case)
-- Добавлено в таблицу поддерживаемых бэкендов в README.md
+- Код отформатирован, линтинг проходит (`just fmt`)
+- В коде нет захардкоженных значений или секретов
+- Сообщения об ошибках общие (без необработанного текста ответа API)
+- Нет `.expect()` или `.unwrap()` для недоверенных ответов API
+- HTTP-клиенты созданы из `HttpClientConfig` (HTTPS обязателен, таймауты заданы,
+  редиректы отклоняются)
+- Возвращённые подписи проверены по локально вычисленным байтам сообщения
+- Соблюдены соглашения об именовании (snake_case для Rust и Python, camelCase для
+  TypeScript)
+- Интеграционные тесты добавлены, `.env.example` обновлён
+- Включены реализации на TypeScript, Python и Go (или они запланированы
+  с мейнтейнерами)
+- Зонтичные пакеты обновлены (зонтичный пакет TypeScript, Python `_BACKENDS`)
+- Изменения CI включены
+- Добавлено в таблицы поддерживаемых бэкендов и возможностей подписантов в README.md
 
-## Рекомендации по реализации
+## Советы по реализации
 
 ### Обработка ошибок
 
-Всегда используйте существующие варианты `SignerError`. Никогда не используйте
-`.expect()` или `.unwrap()` для недоверенных ответов API:
+Всегда используйте существующие варианты `SignerError`. И `Display`, и `Debug` у
+`SignerError` скрывают данные, поэтому делайте сообщения общими и никогда не включайте необработанные данные
+ответа API. Никогда не используйте `.expect()` или `.unwrap()` для недоверенных ответов API:
 
 ```rust
-// Good — uses existing error types with generic messages
-return Err(SignerError::RemoteApiError(
-    format!("YourService API returned status {}", status)
-));
+// Good: uses the constructor with a generic message
+return Err(SignerError::remote_api(format!(
+    "YourService API returned status {status}"
+)));
 
-// Good — converts from standard errors
-let bytes = base64::decode(data)
+// Good: converts from standard errors
+let bytes = base64::engine::general_purpose::STANDARD
+    .decode(data)
     .map_err(|e| SignerError::SerializationError(format!("Failed to decode: {e}")))?;
 ```
 
-### Рекомендации по безопасности
+### Требования безопасности
 
-- Никогда не логируйте конфиденциальные данные (приватные ключи, секреты API)
-- Используйте реализацию `Debug`, которая скрывает конфиденциальные поля
-- Валидируйте все входные данные (публичные ключи, подписи)
-- Используйте HTTPS для всех вызовов удалённого API (обеспечивается через
-  `https_only(true)`)
-- Настраивайте тайм-ауты запросов и подключений через `HttpClientConfig`
-- Никогда не раскрывайте необработанный текст ошибок удалённого API в сообщениях
-  об ошибках
-- Используйте `Option<Pubkey>` (а не `Pubkey::default()`) для поля публичного
-  ключа перед `init()`
+Это не рекомендации: потребители выбирают бэкенд, полагаясь на них. Если
+ваш провайдер делает одно из требований невыполнимым, укажите это в PR и в
+`docs/SECURITY_MODEL.md` репозитория.
 
-### Тестирование с использованием моков
+- **Проверяйте то, что подписал провайдер.** Вычислите байты сообщения локально и
+  проверьте возвращённую подпись по ним в позиции, которую требует ваш подписант,
+  прежде чем её прикреплять. Подпись, не прошедшая проверку, должна приводить к ошибке и никогда не
+  прикрепляться.
+- **Объявите, рассылает ли провайдер транзакции.** Если он выполняет их на стороне сервера,
+  реализуйте рассылающий вариант и возвращайте подпись, идентифицирующую
+  попавшую в сеть транзакцию. Если у провайдера нет эндпоинта только для подписи, сделайте
+  бэкенд только рассылающим, а не отправляйте транзакцию за спиной вызывающей стороны.
+- **Никогда не оставляйте вызывающую сторону с транзакцией, которую подпись не покрывает.**
+  Провайдер, переписывающий транзакцию, подписывает собственные байты: либо оставьте
+  транзакцию вызывающей стороны нетронутой (случай рассылки на стороне провайдера), либо используйте
+  изменяющий вариант и полностью замените её байтами провайдера.
+- **Сообщайте о неопределённости рассылки как таковой.** Сбой после отправки мог
+  всё же привести к попаданию транзакции в сеть. Возвращайте `BROADCAST_UNCONFIRMED`, а не общую ошибку,
+  передавайте идентификатор транзакции провайдера, когда он у вас есть, и отправляйте
+  ключ идемпотентности, производный от сообщения, при каждом создании, чтобы побайтово идентичная
+  повторная отправка была безопасной.
+- **Никогда не подписывайте до инициализации.** Используйте `Option<Pubkey>` (а не `Pubkey::default()`) для
+  публичного ключа до `init()` и завершайте работу с ошибкой конфигурации, если
+  подпись пытаются выполнить раньше.
+- Никогда не логируйте чувствительные данные (приватные ключи, секреты API, необработанные ответы API) и
+  используйте реализацию `Debug`, скрывающую чувствительные поля
+- **Отклоняйте редиректы.** Создавайте каждый HTTP-клиент через
+  `HttpClientConfig::build_client()` (или начинайте с `client_builder()`), но никогда с
+  `reqwest::Client::builder()`. Он обеспечивает HTTPS, задаёт таймауты запроса и соединения
+  (по умолчанию: 30 с/5 с) и отклоняет редиректы, поэтому заголовки с учётными данными
+  никогда не отправляются повторно на адрес редиректа. В тестах wiremock замените
+  клиент структуры обычным `reqwest::Client`.
+- Обнуляйте промежуточный ключевой материал с помощью `zeroize::Zeroizing<Vec<u8>>`
 
-Используйте `wiremock` для имитации HTTP API. Проверяйте только тип ошибки, а не
-текст сообщения об ошибке:
+### Тестирование с моками
+
+Используйте `wiremock` для мокинга HTTP API. Проверяйте только тип ошибки, а не текст
+сообщения об ошибке:
 
 ```rust
 #[cfg(test)]
 mod tests {
-    use wiremock::{MockServer, Mock, ResponseTemplate};
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn test_api_call() {
@@ -572,23 +773,27 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        // Use mock_server.uri() as your api_base_url
+        // Use mock_server.uri() as your api_base_url, with a plain
+        // reqwest::Client (wiremock serves HTTP)
     }
 }
 ```
 
-## Получение помощи
+## Где получить помощь
 
-- Изучите существующие реализации подписантов для понимания паттернов:
-  - `src/memory/mod.rs` — Простой, синхронный
-  - `src/para/mod.rs` — Требует инициализации (используйте как шаблон для новых
-    подписантов)
-  - `src/turnkey/mod.rs` — Сложная обработка подписей
-  - `src/vault/mod.rs` — Внешняя клиентская библиотека
-- Ключевые файлы: `src/traits.rs` (определение трейта),
-  `src/transaction_util.rs` (общие вспомогательные функции),
-  `src/http_client_config.rs` (конфигурация таймаута)
-- Откройте issue для обсуждения дизайна перед началом работы
+- Изучите существующие реализации подписантов в качестве образцов:
+  - `src/memory/mod.rs`: простая, синхронная
+  - `src/privy/mod.rs`: требует инициализации
+  - `src/turnkey/mod.rs`: сложная обработка подписей
+  - `src/vault/mod.rs`: внешняя клиентская библиотека
+  - `typescript/packages/para/`, `python/src/solana_keychain/para/` и
+    `go/signers/para/`: полные образцы на других языках
+- Ключевые файлы: `src/traits.rs` (определения трейтов), `src/transaction_util.rs` и
+  `src/signature_util.rs` (общие вспомогательные функции), `src/http_client_config.rs` (построитель
+  HTTP-клиента: таймауты, HTTPS, без редиректов)
+- Полное руководство по репозиторию:
+  [docs/ADDING_SIGNERS.md](https://github.com/solana-foundation/solana-keychain/blob/main/docs/ADDING_SIGNERS.md)
+- Откройте issue для обсуждения дизайна, прежде чем приступать к работе
 
 ## Пример структуры PR
 
@@ -600,9 +805,13 @@ Adds support for YourService as a signing backend.
 - [X] Code compiles without warnings (`just build`)
 - [X] Code is formatted/linting passes (`just fmt`)
 - [X] Add comprehensive tests with wiremock - All tests pass (`just test`)
-- [X] Implemented SolanaSigner trait for YourServiceSigner
+- [X] Implemented SolanaSigner and TransactionSigner for YourServiceSigner
 - [X] Added feature flag 'your_service'
-- [X] HTTPS enforced, HTTP timeouts configured
+- [X] HTTP client from HttpClientConfig (HTTPS, timeouts, no redirects)
+- [X] Returned signatures verified before attaching
+- [X] Added integration tests and updated .env.example
+- [X] TypeScript, Python and Go implementations included
+- [X] CI Phase 2 changes included
 - [X] Added to README.md supported backends table
 
 Closes #1337

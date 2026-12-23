@@ -1,0 +1,127 @@
+---
+title: Signature partielle
+sidebarTitle: "Signature partielle"
+description:
+  Construisez un message de transaction Solana immuable, collectez ses signatures auprès de signataires indépendants, vérifiez-les et fusionnez-les, puis soumettez la transaction.
+type: guide
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/signing-in-production
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/transactions/versioned-transactions
+---
+
+import PartialSigning from "/snippets/examples/cookbook/transactions/partial-signing/partial-signing.mdx";
+
+La signature partielle permet à plusieurs parties de signer la même transaction à des
+moments différents ou sur des appareils différents. Un coordinateur construit le message, chaque
+signataire requis signe les octets exacts du message sérialisé, et le coordinateur vérifie
+et fusionne les signatures avant la soumission.
+
+<Warning>
+  **Les signatures autorisent des octets, pas une intention**
+
+  Modifier le payeur des frais, le blockhash, l'ordre des instructions, la liste des comptes ou toute
+  instruction data produit un message différent et invalide toutes les signatures
+  déjà collectées.
+</Warning>
+
+## Déroulement de la signature partielle
+
+1. Convenez des instructions de la transaction et de la personne qui paiera les frais.
+2. Définissez la durée de vie de la transaction et le payeur des frais.
+3. Sérialisez le message une seule fois. Considérez ces octets comme immuables.
+4. Distribuez les octets du message et un résumé lisible par un humain à chaque signataire.
+5. Collectez et vérifiez chaque signature Ed25519 par rapport aux mêmes octets du message.
+6. Associez les signatures aux adresses des signataires requis.
+7. Vérifiez que toutes les signatures requises sont présentes et valides, puis soumettez la transaction.
+
+## Exemple complet
+
+Le payeur des frais et l'expéditeur de SOL ci-dessous signent indépendamment. Le coordinateur vérifie
+les deux signatures, les fusionne et soumet la transaction complète.
+
+<PartialSigning />
+
+L'exemple utilise une signature Ed25519 brute afin de rendre explicite la frontière entre le
+coordinateur et chaque signataire. Un portefeuille, un appareil matériel, un service de
+custody ou un signataire hors ligne peut remplacer l'un ou l'autre des keypair locaux, tant qu'il signe
+exactement les mêmes octets du message.
+
+## Figer le message avant la signature
+
+Chaque signature couvre le message de transaction sérialisé. Le message comprend
+tous les éléments suivants :
+
+- le payeur des frais
+- le blockhash récent ou le durable nonce
+- l'adresse de chaque programme et de chaque compte
+- les autorisations de signataire et d'écriture des comptes
+- l'ordre des instructions et l'instruction data
+
+Construisez d'abord ces champs, sérialisez le message une seule fois, puis distribuez ce tableau
+d'octets à chaque signataire. Il est utile de stocker une empreinte du message avec
+chaque demande de signature, afin que le coordinateur puisse rejeter une signature renvoyée pour un
+message différent.
+
+Ne désérialisez pas un message pour le modifier en espérant que les signatures
+déjà collectées restent valides. Même une modification d'apparence opérationnelle, comme le remplacement
+d'un blockhash expiré ou le changement du payeur des frais, exige que chaque signataire
+signe à nouveau.
+
+## Coordonner le payeur des frais
+
+Le payeur des frais est toujours un signataire requis et doit être choisi avant que le message
+ne soit figé. Vérifiez que le compte dispose de suffisamment de SOL pour les frais de base et les éventuels frais
+de priorité. Si un sponsor ou un backend paie les frais, placez cette adresse dans le
+message avant de collecter la signature de l'utilisateur ; ajouter le sponsor plus tard modifie
+les octets signés.
+
+Le coordinateur doit vérifier qu'une signature entrante appartient à une adresse
+figurant parmi les signataires requis. N'acceptez jamais une clé publique arbitraire pour l'ajouter
+à la transaction.
+
+<Security title="Check what your fee payer signs">
+  Le payeur des frais signe l'ensemble du message : n'importe quelle instruction qu'il contient peut donc utiliser la
+  signature du payeur des frais. Un sponsor qui signe tout ce qu'un client envoie risque de voir
+  ses SOL déplacés par une instruction qui désigne le payeur des frais comme source. Avant que votre backend ne signe en tant que payeur des frais :
+
+  - Décodez le message et n'autorisez que les programmes et instructions que votre
+    application utilise.
+  - Rejetez les instructions qui utilisent l'adresse du payeur des frais dans tout autre rôle,
+    sauf si vous souhaitez aussi prendre en charge ce coût, comme le rent d'un nouveau compte.
+  - Plafonnez le prix et la limite des compute units.
+  - Limitez le débit des requêtes par utilisateur ou par clé d'API.
+
+  [Kora](/developers/docs/tools/kora/operators/fees) applique ces vérifications
+  grâce à sa politique de payeur des frais et à ses paramètres de validation.
+</Security>
+
+## Gérer la durée de vie de la transaction
+
+Une transaction à blockhash récent n'est valide que tant que son blockhash reste dans la file des
+blockhashes récents du validator. Avant de lancer un flux de signature multipartite,
+estimez si tous les signataires peuvent répondre avant `lastValidBlockHeight`.
+
+Si le blockhash expire, construisez un nouveau message avec un blockhash récent et collectez
+à nouveau toutes les signatures. Pour les flux de travail qui peuvent durer plus longtemps ou impliquer des
+signataires hors ligne, utilisez un [nonce durable](/developers/docs/core/transactions/durable-nonces). Un
+nonce durable évite la fenêtre du blockhash récent, mais le faire avancer ou le consommer
+de toute autre manière invalide tout de même la transaction en attente.
+
+## Vérifier avant la soumission
+
+Pour chaque signature renvoyée :
+
+1. Vérifiez la signature par rapport aux octets du message figé et à la clé publique du
+   signataire attendu.
+2. Associez-la à l'emplacement de ce signataire dans le tableau des signatures de la transaction.
+3. Vérifiez que la transaction assemblée contient des signatures valides pour chaque
+   signataire requis.
+4. Soumettez la transaction sérialisée sans reconstruire son message.
+
+Après la soumission, confirmez en utilisant les mêmes informations de durée de vie que celles incluses
+dans le message signé. Si la confirmation signale un blockhash expiré ou un
+nonce consommé, ne réessayez pas avec une transaction modifiée ; relancez le flux de signature.

@@ -1,12 +1,16 @@
 ---
-title: 資金の引き出し
+title: 資金を引き出す
 description:
-  Private ChannelsインスタンスからSolanaウォレットにトークンを引き出す
+  Private Channels インスタンスから Solana ウォレットへトークンを引き出します
 ---
+
+<Info>
+  このページでは、solana-private-channels のコミット `c9e2240` における Sparse Merkle Tree の設計について説明します。これは devnet にデプロイされているプログラムのソースです([インストール](/developers/docs/tools/private-channels/quickstart/installation)を参照)。コミット `46a8e24`(2026-09-09)以降、アップストリームの `main` ではオンチェーンの出金ビットマップを使用しており、`main` から生成されたクライアントには SMT パラメータや `ResetSmtRoot` は含まれません。
+</Info>
 
 ## 概要
 
-Private Channelsからの引き出しは2ステップのプロセスです。まず、ユーザーはWithdrawプログラムの`WithdrawFunds`を呼び出して、チャネル側のトークン残高をバーンします。次に、オペレーターがEscrowプログラム（このウォークスルーではdevnet）の`ReleaseFunds`を有効なSparse Merkle Tree除外証明とともに呼び出して資金を解放します。SMT証明により、各引き出しノンスは一度しか使用できず、二重支払いを防ぎます。
+Private Channels からの出金は2段階のプロセスです。まず、ユーザーが Withdraw Program の `WithdrawFunds` を呼び出して、チャネル側のトークン残高をバーンします。次に、オペレーターが有効な Sparse Merkle Tree の非包含証明を付けて Escrow Program(このチュートリアルでは devnet)の `ReleaseFunds` を呼び出し、資金を解放します。SMT 証明により、各出金 nonce は一度しか使用できないことが保証され、二重支払いを防ぎます。
 
 ```mermaid
 sequenceDiagram
@@ -16,7 +20,7 @@ sequenceDiagram
     participant Devnet as Solana Devnet
 
     User->>Channel: WithdrawFunds (burns channel-side balance)
-    Channel-->>User: Burn confirmed off-chain
+    Channel-->>User: Burn confirmed offchain
 
     Operator->>Channel: Poll for burn events
     Operator->>Operator: Write pending withdrawal to database
@@ -24,12 +28,26 @@ sequenceDiagram
     Devnet-->>User: Tokens released to devnet ATA
 ```
 
-## ステップ1：チャネルで引き出しを開始する
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7388cedd93f0">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-light.svg" alt="Overview diagram" />
 
-WithdrawプログラムのWithdrawFundsを呼び出して、チャネル側の残高をバーンします。`tokenAccount` PDAを自動導出し、本番環境での使用に推奨される`Async`バリアントを使用してください：
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0.svg" alt="Overview diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm-light.svg" alt="Overview diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7388cedd93f0-sm.svg" alt="Overview diagram" />
+</div>
+
+## ステップ 1: チャネルで出金を開始する
+
+Withdraw Program の `WithdrawFunds` を呼び出して、チャネル側の残高をバーンします。`tokenAccount` PDA を自動的に導出する `Async` バリアントを使用してください。本番環境ではこちらの形式を推奨します:
+
+<Note>
+  `userSigner` は `TransactionSendingSigner` である必要があります(`@solana/kit-plugin-wallet` のウォレット署名者など)。通常の `KeyPairSigner` では、`assertIsTransactionMessageWithSingleSendingSigner` が `No TransactionSendingSigner was identified` をスローし、何も送信されません。keypair を使用するスクリプトでは、最後の2つの呼び出しを `signTransactionMessageWithSigners` と `sendAndConfirmTransactionFactory` に置き換えるか、`client.sendTransaction([...])` を使用してください。
+</Note>
 
 ```typescript
-import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated";
+import { getWithdrawFundsInstructionAsync } from "../private-channel-withdraw-program/clients/typescript/src/generated/instructions/withdrawFunds";
 import {
   createSolanaRpc,
   address,
@@ -75,39 +93,39 @@ console.log("Withdrawal initiated:", signature);
 ```
 
 - Withdraw Program ID: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
-- このトランザクションは公開SolanaRPCではなく、ゲートウェイ（`http://localhost:8899`）に送信してください
-- `destination`が指定されている場合、解放された資金は署名者のウォレットではなく、そのウォレットに送られます
+- このトランザクションは、パブリックな Solana RPC ではなく、ゲートウェイ(`http://localhost:8899`)に送信してください
+- `destination` を指定した場合、解放された資金は署名者のウォレットではなく、指定したウォレットに送られます
 
-## 動作の説明
+## 想定される動作
 
-`WithdrawFunds`を呼び出した後、追加のアクションは不要です。オペレーターサービスが自動的に決済を処理します：
+`WithdrawFunds` を呼び出した後、追加の操作は不要です。オペレーターのサービスが自動的に決済を処理します:
 
-1. `indexer-private-channel`は1秒ごとにチャネルをポーリングしてバーンイベントを検出し、検出されると保留中の引き出しレコードをデータベースに書き込みます
-2. `operator-private-channel`は1秒ごとにデータベースをポーリングして保留中のレコードを確認し、必要なSMT除外証明とともにSolana devnet上のEscrowプログラムに`ReleaseFunds`を送信します。400msの間隔で最大5回devnetの確認をポーリングしてからリトライします
+1. `indexer-private-channel` は1秒ごとにチャネルをポーリングしてバーンイベントを確認し、あなたの出金を検出すると保留中の出金レコードを書き込みます
+2. `operator-private-channel` は1秒ごとにデータベースをポーリングして保留中のレコードを確認し、必要な SMT 非包含証明を付けて Solana devnet 上の Escrow Program に `ReleaseFunds` を送信します。devnet での承認は400 ms 間隔で最大5回ポーリングして確認し、その後リトライします
 
-通常の状況では、資金は数秒以内にdevnetウォレットに反映されます。
+通常の状況では、資金は数秒以内に devnet ウォレットに反映されます。
 
-## オペレーターの決済方法（リファレンス）
+## オペレーターによる決済の仕組み(リファレンス)
 
-チャネル側のバーン後、プロビジョニングされたオペレーターは有効なSMT除外証明とともにEscrowプログラムの`ReleaseFunds`を呼び出す必要があります。オペレーターは引き出しノンスが以前に使用されていないことを証明しなければ資金を解放できません。このステップは`operator-private-channel`によって自動的に処理されるため、ご自身で呼び出す必要はありません。
+チャネル側でのバーン後、プロビジョニング済みのオペレーターは、有効な SMT 非包含証明を付けて Escrow Program の `ReleaseFunds` を呼び出す必要があります。出金 nonce がこれまでに使用されていないことを証明しない限り、オペレーターは資金を解放できません。この手順は `operator-private-channel` が自動的に処理するため、ご自身で呼び出す必要はありません。
 
-オペレーターが提供する情報：
+オペレーターが指定する内容:
 
-- `amount`：バーンされた金額と一致する必要があります
-- `user`：devnet上の受取ウォレット
-- `new_withdrawal_root`：この引き出し後に更新されたSMTルート
-- `transaction_nonce`：このリーフ固有のノンス
-- `sibling_proofs`：512バイト（ツリー証明用の16×32バイトのシブリングハッシュ）
+- `amount`: バーンした金額と一致する必要があります
+- `user`: devnet 上の受取ウォレット
+- `new_withdrawal_root`: この出金後に更新された SMT ルート
+- `transaction_nonce`: このリーフ固有の nonce
+- `sibling_proofs`: 512バイト(ツリー証明用の32バイトの兄弟ハッシュ16個)
 
 ## 確認
 
-オペレーターの呼び出しが確定したら、devnetのトークン残高を確認してください：
+オペレーターの呼び出しが承認されたら、devnet のトークン残高を確認します:
 
 ```bash
 spl-token balance <MINT_ADDRESS> --owner <YOUR_WALLET>
 ```
 
-またはRPC経由：
+または RPC 経由で確認します:
 
 ```typescript
 import { createSolanaRpc, address } from "@solana/kit";
@@ -130,33 +148,33 @@ const balance = await rpc.getTokenAccountBalance(yourDevnetAta).send();
 console.log(balance.value.uiAmountString);
 ```
 
-## クイックスタートの完了
+## クイックスタート完了
 
-devnet上でPrivate Channelsの全サイクルを実行しました：エスクローにSPLトークンを預け入れ、ゲートウェイを通じてオフチェーン転送を送信し、devnetウォレットに資金を引き出しました。
+devnet で Private Channels の一連のサイクルを実行しました。SPL トークンをエスクローにデポジットし、ゲートウェイ経由でオフチェーン転送を送信し、devnet ウォレットへ資金を引き出しました。
 
-<Cards>
+<Columns cols={2}>
   <Card
     title="チャネルのライフサイクル"
-    href="/docs/tools/private-channels/concepts/channels"
+    href="/developers/docs/tools/private-channels/concepts/channels"
   >
-    参加者と入金から引き出しまでの全フローを詳しく理解する。
+    参加者と、デポジットから出金までの全体の流れを詳しく解説します。
   </Card>
   <Card
     title="認証とロール"
-    href="/docs/tools/private-channels/concepts/auth"
+    href="/developers/docs/tools/private-channels/concepts/auth"
   >
-    インテグレーションにJWT認証を追加する。
+    統合に JWT 認証を追加します。
   </Card>
   <Card
-    title="ReleaseFundsリファレンス"
-    href="/docs/tools/private-channels/instructions/release-funds"
+    title="Release Funds リファレンス"
+    href="/developers/docs/tools/private-channels/instructions/release-funds"
   >
-    オペレーターツール向けのReleaseFunds instructions完全リファレンス。
+    オペレーターツール向けの ReleaseFunds instruction の完全なリファレンスです。
   </Card>
   <Card
     title="Sparse Merkle Tree"
-    href="/docs/tools/private-channels/concepts/smt"
+    href="/developers/docs/tools/private-channels/concepts/smt"
   >
-    引き出し証明が二重支払いを防ぐ仕組みを理解する。
+    出金証明が二重支払いを防ぐ仕組みを解説します。
   </Card>
-</Cards>
+</Columns>

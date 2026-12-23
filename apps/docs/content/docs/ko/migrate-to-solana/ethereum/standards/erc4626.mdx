@@ -1,0 +1,261 @@
+---
+title: "Solana의 ERC4626: 토큰화된 볼트"
+sidebarTitle: "ERC4626: 토큰화된 볼트"
+description: "프로그램, PDA가 소유한 token account, 셰어 민트로 Solana에서 ERC4626 방식의 볼트를 구축합니다. 함수 매핑, 셰어 계산, 주의해야 할 함정을 다룹니다."
+type: guide
+---
+
+ERC4626은 볼트를 표준화합니다. 자산을 예치하면 셰어를 받고, 셰어를 상환하면
+비례하는 양의 자산을 돌려받습니다. Solana에는 볼트 표준이 없습니다. 프로그램, 프로그램이
+제어하는 token account, 셰어 민트로 같은 모델을 직접 구성해야 합니다.
+이 가이드에서는 각 구성 요소와 계산 방식을 설명합니다.
+
+## ERC4626이 정의하는 것 [#what-erc4626-defines]
+
+ERC4626 볼트는 하나의 기초 토큰을 보관하는 ERC20 컨트랙트입니다.
+예치자는 셰어 토큰을 받으며, 총 자산과 총 셰어의 비율이 셰어 가격을 결정합니다.
+표준이 인터페이스를 고정하므로, 어떤 전략이 뒤에서 실행되든 애그리게이터와
+프론트엔드가 모든 볼트를 같은 방식으로 연동할 수 있습니다.
+
+수명 주기에는 네 가지 진입점이 있습니다. `deposit`과 `mint`는 자산을 넣고,
+`withdraw`와 `redeem`은 자산을 꺼냅니다. `convertToShares`나 `previewDeposit` 같은
+조회 함수를 사용하면 클라이언트가 트랜잭션을 보내기 전에 수량을 계산할 수 있습니다.
+
+## Solana 볼트를 구성하는 계정 [#vault-accounts]
+
+ERC4626 컨트랙트는 볼트, 수탁자, 셰어 토큰의 역할을 한꺼번에 수행합니다. Solana에서는
+이들이 별개의 계정이며, 하나의 프로그램이 [PDA](/developers/docs/core/pda)를 통해 제어합니다.
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">하나의 볼트 프로그램으로 여러 볼트를 운영할 수 있습니다. 각 볼트는 계정 모음입니다.</p>
+
+| 구성 요소 | 계정 | 용도 |
+| --- | --- | --- |
+| 기초 자산 | 기존 민트 | 볼트가 받는 토큰(예: USDC) |
+| 셰어 | PDA를 민트 권한으로 갖는 새 민트 | 볼트에 대한 비례 소유권을 추적 |
+| 보관 | PDA가 소유한 token account | 예치된 자산을 보관 |
+| 볼트 상태 | 작은 데이터 계정 | 셰어 민트, 총 자산, PDA bump, 설정을 저장 |
+| 권한 | 볼트 상태 주소에서 파생된 PDA | 볼트에서의 전송과 셰어 민팅에 서명 |
+
+## Solana에서의 ERC4626 함수 [#function-map]
+
+상태를 변경하는 함수는 프로그램의 명령어가 됩니다. 조회 함수는
+클라이언트에서의 계정 읽기가 됩니다.
+
+| ERC4626 | Solana | 매핑 방식 |
+| --- | --- | --- |
+| `asset()` | 기초 민트 주소 | 볼트 token account 또는 볼트 상태에서 읽습니다. |
+| `totalAssets()` | 볼트 상태 필드 | 프로그램이 볼트 상태에서 추적하는 총합을 읽습니다. 실시간 토큰 잔액은 볼트로 토큰을 보내는 누구나 변경할 수 있습니다. |
+| `totalSupply()` | 셰어 민트 공급량 | 셰어 민트에서 `supply`를 읽습니다. |
+| `deposit()`, `mint()` | 예치 명령어 | 자산을 볼트로 전송하고 예치자에게 셰어를 민팅합니다. 셰어 수량을 정확히 지정하는 `mint` 방식은 자산을 올림합니다. |
+| `withdraw()`, `redeem()` | 상환 명령어 | 보유자의 셰어를 소각하고 PDA가 서명하여 자산을 전송합니다. 자산 수량을 정확히 지정하는 `withdraw` 방식은 셰어를 올림합니다. |
+| `convertTo*`, `preview*` | 클라이언트 측 계산 또는 시뮬레이션 | 두 잔액으로 계산하거나, 서명하기 전에 트랜잭션을 시뮬레이션하여 정확한 잔액 변화를 확인합니다. |
+| 셰어 토큰 전송 | Token Program 전송 | 셰어는 일반 토큰입니다. 지갑과 다른 프로그램은 이를 다른 민트와 똑같이 처리합니다. |
+| 다른 소유자를 위한 상환 | 셰어 계정의 delegate | 셰어 보유자가 delegate를 승인하면, 해당 delegate가 상환에 서명합니다. |
+
+## 예치와 상환 [#deposit-and-redeem]
+
+예치는 Token Program에 대해 두 번의 cross-program invocation(CPI)을 수행하는
+하나의 명령어입니다. 첫 번째 예치자는 셰어를 1:1로 받습니다. 이후
+예치자는 `assets × share supply ÷ total assets`만큼 받습니다. 예제는 볼트가
+상태에 추적하는 총합으로 계산하므로, 볼트로 직접 보낸 토큰이
+셰어 가격을 바꿀 수 없습니다.
+
+<Steps>
+<Step title="사용자가 deposit 호출">
+
+트랜잭션에는 사용자의 token account, 볼트 token account,
+셰어 민트, 볼트 상태가 나열됩니다.
+
+</Step>
+<Step title="셰어 계산">
+
+프로그램이 셰어 공급량과 추적 중인 총 자산을 읽은 다음,
+민팅할 셰어 수량을 계산합니다.
+
+</Step>
+<Step title="자산 전송">
+
+CPI가 사용자에게서 볼트로 자산을 옮깁니다. 사용자의 서명이
+이를 승인합니다.
+
+</Step>
+<Step title="셰어 민팅">
+
+CPI가 사용자에게 셰어를 민팅합니다. PDA가 민트 권한자로 서명하고, 프로그램은
+예치액을 추적 중인 총합에 더합니다.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+상환은 반대 방향으로 진행됩니다. 보유자는 `shares × total
+assets ÷ share supply`만큼 받습니다.
+
+<Steps>
+<Step title="사용자가 redeem 호출">
+
+트랜잭션에는 예치와 동일한 계정이 나열됩니다.
+
+</Step>
+<Step title="자산 계산">
+
+프로그램이 셰어에 대해 지급해야 할 자산을 계산합니다.
+
+</Step>
+<Step title="셰어 소각">
+
+CPI가 사용자의 셰어 계정에서 셰어를 소각합니다.
+
+</Step>
+<Step title="자산 전송">
+
+CPI가 사용자에게 자산을 옮깁니다. PDA가 볼트 token account를 대신해 서명합니다.
+
+</Step>
+</Steps>
+
+## 설계상의 차이점 [#design-differences]
+
+<Columns cols={2}>
+<Card title="ERC4626 볼트">
+
+- 하나의 컨트랙트가 볼트이자 셰어 토큰입니다.
+- 많은 볼트가 deposit과 redeem에 `nonReentrant` 가드를 추가합니다.
+- 컨트랙트의 조회 함수가 미리보기 값을 반환합니다.
+- 각 볼트는 새로운 컨트랙트 배포입니다.
+
+</Card>
+<Card title="Solana 볼트">
+
+- 셰어 토큰은 볼트의 PDA가 제어하는 별도의 민트입니다.
+- 런타임이 Token Program에서 사용자 프로그램으로 되돌아오는 재진입을 차단합니다.
+- 모든 계정이 미리 나열되므로, 지갑이 트랜잭션을 시뮬레이션하여
+  잔액 변화를 보여줄 수 있습니다.
+- 하나의 프로그램이 새 계정으로 원하는 만큼 볼트를 만들 수 있습니다.
+
+</Card>
+</Columns>
+
+## 점검해야 할 함정 [#pitfalls]
+
+볼트 버그는 대개 계산 또는 계정 검증에서 발생합니다. 배포하기 전에
+각 항목을 확인하세요.
+
+- 토큰을 전송하기 전에 셰어를 계산하세요. 이전에 불러온 계정 데이터는
+  다시 불러오지 않으면 CPI 이후에도 업데이트되지 않습니다.
+- 볼트에 유리하게 반올림하세요. 예치 시에는 셰어를 내림하고, 상환 시에는 자산을
+  내림합니다. 정확한 출력 수량을 지정하는 방식은 반대로 반올림합니다. withdraw에서는 셰어를
+  올림하고, mint에서는 자산을 올림합니다.
+- 예제처럼 볼트 상태에서 총 자산을 추적하세요. 실시간 토큰 잔액을 읽는 볼트는
+  공격자가 빈 볼트에 토큰을 기부하여 셰어 가격을
+  부풀릴 수 있습니다.
+- `u128`로 검사 연산(checked operations)을 사용해 계산하고, 오버플로나
+  0으로 나누기가 발생하면 오류를 반환하며, 셰어가 0개 민팅되는 예치는 거부하세요.
+- 볼트 token account, 셰어 민트, PDA 시드가 볼트 상태와 일치하는지
+  검증하세요. 호출자가 전달할 계정을 직접 선택합니다.
+- 볼트의 권한 PDA는 볼트 상태 주소에서 파생하세요. 모든 볼트가
+  공유하는 단일 PDA는 모든 볼트에 대한 권한을 갖게 됩니다.
+- 기초 민트가 전송 수수료가 있는 Token Extensions를 사용하는 경우, 볼트는
+  전송된 금액보다 적게 받습니다. 전송 후 볼트 token account를 다시 불러와
+  그 차액만큼만 반영하세요.
+
+## 다음 단계 [#next-steps]
+
+<Columns cols={3}>
+<Card title="Solana의 ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+민트, token account, delegate를 복습하세요.
+
+</Card>
+<Card title="토큰 CPI" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+직접 만든 프로그램에서 전송, 민팅, 소각을 수행합니다.
+
+</Card>
+<Card title="보안 체크리스트" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+배포하기 전에 계정 및 CPI 검증을 확인하세요.
+
+</Card>
+</Columns>

@@ -1,6 +1,8 @@
 ---
 title: Tilien hallinta
-description: Menetelmät tilien, saldojen ja rent-maksujen hallintaan Go-kielellä
+description: Menetelmät tilien, saldojen ja rent-maksujen hallintaan Go-kielessä
+anchorAliases:
+  account-methods: account-fields
 ---
 
 Menetelmät tilien rahoittamiseen, lukemiseen ja kirjoittamiseen.
@@ -12,7 +14,7 @@ func (s *LiteSVM) Airdrop(pubkey solana.PublicKey, lamports uint64) error
 ```
 
 Rahoita tili lamport-yksiköillä. Toteutettu todellisena System Program -siirtona
-sisäisestä hanasta, joten vastaanottajan on pystyttävä säilyttämään tuleva
+sisäisestä faucetista, joten vastaanottajan on voitava pitää hallussaan syntyvä
 saldo.
 
 ```go
@@ -28,14 +30,14 @@ if err := svm.Airdrop(payer, 5_000_000_000); err != nil {
 }
 ```
 
-## Saldo
+## Balance
 
 ```go
 func (s *LiteSVM) Balance(pubkey solana.PublicKey) (uint64, bool, error)
 ```
 
-Palauttaa tilin SOL-saldon. Toinen arvo on `false`, kun tiliä ei ole olemassa –
-eroten tilanteesta "tili on olemassa, mutta saldo on nolla lamportia".
+Palauttaa tilin SOL-saldon. Toinen arvo on `false`, kun tiliä ei ole olemassa,
+mikä on eri asia kuin ”tili on olemassa ja siinä on nolla lamport-yksikköä”.
 
 ```go
 lamports, ok, err := svm.Balance(payer)
@@ -52,45 +54,48 @@ if !ok {
 ## GetAccount
 
 ```go
-func (s *LiteSVM) GetAccount(pubkey solana.PublicKey) *Account
+func (s *LiteSVM) GetAccount(pubkey solana.PublicKey) *solana.Account
 ```
 
-Hakee läpinäkymättömän tilikahvan tai `nil`, jos tiliä ei ole olemassa.
-Sulje kahva aina `Close`-kutsulla (tai luota finalizer-mekanismiin).
+Hae kopio tilistä tai `nil`, jos tiliä ei ole olemassa.
+`*solana.Account` on pelkkä struct-tietue kirjastosta
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go), joten
+suljettavaa ei ole, eikä palautetun arvon muuttaminen muuta SVM:n
+tilaa, ennen kuin välität sen funktiolle `SetAccount`.
 
 ```go
 acct := svm.GetAccount(payer)
 if acct == nil {
     t.Fatal("account missing")
 }
-defer acct.Close()
 
-_ = acct.Lamports()    // uint64
-_ = acct.Owner()       // solana.PublicKey
-_ = acct.Executable()  // bool
-_ = acct.RentEpoch()   // uint64
-_ = acct.Data()        // []byte (copy)
+_ = acct.Lamports   // uint64
+_ = acct.Owner      // solana.PublicKey
+_ = acct.Executable // bool
+_ = acct.RentEpoch  // uint64
+_ = acct.Data       // []byte (copy)
 ```
 
-### Tilimetodit
+### Tilin kentät
 
-| Metodi         | Palauttaa            | Kuvaus                        |
-| -------------- | ------------------ | ---------------------------------- |
-| `Lamports()`   | `uint64`           | SOL-saldo                        |
-| `Owner()`      | `solana.PublicKey` | Omistava ohjelma                     |
-| `Executable()` | `bool`             | Onko tili suoritettava  |
-| `RentEpoch()`  | `uint64`           | Rent epoch                         |
-| `Data()`       | `[]byte`           | Kopio tilin tiedoista           |
-| `Close()`      | -                  | Vapauttaa taustalla olevan Rust-kahvan |
+| Kenttä        | Tyyppi               | Kuvaus                       |
+| ------------ | ------------------ | --------------------------------- |
+| `Lamports`   | `uint64`           | SOL-saldo                       |
+| `Owner`      | `solana.PublicKey` | Omistava ohjelma                    |
+| `Executable` | `bool`             | Onko tili suoritettava |
+| `RentEpoch`  | `uint64`           | Rent epoch                        |
+| `Data`       | `[]byte`           | Kopio tilin datasta          |
 
 ## NewAccount
 
 ```go
-func NewAccount(lamports uint64, data []byte, owner solana.PublicKey, executable bool, rentEpoch uint64) (*Account, error)
+func NewAccount(lamports uint64, data []byte, owner solana.PublicKey, executable bool, rentEpoch uint64) (*solana.Account, error)
 ```
 
-Luo `Account`-arvo välitettäväksi `SetAccount`-kutsulle. Kutsuja omistaa edelleen
-palautetun kahvan ja sen on suljettava se `Close`-kutsulla.
+Luo `*solana.Account`, joka välitetään funktiolle `SetAccount`. Virhepaluuarvo on aina
+`nil`; komposiittiliteraali, kuten
+`&solana.Account{Lamports: rent, Data: payload, Owner: ownerProgramID}`, hoitaa
+saman tehtävän.
 
 ```go
 payload := []byte{1, 2, 3, 4}
@@ -103,17 +108,18 @@ acct, err := litesvm.NewAccount(rent, payload, ownerProgramID, false, 0)
 if err != nil {
     t.Fatal(err)
 }
-defer acct.Close()
+t.Logf("account: %d lamports, owner %s", acct.Lamports, acct.Owner)
 ```
 
 ## SetAccount
 
 ```go
-func (s *LiteSVM) SetAccount(pubkey solana.PublicKey, acct *Account) error
+func (s *LiteSVM) SetAccount(pubkey solana.PublicKey, acct *solana.Account) error
 ```
 
-Tallentaa kopion `acct`-tilistä osoitteeseen `pubkey`. SVM säilyttää oman kopionsa;
-kutsuja omistaa edelleen `acct`-tilin ja sen on suljettava se `Close`-kutsulla.
+Tallenna kopio tilistä `acct` osoitteeseen `pubkey` korvaten mahdollisen olemassa olevan tilin. SVM säilyttää
+datasta oman kopionsa. Sysvar-osoitteeseen kirjoittaminen päivittää kyseisen sysvarin, ja
+tili, jossa on nolla lamport-yksikköä, poistetaan tallentamisen sijaan.
 
 ```go
 if err := svm.SetAccount(targetAddr, acct); err != nil {
@@ -121,11 +127,11 @@ if err := svm.SetAccount(targetAddr, acct); err != nil {
 }
 ```
 
-<Callout type="info">
-  `SetAccount` on huomattavasti nopeampi kuin transaktioiden suorittaminen, kun
-  tarvitset vain seed-arvon monille tileille testiä varten. Varmista, että lamport-arvo on
-  vähintään rent-vapautuksen vähimmäismäärä tietokoolle.
-</Callout>
+<Info>
+  `SetAccount` on huomattavasti nopeampi kuin transaktioiden suorittaminen, kun testiä varten
+  tarvitsee vain alustaa useita tilejä. Varmista, että lamport-arvo on vähintään
+  datan koon edellyttämä rent-exempt-vähimmäismäärä.
+</Info>
 
 ## MinimumBalanceForRentExemption
 
@@ -133,8 +139,8 @@ if err := svm.SetAccount(targetAddr, acct); err != nil {
 func (s *LiteSVM) MinimumBalanceForRentExemption(dataLen int) (uint64, error)
 ```
 
-Laskee lamport-määrän, joka vaaditaan, jotta annetun datakoon tili olisi
-rent-vapaa.
+Laske lamport-määrä, joka tarvitaan, jotta annetun datapituuden tili on
+rent-exempt.
 
 ```go
 for _, size := range []int{0, 100, 1024} {
@@ -151,7 +157,7 @@ for _, size := range []int{0, 100, 1024} {
 ### AddProgram
 
 ```go
-func (s *LiteSVM) AddProgram(programID solana.PublicKey, bytes []byte) error
+func (s *LiteSVM) AddProgram(programID solana.PublicKey, programBytes []byte) error
 ```
 
 Lataa SBF-ohjelma muistissa olevista tavuista.
@@ -183,15 +189,15 @@ if err := svm.AddProgramFromFile(programID, "./target/deploy/my_program.so"); er
 ### AddProgramWithLoader
 
 ```go
-func (s *LiteSVM) AddProgramWithLoader(programID solana.PublicKey, bytes []byte, loaderID solana.PublicKey) error
+func (s *LiteSVM) AddProgramWithLoader(programID solana.PublicKey, programBytes []byte, loader solana.PublicKey) error
 ```
 
-Lataa SBF-ohjelma tietyllä lataajalla. Hyödyllinen testattaessa
-ei-oletusarvoista BPF-lataajavaihtoehdon kanssa.
+Lataa SBF-ohjelma tietyllä loaderilla. Hyödyllinen testattaessa muuta kuin
+oletusarvoista BPF-loaderin versiota.
 
-## Tilien joukkoasennus
+## Useiden tilien asetus erässä
 
-Testeissä, jotka tarvitsevat monia seed-tilejä, käy läpi `SetAccount`-kutsuilla:
+Testeissä, joissa tarvitaan useita alustettuja tilejä, käy tilit läpi silmukassa funktiolla `SetAccount`:
 
 ```go
 const N = 10
@@ -208,14 +214,12 @@ for i := 0; i < N; i++ {
         t.Fatal(err)
     }
     if err := svm.SetAccount(pk, acct); err != nil {
-        acct.Close()
         t.Fatal(err)
     }
-    acct.Close()
 }
 ```
 
-<Callout type="info">
-  Sulje aina `NewAccount`-kutsun palauttama `*Account`-kahva, kun SVM on tallentanut
-  oman kopionsa `SetAccount`-kutsun kautta – SVM ei ota kahvan omistajuutta.
-</Callout>
+<Info>
+  `SetAccount` kopioi tilin datan, joten voit käyttää `acct`-muuttujaa uudelleen tai muokata sitä
+  kutsun jälkeen vaikuttamatta SVM:ään.
+</Info>

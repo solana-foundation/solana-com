@@ -1,0 +1,258 @@
+---
+title: "Ödemeleri arka uç sunucunuzdan onaylayın"
+sidebarTitle: "Arka uçtan onaylama"
+description: "Siparişi, yalnızca sunucunuz ödemeyi ağ üzerinde sorgulayıp tutarı, alıcıyı ve sipariş referansını kontrol ettikten sonra gönderin."
+---
+
+import Stepper from "/snippets/paths/en/checkout/stepper-3.mdx";
+import RpcConcept from "/snippets/concepts/en/rpc.mdx";
+import CommitmentConcept from "/snippets/concepts/en/commitment.mdx";
+import ConfigExample from "/snippets/examples/paths/payments/checkout/config.mdx";
+import PayExample from "/snippets/examples/paths/payments/checkout/pay.mdx";
+import VerifyExample from "/snippets/examples/paths/payments/checkout/verify.mdx";
+import OrdersExample from "/snippets/examples/paths/payments/checkout/orders.mdx";
+import RouteExample from "/snippets/examples/paths/payments/checkout/route.mdx";
+import RunExample from "/snippets/examples/paths/payments/checkout/run.mdx";
+
+<Stepper />
+
+Tarayıcıdaki ödeme ekranı size bir imza verir. Sunucunuz bu işlemi getirir ve
+siparişi ödenmiş olarak işaretlemeden önce bu sipariş için size doğru miktarda
+USDC ödenip ödenmediğini kontrol eder. Bu adımda o sunucuyu oluşturup yerel bir
+test ağında veya devnet'te çalıştırırsınız.
+
+## 1. Projeyi oluşturun
+
+Node.js 20.18 veya üstü gerekir. `solana-payments` adlı bir proje klasörü
+oluşturun ve içine bir `checkout` klasörü ekleyin. Bu eğitimdeki her dosya
+`checkout/` içine gider ve her komutu `solana-payments` klasöründen
+çalıştırırsınız. (Bir uç noktaya paywall ekleme eğitimi, yanına bir
+`paywall-api/` klasörü ekler.)
+
+```bash Terminal
+mkdir -p solana-payments/checkout && cd solana-payments
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token
+npm install --save-dev tsx
+```
+
+`"type": "module"`, betiklerin üst düzey `await` kullanmasını sağlar. `tsx`,
+TypeScript dosyalarını doğrudan çalıştırır. Örnekler `@solana/kit` 8.4 ve
+`@solana-program/token` 0.17 ile test edilmiştir.
+
+Sunucunuz ağı RPC üzerinden okur:
+
+<RpcConcept />
+
+Kod, ağ ayarlarını ortam değişkenlerinden okur ve varsayılan olarak devnet'i
+kullanır. Bunu `checkout/config.ts` olarak kaydedin:
+
+<ConfigExample />
+
+Önceki adımdaki ödeme kodunu `checkout/pay.ts` olarak kaydedin:
+
+<PayExample />
+
+## 2. Ödemeyi doğrulayın
+
+İmza ve sipariş verildiğinde işlemi getirin ve üç şeyi kontrol edin: işlem
+başarılı olmuş olmalı, siparişin referansını taşımalı ve mağazanın USDC
+bakiyesi tam olarak sipariş tutarı kadar artmış olmalı. Bakiye yalnızca USDC
+mint'i için okunur, bu nedenle başka bir token ile yapılan ödeme sayılmaz. Bunu
+`checkout/verify-payment.ts` olarak kaydedin:
+
+<VerifyExample />
+
+Kontrol, işlemi `confirmed` taahhüt düzeyinde ister:
+
+<CommitmentConcept />
+
+## 3. Onay uç noktası ekleyin
+
+Uç nokta siparişi aradığı için siparişleri tutacak bir yere ihtiyaç duyar. Bu
+bellek içi depo, veritabanınızın yerini tutar. Bunu `checkout/orders.ts` olarak
+kaydedin:
+
+<OrdersExample />
+
+Üretimde `markPaidOnce` işlevini, imza üzerinde ve her siparişin ödeme imzası
+üzerinde benzersizlik kısıtı bulunan tek bir veritabanı işlemi haline getirin;
+böylece eşzamanlı iki istek birlikte başarılı olamaz.
+
+Uç nokta, bir sipariş için `{ "signature": "…" }` alır, `verifyPayment`
+çalıştırır ve siparişi ödenmiş olarak işaretler. Daha önce kullanılmış bir
+imzayı reddeder; böylece tek bir ödeme iki siparişi ödeyemez. Node.js sürümünü
+`checkout/server.ts` olarak kaydedin. Herhangi bir framework kullanmaz, bu
+yüzden işleyici doğrudan Express, Fastify veya Hono'ya taşınabilir. Next.js
+sekmesi, aynı işleyicinin App Router rotası olarak yazılmış halidir:
+`app/api/orders/[orderId]/confirm/route.ts` konumuna kaydedin ve import'larını
+`config`, `orders` ve `verify-payment` dosyalarınıza yönlendirin.
+
+<RouteExample />
+
+<Note>
+  `reference`, `verifyPayment` içinde isteğe bağlıdır ama onu kullanmaya devam
+  edin. İşlemler herkese açıktır; bu nedenle referans olmadan, mağazanıza
+  yapılan bir ödemeyi gören herkes o ödemenin imzasını aynı tutardaki kendi
+  siparişi için gönderebilir. Ödeme akışınız referans ekleyemiyorsa ayrıca
+  ödemeyi kimin yaptığını da kontrol edin; örneğin imzalayanın müşterinin
+  cüzdanı olduğunu.
+</Note>
+
+Çıktı, uç noktanızın ele alması gereken üç durumu gösterir:
+
+- **200**: doğru tutarda onaylanmış ödeme için.
+- **402 `already used`**: aynı imza tekrar gönderildiğinde.
+- **402 `amount mismatch`**: 2 USDC'lik sipariş 1 USDC ile ödendiğinde.
+
+## 4. Ödeme ekranından çağırın
+
+Müşterinin ödemesini, bu uç noktanın gerektirdiği sipariş referansını ekleyen
+`payStore` ile oluşturun.
+
+1. Müşteri ödeme yaptığında, siparişi sunucunuzda yeni bir referansla
+   (`(await generateKeyPairSigner()).address`) oluşturun ve siparişin
+   `storeOwner`, `amount` ve `reference` değerlerini tarayıcıya gönderin.
+2. Tarayıcıda `payStore(customer, order)` çağırın; burada `customer`, cüzdanın
+   `TransactionSigner` nesnesidir (örneğin
+   [`@solana/react`](/developers/docs/clients/official/javascript) içindeki `useWalletAccountTransactionSigner`
+   ile). Ödeme onaylandığında işlem imzasını döndürür.
+3. Bu imzayı, `{ "signature": "…" }` JSON gövdesiyle
+   `/api/orders/<order-id>/confirm` adresine `POST` edin.
+
+Onay sayfasını yalnızca yanıt `200` ve `"paid": true` ise gösterin. Diğer tüm
+yanıtları ödenmemiş sayın ve müşterinin yeniden denemesine izin verin.
+
+<Warning>
+  2. adımdaki QR kod bileşeni tarayıcıda kendi referansını oluşturur; bu yüzden
+  `verifyPayment`, bu ödemeler için `reference not found` yanıtı verir ve uç
+  nokta `402` döndürür. QR kod ödemelerini onaylamak için `encodeURL` ve
+  `watchReference` işlevlerine sunucunuzdaki siparişin `reference` değerini
+  verin, ardından `watchReference` işlevinin döndürdüğü imzayı gönderin.
+</Warning>
+
+## 5. Kendi makinenizde çalıştırın
+
+Artık `checkout/` içinde beş dosyanız var: `config.ts`, `pay.ts`,
+`verify-payment.ts`, `orders.ts` ve `server.ts`. Bu betik her iki tarafı da
+oynar: sunucuyu 3000 portunda başlatır, bir mağaza cüzdanı ve USDC hesabı
+oluşturur, 1 USDC'lik `order-1001` siparişini oluşturur, müşteri olarak
+`payStore` ile öder ve imzayı onay uç noktasına iki kez gönderir. Bunu
+`checkout/run.ts` olarak kaydedin:
+
+<RunExample />
+
+Betik, müşteri olarak bir anahtar dosyasıyla öder: `CUSTOMER_KEYPAIR` içinde
+belirtilen dosya veya Solana CLI varsayılanı `~/.config/solana/id.json`.
+Henüz yoksa bunu `solana-payments` içine `keygen.ts` olarak kaydedin. Aynı
+biçimde yeni bir anahtar dosyası yazar ve adresini yazdırır:
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath = join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+Anahtar dosyası bir özel anahtardır. Sürüm kontrolüne eklemeyin.
+
+Müşterinin ücretler için SOL'a ve kodun kullandığı USDC mint'inde en az 1
+USDC'ye ihtiyacı vardır. Bir ağ seçin:
+
+<Tabs>
+<Tab title="Local (Surfpool)">
+
+1. [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started) aracını kurun
+   ve hesapları devnet'ten kopyalayan yerel bir ağ başlatın; böylece kodun
+   kullandığı devnet USDC mint'i yerelde de bulunur. Başlatıldığında
+   `~/.config/solana/id.json` adresine SOL airdrop yapar (önce anahtar dosyasını
+   oluşturun):
+
+   ```bash Terminal
+   surfpool start --network devnet
+   ```
+
+2. Başka bir terminalde, `solana-payments` içinde, müşteriye Surfpool'un
+   [`surfnet_setTokenAccount`](/developers/docs/tools/surfpool/rpc/cheatcodes)
+   cheatcode'u ile 10 test USDC verin. `<customer address>` yerine anahtar dosyanızın adresini yazın:
+
+   ```bash Terminal
+   curl http://127.0.0.1:8899 -s -X POST -H "Content-Type: application/json" -d '
+     {"jsonrpc": "2.0", "id": 1, "method": "surfnet_setTokenAccount",
+      "params": ["<customer address>", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+                 {"amount": 10000000, "state": "initialized"},
+                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"]}'
+   ```
+
+3. Kodu Surfpool'a yönlendirin:
+
+   ```bash Terminal
+   export RPC_URL=http://127.0.0.1:8899
+   export RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+   ```
+
+</Tab>
+<Tab title="Devnet">
+
+`RPC_URL` ve `RPC_SUBSCRIPTIONS_URL` değişkenlerini ayarlamayın. Devnet SOL için
+müşterinin adresini [Solana Faucet](https://faucet.solana.com/)'e, devnet USDC için ise
+**Solana Devnet** seçiliyken [Circle'ın faucet'ine](https://faucet.circle.com/) yapıştırın.
+
+</Tab>
+</Tabs>
+
+Ardından betiği çalıştırın:
+
+```bash Terminal
+npx tsx checkout/run.ts
+```
+
+Betiğin altında gösterilen çıktıyı bekleyin (adresler ve imzalar sizinkilere
+ait olacaktır): ödeme için `"paid": true` ile `200`, ardından aynı imza tekrar
+gönderildiğinde `already used` ile `402`. Her çalıştırma yeni bir mağaza
+cüzdanı oluşturur; bu yüzden müşterinin USDC'si yettiği sürece istediğiniz
+kadar çalıştırabilirsiniz.
+
+<Note>
+  3000 portu kullanımda mı? Çalıştırma için başka bir port ayarlayın, örneğin
+  `PORT=3001 npx tsx checkout/run.ts`.
+</Note>
+
+### Bunun yerine testleri çalıştırın
+
+Bu sayfadaki kod ve testleri, dokümantasyon deposunda
+`packages/docs-examples/paths/payments/checkout` altında bulunur. Test kendi
+Surfpool ağını başlatır ve bir test müşterisini fonlar; bu yüzden Surfpool CLI'a,
+anahtarlara, SOL'a veya USDC'ye ihtiyacınız olmaz. Ayrıca `verifyPayment`
+işlevinin yanlış tutarı, mint'i, alıcıyı veya referansı reddettiğini de kontrol
+eder:
+
+```bash Terminal
+git clone https://github.com/solana-foundation/solana-com.git
+cd solana-com
+corepack enable
+pnpm install
+pnpm --filter @workspace/docs-examples exec vitest run paths/payments/checkout
+```
+
+<Note>
+  Tam örnek
+  [`packages/docs-examples/paths/payments/checkout`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/payments/checkout) içindedir.
+</Note>

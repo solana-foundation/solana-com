@@ -1,0 +1,712 @@
+---
+title: "在 Solana 上停链并领取"
+sidebarTitle: "停链与领取"
+description: "关停 Cosmos SDK 或 CosmWasm 应用链并在 Solana 上重新启动的运行手册:治理、停链、快照、通过预注册或 Cosmos 密钥签名进行 Merkle 领取、归属(vesting)、程序迁移、用户沟通以及下线退役。"
+type: guide
+---
+
+当你要退役一条运行中的 Cosmos SDK 或 CosmWasm 链,并将用户、资产、治理和产品基础设施迁移到 Solana 时,请使用本运行手册。它遵循真实的迁移顺序:决策、关停操作、[代币架构](/developers/docs/tokens)、地址关联、Solana 上线、[程序迁移](/developers/docs/core/programs)、用户沟通以及下线退役。
+
+**请将其视为一次协调一致的关停与重新启动。** Cosmos 应用链迁移不同于常规的链升级。你要退役一条运行中的 Layer 1,保全它所承载的各项义务,并在 Solana 上重新启动产品、代币、治理和运营。
+
+<Columns cols={3}>
+<Card title="在重写之前先规划关停">
+
+在目标程序最终定稿之前,必须先确定治理方案、验证者协调、IBC 截止时间、交易所通知以及归档策略。
+
+</Card>
+<Card title="将代币迁移与产品迁移分开">
+
+快照规则、领取流程、桥接机制以及未领取代币的处理策略,应当作为独立的项目,各自配备负责人、运营人员和支持手册。
+
+</Card>
+<Card title="像生产环境切换一样在 Solana 上启动">
+
+代币 mint、元数据、金库权限、领取程序、流动性、治理以及用户沟通,都需要按照可以演练、可以自证的顺序上线。
+
+</Card>
+</Columns>
+
+## 开始之前 [#before-you-start]
+
+本运行手册涵盖“停链并领取”路径:Cosmos 链停止运行,持有者在 Solana 上领取各自的余额。如果链需要继续运行,请改为遵循 [IBC 桥接指南](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge)。[应用链概览](/developers/docs/migrate-to-solana/cosmos/app-chain)对比了这两种路径,并将 Cosmos 概念与 Solana 对应起来。
+
+**前提条件:** 将 CosmWasm 合约和自定义模块重写为 Solana 程序的代码层面工作,请参阅 [CosmWasm 迁移指南](/developers/docs/migrate-to-solana/cosmos/cosmwasm)。下面的各个阶段假定该重写已在规划或进行中。
+
+在 Solana 上,[程序](/developers/docs/core/programs)是可执行的链上代码,[账户](/developers/docs/core/accounts)是程序读写的持久状态,[交易](/developers/docs/core/transactions)是签名后的指令集合,用于请求程序执行工作。
+
+[Sentinel](https://github.com/sentinel-official/sentinel-solana) 是这一路径的参考实现。其设计选择贯穿整个运行手册,并在[案例研究](#case-study-sentinel)中进行了总结。
+
+## 阶段 0:规划与公告 [#planning-announcement]
+
+### 内部对齐
+
+请在发布任何公开消息之前完成这些工作。
+
+- 在内部确定目标停链时间窗口。自公开公告起算,至少预留九十天较为合理。
+- 盘点所有用户持有的资产:可用余额、质押余额、解绑中的资产、LP 头寸、NFT、归属(vesting)、托管(escrow)以及合约余额。
+- 将每个合约和模块归入三种结果之一:迁移、替换或弃用。
+- 审计所有活跃的 IBC 通道,并确认外部 relayer 运营方和对手方团队。
+- 在公开公告之前,私下联系主要的验证者运营方。
+- 在公开迁移窗口开始之前,给已上线的交易所留出充足的通知时间。
+- 准备一份协调一致的用户沟通计划:在各个渠道同步发布公告,并在你的网站、应用和区块浏览器上持续展示横幅通知,且均链接到一个权威的迁移信息页面。阶段 6 中的[逐渠道沟通计划](#user-migration)就是现在可以着手填写的模板。
+- 并行起草治理提案和技术关停运行手册。
+- 确定迁移门户需要为身份关联和领取提供哪些功能。
+
+### 社区治理
+
+即使团队无需正式治理就能协调验证者停链,跳过治理通常也会损害信任。在运营上更为稳妥的做法是:先发布一个温度检测(temperature-check)讨论,之后再发起具有约束力的治理行动。
+
+提案应当清楚说明新的 Solana 资产。大多数迁移的同质化代币会成为 [SPL 代币](/developers/docs/tokens):由 Solana 代币程序而非已退役的 Cosmos 链来管理的代币。
+
+```text
+Title: [Deprecation Proposal] Shut Down CHAIN_NAME and Migrate to Solana
+
+Summary:
+The team proposes to sunset CHAIN_NAME on DATE, migrate TOKEN to Solana as an SPL token,
+and redirect development resources to the Solana ecosystem.
+
+Rationale:
+- Security, liquidity, ecosystem, or product fit reasons
+- Data supporting the decision
+
+Migration plan:
+- Token migration architecture
+- Smart contract migration path
+- Timeline and exchange coordination
+- Unclaimed token policy
+```
+
+### 推荐时间线
+
+```text
+Day 0:   Public announcement and forum proposal
+Day 14:  On-chain governance vote opens
+Day 21:  Governance vote closes
+Day 28:  Migration portal opens and exchange work begins
+Day 90:  Chain halts at the pre-announced block height
+Day 180: Optional migration-claim deadline
+```
+
+社区规模较大时,应倾向于更长而不是更短的时间窗口。
+
+## 阶段 1:Cosmos 链关停(技术层面)[#cosmos-shutdown]
+
+### 设置停链区块高度
+
+选择一个足够远的未来高度,让验证者、交易所、relayer 和用户都来得及行动。所有验证者都应配置相同的停链高度。
+
+```toml
+# ~/.chain/config/app.toml
+halt-height = 12345678
+```
+
+```bash Terminal
+chaind start --halt-height=12345678
+```
+
+停链区块会被提交。节点在处理下一个区块之前停止。如果链使用的是较旧的 Cosmos SDK 版本,请务必要求所有验证者在停链前使用完全一致的二进制文件。
+
+### 导出最终状态
+
+```bash Terminal
+chaind export --height=12345678 --for-zero-height > final_state.json
+```
+
+将得到的状态作为余额提取和后续审计工作的权威记录。
+
+```bash Terminal
+cat final_state.json | jq '.app_state.bank.balances' > final_balances.json
+cat final_state.json | jq '.app_state.staking.delegations' > final_delegations.json
+cat final_state.json | jq '.app_state.staking.unbonding_delegations' > final_unbonding.json
+```
+
+### 计算权威快照
+
+对于 1:1 的代币迁移,需要合并 bank 余额、委托、解绑、你打算认可的模块余额,以及你承诺保全的合约侧代币余额。
+
+```python
+# snapshot_merge.py - pseudocode
+snapshot = {}
+
+for entry in balances:
+    addr = entry["address"]
+    amount = sum(c["amount"] for c in entry["coins"] if c["denom"] == "utoken")
+    snapshot[addr] = snapshot.get(addr, 0) + int(amount)
+
+for delegation in delegations:
+    addr = delegation["delegator_address"]
+    tokens = shares_to_tokens(delegation["shares"], delegation["validator_address"])
+    snapshot[addr] = snapshot.get(addr, 0) + int(tokens)
+
+for entry in unbonding:
+    addr = entry["delegator_address"]
+    for ubd in entry["entries"]:
+        snapshot[addr] = snapshot.get(addr, 0) + int(ubd["balance"])
+```
+
+在各项总额与你打算保全的供应量对账一致之前,不要信任这套流水线。Sentinel 的 `sentinel-snapshot` 工具是这一步的 Go 参考实现:在读取余额之前,它会对照由超过三分之二验证者集合签名的 commit 来检查停链区块头,并重新计算状态根;然后将每个叶子节点加上国库的余额,与停链高度时的总供应量进行对账。它还会标记那些余额否则将无法领取的模块地址和 IBC 托管地址。
+
+### 处理 IBC 通道
+
+- 在停链之前暂停 relayer,避免新的数据包进入队列。
+- 有意识地清空或超时处理在途数据包。
+- 用确切的日期而非含糊的警告,通知对手方链和 relayer 运营方。
+
+转账(ICS-20)通道无法通过 `close-init` 强制关闭;transfer 模块会拒绝用户发起的关闭请求。应通过暂停 relayer 并让在途数据包超时来逐步收尾,然后与对手方协调停链日期。
+
+### 验证者退出
+
+- 请验证者归档其最终的节点状态和签名状态文件。
+- 在相关方消失之前,支付或结清任何最后的佣金或支持义务。
+- 发布正式的验证者退出备忘录,其中包含停链高度、导出步骤和归档要求。
+
+```text
+Subject: Validator Offboarding - Action Required
+
+The chain will halt at block HEIGHT on DATE.
+1. Configure halt-height=HEIGHT
+2. Export final state after halt
+3. Archive your node data to cold storage
+4. Confirm your final commission destination
+```
+
+## 阶段 2:代币迁移架构 [#token-migration-architecture]
+
+对于大多数链关停场景,最清晰的设计是在 Solana 上采用基于快照的 Merkle 树领取方案。无需在 Cosmos 链停止后继续维持桥接,而是在链下确定最终余额,在 Solana 上提交一个 Merkle 根,为领取金库注入资金,然后让每位用户一次性证明自己的应得份额。
+
+Merkle 根是对完整领取文件的紧凑密码学承诺。领取金库是一个注入了迁移供应量的 [token account](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)。领取[程序](/developers/docs/core/programs)会验证每份证明，释放正确数量的 [SPL 代币](/developers/docs/tokens)，并记录该领取已完成。[Merkle 代币领取示例](https://github.com/solana-foundation/program-examples/tree/main/tokens/merkle-tree-token-claimer)中提供了一个可运行的参考实现。
+
+### 推荐架构: Merkle 树领取方案
+
+1. 获取最终的 Cosmos 快照,并对你打算认可的余额数据集进行规范化处理。
+2. 将每笔领取转换为确定性的叶子节点。采用预注册时,叶子节点指明 Solana 接收方:`{index, recipient, amount}`。采用签名领取时,叶子节点则改为指明 Cosmos 账户:`{index, cosmos_address,
+   amount}`。请参阅[地址关联](#address-linking)。
+3. 在链下构建 Merkle 树,并发布 Merkle 根以及完整的快照文件,供社区审阅。
+4. 部署一个 Solana 领取程序,用于存储 Merkle 根、金库[权限(authority)](/developers/docs/references/terminology#authority)、[代币 mint](/developers/docs/references/terminology#token-mint) 或代币金库账户,以及领取窗口。
+5. 向领取金库注入完整的迁移供应量。
+6. 要求每位领取者提交其数量、叶子索引和 Merkle 证明,然后在链上状态中将该叶子标记为已领取,并转出其 SPL 代币。
+
+### Solana 领取程序应当管理哪些内容
+
+在下面 Rust 风格的结构体中,`Address` 是当前 Solana SDK 中表示地址的类型:即账户、程序、mint、金库或钱包的 base58 编码[公钥](/developers/docs/references/terminology#public-key-pubkey)。Anchor 程序仍将这一 32 字节类型命名为 `Pubkey`,因此本指南中的 Anchor 代码片段使用该名称。
+
+```rust
+pub struct Distributor {
+    pub merkle_root: [u8; 32],
+    pub mint: Address,
+    pub vault: Address,
+    pub vault_authority_bump: u8,
+    pub claim_window_end_ts: i64,
+}
+
+pub struct ClaimStatus {
+    pub index: u64,
+    pub claimed: bool,
+}
+```
+
+一种简单的实现是为每个叶子索引使用一个 [Program Derived Address (PDA)](/developers/docs/core/pda) 或位图条目,以防止重复领取。PDA 是由程序而非用户私钥控制的确定性地址。领取[指令](/developers/docs/core/instructions)会重新计算叶子哈希,对照存储的根验证 Merkle 证明,转出或铸造准确数量的 SPL 代币,然后在返回之前记录领取状态。
+
+当持有者数量很大时,请将领取拆分为多个分片:每个分片对应一个 Merkle 根和一个领取位图,分片由 Cosmos 地址推导得出。Sentinel 使用 128 个分片,每个分片的位图 PDA 最大为 8 KiB,这样既能保持证明简短,又避免了为每笔领取创建一个需要支付 rent 的回执账户。
+
+```rust
+pub fn claim(
+    ctx: Context<Claim>,
+    index: u64,
+    amount: u64,
+    proof: Vec<[u8; 32]>,
+) -> Result<()> {
+    require!(!ctx.accounts.claim_status.claimed, ClaimError::AlreadyClaimed);
+    require!(
+        verify_proof(
+            ctx.accounts.distributor.merkle_root,
+            hash_leaf(index, ctx.accounts.recipient.key(), amount),
+            &proof,
+        ),
+        ClaimError::InvalidProof
+    );
+
+    transfer_from_vault(&ctx, amount)?;
+    ctx.accounts.claim_status.claimed = true;
+    Ok(())
+}
+```
+
+`transfer_from_vault` 正是发生 [Cross Program Invocation (CPI)](/developers/docs/core/cpi) 的地方:领取程序调用 SPL Token 程序,将代币从金库转入领取者的 token account。由于金库权限是一个 PDA,程序使用该权限的 seeds 而非私钥来为这次 CPI 签名。在 Anchor 中,转账如下所示:
+
+```rust
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        token::Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+如果在你的规模下每笔领取的 rent 很重要,可以采用免 rent 的变体:在 Merkle 状态中而不是回执账户中跟踪已使用的领取。每笔领取都提交一份排除证明,证明其叶子尚不在已存储的已领取根中,同时提交包含该叶子的更新后根;程序基于同一条兄弟路径验证两者,然后原地替换根。Solana 基金会的[私有通道托管程序](https://github.com/solana-foundation/solana-private-channels/blob/main/private-channel-escrow-program/program/src/processor/release_funds.rs)采用稀疏 Merkle 树实现了这一模式。它的管理成本更低,并为领取者消除了 rent 门槛,代价是领取需要在根账户上串行执行,并且需要你的证明服务跟踪不断变化的已领取集合。
+
+### 为什么这种架构通常更好
+
+- 你只需要一份权威的余额导出,而不需要在关停之后维持实时的跨链中继。
+- 任何人都可以在上线之前审计已发布的领取文件并重新计算 Merkle 根。
+- 链上程序保持精简:证明验证、代币释放和防重放保护。
+- 支持运营变得更简单,因为每一次失败的领取都对应到具体的叶子、证明和接收地址。
+
+### 未领取代币的处理策略
+
+| 策略 | 说明 | 权衡 |
+| --- | --- | --- |
+| 销毁 | 窗口期结束后,未领取的余额消失。 | 简单,但带有惩罚性。 |
+| 社区国库 | 未领取的余额转入多签或 DAO 控制。 | 灵活,但在政治上较为敏感。 |
+| 延长领取托管 | 在受治理的托管中将余额保留更长的领取期。 | 对用户友好,但运营工作更多。 |
+| 永久程序托管 | 让未领取的余额永久保留在程序托管中可供领取,没有截止日期。 | 对用户最友好,但“真实”的流通供应量将永远不确定。 |
+| 衰减式领取 | 在领取程序中内置衰减系数:例如,第一年可领取 100% 的分配额,之后线性递减,到第二年归零。 | 无需设置硬性截止即可制造紧迫感,但会增加程序逻辑,并且仍需为衰减掉的剩余部分确定去向。 |
+
+对于真实用户而言,较长或永久的基于托管的领取窗口通常是最友好的选择。
+
+## 地址关联 [#address-linking]
+
+Cosmos 用户通常持有基于 secp256k1 密钥的 Bech32 编码账户地址,而 Solana 钱包使用 base58 编码的 Ed25519 [公钥](/developers/docs/references/terminology#public-key-pubkey)。两者无法相互推导,因此每次领取都需要一种方式,来证明在 Solana 上接收代币的人控制着快照中的 Cosmos 账户。
+
+在设计中请将各层分开: Bech32 是一种地址格式，Cosmos 账户密钥通常是用于交易签名的 secp256k1，而验证者共识密钥则是完全不同的另一种身份。不要假定验证者密钥或节点运营方身份应当对应到某个用户领取。
+
+关联地址有两种方式。许多迁移项目会同时提供两种方式。
+
+|  | 预注册 | 签名领取 |
+| --- | --- | --- |
+| 持有者何时操作 | 快照之前,在 Cosmos 上 | 快照之后,在 Solana 上 |
+| 叶子节点包含什么 | Solana 接收方 | Cosmos 地址 |
+| 领取程序检查什么 | 签名者就是叶子节点中的接收方 | 由 Cosmos 密钥对 Solana 接收方做出的 secp256k1 签名 |
+| 钱包要求 | 停链前任意 Cosmos 钱包 | 支持对任意数据签名(ADR-036)的 Cosmos 钱包,例如 Keplr 的 `signArbitrary` |
+| 错过的持有者 | 需要备用路径 | 可在程序允许的任何时间领取 |
+
+### 方案 1:预注册
+
+在快照之前,让用户在 Cosmos 上登记其 Solana 地址,使迁移文件中已经包含预期的目标地址。这样领取程序只需检查签名者是否与叶子节点中的接收方一致。
+
+#### 示例:预注册记录
+
+```json
+{
+  "cosmos_address": "osmo1...",
+  "solana_address": "7Yp...base58...",
+  "snapshot_height": 12345678,
+  "nonce": "migration-v1"
+}
+```
+
+### 方案 2:使用 Cosmos 密钥的签名领取
+
+持有者使用其原有的 Cosmos 密钥对一条消息签名,消息中指明要付款的 Solana 钱包。领取程序从该签名中恢复出 secp256k1 公钥,据此推导出 Cosmos 地址,并检查该地址对应的 Merkle 证明。快照之前无需任何操作,并且交易可以由任何人支付费用,因为受益人已由签名固定。
+
+请使用 Cosmos 钱包已经支持的、用于对任意数据签名的 ADR-036 格式。钱包对下面这份 amino JSON 签名文档的 SHA-256 哈希进行签名:
+
+```json
+{
+  "account_number": "0",
+  "chain_id": "",
+  "fee": { "amount": [], "gas": "0" },
+  "memo": "",
+  "msgs": [
+    {
+      "type": "sign/MsgSignData",
+      "value": {
+        "data": "BASE64(claim:SOLANA_BENEFICIARY:ROOTS_COMMITMENT_HEX:CLAIM_PROGRAM_ID)",
+        "signer": "osmo1..."
+      }
+    }
+  ],
+  "sequence": "0"
+}
+```
+
+上面的签名文档为便于阅读而做了缩进。钱包实际签名的是另一个字节串:同一份文档的紧凑 JSON 形式,不含空白字符,每一层的键都按字母顺序排序,且 `data` 为带填充的标准 base64。你的程序必须在哈希之前精确重建这些字节,否则有效的钱包签名将无法通过验证。请使用以下测试向量检查你的实现:
+
+```text
+Payload (UTF-8):
+claim:9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin:00000000000000000000000000000000000000000000000000000000000000aa:Claim1111111111111111111111111111111111111
+
+Signer:
+osmo1example
+
+Signed bytes (compact JSON, keys sorted, data as padded standard base64):
+{"account_number":"0","chain_id":"","fee":{"amount":[],"gas":"0"},"memo":"","msgs":[{"type":"sign/MsgSignData","value":{"data":"Y2xhaW06OXhRZVd2RzgxNmJVeDlFUGpIbWFUMjN5dlZNMlpXYnJycFpiOVB1c1ZGaW46MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhYTpDbGFpbTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=","signer":"osmo1example"}}],"sequence":"0"}
+
+SHA-256 of the signed bytes:
+09a87f23fa7dd8b180b992efb6fd8c4f1616844e230c8cb785495b211c397ea9
+```
+
+请把签名必须承诺的所有内容都放入载荷:受益人、对快照根的承诺以及领取程序 ID。如果缺少后两项,针对某一次部署或某一数据集的签名可能会被重放到另一个上。程序端使用 [`sol_secp256k1_recover`](/developers/docs/core/programs/syscall-reference) 系统调用:
+
+```rust
+// Sketch of the claim check. Helpers such as adr036_sign_doc, is_high_s,
+// compress, hash160, and hash_leaf are yours to implement. adr036_sign_doc must
+// return the exact compact, sorted-key bytes shown in the test vector above.
+let payload = format!(
+    "claim:{}:{}:{}",
+    beneficiary,               // Solana wallet that receives the tokens
+    hex(&roots_commitment),    // ties the signature to this snapshot
+    crate::ID,                 // ties the signature to this program
+);
+let digest = sha256(adr036_sign_doc(&cosmos_address, payload.as_bytes()).as_bytes());
+
+require!(!is_high_s(&signature), ClaimError::MalleableSignature);
+let key = secp256k1_recover(&digest, recovery_id, &signature)
+    .map_err(|_| ClaimError::BadSignature)?;
+
+// A Cosmos account address is RIPEMD160(SHA256(compressed public key)).
+require!(
+    hash160(&compress(&key.to_bytes())) == cosmos_address_bytes,
+    ClaimError::WrongSigner
+);
+require!(
+    verify_proof(root, hash_leaf(index, &cosmos_address_bytes, amount), &proof),
+    ClaimError::InvalidProof
+);
+```
+
+生产环境中的重要细节:
+
+- **在恢复之前拒绝 high-S 签名**,以确保每笔领取只有唯一一个有效签名。
+- **钱包未返回恢复 ID 时,两个都尝试。** 与一次失败的领取相比,恢复的开销很小。
+- **处理从未发送过交易的账户。** 它们的公钥不在链上,因此快照无法包含该公钥。请在叶子节点中提交一个占位密钥,并接受任何哈希与该地址匹配的恢复出的密钥。
+- **没有可用密钥的账户**,例如模块账户和 IBC 托管地址,无法签名。请将它们的余额转入国库,而不是让其无法领取。
+
+Sentinel 的分发器端到端地实现了这一流程,包括分片根和归属(vesting)。请参阅 [sentinel-solana](https://github.com/sentinel-official/sentinel-solana) 中的 `sentinel-programs/programs/distributor` 和 `distributor_adr036` crate。
+
+## 阶段 3:在 Solana 上启动 [#launching-on-solana]
+
+### 创建 SPL 代币
+
+[SPL 代币](/developers/docs/tokens)拥有一个[铸币账户(mint account)](/developers/docs/tokens#mint-account),用于定义代币的小数位数、供应控制和权限。请有意识地匹配迁移代币的精度,并确定你需要标准的 [Token Program](/developers/docs/references/terminology#token-program) 还是 [Token Extensions](/developers/docs/tokens/extensions),以获得转账手续费、元数据或合规控制等功能。
+
+```bash Terminal
+solana-keygen new --outfile migration-authority.json
+solana config set --keypair migration-authority.json
+solana config set --url mainnet-beta
+
+spl-token create-token --decimals 6 > token_address.txt
+```
+
+[mainnet-beta](/developers/docs/references/terminology#cluster) 是 Solana 的生产集群。在正式运行这些命令之前,请先在本地 validator 或 devnet 上演练完整的启动流程。
+
+既然无论如何都要部署领取程序,不妨考虑由该程序以确定性方式创建 mint,而不是通过 CLI keypair 创建:在一个 [PDA](/developers/docs/core/pda) 上初始化 mint,并由程序控制其权限,这样 mint 地址由你的程序推导而来,权限移交也成为明确的程序逻辑,而不是一个运营步骤。[创建代币程序示例](https://github.com/solana-foundation/program-examples/tree/main/tokens/create-token)展示了如何在程序代码中创建 mint。
+
+### 添加元数据
+
+如果没有[代币元数据](/developers/docs/tokens/metaplex),钱包和聚合器只会显示一串不透明的 mint 地址。请在引导用户前往新链之前解决这一问题。
+
+可以使用 [Metaplex Token Metadata program](/developers/docs/tokens/metaplex) 来附加元数据,它同时适用于 Token Program 和 Token-2022 创建的 mint;如果你使用 Token-2022 创建了 mint,也可以使用内置的[元数据扩展](/developers/docs/tokens/extensions/metadata)。如果你是通过脚本而不是 CLI 来启动,[创建代币铸币账户](/developers/docs/tokens/basics/create-mint)一文以代码形式演示了相同的步骤,并在末尾链接了这两种元数据方案。无论哪种方式,都会指向一个由你托管的 JSON 文件:
+
+```json
+{
+  "name": "Your Token Name",
+  "symbol": "TKN",
+  "description": "Migrated from CHAIN_NAME Cosmos chain to Solana.",
+  "image": "https://your-metadata-server.com/logo.png",
+  "external_url": "https://yourproject.com"
+}
+```
+
+### 谨慎地铸造供应量并锁定权限
+
+```bash Terminal
+spl-token create-account MINT_ADDRESS
+spl-token mint MINT_ADDRESS 1000000000
+spl-token authorize MINT_ADDRESS mint --disable
+spl-token authorize MINT_ADDRESS freeze --disable
+```
+
+mint 权限可以创建更多代币,freeze 权限可以冻结 token account。只有在你核实了供应量、金库托管和运营签名者之后,才应撤销这些[权限](/developers/docs/references/terminology#authority)。禁用它们是不可逆的操作。
+
+### 多签、代币列表与流动性
+
+- 将金库和迁移保管库的控制权转移到多签，例如 [Squads](https://squads.xyz)。
+- 提前桥接第一天所需的金库资产：原生 USDC 通过 Circle 的[跨链传输协议（Cross-Chain Transfer Protocol）](https://developers.circle.com/cctp)从 Cosmos（Noble）转入 Solana，其他资产则需要一条成熟的桥接路线，并且要先用小额转账演练过。
+- 在切换周之前，为运营钱包充入主网 SOL，用于部署、rent 和手续费支付账户，并查阅 [Solana Foundation 资助与融资页面](https://solana.org/grants-funding)，了解生态支持计划。
+- 将代币元数据提交到用户会依赖的交易平台和注册表。
+- 在迁移高峰到来之前，至少为一个重要的流动性场所注入初始流动性。
+
+## 第 4 阶段：智能合约 / 程序迁移 [#program-migration]
+
+合约重写本身请参阅 [CosmWasm 迁移指南](/developers/docs/migrate-to-solana/cosmos/cosmwasm)。在运维层面，这一阶段需要确定哪些链上实时状态必须保留，以及如何将其表示为 Solana 账户。
+
+### 为每个合约和模块分类
+
+```text
+Category A - Migrate with state
+Category B - Migrate logic only
+Category C - Deprecate
+Category D - Replace with native Solana equivalents
+```
+
+对于 A 类中的任何内容，请在编写迁移任务之前先设计目标[账户布局](/developers/docs/core/accounts)。Solana 程序是无状态的可执行文件，因此持久的余额、头寸、计划和配置必须存放在由相关程序拥有的账户中。
+
+### 归属（Vesting）迁移
+
+归属计划等财务义务需要精确处理。请明确导出它们，并初始化等效的 Solana 状态，而不是依赖临时的电子表格。在 [Anchor](/developers/docs/references/terminology#anchor)（一个用于 Solana 程序的 Rust 框架）中，`#[account]` 用于标记将被序列化到 Solana 账户中的结构体。
+
+```bash Terminal
+cat final_state.json | jq '.app_state.wasm.contracts' |   python3 extract_vesting.py > vesting_positions.json
+```
+
+```rust
+#[account]
+pub struct VestingSchedule {
+    pub recipient: Pubkey,
+    pub total_amount: u64,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+    pub claimed_amount: u64,
+    pub bump: u8,
+}
+```
+
+围绕该状态的程序需要两个指令：一个用于锁定代币的注资指令，以及一个只释放已随时间解锁部分的领取指令。
+
+- **`create_new_vest`：** 在写入计划之前先进行校验：金额大于零、`start_timestamp` 早于 `end_timestamp`，且接收方与导出的 Cosmos 数据一致。使用稳定的 seed（例如 `[b"vesting", recipient]`）初始化计划 [PDA](/developers/docs/core/pda)，存储 bump，将 `claimed_amount` 设为零，并在同一笔交易中将全部分配额转入由程序 PDA 权限拥有的保管库，这样计划就不可能在未注资的情况下存在。
+- **`claim_vest`：** 要求领取者签名并与 `schedule.recipient` 匹配，从 Clock sysvar 读取当前时间，并使用带检查的数学运算计算已归属金额：在时间戳之间进行线性插值，再加上你导出的任何 cliff 规则。支付 `vested - claimed_amount`，在通过 PDA 签名者从保管库转出之前先更新 `claimed_amount`，并拒绝没有新增归属的领取请求。
+
+你不必从零开始设计。Solana 开发者训练营的 [token-vesting 项目](https://github.com/solana-developers/developer-bootcamp-2024/tree/main/project-8-token-vesting)是一个可构建的 Anchor 程序，指令结构与此完全一致（创建计划账户，然后通过 Clock 驱动、带 cliff 处理的领取），而 Bonfida 的 [token-vesting 程序](https://github.com/Bonfida/token-vesting)是一个经过 Kudelski 审计、已部署在主网上的实现。如果你导出的计划是标准的 cliff 加线性形式，也可以考虑将其导入现有的归属产品，例如 [Jupiter Lock](https://lock.jup.ag) 或 [Streamflow](https://streamflow.finance)，而不是运营自定义程序。
+
+如果归属账户属于代币迁移的一部分，你也可以在领取本身中携带它们。Sentinel 的叶子节点包含流动金额、锁定金额以及归属计划的哈希。领取时，程序会支付流动部分，对照哈希校验计划，并为锁定部分开设一个归属账户，任何人都可以触发该账户向受益人释放已解锁的代币。较大的计划会先分块上传到缓冲账户，因为它们无法放入单笔交易。
+
+### NFT 迁移
+
+CW721 元数据与 Solana 的元数据比看起来更接近。CW721 代币通过 `token_uri` 指向链下 JSON（或在其元数据扩展中将相同字段存储在链上），这些字段遵循 OpenSea 风格的标准。[Metaplex JSON](https://www.metaplex.com/docs/smart-contracts/core/json-schema#json-schema-fields) 共享这些核心字段，因此 `name`、`description`、`image`、`animation_url`、`external_url` 和 `attributes` 通常可以原样沿用；格式良好的现有 `token_uri` 往往可以直接复用。
+
+请有意识地梳理差异：Metaplex JSON 还要求提供 `category` 以及 `properties.files` 数组，其中每个文件包含 URI 和 MIME 类型；版税配置从 JSON 中移出，改为链上版税设置，例如 Metaplex Core Royalties Plugin；而 `background_color` 和 `youtube_url` 等 CW721 独有字段没有直接对应项。在源链停止运行之前，请将你无法控制的任何元数据或媒体重新托管到持久存储上。
+
+- 在编写领取逻辑之前，先选定 [Solana NFT 或数字资产标准](/developers/docs/tokens/metaplex)。对于大型合集，[Bubblegum 压缩 NFT](https://www.metaplex.com/docs/smart-contracts/bubblegum-v2) 可让大规模铸造保持低成本（一百万个资产的总成本约为 5 SOL），但钱包和市场需要通过 DAS-API 索引器而不是普通的账户查询来读取它们，因此请先确认你的目标工具是否支持。
+- 当外部集成依赖来源信息和标识符时，请有意识地予以保留。
+- 采用与代币领取器相同的 Merkle 模式进行分发：将 CW721 所有权快照为 `{contract, token_id, owner, solana_address}` 叶子节点，发布根哈希，并让每位所有者领取对应 Solana 资产的铸造（对于压缩资产，领取指令通过 CPI 调用 Bubblegum 进行铸造）。
+
+### DeFi 头寸
+
+**流动性头寸：** 对 LP 余额以及迁移时需要兑现的资产比例进行快照。决定用户收到的是迁移后的 LP 头寸、底层资产，还是 Solana 上全新的流动性程序条目。
+
+**借贷：** 对抵押品、负债和风险状态进行快照。在迁移之前解决坏账和政策例外，以免把资不抵债的问题带入新环境。
+
+**委托与奖励：** 明确质押、待解绑以及已累积的奖励如何映射到 Solana 侧的产品。
+
+### 通常无法 1:1 迁移的内容
+
+- **验证者运维：** 迁移之后，你的应用不再拥有专属的验证者集合。
+- **IBC 通道与客户端状态：** 这些需要全新的跨链集成方案，而不是原样移植。
+- **模块内部实现：** Cosmos 模块参数和存储布局很少能干净地映射到 Solana 账户布局。
+- **索引器假设：** 仪表板和支持工具通常需要围绕 Solana 账户和日志构建新的读取模型。
+
+### 需要围绕其规划的 Solana 限制
+
+- **程序是无状态的：** 持久的迁移数据必须存放在账户中，而不是可执行文件内部。
+- **账户分配有成本：** 账户大小、rent 和扩容策略都会影响迁移设计和用户体验。
+- **交易大小有限：** 大型领取、证明载荷或扇出任务可能需要拆分到多个指令或批次中。
+- **每笔交易的计算量有限：** 开销较大的验证或多程序流程需要在正式上线前进行预算和性能分析。
+- **运维任务必须可重启：** 大规模迁移应假定会出现重试、部分完成，并支持可恢复的执行。
+- **读取模型通常转移到链下：** 仪表板、审计和支持工具通常依赖已索引的账户数据，而不是链上查询入口。
+
+## 第 5 阶段：治理迁移 [#governance-migration]
+
+[Realms](https://realms.today) 是 Solana 上主要的 DAO 和金库管理界面。它构建在 Solana 治理程序 [SPL Governance](https://github.com/solana-labs/solana-program-library/tree/master/governance) 之上，提供提案工作流、投票配置、DAO 金库，以及针对金库转账和[程序升级](/developers/docs/core/programs/program-deployment)等操作的受治理执行。
+
+如果你的 Cosmos 链曾使用链上治理来进行意向表达、金库控制或升级审批，那么最接近的 Solana 原生去处通常是一个 Realm 加上一个或多个受治理的金库。这种迁移并非一一对应：Cosmos 治理控制的是链状态，而 Solana 治理通常控制的是资产、程序权限和运营工作流。
+
+| Cosmos 模型 | Solana 对应方案 |
+| --- | --- |
+| 文本提案 | Snapshot 或其他链下治理流程 |
+| 参数变更 | 受治理的管理程序，或由多签控制的程序权限 |
+| 升级提案 | Squads 或类似的受控升级权限流程 |
+| 社区池 | Realms 或金库多签 |
+
+### Realms 与 Squads 对比
+
+两者都被描述为金库管理，因此很容易混淆。它们解决的是不同的问题：
+
+- **[Realms](https://realms.today) 是按代币加权的治理。** 投票权来自存入 Realm 的社区（或理事会）代币，提案由代币持有者投票表决，通过的提案会在链上执行其指令。它最接近 Cosmos 的 `x/gov` 模块和社区池。
+- **[Squads](https://squads.xyz) 是一种多签。** 一小组具名成员的密钥按 M-of-N 阈值批准交易，不涉及代币投票。它是用于运营托管的工具：日常金库操作、程序升级权限，以及铸造或冻结权限。
+
+大多数团队最终会两者并用：社区层面的决策和社区金库放在 Realm 中，而运营权限和工作资金则放在一个 Squads 多签中，该多签本身向 DAO 负责。
+
+### 如何干净利落地迁移治理
+
+- 在代币发行之前或同时在 Realms 中创建新的 DAO，这样金库控制权和程序权限就不会在临时签名者手中停留超过必要的时间。
+- 决定治理权力来自迁移后的社区代币、理事会代币，还是由规模较小的理事会处理紧急运营事务的双重结构。
+- 有意识地将金库资产、铸造权限、冻结权限和升级权限转入受治理的账户，而不是留在部署者钱包中。
+- 将重复出现的 Cosmos 提案类型改写为明确的 Solana 操作：金库转账、通过管理程序进行的参数更新，以及通过受治理执行进行的程序升级。
+
+### 实际映射
+
+升级权限是指被允许替换可升级 Solana 程序可执行代码的签名者。在该权限转入治理之后，Cosmos 的软件升级提案通常会变成 Solana 的程序升级提案。金库和社区池的决策通常会变成由受治理钱包执行的 Realms 金库提案。
+
+主要的设计抉择是谁可以提案、谁可以否决。许多迁移出于安全考虑，会先从由理事会控制的 Realm 开始，待代币、金库和程序权限在 Solana 上都安顿好之后，再逐步扩展到更广泛的代币投票。
+
+## 第 6 阶段：用户迁移与沟通 [#user-migration]
+
+### 沟通计划
+
+这是你在[规划与公告](#planning-announcement)阶段起草的计划，现在按真实日期执行。第 0 天是公开公告日。
+
+| 渠道 | 时间 | 目的 |
+| --- | --- | --- |
+| 博客文章 | 第 0 天 | 完整的原因说明、时间线和迁移机制 |
+| Discord、Telegram、X | 第 0 天 | 简短公告和定期提醒 |
+| 电子邮件 | 第 0 天 | 直接通知已知用户和合作伙伴 |
+| 网站、应用和浏览器横幅 | 第 0 天至停链 | 持续显示的倒计时，以及指向权威迁移信息页面的链接 |
+| 验证者与交易所对接 | 公开发布之前 | 运营预先通知和切换协调 |
+
+### 迁移门户要求
+
+- 在同一流程中连接 Cosmos 和 Solana 钱包。在 Solana 一侧，[wallet-adapter](https://github.com/anza-xyz/wallet-adapter) 是成熟的 React 集成方案，而 [@solana/kit react-app 示例](https://github.com/anza-xyz/kit/tree/main/examples/react-app)展示了基于较新的 wallet-standard hooks 构建的完整连接与登录流程。
+- 根据权威快照显示资格和可领取金额。
+- 支持你所选择的地址关联方式：显示预先登记的目标地址，或为[签名领取](#address-linking)向 Cosmos 钱包请求 ADR-036 签名。
+- 提供状态跟踪、交易签名和用户可见的审计轨迹。
+
+该门户是[代币迁移架构](#token-migration-architecture)中领取程序的前端：它在已发布的领取文件中查找用户的叶子节点，获取 Merkle 证明，提交领取交易，并将生成的签名作为审计轨迹展示出来。
+
+### 交易所协调
+
+托管平台需要新的 mint 地址、兑换比例、切换日期、测试交易以及一位真正的技术联系人。大型交易所通常比你的社区需要更长的通知时间。
+
+## 第 7 阶段：退役 Cosmos 基础设施 [#decommissioning]
+
+### 先盘点所有内容
+
+在 Solana 上，[RPC](/developers/docs/rpc) 服务向钱包、索引器、仪表板和支持工具提供账户和交易数据。在 Solana 侧的产品成为权威数据源期间，请保留足够的 Cosmos RPC、LCD、gRPC 和浏览器基础设施在线，以便用户核实历史记录。
+
+```text
+Validators:
+  - primary validator
+  - sentry nodes
+  - seed nodes
+
+API and RPC:
+  - public RPC
+  - LCD or REST
+  - gRPC
+  - websocket
+
+Indexers and explorers:
+  - Mintscan, Big Dipper, internal explorer
+
+Relayers:
+  - Hermes or Go Relayer instances
+
+Storage and DNS:
+  - databases
+  - snapshots
+  - subdomains
+```
+
+### 关停前先归档
+
+```bash Terminal
+tar -czf chain-archive-final-$(date +%Y%m%d).tar.gz ~/.chain/
+aws s3 cp chain-archive-final-*.tar.gz s3://your-archive-bucket/
+
+chaind export --height=HALT_HEIGHT > final_state_archive.json
+gzip final_state_archive.json
+aws s3 cp final_state_archive.json.gz s3://your-archive-bucket/
+```
+
+这些归档对于法律支持、用户争议、金库可审计性和历史核验都很重要。
+
+### 退役顺序
+
+1. 停止中继器。
+2. 停止验证者并导出最终状态。
+3. 让只读的 RPC 或 LCD 服务保持运行足够长的时间，以便用户和浏览器查询历史记录。
+4. 将旧的应用域名重定向到新的 Solana 产品。
+5. 将旧基础设施转入明确的归档或退役状态，而不是悄无声息地关停。
+
+### 注册表和 DNS 清理
+
+- 更新 chain-registry 和公开文档，将该链标记为已退役。
+- 通知中继器运营者和交易对手方。
+- 按已知的时间表重定向或退役旧的 RPC、LCD 和应用域名。
+- 在可能的情况下，在市场数据平台中将旧的代币标识符标记为已弃用。
+
+## 完整迁移清单 [#full-migration-checklist]
+
+### 决策与规划
+
+- 在内部就目标链、迁移范围和停链窗口达成一致。
+- 完成法律审查和资产盘点。
+- 将合约和模块分类为迁移、替换或弃用。
+- 审计 IBC 通道、中继器、交易对手方、验证者以及交易所依赖项。
+
+### 社区与沟通
+
+- 在具有约束力的治理行动之前发布论坛说明，阐明原因。
+- 在公众涌入之前，与交易所、验证者、中继器和交易对手方进行协调。
+- 发布包含确切日期和区块高度的重复提醒时间表。
+
+### Cosmos 关停
+
+- 在各验证者之间设定并核实停链高度。
+- 暂停中继器，并在需要时解除 IBC。
+- 导出最终状态，并得出权威的余额和权益账本。
+- 将节点数据和状态产物归档到持久存储。
+
+### SPL 发行与迁移机制
+
+- 创建代币 mint、元数据、金库账户和多签控制层。
+- 确认“停链并领取”是正确的路径；并将其与 [IBC 桥](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge)进行比较。
+- 选择地址关联方式：预先登记、签名领取，或两者兼用。
+- 在发行之前确定未领取代币的处理政策。
+- 部署并演练领取或桥接程序。
+
+### 治理迁移
+
+- 在移交关键权限之前，创建新的 Realm、理事会和受治理的金库账户。
+- 将铸造权限、冻结权限、金库控制权和程序升级权限转入所选的治理系统。
+- 确定在过渡期间哪些操作需要代币投票、理事会批准或多签执行。
+
+### 程序与产品迁移
+
+- 有意识地重建归属、托管和奖励等有状态的义务。
+- 针对 Solana 钱包和交易语义重写前端和支持工具。
+
+### 迁移后运营
+
+- 监控领取完成率和支持队列。
+- 发布迁移后报告，包含总数、截止日期和剩余代币政策。
+- 按公开的时间表退役或归档剩余的 Cosmos 基础设施。
+
+## 向其他团队学习 [#learn-from-others]
+
+#### 以往迁移中行之有效的做法
+
+- 设有公开截止日期并与交易所协调的单向迁移窗口，营造了紧迫感，也带来了较高的完成率。
+- 公开的征求方案（RFP）或评估流程为社区提供了真正的决策框架，而不是含糊其辞的公告。
+- 60 至 90 天的较长通知期减少了滞留余额和支持工作的混乱。
+- 归档链状态保留了可审计性和历史支持数据。
+
+#### 失败的做法
+
+- 通知窗口过短，导致相当数量的供应量滞留。
+- 跳过交易所协调，使托管用户被落下。
+- 未能归档状态的团队丢失了余额和协议历史的权威记录。
+
+## 案例研究：Sentinel [#case-study-sentinel]
+
+Sentinel 在自己的 Cosmos SDK 链上运行去中心化 VPN，并正通过这条路径将其迁移到 Solana。代码在 [sentinel-solana](https://github.com/sentinel-official/sentinel-solana) 中开源，这是一个包含程序、Go SDK、客户端、守护进程和快照工具的 monorepo。撰写本指南时尚未发布主网部署，因此请查看该仓库了解当前状态。
+
+### 他们构建了什么
+
+- **一个 dVPN 程序**，取代了该链的节点、提供商、套餐和订阅模块，并在用户与节点之间使用托管支付通道。
+- **一个分发程序**，从 Token-2022 保管库中发放最终快照对应的代币，支持签名领取、128 个分片的 Merkle 根、每个分片一个领取位图，以及在叶子节点中携带归属信息。
+- **一个 Go 语言编写的快照工具**，根据验证者集合验证停链状态的真实性，并将每个叶子节点与总供应量进行核对。
+- **一个 Go 客户端**，每次构建时根据程序的 IDL 生成，供 SDK 和守护进程通过 solana-go 使用。
+
+### 值得借鉴的设计选择
+
+- **无需预先登记。** 持有者在快照之后用其 Cosmos 密钥签名，该签名确定 Solana 受益人，因此可以由其他人支付交易费用。
+- **能够自我检查的部署流程。** 最后的创世步骤会拒绝执行，除非根哈希与预期承诺一致、保管库中恰好持有可领取总量、保管库加金库等于 mint 供应量，并且铸造权限和冻结权限都已被撤销。
+- **仅可在最终确认前进行更正。** 总额和位图可在设置阶段修正。最终步骤完成后,任何管理员指令都无法更改领取记录。程序的升级权限仍然存在,因此请将其交由多签钱包持有。

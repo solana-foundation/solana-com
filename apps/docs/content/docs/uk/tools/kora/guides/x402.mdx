@@ -1,617 +1,237 @@
 ---
 title: Інтеграція x402 з Kora
 description:
-  Дізнайтеся, як інтегрувати протокол платежів x402 з інфраструктурою
-  безгазового підписування Solana від Kora, забезпечуючи мікроплатежі за доступ
-  до API без комісій за газ.
+  Використовуйте Kora як підписувача Solana та платника комісій із примусовим дотриманням політик за фасилітатором x402 V2.
 ---
 
-## Що ви створите
+Kora може забезпечити рівень підпису Solana, політик транзакцій і спонсорування комісій
+за [фасилітатором x402 V2](/developers/docs/tools/x402-facilitator). Фасилітатор
+реалізує HTTP API x402, а Kora перевіряє, підписує та надсилає платіжні
+транзакції, які він приймає.
 
-Цей посібник проведе вас через впровадження повної інтеграції x402 (HTTP 402
-Payment Required) з Kora — інфраструктурою безгазового підписування Solana.
-Після завершення ви матимете робочу систему, де:
+Цей посібник запускає еталонний фасилітатор Kora у Solana Devnet. Це
+середовище розробки для тестування інтеграції, а не продакшн-розгортання.
 
-- API можуть стягувати мікроплатежі за доступ, використовуючи протокол x402
-- Користувачі платять у USDC без необхідності мати SOL для комісій за газ
-- Kora обробляє всі комісії за транзакції як безгазовий фасилітатор
-- Платежі розраховуються атомарно в блокчейні Solana
+## Архітектура
 
-Кінцевим результатом буде повністю функціональний API, захищений платежами:
-
-```shell
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-X402 + KORA PAYMENT FLOW DEMONSTRATION
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-[1/4] Initializing payment signer
-  → Network: solana-devnet
-  → Payer address: BYJV...TbBc
-  ✓ Signer initialized
-
-[2/4] Attempting to access protected endpoint without payment
-  → GET http://localhost:4021/protected
-  → Response: 402 Payment Required
-  ✅ Status code: 402
-
-[3/4] Accessing protected endpoint with x402 payment
-  → Using x402 fetch wrapper
-  → Payment will be processed via Kora facilitator
-  → Transaction submitted to Solana
-  ✅ Status code: 200
-
-[4/4] Processing response data
-  ✓ Payment response decoded
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-SUCCESS: Payment completed and API accessed
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-Response Data:
-{
-    "data": {
-        "message": "Protected endpoint accessed successfully",
-        "timestamp": "2025-09-25T20:14:04.242Z"
-    },
-    "status_code": 200,
-    "payment_response": {
-        "transaction": "5ULZpdeThaMAy6hcEGfAoMFqJqPpCtxdCxb6JYUV6nA4x8Lk2hKEuzofGUPoe1pop6BdWMSmF5oRPrXsbdWmpruf",
-        "success": true,
-        "network": "solana-devnet"
-    }
-}
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Kora
+    participant Solana
+    Client->>API: GET /protected
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Client->>API: GET /protected with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator->>Kora: signTransaction
+    Kora->>Kora: Enforce transaction policy
+    Kora-->>Facilitator: Validated transaction
+    Facilitator-->>API: Payment is valid
+    API->>Facilitator: POST /settle
+    Facilitator->>Kora: signAndSendTransaction
+    Kora->>Solana: Sign as fee payer and submit
+    Solana-->>Kora: Transaction signature
+    Kora-->>Facilitator: Transaction signature
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the resource and PAYMENT-RESPONSE
 ```
 
-## Що таке x402?
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="19582a9b9856">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-light.svg" alt="x402 with Kora" />
 
-[x402](https://www.x402.org/) — це відкритий стандарт платежів, який забезпечує
-безперебійні мікроплатежі за доступ до API. Замість традиційних моделей підписки
-або API-ключів, x402 дозволяє серверам стягувати плату за окремі виклики API,
-створюючи справжню інфраструктуру оплати за використання.
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856.svg" alt="x402 with Kora" />
 
-Ключові переваги x402:
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm-light.svg" alt="x402 with Kora" />
 
-- **Миттєві мікроплатежі**: Платіть частки цента за кожен виклик API
-- **Дозволяє AI-агентам оплачувати виклики API**: Оплачуйте виклики API за
-  допомогою AI-агентів
-- **Без підписок**: Користувачі платять лише за те, що використовують
-- **Web3 платежі**: Прозорі, верифіковані платежі в ланцюзі
-- **Стандартний HTTP**: Працює з існуючою веб-інфраструктурою, використовуючи
-  код статусу HTTP 402, коли потрібна оплата
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/19582a9b9856-sm.svg" alt="x402 with Kora" />
+</div>
 
-Сервери, що використовують x402 для вимагання мікроплатежів за доступ до API,
-повертатимуть код статусу HTTP 402, коли потрібна оплата. Для доступу до
-захищених точок доступу клієнти повинні передати дійсний платіж серверу в
-заголовку `X-PAYMENT`. x402 покладається на "Фасилітаторів" для перевірки та
-розрахунку транзакцій, щоб серверам не потрібно було безпосередньо взаємодіяти з
-блокчейн-інфраструктурою.
+<p className="sol-caption">x402 з Kora</p>
 
-### Розуміння фасилітаторів
+Чотири ролі застосунку залишаються окремими:
 
-Фасилітатори є важливим компонентом екосистеми x402. Вони діють як
-спеціалізовані сервіси, які абстрагують блокчейн-платежі від імені API-серверів.
+- **Клієнт** обирає платіжну вимогу та підписує платіжну
+  авторизацію.
+- **Сервер ресурсів** визначає ціну маршруту та виконує його лише після успішної
+  верифікації та розрахунку.
+- **Фасилітатор** надає ендпоінти x402 `/supported`, `/verify` і `/settle`.
+- **Kora** підписує лише транзакції, дозволені його політикою, і може спонсорувати
+  комісії мережі Solana за них.
 
-**Що роблять фасилітатори:**
+Kora не замінює протокол x402. Це межа підпису та політик, яку
+використовує ця реалізація фасилітатора.
 
-- **Перевіряють платежі**: Валідують, що платіжні дані клієнта правильно
-  сформовані та достатні
-- **Абстрагують складність**: Усувають необхідність для серверів безпосередньо
-  взаємодіяти з блокчейн-інфраструктурою (підписування та оплата мережевих
-  комісій)
-- **Здійснюють розрахунки транзакцій**: Надсилають валідовані транзакції до
-  Solana (або інших мереж)
+## Запуск еталонного фасилітатора
 
-У нашій демонстрації ми створюємо фасилітатор, який використовує Kora для
-перевірки та здійснення розрахунків транзакцій (детальніше нижче).
-
-## Що таке Kora?
-
-Kora — це вузол підписування Solana, який надає послуги підписування та
-безгазових транзакцій. Він дозволяє застосункам абстрагувати плату за газ,
-надаючи користувачам можливість сплачувати вартість транзакцій токенами,
-відмінними від SOL, або повністю спонсорувати комісії.
-
-Ключові можливості Kora:
-
-- **Безгазові транзакції**: Користувачам не потрібен SOL для виконання
-  транзакцій
-- **Абстракція комісій**: Сплата комісій у USDC або інших SPL-токенах
-- **JSON-RPC інтерфейс**: Простий HTTP API для обробки транзакцій
-- **Гнучкі підписувачі**: Підтримка кількох бекендів підписування (пам'ять,
-  Vault, Turnkey, Privy)
-- **Механізм політик**: Детальний контроль валідації транзакцій та політик
-  комісій
-
-У контексті x402 Kora є ідеальним бекендом для фасилітаторів: вона обробляє
-мережеві комісії, підписує транзакції та валідує їх. Оскільки Kora інтроспектує
-кожну транзакцію перед підписанням, вузли Kora забезпечують додатковий рівень
-безпеки та більш точний контроль валідації транзакцій та політик комісій.
-
-## Огляд архітектури
-
-Наша інтеграція x402 + Kora складається з чотирьох взаємопов'язаних компонентів
-із повним циклом запит/відповідь:
-
-Повний цикл оплати:
-
-1. Клієнт запитує захищений ресурс → API повертає 402 Payment Required
-2. Клієнт створює платіжну транзакцію за допомогою обгортки x402 fetch (яка
-   формує Solana-транзакцію з інструкцією платежу)
-3. Клієнт надсилає платіж до Facilitator для перевірки
-4. Facilitator валідує через Kora, яка підписує та відправляє до Solana
-5. Транзакція підтверджується в блокчейні, Facilitator сповіщає API
-6. API повертає захищений контент з квитанцією про оплату до Клієнта
-
-### Розбивка компонентів
-
-1. **Kora RPC-сервер** (порт 8080)
-   - Основний сервіс безгасових транзакцій
-   - Обробляє підпис транзакцій як платник комісій
-   - Валідує транзакції відповідно до налаштованих політик
-
-2. **Обгортка/проксі-сервер Facilitator** (порт 3000)
-   - Адаптує Kora до протоколу x402
-   - Реалізує ендпоїнти `/verify`, `/settle` та `/supported`
-   - Виконує перетворення між форматами даних x402 та Kora
-
-3. **Захищений API** (порт 4021)
-   - Демонстраційний API-сервер з ендпоїнтами, що потребують оплати
-   - Використовує проміжне ПЗ x402-express для обробки платежів
-   - Повертає дані тільки після успішної оплати
-
-4. **Клієнтський додаток**
-   - Демонструє використання обгортки x402 fetch
-   - Підписує транзакції приватним ключем користувача
-
-Багатокомпонентний підхід може здаватися складним, але він відображає реальні
-продакшн-системи, де обробка платежів, обслуговування API та клієнтські додатки
-є окремими завданнями.
-
-## Передумови
-
-Перед початком переконайтеся, що у вас є:
-
-- [**Rust**](https://www.rust-lang.org/tools/install) (остання стабільна версія)
-- [**Node.js**](https://nodejs.org/en/download) (LTS або новіша)
-- [**Kora CLI**](https://github.com/solana-foundation/kora/releases/latest)
-  (остання версія - `cargo install kora-cli`)
-- [**pnpm**](https://pnpm.io/installation) (остання версія)
-- Базове розуміння
-  [Solana-транзакцій](https://solana.com/docs/core/transactions) та
-  [SPL-токенів](https://solana.com/docs/tokens)
-
-## Налаштування проєкту
-
-### Крок 1: Клонуйте та зберіть Kora
-
-> **Важливо:** Гілка `main` Kora є інтеграційною гілкою і може містити
-> невипущені або бета-зміни. Завжди використовуйте останній стабільний реліз. Ви
-> можете знайти останній стабільний реліз на
-> [сторінці релізів Kora](https://github.com/solana-foundation/kora/releases).
+Вам потрібні Git, Node.js із pnpm (скрипти демо викликають pnpm) і CLI `kora`
+([встановлення](/developers/docs/tools/kora/getting-started/installation)). Клонуйте
+найновіший стабільний випуск Kora та перейдіть до демо x402:
 
 ```bash
-# Clone the repository
-git clone https://github.com/solana-foundation/kora.git
-cd kora
-
-# Checkout the latest stable tag
-git checkout v2.0.5
-
-# Build and install Kora
-just install
-```
-
-Це встановлює бінарний файл `kora` у вашу систему, який ми використаємо для
-запуску RPC-сервера.
-
-### Крок 2: Перейдіть до демонстраційного каталогу
-
-```bash
-cd examples/x402/demo
-```
-
-### Крок 3: Встановіть залежності
-
-Встановіть залежності Node.js для всіх демонстраційних компонентів:
-
-```bash
-# Install dependencies for all components (facilitator, API, and client)
-pnpm run install:all
-```
-
-Цей скрипт встановлює залежності для:
-
-- Сервісу-обгортки фасилітатора
-- Захищеного API-сервера
-- Демонстраційного клієнтського додатка
-
-### Крок 4: Налаштуйте середовище
-
-Демонстрація включає файл `.env.example` з необхідними змінними середовища.
-Спочатку налаштуймо базову конфігурацію:
-
-```bash
-# Copy the example environment file
+git clone --branch v2.0.5 --depth 1 https://github.com/solana-foundation/kora.git
+cd kora/examples/x402/demo
 cp .env.example .env
-```
-
-Тепер вам потрібно згенерувати або надати keypair для демонстрації. Виконайте
-наступну команду для генерації keypair:
-
-```bash
+pnpm run install:all
 pnpm run setup
 ```
 
-Це згенерує keypair та додасть їх до файлу `.env`:
-
-- `KORA_SIGNER_ADDRESS` - Адреса підписувача Kora
-- `KORA_SIGNER_PRIVATE_KEY` - Приватний ключ підписувача Kora
-- `PAYER_ADDRESS` - Адреса платника, який оплачуватиме доступ до захищеного API
-- `PAYER_PRIVATE_KEY` - Приватний ключ платника
-
-### Крок 5: Оновіть конфігураційні файли
-
-#### kora.toml
-
-Файл `kora/kora.toml` налаштовує RPC-сервер Kora. Вам не потрібно вносити зміни
-до цього файлу, але ви можете перевірити наступні налаштування:
-
-1. **Токен оплати**: Переконайтеся, що Devnet USDC mint знаходиться у списку
-   дозволених:
-
-```toml
-allowed_tokens = [
-    "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", # USDC devnet
-]
-```
-
-2. **Автентифікація API**: Демонстрація використовує API-ключ для доступу до
-   Kora. Він повинен відповідати `KORA_API_KEY` у файлі `.env`:
-
-```toml
-[kora.auth]
-api_key = "kora_facilitator_api_key_example"
-```
-
-3. **Політика оплати комісії**: Налаштована для обмеження підписання небажаних
-   транзакцій за допомогою детальних елементів керування:
-
-```toml
-[validation.fee_payer_policy.system]
-allow_transfer = false
-allow_assign = false
-allow_create_account = false
-allow_allocate = false
-
-[validation.fee_payer_policy.system.nonce]
-allow_initialize = false
-allow_advance = false
-allow_authorize = false
-allow_withdraw = false
-
-[validation.fee_payer_policy.spl_token]
-allow_transfer = false
-allow_burn = false
-allow_close_account = false
-allow_approve = false
-allow_revoke = false
-allow_set_authority = false
-allow_mint_to = false
-allow_initialize_mint = false
-allow_initialize_account = false
-allow_initialize_multisig = false
-allow_freeze_account = false
-allow_thaw_account = false
-
-[validation.fee_payer_policy.token_2022]
-allow_transfer = false
-allow_burn = false
-allow_close_account = false
-allow_approve = false
-allow_revoke = false
-allow_set_authority = false
-allow_mint_to = false
-allow_initialize_mint = false
-allow_initialize_account = false
-allow_initialize_multisig = false
-allow_freeze_account = false
-allow_thaw_account = false
-```
-
-4. **Дозволені програми**: Переконайтеся, що System Program, Token Program,
-   Associated Token Program та Compute Budget Program знаходяться в списку
-   дозволених:
-
-```toml
-allowed_programs = [
-    "11111111111111111111111111111111",             # System Program
-    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",  # Token Program
-    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", # Associated Token Program
-    "ComputeBudget111111111111111111111111111111",  # Compute Budget Program
-]
-```
-
-#### signers.toml
-
-Файл `kora/signers.toml` налаштовує підписувача Kora. Вам не потрібно вносити
-зміни до цього файлу, але ви можете перевірити наступні параметри:
-
-1. **Змінна середовища підписувача**: Переконайтеся, що змінна середовища
-   підписувача `private_key_env` встановлена на `KORA_SIGNER_PRIVATE_KEY`
-   (відповідає назві змінної середовища у файлі `.env`).
-
-```toml
-[[signers]]
-name = "main_signer"
-type = "memory"
-private_key_env = "KORA_SIGNER_PRIVATE_KEY"
-weight = 1
-```
-
-### Крок 6: Поповнення облікових записів
-
-#### Devnet SOL
-
-Нашій адресі підписувача Kora знадобляться SOL для оплати комісій за транзакції.
-Ви можете отримати devnet SOL на адресу підписувача Kora за допомогою Solana
-CLI:
+`pnpm run setup` генерує keypair підписувача Kora (`KORA_SIGNER_ADDRESS` і
+`KORA_SIGNER_PRIVATE_KEY`) та keypair платника (`PAYER_ADDRESS` і
+`PAYER_PRIVATE_KEY`) і додає їх до `.env`. Файл демо `kora/signers.toml`
+читає секрет підписувача з `KORA_PRIVATE_KEY`, тому додайте цю змінну до `.env`
+із тим самим значенням, що й `KORA_SIGNER_PRIVATE_KEY`:
 
 ```bash
-# Airdrop SOL
-solana airdrop 1 <KORA_SIGNER_ADDRESS> --url devnet
+KORA_PRIVATE_KEY=<value of KORA_SIGNER_PRIVATE_KEY>
 ```
 
-Альтернативно, ви можете використати [Solana Faucet](https://faucet.solana.com/)
-для отримання SOL на адресу підписувача Kora.
+Поповніть адресу підписувача Kora за допомогою SOL у Devnet із
+[Solana Faucet](https://faucet.solana.com), щоб він міг спонсорувати комісії за транзакції.
 
-#### Devnet USDC
+<Danger>
+  **Використовуйте одноразового підписувача Devnet**
 
-Ваш `PAYER_ADDRESS`, встановлений у файлі `.env`, потребуватиме USDC для оплати
-комісій за транзакції.
+Демо завантажує підписувача Kora зі змінної середовища. Не розміщуйте
+продакшн-ключ підпису в цьому демо та не комітьте файл `.env`.
 
-Отримайте Devnet USDC з [Circle's Faucet](https://faucet.circle.com/).
-Переконайтеся, що вибрали "Solana Devnet" та використали свій `PAYER_ADDRESS`
-для запиту USDC.
+</Danger>
 
-## Запуск демонстрації
-
-Вам знадобляться чотири вікна терміналу для запуску всіх компонентів з
-директорії `examples/x402/demo`.
-
-### Термінал 1: Запуск RPC-сервера Kora
-
-Виконайте наступну команду для запуску RPC-сервера Kora:
+Запустіть Kora і фасилітатор в окремих терміналах:
 
 ```bash
+# Terminal 1: Kora on port 8080, using Devnet RPC
 pnpm run start:kora
-```
 
-Ви побачите серію логів, що вказують на роботу RPC-сервера Kora, включаючи:
-
-```
-INFO kora_lib::rpc_server::server: RPC server started on 0.0.0.0:8080, port 8080
-```
-
-### Термінал 2: Запуск фасилітатора
-
-Виконайте наступну команду для запуску фасилітатора:
-
-```bash
+# Terminal 2: the x402 facilitator on port 3000
 pnpm run start:facilitator
 ```
 
-Ви побачите:
+> **Примітка:** У демо x402 немає `docker-compose.yml` у версії `v2.0.5`.
+> Процес `docker compose up --build` однією командою існує лише в `main` і в
+> пререлізному тезі `v2.2.0-beta.8`.
 
-```
-Server listening at http://localhost:3000
-```
-
-### Термінал 3: Запуск захищеного API
-
-Виконайте наступну команду для запуску захищеного API:
+Коли обидва сервери запущено, перегляньте заявлені можливості фасилітатора з іншого терміналу:
 
 ```bash
-pnpm run start:api
+curl http://127.0.0.1:3000/supported
 ```
 
-Ви повинні побачити:
+У відповіді мають бути вказані версія x402 `2`, схема `exact` і
+ідентифікатор мережі Devnet у форматі CAIP-2:
 
-```
-Server listening at http://localhost:4021
-```
-
-### Термінал 4: Запуск демонстраційного клієнта
-
-```bash
-pnpm run demo
-```
-
-## Розуміння реалізації
-
-Ось що відбувається під час успішного процесу оплати:
-
-1. **Запит клієнта** → API повертає 402 з вимогами до оплати
-2. **Створення платежу** → Клієнт створює транзакцію Solana з платежем
-3. **Відправлення платежу** → Клієнт надсилає запит на сервер з платежем у
-   заголовку `X-PAYMENT`
-4. **Верифікація** → Посередник перевіряє через `signTransaction` Kora
-5. **Розрахунок** → Посередник здійснює розрахунок через
-   `signAndSendTransaction` Kora (надсилаючи транзакцію платежу до Solana)
-6. **Доступ надано** → Посередник повертає підпис транзакції, а API повертає
-   захищений контент із квитанцією про оплату
-
-![Потік транзакцій](/assets/docs/tools/kora/x402-protocol-flow.png)
-
-_Джерело: [x402 GitHub](https://github.com/coinbase/x402/)_
-
-Давайте детальніше розглянемо, як працює кожен компонент:
-
-- **Kora RPC** (Порт 8080): Обробляє підписання транзакцій без комісій
-- **Посередник** (Порт 3000): З'єднує протокол x402 з Kora
-- **Захищене API** (Порт 4021): Ваша монетизована кінцева точка API
-- **Клієнт**: Демонструє автоматичний потік платежів
-
-### Проксі-сервер посередника
-
-Посередник працює на порту 3000. Це сервер, який обробляє комунікацію з Solana
-(у нашому випадку через Kora). Він використовується для верифікації та
-розрахунку платежів x402.
-
-Посередник (`facilitator/src/facilitator.ts`) є мостом між протоколом x402 та
-Kora RPC. Він реалізує три ключові кінцеві точки:
-
-#### 1. Кінцева точка `/verify`
-
-Ця кінцева точка:
-
-- Отримує корисне навантаження платежу x402 від сервера захищеного API
-- Витягує транзакцію Solana за допомогою допоміжних функцій x402
-- Використовує `signTransaction` Kora для перевірки дійсності без трансляції
-- Повертає статус верифікації, `isValid`
-
-#### 2. Кінцева точка `/settle`
-
-Ця кінцева точка:
-
-- Отримує платіжний пейлоад x402 після того, як платіж був перевірений кінцевою
-  точкою `/verify`
-- Використовує `signAndSendTransaction` від Kora для підпису та трансляції
-  транзакції
-- Повертає підпис транзакції як підтвердження розрахунку
-
-#### 3. Кінцева точка `/supported`
-
-Ця кінцева точка фактично рекламує можливості фасилітатора, включаючи:
-
-- Підтримувану версію x402
-- Схему оплати (точні платежі)
-- Мережу (solana-devnet)
-- Адресу платника комісії, яку ми отримуємо від Kora за допомогою методу
-  `getPayerSigner`
-
-### Захищений API
-
-API-сервер (`api/src/api.ts`) використовує проміжне програмне забезпечення
-x402-express для захисту кінцевих точок:
-
-```typescript
-app.use(
-  paymentMiddleware(
-    KORA_PAYER_ADDRESS, // Where payments should go
+```json
+{
+  "kinds": [
     {
-      "GET /protected": {
-        price: "$0.0001", // Price in USD
-        network: NETWORK // solana-devnet
+      "x402Version": 2,
+      "scheme": "exact",
+      "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+      "extra": {
+        "feePayer": "<KORA_SIGNER_ADDRESS>"
       }
-    },
-    {
-      url: FACILITATOR_URL // Our facilitator wrapper
     }
-  )
-);
+  ]
+}
 ```
 
-Проміжне програмне забезпечення:
+Kora прослуховує порт `8080`, а фасилітатор — порт `3000` на всіх мережевих
+інтерфейсах; команди на цій сторінці звертаються до них за адресою `127.0.0.1`. Підписувач
+Kora сплачує комісії реальними SOL у Devnet, тому закрийте обидва порти файрволом від інших
+машин, поки працює демо. Зупиніть кожен процес за допомогою `Ctrl+C`.
 
-- Перехоплює запити до захищених кінцевих точок (у нашому випадку кінцева точка
-  `/protected`)
-- Повертає статус 402, якщо платіж відсутній
-- Перевіряє та обробляє платежі через фасилітатора
-- Дозволяє доступ після успішного платежу
+## Підключення сервера ресурсів
 
-Хоча ми використовуємо Express, бібліотека x402 включає підтримку проміжного
-програмного забезпечення для багатьох поширених фреймворків. Додаткову
-інформацію дивіться у
-[Пакетах x402 TypeScript](https://github.com/coinbase/x402/tree/main/typescript/packages).
+Налаштуйте сервер ресурсів x402 на використання локального фасилітатора та публічної адреси
+підписувача Kora як одержувача:
 
-### Клієнтський застосунок
-
-Клієнт (`client/src/index.ts`) демонструє, як автоматично працює x402,
-надсилаючи запит зі стандартним викликом `fetch`, а потім повторюючи запит з
-обгорткою платежу:
-
-```typescript
-// Create a signer from private key
-const payer = await createSigner(NETWORK, PAYER_PRIVATE_KEY);
-
-// Wrap fetch with x402 payment capabilities
-const fetchWithPayment = wrapFetchWithPayment(fetch, payer);
-
-// First attempt: Regular fetch (will fail with 402)
-const expect402Response = await fetch(PROTECTED_API_URL);
-console.log(`Status: ${expect402Response.status}`); // 402
-
-// Second attempt: Fetch with payment wrapper (succeeds)
-const response = await fetchWithPayment(PROTECTED_API_URL);
-console.log(`Status: ${response.status}`); // 200
+```bash
+FACILITATOR_URL=http://127.0.0.1:3000
+SOLANA_PAY_TO=<KORA_SIGNER_ADDRESS>
 ```
 
-Обгортка x402 fetch:
+Потім скористайтеся [x402 у Solana](/developers/docs/payments/agentic-payments/x402), щоб додати проміжне ПЗ x402
+V2 до маршруту Express. Неоплачений запит отримує
+`PAYMENT-REQUIRED`, повторний запит містить `PAYMENT-SIGNATURE`, а успішна
+відповідь містить `PAYMENT-RESPONSE`.
 
-- Виявляє відповіді 402
-- Автоматично створює платіжну транзакцію на основі вимог до оплати захищеного
-  API
-- Підписує приватним ключем користувача
-- Надсилає платіж фасилітатору для перевірки та обробки
-- Повторює запит з підтвердженням платежу в заголовку `x-payment-response`
-- Повертає успішну відповідь
+Не копіюйте приклади, які використовують `X-PAYMENT`, `X-PAYMENT-RESPONSE` або
+назву мережі `solana-devnet`. Ці поля належать до x402 V1.
 
-## Підбиваємо підсумки
+Репозиторій Kora також містить захищений API та платіжно-орієнтований клієнт у
+тій самій директорії `examples/x402/demo`. Використовуйте ці застосунки, коли потрібно
+пройти повний локальний сценарій.
 
-Вітаємо! 🔥 Ви успішно реалізували повний потік платежів x402 з інфраструктурою
-Kora без газу. Ця демонстрація показує, як:
+## Налаштування політики Kora
 
-- **Протокол x402** забезпечує безперешкодну монетизацію API через мікроплатежі
-- **Kora RPC** працює як посередник для платежів x402, перевіряючи та проводячи
-  транзакції
-- **Користувачі** можуть оплачувати доступ до API без утримання SOL або
-  керування комісіями за газ
+Еталонний `kora/kora.toml` навмисно вузький. Його політика валідації
+контролює:
 
-Ця архітектура створює потужну основу для:
+- які програми Solana дозволяє підписувач;
+- які мінти токенів SPL можна використовувати;
+- максимальну кількість спонсорованих lamport і підписів;
+- які операції платника комісій заборонені; та
+- які розширення Token-2022 відхиляються.
 
-- Маркетплейсів AI-агентів
-- API з оплатою за використання
-- Платформ контенту з мікроплатежами
-- Ціноутворення SaaS на основі використання
-- Будь-якого сервісу, що потребує миттєвих перевірених платежів
+> **Попередження:** У версії `v2.0.5` файл `kora/kora.toml` демо перелічує заблоковані
+> розширення Token-2022 у розділі `[validation.token2022]`. Kora 2.0.5 читає лише
+> `[validation.token_2022]` і мовчки ігнорує іншу назву, тож демо
+> не блокує жодних розширень. Перейменуйте розділ на `[validation.token_2022]`, перш ніж
+> покладатися на нього, і перевірте `validation_config.token_2022` у відповіді
+> `getConfig`. Див.
+> [Блокування розширень Token-2022](/developers/docs/tools/kora/operators/configuration#token-2022-extension-blocking).
 
-Комбінація x402 і Kora надає потужність Solana традиційній веб-інфраструктурі.
+Демо вмикає лише ті методи RPC Kora, які потрібні його фасилітатору:
+`signTransaction`, `signAndSendTransaction`, `getBlockhash`, `getPayerSigner`
+і `getConfig`.
 
-### Продовжуйте Розробку
+Розглядайте політику як межу безпеки для ключа платника комісій. Для
+продакшн-сервісу:
 
-- **Налаштуйте Ціноутворення**: Модифікуйте API для стягнення різних сум за
-  різні кінцеві точки
-- **Додайте Кілька Токенів**: Налаштуйте Kora для прийняття різних SPL-токенів
-  для оплати
-- **Промислове Розгортання**: Розгорніть у мейннеті з промисловими підписувачами
-  (Vault, Turnkey або Privy)
-- **Створіть Власний API**: Створіть справжній сервіс, який монетизується через
-  платежі x402
+1. Додавайте до списку дозволених лише програми, мінти токенів і форми транзакцій, які створює ваша
+   схема x402.
+2. Забороняйте перекази, зміни повноважень, закриття акаунтів та інші інструкції,
+   які можуть вивести кошти з підписувача Kora.
+3. Встановіть ліміти транзакцій і використання, які обмежують збитки від скомпрометованих
+   облікових даних фасилітатора.
+4. Використовуйте керований бекенд підписувача замість приватного ключа у змінній середовища.
 
-## Додаткові Ресурси
+## Захист з’єднання між фасилітатором і Kora
 
-#### Протокол x402
+Демо вмикає автентифікацію Kora за API-ключем. Фасилітатор надсилає значення
+`KORA_API_KEY`, яке має збігатися з `[kora.auth].api_key` у `kora.toml`.
 
-- [Документація x402](https://x402.gitbook.io/x402/)
-- [x402 на GitHub](https://github.com/coinbase/x402)
-- [TypeScript SDK для x402](https://www.npmjs.com/package/x402)
+Для продакшну також:
 
-#### Kora
+- тримайте Kora у приватній мережі та завершуйте TLS на довіреній межі;
+- зберігайте облікові дані API у менеджері секретів і регулярно змінюйте їх;
+- розгляньте HMAC-автентифікацію запитів Kora для захисту від підміни та повторного відтворення;
+- розділяйте ключі платника комісій і одержувача платежів, коли цього вимагає ваша
+  модель обліку; та
+- налаштуйте сповіщення про відхилення політик, збої розрахунків, витрати на комісії та баланс
+  підписувача.
 
-- [Посібник з Конфігурації Kora](/docs/tools/kora/operators/configuration)
-- [Посібник з Підписувачів Kora](/docs/tools/kora/operators/signers)
-- [Довідник API Kora](/docs/tools/kora/json-rpc-api)
+## Посилення безпеки розрахунку платежів
 
-#### Solana
+Kora перевіряє транзакцію Solana, але фасилітатор і сервер ресурсів
+все одно відповідають за коректність протоколу x402. Перш ніж віддавати ресурс, перевіряйте:
 
-- [Документація Solana](https://solana.com/docs)
-- [SPL Token Program](https://spl.solana.com/token)
+- вибрані версію x402, схему, мережу, актив, суму та одержувача;
+- термін дії авторизації та точну структуру інструкцій Solana;
+- атомарний захист від повторного відтворення та ідемпотентний розрахунок;
+- підтвердження на рівні commitment, який вимагає продукт; та
+- надійне зіставлення між покупкою, результатом розрахунку та наданням ресурсу.
 
-## Підтримка
+Не повертайте платний вміст лише тому, що Kora прийняв транзакцію для
+підпису. Надавайте ресурс лише після того, як фасилітатор поверне успішний результат
+розрахунку.
 
-Потрібна допомога?
+## Пов’язані ресурси
 
-- Ставте запитання на [Solana Stack Exchange](https://solana.stackexchange.com/)
-  з тегами `kora` та `x402`
-- Відкривайте проблеми в
-  [репозиторії Kora на GitHub](https://github.com/solana-foundation/kora)
+- [Репозиторій Kora та демо x402](https://github.com/solana-foundation/kora/tree/main/examples/x402/demo)
+- [Конфігурація оператора Kora](/developers/docs/tools/kora/operators/configuration)
+- [Бекенди підписувачів Kora](/developers/docs/tools/kora/operators/signers)
+- [Аудити безпеки Kora](/developers/docs/tools/kora/security-audits)
+- [Специфікація x402 V2](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [Огляд агентних платежів](/developers/docs/payments/agentic-payments)

@@ -5,11 +5,52 @@ import {
   AgBlockLifecycle,
   AgCommitmentLevels,
   AgVotorCertificates,
+  DmAccountAccess,
+  DmCopyPaths,
+  DnCallStacks,
+  DnSignerFlow,
+  FlhHandover,
+  PqTxV2Layout,
+  RpcDataFlow,
+  RpcRequestRouting,
   TxAccountBytes,
   TxSimulationTrace,
   TxWireLayout,
 } from "./diagrams";
 import { FeatureActivationStatus } from "./feature-activation-status";
+import { KeyFactLabel } from "./key-fact-label";
+import { keyFactHint } from "@/lib/upgrades/key-facts";
+import type { UpgradeDiagramId } from "@/lib/upgrade-diagrams";
+
+const diagramComponents = {
+  "ag-bank-id-across-connections": AgBankIdAcrossConnections,
+  "ag-banks-per-slot": AgBanksPerSlot,
+  "ag-block-lifecycle": AgBlockLifecycle,
+  "ag-commitment-levels": AgCommitmentLevels,
+  "ag-votor-certificates": AgVotorCertificates,
+  "dm-account-access": DmAccountAccess,
+  "dm-copy-paths": DmCopyPaths,
+  "dn-call-stacks": DnCallStacks,
+  "dn-signer-flow": DnSignerFlow,
+  "flh-handover": FlhHandover,
+  "pq-tx-v2-layout": PqTxV2Layout,
+  "rpc-data-flow": RpcDataFlow,
+  "rpc-request-routing": RpcRequestRouting,
+  "tx-account-bytes": TxAccountBytes,
+  "tx-simulation-trace": TxSimulationTrace,
+  "tx-wire-layout": TxWireLayout,
+} satisfies Record<UpgradeDiagramId, React.ComponentType>;
+
+export function UpgradeDiagram({ diagram }: { diagram: UpgradeDiagramId }) {
+  if (!diagram) {
+    throw new Error("An upgrade diagram must be selected");
+  }
+  if (!Object.hasOwn(diagramComponents, diagram)) {
+    throw new Error(`Unknown upgrade diagram: ${diagram}`);
+  }
+  const Diagram = diagramComponents[diagram];
+  return <Diagram />;
+}
 
 export function StatusBadge({
   children,
@@ -67,10 +108,17 @@ export function AudienceGroup({ children }: { children: React.ReactNode }) {
 }
 
 export function Audience({
+  id,
   title,
   summary,
   children,
 }: {
+  /**
+   * Anchor for in-page links. Goes on the hidden content, not the summary:
+   * browsers auto-open a <details> when the fragment target is inside it,
+   * but not when the target is the always-visible summary itself.
+   */
+  id?: string;
   title: string;
   summary?: string;
   children: React.ReactNode;
@@ -98,7 +146,9 @@ export function Audience({
           +
         </span>
       </summary>
-      <div className="px-6 pb-2 [&>*:last-child]:mb-6">{children}</div>
+      <div id={id} className="scroll-mt-24 px-6 pb-2 [&>*:last-child]:mb-6">
+        {children}
+      </div>
     </details>
   );
 }
@@ -106,15 +156,8 @@ export function Audience({
 export const upgradeMdxComponents = {
   Audience,
   AudienceGroup,
-  AgBanksPerSlot,
-  AgBankIdAcrossConnections,
-  AgBlockLifecycle,
-  AgCommitmentLevels,
-  AgVotorCertificates,
   FeatureActivationStatus,
-  TxAccountBytes,
-  TxSimulationTrace,
-  TxWireLayout,
+  UpgradeDiagram,
   StatusBadge,
   StatusBadgeGroup,
   MetricCard,
@@ -188,9 +231,18 @@ export const upgradeMdxComponents = {
       {...props}
     />
   ),
-  td: (props: ComponentPropsWithoutRef<"td">) => (
-    <td className="px-6 py-4 text-base text-gray-300" {...props} />
-  ),
+  td: ({ children, ...props }: ComponentPropsWithoutRef<"td">) => {
+    const hint = typeof children === "string" ? keyFactHint(children) : null;
+    return (
+      <td className="px-6 py-4 text-base text-gray-300" {...props}>
+        {hint && typeof children === "string" ? (
+          <KeyFactLabel label={children.trim()} hint={hint} />
+        ) : (
+          children
+        )}
+      </td>
+    );
+  },
   hr: (props: ComponentPropsWithoutRef<"hr">) => (
     <hr className="my-12 border-white/20" {...props} />
   ),

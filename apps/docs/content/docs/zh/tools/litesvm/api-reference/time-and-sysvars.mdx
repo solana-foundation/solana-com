@@ -1,9 +1,9 @@
 ---
-title: 时间与系统变量
-description: 用于操作时间和系统变量的方法
+title: 时间与 Sysvar
+description: 用于操控时间和系统变量的方法
 ---
 
-## 时间操作
+## 时间操控
 
 ### warp_to_slot
 
@@ -11,7 +11,9 @@ description: 用于操作时间和系统变量的方法
 pub fn warp_to_slot(&mut self, slot: u64)
 ```
 
-跳转到特定 slot。仅支持向前的时间跳转。
+跳转到指定的 slot。这只会更新 `Clock.slot`;epoch 和
+`unix_timestamp` 保持不变。预期用法是向前跳转,但
+向后跳转并不会被拒绝。
 
 ```rust
 // Get current slot
@@ -26,7 +28,7 @@ let new_clock: Clock = svm.get_sysvar();
 assert_eq!(new_clock.slot, current_slot + 100);
 ```
 
-### 手动时钟操作
+### 手动操控 Clock
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -43,20 +45,22 @@ clock.unix_timestamp = 1735689600;
 svm.set_sysvar(&clock);
 ```
 
-<Callout type="info">
-  大多数时间操作请使用
-  `warp_to_slot()`。仅在需要精确控制多个字段时，才使用手动时钟修改。
-</Callout>
+<Info>
+  大多数时间操控场景请使用 `warp_to_slot()`。仅当需要对多个字段进行精确控制时,
+  才手动修改 Clock。
+</Info>
 
-## 系统变量
+## Sysvar
 
 ### get_sysvar
 
 ```rust
-pub fn get_sysvar<T: Sysvar>(&self) -> T
+pub fn get_sysvar<T>(&self) -> T
+where
+    T: Sysvar + SysvarId + DeserializeOwned<Dst = T>,
 ```
 
-读取系统变量值。
+读取 sysvar 的值。
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -71,26 +75,26 @@ let epoch_schedule: EpochSchedule = svm.get_sysvar();
 ### set_sysvar
 
 ```rust
-pub fn set_sysvar<T: Sysvar>(&mut self, sysvar: &T)
+pub fn set_sysvar<T>(&mut self, sysvar: &T)
+where
+    T: Sysvar + SysvarId + Serialize<Src = T>,
 ```
 
-写入系统变量值。
+写入 sysvar 的值。
 
 ```rust
 use solana_sdk::rent::Rent;
 
-let rent = Rent {
-    lamports_per_byte_year: 3480,
-    exemption_threshold: 2.0,
-    burn_percent: 50,
-};
+// Read the current rent, change a field, and write it back
+let mut rent: Rent = svm.get_sysvar();
+rent.lamports_per_byte = 3480;
 
 svm.set_sysvar(&rent);
 ```
 
-## 常用系统变量
+## 常用 Sysvar
 
-### 时钟
+### Clock
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -110,7 +114,7 @@ let rent: Rent = svm.get_sysvar();
 let min_balance = rent.minimum_balance(data_len);
 ```
 
-### Epoch 计划
+### Epoch Schedule
 
 ```rust
 use solana_sdk::epoch_schedule::EpochSchedule;
@@ -122,7 +126,8 @@ println!("Slots per epoch: {}", schedule.slots_per_epoch);
 ### 质押历史
 
 ```rust
-use solana_sdk::stake_history::{StakeHistory, StakeHistoryEntry};
+// cargo add --dev solana-sysvar@4.2
+use solana_sysvar::stake_history::{StakeHistory, StakeHistoryEntry};
 
 let mut stake_history = StakeHistory::default();
 stake_history.add(
@@ -169,9 +174,13 @@ let clock: Clock = svm.get_sysvar();
 let current_time = clock.unix_timestamp;
 
 // Warp forward 1 hour (3600 seconds)
-// Slots roughly correspond to ~0.4 seconds on Solana
-let target_slot = clock.slot + (3600.0 / 0.4) as u64;
-svm.warp_to_slot(target_slot);
+// Mainnet slots target 200ms (0.2 seconds)
+let target_slot = clock.slot + (3600.0 / 0.2) as u64;
+// `warp_to_slot` only moves the slot, so set the timestamp yourself
+let mut warped: Clock = svm.get_sysvar();
+warped.slot = target_slot;
+warped.unix_timestamp = current_time + 3600;
+svm.set_sysvar(&warped);
 
 // Verify timestamp increased
 let new_clock: Clock = svm.get_sysvar();
@@ -208,7 +217,11 @@ assert!(result.is_ok());
 
 ## 重要说明
 
-1. **仅向前推进** - 时间只能向前跳转，不能向后回退
-2. **slot 与时间的对应关系** - 在 Solana 主网上，每个 slot 大约对应 ~0.4 秒
-3. **时钟系统变量** - 使用 `warp_to_slot()` 时始终会更新
-4. **无自动更新** - 与真实的 validator 不同，时间不会在交易之间自动推进
+1. **仅限向前** - 按惯例只向前跳转。LiteSVM 不会拒绝向后跳转,
+   但依赖时间的程序可能会出现意外行为
+2. **Slot 与时间** - 主网的 slot 目标时长为 200 毫秒(0.2 秒);实际观测到的 slot
+   会略长一些。LiteSVM 不会将 slot 与现实时间挂钩
+3. **Clock sysvar** - `warp_to_slot()` 只会更新 `slot` 字段。如果程序
+   会读取 `unix_timestamp` 和 `epoch`,请使用 `set_sysvar` 自行设置
+4. **不会自动更新** - 与真实的 validator 不同,时间不会在交易之间
+   自动推进

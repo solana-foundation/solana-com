@@ -1,51 +1,57 @@
 ---
-title: Ủy Quyền Cố Định
+title: Ủy quyền cố định
+sidebarTitle: "Ủy quyền cố định"
 description: Hướng dẫn thiết lập các giao dịch ủy quyền cố định.
 ---
 
-Ủy quyền cố định cho phép người dùng phê duyệt một ví hoặc dịch vụ khác rút lên
-đến một số lượng token cố định. Mỗi lần chuyển thành công sẽ giảm hạn mức còn
-lại. Sử dụng `expiryTs = 0` để không có thời hạn hết hạn.
+Ủy quyền cố định cho phép người dùng chấp thuận để một ví hoặc dịch vụ khác được rút tối đa
+một lượng token cố định. Mỗi lần chuyển thành công sẽ làm giảm hạn mức còn lại.
+Dùng `expiryTs = 0` nếu không muốn đặt thời hạn.
 
-Hướng dẫn này giữ quy trình rõ ràng. Mỗi đoạn mã sử dụng trực tiếp các hàm SDK
-để bạn có thể thấy tài khoản nào được tạo, chỉ thị nào được gửi, và người ký nào
-trả phí hoặc ủy quyền từng bước.
+Hướng dẫn này giữ cho luồng xử lý luôn rõ ràng. Mỗi đoạn mã dùng trực tiếp các hàm của SDK
+để bạn thấy tài khoản nào được suy ra, lệnh nào được gửi đi, và
+bên ký nào thanh toán hoặc ủy quyền cho từng bước.
 
-## Cài Đặt
+Để chạy các đoạn mã này trên mạng cục bộ, trước tiên hãy
+[thiết lập môi trường cục bộ](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
+## Cài đặt
 
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
-## Tạo Ủy Quyền
+<Note>
+  `@solana/subscriptions` 0.5.0 khai báo peer dependency là `@solana/kit` 7, nên
+  các lệnh cài đặt ghim các phiên bản `@solana/kit`, plugin và token program
+  tương ứng. Nếu cài bản mới nhất của từng gói, `@solana/kit` 8 sẽ được kéo vào và gây lỗi
+  `ERESOLVE` khi dùng npm.
+</Note>
 
-Quá trình thiết lập có bốn phần:
+## Tạo ủy quyền
 
-1. Tạo một client với người ký của người dùng và plugin subscriptions.
-2. Tạo token account của người dùng và PDA Subscription Authority.
+Quá trình thiết lập gồm bốn phần:
+
+1. Tạo client với bên ký là người dùng và plugin subscriptions.
+2. Suy ra token account của người dùng và Subscription Authority PDA.
 3. Khởi tạo Subscription Authority nếu nó chưa tồn tại.
-4. Tạo ủy quyền cố định và tạo PDA của nó cho các lần chuyển tiếp sau.
+4. Tạo ủy quyền cố định và suy ra PDA của nó để dùng cho các lần chuyển sau.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -115,11 +121,15 @@ Quá trình thiết lập có bốn phần:
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -130,7 +140,9 @@ Quá trình thiết lập có bốn phần:
     let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
     let nonce = 0u64;
     let amount = 1_000_000u64;
-    let expiry_ts = 1_734_249_600i64;
+    // Expire 30 days from now. A past expiry fails with FixedDelegationExpiryInPast.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let expiry_ts = now + 60 * 60 * 24 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -157,26 +169,34 @@ Quá trình thiết lập có bốn phần:
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateFixedDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
         .delegation_account(delegation_pda)
         .delegatee(delegatee)
-        .fixed_delegation(CreateFixedDelegationData { nonce, amount, expiry_ts })
+        .fixed_delegation(CreateFixedDelegationData {
+            nonce,
+            amount,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
         .instruction();
     ```
 
   </Tab>
 </Tabs>
 
-## Chuyển Từ Ủy Quyền
+## Chuyển từ ủy quyền
 
-Người được ủy quyền ký giao dịch chuyển. SDK cần cùng một PDA ủy quyền, token
-account của người dùng và token account của người nhận.
+Người được ủy quyền ký giao dịch chuyển. SDK cần cùng PDA ủy quyền đó,
+token account của người dùng và token account của bên nhận.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -196,20 +216,23 @@ account của người dùng và token account của người nhận.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferFixedBuilder};
+    use subscriptions::generated::{instructions::TransferFixedBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferFixedBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -217,14 +240,13 @@ account của người dùng và token account của người nhận.
   </Tab>
 </Tabs>
 
-## Thu Hồi Ủy Quyền
+## Thu hồi ủy quyền
 
-Người ủy quyền có thể thu hồi ủy quyền bất cứ lúc nào. Việc thu hồi sẽ đóng PDA
-ủy quyền và trả lại tiền rent cho người ký.
+Người ủy quyền có thể thu hồi ủy quyền bất cứ lúc nào. Việc thu hồi sẽ đóng
+PDA ủy quyền và hoàn trả rent của nó cho bên ký.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -236,8 +258,7 @@ Người ủy quyền có thể thu hồi ủy quyền bất cứ lúc nào. Vi�
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -250,15 +271,12 @@ Người ủy quyền có thể thu hồi ủy quyền bất cứ lúc nào. Vi�
   </Tab>
 </Tabs>
 
-## Lưu Ý
+## Ghi chú
 
-- token account của người dùng phải tồn tại trước khi khởi tạo.
-- Số tiền tính theo đơn vị cơ sở. Với token có 6 chữ số thập phân, `1_000_000`
-  nghĩa là `1` token.
-- Chạy `initSubscriptionAuthority` chỉ khi tài khoản Subscription Authority chưa
-  tồn tại.
-- `expiryTs` là thời hạn cứng: một khi đã qua, các giao dịch chuyển khoản sẽ
-  thất bại và nhà tài trợ có thể thu hồi rent. Không có khoảng thời gian ân hạn
-  chi tiêu.
-- Người dùng ký các giao dịch thiết lập và thu hồi. Người được ủy quyền ký các
-  giao dịch chuyển khoản.
+- Token account của người dùng phải tồn tại trước khi khởi tạo.
+- Số lượng được tính theo đơn vị cơ sở. Với token có 6 chữ số thập phân, `1_000_000` tương đương `1` token.
+- Chỉ chạy `initSubscriptionAuthority` khi tài khoản Subscription Authority
+  chưa tồn tại.
+- `expiryTs` là mốc dừng cứng: khi mốc này qua đi, các lần chuyển sẽ thất bại và bên tài trợ có thể
+  thu hồi rent. Không có thời gian gia hạn tại thời điểm chi tiêu.
+- Người dùng ký các giao dịch thiết lập và thu hồi. Người được ủy quyền ký các giao dịch chuyển.

@@ -1,0 +1,182 @@
+---
+title: "EIP-2612 op Solana: goedkeuren en uitvoeren in één transactie"
+sidebarTitle: "EIP-2612: Permit-goedkeuringen"
+description: "Ontdek waarom Solana geen permit-functie nodig heeft: combineer een goedkeuring en een actie in één transactie en laat een sponsor de fee betalen."
+type: guide
+---
+
+EIP-2612 voegt `permit` toe aan ERC20, zodat een houder een spender kan goedkeuren met een
+offchain-handtekening. Het maakt een aparte goedkeuringstransactie overbodig en laat
+iemand anders de gas betalen. Solana-transacties bieden beide eigenschappen zonder
+tokenextensie.
+
+## Wat permit oplost op Ethereum [#what-permit-solves]
+
+Een standaard ERC20-flow vereist twee transacties: de houder keurt een contract goed
+en roept daarna het contract aan dat de tokens uitgeeft. De houder betaalt gas voor beide.
+Bij EIP-2612 ondertekent de houder een EIP-712-bericht en stelt één `permit`-aanroep
+de allowance in op basis van die handtekening.
+
+<Columns cols={2}>
+<Card title="ERC20 zonder permit">
+
+- Transactie 1: `approve(spender, amount)`.
+- Transactie 2: de actie die `transferFrom` aanroept.
+- De houder heeft voor beide ETH nodig.
+
+</Card>
+<Card title="ERC20 met EIP-2612">
+
+- De houder ondertekent offchain een getypeerd bericht.
+- Eén transactie roept `permit` aan en daarna de actie.
+- Een relayer kan de transactie indienen en de gas betalen.
+
+</Card>
+</Columns>
+
+## Hoe Solana dezelfde behoeften afdekt [#solana-equivalents]
+
+Drie protocolfuncties vervangen de permit-extensie, en het Token Program
+hoeft niet te worden aangepast:
+
+<Columns cols={3}>
+<Card title="Meerdere instructies per transactie" href="/developers/docs/core/transactions" arrow>
+
+Plaats de goedkeuring en de actie in één transactie. Beide slagen of beide mislukken.
+
+</Card>
+<Card title="Een aparte fee payer" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Een relayer of je backend betaalt de fee, terwijl de houder alleen ondertekent om te autoriseren.
+
+</Card>
+<Card title="Delegates" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+Wanneer een spender later moet handelen, keur je die goed als delegate met een vast bedrag.
+
+</Card>
+</Columns>
+
+| Behoefte | EIP-2612 | Solana |
+| --- | --- | --- |
+| Eén stap voor goedkeuren en uitvoeren | `permit` plus de actie in één aanroep | Twee instructies in één transactie |
+| Houder betaalt geen fee | Een relayer dient de ondertekende permit in | De relayer ondertekent als fee payer |
+| Replay-beveiliging | Een nonce per eigenaar en een deadline in het ondertekende bericht | De recente blockhash van de transactie, die ook de vervaldatum bepaalt |
+| Handtekeningformaat | EIP-712 getypeerde data, gebonden aan het domein van het token | De handtekening van de houder op de transactie zelf |
+| Aanpassingen aan het token | Het token moet de extensie implementeren | Geen. Elk token werkt op dezelfde manier. |
+
+## Goedkeuren en uitvoeren in één transactie [#approve-and-act]
+
+Voeg een [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)-
+instructie en de instructie van je programma toe aan dezelfde transactie. Keur
+precies het bedrag goed dat de volgende instructie uitgeeft, zodat er geen allowance
+overblijft. Als er mogelijk minder wordt uitgegeven, voeg dan aan het einde een
+`Revoke`-instructie toe. Een token account heeft één delegate, dus de goedkeuring
+vervangt een eventueel bestaande.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**Vaak kun je de goedkeuring overslaan**
+
+De handtekening van de houder geldt voor elke instructie die de houder als
+signer vermeldt, en strekt zich uit tot de CPI's die die instructie uitvoert. Je programma kan
+daarom de tokens van de houder rechtstreeks overmaken, zonder delegate. Gebruik een
+goedkeuring wanneer je wilt begrenzen wat het programma mag verplaatsen.
+
+</Note>
+
+## Laat een sponsor de fee betalen [#sponsored-transactions]
+
+Om de houder een gasless flow te bieden, stel je een sponsor in als fee payer. De houder
+en de sponsor ondertekenen dezelfde transactie, en de houder heeft geen SOL nodig voor de
+fee. De sponsor kan ook de rent-storting financieren voor elk account dat de transactie
+aanmaakt.
+
+<Steps>
+<Step title="Opbouwen">
+
+Stel de sponsor in als fee payer en voeg de instructies van de houder toe.
+
+</Step>
+<Step title="Houder ondertekent">
+
+De handtekening autoriseert de goedkeuring en de actie.
+
+</Step>
+<Step title="Sponsor ondertekent">
+
+De handtekening autoriseert het betalen van de fee.
+
+</Step>
+<Step title="Verzenden">
+
+Het netwerk brengt de kosten in rekening bij de sponsor.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## Wanneer je nog steeds een offchain-handtekening nodig hebt [#offchain-signatures]
+
+Sommige ontwerpen verzamelen nu een handtekening en handelen er later naar, bijvoorbeeld een orderboek
+of een intent-systeem. Twee hulpmiddelen dekken dit af:
+
+- **Ondertekende berichten:** de houder ondertekent een offchain-bericht met zijn wallet,
+  en je programma verifieert dit door in dezelfde transactie een Ed25519-handtekeningverificatie-
+  instructie te controleren. Neem een nonce of een order-ID op in het
+  bericht en laat je programma vastleggen dat deze is gebruikt, zodat elk ondertekend bericht
+  maar één keer werkt. Voeg een vervaldatum toe om te beperken hoelang een ongebruikte handtekening geldig blijft.
+- **[Durable nonces](/developers/docs/core/transactions/durable-nonces):** een
+  transactie die een durable nonce gebruikt in plaats van een recente blockhash verloopt
+  niet, zodat een relayer deze later kan indienen. Hiervoor is een nonce account nodig en de transactie
+  blijft geldig totdat de nonce authority de nonce vooruitzet. Durable nonces
+  worden naar verwachting rond begin 2027 vervangen, dus controleer de gelinkte pagina voordat je
+  erop bouwt.
+
+## Volgende stappen [#next-steps]
+
+<Columns cols={3}>
+<Card title="Goedkeuringen in de ERC20-gids" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+Vergelijk ERC20-allowances met Solana-delegates.
+
+</Card>
+<Card title="ERC4337 op Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Vertaal paymasters en smart accounts naar Solana.
+
+</Card>
+<Card title="Fee-sponsoring" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Bekijk een geteste voorbeeldimplementatie van een gesponsorde overdracht.
+
+</Card>
+</Columns>

@@ -1,0 +1,181 @@
+---
+title: "EIP-2612 en Solana: aprueba y actúa en una sola transacción"
+sidebarTitle: "EIP-2612: aprobaciones con permit"
+description: "Descubre por qué Solana no necesita una función permit: combina una aprobación y una acción en una sola transacción y deja que un patrocinador pague la comisión."
+type: guide
+---
+
+EIP-2612 añade `permit` a ERC20 para que un titular pueda aprobar a un spender con una
+firma offchain. Elimina la transacción de aprobación independiente y permite que
+otra persona pague el gas. Las transacciones de Solana ofrecen ambas propiedades sin una
+extensión de token.
+
+## Qué resuelve permit en Ethereum [#what-permit-solves]
+
+Un flujo ERC20 estándar necesita dos transacciones: el titular aprueba un contrato
+y luego llama al contrato que gasta los tokens. El titular paga el gas de ambas.
+Con EIP-2612, el titular firma un mensaje EIP-712 y una única llamada a `permit`
+establece el allowance a partir de esa firma.
+
+<Columns cols={2}>
+<Card title="ERC20 sin permit">
+
+- Transacción 1: `approve(spender, amount)`.
+- Transacción 2: la acción que llama a `transferFrom`.
+- El titular necesita ETH para ambas.
+
+</Card>
+<Card title="ERC20 con EIP-2612">
+
+- El titular firma un mensaje tipado offchain.
+- Una sola transacción llama a `permit` y luego a la acción.
+- Un relayer puede enviarla y pagar el gas.
+
+</Card>
+</Columns>
+
+## Cómo cubre Solana las mismas necesidades [#solana-equivalents]
+
+Tres funciones del protocolo sustituyen a la extensión permit, y el Token Program
+no requiere ningún cambio:
+
+<Columns cols={3}>
+<Card title="Varias instrucciones por transacción" href="/developers/docs/core/transactions" arrow>
+
+Incluye la aprobación y la acción en una sola transacción. O se ejecutan ambas o fallan ambas.
+
+</Card>
+<Card title="Un pagador de comisiones independiente" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Un relayer o tu backend paga la comisión mientras el titular firma únicamente para autorizar.
+
+</Card>
+<Card title="Delegados" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+Cuando un spender deba actuar más tarde, apruébalo como delegado con una cantidad fija.
+
+</Card>
+</Columns>
+
+| Necesidad | EIP-2612 | Solana |
+| --- | --- | --- |
+| Un solo paso para aprobar y actuar | `permit` más la acción en una sola llamada | Dos instrucciones en una sola transacción |
+| El titular no paga comisión | Un relayer envía el permit firmado | El relayer firma como pagador de la comisión |
+| Protección contra repetición (replay) | Un nonce por propietario y una fecha límite en el mensaje firmado | El blockhash reciente de la transacción, que también fija su caducidad |
+| Formato de firma | Datos tipados EIP-712 vinculados al dominio del token | La firma del titular en la propia transacción |
+| Cambios en el token | El token debe implementar la extensión | Ninguno. Todos los tokens funcionan de la misma manera. |
+
+## Aprobar y actuar en una sola transacción [#approve-and-act]
+
+Añade una instrucción [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)
+y la instrucción de tu programa a la misma transacción. Aprueba
+exactamente la cantidad que gasta la siguiente instrucción, para que no quede ningún allowance
+sobrante. Si puede gastar menos, añade una instrucción `Revoke` al final. Una token account tiene
+un solo delegado, por lo que la aprobación reemplaza a cualquier otra existente.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**A menudo puedes omitir la aprobación**
+
+La firma del titular se aplica a cada instrucción que lo incluye como
+firmante, y se extiende a los CPIs que realiza esa instrucción. Por lo tanto, tu programa
+puede transferir directamente los tokens del titular, sin delegado. Usa una
+aprobación cuando quieras limitar lo que el programa puede mover.
+
+</Note>
+
+## Deja que un patrocinador pague la comisión [#sponsored-transactions]
+
+Para ofrecer al titular un flujo sin gas, establece a un patrocinador como pagador de la comisión. El titular
+y el patrocinador firman la misma transacción, y el titular no necesita SOL para la
+comisión. El patrocinador también puede financiar el depósito de rent de cualquier cuenta que
+cree la transacción.
+
+<Steps>
+<Step title="Construir">
+
+Establece al patrocinador como pagador de la comisión y añade las instrucciones del titular.
+
+</Step>
+<Step title="El titular firma">
+
+La firma autoriza la aprobación y la acción.
+
+</Step>
+<Step title="El patrocinador firma">
+
+La firma autoriza el pago de la comisión.
+
+</Step>
+<Step title="Enviar">
+
+La red cobra la comisión al patrocinador.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## Cuándo sigues necesitando una firma offchain [#offchain-signatures]
+
+Algunos diseños recopilan una firma ahora y actúan sobre ella más tarde, por ejemplo un libro
+de órdenes o un sistema de intents. Dos herramientas cubren este caso:
+
+- **Mensajes firmados:** el titular firma un mensaje offchain con su wallet,
+  y tu programa lo verifica comprobando una instrucción de verificación de firma
+  Ed25519 en la misma transacción. Incluye un nonce o un ID de orden en el
+  mensaje y haz que tu programa lo registre como usado, de modo que cada mensaje firmado
+  funcione una sola vez. Añade una caducidad para limitar cuánto tiempo sigue siendo válida una firma sin usar.
+- **[Nonces durables](/developers/docs/core/transactions/durable-nonces):** una
+  transacción que usa un nonce durable en lugar de un blockhash reciente no
+  caduca, por lo que un relayer puede enviarla más tarde. Requiere una nonce account y
+  sigue siendo válida hasta que la autoridad del nonce lo avance. Está previsto
+  reemplazar los nonces durables alrededor de principios de 2027, así que consulta la página enlazada antes de
+  basarte en ellos.
+
+## Próximos pasos [#next-steps]
+
+<Columns cols={3}>
+<Card title="Aprobaciones en la guía de ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+Compara los allowances de ERC20 con los delegados de Solana.
+
+</Card>
+<Card title="ERC4337 en Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Equivalencias de los paymasters y las smart accounts en Solana.
+
+</Card>
+<Card title="Patrocinio de comisiones" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Consulta un ejemplo probado de una transferencia patrocinada.
+
+</Card>
+</Columns>

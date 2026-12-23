@@ -1,18 +1,23 @@
 ---
 title: 検証ツール
+sidebarTitle: "検証ツール"
 description:
-  受信したステーブルコイン決済を検証し、注文と照合します。
+  受信したステーブルコインの支払いを検証し、注文と照合します。
 ---
 
-トークンは、トランザクションが確認された瞬間にウォレットに着金します。受信者による操作は必要ありません。Solanaは受信者のトークンアカウント残高をアトミックに増加させ、送信者の残高を減少させます。このガイドでは、トークンアカウント残高を理解し、受信決済を監視するための便利なツールについて説明します。
+トークンは、トランザクションが承認された瞬間にウォレットに届きます。受取人側で必要な操作は一切ありません。Solanaは、受取人の token account の残高をアトミックに増やし、送信者の残高を減らします。このガイドでは、token account の残高を把握し、着信する支払いを監視するのに役立つツールを紹介します。
 
 ## トークン残高の照会
 
-[`getTokenAccountBalance`](/docs/rpc/http/gettokenaccountbalance)
-RPCメソッドを使用して、ステーブルコインの残高を確認します:
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance) RPCメソッドを使って、ステーブルコインの残高を確認します。
 
 ```typescript
-import { createSolanaRpc, address, type Address } from "@solana/kit";
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
 import {
   findAssociatedTokenPda,
   TOKEN_PROGRAM_ADDRESS
@@ -40,12 +45,20 @@ async function getBalance(walletAddress: Address) {
 }
 ```
 
-## 受信転送の監視
+## 着信する送金の監視
 
-`accountNotifications`
-RPCメソッドを使用して、トークンアカウントをサブスクライブし、リアルタイムの決済通知を受け取ります:
+`accountNotifications` RPCメソッドを使って token account をサブスクライブし、支払いのリアルタイム通知を受け取ります。
 
 ```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
 const rpcSubscriptions = createSolanaRpcSubscriptions(
   "wss://api.mainnet.solana.com"
 );
@@ -56,14 +69,19 @@ async function watchPayments(
 ) {
   const abortController = new AbortController();
 
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
   const subscription = await rpcSubscriptions
     .accountNotifications(tokenAccountAddress, {
       commitment: "confirmed",
       encoding: "base64"
     })
     .subscribe({ abortSignal: abortController.signal });
-
-  let previousBalance = 0n;
 
   for await (const notification of subscription) {
     const [data] = notification.value.data;
@@ -79,22 +97,32 @@ async function watchPayments(
 }
 ```
 
-ここでは、RPCサブスクリプションとSolanaネットワークへのWebSocket接続を使用していることに注意してください。
+ここでは、SolanaネットワークへのRPCサブスクリプションとWebSocket接続を使用している点に注意してください。
 
-各通知には、トークンアカウントデータのbase64エンコード文字列が含まれています。対象のアカウントがトークンアカウントであることがわかっているため、`@solana-program/token`パッケージの`getTokenCodec`メソッドを使用してデータをデコードできます。
+各通知には、token account のデータをbase64でエンコードした文字列が含まれます。対象のアカウントが token account であることが分かっているため、`@solana-program/token` パッケージの `getTokenCodec` メソッドを使ってデータをデコードできます。
 
-本番アプリケーションでは、より堅牢なストリーミングソリューションの使用を検討する必要があります。いくつかのオプションには以下が含まれます:
+この関数はサブスクライブする前に現在の残高を読み取るため、各支払いはアカウント全体の残高ではなく、直前の残高との差分になります。残高の変化から分かるのは資金が着金したことだけで、誰が送金したのか、どの注文の支払いなのかは分かりません。また、近いタイミングで着金した2件の送金が1回の変化としてまとめて届くこともあります。各支払いを注文と照合するには、下記の[トランザクション履歴の解析](#parsing-transaction-history)のように、トランザクションを読み取ります。
+
+本番アプリケーションでは、より堅牢なストリーミングソリューションの利用を検討してください。選択肢には次のようなものがあります。
 
 - [Alchemy](https://docs.alchemy.com/reference/subscription-api)
 - [Triton](https://docs.triton.one/chains/solana/streaming)
 - [Helius](https://www.helius.dev/docs/data-streaming)
 - [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
 
 ## トランザクション履歴の解析
 
-Solanaには、アカウントのトランザクション履歴を取得([`getSignaturesForAddress`](/docs/rpc/http/getsignaturesforaddress))し、トランザクションの詳細を取得([`getTransaction`](/docs/rpc/http/gettransaction))するRPCメソッドがあります。トランザクション履歴を解析するには、トークンアカウントの最近の署名を取得し、各トランザクションの前後のトークン残高を取得します。各トランザクションの前後でATAの残高を比較することで、決済金額と方向(受信または送信)を判断できます。
+Solanaには、アカウントのトランザクション履歴を取得するRPCメソッド（[`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)）と、トランザクションの詳細を取得するRPCメソッド（[`getTransaction`](/developers/docs/rpc/http/gettransaction)）があります。トランザクション履歴を解析するには、まず自分の token account の最新のシグネチャを取得し、次に各トランザクションの pre/post のトークン残高を取得します。各トランザクションの前後でATAの残高を比較することで、支払い金額と方向（入金か出金か）を判定できます。
 
 ```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
 async function getRecentPayments(
   tokenAccountAddress: Address,
   limit = 100
@@ -102,18 +130,21 @@ async function getRecentPayments(
   const signatures = await rpc
     .getSignaturesForAddress(tokenAccountAddress, { limit })
     .send();
-  const payments: ParsedPayment[] = [];
+  const payments: Payment[] = [];
 
   for (const sig of signatures) {
     const tx = await rpc
-      .getTransaction(sig.signature, { maxSupportedTransactionVersion: 1 })
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
       .send();
 
     if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
 
     // Find our ATA's index in the transaction
     const accountKeys = tx.transaction.message.accountKeys;
-    const ataIndex = accountKeys.findIndex((key) => key === ata);
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
     if (ataIndex === -1) continue;
 
     // Compare pre/post balances for our ATA
@@ -142,35 +173,47 @@ async function getRecentPayments(
 }
 ```
 
-取引相手を特定するには、トランザクションのトークン残高をスキャンして、反対方向に残高が変化した別のアカウントを探します。資金を受け取った場合は、同じ金額だけ残高が減少したアカウントを探してください。
+取引相手を特定するには、トランザクションのトークン残高をスキャンし、逆方向に残高が変化した別のアカウントを探します。資金を受け取った場合は、同じ金額だけ残高が減少したアカウントを探します。
 
-SPLトークン転送はユーザー間の支払いだけでなく存在する可能性があるため、このアプローチでは支払いではないトランザクションが含まれる場合があります。ここでは、メモを使用することが良い代替手段となります。
+SPLトークンの転送にはユーザー間の支払い以外のものも含まれるため、この方法では支払いではないトランザクションが含まれる場合があります。その場合の有効な代替手段として、Memoの利用があります。
 
-### 事前/事後残高解析の制限事項
+### Pre/Post残高解析の限界
 
-上記のアプローチは、シンプルな支払いフローには適しています。しかし、大規模に支払いを処理する企業は、より詳細でリアルタイムなデータが必要になることがよくあります。
+上記の方法は、シンプルな支払いフローではうまく機能します。しかし、大規模に決済を処理する企業では、より詳細でリアルタイムのデータが必要になることがよくあります。
 
-- **instruction単位の内訳:**
-  1つのトランザクションに複数の転送を含めることができます。事前/事後残高は純変化のみを示し、個別の転送は示しません。
-- **マルチパーティトランザクション:**
-  複雑なトランザクション(スワップ、一括支払い)には複数のアカウントが関与します。残高差分では資金の完全な流れが明らかになりません。
-- **監査要件:**
-  金融コンプライアンスでは、最終残高だけでなく、正確な転送シーケンスの再構築が必要になることがよくあります。
+- **instructions単位の内訳:** 1つのトランザクションに複数の転送が含まれることがあります。Pre/post残高が示すのは正味の変化のみで、個々の転送は分かりません。
+- **複数当事者のトランザクション:** スワップやバッチ支払いなどの複雑なトランザクションには、複数のアカウントが関与します。残高の差分からは、資金の流れの全体像は分かりません。
+- **監査要件:** 金融コンプライアンスでは、最終的な残高だけでなく、正確な転送の順序を再構築する必要がある場合が多くあります。
 
-大量のトランザクションを処理する本番システムでは、個別の転送instructionsを解析し、トランザクションレベルの詳細を提供する専用の[インデックスソリューション](/docs/payments/accept-payments/indexing)の使用を検討してください。
+大量のトランザクションを処理する本番システムでは、個々の転送 instructions を解析してトランザクション単位の詳細を提供する専用の[インデックス化ソリューション](/developers/docs/payments/accept-payments/indexing)の利用を検討してください。
 
-## メモを使用した支払いの照合
+## Memoによる支払いの照合
 
-送信者がメモ(請求書ID、注文番号)を含める場合、`getTransaction`
-RPCメソッドと`jsonParsed`エンコーディングを使用して、トランザクションのメッセージから抽出できます。
+送信者がメモ（請求書IDや注文番号など）を含めている場合、`getTransaction` RPCメソッドと `jsonParsed` エンコーディングを使って、トランザクションのメッセージから抽出できます。RPCがメモを解析するのは、一部のMemoプログラムのバージョンのみです。`@solana-program/memo` が使用するプログラムなど、それ以外のバージョンでは、instructions には `programId` とbase58の `data` しか含まれないため、プログラムIDで照合し、データは自分でデコードします。
 
 ```typescript
-function extractMemos(transaction): string | null {
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
   const { instructions } = transaction.transaction.message;
   let memos = "";
   for (const instruction of instructions) {
-    if (instruction.program !== "spl-memo") continue;
-    memos += instruction.parsed + "; ";
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
   }
   return memos;
 }
@@ -191,17 +234,14 @@ async function getTransactionMemo(
 
 ## 保護対策
 
-回避すべきいくつかの障害モード:
+避けるべき失敗パターンをいくつか紹介します。チェックアウトチュートリアルの[バックエンドで支払いを確認する](/developers/docs/payments/checkout/backend)ステップでは、これらすべてを1つの確認エンドポイントに実装しており、[本番公開ステップ](/developers/docs/payments/checkout/go-live)では、実際の顧客が遭遇するエッジケースを扱っています。
 
-- **フロントエンドを信頼すること。**
-  チェックアウトページに「支払い完了」と表示されていますが、トランザクションは実際に着地しましたか?RPCにクエリを実行して、常にサーバー側で検証してください。フロントエンドの確認は偽装される可能性があります。
+- **フロントエンドを信用しない。** チェックアウトページには「支払い完了」と表示されますが、トランザクションは本当に反映されたのでしょうか？必ずRPCに問い合わせて、サーバー側で検証してください。フロントエンドの確認は偽装される可能性があります。
 
-- **「processed」ステータスで行動すること。**
-  Solanaトランザクションは3つの段階を経ます:processed → confirmed →
-  finalized。「processed」トランザクションは、フォーク中にドロップされる可能性があります。注文を発送する前に「confirmed」(1〜2秒)を待つか、高額トランザクションの場合は「finalized」(約13秒)を待ってください。
+- **「processed」ステータスで処理を進めない。** Solanaのトランザクションは、processed → confirmed → finalized の3つの段階を経ます。「processed」のトランザクションは、そのブロックがスキップされるとドロップされる可能性があります。注文を履行するのは、支払いが `finalized` になってからにしてください。メインネットでは約150ミリ秒で完了し、`confirmed` も同じブロックを報告するため、（チェックアウトチュートリアルのように）`confirmed` を確認するコードも同様に安全です。[決済とファイナリティ](/developers/docs/defi/finality)を参照してください。
 
-- **ミントの無視。**
-  誰でも「USDC」という名前のトークンを作成できます。トークンアカウントのミントが、トークン名だけでなく、実際のステーブルコインのミントアドレスとトークンプログラムと一致することを検証してください。
+- **ミントを無視しない。** 誰でも「USDC」という名前のトークンを作成できます。トークン名だけでなく、token account のミントが本物のステーブルコインのミントアドレスおよびトークンプログラムと一致することを検証してください。
 
-- **二重実行。**
-  Webhookが発火し、注文を発送します。ネットワークの一時的な問題でWebhookが再度発火します。これで2回発送してしまいました。処理済みのトランザクション署名を保存し、実行前に確認してください。
+- **二重履行。** Webhookが発火して注文を発送します。ネットワークの不調でWebhookが再度発火すると、2回発送してしまいます。処理済みのトランザクションシグネチャを保存し、履行する前に確認してください。
+
+- **金額だけで照合しない。** トランザクションは公開されているため、あなたのアドレスへの正しい金額の支払いを見た人なら誰でも、自分の注文の支払いだと主張できてしまいます。金額ではなく、一意の[リファレンス](/developers/docs/tools/solana-pay/specification/version1-1#reference)（読み取り専用アカウントとして転送に追加される新しいアドレス）で、各支払いを注文と照合してください。

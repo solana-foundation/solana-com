@@ -1,48 +1,56 @@
 ---
 title: 固定委托
+sidebarTitle: "固定委托"
 description: 设置固定委托交易的指南。
 ---
 
-固定委托允许用户批准另一个钱包或服务提取最多固定数量的代币。每次成功转账都会减少剩余的额度。使用
-`expiryTs = 0` 表示无过期时间。
+固定委托允许用户授权另一个钱包或服务提取最多固定数量的代币。每次成功转账都会减少剩余额度。
+使用 `expiryTs = 0` 表示永不过期。
 
-本指南保持流程的可见性。每个代码片段直接使用 SDK 函数，以便您可以看到派生了哪个账户、发送了哪个指令，以及哪个签名者支付或授权每个步骤。
+本指南让整个流程清晰可见。每个代码片段都直接使用 SDK 函数,
+以便你看清派生了哪个账户、发送了哪条指令,以及由哪个签名者
+支付费用或授权每一步操作。
+
+要在本地网络上运行这些代码片段,请先
+[设置本地环境](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment)。
 
 ## 安装
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
+<Note>
+  `@solana/subscriptions` 0.5.0 声明了对 `@solana/kit` 7 的对等依赖(peer dependency),
+  因此安装命令会固定使用相匹配的 `@solana/kit`、插件和 token program 版本。
+  如果各自安装最新版本,会引入 `@solana/kit` 8,并在 npm 下因
+  `ERESOLVE` 而失败。
+</Note>
+
 ## 创建委托
 
-设置包含四个部分:
+设置分为四个部分:
 
-1. 使用用户签名者和订阅插件创建客户端。
-2. 派生用户的代币账户和订阅授权 PDA。
-3. 如果订阅授权尚不存在,则进行初始化。
-4. 创建固定委托并派生其 PDA 以用于后续转账。
+1. 使用用户签名者和 subscriptions 插件创建客户端。
+2. 派生用户的 token account 和 Subscription Authority PDA。
+3. 如果 Subscription Authority 尚不存在,则对其进行初始化。
+4. 创建固定委托,并派生其 PDA 以供后续转账使用。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -112,11 +120,15 @@ description: 设置固定委托交易的指南。
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -127,7 +139,9 @@ description: 设置固定委托交易的指南。
     let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
     let nonce = 0u64;
     let amount = 1_000_000u64;
-    let expiry_ts = 1_734_249_600i64;
+    // Expire 30 days from now. A past expiry fails with FixedDelegationExpiryInPast.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let expiry_ts = now + 60 * 60 * 24 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -154,12 +168,21 @@ description: 设置固定委托交易的指南。
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateFixedDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
         .delegation_account(delegation_pda)
         .delegatee(delegatee)
-        .fixed_delegation(CreateFixedDelegationData { nonce, amount, expiry_ts })
+        .fixed_delegation(CreateFixedDelegationData {
+            nonce,
+            amount,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
         .instruction();
     ```
 
@@ -168,11 +191,11 @@ description: 设置固定委托交易的指南。
 
 ## 从委托中转账
 
-被委托方对转账进行签名。SDK 需要相同的委托 PDA、用户的代币账户和接收方代币账户。
+由被委托方对转账进行签名。SDK 需要相同的委托 PDA、
+用户的 token account 以及接收方的 token account。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -192,20 +215,23 @@ description: 设置固定委托交易的指南。
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferFixedBuilder};
+    use subscriptions::generated::{instructions::TransferFixedBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferFixedBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -215,11 +241,11 @@ description: 设置固定委托交易的指南。
 
 ## 撤销委托
 
-委托人可以随时撤销委托。撤销操作会关闭委托 PDA 并将其 rent 返还给签名者。
+委托方可以随时撤销委托。撤销会关闭
+委托 PDA,并将其 rent 退还给签名者。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -231,8 +257,7 @@ description: 设置固定委托交易的指南。
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -247,8 +272,10 @@ description: 设置固定委托交易的指南。
 
 ## 注意事项
 
-- 用户的token account必须在初始化之前存在。
-- 金额以基本单位表示。对于6位小数的代币，`1_000_000`表示`1`个代币。
-- 仅当Subscription Authority账户尚不存在时，才运行`initSubscriptionAuthority`。
-- `expiryTs`是硬性截止时间：一旦超过，转账将失败，赞助商可以收回rent。没有消费时间宽限期。
-- 用户签署设置和撤销交易。被委托方签署转账交易。
+- 用户的 token account 必须在初始化之前已经存在。
+- 金额以基本单位表示。对于 6 位小数的代币,`1_000_000` 表示 `1` 个代币。
+- 仅当 Subscription Authority 账户尚不存在时,
+  才运行 `initSubscriptionAuthority`。
+- `expiryTs` 是硬性截止时间:一旦过期,转账将失败,赞助方可以
+  回收 rent。不存在支出时的宽限期。
+- 用户对设置和撤销交易进行签名。被委托方对转账进行签名。

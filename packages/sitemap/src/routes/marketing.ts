@@ -3,12 +3,7 @@ import path from "node:path";
 import { WALLET_DIRECTORY_LAST_VERIFIED } from "@workspace/ecosystem-data/wallets/metadata";
 import { repoRoot } from "../constants";
 import type { RouteGenerator } from "../types";
-import {
-  createLocalizedEntries,
-  dedupeEntries,
-  getFileLastModified,
-  walkFiles,
-} from "../utils";
+import { createLocalizedEntries, dedupeEntries, walkFiles } from "../utils";
 
 const appLocaleRoot = path.join(
   repoRoot,
@@ -18,6 +13,22 @@ const appLocaleRoot = path.join(
   "app",
   "[locale]",
 );
+
+// Historical landing pages remain available to existing links, but are not
+// promoted as current content through the sitemap.
+const archivedRoutes = new Set([
+  "/2023outlook",
+  "/2024outlook",
+  "/epoch1000",
+  "/epoch1000/card",
+  "/community/report-2024-newsletter-sign-up",
+  "/art-basel",
+  "/privacyhack",
+  "/graveyard-hack",
+  "/prediction-markets-hack",
+  "/nftshowdown",
+  "/playgg",
+]);
 
 function toRoutePath(filePath: string) {
   const relativeDir = path.relative(appLocaleRoot, path.dirname(filePath));
@@ -50,14 +61,6 @@ function getPriority(routePath: string) {
   return 0.8;
 }
 
-function getRouteLastModified(routePath: string, filePath: string) {
-  if (routePath === "/wallets") {
-    return `${WALLET_DIRECTORY_LAST_VERIFIED}T00:00:00.000Z`;
-  }
-
-  return getFileLastModified(filePath);
-}
-
 export const marketingRoutes: RouteGenerator = () => {
   try {
     if (!fs.existsSync(appLocaleRoot)) {
@@ -71,12 +74,13 @@ export const marketingRoutes: RouteGenerator = () => {
     const entries = pageFiles.flatMap((filePath) => {
       const routePath = toRoutePath(filePath);
 
-      if (!routePath) {
+      if (!routePath || archivedRoutes.has(routePath)) {
         return [];
       }
 
       const options = {
-        lastModified: getRouteLastModified(routePath, filePath),
+        lastModified:
+          routePath === "/wallets" ? WALLET_DIRECTORY_LAST_VERIFIED : undefined,
         changeFrequency: "weekly",
         priority: getPriority(routePath),
       } as const;

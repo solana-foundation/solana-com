@@ -5,20 +5,17 @@ description: Kora 费用计算的完整参考。
 
 _最后更新：2025-10-31_
 
-Kora 在执行 `estimate_transaction_fee` 和 `sign_transaction`
-RPC 方法时会估算交易费用。为了估算费用，Kora 会计算在 Solana 上执行交易的总成本，包括网络费用、账户创建成本以及可选的支付处理费用。本指南详细说明了费用计算的各个组成部分。
+Kora 在执行 `estimate_transaction_fee` 和 `sign_transaction` RPC 方法时会估算交易费用。为估算费用，Kora 会计算在 Solana 上执行交易的总成本，包括网络费用、账户创建成本以及可选的支付处理费用。本指南将逐一拆解费用计算的各个组成部分。
 
 ## 费用计算公式
 
-费用由 `kora.toml` 中配置的定价模型确定：
+费用由 `kora.toml` 中配置的定价模型决定：
 
 - `PriceModel::Free` - 赞助所有交易费用（总费用 = 0）
-- `PriceModel::Fixed` - 以特定代币收取固定金额（无论网络费用如何）
-- `PriceModel::Margin` - 在总费用基础上添加百分比差价。
+- `PriceModel::Fixed` - 以特定代币收取固定金额（与网络费用无关）
+- `PriceModel::Margin` - 在总费用基础上增加一定百分比的加成。
 
-`PriceModel::Margin` 中使用的总费用估算主要入口点是
-[`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs)
-中的 `FeeConfigUtil::estimate_kora_fee()`。它使用以下通用公式：
+`PriceModel::Margin` 所使用的总费用估算主入口是 [`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs) 中的 `FeeConfigUtil::estimate_kora_fee()`。它使用以下通用公式：
 
 ```
 Total Fee = Base Fee
@@ -30,87 +27,115 @@ Total Fee = Base Fee
           + Margin Adjustment
 ```
 
-## 费用组成
+## 费用组成部分
 
-| 组成部分           | 描述                                                     | 计算方法                                                                                                  | 应用时机                                      |
-| ------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
-| **基础费用**       | 涵盖签名验证和交易处理的 Solana 核心交易费用             | `RpcClient.get_fee_for_message()` - 使用基于计算单元和优先费用的 Solana 费用计算                          | 始终                                          |
-| **账户创建费用**   | 创建新的关联代币账户 (ATA) 所需的免租金最低余额          | `Rent::default().minimum_balance(account_size)` - 根据账户数据大小计算租金（根据代币扩展为 165-355 字节） | 当交易创建新的 ATA 时                         |
-| **Kora 签名费用**  | 当 Kora 作为非参与者费用支付方签名时收取的额外费用       | 固定：5,000 lamports (`LAMPORTS_PER_SIGNATURE`)                                                           | 当费用支付方尚未成为交易签名者时              |
-| **费用支付方流出** | 费用支付方在交易中发送的 SOL 总额（转账、账户创建等）    | 总和：来自费用支付方的系统转账、由费用支付方资助的 CreateAccount、来自费用支付方的 Nonce 提款             | 当费用支付方执行 System Program 操作时        |
-| **支付指令费用**   | 为无 gas 交易添加支付指令的优先费用估算成本              | 固定估算：50 lamports (`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                      | 当需要支付但交易中未包含时                    |
-| **转账费用**       | 在铸币上配置的 Token2022 转账费用（例如，转账金额的 1%） | `Token2022Mint.calculate_transfer_fee(amount, epoch)` - 基于铸币的转账费用配置                            | 仅适用于向 Kora 支付地址的 Token2022 转账     |
-| **差价调整**       | Kora 的定价模型标记/调整                                 | 在 `validation.price` 中配置的差价 - 可以按总费用的百分比添加标记                                         | 当在 kora.toml 中提供 `[validation.price]` 时 |
+| 组成部分                   | 说明                                                                               | 计算方法                                                                                                                         | 适用时机                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **基础费用**                | Solana 核心交易费用，涵盖签名验证和交易处理    | `RpcClient.get_fee_for_message()` - 基于计算单元和优先费用，采用 Solana 的费用计算方式                                 | 始终适用                                                   |
+| **账户创建费用**    | 创建新的 associated token account（ATA）所需的 rent-exempt 最低余额             | `Rent::default().minimum_balance(account_size)` - 根据账户数据大小计算 rent（165-355 字节，取决于 token extensions） | 当交易创建新的 ATA 时                        |
+| **Kora 签名费用**      | Kora 以非参与方手续费支付者身份签名时的额外费用                             | 固定：5,000 lamports（`LAMPORTS_PER_SIGNATURE`）                                                                                           | 当手续费支付者尚未成为交易签名者时       |
+| **手续费支付者流出金额**       | 手续费支付者在交易中转出的 SOL 总额（转账、账户创建等） | 以下各项之和：手续费支付者发起的 System 转账、由手续费支付者出资的 CreateAccount、从手续费支付者处提取的 Nonce                               | 当手续费支付者执行 System Program 操作时        |
+| **支付指令费用** | 为无 Gas 交易添加支付指令所需优先费用的估算成本     | 固定估算值：50 lamports（`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`）                                                                 | 当需要支付但交易中未包含支付指令时 |
+| **转账费用**            | 在 mint 上配置的 Token2022 转账费用（例如转账金额的 1%）              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` - 基于 mint 的转账费用配置                                         | 仅适用于向 Kora 支付地址进行的 Token2022 转账     |
+| **加成调整**       | Kora 定价模型的加成/调整                                                    | `validation.price` 中配置的加成 - 可按总费用的百分比增加加成                                                           | 当 kora.toml 中提供了 `[validation.price]` 时       |
 
-## 定价模型与付费方流出
+## 定价模型与手续费支付者流出金额
 
-Kora 支持三种定价模型，用于确定如何向用户收取交易费用：
+Kora 支持三种定价模型，用于决定如何向用户收取交易费用：
 
-### 保证金定价（默认）
+### Margin 定价（默认）
 
 - **公式：** `Total Fee = (Base + Outflow + Other Components) × (1 + margin)`
-- **包含付费方流出：** 是
-- **最适用于：** 生产环境部署，其中费用应反映实际成本并添加运营保证金
+- **包含手续费支付者流出金额：** 是
+- **最适用于：** 费用应反映实际成本并附加运营加成的生产环境部署
 
-### 固定定价
+### Fixed 定价
 
 - **公式：** `Total Fee = Fixed Amount (in specified token)`
-- **包含付费方流出：** 否
-- **最适用于：** 在受控环境中提供可预测定价的简化用户体验
+- **包含手续费支付者流出金额：** 否
+- **最适用于：** 在受控环境中提供定价可预测、体验简化的场景
 
-### 免费定价
+### Free 定价
 
 - **公式：** `Total Fee = 0`
-- **包含付费方流出：** 否（运营方承担所有费用）
-- **最适用于：** 促销活动、测试或完全赞助的应用程序
+- **包含手续费支付者流出金额：** 否（运营方承担所有成本）
+- **最适用于：** 促销活动、测试或完全由运营方赞助的应用
 
 ---
 
-## ⚠️ 安全警告：固定/免费定价模型
+## ⚠️ 安全警告：Fixed/Free 定价模型
 
-**重要提示：**
-固定/免费定价模型**不会**在收费金额中包含付费方流出。如果配置不当，这会造成重大安全风险。如果您的付费方策略允许转账或其他流出操作，攻击者可以利用此漏洞耗尽您的付费方账户。
+**重要：** Fixed/Free 定价模型所收取的金额**不**包含手续费支付者流出金额。如果配置不当，这会带来严重的安全风险。如果您的手续费支付者策略允许转账或其他流出类操作，攻击者可能利用这一点耗尽您的手续费支付者账户。
 
-### 必需的安全控制措施
+### 必需的安全控制
 
-使用固定/免费定价时，您**必须**配置限制性付费方策略，以阻止所有货币和权限更改操作：
+使用 Fixed/Free 定价时，您**必须**配置严格的手续费支付者策略，以阻止所有涉及资金和权限变更的操作。Kora 2.0.5 要求您所包含的每个子部分都必须包含全部键（子部分不完整会导致加载失败，并报错，例如 `missing field allow_initialize`），因此此代码块将它们全部设置为 `false`：
 
 ```toml
 [validation.fee_payer_policy.system]
 allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
 allow_create_account = false        # Block account creation with lamports
 allow_allocate = false              # Block space allocation
 
 [validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
 allow_withdraw = false              # Block nonce account withdrawals
 
-[validation.fee_payer_policy.spl_token] # and for [validation.fee_payer_policy.token_2022]
+[validation.fee_payer_policy.spl_token]
 allow_transfer = false              # Block SPL transfers
 allow_burn = false                  # Block SPL token burning
 allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
 allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
 allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
 ```
 
-### 其他保护措施
+### 额外保护措施
 
-1. **启用身份验证：** 在使用固定/免费定价时始终要求 API 密钥或 HMAC 身份验证
-2. **设置低限额：** 使用保守的 `max_allowed_lamports` 值
-3. **监控使用情况：** 跟踪高流出交易的异常模式
-4. **考虑保证金定价：** 保证金定价会自动将流出成本包含在费用中
+1. **启用身份验证：** 使用 Fixed/Free 定价时，始终要求 API 密钥或 HMAC 身份验证
+2. **设置较低的限额：** 使用保守的 `max_allowed_lamports` 值
+3. **监控使用情况：** 追踪高流出金额交易的异常模式
+4. **考虑使用 Margin 定价：** Margin 定价会自动将流出成本计入费用
 
 ### 验证警告
 
-Kora 的配置 validator 会对危险配置发出警告：
+Kora 的配置验证器会对危险配置发出警告：
 
 ```bash
 kora --config kora.toml config validate
 ```
 
-针对易受攻击配置的预期警告：
+存在漏洞的配置通常会出现以下警告：
 
 ```
-⚠️  SECURITY: Fixed pricing with system.allow_transfer=true.
-    Users can make the fee payer transfer arbitrary SOL amounts at fixed cost.
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
     This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
 ```

@@ -1,0 +1,980 @@
+---
+title: "Täydellinen opas Solana-kehitykseen Ethereum-kehittäjille"
+sidebarTitle: "Täydellinen opas"
+description: "Yhdistä Ethereumin tilit, sopimukset, transaktiot, maksut ja työkalut Solanaan, portaa Solidity-sopimus Anchor-kehykseen ja vertaile molempien verkkojen konsensusta."
+type: guide
+---
+
+Solana-ohjelmat eivät säilytä tilaa, yksi transaktio voi kutsua useita ohjelmia,
+ja maksupaine pysyy paikallisena niille tileille, joihin transaktio kirjoittaa.
+Tämä opas yhdistää Ethereumin tilit, sopimukset, transaktiot, maksut ja työkalut
+niiden Solana-vastineisiin, portaa Solidity-sopimuksen vaihe vaiheelta ja vertaa,
+miten nämä kaksi verkkoa saavuttavat konsensuksen.
+
+## Yhdellä silmäyksellä [#at-a-glance]
+
+Käytä tätä taulukkoa hakuapuna lukiessasi. Jokainen rivi yhdistää Ethereum-käsitteen
+osioon, joka selittää sen Solana-vastineen.
+
+| Käsite | Ethereum | Solana |
+| --- | --- | --- |
+| [Konsensus](#consensus) | Gasper: Casper-FFG ja LMD-GHOST | Alpenglow: Votor-äänestys ja finaliteetti |
+| [Finaliteetti](#consensus) | Noin 13 minuuttia (kaksi epoch-jaksoa) | Noin 150 millisekuntia |
+| [Tila](#accounts) | Tallennustila kunkin sopimustilin sisällä | Ohjelmien omistamat datatilit |
+| [Käyttäjätili](#accounts) | Ulkoisesti omistettu tili (EOA) | Tili, jonka omistaa System Program ja jota ohjaa keypair |
+| [Älysopimus](#programs) | Sopimustili, joka sisältää koodin ja tallennustilan | Ohjelma: suoritettava tili, jolla ei ole omaa tilaa |
+| [Tilin abstraktio](#accounts) | ERC4337 ja EIP-7702 | Maksun maksajat, useat allekirjoittajat ja PDA:t perusprotokollassa |
+| [Validator-ohjelmisto](#clients-and-nodes) | Suoritusclient ja konsensusclient | Yksi validator-client |
+
+## Ajattelumalli: ohjelmat ja tilit [#mental-model]
+
+Tilimalli on suurin muutos siirryttäessä Ethereumista. Solidity-sopimus pitää
+koodinsa ja tallennustilansa samassa osoitteessa. Solana-ohjelma on tilaton: se
+ei tallenna itse mitään, ja jokainen instruktio välittää sille tilit, joita se
+lukee ja joihin se kirjoittaa.
+
+Solana käyttää tätä rakennetta transaktioiden suorittamiseen rinnakkain. Jokainen
+transaktio ilmoittaa tilinsä etukäteen, joten ajonaikainen ympäristö voi suorittaa
+transaktioita, jotka eivät kirjoita samoihin tileihin, samanaikaisesti eri ytimillä.
+
+```mermaid
+flowchart TD
+    C["Counter contract<br/>One address holds everything."]
+    C -->|holds| C0["Code<br/>increment()"]
+    C -->|holds| C1["Storage<br/>count"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="2afeb6ff4fa7">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm-light.svg" alt="On Ethereum, one contract address holds the code and the count." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/2afeb6ff4fa7-sm.svg" alt="On Ethereum, one contract address holds the code and the count." />
+</div>
+
+<p className="sol-caption">Ethereumissa yksi sopimusosoite sisältää sekä koodin että laskurin.</p>
+
+```mermaid
+flowchart TD
+    P["Counter program<br/>increment instruction, no state"]
+    P -->|owns| P0["Counter account<br/>count: 3"]
+    P -->|owns| P1["Counter account<br/>count: 12"]
+    P -->|owns| P2["Counter account<br/>count: 40"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="4c02a197edd1">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm-light.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/4c02a197edd1-sm.svg" alt="On Solana, one counter program serves any number of counter accounts." />
+</div>
+
+<p className="sol-caption">Solanassa yksi laskuriohjelma palvelee mitä tahansa määrää laskuritilejä.</p>
+
+Koodissa Solidity-sopimus esittelee `count`-muuttujan tilamuuttujana. Anchor-ohjelma
+määrittelee `Counter`-tilityypin ja luettelee tämän tilin `Increment`-kontekstissa.
+Kutsuja valitsee, minkä laskuritilin se välittää.
+
+```solidity Solidity
+contract Counter {
+    uint256 public count;
+
+    function increment() public {
+        count += 1;
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+### Yksi ohjelma, monta tiliä
+
+Tilattomat ohjelmat ovat uudelleenkäytettäviä. Ethereumissa jokainen uusi ERC20-token
+on uusi sopimuksen käyttöönotto. Solanassa uusi token on uusi **mint account**
+jo käyttöönotetun Token Program -ohjelman alla. Tämä mint account tallentaa
+kokonaismäärän, desimaalit ja sen, kuka saa lyödä tai jäädyttää tokeneita.
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once"]
+    P -->|owns| P0["Mint account<br/>Token A: supply, decimals, authorities"]
+    P -->|owns| P1["Mint account<br/>Token B: supply, decimals, authorities"]
+    P -->|owns| P2["Token accounts<br/>Each holder's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="3a0cc634824c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm-light.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/3a0cc634824c-sm.svg" alt="Creating a token sends one transaction to the Token Program. You write no Rust and deploy no contract." />
+</div>
+
+<p className="sol-caption">Tokenin luominen lähettää yhden transaktion Token Program -ohjelmalle. Et kirjoita Rustia etkä ota käyttöön sopimusta.</p>
+
+```bash Terminal
+spl-token create-token
+```
+
+## Tilit [#accounts]
+
+Ethereumissa on kaksi tilityyppiä, ja sopimustili sisältää oman tallennustilansa.
+Solanassa jokainen tilatieto on tili, jolla on samat viisi kenttää. Tässä osiossa
+vertaillaan näitä kahta mallia kenttä kentältä.
+
+### Ethereum-tilit
+
+Molemmilla Ethereum-tilityypeillä on osoite, ja ne voivat sisältää ETH:a. Ne eroavat
+toisistaan sen suhteen, mikä niitä ohjaa:
+
+<Columns cols={2}>
+<Card title="Ulkoisesti omistettu tili: yksityinen avain ohjaa sitä">
+
+- Allekirjoittaa ja käynnistää transaktioita.
+- Sisältää saldon ja noncen.
+- Ei sisällä koodia, ellei se delegoi sopimukselle EIP-7702:llä.
+
+</Card>
+<Card title="Sopimustili: koodi ohjaa sitä">
+
+- Suoritetaan, kun transaktio tai toinen sopimus kutsuu sitä.
+- Sisältää koodin ja tallennustilan.
+- Sillä ei ole yksityistä avainta, joten se ei voi käynnistää transaktiota.
+
+</Card>
+</Columns>
+
+| Kenttä | Kuvaus |
+| --- | --- |
+| `nonce` | Tilin lähettämien transaktioiden määrä. Sopimuksella sen luomien sopimusten määrä. |
+| `balance` | Tilin hallussa oleva ETH weinä. |
+| `codeHash` | Tilin EVM-koodin tiiviste. EOA-tilillä, jolla ei ole delegointia, tämä on tyhjän koodin tiiviste. |
+| `storageRoot` | Sopimuksen tallennustilan sisältävän Merkle Patricia -trien juuritiiviste. |
+
+### Solana-tilit
+
+Solanassa lompakot, ohjelmat, tokensaldot ja sovelluksen tila ovat kaikki
+[tilejä](/developers/docs/core/accounts). Tili toimii kuin tiedosto: sillä on
+osoite, se sisältää tavuja ja siihen liittyy metadataa, joka kertoo ajonaikaiselle
+ympäristölle, kuka sitä saa muuttaa. Jokaisella tilillä on samat viisi kenttää:
+
+| Kenttä | Kuvaus |
+| --- | --- |
+| `lamports` | Saldo lamport-yksiköissä, jotka ovat SOL-valuutan pienin yksikkö. Vastaa kenttää `balance`. |
+| `data` | Tilin tallentama tavutaulukko. Ohjelmalla tämä on suoritettava koodi tai osoitin siihen. |
+| `owner` | Tilin omistava ohjelma. Vain omistaja voi muuttaa `data`-kenttää tai vähentää lamport-yksiköitä. |
+| `executable` | Onko tili ohjelma. |
+| `rent_epoch` | Vanha kenttä. Kenttä ei enää muutu, koska rent-keräys on poistettu käytöstä. |
+
+Näistä kentistä seuraa kolme sääntöä:
+
+- **Ohjelmat omistavat dataa.** Ohjelma tallentaa tilan omistamiinsa tileihin, ja
+  ajonaikainen ympäristö hylkää kaikkien muiden ohjelmien kirjoitukset. Lompakko
+  on tili, jonka omistaa System Program.
+- **Ohjelmat voivat hallita osoitteita.** [Program Derived Address
+  (PDA)](/developers/docs/core/pda) johdetaan ohjelman tunnuksesta ja siemenjoukosta, eikä sillä ole
+  yksityistä avainta. Vain sen johtanut ohjelma voi allekirjoittaa sen puolesta.
+  PDA:t korvaavat Solidityn mappingit: johda yksi osoite avainta kohti ja
+  tallenna arvo siihen tiliin.
+- **Tallennus vaatii talletuksen.** Jokaisella tilillä on vähimmäissaldo
+  lamport-yksiköinä suhteessa sen datan kokoon, ja sitä kutsutaan nimellä [rent](/developers/docs/core/rent).
+  Rent on palautettava talletus, ei toistuva maksu: maksat sen tiliä luodessasi
+  ja saat sen takaisin, kun suljet tilin.
+
+### Kenttä kentältä
+
+Useimmilla Ethereum-tilin kentillä on Solana-vastine. Kaksi ei vastaa toisiaan
+suoraan: nonce ja storage root.
+
+| Ethereum | Solana | Huomioita |
+| --- | --- | --- |
+| `balance` | `lamports` | Molemmat sisältävät natiivin tokenin saldon. |
+| `nonce` | Ei vastinetta | Solana-transaktiot vanhenevat tuoreen blockhashin myötä, eivät tilin noncen perusteella. |
+| `codeHash` | `executable` ja `data` | Jokainen program account merkitään suoritettavaksi, ja se tallentaa koodin. |
+| `storageRoot` | `data` erillisissä tileissä | Tila sijaitsee datatileillä, jotka ohjelma omistaa. |
+| Ei vastinetta | `owner` | Jokainen Solana-tili nimeää sitä ohjaavan ohjelman. |
+
+### Tilin abstraktio
+
+Ethereumissa vain EOA voi käynnistää transaktion ja maksaa gasin, joten
+sponsoroidut maksut, eräajo ja mukautetut allekirjoitussäännöt vaativat
+lisämekanismeja. ERC4337 toi nämä mekanismit erillisen EntryPoint-sopimuksen,
+bundlerien ja paymasterien kautta, ja se otettiin käyttöön Ethereumin mainnetissä
+maaliskuussa 2023. EIP-7702, osa toukokuun 2025 Pectra-päivitystä, antaa EOA:n
+delegoida sopimuskoodille.
+
+Solanan transaktiomuoto kattaa maksun sponsoroinnin ja eräajon ilman erillistä
+standardia. Mukautetut allekirjoitussäännöt vaativat edelleen lompakkoohjelman,
+joka allekirjoittaa PDA:n kautta:
+
+<Columns cols={3}>
+<Card title="Mikä tahansa lompakko voi maksaa maksun" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Maksun maksaja on yksi transaktion allekirjoittajista, ja sen on oltava tili,
+jonka omistaa System Program. Sen ei tarvitse olla käyttäjä, joten sponsoroidut
+transaktiot eivät tarvitse paymaster-sopimusta.
+
+</Card>
+<Card title="Useita instruktioita ja allekirjoittajia" href="/developers/docs/core/transactions" arrow>
+
+Yksi transaktio voi sisältää useita instruktioita ja allekirjoituksia, joten
+eräajo ja usean osapuolen allekirjoitus eivät vaadi bundleria.
+
+</Card>
+<Card title="Ohjelmat allekirjoittavat PDA:iden puolesta" href="/developers/docs/core/pda" arrow>
+
+Ohjelma allekirjoittaa PDA:idensa puolesta `invoke_signed`-kutsulla, minkä ansiosta
+se voi pitää hallussaan tokeneita ja valvoa mukautettuja valtuutussääntöjä.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Yksi rajoitus säilyy**
+
+Ohjelma ei voi käynnistää transaktiota. Ulkoinen allekirjoittaja lähettää
+jokaisen transaktion ja maksaa sen: käyttäjä, relayer tai taustapalvelu.
+
+</Note>
+
+## Ohjelmat [#programs]
+
+[Ohjelma](/developers/docs/core/programs) on tili, joka sisältää suoritettavaa
+koodia. Jokainen instruktio nimeää tilit, joita se lukee ja joihin se kirjoittaa,
+ja ajonaikainen ympäristö välittää nämä tilit ohjelmalle:
+
+<Steps>
+<Step title="Instruktio saapuu">
+
+Se nimeää ohjelman tunnuksen, tililuettelon ja instruction data -tavutaulukon.
+
+</Step>
+<Step title="Ajonaikainen ympäristö lataa tilit">
+
+Ajonaikainen ympäristö tarkistaa allekirjoitukset ja lataa jokaisen instruktion
+luettelemista tileistä.
+
+</Step>
+<Step title="Ohjelma suoritetaan">
+
+Yksi sisääntulopiste vastaanottaa ohjelman tunnuksen, tilit ja instruction data -tiedot.
+
+</Step>
+<Step title="Muutokset kirjataan">
+
+Ajonaikainen ympäristö säilyttää tilimuutokset vain, jos omistajasäännöt täyttyvät
+ja jokainen instruktio onnistuu.
+
+</Step>
+</Steps>
+
+- Ohjelma on tili, jonka `executable`-arvo on true. Sen omistaa loader-ohjelma.
+- Ohjelmat käännetään sBPF:ksi, Solanan tavukoodimuotoon. Useimmat kirjoitetaan
+  Rustilla, ja mikä tahansa kieli, jolla on sBPF:ää kohdistava LLVM-taustaosa, käy.
+- Koska tila sijaitsee tileissä, yksi käyttöönotettu ohjelma palvelee mitä tahansa
+  määrää käyttäjiä ja omaisuuseriä ilman uutta käyttöönottoa.
+
+### Natiiviohjelmat ja Solana Program Library
+
+Solanan mukana tulee ohjelmia, joita useimmat sovellukset kutsuvat uudelleenkirjoittamisen
+sijaan. Natiiviohjelmat tarjoavat ydintoimintoja: System Program luo tilejä ja
+siirtää SOL-varoja. Solana Program Library (SPL) kattaa tokenit ja niihin liittyvät
+toiminnot: Token Program lyö ja siirtää tokeneita, ja Associated Token Account Program
+luo jokaiselle lompakolle token account -tilin johdetussa osoitteessa.
+
+### Ohjelmien kirjoittaminen
+
+Useimmat tiimit kirjoittavat ohjelmat Rustilla käyttäen [Anchor](https://www.anchor-lang.com/)-kehystä,
+joka generoi tilien validointi- ja serialisointikoodin.
+
+Ilman kehystä kirjoitettu Rust-ohjelma jakautuu yleensä seuraaviin tiedostoihin:
+
+| Tiedosto | Tarkoitus |
+| --- | --- |
+| `lib.rs` | Rekisteröi moduulit |
+| `entrypoint.rs` | Ohjelman sisääntulopiste |
+| `instruction.rs` | Ohjelman rajapinta sekä instruction data -tietojen (de)serialisointi |
+| `processor.rs` | Ohjelmalogiikka |
+| `state.rs` | Tilityypit ja tilan (de)serialisointi |
+| `error.rs` | Ohjelmakohtaiset virheet |
+
+### Käyttöönotto ja päivittäminen
+
+Kehitä ja testaa paikallisella validator-noodilla tai Devnetissä ja ota sitten
+käyttöön Mainnetissä. Clientit tavoittavat kunkin klusterin sen RPC-päätepisteen
+kautta. Julkiset päätepisteet ovat jaettuja ja nopeusrajoitettuja, joten käytä
+tuotannossa RPC-palveluntarjoajaa:
+
+| Klusteri | RPC-päätepiste |
+| --- | --- |
+| Mainnet | `https://api.mainnet.solana.com` |
+| Testnet | `https://api.testnet.solana.com` |
+| Devnet | `https://api.devnet.solana.com` |
+| Localhost | `http://localhost:8899` |
+
+```bash Terminal
+solana program deploy <PROGRAM_FILEPATH>
+```
+
+Käyttöönotto lataa käännetyn ohjelman ja luo program account -tilin. Kyseisen
+tilin osoite on ohjelman tunnus, johon jokainen instruktio viittaa.
+
+Ohjelmat ovat oletuksena päivitettäviä. Ohjelman päivitysvaltuutettu voi korvata
+koodin ohjelman tunnuksen pysyessä samana, joten proxy-sopimusta ei tarvita.
+Tee ohjelmasta muuttumaton poistamalla päivitysvaltuutus:
+
+```bash Terminal
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+## Transaktiot ja instruktiot [#transactions]
+
+[Instruktio](/developers/docs/core/instructions) on yksi kutsu yhdelle ohjelmalle,
+eli vastine funktiokutsulle Ethereum-sopimuksessa. [Transaktio](/developers/docs/core/transactions)
+niputtaa yhden tai useamman instruktion niitä valtuuttavien allekirjoitusten kanssa.
+
+```mermaid
+flowchart LR
+    SIG["Signatures<br/>One per required signer. The first signer pays the fee."]
+    MSG["Message<br/>Everything the signers sign."]
+    MSG --> M0["Account addresses<br/>Every account the instructions read or write."]
+    MSG --> M1["Recent blockhash<br/>Expires the transaction after 150 blocks, about 30 seconds."]
+    MSG --> I0["Instruction 1: transfer tokens<br/>Program: Token Program<br/>Accounts: Source, destination, owner<br/>Data: Amount"]
+    MSG --> I1["Instruction 2: call your program<br/>Program: Your program ID<br/>Accounts: Accounts your program needs<br/>Data: Arguments"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9e5d95b775fd">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm-light.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9e5d95b775fd-sm.svg" alt="A transaction runs its instructions in order. If one fails, the whole transaction fails." />
+</div>
+
+<p className="sol-caption">Transaktio suorittaa instruktionsa järjestyksessä. Jos yksi epäonnistuu, koko transaktio epäonnistuu.</p>
+
+<Columns cols={2}>
+<Card title="Ethereum-transaktio">
+
+- Kutsuu yhtä sopimusta. Eräajo vaatii multicall-sopimuksen.
+- Lähettäjä on yksi. Jokainen sopimus näkee välittömän kutsujansa arvona `msg.sender`.
+- Järjestyy lähettäjän tilin noncen mukaan.
+- Sen ei tarvitse ilmoittaa tilan käyttöä etukäteen.
+
+</Card>
+<Card title="Solana-transaktio">
+
+- Sisältää useita instruktioita, kukin mille tahansa ohjelmalle, ja suorittaa ne
+  atomisesti.
+- Allekirjoittajia voi olla useita, eikä maksun maksajan tarvitse olla käyttäjä.
+- Käyttää tuoretta blockhashia ja vanhenee 150 lohkon jälkeen, noin 30 sekunnissa.
+- Luettelee jokaisen lukemansa tai kirjoittamansa tilin ennen suoritusta.
+
+</Card>
+</Columns>
+
+### Lompakosta finaliteettiin
+
+Solanalla ei ole julkista mempoolia. RPC-noodi välittää transaktion suoraan
+nykyiselle leaderille ja aikataulun seuraaville leadereille. Jos transaktiota ei
+sisällytetä ennen sen blockhashin vanhenemista, client allekirjoittaa uuden
+tuoreella blockhashilla.
+
+<Steps>
+<Step title="Rakenna ja allekirjoita">
+
+Sovelluksesi rakentaa transaktion ja lompakko allekirjoittaa sen.
+
+</Step>
+<Step title="Lähetä RPC:n kautta">
+
+RPC-noodi välittää sen nykyiselle ja tuleville leadereille.
+
+</Step>
+<Step title="Suorita">
+
+Leader suorittaa instruktiot ja lisää transaktion lohkoon.
+
+</Step>
+<Step title="Finalisoi">
+
+Validator-noodit äänestävät, ja lohko on lopullinen noin 150 millisekuntia sen
+tuottamisen jälkeen.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Valitse commitment-taso**
+
+RPC-lukemat ja vahvistukset hyväksyvät
+[`commitment`](/developers/docs/core/transactions/confirmation)-tason, joka
+korvaa lohkovahvistusten laskemisen Ethereumissa. `processed` on noodin
+uusin lohko, ja se voidaan yhä ohittaa. `finalized` on lohko, jolla on
+finalisointitodistus. `confirmed` palauttaa saman lohkon kuin `finalized`, ja
+se on säilytetty yhteensopivuuden vuoksi. Käytä `finalized`-tasoa ennen kuin
+toimitat tavaroita, vapautat varoja tai kirjoitat selvitystietueita.
+
+</Note>
+
+### Muiden ohjelmien kutsuminen
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) tarkoittaa, että yksi ohjelma
+kutsuu toisen ohjelman instruktiota, kuten Solidity-sopimus kutsuu toista
+sopimusta. Kolme sääntöä eroaa EVM:stä:
+
+- Transaktion on lueteltava kaikki tilit, joita koko kutsuketju koskettaa, ennen
+  suorituksen alkua.
+- Kutsuttava saa vain ne allekirjoittaja- ja kirjoitusoikeudet, jotka kutsujalla on,
+  ja se kuluttaa samaa laskentabudjettia.
+- Käytä `invoke`-kutsua, kun alkuperäiset allekirjoittajat kattavat kutsun. Käytä
+  `invoke_signed`-kutsua, kun ohjelmasi allekirjoittaa jonkin PDA:nsa puolesta.
+
+## Maksut ja paikalliset maksumarkkinat [#fees]
+
+Solana-transaktio maksaa enintään kolmenlaisia kustannuksia. Määrät ovat
+lamport-yksiköissä: 1 SOL on 1 000 000 000 lamport-yksikköä. Compute unitit
+toimivat gasin tavoin.
+
+<Columns cols={3}>
+<Card title="Perusmaksu">
+
+**5 000 lamport-yksikköä.** Veloitetaan allekirjoitusta kohti. Puolet poltetaan ja
+puolet menee validator-noodille.
+
+</Card>
+<Card title="Prioriteettimaksu">
+
+**Valinnainen.** Compute unit -raja kerrottuna asettamallasi compute unit -hinnalla,
+micro-lamport-yksikköinä compute unitia kohti. Koko summa menee lohkon tuottavalle
+validator-noodille.
+
+</Card>
+<Card title="Rent">
+
+**Palautettava talletus.** Mitoitetaan tilin tallentamien tavujen mukaan. Saat sen
+takaisin, kun suljet tilin.
+
+</Card>
+</Columns>
+
+### Paikalliset maksumarkkinat
+
+Koska jokainen transaktio ilmoittaa tilit, joihin se kirjoittaa, Solana hinnoittelee
+ruuhkan tilikohtaisesti. Suosittu NFT-mint nostaa prioriteettimaksuja transaktioille,
+jotka kirjoittavat mintin tileihin. USDC-siirto, joka koskee muita tilejä samassa
+lohkossa, maksaa edelleen tavallisen maksun. Ethereumissa yksi kiireinen sopimus
+voi nostaa perusmaksua kaikille lohkon transaktioille.
+
+Katso [maksut](/developers/docs/core/fees), miten compute unit -raja ja -hinta asetetaan.
+
+## Rajat, joiden ympärille suunnitella [#limits]
+
+Solana rajoittaa, mitä yksi transaktio ja yksi lohko voivat tehdä. Tarkista siirretty
+suunnitelma näitä lukuja vasten ennen koodin kirjoittamista. Lohkorajat on kytketty
+ominaisuuslipuilla, joten varmista nykyiset arvot [laskentabudjetin](/developers/docs/core/fees/compute-budget)
+viitteestä.
+
+<Columns cols={3}>
+<Card title="Transaktion koko">
+
+**1 232 tavua.** 4 096 tavua v1-transaktiomuodolla.
+
+</Card>
+<Card title="Laskenta transaktiota kohti">
+
+**1,4 M compute unitia.** Oletus on 200 000 instruktiota kohti, kunnes pyydät
+lisää.
+
+</Card>
+<Card title="Laskenta lohkoa kohti">
+
+**50 M compute unitia.** Jaettu kaikkien lohkon transaktioiden kesken. Tämä raja
+skaalautuu slot-ajan mukana.
+
+</Card>
+<Card title="Laskenta tiliä kohti">
+
+**20 M compute unitia.** Lohkoa kohti, transaktioille, jotka kirjoittavat samaan tiliin.
+Tämä raja skaalautuu slot-ajan mukana.
+
+</Card>
+<Card title="Instruktiopinon syvyys">
+
+**5.** Ylätason instruktio plus neljä sisäkkäistä CPI-kutsua. SIMD-0268 nostaa
+rajan arvoon 9 aktivoituessaan.
+
+</Card>
+<Card title="Blockhashin elinaika">
+
+**150 lohkoa.** Noin 30 sekuntia. Sen jälkeen transaktiota ei voi enää
+sisällyttää.
+
+</Card>
+</Columns>
+
+### Reentrancy
+
+Ajonaikainen ympäristö estää yleisen `A -> B -> A` -reentrancy-polun
+`ReentrancyNotAllowed`-virheellä, joten et tarvitse siihen `nonReentrant`-suojaa.
+Ohjelma voi silti kutsua itseään suoraan pinon syvyyden ja laskentarajojen puitteissa.
+Riski siirtyy muualle: kutsujat valitsevat tilit ja instruction data -tiedot, jotka ne
+välittävät ohjelmallesi, joten validoi jokainen tili ja jokainen CPI-kohde.
+Katso täydellinen luettelo [ohjelmien
+rajoituksista](/developers/docs/programs/limitations).
+
+## Kielet ja työkalut [#tooling]
+
+Useimmilla EVM-työkaluilla on suora Solana-vastine.
+
+| EVM-työkalu | Solana-vastine | Käyttötarkoitus |
+| --- | --- | --- |
+| Hardhat node, Anvil | [Solana Test Validator](https://docs.anza.xyz/cli/examples/test-validator), [Surfpool](https://github.com/txtx/surfpool) | Paikallinen verkko. Surfpool voi forkata mainnetin tilan. |
+| Foundry-testit | [LiteSVM](https://github.com/LiteSVM/litesvm), [Mollusk](https://github.com/anza-xyz/mollusk) | Nopeat prosessinsisäiset ohjelmatestit. |
+| Ethers, viem | [@solana/kit](https://github.com/anza-xyz/kit) | Transaktioiden rakentaminen, allekirjoittaminen ja lähettäminen JavaScriptistä. |
+| Remix | [Solana Playground](https://playground.solana.com) | Ohjelmien kirjoittaminen ja käyttöönotto selaimessa. |
+| ABI | Anchor IDL | Ohjelman instruktioiden ja tilien JSON-kuvaus, jota käytetään clientien generointiin. |
+| Etherscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/), [Orb](https://orbmarkets.io/) | Transaktioiden, tilien ja ohjelmien tarkastelu. |
+| scaffold-eth | [create-solana-dapp](https://github.com/solana-foundation/create-solana-dapp) | Full-stack-sovelluksen pohjan luominen. |
+
+### Ohjelmointikielet
+
+Useimmat Solana-ohjelmat kirjoitetaan Rustilla, yleensä [Anchor-kehyksellä](https://www.anchor-lang.com/),
+joka hoitaa tilien validoinnin ja serialisoinnin.
+
+Client-puolella SDK:ita on useimmille kielille:
+
+| Kieli | SDK |
+| --- | --- |
+| JavaScript ja TypeScript | [@solana/kit](https://github.com/anza-xyz/kit) (vanha: [@solana/web3.js](https://github.com/solana-foundation/solana-web3.js)) |
+| Rust | [solana_sdk](https://docs.rs/solana-sdk/latest/solana_sdk/) |
+| Python | [solana-py](https://github.com/michaelhly/solana-py) |
+| Go | [solana-go](https://github.com/solana-foundation/solana-go) |
+| Java | [solanaj](https://github.com/skynetcap/solanaj) |
+| C# | [Solnet](https://github.com/bmresearch/Solnet) |
+| C++ | [solcpp](https://github.com/mschneider/solcpp) |
+
+### Ohjelman lähdekoodin lukeminen
+
+Ethereumissa luet sopimuksen lähdekoodin Etherscanista sen jälkeen, kun julkaisija
+on vahvistanut sen. Solanassa vastine on [vahvistetut
+buildit](/developers/docs/programs/verified-builds). Tekijä rakentaa
+ohjelman deterministisesti ja tallentaa repositorion ja commitin ketjuun.
+[OtterSecin vahvistuspalvelu](https://github.com/otter-sec/solana-verified-programs-api) toistaa
+buildin kyseisestä repositoriosta, ja lohkoselaimet näyttävät tuloksen ohjelman
+sivulla. Ohjelmasta, jolla ei ole vahvistettua buildia, näkyy vain bytekoodi.
+Käsittele sitä kuin vahvistamatonta sopimusta.
+
+## Solidity-mallit Solanassa [#patterns]
+
+Useimmille Solidity-idiomeille on Solanassa vastine, vaikka harva kääntyy rivi
+riviltä. Käytä tätä karttaa, kun luet sopimusta, jonka aiot portata.
+
+| Solidity | Solana | Miten se vastaa |
+| --- | --- | --- |
+| `mapping` | Program Derived Address -osoitteet | Johda yksi tilin osoite avainta kohden seed-arvoista ja tallenna arvo kyseiseen tiliin. |
+| `msg.sender` | `Signer`-tilit | Transaktiolla voi olla useita allekirjoittajia, ja maksujen maksaja voi olla joku muu. Listaa jokainen vaadittu allekirjoittaja tilinä ja tarkista se. |
+| `constructor` | Alustusinstruktio | Luo ja täytä ohjelman tilit erillisessä instruktiossa ja estä sen suorittaminen kahdesti. |
+| `onlyOwner` | Allekirjoittajan ja osoitteen tarkistukset | Tallenna valtuutetun osoite tiliin tai vakioon ja vaadi, että kyseinen osoite allekirjoittaa. |
+| `view`-funktiot | Asiakaspuolen tililukemat | Tilin data on julkista. Hae ja pura se RPC:n kautta kutsumatta ohjelmaa. |
+| Proxy-päivitykset | Päivitysvaltuus (upgrade authority) | Ohjelmat ovat oletuksena päivitettäviä. Julkaise uudelleen samaan ohjelmatunnukseen (program ID) tai poista valtuus, jolloin ohjelmasta tulee muuttumaton. |
+| `nonReentrant` | Tilin ja CPI:n validointi | Ajoympäristö estää epäsuoran reentrancyn. Tarkista tilien omistajat, PDA:n seed-arvot ja kutsumiesi ohjelmien tunnukset. |
+| ERC20-sopimus | mint account | Luo mint account Token Program -ohjelman avulla sen sijaan, että julkaisisit token-koodin. |
+
+### Mappingit muuttuvat PDA-osoitteiksi
+
+[Program Derived Address (PDA)](/developers/docs/core/pda) antaa sinulle
+avaimesta arvoon -haun, jonka `mapping` tarjoaa. Seed-arvot ovat avain, ja
+johdetussa osoitteessa oleva tili sisältää arvon. Tässä esimerkissä merkkijono
+`balance` ja allekirjoittajan julkinen avain johtavat yhteen saldotiliin käyttäjää kohden:
+
+```solidity Solidity
+mapping(address => uint256) public balances;
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+## Portaa Solidity-sopimus [#port-a-contract]
+
+Tämä läpikäynti portaa pienen äänestyssopimuksen. Solidity-versio tallentaa
+ehdokkaiden äänimäärän mappingiin, asettaa ehdokaslistan constructorissaan ja
+tarjoaa yhden funktion äänestämiseen:
+
+```solidity
+contract Voting {
+    mapping(bytes32 => uint256) public votesReceived;
+    bytes32[] public candidateList;
+
+    constructor(bytes32[] memory candidateNames) {
+        candidateList = candidateNames;
+    }
+
+    function voteForCandidate(bytes32 candidate) public {
+        require(validCandidate(candidate));
+        votesReceived[candidate] += 1;
+    }
+
+    function validCandidate(bytes32 candidate) public view returns (bool) {
+        for (uint256 i = 0; i < candidateList.length; i++) {
+            if (candidateList[i] == candidate) return true;
+        }
+        return false;
+    }
+}
+```
+
+<Steps>
+<Step title="Yhdistä funktiot instruktioihin">
+
+Constructorista tulee `init_candidate` ja `voteForCandidate`-funktiosta
+`vote_for_candidate`. Jokainen instruktio saa kontekstin, joka listaa sen tilit.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    #[access_control(check(&ctx))]
+    pub fn init_candidate(
+        ctx: Context<InitializeCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote_for_candidate(
+        ctx: Context<VoteCandidate>,
+        _candidate_name: String,
+    ) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes_received = candidate.votes_received.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Määritä ääniä tallentava tili">
+
+Korvaa `votesReceived`-mapping `Candidate`-tilityypillä. `InitSpace`
+laskee, kuinka monta tavua tili tarvitsee.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes_received: u64,
+}
+```
+
+</Step>
+<Step title="Johda yksi tili ehdokasta kohden">
+
+Käytä ehdokkaan nimeä PDA:n seed-arvona. `init` luo tilin, `payer`
+rahoittaa sen rent-talletuksen, ja `space` lisää 8 tavua discriminatorille eli
+tunnisteelle, jonka Anchor kirjoittaa jokaisen tilin alkuun tilin tyypin
+tunnistamiseksi. Seed-arvo voi olla enintään 32 tavua, joten pidemmät nimet
+kannattaa hajauttaa. `VoteCandidate`-konteksti, jota ei näytetä, käyttää samoja
+seed-arvoja, mutta `init`in sijaan `mut`-määrettä.
+
+```rust
+#[derive(Accounts)]
+#[instruction(_candidate_name: String)]
+pub struct InitializeCandidate<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    #[account(
+        init,
+        space = 8 + Candidate::INIT_SPACE,
+        payer = payer,
+        seeds = [_candidate_name.as_bytes().as_ref()],
+        bump,
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Rajoita, kuka voi lisätä ehdokkaita">
+
+Solidity-constructor suoritetaan kerran, julkaisijalle. Kuka tahansa voi kutsua
+Solana-instruktiota, joten `init_candidate` tarkistaa, että allekirjoittaja on
+omistaja. Tämä tarkistus korvaa sekä constructorin että `onlyOwner`-määreen.
+`OnlyOwnerError` on mukautettu virheenum, jota ei näytetä.
+
+```rust
+const OWNER: &str = "8os8PKYmeVjU1mmwHZZNTEv5hpBXi5VvEKGzykduZAik";
+
+fn check(ctx: &Context<InitializeCandidate>) -> Result<()> {
+    require_keys_eq!(
+        ctx.accounts.payer.key(),
+        OWNER.parse::<Pubkey>().unwrap(),
+        OnlyOwnerError::NotOwner
+    );
+    Ok(())
+}
+```
+
+</Step>
+<Step title="Julkaise ja äänestä">
+
+Luo projekti komennolla `anchor init`, lisää ohjelmakoodi ja aseta `OWNER`-vakio
+testejäsi ajavan lompakon osoitteeksi. Aja `anchor build` ja sitten
+`anchor test`, joka julkaisee ohjelman paikalliseen validator-solmuun ja kutsuu
+testistä `init_candidate`- ja `vote_for_candidate`-instruktioita.
+[Rakenna ensimmäinen
+ohjelmasi](/developers/docs/programs/build-first-program) opastaa tämän
+työnkulun läpi.
+
+</Step>
+<Step title="Lue tulokset">
+
+Hae `Candidate`-tilit asiakkaasta. Anchor-testissä
+`program.account.candidate.all()` palauttaa jokaisen ehdokkaan ja tämän äänimäärän.
+
+</Step>
+</Steps>
+
+<Note>
+
+**Mitä view-funktioille tapahtui?**
+
+`validCandidate` ei ole enää tarpeen: `vote_for_candidate` epäonnistuu, kun
+ehdokastiliä ei ole olemassa. `votesReceived`-getter siirtyy asiakkaaseen,
+joka lukee `Candidate`-tilin suoraan.
+
+</Note>
+
+## Tietoturvan tarkistuslista [#security]
+
+Reentrancy on vakiokohta EVM:n tietoturvakatselmuksessa. Solanassa pääkohdat ovat
+tilien ja CPI:n validointi, koska kutsujat hallitsevat välittämiään tilejä ja
+instruction dataa. Tarkista jokainen kohta ennen kuin julkaiset siirretyn
+ohjelman.
+
+- Validoi jokaisen tilin omistaja, osoite tai PDA:n seed-arvot, discriminator ja
+  datan pituus sekä se, miten tili liittyy instruktion muihin tileihin.
+- Vaadi jokainen valtuutettu nimenomaisena allekirjoittajana tai validoituna
+  PDA:na. Implisiittistä `msg.sender`-arvoa ei ole.
+- Hylkää päällekkäiset muokattavat tilit, kun instruktio odottaa erillisiä
+  saldo-, vault- tai konfiguraatiotilejä.
+- Lukitse CPI-kohteet odotettuihin ohjelmatunnuksiin, jotta kutsuja ei voi
+  korvata ohjelmaa tai tiliä toisella.
+- Suojaa alustus siltä, ettei sitä suoriteta kahdesti, erityisesti käytettäessä
+  apufunktioita kuten `init_if_needed`.
+- Sulje tilit tyhjentämällä niiden lamport-yksiköt ja merkitsemällä tila suljetuksi,
+  jotta niitä ei voi elvyttää samassa transaktiossa.
+- Käytä tarkistettua matematiikkaa ja varmista, että tokenien desimaalit,
+  mint-osoitteet ja token-ohjelma vastaavat Solidity-oletuksiasi.
+- Testaa tilin korvaaminen, allekirjoittajan väärentäminen, mielivaltaiset
+  CPI-ohjelmatunnukset, päällekkäiset kirjoitettavat tilit, uudelleenalustus,
+  tilin sulkeminen ja vanhentuneet lukemat CPI:n jälkeen.
+
+## Konsensus ja finaliteetti [#consensus]
+
+Sekä Ethereum että Solana käyttävät Proof of Stake -mekanismia (PoS):
+validator-solmut panostavat tokeneita ansaitakseen oikeuden tuottaa lohkoja ja
+äänestää niistä. Ketjut eroavat siinä, miten validator-solmut pääsevät
+yksimielisyyteen ja kuinka kauan lohkon finalisoitumiseen kuluu.
+
+<Columns cols={2}>
+<Card title="Ethereumin finaliteetti">
+
+**~13 minuuttia.** Kaksi epoch-jaksoa attestaatioita Gasperissa.
+
+</Card>
+<Card title="Solanan finaliteetti">
+
+**~150 millisekuntia.** Yksi tai kaksi Votor-äänestyskierrosta Alpenglow'ssa.
+
+</Card>
+</Columns>
+
+### Ethereum: Gasper
+
+Ethereum käynnistyi Proof of Work -mekanismilla ja siirtyi Proof of Stakeen
+Mergen myötä syyskuussa 2022. Sen konsensusalgoritmi Gasper yhdistää kaksi
+osaa:
+
+- **LMD-GHOST** on haarautumisen valintasääntö. Kun useat lohkot kilpailevat,
+  validator-solmut julkaisevat attestaatioita, ja ketju seuraa haaraa, jolla on
+  eniten panostusta takanaan, laskien jokaisen validator-solmun viimeisimmän
+  attestaation.
+- **Casper-FFG** on finaliteettimekanismi. Se merkitsee tarkistuspistelohkot
+  ensin oikeutetuiksi (justified) ja sitten finalisoiduiksi, kun kaksi kolmasosaa
+  panostuksesta on attestoinut kahden epoch-jakson aikana.
+
+### Solana: Alpenglow
+
+Alpenglow on Solanan konsensusprotokolla. Sen äänestyskomponentti **Votor**
+finalisoi lohkon yhdellä tai kahdella äänestyskierroksella:
+
+<Steps>
+<Step title="Johtaja tuottaa lohkon">
+
+Slot-jaksolle ajoitettu validator-solmu rakentaa lohkon ja lähettää sen
+Turbinella.
+
+</Step>
+<Step title="Validator-solmut äänestävät">
+
+Validator-solmut lähettävät äänet suoraan toisilleen. Äänet eivät ole
+transaktioita lohkojen sisällä.
+
+</Step>
+<Step title="Äänistä muodostuu sertifikaatti">
+
+Äänet kootaan panostuksella painotetuksi sertifikaatiksi: 80 % panostuksesta
+yhdellä kierroksella tai 60 % panostuksesta kahdella kierroksella.
+
+</Step>
+<Step title="Lohko on final">
+
+Lohko, jolla on finalisointisertifikaatti, on final. Sen kumoaminen vaatisi yli
+20 % panostuksesta toimimassa protokollaa vastaan.
+
+</Step>
+</Steps>
+
+Alpenglow korvasi Tower BFT:n Mainnetissa lokakuussa 2026. Tower BFT oli
+Practical Byzantine Fault Tolerancen (PBFT) muunnelma, joka käytti Proof of
+Historya (PoH) yhteisenä kellona ja tallensi äänet ketjuun transaktioina. Votor
+korvasi tuon äänestyskerroksen, eikä Proof of History ole enää osa sitä, miten
+validator-solmut pääsevät yksimielisyyteen.
+
+Alpenglow'ssa on toinen komponentti, **Rotor**, joka on suunnitteilla mutta ei
+vielä käytössä. Solana levittää lohkot edelleen Turbinella, puupohjaisella
+lähetysprotokollallaan. Rotor korvaa sen yhdellä välitystasolla, joka vähentää
+verkkohyppyjä johtajan ja muiden validator-solmujen välillä.
+
+<Note>
+
+**Mikä muuttuu sovelluksesi kannalta**
+
+Transaktioiden allekirjoittaminen, lähettäminen ja lukeminen toimivat samoin, ja
+finaliteetti saavutetaan nopeammin. Katso [commitment-tasot](#transactions), jotta tiedät,
+mitä tasoa odottaa.
+
+</Note>
+
+| Rooli | Ethereum | Solana |
+| --- | --- | --- |
+| Sybil-suojaus | Proof of Stake (ennen vuotta 2022 Proof of Work) | Proof of Stake |
+| Finaliteetti | Casper-FFG-tarkistuspisteet | Votor-sertifikaatit |
+| Äänestys ja haarautumisen valinta | LMD-GHOST-attestaatiot | Votor-äänet (Tower BFT ja PoH ennen Alpenglow'ta) |
+| Lohkojen levitys | Gossip | Turbine (Rotor suunnitteilla) |
+
+## Clientit ja solmut [#clients-and-nodes]
+
+Molemmissa verkoissa on useampi kuin yksi validator-client, mikä rajoittaa yhden
+toteutuksen virheen aiheuttamaa vahinkoa. Ne eroavat siinä, miten ohjelmisto on
+jaettu.
+
+<Columns cols={2}>
+<Card title="Ethereum: kaksi clientia validator-solmua kohden">
+
+- Execution client vastaanottaa transaktiot, suorittaa ne EVM:ssä ja ylläpitää
+  tilaa.
+- Consensus client ajaa Proof of Stakea ja sopii lohkoista, jotka execution
+  client on validoinut.
+
+</Card>
+<Card title="Solana: yksi client validator-solmua kohden">
+
+- Yksi validator-client suorittaa transaktiot, tuottaa lohkoja ja äänestää.
+
+</Card>
+</Columns>
+
+### Validator-clientit
+
+Kunkin clientin osuutta Ethereumin validator-solmuista seurataan osoitteessa
+[clientdiversity.org](https://clientdiversity.org/#distribution).
+
+| Verkko ja rooli | Clientit |
+| --- | --- |
+| Ethereum execution | Geth (Go), Nethermind (C#), Besu (Java), Erigon (Go), Reth (Rust) |
+| Ethereum consensus | Lighthouse (Rust), Prysm (Go), Teku (Java), Nimbus (Nim), Lodestar (TypeScript) |
+| Solana validator | Agave (Rust), Jito-Solana (Rust, Agaven fork), Firedancer (C), Sig (Zig) |
+
+### Solmutyypit
+
+Ethereum luokittelee solmut sen mukaan, kuinka paljon historiaa ne tallentavat:
+full, archive ja light. Solana luokittelee ne sen mukaan, äänestävätkö ne.
+Transaktiomäärä tekee mahdottomaksi sen, että jokainen solmu säilyttäisi koko
+ledgerin, joten historia tarjotaan ulkoisista arkistoista.
+
+| Rooli | Ethereum | Solana |
+| --- | --- | --- |
+| Äänestää konsensuksessa | Full node -solmua ajava validator | Äänestävä validator |
+| Palvelee sovellusten lukuja ja lähettää transaktioita | Full- tai archive-solmu RPC-päätepisteen takana | RPC-solmu: varmistaa jokaisen lohkon eikä äänestä |
+| Säilyttää koko historian | Archive-solmu | Ulkoiset arkistot, kuten Bigtable-pohjaiset datavarastot tai Old Faithful |
+| Varmistaa vain lohkojen otsakkeet | Light-solmu | Laajasti käytössä olevaa vastinetta ei ole |
+
+Molempien ketjujen sovellukset lukevat ja kirjoittavat yleensä RPC-palveluntarjoajan
+kautta. Jotkin palveluntarjoajat palvelevat sekä Ethereumia että Solanaa. Katso
+[luettelo Solanan RPC-palveluntarjoajista](https://solana.com/rpc).
+
+## Seuraavat askeleet [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC-standardit" href="/developers/docs/migrate-to-solana/ethereum/standards">
+
+Etsi portaamasi standardin Solana-vastine.
+
+</Card>
+<Card title="ERC20 Solanassa" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Luo ja siirrä tokeneita Token Program -ohjelmalla.
+
+</Card>
+<Card title="Pikaopas" href="/developers/docs/quickstart" arrow>
+
+Lähetä ensimmäiset transaktiosi Solanassa.
+
+</Card>
+</Columns>

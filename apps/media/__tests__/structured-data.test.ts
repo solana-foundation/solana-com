@@ -53,13 +53,13 @@ describe("media structured-data helpers", () => {
     );
   });
 
-  it("preserves entity identifiers and localizes breadcrumb URLs", () => {
+  it("uses the report's canonical URL and localizes its listing breadcrumb", () => {
     const data = buildDetailJsonLd({
       path: "/reports/example",
       locale: "de",
       entity: {
         "@type": "Report",
-        "@id": "https://solana.com/de/reports/example#article",
+        "@id": "https://solana.com/reports/example#article",
       },
       breadcrumbs: [
         { name: "Solana", path: "/" },
@@ -68,8 +68,9 @@ describe("media structured-data helpers", () => {
     }) as any;
 
     expect(data["@graph"][0]["@id"]).toBe(
-      "https://solana.com/de/reports/example#article",
+      "https://solana.com/reports/example#article",
     );
+    expect(data["@graph"][0].url).toBe("https://solana.com/reports/example");
     expect(data["@graph"][1].itemListElement[1].item).toBe(
       "https://solana.com/de/reports",
     );

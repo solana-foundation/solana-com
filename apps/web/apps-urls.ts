@@ -63,8 +63,32 @@ export const BREAKPOINT_APP_URL =
     ? vercelBreakpointUrl
     : developmentBreakpointUrl);
 
-console.log("MEDIA_APP_URL", MEDIA_APP_URL);
-console.log("DOCS_APP_URL", DOCS_APP_URL);
-console.log("templatesAppUrl", templatesAppUrl);
-console.log("ACCELERATE_APP_URL", ACCELERATE_APP_URL);
-console.log("BREAKPOINT_APP_URL", BREAKPOINT_APP_URL);
+// Builder (BLDR) app URLs
+const vercelBuilderUrl = withRelatedProject({
+  projectName: "solana-com-bldr",
+  defaultHost: "https://solana-com-bldr.vercel.app",
+});
+const developmentBuilderUrl = "http://localhost:3007";
+
+export const BUILDER_APP_URL =
+  process.env.NEXT_PUBLIC_BUILDER_APP_URL ||
+  (process.env.NODE_ENV === "production"
+    ? vercelBuilderUrl
+    : developmentBuilderUrl);
+
+// Quantum Readiness Challenges: a static SvelteKit site, the Vercel project
+// solana-quantum-challenges (repo solana-foundation/quantum-readiness-challenges, apps/web).
+// It serves its pages and files under /quantum/readiness-challenges itself.
+// Not a related project: Vercel allows three per project and apps/web already has
+// three. This project has no branch previews, so its production alias is the only
+// host anyway.
+export const QUANTUM_READINESS_URL =
+  process.env.NEXT_PUBLIC_QUANTUM_READINESS_URL ||
+  "https://solana-quantum-challenges.vercel.app";
+
+// Breakpoint badge site (BP26 badges): a Bun server on Google Cloud Run, not a
+// Vercel project, behind its own load balancer at badge-api.solana.com. It
+// serves its site and API under /breakpoint/badge itself.
+export const BREAKPOINT_BADGE_URL =
+  process.env.NEXT_PUBLIC_BREAKPOINT_BADGE_URL ||
+  "https://badge-api.solana.com";

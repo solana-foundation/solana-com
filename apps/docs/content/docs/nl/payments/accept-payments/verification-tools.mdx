@@ -1,22 +1,28 @@
 ---
 title: Verificatietools
+sidebarTitle: "Verificatietools"
 description:
-  Verifieer inkomende stablecoin-betalingen en reconcilieer ze met je bestellingen.
+  Verifieer inkomende stablecoin-betalingen en stem ze af op je bestellingen.
 ---
 
-Tokens komen in je wallet terecht op het moment dat een transactie wordt
-bevestigd. Er is geen actie vereist van de ontvanger. Solana verhoogt atomair
-het token account-saldo van de ontvanger en verlaagt het saldo van de verzender.
-In deze handleiding behandelen we enkele handige tools voor het begrijpen van je
-token account-saldo en het monitoren van inkomende betalingen.
+Tokens komen in je wallet binnen zodra een transactie is bevestigd. De ontvanger
+hoeft niets te doen. Solana verhoogt atomisch het saldo van het token account
+van de ontvanger en verlaagt het saldo van de afzender. In deze gids behandelen
+we enkele handige tools om het saldo van je token account te begrijpen en om
+inkomende betalingen in de gaten te houden.
 
-## Token-saldo opvragen
+## Tokensaldo opvragen
 
-Controleer je stablecoin-saldo met de
-[`getTokenAccountBalance`](/docs/rpc/http/gettokenaccountbalance) RPC-methode:
+Controleer je stablecoin-saldo met de RPC-methode
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance):
 
 ```typescript
-import { createSolanaRpc, address, type Address } from "@solana/kit";
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
 import {
   findAssociatedTokenPda,
   TOKEN_PROGRAM_ADDRESS
@@ -44,12 +50,21 @@ async function getBalance(walletAddress: Address) {
 }
 ```
 
-## Inkomende overdrachten monitoren
+## Inkomende overboekingen volgen
 
 Abonneer je op je token account voor realtime betalingsmeldingen met de
-`accountNotifications` RPC-methode:
+RPC-methode `accountNotifications`:
 
 ```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
 const rpcSubscriptions = createSolanaRpcSubscriptions(
   "wss://api.mainnet.solana.com"
 );
@@ -60,14 +75,19 @@ async function watchPayments(
 ) {
   const abortController = new AbortController();
 
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
   const subscription = await rpcSubscriptions
     .accountNotifications(tokenAccountAddress, {
       commitment: "confirmed",
       encoding: "base64"
     })
     .subscribe({ abortSignal: abortController.signal });
-
-  let previousBalance = 0n;
 
   for await (const notification of subscription) {
     const [data] = notification.value.data;
@@ -83,35 +103,51 @@ async function watchPayments(
 }
 ```
 
-Merk op dat we hier RPC-abonnementen en een websocket-verbinding met het
+Let op dat we hier RPC Subscriptions en een websocket-verbinding met het
 Solana-netwerk gebruiken.
 
-Elke melding bevat een base64-gecodeerde string van de token account-gegevens.
-Omdat we weten dat het account dat we bekijken een token account is, kunnen we
-de gegevens decoderen met de `getTokenCodec`-methode uit het
-`@solana-program/token` pakket.
+Elke melding bevat een base64-gecodeerde string met de gegevens van het token
+account. Omdat we weten dat het account waar we naar kijken een token account
+is, kunnen we de gegevens decoderen met de methode `getTokenCodec` uit het
+pakket `@solana-program/token`.
 
-Merk op dat je voor productieapplicaties een robuustere streamingoplossing zou
-moeten overwegen. Enkele opties zijn:
+De functie leest het huidige saldo voordat ze zich abonneert, dus elke betaling
+is het verschil met het vorige saldo, niet het totale saldo van het account.
+Een saldowijziging vertelt je dat er geld is aangekomen, maar niet wie het heeft
+verstuurd of voor welke bestelling het bedoeld is, en twee overboekingen die vlak
+na elkaar binnenkomen kunnen als één wijziging verschijnen. Om elke betaling aan
+een bestelling te koppelen, lees je de bijbehorende transactie uit, zoals bij
+[Transactiegeschiedenis parseren](#parsing-transaction-history) hieronder.
+
+Houd er rekening mee dat je voor productietoepassingen een robuustere
+streamingoplossing moet overwegen. Enkele opties zijn:
 
 - [Alchemy](https://docs.alchemy.com/reference/subscription-api)
 - [Triton](https://docs.triton.one/chains/solana/streaming)
 - [Helius](https://www.helius.dev/docs/data-streaming)
 - [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
 
-## Transactiegeschiedenis parsen
+## Transactiegeschiedenis parseren
 
 Solana heeft RPC-methoden waarmee je de transactiegeschiedenis van een account
-kunt ophalen
-([`getSignaturesForAddress`](/docs/rpc/http/getsignaturesforaddress)) en de
-details van een transactie kunt verkrijgen
-([`getTransaction`](/docs/rpc/http/gettransaction)). Om transactiegeschiedenis
-te parsen, halen we recente handtekeningen voor ons token account op, en
-vervolgens de pre/post token-saldi van elke transactie. Door het saldo van onze
-ATA voor en na elke transactie te vergelijken, kunnen we het betalingsbedrag en
-de richting (inkomend vs uitgaand) bepalen.
+kunt ophalen ([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress))
+en de details van een transactie kunt opvragen
+([`getTransaction`](/developers/docs/rpc/http/gettransaction)). Om de
+transactiegeschiedenis te parseren, halen we recente handtekeningen voor ons
+token account op en vragen we vervolgens van elke transactie de pre- en
+post-tokensaldi op. Door het saldo van onze ATA voor en na elke transactie te
+vergelijken, kunnen we het betalingsbedrag en de richting (inkomend of
+uitgaand) bepalen.
 
 ```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
 async function getRecentPayments(
   tokenAccountAddress: Address,
   limit = 100
@@ -119,18 +155,21 @@ async function getRecentPayments(
   const signatures = await rpc
     .getSignaturesForAddress(tokenAccountAddress, { limit })
     .send();
-  const payments: ParsedPayment[] = [];
+  const payments: Payment[] = [];
 
   for (const sig of signatures) {
     const tx = await rpc
-      .getTransaction(sig.signature, { maxSupportedTransactionVersion: 1 })
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
       .send();
 
     if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
 
     // Find our ATA's index in the transaction
     const accountKeys = tx.transaction.message.accountKeys;
-    const ataIndex = accountKeys.findIndex((key) => key === ata);
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
     if (ataIndex === -1) continue;
 
     // Compare pre/post balances for our ATA
@@ -160,46 +199,65 @@ async function getRecentPayments(
 ```
 
 Om de tegenpartij te identificeren, kun je de tokensaldi van de transactie
-scannen op een ander account waarvan het saldo in de tegenovergestelde richting
-is veranderd—als je geld hebt ontvangen, zoek dan naar een account waarvan het
-saldo met hetzelfde bedrag is afgenomen.
+doorzoeken op een ander account waarvan het saldo in tegengestelde richting is
+gewijzigd. Als jij geld hebt ontvangen, zoek je een account waarvan het saldo met
+hetzelfde bedrag is afgenomen.
 
-Omdat SPL-tokenoverdrachten verder kunnen gaan dan alleen betalingen tussen
-gebruikers, kan deze aanpak enkele transacties opleveren die geen betalingen
-zijn. Een goed alternatief hier is het gebruik van memo's.
+Omdat SPL-tokenoverboekingen méér kunnen zijn dan alleen betalingen tussen
+gebruikers, kan deze aanpak transacties opleveren die geen betalingen zijn. Een
+goed alternatief is het gebruik van memo's.
 
-### Beperkingen van pre/post-saldoparsing
+### Beperkingen van het parsen van pre-/postsaldi
 
 De bovenstaande aanpak werkt goed voor eenvoudige betalingsstromen. Bedrijven
 die betalingen op grote schaal verwerken, hebben echter vaak meer gedetailleerde
 en realtime gegevens nodig:
 
-- **Uitsplitsing per instructie:** Een enkele transactie kan meerdere
-  overdrachten bevatten. Pre/post-saldi tonen alleen de nettoverandering, niet
-  de individuele overdrachten.
+- **Uitsplitsing per instructie:** Eén transactie kan meerdere overboekingen
+  bevatten. Pre-/postsaldi tonen alleen de nettowijziging, niet de afzonderlijke
+  overboekingen.
 - **Transacties met meerdere partijen:** Complexe transacties (swaps,
-  batchbetalingen) betrekken meerdere accounts. Saldoverschillen onthullen niet
-  de volledige geldstroom.
-- **Auditvereisten:** Financiële compliance vereist vaak het reconstrueren van
-  exacte overdrachtreeksen, niet alleen eindsaldi.
+  bulkbetalingen) omvatten meerdere accounts. Saldoverschillen laten niet de
+  volledige geldstroom zien.
+- **Auditvereisten:** Financiële compliance vereist vaak dat je exacte
+  overboekingsreeksen reconstrueert, niet alleen de eindsaldi.
 
-Overweeg voor productiesystemen die grote volumes verwerken speciale
-[indexeringsoplossingen](/docs/payments/accept-payments/indexing) die
-individuele overdrachts­instructies parseren en transactiedetails bieden.
+Overweeg voor productiesystemen met grote volumes speciale
+[indexeringsoplossingen](/developers/docs/payments/accept-payments/indexing) die
+individuele overboekingsinstructies parsen en detail op transactieniveau bieden.
 
-## Betalingen reconciliëren met memo's
+## Betalingen afstemmen met memo's
 
-Wanneer verzenders memo's (factuur-ID's, ordernummers) toevoegen, kun je deze
-uit het transactiebericht halen met de `getTransaction` RPC-methode en de
-`jsonParsed`-codering:
+Wanneer afzenders memo's meesturen (factuur-ID's, bestelnummers), kun je die uit
+het bericht van de transactie halen met de RPC-methode `getTransaction` en de
+`jsonParsed`-codering. De RPC parseert memo's alleen van sommige versies van het
+Memo-programma. Bij andere, zoals het programma dat `@solana-program/memo`
+gebruikt, bevat de instructie alleen `programId` en base58-`data`. Vergelijk dan
+op de program-ID en decodeer de data zelf:
 
 ```typescript
-function extractMemos(transaction): string | null {
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
   const { instructions } = transaction.transaction.message;
   let memos = "";
   for (const instruction of instructions) {
-    if (instruction.program !== "spl-memo") continue;
-    memos += instruction.parsed + "; ";
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
   }
   return memos;
 }
@@ -220,23 +278,37 @@ async function getTransactionMemo(
 
 ## Beveiligingen
 
-Een paar foutmodi om te vermijden:
+Een aantal faalscenario's die je moet vermijden. De stap
+[Betalingen bevestigen vanuit je backend](/developers/docs/payments/checkout/backend)
+in de checkout-tutorial implementeert ze allemaal in één bevestigingsendpoint,
+en de [go-live-stap](/developers/docs/payments/checkout/go-live) behandelt de
+grensgevallen waar echte klanten tegenaan lopen.
 
-- **De frontend vertrouwen.** Een checkoutpagina zegt "betaling voltooid"—maar
-  is de transactie daadwerkelijk aangekomen? Verifieer altijd server-side door
-  de RPC te bevragen. Frontend-bevestigingen kunnen worden vervalst.
+- **De frontend vertrouwen.** Een checkoutpagina meldt "betaling voltooid", maar is
+  de transactie echt aangekomen? Verifieer altijd server-side door de RPC te
+  bevragen. Bevestigingen in de frontend kunnen worden vervalst.
 
-- **Handelen op "processed"-status.** Solana-transacties doorlopen drie fasen:
-  processed → confirmed → finalized. Een "processed"-transactie kan nog steeds
-  worden verwijderd tijdens forks. Wacht op "confirmed" (1-2 seconden) voordat
-  je bestellingen verstuurt, of "finalized" (~13 seconden) voor hoogwaardige
-  transacties.
+- **Handelen op basis van de status "processed".** Solana-transacties doorlopen
+  drie fasen: processed → confirmed → finalized. Een transactie met de status
+  "processed" kan nog steeds vervallen als het bijbehorende blok wordt
+  overgeslagen. Lever een bestelling pas uit zodra de betaling `finalized` is.
+  Op mainnet duurt dat ongeveer 150 milliseconden, en `confirmed` verwijst naar
+  hetzelfde blok, dus code die op `confirmed` controleert (zoals de
+  checkout-tutorial doet) is even veilig. Zie
+  [afwikkeling en finaliteit](/developers/docs/defi/finality).
 
-- **De mint negeren.** Iedereen kan een token genaamd "USDC" aanmaken. Valideer
-  dat de mint van het token account overeenkomt met het echte stablecoin
-  mint-adres en tokenprogramma, niet alleen de tokennaam.
+- **De mint negeren.** Iedereen kan een token met de naam "USDC" aanmaken. Controleer
+  of de mint van het token account overeenkomt met het echte mintadres van de
+  stablecoin en het juiste tokenprogramma, en niet alleen met de tokennaam.
 
-- **Dubbele uitvoering.** Je webhook wordt geactiveerd, je verstuurt de
-  bestelling. Netwerkhapering, webhook wordt opnieuw geactiveerd. Nu heb je twee
-  keer verzonden. Sla verwerkte transactiehandtekeningen op en controleer
-  voordat je uitvoert.
+- **Dubbele verwerking.** Je webhook wordt geactiveerd en je verstuurt de
+  bestelling. Door een netwerkstoring wordt de webhook opnieuw geactiveerd. Nu
+  heb je twee keer verzonden. Sla verwerkte transactiehandtekeningen op en
+  controleer ze voordat je een bestelling uitlevert.
+
+- **Alleen op bedrag matchen.** Transacties zijn openbaar, dus iedereen die een
+  betaling van het juiste bedrag aan jouw adres ziet, kan die claimen voor de
+  eigen bestelling. Koppel elke betaling aan de bijbehorende bestelling met een
+  unieke [referentie](/developers/docs/tools/solana-pay/specification/version1-1#reference) (een nieuw
+  adres dat als alleen-lezen account aan de overboeking wordt toegevoegd) en
+  niet op basis van het bedrag.

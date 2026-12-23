@@ -1,5 +1,7 @@
 import { getAlternates } from "@workspace/i18n/alternates";
+import { defaultLocale } from "@workspace/i18n/config";
 import { config } from "@/lib/config";
+import { hasLocalizedContent } from "@/lib/content-paths";
 import { contentDocumentToPlainText } from "@/lib/content-renderer";
 
 export type JsonLdEntity = Record<string, unknown> & {
@@ -29,11 +31,10 @@ export function toPublicUrl(value?: string | null) {
 }
 
 export function getLocalizedPageUrl(path: string, locale: string) {
-  return (
-    toPublicUrl(String(getAlternates(path, locale).canonical)) ||
-    toPublicUrl(path) ||
-    config.publicUrl
-  );
+  const publicPath = hasLocalizedContent(path)
+    ? getAlternates(path, locale).canonical
+    : path;
+  return toPublicUrl(publicPath) || toPublicUrl(path) || config.publicUrl;
 }
 
 export function toPlainText(value: unknown) {
@@ -118,7 +119,7 @@ export function createArticleEntity({
     image: imageUrl ? [imageUrl] : undefined,
     datePublished: datePublished || undefined,
     dateModified: dateModified || datePublished || undefined,
-    inLanguage: locale,
+    inLanguage: hasLocalizedContent(path) ? locale : defaultLocale,
     author: createAuthorReference(authorName),
     publisher: createPublisherReference(),
     articleSection: section || undefined,
@@ -158,7 +159,7 @@ export function createPodcastSeriesEntity({
     name,
     description: description || undefined,
     image: toPublicUrl(image),
-    inLanguage: locale,
+    inLanguage: defaultLocale,
     author: createPublisherReference(),
     webFeed,
     sameAs: safeSameAs.filter((value) => value !== webFeed),
@@ -202,7 +203,7 @@ export function createPodcastEpisodeEntity({
     description: description || undefined,
     image: toPublicUrl(image),
     datePublished: datePublished || undefined,
-    inLanguage: locale,
+    inLanguage: defaultLocale,
     duration:
       durationSeconds && durationSeconds > 0
         ? `PT${Math.round(durationSeconds)}S`
@@ -334,7 +335,7 @@ export function buildDetailJsonLd({
       {
         ...entity,
         url: pageUrl,
-        inLanguage: locale,
+        inLanguage: hasLocalizedContent(path) ? locale : defaultLocale,
         isPartOf: createWebsiteReference(),
         mainEntityOfPage: {
           "@type": "WebPage",

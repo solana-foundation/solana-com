@@ -1,0 +1,261 @@
+---
+title: "Solana 上的 ERC4626：代币化金库"
+sidebarTitle: "ERC4626：代币化金库"
+description: "使用程序、由 PDA 拥有的 token account 和份额 mint，在 Solana 上构建 ERC4626 风格的金库。涵盖函数映射、份额计算和常见陷阱。"
+type: guide
+---
+
+ERC4626 对金库进行了标准化：存入资产，获得份额，再用份额按比例赎回
+资产。Solana 没有金库标准。你需要用一个程序、一个由程序控制的 token account 和一个份额
+mint 来构建同样的模型。本指南介绍各个组成部分及其计算方式。
+
+## ERC4626 定义了什么 [#what-erc4626-defines]
+
+ERC4626 金库是一个持有单一底层代币的 ERC20 合约。
+存款人获得份额代币，总资产与总份额之比
+决定每份额的价格。该标准固定了接口，因此聚合器和
+前端可以用相同的方式集成任何金库，无论其背后运行何种策略。
+
+其生命周期有四个入口：`deposit` 和 `mint` 用于转入资产，
+`withdraw` 和 `redeem` 用于转出资产。`convertToShares`
+和 `previewDeposit` 等视图函数让客户端在发送交易前就能计算数额。
+
+## Solana 金库背后的账户 [#vault-accounts]
+
+ERC4626 合约同时是金库、托管方和份额代币。在
+Solana 上，这些是由同一个程序通过
+[PDA](/developers/docs/core/pda) 控制的独立账户：
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">一个金库程序可以服务多个金库。每个金库都是一组账户。</p>
+
+| 组成部分 | 账户 | 用途 |
+| --- | --- | --- |
+| 底层资产 | 一个现有的 mint | 金库接受的代币，例如 USDC |
+| 份额 | 一个新的 mint，以 PDA 作为 mint 权限 | 记录对金库的按比例所有权 |
+| 托管 | 一个由 PDA 拥有的 token account | 持有已存入的资产 |
+| 金库状态 | 一个小型数据账户 | 存储份额 mint、总资产、PDA bump 和各项设置 |
+| 权限 | 由金库状态地址派生的 PDA | 为从金库转出资产和铸造份额进行签名 |
+
+## Solana 上的 ERC4626 函数 [#function-map]
+
+会改变状态的函数对应为程序的指令。视图函数
+对应为客户端上的账户读取。
+
+| ERC4626 | Solana | 映射方式 |
+| --- | --- | --- |
+| `asset()` | 底层 mint 地址 | 从金库 token account 或金库状态中读取。 |
+| `totalAssets()` | 金库状态字段 | 读取程序在金库状态中记录的总额。任何人向金库发送代币都会改变实时代币余额。 |
+| `totalSupply()` | 份额 mint 的供应量 | 从份额 mint 中读取 `supply`。 |
+| `deposit()`、`mint()` | 存款指令 | 将资产转入金库，并向存款人铸造份额。指定份额数量的 `mint` 变体会将资产向上取整。 |
+| `withdraw()`、`redeem()` | 赎回指令 | 销毁持有人的份额并转出资产，由 PDA 签名。指定资产数量的 `withdraw` 变体会将份额向上取整。 |
+| `convertTo*`、`preview*` | 客户端计算或模拟 | 根据两个余额计算，或在签名前模拟交易以查看确切的余额变化。 |
+| 份额代币转账 | Token Program 转账 | 份额就是普通代币。钱包和其他程序会像处理任何 mint 一样处理它们。 |
+| 为其他所有者赎回 | 份额账户上的委托人 | 份额持有人授权一个委托人，再由其签名执行赎回。 |
+
+## 存款与赎回 [#deposit-and-redeem]
+
+一次存款是一条指令，它会向 Token Program 发起两次 cross-program invocation（CPI）。
+首位存款人按一比一获得份额。之后的
+存款人获得 `assets × share supply ÷ total assets`。该示例
+根据金库在其状态中记录的总额进行计算，因此直接发送到
+金库的代币不会改变份额价格。
+
+<Steps>
+<Step title="用户调用 deposit">
+
+交易会列出用户的 token account、金库 token account、
+份额 mint 以及金库状态。
+
+</Step>
+<Step title="计算份额">
+
+程序读取份额供应量和记录的总资产，然后计算
+要铸造的份额。
+
+</Step>
+<Step title="转入资产">
+
+一次 CPI 将资产从用户转到金库。由用户的签名
+授权。
+
+</Step>
+<Step title="铸造份额">
+
+一次 CPI 向用户铸造份额。PDA 以 mint 权限的身份签名，程序
+再将这笔存款加入记录的总额。
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+赎回的方向则相反。持有人获得 `shares × total
+assets ÷ share supply`。
+
+<Steps>
+<Step title="用户调用 redeem">
+
+交易列出的账户与存款相同。
+
+</Step>
+<Step title="计算资产">
+
+程序计算这些份额应得的资产。
+
+</Step>
+<Step title="销毁份额">
+
+一次 CPI 从用户的份额账户中销毁份额。
+
+</Step>
+<Step title="转出资产">
+
+一次 CPI 将资产转给用户。PDA 为金库 token account 签名。
+
+</Step>
+</Steps>
+
+## 设计差异 [#design-differences]
+
+<Columns cols={2}>
+<Card title="ERC4626 金库">
+
+- 一个合约既是金库，也是份额代币。
+- 许多金库会在 deposit 和 redeem 中加入 `nonReentrant` 防护。
+- 合约上的视图函数返回预览结果。
+- 每个金库都是一次新的合约部署。
+
+</Card>
+<Card title="Solana 金库">
+
+- 份额代币是由金库的 PDA 控制的独立 mint。
+- 运行时会阻止从 Token Program 回调到你的程序的重入。
+- 所有账户都预先列出，因此钱包可以模拟交易并显示
+  余额变化。
+- 一个程序可以通过新建账户创建任意数量的金库。
+
+</Card>
+</Columns>
+
+## 需要检查的陷阱 [#pitfalls]
+
+金库漏洞通常是计算或账户校验方面的漏洞。部署前
+请逐项检查。
+
+- 在转移代币之前先计算份额。你之前加载的账户数据
+  不会在 CPI 之后自动更新，除非你重新加载。
+- 向有利于金库的方向取整：存款时份额向下取整，赎回时资产向下取整。
+  指定输出数量的变体则反向取整：withdraw 时份额向上取整，
+  mint 时资产向上取整。
+- 像示例那样，在金库状态中记录总资产。若金库读取
+  实时代币余额，攻击者就可以向空金库捐入代币，
+  从而抬高份额价格。
+- 使用带检查的运算，以 `u128` 进行计算；发生溢出或
+  除以零时返回错误，并拒绝会铸造零份额的存款。
+- 校验金库 token account、份额 mint 和 PDA seeds 与
+  金库状态一致。调用方可以自行选择传入的账户。
+- 由金库状态地址派生金库的权限 PDA。若所有金库共用
+  同一个 PDA，它就会拥有对所有金库的权限。
+- 如果底层 mint 使用了带转账手续费的 Token Extensions，金库
+  收到的数额会少于发送的数额。转账后请重新加载金库 token account，
+  并按差额入账。
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="Solana 上的 ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+回顾 mint、token account 和委托人。
+
+</Card>
+<Card title="Token CPI" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+从你自己的程序中进行转账、铸造和销毁。
+
+</Card>
+<Card title="安全检查清单" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+部署前检查账户和 CPI 的校验。
+
+</Card>
+</Columns>

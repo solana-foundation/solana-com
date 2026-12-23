@@ -52,14 +52,6 @@ export const COMMUNITY_SKILLS: CommunitySkill[] = [
     category: DEFI,
   },
   {
-    slug: "dflow-phantom-connect-skill",
-    title: "DFlow Phantom Connect Skill",
-    description:
-      "Official DFlow + Phantom Connect skill for wallet-connected Solana apps with swaps and prediction market trading.",
-    url: "https://github.com/DFlowProtocol/dflow_phantom-connect-skill/tree/a0a06f522b51893cbebe4f03597538093c668e4c",
-    category: DEFI,
-  },
-  {
     slug: "dflow-skill",
     title: "DFlow Skill",
     description:
@@ -135,7 +127,7 @@ export const COMMUNITY_SKILLS: CommunitySkill[] = [
     slug: "ranger-finance-skill",
     title: "Ranger Finance Skill",
     description:
-      "AI coding skill for Ranger Finance, a Solana perps aggregator across Drift, Flash, and Jupiter.",
+      "AI coding skill for Ranger Finance, a Solana perps aggregator across Flash, Jupiter, and other venues.",
     url: "https://github.com/sendaifun/skills/tree/72ef2aa814cca4662341bfcdc01cdc288e9bb502/skills/ranger-finance",
     category: DEFI,
   },

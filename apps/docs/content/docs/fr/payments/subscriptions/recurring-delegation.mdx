@@ -1,53 +1,51 @@
 ---
 title: Délégation récurrente
+sidebarTitle: "Délégation récurrente"
 description: Guide de configuration des transactions de délégation récurrente.
 ---
 
-Une délégation récurrente permet à un utilisateur d'autoriser un autre
-portefeuille ou service à retirer jusqu'à une limite qui se réinitialise à
-chaque période.
+Une délégation récurrente permet à un utilisateur d'autoriser un autre portefeuille ou service à prélever
+jusqu'à une limite qui se réinitialise à chaque période.
 
-Ce guide maintient les éléments mobiles visibles. Vous dérivez d'abord les
-comptes, initialisez l'Autorité d'abonnement si nécessaire, créez la délégation
-récurrente, puis utilisez ce PDA de délégation pour les transferts.
+Ce guide garde visibles tous les éléments en jeu. Vous dérivez d'abord les comptes,
+initialisez la Subscription Authority si nécessaire, créez la délégation
+récurrente, puis utilisez le PDA de cette délégation pour les transferts.
+
+Pour exécuter ces extraits de code sur un réseau local, commencez par
+[configurer un environnement local](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
 
 ## Installation
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
 ## Créer la délégation
 
-La configuration comporte quatre parties :
+La configuration comporte quatre étapes :
 
-1. Créer un client avec le signataire utilisateur et le plugin d'abonnements.
-2. Dériver le compte de jetons de l'utilisateur, le PDA de l'Autorité
-   d'abonnement et le PDA de délégation récurrente.
-3. Initialiser l'Autorité d'abonnement si elle n'existe pas encore.
-4. Créer la délégation récurrente avec le montant de période, la durée de
-   période, l'heure de début et l'expiration.
+1. Créez un client avec le signataire de l'utilisateur et le plugin d'abonnements.
+2. Dérivez le token account de l'utilisateur, le PDA de la Subscription Authority et le PDA de la
+   délégation récurrente.
+3. Initialisez la Subscription Authority si elle n'existe pas encore.
+4. Créez la délégation récurrente avec le montant par période, la durée de la période, l'heure
+   de début et l'expiration.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -71,7 +69,7 @@ La configuration comporte quatre parties :
     const nonce = 0n;
     const amountPerPeriod = 1_000_000n;
     const periodLengthS = 86_400n;
-    const startTs = now;
+    const startTs = 0n; // start when the transaction lands
     const expiryTs = now + periodLengthS * 30n;
 
     const [userAta] = await findAssociatedTokenPda({
@@ -122,11 +120,15 @@ La configuration comporte quatre parties :
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -138,8 +140,9 @@ La configuration comporte quatre parties :
     let nonce = 0u64;
     let amount_per_period = 1_000_000u64;
     let period_length_s = 86_400u64;
-    let start_ts = 1_731_657_600i64;
-    let expiry_ts = start_ts + 86_400 * 30;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let start_ts = 0i64; // start when the transaction lands
+    let expiry_ts = now + 86_400 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -166,6 +169,10 @@ La configuration comporte quatre parties :
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateRecurringDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
@@ -177,6 +184,7 @@ La configuration comporte quatre parties :
             period_length_s,
             start_ts,
             expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
         })
         .instruction();
     ```
@@ -186,13 +194,11 @@ La configuration comporte quatre parties :
 
 ## Transférer depuis la délégation
 
-Le délégataire signe chaque transfert. Le programme vérifie la période actuelle
-et rejette les transferts qui dépasseraient le montant restant autorisé pour la
-période.
+Le délégataire signe chaque transfert. Le programme vérifie la période en cours et
+rejette les transferts qui dépasseraient l'allocation restante de la période.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -212,20 +218,23 @@ période.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferRecurringBuilder};
+    use subscriptions::generated::{instructions::TransferRecurringBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferRecurringBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -235,12 +244,11 @@ période.
 
 ## Révoquer la délégation
 
-Le délégataire peut révoquer la délégation récurrente à tout moment. La
-révocation ferme le PDA de délégation et retourne son loyer au signataire.
+Le délégant peut révoquer la délégation récurrente à tout moment. La révocation ferme
+le PDA de la délégation et restitue son rent au signataire.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -249,11 +257,9 @@ révocation ferme le PDA de délégation et retourne son loyer au signataire.
       })
       .sendTransaction();
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -266,20 +272,24 @@ révocation ferme le PDA de délégation et retourne son loyer au signataire.
   </Tab>
 </Tabs>
 
-## Remarques
+## Notes
 
-- `amountPerPeriod` est en unités de base. Pour un token à 6 décimales,
-  `1_000_000` signifie `1` token.
+- `amountPerPeriod` est exprimé en unités de base. Pour un token à 6 décimales, `1_000_000` correspond à
+  `1` token.
 - Le programme rejette les transferts qui dépassent l'allocation restante de la
   période en cours.
-- Au début de la période suivante, le montant prélevé est réinitialisé.
-- `expiryTs` est une limite stricte : une fois dépassée, les transferts échouent
-  et le sponsor peut récupérer le rent. Il n'existe pas de délai de grâce basé
-  sur le temps de dépense.
-- Définissez `startTs` sur `0` pour démarrer la délégation au moment où la
-  transaction est enregistrée sur la chaîne plutôt qu'à une heure fixe. Cela
-  élargit la fenêtre pour amener l'utilisateur à signer et à s'inscrire. Dans ce
-  cas, `expiryTs` doit être non nul — une délégation à démarrage à
-  l'atterrissage ne peut pas également être configurée pour ne jamais expirer.
-- L'utilisateur signe les transactions de configuration et de révocation. Le
-  délégué signe les transferts.
+- Dès que la période suivante commence, le montant prélevé est réinitialisé.
+- `expiryTs` est une limite stricte : une fois dépassée, les transferts échouent et le sponsor peut
+  récupérer le rent. Il n'existe aucun délai de grâce au moment de la dépense.
+- Les exemples utilisent `startTs = 0n` (`start_ts = 0` en Rust), de sorte que la délégation
+  démarre lorsque la transaction est confirmée. Un `startTs` fixe situé dans le passé échoue avec
+  `RecurringDelegationStartTimeInPast`. Sur un Surfpool local, l'horloge du cluster peut être en retard sur votre horloge réelle, donc un
+  `startTs` correspondant à « maintenant » peut encore se situer dans le futur pour le programme, et un transfert
+  juste après la création échoue avec `DelegationNotStarted` (erreur 407). Soit
+  conservez `startTs` à `0`, soit avancez d'abord l'horloge avec la méthode RPC
+  `surfnet_timeTravel`, en passant `absoluteTimestamp` défini sur l'heure actuelle.
+- Définissez `startTs` sur `0` pour démarrer la délégation lorsque la transaction est confirmée
+  sur la chaîne plutôt qu'à une heure fixe. Cela élargit la fenêtre dont dispose l'utilisateur pour
+  signer et s'inscrire. Dans ce cas, `expiryTs` doit être différent de zéro : une
+  délégation qui démarre à la confirmation ne peut pas non plus être configurée pour ne jamais expirer.
+- L'utilisateur signe les transactions de configuration et de révocation. Le délégataire signe les transferts.

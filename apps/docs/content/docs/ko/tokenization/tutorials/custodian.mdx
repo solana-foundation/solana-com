@@ -1,0 +1,238 @@
+---
+title: 수탁자로서 게이트 토큰 보관하기
+sidebarTitle: "수탁자로서 보관하기"
+description:
+  "게이트 토큰의 수탁자 입장에서 커스터디 주소를 파생하고, 허용 목록에 등록하고, 자산을 수령하고, 동결을 확인하고, 지정한 커밋먼트 레벨에서 대사(reconcile)하는 과정을 진행합니다."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/custody-integration
+  - /developers/docs/tokenization/tutorials/issuing/operate-the-token
+  - /developers/docs/defi/exchange
+"og:title": Custodian Integration Tutorial for Gated Tokens on Solana
+"twitter:title": Custodian Integration Tutorial for Gated Tokens on Solana
+---
+
+import DeriveAta from "/snippets/examples/paths/assets/gated-token/derive-ata.mdx";
+import DisplayThawed from "/snippets/examples/paths/assets/gated-token/display-thawed.mdx";
+import ReadThawed from "/snippets/examples/paths/assets/gated-token/read-thawed.mdx";
+import DisplayFrozen from "/snippets/examples/paths/assets/gated-token/display-frozen.mdx";
+import ReadFrozen from "/snippets/examples/paths/assets/gated-token/read-frozen.mdx";
+import FinalizedConfig from "/snippets/examples/paths/assets/gated-token/finalized-config.mdx";
+import DisplayFinalized from "/snippets/examples/paths/assets/gated-token/display-finalized.mdx";
+import ReadFinalized from "/snippets/examples/paths/assets/gated-token/read-finalized.mdx";
+import SolanaAccount from "/snippets/examples/paths/assets/gated-token/solana-account.mdx";
+import PositionListing from "/snippets/examples/paths/assets/gated-token/position-listing.mdx";
+
+[발행 튜토리얼](/developers/docs/tokenization/tutorials/issuing)에서는
+발행자 측에서 게이트 토큰을 구축했습니다. 이번 튜토리얼은 수탁자 측을 다룹니다. 수탁자의
+커스터디 시스템은 고객을 위해 자산을 보관하며, 발행자가 자신의 제어 권한으로 수행하는 조치를
+처리해야 합니다. 이 튜토리얼은 [보유자 게이트 설정](/developers/docs/tokenization/tutorials/issuing/gate-the-holders)에서 만든 민트를 이어서 사용하므로,
+같은 네트워크에서 `$MINT`와 `$LIST`가 이미 export되어 있어야 합니다.
+
+<Info>
+**수탁자 측 단계와 발행자 측 단계**
+
+수탁자 측 단계에서는 Solana CLI 설치에 포함된 `spl-token`으로 커스터디 계정을 읽습니다.
+코드로도 읽으려면 발행 튜토리얼의 Kit, Web3.js v3 또는 Rust 프로젝트에 있는
+`derive-ata` 및 `read-account` 스크립트를 사용하세요. `spl-token` 명령은 `$RPC_URL`이 설정되어
+있으면 이를 사용하고, 그렇지 않으면 devnet을 사용합니다. 발행자 측 단계는 발행 튜토리얼의
+스크립트를 실행하며, 해당 단계에 표시되어 있습니다. 실제 연동에서는 다른 주체가 이를 실행합니다.
+</Info>
+
+<Steps titleSize="h2">
+
+<Step title="커스터디 주소 생성하기">
+
+수탁자는 자신이 제어하는 주소에 자산을 보관합니다. 여기서는 키 관리 백엔드가 생성하는 키를
+대신해 키 파일을 사용합니다. 실제 운영 환경에서는 [백엔드 선택](/developers/docs/tools/keychain/choosing-a-backend)을 참고하세요.
+이 튜토리얼에서 수탁자는 아무것도 서명하지 않으므로 SOL이 필요하지 않습니다.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-custodian.json
+export CUSTODIAN=$(solana-keygen pubkey ~/.config/solana/demo-custodian.json)
+```
+
+</Step>
+
+<Step title="토큰 계정이 존재하기 전에 주소 파생하기">
+
+자산은 지갑 주소에 저장되지 않습니다. 해당 지갑과 민트로부터 파생된 associated token account에
+저장됩니다. 여기에는 두 가지 주소가 관련됩니다.
+
+- **지갑**은 발행자가 허용 목록에 등록하는 대상입니다. 이것이 온보딩 결정입니다.
+- **associated token account**는 잔액을 보유하고, 발행자가 동결하는 대상이며, 대사 시 읽어 들이는
+  대상입니다.
+
+associated token account 주소는 결정적(deterministic)이므로 계정이 존재하기 전에도 계산할 수 있고,
+첫 번째 전송에 앞서 모니터링과 대사를 미리 설정할 수 있습니다. 스크립트를 `derive-ata.ts`
+(Rust의 경우 `src/bin/derive-ata.rs`)로 저장하고 `$CUSTODIAN`으로 실행하세요.
+
+<DeriveAta />
+
+출력된 `Associated token address`를 `CUSTODY_ATA`로 export하세요. 아래의 읽기 작업에서 이 값을
+사용합니다.
+
+```bash Terminal
+export CUSTODY_ATA=<the associated token address>
+```
+
+플랫폼이 고객별 또는 입금별로 지갑을 순환시킨다면, 각 지갑은 수신하기 전에 허용 목록에
+등록되어야 합니다([커스터디 연동](/developers/docs/tokenization/custody/custody-integration) 참고).
+
+</Step>
+
+<Step title="주소를 허용 목록에 등록하기">
+
+발행자 측 단계입니다. 토큰 계정이 아니라 지갑 주소를 전달하면, 발행자가 `allowlist-add`로
+온보딩 결정을 기록합니다.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="자산 수령하기">
+
+다시 발행자 측 단계입니다. 커스터디 주소로 500을 민팅합니다. 지갑이 목록에 있으므로 token account가
+같은 트랜잭션에서 생성되고 동결 해제됩니다.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx mint.ts $CUSTODIAN 500
+```
+
+```bash Rust
+cargo run --release --bin mint -- $CUSTODIAN 500
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="보유 내역 확인하기">
+
+다시 수탁자 측입니다. `spl-token`으로 token account를 직접 읽습니다.
+
+<DisplayThawed />
+
+코드로 읽으려면 [토큰 운영하기](/developers/docs/tokenization/tutorials/issuing/operate-the-token#offboard-a-holder)의 `read-account` 스크립트를
+`$CUSTODY_ATA`와 함께 실행하세요.
+
+<ReadThawed />
+
+두 가지 필드를 확인하세요. **Balance**는 보유 포지션입니다. `spl-token`은 민트의 소수점 6자리를
+적용해 `Balance: 500`으로 표시하지만, 스크립트는 기본 단위의 원시 수량인 `500000000`을 출력합니다.
+**State**는 커스터디 시스템이 반드시 처리해야 하는 필드입니다. `Initialized`는 계정이 동결 해제되어
+사용 가능하다는 뜻이고, `Frozen`은 그렇지 않다는 뜻입니다. 커스터디 시스템이 이 필드를 표시하지
+않으면, 출금 실패의 원인을 계정 상태로 설명할 수 없습니다.
+
+`spl-token display` 출력은 또한 민트에 영구 델리게이트(permanent delegate)가 있어 언제든 계정에서
+잔액을 이동시킬 수 있다고 경고합니다. 수탁자는 발행자로부터 이 사실을 공개받아야 하며, 대사 과정에서
+이러한 이동을 위한 분류 항목도 마련해야 합니다.
+
+</Step>
+
+<Step title="동결 확인하기">
+
+발행자는 수탁자의 관여 없이 보유 중인 계정을 동결할 수 있습니다. 따라서 출금 실패가 아니라 계정
+모니터링을 통해 동결을 감지해야 합니다. 발행자 측 단계입니다.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx freeze.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin freeze -- $CUSTODIAN
+```
+</CodeGroup>
+
+이제 계정을 다시 읽어 보세요.
+
+<DisplayFrozen />
+
+코드에서는 `read-account`를 `$CUSTODY_ATA`와 함께 다시 실행하세요.
+
+<ReadFrozen />
+
+이제 **State**가 `Frozen`입니다. 잔액은 변하지 않았습니다. 자산은 그대로 있지만 이동할 수 없습니다.
+동결된 포지션은 0이 아니라 사용 불가로 보고하세요.
+
+계속하기 전에 발행자에게 동결 해제를 요청하세요.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx thaw.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin thaw -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="지정한 커밋먼트 레벨에서 대사하기">
+
+공식 장부(book of record)와의 대사에는 "현재"가 아닌 명확히 정의된 시점이 필요합니다. `spl-token`에는
+`--commitment` 플래그가 없습니다. Solana CLI 설정에 지정된 커밋먼트(기본값은 `confirmed`)로
+읽습니다. `finalized`로 읽으려면 별도의 설정 파일을 두고 `-C`로 지정하세요.
+
+설정 파일은 기존 설정에 추가되는 것이 아니라 설정을 대체하므로, 커밋먼트뿐 아니라 클러스터도
+지정해야 합니다. `json_rpc_url`이 없으면 `$CUSTODY_ATA`가 존재하지 않는 메인넷으로 읽기 요청이
+전송됩니다. 아래 명령은 `$RPC_URL`이 설정되어 있으면 이를 기록하고, 그렇지 않으면 devnet을
+기록합니다.
+
+<FinalizedConfig />
+
+그런 다음 해당 설정으로 계정을 읽습니다.
+
+<DisplayFinalized />
+
+스크립트는 커밋먼트 레벨을 두 번째 인수로 받으므로, 코드에서는 `read-account`를
+`$CUSTODY_ATA finalized`와 함께 실행하세요.
+
+<ReadFinalized />
+
+대사 작업에는 `solana config set --commitment finalized`가 아니라 별도의 설정 파일을 사용하세요.
+그래야 다른 명령이 각자의 커밋먼트를 유지합니다.
+
+`solana account`는 원시 계정을 반환합니다. lamports, 소유자 프로그램, base64로 인코딩된 데이터
+바이트가 포함되며, 잔액은 데이터 안에 들어 있습니다.
+
+<SolanaAccount />
+
+고객 보유 자산 전반의 포지션 목록은 다음과 같이 조회합니다.
+
+<PositionListing />
+
+공식 장부에 반영되는 모든 작업에는 `finalized`를 사용하세요. 다른 레벨이 적합하지 않은 이유는
+[정산과 최종성](/developers/docs/defi/finality)을 참고하세요.
+
+</Step>
+
+</Steps>
+
+## 프로덕션 연동 요구 사항
+
+위의 모든 작업은 읽기이거나 단일 트랜잭션입니다. 프로덕션 연동에는 지속적인 감지도 필요합니다.
+보유 중인 계정과, 일시 중지가 기록되는 민트를 구독하여, 동결, 일시 중지 또는 영구 델리게이트
+전송으로 인해 고객 지시가 실패하기 전에 알림이 발생하도록 하세요.
+[커스터디 연동](/developers/docs/tokenization/custody/custody-integration)에서
+수탁자의 시스템이 지원해야 하는 항목을 확인할 수 있습니다.
+
+## 다음 단계
+
+- [게이트 토큰용 볼트 준비하기](/developers/docs/tokenization/tutorials/vault):
+  동일한 토큰을 자산 운용사 측에서 다룹니다
+- [커스터디 연동](/developers/docs/tokenization/custody/custody-integration):
+  게이트 자산을 보관하기 위해 수탁자가 지원해야 하는 항목

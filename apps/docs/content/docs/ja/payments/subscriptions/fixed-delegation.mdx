@@ -1,47 +1,50 @@
 ---
-title: 固定委任
-description: 固定委任トランザクションの設定ガイド。
+title: 固定額の委任
+sidebarTitle: "固定額の委任"
+description: 固定額の委任トランザクションを設定するためのガイドです。
 ---
 
-固定委任により、ユーザーは別のウォレットまたはサービスが最大で指定されたトークン量を引き出すことを承認できます。転送が成功するたびに、残りの許可量が減少します。有効期限なしの場合は`expiryTs = 0`を使用してください。
+固定額の委任では、ユーザーが別のウォレットやサービスに対し、固定のトークン額を上限として引き出すことを承認できます。転送が成功するたびに、残りの許可額が減少します。
+有効期限を設定しない場合は `expiryTs = 0` を使用してください。
 
-このガイドでは、フローを分かりやすく保ちます。各スニペットはSDK関数を直接使用しているため、どのアカウントが導出され、どのinstructionが送信され、どの署名者が各ステップの支払いまたは承認を行うかを確認できます。
+このガイドでは処理の流れが分かるようにしています。各スニペットはSDKの関数を直接使用しているため、どのアカウントが導出され、どの instruction が送信され、どの署名者が各ステップの支払いまたは承認を行うかを確認できます。
+
+ローカルネットワークでこれらのスニペットを実行するには、まず[ローカル環境をセットアップ](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment)してください。
 
 ## インストール
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
-## 委任の作成
+<Note>
+  `@solana/subscriptions` 0.5.0 は `@solana/kit` 7 へのピア依存関係を宣言しているため、インストールコマンドでは、対応する `@solana/kit`、プラグイン、token program のバージョンを固定しています。それぞれ最新版をインストールすると `@solana/kit` 8 が取り込まれ、npm では `ERESOLVE` で失敗します。
+</Note>
 
-セットアップは4つのパートで構成されています：
+## 委任を作成する
 
-1. ユーザー署名者とサブスクリプションプラグインを使用してクライアントを作成します。
-2. ユーザーのtoken accountとSubscription Authority PDAを導出します。
-3. Subscription Authorityがまだ存在しない場合は初期化します。
-4. 固定委任を作成し、後の転送のためにそのPDAを導出します。
+セットアップは次の4つのパートで構成されます。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
+1. ユーザーの署名者と subscriptions プラグインを使ってクライアントを作成します。
+2. ユーザーの token account と Subscription Authority PDA を導出します。
+3. Subscription Authority がまだ存在しない場合は初期化します。
+4. 固定額の委任を作成し、後続の転送のためにその PDA を導出します。
 
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -111,11 +114,15 @@ description: 固定委任トランザクションの設定ガイド。
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -126,7 +133,9 @@ description: 固定委任トランザクションの設定ガイド。
     let delegatee: Address = address!("DELEGATEE_WALLET_ADDRESS_HERE");
     let nonce = 0u64;
     let amount = 1_000_000u64;
-    let expiry_ts = 1_734_249_600i64;
+    // Expire 30 days from now. A past expiry fails with FixedDelegationExpiryInPast.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let expiry_ts = now + 60 * 60 * 24 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -153,26 +162,33 @@ description: 固定委任トランザクションの設定ガイド。
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateFixedDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
         .delegation_account(delegation_pda)
         .delegatee(delegatee)
-        .fixed_delegation(CreateFixedDelegationData { nonce, amount, expiry_ts })
+        .fixed_delegation(CreateFixedDelegationData {
+            nonce,
+            amount,
+            expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
+        })
         .instruction();
     ```
 
   </Tab>
 </Tabs>
 
-## 委任からの転送
+## 委任から転送する
 
-委任先が転送に署名します。SDKには、同じ委任PDA、ユーザーのtoken
-account、および受信者のtoken accountが必要です。
+転送には委任先(delegatee)が署名します。SDKには、同じ委任 PDA、ユーザーの token account、および受取側の token account が必要です。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -192,20 +208,23 @@ account、および受信者のtoken accountが必要です。
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferFixedBuilder};
+    use subscriptions::generated::{instructions::TransferFixedBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferFixedBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -213,13 +232,12 @@ account、および受信者のtoken accountが必要です。
   </Tab>
 </Tabs>
 
-## 委任の取り消し
+## 委任を取り消す
 
-委任者はいつでも委任を取り消すことができます。取り消すと、委任PDAが閉じられ、そのrentが署名者に返還されます。
+委任元(delegator)はいつでも委任を取り消すことができます。取り消すと委任 PDA がクローズされ、その rent が署名者に返却されます。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -231,8 +249,7 @@ account、および受信者のtoken accountが必要です。
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -247,9 +264,8 @@ account、および受信者のtoken accountが必要です。
 
 ## 注意事項
 
-- ユーザーのtoken accountは初期化前に存在している必要があります。
-- 金額はベースユニットで指定します。小数点6桁のトークンの場合、`1_000_000`は`1`トークンを意味します。
-- Subscription
-  Authorityアカウントがまだ存在しない場合にのみ、`initSubscriptionAuthority`を実行してください。
-- `expiryTs`は強制停止です。この期限を過ぎると送金が失敗し、スポンサーはrentを回収できます。支出時の猶予期間はありません。
-- ユーザーはセットアップおよび取り消しトランザクションに署名します。委任先は送金トランザクションに署名します。
+- ユーザーの token account は、初期化の前に存在している必要があります。
+- 金額は基本単位で指定します。小数桁数が6のトークンの場合、`1_000_000` は `1` トークンを意味します。
+- `initSubscriptionAuthority` は、Subscription Authority アカウントがまだ存在しない場合にのみ実行してください。
+- `expiryTs` は厳格な期限です。この時刻を過ぎると転送は失敗し、スポンサーは rent を回収できます。使用時の猶予期間はありません。
+- セットアップと取り消しのトランザクションにはユーザーが署名します。転送には委任先が署名します。

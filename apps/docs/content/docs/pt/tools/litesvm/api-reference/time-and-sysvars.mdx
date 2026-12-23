@@ -1,9 +1,9 @@
 ---
 title: Tempo e Sysvars
-description: Métodos para manipular tempo e variáveis do sistema
+description: Métodos para manipular o tempo e as variáveis de sistema
 ---
 
-## Manipulação de Tempo
+## Manipulação do tempo
 
 ### warp_to_slot
 
@@ -11,8 +11,9 @@ description: Métodos para manipular tempo e variáveis do sistema
 pub fn warp_to_slot(&mut self, slot: u64)
 ```
 
-Avança para um slot específico. Apenas viagem no tempo para o futuro é
-suportada.
+Salta para um slot específico. Isto atualiza apenas `Clock.slot`; o epoch e
+`unix_timestamp` permanecem inalterados. O uso previsto é avançar no tempo, mas
+os saltos para trás não são rejeitados.
 
 ```rust
 // Get current slot
@@ -27,7 +28,7 @@ let new_clock: Clock = svm.get_sysvar();
 assert_eq!(new_clock.slot, current_slot + 100);
 ```
 
-### Manipulação Manual do Relógio
+### Manipulação manual do clock
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -44,21 +45,23 @@ clock.unix_timestamp = 1735689600;
 svm.set_sysvar(&clock);
 ```
 
-<Callout type="info">
-  Use `warp_to_slot()` para a maioria das manipulações de tempo. Use a
-  modificação manual do relógio apenas quando precisar de controle preciso sobre
-  múltiplos campos.
-</Callout>
+<Info>
+  Use `warp_to_slot()` para a maior parte da manipulação do tempo. Use a
+  modificação manual do clock apenas quando precisar de controlo preciso sobre
+  vários campos.
+</Info>
 
 ## Sysvars
 
 ### get_sysvar
 
 ```rust
-pub fn get_sysvar<T: Sysvar>(&self) -> T
+pub fn get_sysvar<T>(&self) -> T
+where
+    T: Sysvar + SysvarId + DeserializeOwned<Dst = T>,
 ```
 
-Lê o valor do sysvar.
+Lê o valor de uma sysvar.
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -73,26 +76,26 @@ let epoch_schedule: EpochSchedule = svm.get_sysvar();
 ### set_sysvar
 
 ```rust
-pub fn set_sysvar<T: Sysvar>(&mut self, sysvar: &T)
+pub fn set_sysvar<T>(&mut self, sysvar: &T)
+where
+    T: Sysvar + SysvarId + Serialize<Src = T>,
 ```
 
-Grava o valor do sysvar.
+Escreve o valor de uma sysvar.
 
 ```rust
 use solana_sdk::rent::Rent;
 
-let rent = Rent {
-    lamports_per_byte_year: 3480,
-    exemption_threshold: 2.0,
-    burn_percent: 50,
-};
+// Read the current rent, change a field, and write it back
+let mut rent: Rent = svm.get_sysvar();
+rent.lamports_per_byte = 3480;
 
 svm.set_sysvar(&rent);
 ```
 
-## Sysvars Comuns
+## Sysvars comuns
 
-### Relógio
+### Clock
 
 ```rust
 use solana_sdk::clock::Clock;
@@ -121,10 +124,11 @@ let schedule: EpochSchedule = svm.get_sysvar();
 println!("Slots per epoch: {}", schedule.slots_per_epoch);
 ```
 
-### Histórico de Stake
+### Stake History
 
 ```rust
-use solana_sdk::stake_history::{StakeHistory, StakeHistoryEntry};
+// cargo add --dev solana-sysvar@4.2
+use solana_sysvar::stake_history::{StakeHistory, StakeHistoryEntry};
 
 let mut stake_history = StakeHistory::default();
 stake_history.add(
@@ -139,9 +143,9 @@ stake_history.add(
 svm.set_sysvar(&stake_history);
 ```
 
-## Padrões de Teste Baseados em Tempo
+## Padrões de teste baseados em tempo
 
-### Testar Funcionalidades Baseadas em slot
+### Testar funcionalidades baseadas em slot
 
 ```rust
 let mut svm = LiteSVM::new();
@@ -161,7 +165,7 @@ let result = call_locked_program(&mut svm);
 assert!(result.is_ok());
 ```
 
-### Testar Funcionalidades Baseadas em Timestamp
+### Testar funcionalidades baseadas em timestamp
 
 ```rust
 let mut svm = LiteSVM::new();
@@ -171,16 +175,20 @@ let clock: Clock = svm.get_sysvar();
 let current_time = clock.unix_timestamp;
 
 // Warp forward 1 hour (3600 seconds)
-// Slots roughly correspond to ~0.4 seconds on Solana
-let target_slot = clock.slot + (3600.0 / 0.4) as u64;
-svm.warp_to_slot(target_slot);
+// Mainnet slots target 200ms (0.2 seconds)
+let target_slot = clock.slot + (3600.0 / 0.2) as u64;
+// `warp_to_slot` only moves the slot, so set the timestamp yourself
+let mut warped: Clock = svm.get_sysvar();
+warped.slot = target_slot;
+warped.unix_timestamp = current_time + 3600;
+svm.set_sysvar(&warped);
 
 // Verify timestamp increased
 let new_clock: Clock = svm.get_sysvar();
 assert!(new_clock.unix_timestamp >= current_time + 3600);
 ```
 
-### Testar Cronogramas de Vesting
+### Testar cronogramas de vesting
 
 ```rust
 // Setup vesting with 100 slot period
@@ -199,20 +207,25 @@ let result = claim_vested_tokens(&mut svm);
 assert!(result.is_ok());
 ```
 
-## Casos de Uso Comuns
+## Casos de uso comuns
 
 - Cronogramas de vesting
-- Saques com bloqueio temporal
+- Levantamentos com bloqueio temporal
 - Períodos de cooldown de stake/unstake
-- Horários de encerramento de leilões
+- Horários de término de leilões
 - Períodos de aluguel
 - Recompensas baseadas em epoch
 
-## Notas Importantes
+## Notas importantes
 
-1. **Somente para frente** - Você só pode avançar no tempo, não retroceder
-2. **slot para tempo** - Os slots correspondem aproximadamente a ~0,4 segundos
-   na mainnet da Solana
-3. **Clock sysvar** - Sempre atualizado ao usar `warp_to_slot()`
-4. **Sem atualizações automáticas** - Ao contrário de validators reais, o tempo
-   não avança automaticamente entre as transações
+1. **Apenas para a frente** - Avance no tempo por convenção. O LiteSVM não rejeita
+   um warp para trás, mas programas dependentes do tempo podem comportar-se de
+   forma inesperada
+2. **De slot para tempo** - Os slots da Mainnet têm como alvo 200 ms (0,2
+   segundos); os slots observados duram um pouco mais. O LiteSVM não associa os
+   slots ao tempo real
+3. **Sysvar Clock** - `warp_to_slot()` atualiza apenas o campo `slot`. Defina
+   `unix_timestamp` e `epoch` você mesmo com `set_sysvar` quando o seu programa
+   os ler
+4. **Sem atualizações automáticas** - Ao contrário dos validators reais, o tempo
+   não avança automaticamente entre transações

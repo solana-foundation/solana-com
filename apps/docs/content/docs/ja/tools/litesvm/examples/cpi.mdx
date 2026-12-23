@@ -1,19 +1,122 @@
 ---
-title: Cross Program Invocation
+title: Cross-Program Invocation
 description: 他のプログラムを呼び出すプログラムのテスト方法
 ---
 
+## テスト対象のプログラム
+
+以下のテストでは2つのプログラムを読み込みます。メッセージをログに出力するcalleeと、そのcalleeを呼び出すcallerです。
+callerは、calleeのプログラムIDをアカウントとして受け取ります。両方を1つのCargoワークスペースに配置すると、
+`cargo build-sbf`が`caller.so`と`callee.so`を共有の`target/deploy/`フォルダに出力します:
+
+```
+cpi-example/
+├── Cargo.toml
+├── callee/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── caller/
+    ├── Cargo.toml
+    ├── src/lib.rs
+    └── tests/cpi_test.rs
+```
+
+ワークスペースの`Cargo.toml`には`resolver = "2"`を設定します。これがないと、
+Cargoがテスト用依存関係のfeatureをプログラムのビルドにも適用してしまい、
+LiteSVMをdev-dependencyに追加した時点で`cargo build-sbf`が失敗します:
+
+```toml Cargo.toml
+[workspace]
+members = ["callee", "caller"]
+resolver = "2"
+```
+
+パッケージ名を除き、両方のプログラムの`Cargo.toml`は同じです:
+
+```toml caller/Cargo.toml
+[package]
+name = "caller"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.2.0"
+```
+
+```rust callee/src/lib.rs
+use solana_program::{
+    account_info::AccountInfo, entrypoint, entrypoint::ProgramResult, msg, pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    _accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    msg!("Callee invoked");
+    Ok(())
+}
+```
+
+```rust caller/src/lib.rs
+use solana_program::{
+    account_info::{next_account_info, AccountInfo},
+    entrypoint,
+    entrypoint::ProgramResult,
+    instruction::Instruction,
+    msg,
+    program::invoke,
+    pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let accounts_iter = &mut accounts.iter();
+    let _payer = next_account_info(accounts_iter)?;
+    let callee_program = next_account_info(accounts_iter)?;
+
+    msg!("Caller invoking callee");
+    // Invoke the callee program, whose ID arrives as the second account
+    invoke(
+        &Instruction::new_with_bytes(*callee_program.key, &[], vec![]),
+        &[callee_program.clone()],
+    )?;
+    Ok(())
+}
+```
+
+callerにテスト用の依存関係を追加し、ワークスペースのルートから両方のプログラムをビルドします。
+最初のビルドの前に追加しておくと、Cargoがプログラムとテストの依存関係をまとめて解決できます:
+
+```bash
+cd caller
+cargo add --dev litesvm solana-sdk@4
+cargo add --dev solana-system-interface --features bincode
+cd ..
+cargo build-sbf
+```
+
 ## 完全なテスト
 
-```rust title="tests/cpi_test.rs"
+```rust caller/tests/cpi_test.rs
 use litesvm::LiteSVM;
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
     signature::{Keypair, Signer},
     transaction::Transaction,
-    system_program,
 };
+use solana_system_interface::program as system_program;
 
 #[test]
 fn test_cross_program_invocation() {
@@ -25,12 +128,12 @@ fn test_cross_program_invocation() {
 
     svm.add_program(
         caller_program,
-        include_bytes!("../target/deploy/caller.so")
+        include_bytes!("../../target/deploy/caller.so")
     ).unwrap();
 
     svm.add_program(
         callee_program,
-        include_bytes!("../target/deploy/callee.so")
+        include_bytes!("../../target/deploy/callee.so")
     ).unwrap();
 
     // Setup accounts
@@ -45,7 +148,7 @@ fn test_cross_program_invocation() {
             AccountMeta::new_readonly(callee_program, false),
             AccountMeta::new_readonly(system_program::id(), false),
         ],
-        data: vec![1], // Instruction to trigger CPI
+        data: vec![], // The caller ignores instruction data
     };
 
     let tx = Transaction::new_signed_with_payer(
@@ -77,17 +180,18 @@ fn test_cross_program_invocation() {
 
 ## 重要なポイント
 
-1. **複数のプログラム**: CPIチェーンに関わるすべてのプログラムをデプロイする
-2. **プログラムID**: 呼び出し先のプログラムIDをinstructionsのアカウントとして渡す
-3. **System Program**: CPI操作（転送、アカウント作成など）に頻繁に必要となる
-4. **ログの検証**: 呼び出しチェーン内のすべてのプログラムが実行されたことをログで確認する
+1. **複数のプログラム**: CPIチェーンに関わるすべてのプログラムをデプロイします
+2. **プログラムID**: calleeのプログラムIDを、instructionのアカウントとして渡します
+3. **System Program**: CPI操作(転送、アカウント作成など)で必要になることがよくあります
+4. **ログの検証**: ログを確認して、呼び出しチェーン内のすべてのプログラムが
+   実行されたことを検証します
 
-デプロイに関する詳細情報は、
-[このセクション](/docs/tools/litesvm/testing-your-program/deploy)をご参照ください。
+デプロイに関するより詳しい情報は、
+[こちらのセクション](/developers/docs/tools/litesvm/testing-your-program/deploy)をご覧ください。
 
-## CPIログの理解
+## CPIログを理解する
 
-CPIが発生すると、次のようなログが表示されます：
+CPIが発生すると、次のようなログが表示されます:
 
 ```
 Program A invoke [1]
@@ -96,4 +200,4 @@ Program B success
 Program A success
 ```
 
-括弧内の数字は呼び出しの深さを示しています。
+角括弧内の数字は呼び出しの深さを示します。

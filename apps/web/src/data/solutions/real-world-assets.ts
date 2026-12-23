@@ -1,7 +1,9 @@
+import type { Product } from "@/components/solutions/products.v2";
 import { VideoBadge } from "@/components/solutions/video-grid.v2";
 import type { SolutionNewsQuery } from "@/lib/media/solution-news";
 import { getCompanyLogoSrc } from "@workspace/ecosystem-data";
 import { BadgeCheck } from "@boxicons/react/BadgeCheck";
+import { Bank } from "@boxicons/react/Bank";
 import { Candlestick as CandlestickChart } from "@boxicons/react/Candlestick";
 import { Database as DatabaseZap } from "@boxicons/react/Database";
 import { Gem } from "@boxicons/react/Gem";
@@ -11,8 +13,19 @@ import { LockKeyhole } from "@boxicons/react/LockKeyhole";
 import { CheckShield as ShieldCheck } from "@boxicons/react/CheckShield";
 import { UserCheck } from "@boxicons/react/UserCheck";
 import { Formats, TranslationValues } from "next-intl";
+import type { MetricKey } from "@/lib/metrics/registry";
 
-export const PROJECTS = [
+/**
+ * `metric` replaces the card's stat; `descriptionMetric` fills the
+ * `{buidlValue}` placeholder in the card description.
+ */
+export const PROJECTS: {
+  src: string;
+  key: string;
+  href: string;
+  metric?: MetricKey;
+  descriptionMetric?: MetricKey;
+}[] = [
   {
     src: getCompanyLogoSrc("jupiter", { theme: "dark" }) ?? "",
     key: "jupiter",
@@ -22,6 +35,7 @@ export const PROJECTS = [
     src: getCompanyLogoSrc("kamino", { theme: "dark" }) ?? "",
     key: "kamino",
     href: "/news/state-of-solana-february-2026",
+    metric: "rwa.protocol-market-size.kamino",
   },
   {
     src: getCompanyLogoSrc("raydium", { theme: "dark" }) ?? "",
@@ -42,6 +56,7 @@ export const PROJECTS = [
     src: getCompanyLogoSrc("blackrock") ?? "",
     key: "blackrock",
     href: "/news/state-of-solana-february-2026",
+    descriptionMetric: "rwa.asset-value.buidl",
   },
   {
     src: getCompanyLogoSrc("apollo") ?? "",
@@ -89,7 +104,7 @@ export const LOGOS = [
   },
 ];
 
-export const PRODUCTS = [
+export const PRODUCTS: Product[] = [
   {
     key: "equities",
     Icon: CandlestickChart,
@@ -109,6 +124,14 @@ export const PRODUCTS = [
     key: "treasuries",
     Icon: Landmark,
     href: "/news/wisdomtree-tokenization-solana",
+  },
+  {
+    // The money market fund page, which leads to the in-browser demo. It
+    // opens in the same tab.
+    key: "moneyMarketFunds",
+    Icon: Bank,
+    href: "/tokenized-fund",
+    external: false,
   },
   {
     key: "marketData",
@@ -193,3 +216,10 @@ export const LATEST_NEWS_QUERY: SolutionNewsQuery = {
   fallbackImage: "/src/img/solutions/icm/og-image.webp",
   fallbackImageAspectRatio: "1200 / 630",
 };
+
+/** Registry keys for the live hero stats, in display order. */
+export const HERO_METRICS = [
+  "rwa.distributed-value",
+  "rwa.asset-count",
+  "rwa.holders",
+] as const;

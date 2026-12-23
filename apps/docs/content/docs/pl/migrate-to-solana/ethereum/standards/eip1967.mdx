@@ -1,0 +1,178 @@
+---
+title: "EIP-1967 w Solanie: aktualizacje programów bez proxy"
+sidebarTitle: "EIP-1967: aktualizowalne proxy"
+description: "Zastąp aktualizowalne proxy uprawnieniem do aktualizacji w Solanie: wdróż ponownie pod tym samym identyfikatorem programu, przekaż lub odwołaj uprawnienie i zmigruj dane kont."
+type: guide
+---
+
+Kontrakty Ethereum są niezmienne, więc aktualizowalne systemy kierują wywołania przez
+proxy, które standaryzuje EIP-1967. Programy Solany można aktualizować na poziomie
+protokołu: uprawnienie do aktualizacji podmienia kod pod tym samym identyfikatorem programu (program ID).
+
+## Co definiuje EIP-1967 [#what-eip1967-defines]
+
+Kontrakt proxy przechowuje stan i przekazuje każde wywołanie do kontraktu
+implementacji za pomocą `delegatecall`. EIP-1967 ustala sloty pamięci, w których proxy
+trzyma adres implementacji i adres administratora, dzięki czemu narzędzia mogą je znaleźć,
+a sloty nie kolidują ze zmiennymi implementacji.
+
+<Steps>
+<Step title="Użytkownik wywołuje proxy">
+
+Adres proxy nigdy się nie zmienia.
+
+</Step>
+<Step title="Proxy deleguje wywołanie">
+
+`delegatecall` uruchamia kod implementacji na pamięci (storage) proxy.
+
+</Step>
+<Step title="Administrator aktualizuje">
+
+Administrator wskazuje proxy nowy kontrakt implementacji.
+
+</Step>
+<Step title="Storage musi być zgodny">
+
+Nowa implementacja musi zachować ten sam układ pamięci (storage layout).
+
+</Step>
+</Steps>
+
+## Jak działają aktualizacje w Solanie [#upgrades-on-solana]
+
+Adres programu Solany wskazuje na program data account, w którym przechowywane są kod
+oraz [uprawnienie do aktualizacji](/developers/docs/core/programs/program-deployment).
+Aktualizacja zapisuje nowy kod do tego konta. Wywołujący nadal używają tego samego
+identyfikatora programu, a stan pozostaje nienaruszony, ponieważ znajduje się w osobnych kontach.
+
+```mermaid
+flowchart TD
+    P["Program account<br/>The program ID that clients call"]
+    P -->|points to| P0["Program data account<br/>The executable code and the upgrade authority"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="653c65942071">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/653c65942071-sm-light.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/653c65942071-sm.svg" alt="An upgrade replaces the code in the program data account. The program ID and the data accounts that the program owns stay as they are." />
+</div>
+
+<p className="sol-caption">Aktualizacja zastępuje kod w program data account. Identyfikator programu oraz konta danych należące do programu pozostają bez zmian.</p>
+
+<Columns cols={2}>
+<Card title="Proxy EIP-1967">
+
+- Wdrażasz proxy i implementację.
+- `delegatecall` zwiększa zużycie gas przy każdym wywołaniu.
+- Kolizje pamięci (storage) między wersjami mogą uszkodzić stan.
+- Administrator to adres zapisany w slocie pamięci.
+
+</Card>
+<Card title="Program Solany">
+
+- Wdrażasz jeden program. Możliwość aktualizacji jest wbudowana.
+- Wywołania trafiają bezpośrednio do programu.
+- Stan znajduje się w osobnych kontach z własnym układem danych.
+- Uprawnienie do aktualizacji jest polem w program data account.
+
+</Card>
+</Columns>
+
+## Zaktualizuj, przekaż lub zablokuj program [#upgrade-a-program]
+
+Uprawnienie do aktualizacji podpisuje każde z tych poleceń. Usunięcie uprawnienia za pomocą
+`--final` jest nieodwracalne.
+
+```bash Terminal
+# Deploy a new build to the same program ID
+solana program deploy ./target/deploy/my_program.so --program-id <PROGRAM_ID>
+
+# Hand the upgrade authority to another keypair
+solana program set-upgrade-authority <PROGRAM_ID> --new-upgrade-authority <NEW_AUTHORITY_KEYPAIR>
+
+# Make the program immutable
+solana program set-upgrade-authority <PROGRAM_ID> --final
+```
+
+<Warning>
+
+**Chroń uprawnienie do aktualizacji**
+
+Kto posiada uprawnienie do aktualizacji, może podmienić kod programu. Przed uruchomieniem
+przenieś je do multisiga lub programu zarządzania (governance). Taki adres nie może
+podpisywać w CLI, dlatego przekaż go za pomocą flagi `--skip-new-upgrade-authority-signer-check`.
+Następnie aktualizuj, zapisując nowy build do konta bufora i zatwierdzając
+aktualizację przez multisig. Opublikuj [zweryfikowany
+build](/developers/docs/programs/verified-builds), aby użytkownicy mogli potwierdzić, że
+wdrożony kod odpowiada Twojemu kodowi źródłowemu.
+
+</Warning>
+
+## Migracja danych kont [#state-migrations]
+
+Aktualizacja zmienia kod, a istniejące konta zachowują stary układ danych. Zaplanuj
+zmianę danych tak, jak planowałbyś zmianę układu pamięci (storage layout) za proxy.
+
+<Steps>
+<Step title="Wersjonuj swoje konta">
+
+Przechowuj pole wersji w każdym typie konta, aby program potrafił rozróżnić
+układy danych.
+
+</Step>
+<Step title="Dodawaj nowe pola na końcu">
+
+Dodawaj pola na końcu struktury i zmieniaj rozmiar każdego istniejącego konta, zanim
+nowy kod je odczyta, chyba że zarezerwowano padding. Zmiana kolejności lub usunięcie pól
+psuje deserializację istniejących kont.
+
+</Step>
+<Step title="Zmień rozmiar istniejących kont">
+
+Powiększ konto za pomocą realokacji, czyli instrukcji zmieniającej rozmiar jego danych,
+i wpłać dodatkowy depozyt rent. Konto może urosnąć najwyżej o 10 KiB na
+instrukcję.
+
+</Step>
+<Step title="Migruj leniwie lub partiami">
+
+Aktualizuj każde konto przy następnym użyciu przez jego właściciela albo uruchom skrypt, który wywołuje
+instrukcję migracji dla każdego konta.
+
+</Step>
+</Steps>
+
+## Porównanie [#comparison]
+
+| Pytanie | Proxy EIP-1967 | Solana |
+| --- | --- | --- |
+| Co pozostaje stałe? | Adres proxy | Identyfikator programu (program ID) |
+| Kto może aktualizować? | Administrator proxy | Posiadacz uprawnienia do aktualizacji |
+| Jak uczynić program niezmiennym? | Zrzec się roli administratora lub wdróż bez proxy | Ustaw uprawnienie do aktualizacji na none |
+| Gdzie znajduje się stan? | W pamięci (storage) proxy | W kontach danych należących do programu |
+| Jak użytkownicy weryfikują kod? | Zweryfikowany kod źródłowy implementacji | Zweryfikowany build programu |
+
+## Kolejne kroki [#next-steps]
+
+<Columns cols={3}>
+<Card title="Wdrażanie programu" href="/developers/docs/core/programs/program-deployment" arrow>
+
+Dowiedz się, jak loader aktualizuje program.
+
+</Card>
+<Card title="Zweryfikowane buildy" href="/developers/docs/programs/verified-builds" arrow>
+
+Opublikuj build, który inni mogą odtworzyć.
+
+</Card>
+<Card title="Wzorce Solidity" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#patterns">
+
+Przenieś inne wzorce Solidity na Solanę.
+
+</Card>
+</Columns>

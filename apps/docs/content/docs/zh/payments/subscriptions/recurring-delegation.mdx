@@ -1,47 +1,51 @@
 ---
-title: 周期性委托
-description: 设置周期性委托交易的指南。
+title: 定期委托
+sidebarTitle: "定期委托"
+description: 设置定期委托交易的指南。
 ---
 
-周期性委托允许用户批准另一个钱包或服务在每个周期内提取不超过限额的资金。
+定期委托允许用户授权另一个钱包或服务在限额内提取资金，
+该限额会在每个周期重置。
 
-本指南保持各个组成部分的可见性。您首先派生账户,如有需要则初始化订阅授权,创建周期性委托,然后使用该委托 PDA 进行转账。
+本指南会清晰展示每个环节。您需要先派生账户，
+必要时初始化 Subscription Authority，创建定期委托，
+然后使用该委托 PDA 进行转账。
+
+要在本地网络上运行这些代码片段，请先
+[设置本地环境](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment)。
 
 ## 安装
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
 ## 创建委托
 
-设置包含四个部分:
+设置包含四个部分：
 
 1. 使用用户签名者和订阅插件创建客户端。
-2. 派生用户的 token account、订阅授权 PDA 和周期性委托 PDA。
-3. 如果订阅授权尚不存在,则初始化它。
-4. 使用周期金额、周期长度、开始时间和到期时间创建周期性委托。
+2. 派生用户的 token account、Subscription Authority PDA 以及定期
+   委托 PDA。
+3. 如果 Subscription Authority 尚不存在，则对其进行初始化。
+4. 使用每期金额、周期时长、开始
+   时间和到期时间创建定期委托。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -65,7 +69,7 @@ description: 设置周期性委托交易的指南。
     const nonce = 0n;
     const amountPerPeriod = 1_000_000n;
     const periodLengthS = 86_400n;
-    const startTs = now;
+    const startTs = 0n; // start when the transaction lands
     const expiryTs = now + periodLengthS * 30n;
 
     const [userAta] = await findAssociatedTokenPda({
@@ -116,11 +120,15 @@ description: 设置周期性委托交易的指南。
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -132,8 +140,9 @@ description: 设置周期性委托交易的指南。
     let nonce = 0u64;
     let amount_per_period = 1_000_000u64;
     let period_length_s = 86_400u64;
-    let start_ts = 1_731_657_600i64;
-    let expiry_ts = start_ts + 86_400 * 30;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let start_ts = 0i64; // start when the transaction lands
+    let expiry_ts = now + 86_400 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -160,6 +169,10 @@ description: 设置周期性委托交易的指南。
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateRecurringDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
@@ -171,6 +184,7 @@ description: 设置周期性委托交易的指南。
             period_length_s,
             start_ts,
             expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
         })
         .instruction();
     ```
@@ -178,13 +192,13 @@ description: 设置周期性委托交易的指南。
   </Tab>
 </Tabs>
 
-## 从委托进行转账
+## 从委托中转账
 
-被委托方对每笔转账进行签名。程序会检查当前周期,并拒绝超出该周期剩余额度的转账。
+被委托方对每笔转账进行签名。程序会检查当前周期，
+并拒绝超出该周期剩余额度的转账。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -204,20 +218,23 @@ description: 设置周期性委托交易的指南。
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferRecurringBuilder};
+    use subscriptions::generated::{instructions::TransferRecurringBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferRecurringBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -227,11 +244,11 @@ description: 设置周期性委托交易的指南。
 
 ## 撤销委托
 
-委托人可以随时撤销定期委托。撤销操作会关闭委托 PDA 并将其租金返还给签名者。
+委托方可以随时撤销定期委托。撤销会关闭
+委托 PDA，并将其 rent 退还给签名者。
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -240,11 +257,9 @@ description: 设置周期性委托交易的指南。
       })
       .sendTransaction();
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -259,13 +274,21 @@ description: 设置周期性委托交易的指南。
 
 ## 注意事项
 
-- `amountPerPeriod` 以基本单位表示。对于6位小数的代币，`1_000_000` 表示 `1`
-  个代币。
-- 程序会拒绝超出当前周期剩余限额的转账。
-- 下一个周期开始后，已提取金额将重置。
-- `expiryTs`
-  是硬性截止时间：一旦超过该时间，转账将失败，赞助方可以收回 rent。不存在支出时间宽限期。
-- 将 `startTs` 设置为
-  `0`，可在交易上链时启动委托，而非在固定时间启动。这样可以扩大让用户签名和完成注册的时间窗口。执行此操作时，`expiryTs`
-  必须为非零值——在上链时启动的委托不能同时设置为永不过期。
-- 用户签署设置和撤销交易。被委托方签署转账交易。
+- `amountPerPeriod` 以基本单位计。对于 6 位小数的代币，`1_000_000` 表示
+  `1` 个代币。
+- 程序会拒绝超出当前周期剩余
+  额度的转账。
+- 下一个周期开始后，已提取的金额会重置。
+- `expiryTs` 是硬性截止时间：一旦超过该时间，转账将失败，赞助方可以
+  回收 rent。不存在支出时的宽限期。
+- 示例使用 `startTs = 0n`（Rust 中为 `start_ts = 0`），因此委托
+  在交易落地时开始。将 `startTs` 固定为过去的时间会失败，并返回
+  `RecurringDelegationStartTimeInPast`。在本地 Surfpool 上，集群时钟可能落后于您的实际时钟，因此
+  将 `startTs` 设为“现在”对程序而言仍可能是未来时间，创建后立即
+  转账会失败，并返回 `DelegationNotStarted`（错误 407）。您可以
+  将 `startTs` 保持为 `0`，或者先使用 `surfnet_timeTravel`
+  RPC 方法推进时钟，并将 `absoluteTimestamp` 设置为当前时间。
+- 将 `startTs` 设为 `0`，可让委托在交易上链落地时开始，
+  而不是在固定时间开始。这样可以为用户签名和完成接入留出更宽裕的时间。这样做时，
+  `expiryTs` 必须为非零值——在落地时开始的委托不能同时设置为永不过期。
+- 用户对设置和撤销交易进行签名。被委托方对转账进行签名。

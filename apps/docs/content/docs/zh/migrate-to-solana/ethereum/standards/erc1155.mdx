@@ -1,0 +1,149 @@
+---
+title: "Solana 上的 ERC1155:多代币合集"
+sidebarTitle: "ERC1155:多代币合集"
+description: "将 ERC1155 的代币 ID、余额和批量转账映射到 Solana 的 mint、token account 以及多指令交易。"
+type: guide
+---
+
+ERC1155 允许一个合约管理多种代币类型(同质化与非同质化均可),并在一次调用中转移其中的多种代币。在 Solana 上,每种代币类型都是 Token Program 下的一个 mint,而一笔交易可以转移任意数量的此类代币。
+
+## ERC1155 的定义 [#what-erc1155-defines]
+
+ERC1155 合约按代币 ID 和所有者存储余额。一个 ID 可以代表供应量很大的货币,另一个 ID 则可以代表独一无二的物品。`safeBatchTransferFrom` 可一次转移多个 ID,与对每个代币分别调用一次 ERC20 或 ERC721 相比,可以节省 gas。
+
+<Columns cols={2}>
+<Card title="ERC1155:一个合约,多个代币 ID">
+
+- 余额存储在以 ID 和所有者为键的嵌套映射中。
+- ID 是否同质化取决于其供应量。
+- 批量函数可在一次调用中转移多个 ID。
+
+</Card>
+<Card title="Solana:一个程序,每个 ID 对应一个 mint">
+
+- 每种代币类型都是 Token Program 下的一个 mint。
+- mint 的供应量和小数位数决定了它是否同质化。
+- 一笔交易可为每个 mint 携带一条转账指令。
+
+</Card>
+</Columns>
+
+## 代币 ID 对应 mint [#token-ids-as-mints]
+
+为每个 ERC1155 代币 ID 创建一个 mint。所有 mint 都使用同一个 Token Program,因此新增一种代币类型只需发送一笔交易,无需部署合约。如果您还没有阅读 [ERC20 指南](/developers/docs/migrate-to-solana/ethereum/standards/erc20),其中介绍了 mint 和 token account。
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Shared by every token type"]
+    P -->|owns| P0["Mint: gold<br/>Supply 1,000,000, fungible"]
+    P -->|owns| P1["Mint: potion<br/>Supply 500, 0 decimals"]
+    P -->|owns| P2["Mint: sword<br/>Supply 1, unique"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="67e6100a05df">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm-light.svg" alt="Three ERC1155 token IDs as three mints." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/67e6100a05df-sm.svg" alt="Three ERC1155 token IDs as three mints." />
+</div>
+
+<p className="sol-caption">三个 ERC1155 代币 ID 对应三个 mint。</p>
+
+| ERC1155 代币类型 | Solana mint |
+| --- | --- |
+| 同质化 ID,例如货币 | 带有小数位且供应量较大的 mint |
+| 半同质化 ID,例如可堆叠的物品 | 小数位数为 0 且供应量大于 1 的 mint |
+| 非同质化 ID | 小数位数为 0 且供应量为 1 的 mint,或 Metaplex Core 资产 |
+
+## Solana 上的 ERC1155 函数 [#function-map]
+
+将代币 ID 参数替换为 mint 地址。
+
+| ERC1155 | Solana | 映射方式 |
+| --- | --- | --- |
+| `balanceOf(owner, id)` | token account 的数量 | 读取所有者在该 mint 下的 associated token account。 |
+| `balanceOfBatch()` | 多次账户读取 | 使用 `getMultipleAccounts` 在一次 RPC 调用中获取多个 token account。 |
+| `safeTransferFrom()` | `TransferChecked` | 在双方所有者针对该 mint 的 token account 之间转账。Solana 没有接收方回调,因此需要自行验证接收方地址。 |
+| `safeBatchTransferFrom()` | 多条指令 | 为每个 mint 在同一笔交易中添加一条转账指令。 |
+| `setApprovalForAll()` | 无对应功能 | 按 token account 授权委托方。没有任何操作员可以覆盖钱包持有的所有代币。 |
+| `uri(id)` | 元数据 `uri` | 每个 mint 都有自己的元数据,包含名称、符号和 URI。 |
+
+## 批量转账 [#batch-transfers]
+
+批量转账就是在一笔交易中包含一组转账指令。这些指令按顺序原子化执行:只要有一条失败,所有指令都不会生效。
+
+```ts
+const instructions = [
+  // Token ID 1: a stackable item with 0 decimals
+  getTransferCheckedInstruction({
+    source: potionSource,
+    mint: potionMint,
+    destination: potionDestination,
+    authority: sender,
+    amount: 50n,
+    decimals: 0,
+  }),
+  // Token ID 2: a unique item
+  getTransferCheckedInstruction({
+    source: swordSource,
+    mint: swordMint,
+    destination: swordDestination,
+    authority: sender,
+    amount: 1n,
+    decimals: 0,
+  }),
+];
+```
+
+<Note>
+
+**注意交易大小**
+
+每次转账都会向交易中添加一个源账户、一个目标账户和一个 mint。传统交易或 v0 交易最多容纳 1,232 字节,v1 交易最多容纳 4,096 字节。如果批量非常大,请将其拆分到多笔交易中。在 v0 交易中,您还可以使用地址查找表,它将地址存储在链上,使交易可以通过索引引用这些地址。
+
+</Note>
+
+## 合集与元数据 [#collections-and-metadata]
+
+ERC1155 合约地址会将其代币 ID 归为一组。在 Solana 上,mint 是相互独立的,因此需要通过元数据将它们关联起来:
+
+<Columns cols={3}>
+<Card title="Metaplex 元数据" href="/developers/docs/tokens/metaplex" arrow>
+
+为每个 mint 提供一个元数据账户,引用同一个合集 NFT,并由合集的权限方逐一验证。
+
+</Card>
+<Card title="元数据扩展" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+在 Token Extensions mint 上存储名称、符号和 URI。
+
+</Card>
+<Card title="代币组" href="/developers/docs/tokens/extensions/group-member" arrow>
+
+将一个 mint 设为组,并将其他 mint 注册为其成员。
+
+</Card>
+</Columns>
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="Solana 上的 ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+了解 mint account、token account 和转账。
+
+</Card>
+<Card title="Solana 上的 ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+比较 Solana 上可用的 NFT 标准。
+
+</Card>
+<Card title="转移代币" href="/developers/docs/tokens/basics/transfer-tokens" arrow>
+
+查看用于签名并发送转账的完整代码。
+
+</Card>
+</Columns>

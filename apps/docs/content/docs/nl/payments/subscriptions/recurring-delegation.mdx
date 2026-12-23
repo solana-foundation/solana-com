@@ -1,55 +1,51 @@
 ---
-title: Terugkerende Delegatie
-description:
-  Handleiding voor het instellen van terugkerende delegatietransacties.
+title: Terugkerende delegatie
+sidebarTitle: "Terugkerende delegatie"
+description: Handleiding voor het instellen van transacties met terugkerende delegatie.
 ---
 
-Een terugkerende delegatie stelt een gebruiker in staat om een andere wallet of
-service goed te keuren om tot een limiet op te nemen die elke periode opnieuw
-wordt ingesteld.
+Met een terugkerende delegatie kan een gebruiker een ander wallet of een andere service toestemming geven om tot een limiet op te nemen,
+die elke periode opnieuw wordt ingesteld.
 
-Deze handleiding houdt de bewegende onderdelen zichtbaar. Je leidt eerst de
-accounts af, initialiseert indien nodig de Subscription Authority, creëert de
-terugkerende delegatie en gebruikt vervolgens die delegatie-PDA voor
-overdrachten.
+Deze handleiding houdt alle onderdelen zichtbaar. Je leidt eerst de accounts af,
+initialiseert indien nodig de Subscription Authority, maakt de terugkerende
+delegatie aan en gebruikt vervolgens de PDA van die delegatie voor overdrachten.
 
-## Installatie
+Om deze codevoorbeelden op een lokaal netwerk uit te voeren, moet je eerst
+[een lokale omgeving instellen](/developers/docs/payments/subscriptions/overview#set-up-a-local-environment).
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
+## Installeren
 
+<Tabs>
+  <Tab title="TypeScript">
     ```bash
-    pnpm add @solana/subscriptions @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+    npm install @solana/subscriptions @solana/kit@^7 @solana/kit-plugin-rpc@^0.15 @solana/kit-plugin-signer@^0.13 @solana-program/token@^0.15
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```toml
     [dependencies]
-    subscriptions = "0.4.0"
+    subscriptions = "0.5.0"
     solana-instruction = "^3"
     solana-address = { version = "^2", features = ["curve25519"] }
     ```
-
   </Tab>
 </Tabs>
 
-## Creëer De Delegatie
+## De delegatie aanmaken
 
-De opzet bestaat uit vier onderdelen:
+De setup bestaat uit vier onderdelen:
 
-1. Creëer een client met de gebruikersondertekenaar en subscripties-plugin.
-2. Leid het token account van de gebruiker, Subscription Authority PDA en
-   terugkerende delegatie-PDA af.
+1. Maak een client aan met de ondertekenaar van de gebruiker en de subscriptions-plugin.
+2. Leid het token account van de gebruiker, de Subscription Authority-PDA en de PDA van de terugkerende
+   delegatie af.
 3. Initialiseer de Subscription Authority als deze nog niet bestaat.
-4. Creëer de terugkerende delegatie met het periodebedrag, periodelengte,
-   starttijd en vervaldatum.
+4. Maak de terugkerende delegatie aan met het bedrag per periode, de lengte van de periode, de starttijd
+   en de vervaltijd.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     import { address, createClient } from '@solana/kit';
     import { solanaLocalRpc } from '@solana/kit-plugin-rpc';
@@ -73,7 +69,7 @@ De opzet bestaat uit vier onderdelen:
     const nonce = 0n;
     const amountPerPeriod = 1_000_000n;
     const periodLengthS = 86_400n;
-    const startTs = now;
+    const startTs = 0n; // start when the transaction lands
     const expiryTs = now + periodLengthS * 30n;
 
     const [userAta] = await findAssociatedTokenPda({
@@ -124,11 +120,15 @@ De opzet bestaat uit vier onderdelen:
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
+    use std::time::{SystemTime, UNIX_EPOCH};
     use solana_address::{address, Address};
-    use subscriptions::{generated::{instructions::*, types::*}, SUBSCRIPTIONS_ID};
+    use subscriptions::{
+        accounts::SubscriptionAuthority,
+        generated::{instructions::*, types::*},
+        SUBSCRIPTIONS_ID,
+    };
 
     const SYSTEM_PROGRAM_ID: Address = address!("11111111111111111111111111111111");
     const TOKEN_PROGRAM_ID: Address = address!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -140,8 +140,9 @@ De opzet bestaat uit vier onderdelen:
     let nonce = 0u64;
     let amount_per_period = 1_000_000u64;
     let period_length_s = 86_400u64;
-    let start_ts = 1_731_657_600i64;
-    let expiry_ts = start_ts + 86_400 * 30;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let start_ts = 0i64; // start when the transaction lands
+    let expiry_ts = now + 86_400 * 30;
 
     let (subscription_authority, _) = Address::find_program_address(
         &[b"SubscriptionAuthority", user.as_ref(), token_mint.as_ref()],
@@ -168,6 +169,10 @@ De opzet bestaat uit vier onderdelen:
         .token_program(TOKEN_PROGRAM_ID)
         .instruction();
 
+    // Read `init_id` from the Subscription Authority account: fetch it once the
+    // init instruction above has landed and decode it.
+    let authority_account: SubscriptionAuthority = authority_account;
+
     let create_ix = CreateRecurringDelegationBuilder::new()
         .delegator(user)
         .subscription_authority(subscription_authority)
@@ -179,6 +184,7 @@ De opzet bestaat uit vier onderdelen:
             period_length_s,
             start_ts,
             expiry_ts,
+            expected_subscription_authority_init_id: authority_account.init_id,
         })
         .instruction();
     ```
@@ -186,15 +192,13 @@ De opzet bestaat uit vier onderdelen:
   </Tab>
 </Tabs>
 
-## Overdracht Vanuit De Delegatie
+## Overdragen vanuit de delegatie
 
-De gemachtigde ondertekent elke overdracht. Het programma controleert de huidige
-periode en weigert overdrachten die de resterende limiet van de periode zouden
-overschrijden.
+De delegatee ondertekent elke overdracht. Het programma controleert de huidige periode en
+weigert overdrachten die het resterende bedrag van de periode zouden overschrijden.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     const receiverAta = address('RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE');
 
@@ -214,20 +218,23 @@ overschrijden.
 
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
-    use subscriptions::{TransferData, TransferRecurringBuilder};
+    use subscriptions::generated::{instructions::TransferRecurringBuilder, types::TransferData};
 
     let receiver_ata: Address = address!("RECEIVER_TOKEN_ACCOUNT_ADDRESS_HERE");
+    let (event_authority, _) =
+        Address::find_program_address(&[b"event_authority"], &SUBSCRIPTIONS_ID);
 
     let transfer_ix = TransferRecurringBuilder::new()
         .delegation_pda(delegation_pda)
         .subscription_authority(subscription_authority)
         .delegator_ata(user_ata)
         .receiver_ata(receiver_ata)
+        .token_mint(token_mint)
         .token_program(TOKEN_PROGRAM_ID)
         .delegatee(delegatee)
+        .event_authority(event_authority)
         .transfer_data(TransferData { amount: 100_000, delegator: user, mint: token_mint })
         .instruction();
     ```
@@ -235,14 +242,13 @@ overschrijden.
   </Tab>
 </Tabs>
 
-## De Delegatie Intrekken
+## De delegatie intrekken
 
-De delegeerder kan de terugkerende delegatie op elk moment intrekken. Intrekken
-sluit de delegatie-PDA af en retourneert de rent aan de ondertekenaar.
+De delegator kan de terugkerende delegatie op elk moment intrekken. Bij het intrekken wordt
+de delegatie-PDA gesloten en gaat de rent terug naar de ondertekenaar.
 
-<Tabs items={["TypeScript", "Rust"]}>
-  <Tab value="TypeScript">
-
+<Tabs>
+  <Tab title="TypeScript">
     ```ts
     await client.subscriptions.instructions
       .revokeDelegation({
@@ -251,11 +257,9 @@ sluit de delegatie-PDA af en retourneert de rent aan de ondertekenaar.
       })
       .sendTransaction();
     ```
-
   </Tab>
 
-  <Tab value="Rust">
-
+  <Tab title="Rust">
     ```rust
     use subscriptions::generated::instructions::*;
 
@@ -270,19 +274,21 @@ sluit de delegatie-PDA af en retourneert de rent aan de ondertekenaar.
 
 ## Opmerkingen
 
-- `amountPerPeriod` is in basiseenheden. Voor een token met 6 decimalen betekent
-  `1_000_000` `1` token.
-- Het programma weigert overdrachten die het resterende tegoed van de huidige
-  periode overschrijden.
-- Zodra de volgende periode begint, wordt het opgenomen bedrag opnieuw
-  ingesteld.
-- `expiryTs` is een harde grens: zodra deze is verstreken, mislukken
-  overdrachten en kan de sponsor rent terugvorderen. Er is geen uitstelperiode
-  voor uitgaven.
-- Stel `startTs` in op `0` om de delegatie te starten wanneer de transactie op
-  de chain terechtkomt in plaats van op een vast tijdstip. Dit vergroot het
-  tijdvenster om de gebruiker te laten ondertekenen en in te laten stappen.
-  Wanneer je dit doet, moet `expiryTs` niet nul zijn — een delegatie die start
-  bij landing kan niet ook zijn ingesteld om nooit te verlopen.
-- De gebruiker ondertekent setup- en intrekkingstransacties. De gedelegeerde
-  ondertekent overdrachten.
+- `amountPerPeriod` is uitgedrukt in basiseenheden. Bij een token met 6 decimalen betekent `1_000_000`
+  `1` token.
+- Het programma weigert overdrachten die het resterende bedrag van de
+  huidige periode overschrijden.
+- Zodra de volgende periode begint, wordt het opgenomen bedrag gereset.
+- `expiryTs` is een harde grens: zodra deze verstrijkt, mislukken overdrachten en kan de sponsor de
+  rent terugvorderen. Er is geen respijtperiode voor uitgaven.
+- De voorbeelden gebruiken `startTs = 0n` (`start_ts = 0` in Rust), zodat de delegatie
+  start zodra de transactie wordt verwerkt. Een vaste `startTs` in het verleden mislukt met
+  `RecurringDelegationStartTimeInPast`. Op een lokale Surfpool kan de clusterklok achterlopen op je eigen klok, dus een
+  `startTs` van "nu" kan voor het programma nog in de toekomst liggen, en een overdracht
+  direct na het aanmaken mislukt dan met `DelegationNotStarted` (fout 407). Houd `startTs` op `0`, of zet de klok eerst vooruit met de
+  RPC-methode `surfnet_timeTravel`, waarbij je `absoluteTimestamp` instelt op de huidige tijd.
+- Stel `startTs` in op `0` om de delegatie te laten starten zodra de transactie on-chain
+  wordt verwerkt, in plaats van op een vast tijdstip. Zo krijg je een ruimer tijdvenster om de gebruiker te laten
+  ondertekenen en onboarden. Als je dit doet, moet `expiryTs` ongelijk aan nul zijn: een
+  delegatie die start bij verwerking kan niet ook zo worden ingesteld dat ze nooit verloopt.
+- De gebruiker ondertekent de setup- en intrekkingstransacties. De delegatee ondertekent overdrachten.

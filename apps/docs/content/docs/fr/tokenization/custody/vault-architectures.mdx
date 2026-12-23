@@ -1,0 +1,139 @@
+---
+title: Architectures de vault
+sidebarTitle: "Architectures de vault"
+description:
+  Comment le vault d'un gestionnaire d'actifs détient un token à accès restreint, comparaison entre les conceptions synchrones et les conceptions de type demande puis règlement, et pourquoi les fonds valorisés à un point de valorisation périodique requièrent la conception demande puis règlement.
+type: conceptual
+prerequisites:
+  - /developers/docs/tokenization/custody/custody-integration
+related:
+  - /developers/docs/tokenization/nav-strikes
+  - /developers/docs/defi/dvp-program
+  - /developers/docs/tokenization/design/choosing-controls
+  - /developers/docs/tokenization/tutorials/vault
+"og:title": Vault Architectures for Tokenized Funds on Solana
+"twitter:title": Vault Architectures for Tokenized Funds on Solana
+---
+
+<Info>
+Un vault est un programme qui détient des actifs et émet des droits sur ceux-ci. La
+question centrale de conception est de savoir si un dépôt ou un retrait peut s'achever dans la
+même transaction. Si le prix de l'actif est établi périodiquement plutôt que
+en continu, ce n'est pas possible, et il vous faut une conception de type demande puis règlement
+(asynchrone).
+</Info>
+
+## Synchrone ou asynchrone
+
+**Un vault synchrone** règle un dépôt ou un retrait en une seule transaction. Le
+déposant envoie des actifs et reçoit immédiatement des parts, au prix calculé à partir de l'état que le
+programme peut lire à cet instant.
+
+Cela fonctionne lorsque le prix est connaissable on-chain au moment de la transaction, comme dans un
+vault portant sur des actifs on-chain liquides avec un oracle fiable. Cela ne fonctionne pas lorsque
+un administrateur établit le prix off-chain, de manière périodique.
+
+**Un vault asynchrone** scinde l'opération en deux. Le participant soumet
+une _demande_ ; plus tard, à un point de valorisation, l'opérateur la _règle_ au
+prix établi. Entre les deux, le participant détient un droit, et non des parts.
+
+Cela correspond au fonctionnement actuel des fonds : souscriptions et rachats acceptés
+jusqu'à une heure limite, valorisés au point de valorisation suivant, puis réglés. Voir
+[la fixation de la VL](/developers/docs/tokenization/nav-strikes) pour une
+implémentation détaillée de ce modèle pour les fonds monétaires, y compris le modèle d'autorité
+déléguée et les flux de souscription et de rachat.
+
+## Le cycle de vie demande puis règlement
+
+Quatre étapes, chacune assortie d'une décision.
+
+| Étape       | Ce qui se passe                                                                                                              | À décider                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| **Demande** | Un participant engage des actifs (ou des parts, pour un rachat) et reçoit un droit à régler au prochain point de valorisation | Placés sous séquestre ou simplement nantis ; le séquestre réduit les risques d'échec au règlement               |
+| **Heure limite** | Les demandes reçues après un certain moment sont reportées à la valorisation suivante                                                            | Comment elle est appliquée ; une heure limite off-chain n'empêche pas les demandes on-chain             |
+| **Fixation**  | La valorisation est déterminée et publiée                                                                                 | Qui la publie, sous quelles contraintes ; elle fixe le prix de règlement de chaque demande |
+| **Règlement**  | Les demandes sont exécutées au prix fixé ; les parts sont émises ou détruites et les actifs circulent                                         | Rejeter et restituer, mettre en attente, ou régler vers un état restreint                   |
+
+Une demande peut échouer faute de liquidité de rachat, ou parce qu'un participant
+a été retiré de la liste d'autorisation avant le règlement. Définissez le comportement afin qu'un
+échec ne bloque pas les actifs.
+
+## Une implémentation de référence
+
+La Solana Foundation publie la
+[Vault Standard Suite](https://github.com/solana-foundation/vault), un
+programme Anchor open source qui implémente la conception demande puis règlement
+décrite ci-dessus. Une autorité du vault règle les demandes en file d'attente une fois qu'une valorisation est
+publiée ; les parts et les actifs ne circulent pas de façon atomique au moment de la demande.
+
+Les modules d'extension sont optionnels : files de souscription et de rachat, flux
+suspendables, frais, et tailles minimales de souscription et de rachat. L'émetteur fournit
+le mint des parts au lieu que le programme le crée, et le programme est conçu
+pour s'associer à Token-2022 et aux listes de contrôle d'accès sRFC-37, afin de pouvoir détenir un
+token à accès restreint.
+
+Le programme rejette un mint d'actif dont les frais de transfert sont non nuls pour l'epoch
+en cours, vérifié à la création du vault et lors du dépôt, mais il ne rejette pas un
+délégué permanent, une autorité de fermeture du mint ni une autorité de gel, que les
+[tutoriels d'émission](/developers/docs/tokenization/tutorials/issuing) activent.
+Vérifiez-les au regard des hypothèses du vault.
+
+<Warning>
+**Implémentation de référence**
+
+À la date d'octobre 2026, le dépôt décrit le programme comme une implémentation de
+référence, non auditée pour une utilisation sur le mainnet, et déployée uniquement sur le devnet. Il
+publie une revue et un fichier d'état d'audit précisant le périmètre et le commit
+revu. Considérez-le comme une référence à lire et à adapter, et faites réaliser une revue
+indépendante avant de déployer tout élément qui en dérive.
+</Warning>
+
+## Interaction avec les contrôles du token
+
+Un vault portant sur un token à accès restreint est soumis à cette restriction comme tout autre détenteur :
+
+- **Avec une restriction par liste d'autorisation, l'adresse propriétaire du vault doit figurer sur la liste.**
+  C'est une adresse qui détient le token ; la restriction n'exempte pas les programmes.
+  Ajoutez l'adresse propriétaire du vault à la liste d'autorisation lors du déploiement.
+- **Le gel par défaut s'applique aussi au vault.** Son compte est créé gelé
+  et doit être dégelé auprès de la restriction avant de pouvoir recevoir quoi que ce soit.
+- **Une pause arrête le vault.** Si vous mettez le token en pause, les demandes en cours
+  ne peuvent pas être réglées.
+- **Le délégué permanent peut retirer des actifs du compte du vault.** La
+  comptabilité du vault doit en tenir compte.
+- **Les tokens de parts peuvent aussi être restreints.** Si les parts du fonds sont elles-mêmes un
+  token restreint, le compte de parts du participant requiert le même traitement que
+  le compte d'actifs du vault, et les deux restrictions doivent être satisfaites pour qu'une
+  souscription aboutisse. Voir
+  [choisir les contrôles du token](/developers/docs/tokenization/design/choosing-controls).
+
+## Règlement contre espèces
+
+Une souscription est un échange d'espèces contre des parts et un rachat en est
+l'inverse ; les deux se règlent donc en livraison contre paiement, ce qui est atomique lorsque les deux
+jambes circulent dans une seule transaction ; voir
+[choisir la jambe espèces](/developers/docs/defi/cash-leg).
+
+Dans un vault de type demande puis règlement, la demande et le règlement sont des transactions
+distinctes ; l'atomicité ne s'applique donc qu'à la jambe de règlement. Entre la demande
+et le règlement, les actifs engagés du participant et l'obligation du fonds de
+régler constituent une position ouverte.
+
+## Questions opérationnelles ouvertes
+
+- Quelle est la procédure de reprise si le règlement échoue en cours de lot ?
+- Comment la position du vault est-elle rapprochée du registre officiel ? Voir
+  [les responsabilités de l'agent de transfert](/developers/docs/tokenization/custody/transfer-agent-responsibilities).
+
+## Voir aussi
+
+- [Préparer un vault pour un token à accès restreint](/developers/docs/tokenization/tutorials/vault) :
+  autoriser et vérifier les comptes du vault
+- [Vault Standard Suite](https://github.com/solana-foundation/vault) : le
+  programme de vault open source demande puis règlement de la Foundation ; devnet uniquement, non
+  audité pour le mainnet
+- [Fixation de la VL](/developers/docs/tokenization/nav-strikes) : une
+  implémentation complète du modèle demande puis règlement pour un fonds valorisé
+  périodiquement
+- [Programme DvP](/developers/docs/defi/dvp-program) : régler les deux jambes via un
+  séquestre détenu par le programme

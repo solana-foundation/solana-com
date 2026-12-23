@@ -1,0 +1,194 @@
+---
+title: "Solana 上的 ERC3643：许可型代币"
+sidebarTitle: "ERC3643：许可型代币"
+description: "将 ERC3643 的身份校验、冻结和强制转账映射到 Solana Token Extensions：transfer hook、default account state 和 permanent delegate。"
+type: guide
+---
+
+ERC3643 定义了受监管的代币：只有经过验证的持有者才能接收代币，发行方可以冻结或追回余额。在 Solana 上，Token Extensions Program 以 mint 选项的形式提供这些控制能力。本指南将 ERC3643 的每项功能映射到对应的扩展。
+
+## ERC3643 定义了什么 [#what-erc3643-defines]
+
+ERC3643 又称 T-REX，在 ERC20 的基础上扩展了链上合规能力。每次转账之前，代币合约都会查询身份注册表和一组合规规则。它依赖三项能力：
+
+<Columns cols={3}>
+<Card title="资格校验">
+
+只有当接收方已在身份注册表中通过验证、双方均未被冻结，且合规规则允许时，转账才会成功。
+
+</Card>
+<Card title="合规规则">
+
+合约会强制执行白名单、持有者数量上限和司法辖区规则。
+
+</Card>
+<Card title="发行方控制">
+
+代理（Agent）可以冻结地址、强制转账和追回代币。
+
+</Card>
+</Columns>
+
+## Solana 上的 ERC3643 功能 [#feature-map]
+
+ERC3643 代币是一份自定义合约。而 Solana 上的许可型代币，是 [Token Extensions Program](/developers/docs/tokens/extensions) 下启用了相应扩展的 mint；如果需要自定义规则，再配上一个小型程序。
+
+| ERC3643 | Solana | 映射方式 |
+| --- | --- | --- |
+| 身份注册表 | Transfer hook 或 Token ACL | hook 程序在每次转账时检查白名单。Token ACL 可为你管理允许列表和阻止列表。 |
+| 合规模块 | Transfer hook 程序 | 在 hook 所调用的程序中编写限额、持有者上限和司法辖区规则。 |
+| 新持有者默认被阻止 | Default account state | 将每个新的 token account 都以冻结状态创建，验证通过后再解冻。 |
+| `setAddressFrozen` | Freeze authority | mint 的 freeze authority 可以冻结和解冻单个 token account。对部分余额的冻结没有直接对应的功能。 |
+| `forcedTransfer`、资产追回 | Permanent delegate | 一个授权方可以从该 mint 的任意账户转移或销毁代币。已冻结的账户必须先解冻，且 transfer hook 仍会运行。 |
+| `pause` | Pausable 扩展 | 授权方可以暂停该 mint 的所有转账、铸造和销毁操作。 |
+| 代理角色 | Mint 授权方 | 将 mint、freeze 和 delegate 授权分配给多签账户，或分配给你程序的 PDA。 |
+| 代币代码审计 | Hook 程序审计 | 代币逻辑由共享且经过审计的程序提供，只有你的 hook 程序是自定义的。 |
+
+## 受限转账如何运行 [#transfer-flow]
+
+发送方提交常规的 `TransferChecked` 指令。Token Extensions Program 先执行内置检查，然后调用你的 hook。如果 hook 返回错误，整笔交易都会失败，就像不合规的 ERC3643 转账会被回滚一样。
+
+<Steps>
+<Step title="发送方发起转账">
+
+交易中包含 hook 所需的额外账户。
+
+</Step>
+<Step title="内置检查">
+
+token program 会拒绝已冻结的账户和已暂停的 mint。
+
+</Step>
+<Step title="Hook 运行">
+
+程序调用你的 hook，由它检查发送方和接收方。
+
+</Step>
+<Step title="余额更新">
+
+只有所有检查全部通过，转账才会完成。
+
+</Step>
+</Steps>
+
+## 选择方案 [#choose-an-approach]
+
+这些方案可以组合使用。具体如何搭配，取决于你需要多少自定义逻辑，以及你期望的钱包体验。
+
+<Columns cols={2}>
+<Card title="Default account state" href="/developers/docs/tokens/extensions/default-state" arrow>
+
+最简单的限制方式。新的 token account 初始为冻结状态，发行方为每位通过验证的持有者解冻。
+
+</Card>
+<Card title="Transfer hook" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+最灵活的选项。你的程序在每次转账时运行，并且可以检查任意链上状态。
+
+</Card>
+<Card title="Token ACL" href="/developers/docs/tokenization/token-acl" arrow>
+
+带有无需许可解冻功能的允许列表和阻止列表，符合条件的持有者无需等待发行方操作。
+
+</Card>
+<Card title="基于凭证的合规" href="/developers/docs/tokenization/compliance/attestation-based-compliance" arrow>
+
+检查由验证方签发的凭证，而无需自行维护名单。
+
+</Card>
+</Columns>
+
+## 构建带 KYC 限制的代币 [#build-it]
+
+以下大纲使用带白名单的 transfer hook。完整的程序和客户端代码请参阅 [transfer hook 教程](/developers/docs/tokens/extensions/transfer-hook)。
+
+<Steps>
+<Step title="编写并部署 hook 程序">
+
+该程序实现 transfer hook 接口。token program 会调用其 transfer hook 指令，并传入源账户、mint、目标账户、转账授权方、额外账户元数据列表，以及你注册的额外账户。所有这些账户都以只读方式传入，且不带发送方的签名权限。指令通过返回错误来阻止转账。由于任何人也可以直接调用该指令，示例首先使用教程中的 `assert_is_transferring` 辅助函数检查源账户的 `transferring` 标志。
+
+```rust
+// The token program calls this instruction on every transfer of the mint.
+#[instruction(discriminator = ExecuteInstruction::SPL_DISCRIMINATOR_SLICE)]
+pub fn transfer_hook(ctx: Context<TransferHook>, _amount: u64) -> Result<()> {
+    // Reject direct calls: the flag is set only while a transfer is running.
+    assert_is_transferring(&ctx)?;
+
+    let allowlist = &ctx.accounts.allowlist;
+    let sender = ctx.accounts.source_token.owner;
+    let recipient = ctx.accounts.destination_token.owner;
+
+    require!(allowlist.allowed.contains(&sender), HookError::SenderNotAllowed);
+    require!(allowlist.allowed.contains(&recipient), HookError::RecipientNotAllowed);
+    Ok(())
+}
+```
+
+</Step>
+<Step title="创建带扩展的 mint">
+
+将 mint 指向 hook 程序，并启用 freeze authority 和 permanent delegate。大多数扩展在 mint 创建之后无法再添加，因此请现在就启用。之后你仍然可以更改它们的授权方以及 hook 程序 ID。
+
+```bash Terminal
+spl-token --program-id TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb create-token \
+  --transfer-hook <HOOK_PROGRAM_ID> \
+  --enable-permanent-delegate \
+  --enable-freeze
+```
+
+</Step>
+<Step title="注册 hook 的额外账户">
+
+为该 mint 初始化一次额外账户元数据列表。它会告知 token program 要向 hook 传入哪些账户，例如白名单。
+
+</Step>
+<Step title="接入持有者">
+
+持有者通过验证后，将其加入白名单。hook 只在转账时运行，铸造和销毁时不会运行。发行方可以铸造初始供应量，但必须在铸造前自行检查资格。如果未验证的账户不得接收铸造的代币，请使用 default account state。
+
+</Step>
+<Step title="转账">
+
+持有者使用标准钱包和标准转账指令。向不在白名单上的地址转账，或从该地址转出，都会失败。
+
+</Step>
+</Steps>
+
+<Warning>
+
+**不要把白名单存放在单个账户中**
+
+为了保持简短，示例将地址存储在单个列表中。在生产环境中，请为每位获批的持有者派生一个 PDA，并让 hook 检查该账户是否存在。这样即使持有者数量增长，查询成本依然很低。
+
+</Warning>
+
+## 上线之前 [#checklist]
+
+请与你的合规和安全团队一起审查以下要点。
+
+- 在创建 mint 之前选定所有扩展，大多数扩展之后无法再添加。
+- 将 mint、freeze 和 permanent delegate 授权保存在多签账户或由程序控制的 PDA 中，切勿使用单个热密钥。
+- 测试 hook 是否会拒绝未验证的发送方、未验证的接收方，以及被替换的白名单账户。
+- 确定强制转账如何通过 hook。由 permanent delegate 签名的转账同样会触发 hook，因此当授权方是 permanent delegate 时应让其通过，或者通过先销毁再重新铸造的方式追回代币。
+- 确认你所依赖的钱包、交易所和 DeFi 程序支持带有你所用扩展的 Token Extensions mint。
+- 记录谁可以冻结、强制转账或销毁代币。部分钱包和浏览器会标记 permanent delegate，因此请主动告知持有者。
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 指南中的 Token Extensions" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#token-extensions">
+
+了解可在 mint 上启用的其他功能。
+
+</Card>
+<Card title="Transfer hook 教程" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+构建并测试完整的 hook 程序。
+
+</Card>
+<Card title="Token ACL" href="/developers/docs/tokenization/token-acl" arrow>
+
+通过托管列表发行许可型代币。
+
+</Card>
+</Columns>

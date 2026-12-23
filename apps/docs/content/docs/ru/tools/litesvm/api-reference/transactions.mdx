@@ -9,7 +9,7 @@ description: Методы для работы с транзакциями
 pub fn send_transaction(&mut self, tx: impl Into<VersionedTransaction>) -> Result<TransactionMetadata, FailedTransactionMetadata>
 ```
 
-Выполнить транзакцию и изменить состояние.
+Выполняет транзакцию и изменяет состояние.
 
 ```rust
 let tx = Transaction::new_signed_with_payer(
@@ -38,12 +38,12 @@ match svm.send_transaction(tx) {
 pub fn simulate_transaction(&self, tx: impl Into<VersionedTransaction>) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata>
 ```
 
-Симулировать транзакцию без изменения состояния.
+Симулирует транзакцию без изменения состояния.
 
 Возвращает `SimulatedTransactionInfo`, который содержит:
 
-- `meta`: Метаданные транзакции (логи, единицы вычислений, подпись и т.д.)
-- `post_accounts`: Состояния аккаунтов после симуляции
+- `meta`: метаданные транзакции (логи, вычислительные единицы, подпись и т. д.)
+- `post_accounts`: состояния аккаунтов после симуляции
 
 ```rust
 // State before simulation
@@ -61,6 +61,7 @@ if let Ok(sim_info) = result {
     println!("Compute units: {}", sim_info.meta.compute_units_consumed);
 
     // Can inspect post_accounts to see what would change
+    // (needs `use solana_sdk::account::ReadableAccount;` for `.lamports()`)
     for (pubkey, account) in sim_info.post_accounts {
         println!("Account {} would have {} lamports", pubkey, account.lamports());
     }
@@ -72,12 +73,12 @@ if let Ok(sim_info) = result {
 
 ## Когда использовать симуляцию
 
-Используйте `simulate_transaction()` для:
+Используйте `simulate_transaction()`, чтобы:
 
-- Проверки валидности транзакции без изменения состояния
-- Проверки потребления единиц вычислений
-- Просмотра логов транзакции без подтверждения
-- Тестирования путей обработки ошибок
+- Проверить валидность транзакции без изменения состояния
+- Проверить расход вычислительных единиц
+- Проверить логи транзакции без фиксации
+- Протестировать пути обработки ошибок
 
 ```rust
 // Test if transaction would succeed
@@ -98,15 +99,39 @@ match result {
 }
 ```
 
-## Тестирование ошибочных сценариев
+## Тестирование ошибочных случаев
+
+Здесь комиссию за `invalid_tx` оплачивает аккаунт, который не может покрыть
+комиссию. Плательщик, у которого всего 1000 lamports, получает ошибку
+`InsufficientFundsForFee`; плательщик, которого вообще не существует,
+получает ошибку раньше — `AccountNotFound`.
 
 ```rust
+use solana_sdk::{account::Account, transaction::TransactionError};
+
+// A payer with too few lamports to pay the fee
+let poor_payer = Keypair::new();
+svm.set_account(poor_payer.pubkey(), Account {
+    lamports: 1_000,
+    data: vec![],
+    owner: Pubkey::default(),
+    executable: false,
+    rent_epoch: 0,
+}).unwrap();
+
+let invalid_tx = Transaction::new_signed_with_payer(
+    &[instruction],
+    Some(&poor_payer.pubkey()),
+    &[&poor_payer],
+    svm.latest_blockhash(),
+);
+
 // Simulate expected failure
 let result = svm.simulate_transaction(invalid_tx);
 assert!(result.is_err());
 
 match result.unwrap_err().err {
-    TransactionError::InsufficientFundsForFee => {
+    TransactionError::InsufficientFundsForFee | TransactionError::AccountNotFound => {
         println!("Expected error occurred");
     }
     _ => panic!("Unexpected error"),
@@ -129,7 +154,7 @@ assert_eq!(svm.get_balance(&pubkey).unwrap_or(0), balance_before);
 
 ## Метаданные транзакции
 
-`send_transaction()` возвращает `TransactionMetadata` напрямую, тогда как
+`send_transaction()` возвращает `TransactionMetadata` напрямую, а
 `simulate_transaction()` возвращает `SimulatedTransactionInfo`, который содержит
 `meta: TransactionMetadata`:
 
@@ -141,6 +166,7 @@ pub struct TransactionMetadata {
     pub compute_units_consumed: u64,
     pub return_data: TransactionReturnData,
     pub fee: u64,
+    pub loaded_accounts_data_size: u32,
 }
 ```
 
@@ -161,8 +187,8 @@ for log in &result.logs {
 println!("CU consumed: {}", result.compute_units_consumed);
 
 // Return data
-if let Some(data) = result.return_data.data {
-    println!("Program returned: {:?}", data);
+if !result.return_data.data.is_empty() {
+    println!("Program returned: {:?}", result.return_data.data);
 }
 
 // Inner instructions (CPIs)
@@ -183,10 +209,13 @@ pub fn get_transaction(&self, signature: &Signature) -> Option<&TransactionResul
 Где
 `TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>`.
 
-Запрос транзакции из истории. Требует установки `with_transaction_history()`.
+Запрашивает транзакцию из истории. `LiteSVM::new()` по умолчанию хранит последние 32
+транзакции; вызовите `with_transaction_history(n)`, чтобы хранить больше.
+При `with_transaction_history(0)` история отключена, и `get_transaction`
+всегда возвращает `None`.
 
 ```rust
-let mut svm = LiteSVM::default()
+let mut svm = LiteSVM::new()
     .with_transaction_history(100);
 
 let result = svm.send_transaction(tx).unwrap();
@@ -207,7 +236,7 @@ if let Some(tx_result) = svm.get_transaction(&signature) {
 pub fn latest_blockhash(&self) -> Hash
 ```
 
-Получить текущий хеш блока для транзакций.
+Возвращает текущий blockhash для транзакций.
 
 ```rust
 let blockhash = svm.latest_blockhash();
@@ -226,7 +255,7 @@ let tx = Transaction::new_signed_with_payer(
 pub fn expire_blockhash(&mut self)
 ```
 
-Принудительно завершить срок действия текущего хеша блока.
+Принудительно завершает срок действия текущего blockhash.
 
 ```rust
 let old_hash = svm.latest_blockhash();
@@ -238,9 +267,9 @@ assert_ne!(old_hash, new_hash);
 // Transactions with old_hash will now fail
 ```
 
-## Общие паттерны
+## Распространённые паттерны
 
-### Проверка перед выполнением
+### Валидация перед выполнением
 
 ```rust
 // Simulate first to check validity

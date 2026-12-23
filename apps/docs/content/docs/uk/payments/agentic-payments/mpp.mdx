@@ -1,0 +1,235 @@
+---
+title: Machine Payments Protocol на Solana
+description:
+  Використовуйте виклики, облікові дані та квитанції Machine Payments Protocol для одноразових платежів або сесій із поточною оплатою за використання на Solana.
+"og:title": MPP Agentic Payments on Solana
+"twitter:title": MPP Agentic Payments on Solana
+---
+
+[Machine Payments Protocol (MPP)](https://mpp.dev/) застосовує семантику HTTP-автентифікації
+до платежів. Сервер надсилає виклик у відповідь на неоплачений запит, клієнт
+повертає платіжні облікові дані, а сервер після прийняття платежу повертає
+квитанцію.
+
+MPP розділяє три аспекти:
+
+- **Intent** (намір) описує комерційну взаємодію, наприклад одноразовий
+  `charge` або `session` з обліком використання.
+- **Метод оплати** описує, як переміщується вартість. Метод для Solana підтримує
+  нативний SOL та SPL-токени для платежів `charge`.
+- HTTP-**транспорт** передає виклики, облікові дані, квитанції та помилки.
+
+MPP опубліковано як набір Internet-Drafts. Вважайте
+[актуальні специфікації](https://paymentauth.org/) джерелом істини й
+пам’ятайте, що деталі можуть змінюватися, доки чернетки перебувають у розробці.
+
+## Обмін HTTP-повідомленнями
+
+MPP використовує стандартні поля HTTP-автентифікації замість спеціальних
+платіжних заголовків протоколу:
+
+| Повідомлення                 | Представлення в HTTP                                         |
+| ----------------------- | ----------------------------------------------------------- |
+| Платіжний виклик       | `402 Payment Required` із `WWW-Authenticate: Payment ...` |
+| Платіжні облікові дані      | Повторний запит із `Authorization: Payment ...`           |
+| Квитанція про успішний платіж      | Відповідь з ресурсом і `Payment-Receipt: ...`               |
+| Недійсні платіжні дані | Тіло Problem Details із типом `application/problem+json`       |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: GET /report
+    Server-->>Client: 402 with WWW-Authenticate: Payment
+    Note over Client: Validate terms and authorize payment
+    Client->>Server: GET /report with Authorization: Payment
+    Server->>Server: Verify challenge binding and transaction
+    Server->>Solana: Broadcast signed transfer
+    Solana-->>Server: Confirmed transaction
+    Server-->>Client: 200 with the report and Payment-Receipt
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="e6a69dfe09ef">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef.svg" alt="MPP Charge Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm-light.svg" alt="MPP Charge Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e6a69dfe09ef-sm.svg" alt="MPP Charge Flow" />
+</div>
+
+<p className="sol-caption">Потік платежу MPP Charge</p>
+
+Виклик містить згенерований сервером ID, realm, метод, intent, закодований
+платіжний запит і термін дії. Облікові дані повторюють виклик і додають
+платіжне підтвердження, специфічне для методу. Сервер має перевірити обидві
+частини: дійсний переказ, що належить до іншого виклику, не повинен відкривати
+доступ до ресурсу.
+
+## Одноразові платежі Solana
+
+Intent `charge` для Solana підтримує два типи облікових даних:
+
+- **Режим pull** використовує підписану транзакцію. Клієнт підписує переказ і
+  надсилає транзакцію на сервер. Сервер перевіряє її, за потреби додає підпис
+  платника комісії, транслює в мережу, підтверджує та повертає підпис
+  транзакції у своїй квитанції.
+- **Режим push** використовує підпис транзакції. Спочатку клієнт сам транслює
+  транзакцію, а потім надсилає підтверджений підпис на сервер. Сервер отримує й
+  перевіряє транзакцію, перш ніж повернути ресурс.
+
+Режим pull дає змогу серверу спонсорувати комісії за транзакції та реалізувати
+логіку повторних спроб на стороні сервера. Режим push корисний, коли гаманець
+вимагає, щоб клієнт сам надсилав свою транзакцію, але в ньому не можна
+використовувати спонсорування комісій сервером.
+
+Нормативні поля та правила перевірки наведено в
+[специфікації Solana charge](https://paymentauth.org/draft-solana-charge-00.html).
+
+## Додавання платежу MPP до API на Express
+
+Solana Pay Kit надає актуальну інтеграцію MPP та x402 для TypeScript.
+Створіть проєкт і встановіть його разом з Express. Параметр `"type": "module"`
+дозволяє серверу використовувати `await` на верхньому рівні:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @solana/pay-kit @solana/kit@^6.9.0 express
+npm install --save-dev @types/express tsx
+```
+
+Цей мінімальний приклад використовує хостингове пісочне середовище Surfpool і
+публічного демонстраційного одержувача з пакета. Він призначений лише для
+локальної розробки:
+
+```ts server.ts
+import express from "express";
+import { createPayKit, usd } from "@solana/pay-kit";
+
+const pay = await createPayKit({
+  accept: ["mpp"],
+  rpcUrl: "https://402.surfnet.dev:8899"
+});
+
+const app = express();
+
+app.get("/report", pay.express(usd("0.01")), (_req, res) => {
+  res.json({ report: "Paid report" });
+});
+
+app.listen(4567, () => {
+  console.log("Paid API listening on http://127.0.0.1:4567");
+});
+```
+
+Наведений нижче запит із підтримкою платежів використовує клієнт командного
+рядка `pay`. Встановіть його командою `brew install pay` на macOS або
+завантажте бінарний файл з [останнього релізу `pay`](https://github.com/solana-foundation/pay/releases/latest)
+на Linux і Windows. Щоб пропустити встановлення, замініть `pay` на
+`npx @solana/pay`. Варіанти встановлення описано в [Pay.sh](/developers/docs/payments/pay-sh).
+
+Запустіть сервер і порівняйте неоплачений запит із запитом, що підтримує платежі:
+
+```bash
+npx tsx server.ts
+curl -i http://127.0.0.1:4567/report
+pay --sandbox curl http://127.0.0.1:4567/report
+```
+
+Обробник маршруту виконується лише після того, як middleware прийме платіж.
+
+<Warning>
+  **Відома проблема: платіж у пісочниці не проходить**
+
+  Станом на листопад 2026 року неоплачений запит, як і очікується, повертає
+  виклик `402`, але оплачений запит завершується повідомленням `Server returned 402 again after
+  payment`. У журналі сервера з’являється `Transaction simulation failed: Blockhash not
+  found`, коли `@solana/pay-kit` проводить платіж у хостинговій пісочниці.
+  Причина не в коді на цій сторінці. Стежте за виправленням у
+  [Solana Pay Kit](https://github.com/solana-foundation/pay-kit/issues). Щоб тим часом завершити платіж MPP локально, запустіть
+  [шлюз Pay.sh](/developers/docs/payments/pay-sh#gate-an-api), який видає
+  виклики MPP.
+</Warning>
+
+<Warning>
+  **Замініть усі типові налаштування пісочниці у продакшені**
+
+  Налаштуйте явну мережу, одержувача-мерчанта, виділений RPC, стабільний секрет
+  прив’язки викликів, продакшн-підписувач і надійне сховище для захисту від повторів. Ніколи не
+  спрямовуйте реальні платежі на демонстраційний підписувач із пакета.
+</Warning>
+
+## Сесії з обліком використання
+
+Використовуйте `session` Solana MPP, коли клієнт здійснюватиме багато дрібних
+пов’язаних платежів. Сесія відкриває ончейн-платіжний канал із максимальним
+депозитом, а потім у міру зростання використання застосовує кумулятивні
+підписані ваучери. Сервер може перевіряти ваучери офчейн і пізніше розрахуватися
+за найвищою прийнятою сумою.
+
+Це корисно для інференсу з обліком за токенами, завантажень з обліком за
+байтами, живих даних і повторюваних викликів інструментів. Це не те саме, що
+надсилати окремий ончейн-платіж за кожну подію.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Solana
+    Client->>Server: Request with session support
+    Server-->>Client: 402 with a capped session challenge
+    Client->>Solana: Open channel and deposit maximum
+    Solana-->>Server: Channel confirmed
+    loop Metered usage
+        Client->>Server: Request with a larger signed voucher
+        Server-->>Client: Resource and receipt
+    end
+    Server->>Solana: Settle highest accepted voucher
+    Solana-->>Client: Return unused deposit when closed
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d3a3a38bc38c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c.svg" alt="MPP Session Lifecycle" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm-light.svg" alt="MPP Session Lifecycle" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d3a3a38bc38c-sm.svg" alt="MPP Session Lifecycle" />
+</div>
+
+<p className="sol-caption">Життєвий цикл сесії MPP</p>
+
+Називайте сесію **сесійним платежем**, **платіжним каналом** або **повторною
+авторизацією з обмеженням**. Називайте її потоковим платежем, лише якщо сервіс і
+платіжний контракт справді ведуть облік потоку використання.
+
+## Перевірка в продакшені
+
+Для кожного платежу Solana сервер має перевірити щонайменше таке:
+
+- Виклик автентичний, не прострочений, прив’язаний до цього запиту та призначений
+  для цього realm.
+- Транзакція використовує очікувану мережу, актив або mint, одержувача, суму та
+  Token Program.
+- Будь-які інструкції платника комісії або associated token account прямо
+  дозволені й не можуть вичерпати кошти підписувача сервера.
+- Транзакція успішно виконана на потрібному рівні підтвердження.
+- Підпис транзакції ще не було використано.
+- Перевірка на повторне використання та операція його фіксації є атомарними для
+  всіх екземплярів сервера.
+
+Для сесій також зберігайте стан каналу, прийняту кумулятивну суму та
+позначку розрахунку (settlement watermark) у спільному сховищі. Опишіть у
+документації, як клієнти можуть повернути невикористані кошти, якщо сервер
+стане недоступним.
+
+## Пов’язані матеріали
+
+- [Специфікації MPP](https://paymentauth.org/)
+- [Документація протоколу MPP](https://mpp.dev/protocol)
+- [Solana Pay Kit](https://github.com/solana-foundation/pay-kit)
+- [Огляд агентних платежів](/developers/docs/payments/agentic-payments)
+- [Готовність до продакшену](/developers/docs/tools/security#verify-addresses)
