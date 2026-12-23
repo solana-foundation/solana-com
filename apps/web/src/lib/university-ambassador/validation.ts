@@ -207,7 +207,7 @@ export const INVOLVEMENT_VALUES = [
   "other",
 ] as const;
 
-export const MIN_GRADUATION = "2027-01";
+export const MIN_GRADUATION = "2027-05";
 export const MAX_BUILD_IDEA_WORDS = 150;
 
 export const APPLICATION_FIELDS = [
