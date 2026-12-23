@@ -199,8 +199,8 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-21",
       },
       dedicated: {
-        sourceUrl: "https://erpc.global/en/unlimited/",
-        checkedOn: "2026-12-21",
+        sourceUrl: "https://erpc.global/en/doc/rpc/dedicated/",
+        checkedOn: "2026-12-23",
       },
       websocket: {
         sourceUrl: "https://erpc.global/en/doc/rpc/enhanced-websocket/",
