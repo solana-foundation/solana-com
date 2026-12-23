@@ -339,7 +339,7 @@ export function AmbassadorApplicationForm({
           name="graduation"
           type="month"
           required
-          min="2027-01"
+          min="2027-05"
           aria-invalid={Boolean(graduationError)}
           aria-describedby={
             graduationError ? "ambassador-graduation-error" : undefined
