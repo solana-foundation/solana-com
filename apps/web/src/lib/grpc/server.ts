@@ -93,14 +93,6 @@ export function getGrpcRegionParam(region: string) {
 const grpcCloudFilter =
   "({cloudProvider:String} = 'all' OR cloud_provider = {cloudProvider:String})";
 
-// Providers the benchmark no longer measures. Their rows stay in ClickHouse and
-// inside the tab's 30-day window, so leave them out of every gRPC query.
-const retiredGrpcProviders = ["chainstack"];
-const grpcProviderFilter =
-  retiredGrpcProviders.length === 0
-    ? "1"
-    : `lower(provider) NOT IN (${retiredGrpcProviders.map(quoteClickHouseString).join(", ")})`;
-
 // Slot updates are classified into processed (shred/execution lifecycle) and
 // finalized (Confirmed and Finalized consensus statuses) when stored.
 const grpcCommitmentFilter = "commitment = {commitment:String}";
@@ -130,7 +122,6 @@ export function buildGrpcDataQuery() {
     selected AS (
       SELECT bucket, provider, delivered, missed, lag_sum, percentiles FROM benchmark_minute_rollups
       WHERE ${timeFilter} AND ${locationFilter} AND kind = 'provider'
-        AND ${grpcProviderFilter}
         AND ({stream:String} = 'all' OR data_type = {stream:String})
         AND ${grpcCommitmentFilter}
         AND (region, cloud_provider, bucket, generation) IN
@@ -404,7 +395,6 @@ export function buildGrpcConnectionQuery() {
   const local = "('arrival queue full', 'control queue full')";
   const filters = `${grpcRegionFilter}
         AND ${grpcCloudFilter}
-        AND ${grpcProviderFilter}
         AND ({stream:String} = 'all' OR data_type = {stream:String})
         AND ${grpcConnectionCommitmentFilter}`;
   return `WITH
@@ -533,7 +523,7 @@ export async function getGrpcFilters(
   }>(
     config,
     `SELECT DISTINCT region, cloud_provider, provider, data_type, commitment FROM benchmark_minute_rollups
-     WHERE ${timeFilter} AND kind = 'provider' AND ${grpcProviderFilter}
+     WHERE ${timeFilter} AND kind = 'provider'
        AND (region, cloud_provider, bucket, generation)
        IN (${committedGrpcMinutes(timeFilter, "1")})`,
   );
