@@ -90,6 +90,10 @@ export const PRIMITIVES = [
     links: [
       { id: "jupiter", href: "https://developers.jup.ag/docs" },
       { id: "carbium", href: "https://carbium.sh/docs/quote" },
+      {
+        id: "bitpont",
+        href: "https://www.bitpont.com/help/ai-agents/swaps-and-limit-orders/#field-example",
+      },
     ],
   },
   {
