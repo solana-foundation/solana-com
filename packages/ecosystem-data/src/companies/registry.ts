@@ -72,6 +72,7 @@ import { greedAcademy } from "./records/greed-academy";
 import { hackhack } from "./records/hackhack";
 import { hamiltonLane } from "./records/hamilton-lane";
 import { helius } from "./records/helius";
+import { holosol } from "./records/holosol";
 import { humaFinance } from "./records/huma-finance";
 import { ika } from "./records/ika";
 import { jito } from "./records/jito";
@@ -246,6 +247,7 @@ export const companies = [
   hackhack,
   hamiltonLane,
   helius,
+  holosol,
   humaFinance,
   ika,
   jito,
