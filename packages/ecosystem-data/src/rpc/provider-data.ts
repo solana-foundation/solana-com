@@ -291,6 +291,30 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     companyId: "helius",
   },
   {
+    id: "node101",
+    name: "node101",
+    url: "https://node101.io/en/rpc/solana",
+    companyId: "node101",
+    features: {
+      websocket: {
+        sourceUrl: "https://node101.io/en/rpc/docs/network/solana",
+        checkedOn: "2026-12-20",
+      },
+      grpc: {
+        sourceUrl: "https://node101.io/en/rpc/docs/network/solana",
+        checkedOn: "2026-12-20",
+      },
+      dedicated: {
+        sourceUrl: "https://node101.io/en/rpc/solana",
+        checkedOn: "2026-12-20",
+      },
+      sla: {
+        sourceUrl: "https://node101.io/legal/en/service-level-agreement.pdf",
+        checkedOn: "2026-12-20",
+      },
+    },
+  },
+  {
     id: "nownodes",
     name: "NOWNodes",
     url: "https://nownodes.io/nodes/solana-sol",
