@@ -1,4 +1,7 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { VFile } from "vfile";
 import { describe, expect, it } from "vitest";
 import { remarkHeading } from "fumadocs-core/mdx-plugins";
@@ -187,5 +190,139 @@ describe("anchor aliases", () => {
     expect(
       await headings("## surfnet\\_setAccount [#surfnet\\_setAccount]"),
     ).toEqual([["surfnet_setAccount", "surfnet_setaccount"]]);
+  });
+});
+
+describe("anchor aliases of translated pages", () => {
+  /** Writes content/docs/<locale>/page.mdx files in a temporary folder. */
+  function docs(pages: Record<string, string>) {
+    const root = mkdtempSync(join(tmpdir(), "docs-aliases-"));
+    for (const [locale, value] of Object.entries(pages)) {
+      mkdirSync(join(root, "content/docs", locale), { recursive: true });
+      writeFileSync(join(root, "content/docs", locale, "page.mdx"), value);
+    }
+    return (locale: string) => join(root, "content/docs", locale, "page.mdx");
+  }
+
+  /** Each section's id and anchor aliases: headings, then steps. */
+  async function sections(path: string, value: string, cwd?: string) {
+    let tree: Node | undefined;
+    const processor = createProcessor({
+      remarkPlugins: [[remarkHeading, { slug: docsSlug }]],
+      rehypePlugins: [
+        rehypeDocsCompat,
+        () => (t: Node) => {
+          tree = structuredClone(t);
+        },
+      ],
+    });
+    const file = new VFile({ path, value, cwd, data: { frontmatter: {} } });
+    await processor.run(processor.parse(file), file);
+    const out: [unknown, unknown][] = [];
+    const walk = (
+      n: Node & {
+        name?: string;
+        attributes?: { name: string; value: unknown }[];
+      },
+    ) => {
+      if (
+        n.type === "element" &&
+        /^h[1-6]$/.test(n.tagName ?? "") &&
+        !("dataStepTitle" in (n.properties ?? {}))
+      )
+        out.push([n.properties?.id, n.properties?.dataAnchorAliases]);
+      if (n.type === "mdxJsxFlowElement" && n.name === "Step") {
+        const a = Object.fromEntries(
+          (n.attributes ?? []).map((x) => [x.name, x.value]),
+        );
+        out.push([a["data-step-id"], a["data-anchor-aliases"]]);
+      }
+      (n.children as (typeof n)[] | undefined)?.forEach(walk);
+    };
+    walk(tree!);
+    return out;
+  }
+
+  const english = [
+    "---",
+    "title: Account types",
+    "---",
+    "## Data accounts",
+    "### Program state",
+    "## Next steps",
+    "<Steps>",
+    '  <Step title="Install the CLI">Text.</Step>',
+    "</Steps>",
+  ].join("\n\n");
+
+  it("gives each section the id of its English section", async () => {
+    const spanish = [
+      "## Cuentas de datos",
+      "### Estado del programa",
+      // Kept in English by the translation: already the English id.
+      "## Next steps",
+      "<Steps>",
+      '  <Step title="Instala la CLI">Texto.</Step>',
+      "</Steps>",
+    ].join("\n\n");
+    const path = docs({ en: english, es: spanish });
+    expect(await sections(path("es"), spanish)).toEqual([
+      ["cuentas-de-datos", "data-accounts"],
+      ["estado-del-programa", "program-state"],
+      ["next-steps", undefined],
+      ["instala-la-cli", "install-the-cli"],
+    ]);
+  });
+
+  it("finds the English page from a path relative to the app folder", async () => {
+    // fumadocs compiles translations as content/docs/<locale>/... from cwd.
+    const spanish = "## Cuentas de datos";
+    const path = docs({ en: "## Data accounts", es: spanish });
+    const root = path("es").replace(
+      /content[\\/]docs[\\/]es[\\/]page\.mdx$/,
+      "",
+    );
+    expect(await sections("content/docs/es/page.mdx", spanish, root)).toEqual([
+      ["cuentas-de-datos", "data-accounts"],
+    ]);
+  });
+
+  it("adds none when the sections differ from the English page", async () => {
+    const spanish = [
+      "## Cuentas de datos",
+      // A level the English page does not have here.
+      "#### Estado del programa",
+      "## Próximos pasos",
+    ].join("\n\n");
+    const path = docs({ en: english, es: spanish });
+    expect(await sections(path("es"), spanish)).toEqual([
+      ["cuentas-de-datos", undefined],
+      ["estado-del-programa", undefined],
+      ["próximos-pasos", undefined],
+    ]);
+  });
+
+  it("does not take an id another section of the page has", async () => {
+    const en = ["## Overview", "## Fees"].join("\n\n");
+    // The second heading kept "Overview" from an older English text.
+    const es = ["## Resumen", "## Overview"].join("\n\n");
+    const path = docs({ en, es });
+    expect(await sections(path("es"), es)).toEqual([
+      ["resumen", undefined],
+      ["overview", "fees"],
+    ]);
+  });
+
+  it("leaves English pages and pages without an English twin alone", async () => {
+    const path = docs({ en: english, es: "## Solo en español" });
+    expect(await sections(path("en"), english.split("---")[2])).toEqual([
+      ["data-accounts", undefined],
+      ["program-state", undefined],
+      ["next-steps", undefined],
+      ["install-the-cli", undefined],
+    ]);
+    expect(
+      await sections(path("es").replace("page.mdx", "other.mdx"), "## Hola"),
+    ).toEqual([["hola", undefined]]);
   });
 });
