@@ -149,56 +149,12 @@ export const COMPLIANCE_ITEMS = [
   "travelRule",
 ] as const;
 
-export const GLANCE_STATS = [
-  {
-    key: "transactions",
-    metric: "network.successful-transactions-daily-30d",
-    highlight: true,
-  },
-  { key: "uptime", metric: "network.years-without-outage", highlight: false },
-  { key: "blockTime", metric: "network.slot-time", highlight: false },
-  { key: "finality", metric: "network.finality-target", highlight: false },
-  { key: "fee", metric: "network.average-fee-30d", highlight: false },
-  { key: "spot", metric: "privacy.spot-volume-rank", highlight: false },
-  { key: "rwa", metric: "privacy.rwa-growth-12m", highlight: true },
-  { key: "xstocks", metric: "privacy.xstocks-solana-share", highlight: false },
-  {
-    key: "x402",
-    metric: "x402.solana-transaction-share-30d",
-    highlight: false,
-  },
-  { key: "gsibs", metric: "privacy.gsib-count", highlight: false },
-] as const;
-
 /** Registry keys the privacy page reads, for getDisplayMetrics. */
 export const PRIVACY_METRICS = [
-  ...GLANCE_STATS.map(({ metric }) => metric),
   ...CONFIDENTIAL_BALANCES_STATS.flatMap((stat) =>
     "metric" in stat ? [stat.metric] : [],
   ),
 ];
-
-/** Brand names as printed in the brochure. Not translated. */
-export const BUILDING_ON_SOLANA = [
-  "Visa",
-  "Mastercard",
-  "PayPal",
-  "Stripe",
-  "Western Union",
-  "Fiserv",
-  "BlackRock",
-  "Franklin Templeton",
-  "Apollo",
-  "Hamilton Lane",
-  "WisdomTree",
-  "VanEck",
-  "Fidelity",
-  "Galaxy",
-  "Ondo",
-  "Kraken",
-  "Baillie Gifford",
-  "Google Cloud",
-] as const;
 
 export type ResourceLink = {
   key: string;

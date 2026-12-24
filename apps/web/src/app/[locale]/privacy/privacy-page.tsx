@@ -1,7 +1,6 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { useReducedMotion } from "motion/react";
 import { useFormatter, useTranslations } from "next-intl";
 import { Link as LocaleLink } from "@workspace/i18n/routing";
 import { Link as ChromeLink } from "@solana-com/ui-chrome/link";
@@ -12,14 +11,12 @@ import { Button } from "@/app/components/ui/button";
 import { Container } from "@/component-library/container";
 import { SelectionColor } from "@/component-library/selection-color";
 import {
-  BUILDING_ON_SOLANA,
   COMPLIANCE_ITEMS,
   CONFIDENTIAL_BALANCES_STATS,
   CONFIDENTIAL_BALANCES_TAGS,
   CONFIDENTIAL_LEDGER_ROWS,
   ECOSYSTEM_PROJECTS,
   FEATURED_SOLUTIONS,
-  GLANCE_STATS,
   PRIVACY_LINKS,
   PRIVATE_CHANNELS_STEPS,
   PRIVATE_CHANNELS_TAGS,
@@ -31,7 +28,6 @@ import {
   type PrivacyStatus,
   PRIVACY_METRICS,
 } from "@/data/solutions/privacy";
-import Marquee from "@/component-library/marquee";
 import { MetricSourcesFootnote } from "@/component-library/metric-source-note";
 import type { DisplayMetric } from "@/lib/metrics/present";
 import { PrivacyContactButton } from "./privacy-contact";
@@ -46,9 +42,6 @@ type PrivacyMetrics = Record<(typeof PRIVACY_METRICS)[number], DisplayMetric>;
 /* ──────────────────────────────────────────────────────────
    Shared styles
    ────────────────────────────────────────────────────────── */
-
-const eyebrowClass =
-  "font-brand-mono text-xs uppercase tracking-[0.2em] text-nd-mid-em-text";
 
 const monoLabelClass =
   "font-brand-mono text-[10px] uppercase tracking-[0.14em] text-nd-mid-em-text";
@@ -743,86 +736,6 @@ function Compliance() {
   );
 }
 
-function Glance({ metrics }: { metrics: PrivacyMetrics }) {
-  const t = useTranslations("privacy.glance");
-  const reduceMotion = useReducedMotion();
-  return (
-    <section className={sectionClass}>
-      <Container>
-        <SectionHeading title={t("title")} />
-
-        <Reveal className="mt-12 grid gap-px overflow-hidden rounded-2xl border border-nd-border-light bg-nd-border-light sm:grid-cols-2 xl:grid-cols-5 md:mt-16">
-          {GLANCE_STATS.map((stat, index) => (
-            <div
-              key={stat.key}
-              className="relative bg-nd-bg p-6 transition-colors duration-500 hover:bg-[#0b0d10]"
-            >
-              <span
-                aria-hidden="true"
-                className={`absolute inset-x-6 top-0 h-0.5 ${PALETTE[index % PALETTE.length].bg}`}
-              />
-              <p
-                className={`font-brand text-[36px] font-medium leading-none tracking-[-0.04em] md:text-[40px] ${stat.highlight ? "text-nd-highlight-lavendar" : "text-white"}`}
-              >
-                {metrics[stat.metric].value}
-              </p>
-              <p className="nd-body-xs mt-3 text-nd-mid-em-text">
-                {t(`stats.${stat.key}.label`)}
-              </p>
-            </div>
-          ))}
-        </Reveal>
-        <MetricSourcesFootnote
-          className="mt-4"
-          items={GLANCE_STATS.map((stat) => ({
-            label: t(`stats.${stat.key}.label`),
-            source: metrics[stat.metric].source,
-          }))}
-        />
-
-        <div className="mt-12 md:mt-16">
-          <p className={eyebrowClass}>{t("buildingLabel")}</p>
-          {reduceMotion ? (
-            <ul className="m-0 mt-5 flex list-none flex-wrap gap-x-10 gap-y-3 p-0">
-              {BUILDING_ON_SOLANA.map((name) => (
-                <li
-                  key={name}
-                  className="font-brand text-xl font-medium tracking-[-0.02em] text-white/80"
-                >
-                  {name}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <>
-              <ul className="sr-only">
-                {BUILDING_ON_SOLANA.map((name) => (
-                  <li key={name}>{name}</li>
-                ))}
-              </ul>
-              <div
-                aria-hidden="true"
-                className="mt-5 [mask-image:linear-gradient(90deg,transparent,#000_8%,#000_92%,transparent)]"
-              >
-                <Marquee speed={40}>
-                  {BUILDING_ON_SOLANA.map((name) => (
-                    <span
-                      key={name}
-                      className="mr-12 font-brand text-xl font-medium tracking-[-0.02em] text-white/80 md:text-2xl"
-                    >
-                      {name}
-                    </span>
-                  ))}
-                </Marquee>
-              </div>
-            </>
-          )}
-        </div>
-      </Container>
-    </section>
-  );
-}
-
 function displayHost(href: string) {
   if (!isExternalHref(href))
     return `solana.com${href.split("/").slice(0, 2).join("/")}`;
@@ -935,7 +848,6 @@ export function PrivacyPage({ metrics }: { metrics: PrivacyMetrics }) {
         <PrivateChannels />
         <Rings />
         <Compliance />
-        <Glance metrics={metrics} />
         <Ecosystem />
         <Resources />
       </main>
