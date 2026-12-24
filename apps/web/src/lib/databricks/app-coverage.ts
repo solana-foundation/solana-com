@@ -1,24 +1,35 @@
 import "server-only";
 
 import type {
-  DefiCoverageResponse,
-  DefiCoverageRow,
-} from "@/app/[locale]/data/defi-coverage-data";
+  AppCoverageResponse,
+  AppCoverageRow,
+} from "@/app/[locale]/data/app-coverage-data";
 import { fetchCoverage, toCoverageFlags } from "./coverage";
 import type { DataApiConfig } from "./server";
 
+/** data-api endpoints that report provider coverage per app. */
+export type AppCoveragePath =
+  | "/defi-coverage"
+  | "/perps-coverage"
+  | "/lending-coverage";
+
 /**
- * Which providers report DEX volume for each Solana app, from data-api's
- * /defi-coverage. Rows keep data-api's order (largest median DEX volume
- * first); the volumes themselves never leave data-api.
+ * Which providers report a metric for each Solana app, from one of data-api's
+ * per-app coverage endpoints (/defi-coverage for DEX volume, /perps-coverage
+ * for perps trading volume, /lending-coverage for total deposits). Rows keep
+ * data-api's order (largest median value first); the values themselves never
+ * leave data-api.
  */
-export async function getDefiCoverage(
+export async function getAppCoverage(
   config: DataApiConfig,
-): Promise<DefiCoverageResponse> {
+  path: AppCoveragePath,
+  /** Names the endpoint in error messages, e.g. "DeFi coverage". */
+  label: string,
+): Promise<AppCoverageResponse> {
   const { generatedAt, providers, rows } = await fetchCoverage(
     config,
-    "/defi-coverage",
-    "DeFi coverage",
+    path,
+    label,
   );
   const seen = new Set<string>();
 
@@ -41,7 +52,7 @@ export async function getDefiCoverage(
 function toCoverageRow(
   record: unknown,
   providers: readonly string[],
-): DefiCoverageRow | null {
+): AppCoverageRow | null {
   const { app, app_slug, coverage } = (record ?? {}) as Record<string, unknown>;
   const flags = toCoverageFlags(coverage, providers);
 

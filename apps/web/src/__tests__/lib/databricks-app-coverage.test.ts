@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
-import { getDefiCoverage } from "@/lib/databricks/defi-coverage";
+import { getAppCoverage } from "@/lib/databricks/app-coverage";
 import { DataApiResponseError } from "@/lib/databricks/server";
 
 const config = { baseUrl: "https://data.solana.com", apiKey: "test-key" };
@@ -25,7 +25,11 @@ function jsonResponse(status: number, body: unknown) {
   } as Response;
 }
 
-describe("data-api DeFi coverage client", () => {
+function getDefiCoverage(dataApiConfig: typeof config) {
+  return getAppCoverage(dataApiConfig, "/defi-coverage", "DeFi coverage");
+}
+
+describe("data-api app coverage client", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
@@ -133,6 +137,102 @@ describe("data-api DeFi coverage client", () => {
     expect(result.rows).toEqual([
       { app: "pumpswap", appSlug: "pumpswap", coverage: { Dune: true } },
     ]);
+  });
+
+  it("fetches /perps-coverage with the providers data-api lists", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(200, {
+        data: {
+          generatedAt: "2026-12-22T10:00:00+00:00",
+          providers: ["Blockworks", "DefiLlama", "Top Ledger"],
+          rows: [
+            {
+              app: "Jupiter",
+              app_slug: "jupiter",
+              coverage: {
+                Blockworks: true,
+                DefiLlama: true,
+                "Top Ledger": false,
+              },
+            },
+          ],
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getAppCoverage(
+      config,
+      "/perps-coverage",
+      "Perps coverage",
+    );
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://data.solana.com/perps-coverage",
+      { cache: "no-store", headers: { "x-api-key": "test-key" } },
+    );
+    expect(result).toEqual({
+      generatedAt: "2026-12-22T10:00:00+00:00",
+      providers: ["Blockworks", "DeFiLlama", "Top Ledger"],
+      rows: [
+        {
+          app: "Jupiter",
+          appSlug: "jupiter",
+          coverage: { Blockworks: true, DeFiLlama: true, "Top Ledger": false },
+        },
+      ],
+    });
+  });
+
+  it("fetches /lending-coverage with the providers data-api lists", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(200, {
+        data: {
+          generatedAt: "2026-12-22T10:00:00+00:00",
+          providers: ["Allium", "Blockworks", "DefiLlama", "Token Terminal"],
+          rows: [
+            {
+              app: "Kamino",
+              app_slug: "kamino",
+              coverage: {
+                Allium: true,
+                Blockworks: true,
+                DefiLlama: true,
+                "Token Terminal": false,
+              },
+            },
+          ],
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getAppCoverage(
+      config,
+      "/lending-coverage",
+      "Lending coverage",
+    );
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://data.solana.com/lending-coverage",
+      { cache: "no-store", headers: { "x-api-key": "test-key" } },
+    );
+    expect(result).toEqual({
+      generatedAt: "2026-12-22T10:00:00+00:00",
+      providers: ["Allium", "Blockworks", "DeFiLlama", "Token Terminal"],
+      rows: [
+        {
+          app: "Kamino",
+          appSlug: "kamino",
+          coverage: {
+            Allium: true,
+            Blockworks: true,
+            DeFiLlama: true,
+            "Token Terminal": false,
+          },
+        },
+      ],
+    });
   });
 
   it("throws a DataApiResponseError when data-api fails", async () => {
