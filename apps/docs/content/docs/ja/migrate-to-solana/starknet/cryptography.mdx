@@ -1,0 +1,384 @@
+---
+title: "署名と暗号: StarknetからSolanaへ"
+sidebarTitle: "署名と暗号"
+description: "StarknetとSolanaにおける署名方式、プログラム内での署名検証、メッセージ署名、ハッシュ、曲線を比較します。"
+type: guide
+---
+
+Starknetのアカウントは自身で署名を検証し、Stark体上のPedersenとPoseidonでハッシュを計算します。SolanaはランタイムでEd25519署名を検証し、ハッシュと曲線には異なるものが用意されています。このガイドでは各プリミティブの対応関係を示し、プログラムが署名を検証する方法を説明します。
+
+## 概要 [#at-a-glance]
+
+Starknetで使っているプリミティブを見つけて、変更点を各セクションで確認してください。
+
+| 目的 | Starknet | Solana |
+| --- | --- | --- |
+| [トランザクション署名](#signing-model) | アカウントコントラクトが検証します。通常はStark曲線上のECDSAです。 | ランタイムが検証します。常にEd25519です。 |
+| [コントラクト内での署名チェック](#verify-in-program) | `is_valid_signature`、またはCairoでのECDSAチェック | プリコンパイル命令と命令イントロスペクション |
+| [メッセージ署名](#messages) | SNIP-12の型付きデータ | オフチェーンメッセージ署名 |
+| [パスキー](#verify-in-program) | アカウントコントラクト内のsecp256r1 | secp256r1プリコンパイルとウォレットプログラム |
+| [ZKフレンドリーなハッシュ](#hashes) | Stark体上のPedersenとPoseidon | BN254上のPoseidon |
+| [汎用ハッシュ](#hashes) | Keccak-256とSHA-256 | SHA-256、Keccak-256、Blake3 |
+| [証明の検証](#curves) | GaragaによるGroth16とUltraHonk | BN254上のGroth16 |
+
+## 誰が署名を検証するのか [#signing-model]
+
+最大の違いは、署名チェックが行われる場所です。Starknetでは、置き換え可能なコントラクトコードで行われます。Solanaでは、ランタイムの一部として行われます。
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- アカウントコントラクトの`__validate__`が署名をチェックします。
+- 方式は、そのコントラクトが実装するものによって決まります。
+- アカウントはアドレスを維持したまま鍵をローテーションできます。
+- 1つのアカウントがトランザクションに署名します。
+
+</Card>
+<Card title="Solana">
+
+- ランタイムが、あらゆるプログラムの実行前にすべての署名を検証します。
+- 署名はEd25519で、ウォレットアドレスはその公開鍵です。
+- keypairウォレットは鍵をローテーションできません。資産を新しいアドレスに移してください。
+- 1つのトランザクションに複数の署名者を含めることができ、そのうち1人が手数料を支払います。
+
+</Card>
+</Columns>
+
+<Note>
+
+**カスタムルールにはウォレットプログラムが必要です**
+
+鍵のローテーション、ガーディアン、支出上限、その他の署名方式は、スマートウォレットプログラムの機能です。スマートウォレットプログラムは資金をPDAに保持し、いつ署名するかを判断します。[PDAを使ったスマートウォレット](/developers/docs/migrate-to-solana/ethereum/standards/erc4337)と[アカウントとウォレット](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts)を参照してください。
+
+</Note>
+
+## プログラム内で署名を検証する [#verify-in-program]
+
+Cairoコントラクトは、アカウントの`is_valid_signature`を呼び出すか、コアライブラリのECDSA関数やsecp256関数を使って署名を検証します。Solanaプログラムは署名を自分では検証しません。トランザクションに[プリコンパイル](/developers/docs/core/programs/precompiles)への命令を含め、プログラムはその命令が存在することを確認します。
+
+<Steps>
+<Step title="プリコンパイル命令を追加する">
+
+クライアントは、署名、公開鍵、メッセージをプリコンパイルへの命令に含めます。
+
+</Step>
+<Step title="ランタイムが検証する">
+
+署名が無効な場合、トランザクション全体が失敗します。
+
+</Step>
+<Step title="あなたの命令が実行される">
+
+[命令イントロスペクション](/developers/docs/core/instructions/instruction-introspection)を通じて、プリコンパイル命令を読み込みます。
+
+</Step>
+<Step title="署名された内容を確認する">
+
+公開鍵とメッセージを、プログラムが期待する値と比較します。
+
+</Step>
+</Steps>
+
+<p className="sol-caption">トランザクション内での署名の検証。</p>
+
+| プリコンパイル | 曲線 | 用途 |
+| --- | --- | --- |
+| Ed25519プログラム | Ed25519 | 署名済み注文やバックエンドのアテステーションなど、Solana鍵による署名。 |
+| Secp256k1プログラム | secp256k1 | Ethereum鍵による署名。 |
+| Secp256r1プログラム | secp256r1 (P-256) | パスキーとセキュアエンクレーブ。1つの命令につき最大8件の署名を検証できます。 |
+
+<Warning>
+
+**署名内容を確認する**
+
+プリコンパイルが証明するのは、ある鍵があるバイト列に署名したことだけです。そのバイト列は、トランザクション内の任意の instruction に由来する可能性があります。instruction が想定した数の署名を保持していること、そして各オフセットの instruction index が検証 instruction 自身を指していることを確認してください。エンコード方式はプリコンパイルごとに異なるため、使用するものについては[プリコンパイルのリファレンス](/developers/docs/core/programs/precompiles)を参照してください。そのうえで、これらのオフセットにある公開鍵とメッセージを想定した値と比較し、メッセージをプログラムとアカウントに紐付けます。有効期限だけではリプレイを防げません。期限切れになるまで、同じメッセージを再送信できてしまうためです。各メッセージを使用済みとして記録する nonce などの状態を保存し、認可を失効させたい場合は有効期限も追加してください。プリコンパイルは CPI 経由では呼び出せないため、instruction はトランザクションのトップレベルに置く必要があります。
+
+</Warning>
+
+### プログラム
+
+この関数は `is_valid_signature` のチェックの代わりになります。現在の instruction の直前に置かれた Ed25519 instruction を読み取り、すべてのフィールドを検証します。`anchor-lang` はこれらのヘルパーを再エクスポートしないため、`solana-instructions-sysvar` と `solana-sdk-ids` の crate を追加してください:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+これを使う instruction は、アドレスで検証される Instructions sysvar を指定します。署名者が、permit の対象となるアカウントに保存されている owner であること、および署名されたメッセージがそのアカウントを指定していることを確認します。さらに、owner と nonce ごとに 1 つのアカウントを作成します。そのアカウントがすでに存在する場合 `init` は失敗するため、署名済みメッセージは 1 回しか実行されません:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### クライアント
+
+Kit には Ed25519 instructions 用のヘルパーがないため、クライアント側でバイト列を組み立てます。owner は生のバイト列またはオフチェーンメッセージに署名できます。生のバイト列の場合、プログラムは上記のようにメッセージを直接比較します。オフチェーンメッセージの場合、署名されるバイト列にエンベロープが含まれるため、完全なメッセージを検証 instruction に渡し、プログラム内でパースします:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**LiteSVM でプリコンパイルを有効にする**
+
+LiteSVM が Ed25519、secp256k1、secp256r1 のプログラムを読み込むのは、`precompiles` フィーチャーが有効な場合のみです: `litesvm = { version = "0.18", features = ["precompiles"] }`。これがないと、検証 instruction を含むトランザクションは `InvalidProgramForExecution` で失敗し、プログラムログも出力されません。
+
+</Note>
+
+## オフチェーンでメッセージに署名する [#messages]
+
+SNIP-12 の型付きデータは、Solana では[オフチェーンメッセージ署名](/developers/docs/frontend/messages-and-auth)になります。ユーザーのサインイン、同意の記録、注文などのオフチェーンアクションの認可に使用します。
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- ウォレットが SNIP-12 型付きデータのハッシュに署名します。
+- 検証には、アカウントの `is_valid_signature` への RPC 呼び出しが必要です。
+- 署名はフィールド要素の配列で、その形式はアカウントによって異なります。
+
+</Card>
+<Card title="Solana">
+
+- ウォレットがオフチェーンメッセージ（フォールバックとして生のバイト列）に署名します。
+- 検証はローカルでの Ed25519 チェックで、RPC 呼び出しは不要です。
+- 署名は常に 64 バイトです。
+
+</Card>
+</Columns>
+
+## Solana 上の Starknet 署名 [#starknet-signatures]
+
+移行中に、Starknet アカウントが署名したもの（残高に対する請求など）を Solana で受け付けたい場合があります。Solana ランタイムは Stark 曲線をサポートしておらず、Starknet の署名はそれを検証するアカウントコントラクトにとってのみ意味を持ちます。プログラム内では検証しないでください。
+
+<Note>
+
+**オフチェーンで検証し、その結果を証明する**
+
+`is_valid_signature` を使って Starknet アカウントに対して署名を確認し、その結果をプログラムが検証できる形で Solana に引き継ぎます。たとえば、バックエンドによる Ed25519 署名や、検証済みの請求をまとめた Merkle ルートです。[トークンとユーザーの移行](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users)を参照してください。
+
+</Note>
+
+## ハッシュ [#hashes]
+
+Solana のハッシュは[システムコール](/developers/docs/core/programs/syscall-reference)として提供されます。Pedersen のシステムコールはなく、Poseidon は異なるフィールドを使用するため、Starknet の Pedersen や Poseidon のハッシュを Solana のネイティブなハッシュで再現することはできません。SHA-256 と Keccak-256 は、同じ入力バイト列に対して同じ結果になります。
+
+| ハッシュ | Starknet | Solana | Rust crate |
+| --- | --- | --- | --- |
+| Pedersen | コントラクトアドレスとストレージパス | システムコールなし | Solana SDK にはなし |
+| Poseidon | Stark フィールド上 | `sol_poseidon`（BN254 上） | `solana-poseidon` |
+| Keccak-256 | システムコール、およびセレクター用の `sn_keccak` | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | システムコール | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | Blake3（`sol_blake3` を使用） | `solana-blake3-hasher` |
+
+<Warning>
+
+**すべてのハッシュを再計算する**
+
+Merkle ツリー、コミットメント、ヌリファイアを Solana がサポートするハッシュで再構築し、公開するすべてのルートを再生成してください。回路とプログラムでハッシュを一致させる必要がある場合は、両方で BN254 上の Poseidon を使用してください。
+
+</Warning>
+
+## 曲線と証明システム [#curves]
+
+Solana は曲線演算をシステムコールとして公開しており、これにより証明検証のコストを抑えられます。一部は機能ゲートで制御されているため、クラスターで有効になっているものは [システムコールリファレンス](/developers/docs/core/programs/syscall-reference) で確認してください。
+
+| 曲線 | Solana での対応 | 用途 |
+| --- | --- | --- |
+| BN254 (alt_bn128) | 点の加算、乗算、ペアリングチェック用のシステムコール | Groth16 の検証に使用します。[Noir with Sunspot](/developers/docs/migrate-to-solana/starknet/privacy#noir) を参照してください。 |
+| Curve25519 と Ristretto | グループ演算とマルチスカラー乗算用のシステムコール | ElGamal 暗号。Confidential Balances で使用されています。 |
+| secp256k1 | リカバリー用システムコールとプリコンパイル | イーサリアム形式の公開鍵のリカバリー。 |
+| Stark 曲線 | 利用不可 | [Solana 上の Starknet 署名](#starknet-signatures) を参照してください。 |
+
+## 移植チェックリスト [#checklist]
+
+各項目をコントラクトとクライアントコードで確認してください。
+
+- コントラクトが署名を検証しているすべての箇所を洗い出し、それぞれをプリコンパイル instructions に移行してください。
+- プログラムが受け付けるすべての署名付きメッセージについて、ノンスや、プログラムが使用済みとして記録するその他の状態を用いてリプレイを防止してください。認可を失効させたい場合は有効期限を追加してください。
+- 検証用の instructions ごとに、各オフセットの instructions インデックスがその instructions 自体を指していることを確認してください。
+- アプリ内の SNIP-12 署名を、オフチェーンメッセージ署名に置き換えてください。
+- Pedersen と Stark フィールドの Poseidon を置き換え、保存済みのルートとコミットメントを再生成してください。
+- ユーザーにキーローテーションやパスキーが必要かどうかを検討し、必要な場合はウォレットプログラムを選択してください。
+- 移行中、Starknet 署名はオフチェーンで検証し、プログラム内では決して検証しないでください。
+
+## 次のステップ [#next-steps]
+
+<Columns cols={3}>
+<Card title="完全ガイド" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+コントラクト、アカウント、手数料、ツールを Solana に対応付けます。
+
+</Card>
+<Card title="プライバシーと ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Tongo、STRK20、Garaga の統合を移植します。
+
+</Card>
+<Card title="Solana での EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+型付きメッセージに署名し、プログラム内で検証します。
+
+</Card>
+</Columns>
+
+## Solana 暗号のリファレンス [#resources]
+
+<Columns cols={3}>
+<Card title="プリコンパイル済みプログラム" href="/developers/docs/core/programs/precompiles" arrow>
+
+Ed25519、secp256k1、secp256r1 の署名を検証します。
+
+</Card>
+<Card title="システムコールリファレンス" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+プログラムから利用できるハッシュと曲線のシステムコールを確認できます。
+
+</Card>
+<Card title="メッセージと認証" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+ウォレットでオフチェーンメッセージに署名し、検証します。
+
+</Card>
+</Columns>

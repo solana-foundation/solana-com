@@ -1,0 +1,384 @@
+---
+title: "التوقيعات والتشفير: من Starknet إلى سولانا"
+sidebarTitle: "التوقيعات والتشفير"
+description: "قارن بين أنظمة التوقيع، والتحقق من التوقيع داخل البرنامج، وتوقيع الرسائل، ودوال التجزئة، والمنحنيات في Starknet وسولانا."
+type: guide
+---
+
+تتحقق حسابات Starknet من توقيعاتها بنفسها، وتستخدم دالتَي التجزئة Pedersen وPoseidon على حقل Stark. أما سولانا فتتحقق من توقيعات Ed25519 في بيئة التشغيل (runtime)، وتوفّر مجموعة مختلفة من دوال التجزئة والمنحنيات. يربط هذا الدليل بين كل أداة أساسية وما يقابلها، ويوضح كيف يتحقق البرنامج من التوقيع.
+
+## نظرة سريعة [#at-a-glance]
+
+ابحث عن الأداة الأساسية التي تستخدمها في Starknet، ثم اقرأ القسم الخاص بما يتغير.
+
+| الحاجة | Starknet | سولانا |
+| --- | --- | --- |
+| [توقيعات المعاملات](#signing-model) | يتحقق منها عقد الحساب. وغالبًا ما تكون ECDSA على منحنى Stark. | تتحقق منها بيئة التشغيل (runtime). وتكون دائمًا Ed25519. |
+| [التحقق من التوقيع داخل العقد](#verify-in-program) | `is_valid_signature` أو التحقق من ECDSA في Cairo | تعليمة precompile مع الفحص الذاتي للتعليمات (instruction introspection) |
+| [توقيع الرسائل](#messages) | بيانات مصنّفة النوع وفق SNIP-12 | توقيع الرسائل خارج السلسلة (Offchain) |
+| [مفاتيح المرور (Passkeys)](#verify-in-program) | secp256r1 في عقد الحساب | برنامج secp256r1 المُجمَّع مسبقًا (precompile) وبرنامج محفظة |
+| [دالة تجزئة ملائمة لإثباتات المعرفة الصفرية](#hashes) | Pedersen وPoseidon على حقل Stark | Poseidon على BN254 |
+| [دوال التجزئة العامة](#hashes) | Keccak-256 وSHA-256 | SHA-256 وKeccak-256 وBlake3 |
+| [التحقق من الإثباتات](#curves) | Groth16 وUltraHonk مع Garaga | Groth16 على BN254 |
+
+## من يتحقق من التوقيع [#signing-model]
+
+الفرق الأكبر هو مكان التحقق من التوقيع. ففي Starknet يكون ضمن شيفرة العقد التي يمكنك استبدالها. أما في سولانا فهو جزء من بيئة التشغيل (runtime).
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- تتحقق الدالة `__validate__` في عقد الحساب من التوقيع.
+- نظام التوقيع هو ما ينفّذه ذلك العقد.
+- يمكن للحساب تدوير مفتاحه مع الاحتفاظ بعنوانه.
+- حساب واحد يوقّع المعاملة.
+
+</Card>
+<Card title="سولانا">
+
+- تتحقق بيئة التشغيل (runtime) من كل توقيع قبل تشغيل أي برنامج.
+- التوقيعات من نوع Ed25519، وعنوان المحفظة هو مفتاحها العام.
+- لا يمكن لمحفظة keypair تدوير مفتاحها. انقل الأصول إلى عنوان جديد.
+- يمكن أن تحمل المعاملة عدة موقّعين، ويدفع أحدهم الرسوم.
+
+</Card>
+</Columns>
+
+<Note>
+
+**القواعد المخصصة تتطلب برنامج محفظة**
+
+تدوير المفاتيح، والأوصياء، وحدود الإنفاق، وأنظمة التوقيع الأخرى، كلها ميزات في برنامج المحفظة الذكية، الذي يحتفظ بالأموال في PDA ويقرر متى يوقّع نيابةً عنها. راجع [المحافظ الذكية مع PDAs](/developers/docs/migrate-to-solana/ethereum/standards/erc4337) و[الحسابات والمحافظ](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts).
+
+</Note>
+
+## التحقق من توقيع داخل برنامج [#verify-in-program]
+
+يتحقق عقد Cairo من التوقيع باستدعاء `is_valid_signature` على حساب، أو باستخدام دوال ECDSA وsecp256 في المكتبة الأساسية. أما برنامج سولانا فلا يتحقق من التوقيعات بنفسه. تتضمن المعاملة تعليمة موجّهة إلى [برنامج precompile](/developers/docs/core/programs/precompiles)، ويتأكد البرنامج من وجود تلك التعليمة:
+
+<Steps>
+<Step title="أضف تعليمة precompile">
+
+يضع العميل التوقيع والمفتاح العام والرسالة في تعليمة موجّهة إلى برنامج precompile.
+
+</Step>
+<Step title="تتحقق منه بيئة التشغيل (runtime)">
+
+إذا كان التوقيع غير صالح، تفشل المعاملة بأكملها.
+
+</Step>
+<Step title="تُنفَّذ تعليمتك">
+
+تحمّل التعليمة تعليمة precompile عبر [الفحص الذاتي للتعليمات (instruction introspection)](/developers/docs/core/instructions/instruction-introspection).
+
+</Step>
+<Step title="تحقق مما تم توقيعه">
+
+قارن المفتاح العام والرسالة بالقيم التي يتوقعها برنامجك.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">التحقق من توقيع داخل معاملة.</p>
+
+| Precompile | المنحنى | يُستخدم من أجل |
+| --- | --- | --- |
+| برنامج Ed25519 | Ed25519 | توقيعات من مفاتيح سولانا، مثل أمر موقّع أو إثبات صادر عن الخادم الخلفي. |
+| برنامج Secp256k1 | secp256k1 | توقيعات من مفاتيح Ethereum. |
+| برنامج Secp256r1 | secp256r1 (P-256) | مفاتيح المرور (Passkeys) والبيئات الآمنة المعزولة (secure enclaves). يتحقق من 8 توقيعات كحد أقصى في كل تعليمة. |
+
+<Warning>
+
+**تحقق مما تم توقيعه**
+
+يثبت البرنامج المترجم مسبقًا (precompile) أن مفتاحًا ما وقّع بايتات معينة، ويمكن أن تأتي هذه البايتات من أي تعليمة في المعاملة. تأكد من أن التعليمة تحتوي على عدد التوقيعات الذي تتوقعه، ومن أن فهرس التعليمة في كل إزاحة (offset) يشير إلى تعليمة التحقق نفسها. يرمّز كل برنامج precompile هذه البيانات بطريقة مختلفة، لذا راجع [مرجع precompile](/developers/docs/core/programs/precompiles) الخاص بالبرنامج الذي تستخدمه. ثم قارن المفتاح العام والرسالة عند تلك الإزاحات بالقيم التي تتوقعها، واربط الرسالة ببرنامجك وحساباتك. لا يكفي تحديد مدة انتهاء الصلاحية وحده لمنع إعادة الاستخدام (replay)، لأن الرسالة نفسها يمكن إرسالها مرة أخرى حتى تنتهي صلاحيتها. سجّل قيمة nonce أو حالة أخرى تُعلّم كل رسالة على أنها استُخدمت، وأضف مدة انتهاء صلاحية إذا كان ينبغي أن ينتهي التفويض. لا يمكن استدعاء برامج precompile عبر CPI، لذا يجب أن تكون التعليمة في المستوى الأعلى من المعاملة.
+
+</Warning>
+
+### البرنامج
+
+تحل هذه الدالة محل الفحص `is_valid_signature`. وهي تقرأ تعليمة Ed25519 الموضوعة قبل التعليمة الحالية وتتحقق من كل حقل. لا تعيد `anchor-lang` تصدير هذه الدوال المساعدة، لذا أضف الحزمتين `solana-instructions-sysvar` و`solana-sdk-ids`:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+تعرض التعليمة التي تستخدمها حساب Instructions sysvar، ويتم التحقق منه عبر عنوانه. وهي تتحقق من أن الموقّع هو المالك المخزَّن في الحساب الذي يعمل عليه الإذن (permit)، وأن الرسالة الموقّعة تذكر ذلك الحساب. كما تنشئ حسابًا واحدًا لكل مالك وقيمة nonce. يفشل `init` إذا كان ذلك الحساب موجودًا، وبذلك تُنفَّذ كل رسالة موقّعة مرة واحدة فقط:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### العميل
+
+لا توفر Kit دالة مساعدة لتعليمات Ed25519، لذا يرتّب العميل البايتات بنفسه. يمكن للمالك توقيع بايتات خام أو رسالة offchain. مع البايتات الخام، يقارن البرنامج الرسالة مباشرة كما هو موضح أعلاه. أما مع رسالة offchain، فتتضمن البايتات الموقّعة غلافًا (envelope)، لذا مرّر الرسالة الكاملة إلى تعليمة التحقق وحلّلها داخل البرنامج:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**تفعيل precompiles في LiteSVM**
+
+لا تحمّل LiteSVM برامج Ed25519 وsecp256k1 وsecp256r1 إلا عند تفعيل الميزة `precompiles`: `litesvm = { version = "0.18", features = ["precompiles"] }`. وبدونها، تفشل أي معاملة تحتوي على تعليمة تحقق بالخطأ `InvalidProgramForExecution` دون أي سجلات للبرنامج.
+
+</Note>
+
+## توقيع الرسائل offchain [#messages]
+
+تتحول بيانات SNIP-12 المهيكلة (typed data) إلى [توقيع رسائل offchain](/developers/docs/frontend/messages-and-auth) على Solana. استخدمه لتسجيل دخول المستخدمين، أو تسجيل الموافقة، أو تفويض إجراء offchain مثل أمر شراء.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- تقوم المحفظة بتوقيع تجزئة (hash) لبيانات SNIP-12 المهيكلة.
+- يتطلب التحقق استدعاء RPC إلى الدالة `is_valid_signature` في الحساب.
+- التوقيع عبارة عن مصفوفة من عناصر الحقل يعتمد شكلها على الحساب.
+
+</Card>
+<Card title="سولانا">
+
+- تقوم المحفظة بتوقيع رسالة offchain، أو بايتات خام كخيار بديل.
+- التحقق هو فحص Ed25519 محلي دون استدعاء RPC.
+- يبلغ حجم التوقيع دائمًا 64 بايت.
+
+</Card>
+</Columns>
+
+## توقيعات Starknet على سولانا [#starknet-signatures]
+
+أثناء الترحيل (migration)، قد ترغب في أن تقبل سولانا شيئًا وقّعه حساب على Starknet، مثل مطالبة برصيد. لا يدعم وقت تشغيل سولانا منحنى Stark، ولا يكون توقيع Starknet ذا معنى إلا لعقد الحساب الذي يتحقق منه. لا تتحقق منه داخل برنامج.
+
+<Note>
+
+**تحقق offchain ثم أصدر إثباتًا**
+
+تحقق من التوقيع مقابل حساب Starknet باستخدام `is_valid_signature`، ثم انقل النتيجة إلى سولانا بصيغة يمكن للبرنامج التحقق منها: توقيع Ed25519 من الخادم الخلفي لديك، أو جذر Merkle للمطالبات التي تم التحقق منها. راجع [نقل الرمز المميز والمستخدمين](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users).
+
+</Note>
+
+## دوال التجزئة [#hashes]
+
+دوال التجزئة على سولانا هي [syscalls](/developers/docs/core/programs/syscall-reference). لا توجد syscall لـ Pedersen، وتستخدم Poseidon حقلًا مختلفًا، لذا لا يمكن إعادة إنتاج تجزئات Pedersen وPoseidon من Starknet باستخدام دوال التجزئة الأصلية في سولانا. أما SHA-256 وKeccak-256 فتعطيان النتيجة نفسها للبايتات المدخلة نفسها.
+
+| دالة التجزئة | Starknet | سولانا | حزمة Rust (crate) |
+| --- | --- | --- | --- |
+| Pedersen | عناوين العقود ومسارات التخزين | لا توجد syscall | لا شيء في Solana SDK |
+| Poseidon | على حقل Stark | `sol_poseidon`، على BN254 | `solana-poseidon` |
+| Keccak-256 | syscall، و`sn_keccak` للمحددات (selectors) | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | syscall | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | Blake3، باستخدام `sol_blake3` | `solana-blake3-hasher` |
+
+<Warning>
+
+**أعد حساب كل تجزئة**
+
+أعد بناء أشجار ميركل (Merkle) والالتزامات والـ nullifiers باستخدام دالة تجزئة تدعمها سولانا، وأعد توليد كل جذر تنشره. إذا كان يجب أن تتفق الدائرة (circuit) والبرنامج على دالة تجزئة، فاستخدم Poseidon على BN254 في كليهما.
+
+</Warning>
+
+## المنحنيات وأنظمة الإثبات [#curves]
+
+تتيح سولانا عمليات المنحنيات على هيئة syscalls، وهذا ما يجعل التحقق من الإثباتات منخفض التكلفة. بعضها لا يعمل إلا بعد تفعيل ميزة معيّنة، لذا تأكد مما هو مفعّل على الـ cluster لديك في [مرجع syscall](/developers/docs/core/programs/syscall-reference).
+
+| المنحنى | على سولانا | الاستخدام |
+| --- | --- | --- |
+| BN254 (alt_bn128) | syscalls لجمع النقاط وضربها وفحوصات الاقتران (pairing) | التحقق من Groth16. راجع [Noir مع Sunspot](/developers/docs/migrate-to-solana/starknet/privacy#noir). |
+| Curve25519 وRistretto | syscalls لعمليات المجموعات والضرب متعدد القيم القياسية (multi-scalar) | تشفير ElGamal، كما تستخدمه Confidential Balances. |
+| secp256k1 | syscall للاسترداد وبرنامج مُسبق التجميع (precompile) | استرداد المفاتيح العامة بنمط Ethereum. |
+| منحنى Stark | غير متاح | راجع [توقيعات Starknet على سولانا](#starknet-signatures). |
+
+## قائمة مراجعة الترحيل [#checklist]
+
+قارن كل بند بعقودك وبشيفرة العميل لديك.
+
+- أدرج كل موضع يتحقق فيه العقد من توقيع، وانقل كلًا منها إلى تعليمة precompile.
+- امنع إعادة تشغيل (replay) كل رسالة موقّعة يقبلها البرنامج باستخدام nonce أو أي حالة أخرى يعلّمها البرنامج على أنها مستخدمة. أضف تاريخ انتهاء حيث ينبغي أن ينتهي مفعول التفويض.
+- في كل تعليمة تحقق، تأكد من أن فهرس التعليمة في كل إزاحة (offset) يشير إلى تلك التعليمة نفسها.
+- استبدل توقيع SNIP-12 في تطبيقك بتوقيع الرسائل خارج السلسلة.
+- استبدل Pedersen وPoseidon على حقل Stark، وأعد توليد الجذور والالتزامات المخزّنة.
+- حدّد ما إذا كان المستخدمون بحاجة إلى تدوير المفاتيح أو إلى passkeys، واختر برنامج محفظة إن كانوا كذلك.
+- تحقق من توقيعات Starknet خارج السلسلة أثناء الترحيل، وليس داخل برنامج أبدًا.
+
+## الخطوات التالية [#next-steps]
+
+<Columns cols={3}>
+<Card title="الدليل الكامل" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+قابِل العقود والحسابات والرسوم والأدوات بما يقابلها في سولانا.
+
+</Card>
+<Card title="الخصوصية وZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+انقل تكاملات Tongo وSTRK20 وGaraga.
+
+</Card>
+<Card title="EIP-712 على سولانا" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+وقّع الرسائل المنمّطة وتحقق منها داخل برنامج.
+
+</Card>
+</Columns>
+
+## مرجع تشفير سولانا [#resources]
+
+<Columns cols={3}>
+<Card title="البرامج المُجمّعة مسبقًا" href="/developers/docs/core/programs/precompiles" arrow>
+
+تحقق من توقيعات Ed25519 وsecp256k1 وsecp256r1.
+
+</Card>
+<Card title="مرجع syscall" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+اطّلع على syscalls الخاصة بالتجزئة والمنحنيات المتاحة للبرامج.
+
+</Card>
+<Card title="الرسائل والمصادقة" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+وقّع الرسائل خارج السلسلة وتحقق منها باستخدام محفظة.
+
+</Card>
+</Columns>

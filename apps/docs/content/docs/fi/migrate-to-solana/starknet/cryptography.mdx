@@ -1,0 +1,384 @@
+---
+title: "Allekirjoitukset ja kryptografia: Starknetista Solanaan"
+sidebarTitle: "Allekirjoitukset ja kryptografia"
+description: "Vertaile allekirjoitusjärjestelmiä, allekirjoitusten varmennusta ohjelmassa, viestien allekirjoitusta, tiivisteitä ja käyriä Starknetissa ja Solanassa."
+type: guide
+---
+
+Starknet-tilit varmentavat omat allekirjoituksensa ja muodostavat tiivisteet Pedersen- ja Poseidon-funktioilla Stark-kunnan yli. Solana varmentaa Ed25519-allekirjoitukset ajonaikaisessa ympäristössä (runtime) ja tarjoaa erilaisen joukon tiivisteitä ja käyriä. Tämä opas vertaa kutakin primitiiviä ja näyttää, miten ohjelma varmentaa allekirjoituksen.
+
+## Pähkinänkuoressa [#at-a-glance]
+
+Etsi Starknetissa käyttämäsi primitiivi ja lue sitten osio, josta selviää, mikä muuttuu.
+
+| Tarve | Starknet | Solana |
+| --- | --- | --- |
+| [Transaktioiden allekirjoitukset](#signing-model) | Tilisopimus varmentaa ne. Yleensä ECDSA Stark-käyrällä. | Runtime varmentaa ne. Aina Ed25519. |
+| [Allekirjoituksen tarkistus sopimuksessa](#verify-in-program) | `is_valid_signature` tai ECDSA-tarkistus Cairossa | Precompile-käsky ja käskyjen introspektio |
+| [Viestien allekirjoitus](#messages) | SNIP-12-tyypitetty data | Ketjun ulkopuolinen viestin allekirjoitus |
+| [Passkey-avaimet](#verify-in-program) | secp256r1 tilisopimuksessa | secp256r1-precompile ja lompakko-ohjelma |
+| [ZK-ystävällinen tiiviste](#hashes) | Pedersen ja Poseidon Stark-kunnan yli | Poseidon BN254:n yli |
+| [Yleiset tiivisteet](#hashes) | Keccak-256 ja SHA-256 | SHA-256, Keccak-256 ja Blake3 |
+| [Todistusten varmennus](#curves) | Groth16 ja UltraHonk Garagan kanssa | Groth16 BN254:n yli |
+
+## Kuka tarkistaa allekirjoituksen [#signing-model]
+
+Suurin ero on se, missä allekirjoitus tarkistetaan. Starknetissa se tehdään sopimuskoodissa, jonka voi vaihtaa. Solanassa se on osa runtimea.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Tilisopimuksen `__validate__` tarkistaa allekirjoituksen.
+- Allekirjoitusjärjestelmä on se, jonka kyseinen sopimus toteuttaa.
+- Tili voi vaihtaa avaintaan ja säilyttää osoitteensa.
+- Yksi tili allekirjoittaa transaktion.
+
+</Card>
+<Card title="Solana">
+
+- Runtime varmentaa jokaisen allekirjoituksen ennen kuin mitään ohjelmaa ajetaan.
+- Allekirjoitukset ovat Ed25519-allekirjoituksia, ja lompakon osoite on sen julkinen avain.
+- keypair-lompakko ei voi vaihtaa avaintaan. Siirrä varat uuteen osoitteeseen.
+- Transaktiolla voi olla useita allekirjoittajia, ja yksi heistä maksaa kulun.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Mukautetut säännöt vaativat lompakko-ohjelman**
+
+Avaimen vaihto, huoltajat (guardians), käyttörajat ja muut allekirjoitusjärjestelmät ovat älylompakko-ohjelman ominaisuuksia. Se pitää varoja PDA-tilillä ja päättää, milloin allekirjoittaa sen puolesta. Katso [älylompakot ja PDA:t](/developers/docs/migrate-to-solana/ethereum/standards/erc4337) sekä [tilit ja lompakot](/developers/docs/migrate-to-solana/starknet/complete-guide#accounts).
+
+</Note>
+
+## Allekirjoituksen varmennus ohjelmassa [#verify-in-program]
+
+Cairo-sopimus varmentaa allekirjoituksen kutsumalla tilin `is_valid_signature`-funktiota tai käyttämällä ydinkirjaston ECDSA- ja secp256-funktioita. Solana-ohjelma ei varmenna allekirjoituksia itse. Transaktio sisältää käskyn [precompile](/developers/docs/core/programs/precompiles)-ohjelmalle, ja ohjelma varmistaa, että tämä käsky on mukana:
+
+<Steps>
+<Step title="Lisää precompile-käsky">
+
+Asiakas lisää allekirjoituksen, julkisen avaimen ja viestin precompilelle osoitettuun käskyyn.
+
+</Step>
+<Step title="Runtime varmentaa sen">
+
+Jos allekirjoitus on virheellinen, koko transaktio epäonnistuu.
+
+</Step>
+<Step title="Käskysi suoritetaan">
+
+Se lataa precompile-käskyn [käskyjen introspektion](/developers/docs/core/instructions/instruction-introspection) avulla.
+
+</Step>
+<Step title="Tarkista, mitä allekirjoitettiin">
+
+Vertaa julkista avainta ja viestiä arvoihin, joita ohjelmasi odottaa.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Allekirjoituksen varmennus transaktion sisällä.</p>
+
+| Precompile | Käyrä | Käyttötarkoitus |
+| --- | --- | --- |
+| Ed25519-ohjelma | Ed25519 | Solana-avainten allekirjoitukset, kuten allekirjoitettu tilaus tai backendin todistus. |
+| Secp256k1-ohjelma | secp256k1 | Ethereum-avainten allekirjoitukset. |
+| Secp256r1-ohjelma | secp256r1 (P-256) | Passkey-avaimet ja suojatut enklaavit. Varmentaa enintään 8 allekirjoitusta käskyä kohden. |
+
+<Warning>
+
+**Tarkista, mitä on allekirjoitettu**
+
+Precompile todistaa, että jokin avain on allekirjoittanut tietyt tavut, ja nämä tavut voivat olla peräisin mistä tahansa transaktion instruktiosta. Varmista, että instruktio sisältää odottamasi määrän allekirjoituksia ja että jokaisen offsetin instruktioindeksi osoittaa itse varmennusinstruktioon. Jokainen precompile koodaa tämän eri tavalla, joten katso käyttämäsi precompilen tiedot kohdasta [precompile-viite](/developers/docs/core/programs/precompiles). Vertaa sitten näiden offsetien julkista avainta ja viestiä odottamiisi arvoihin ja sido viesti ohjelmaasi ja tileihisi. Pelkkä vanhenemisaika ei estä toistohyökkäystä, koska sama viesti voidaan lähettää uudelleen, kunnes se vanhenee. Tallenna nonce tai muu tila, joka merkitsee kunkin viestin käytetyksi, ja lisää vanhenemisaika, jos valtuutuksen pitää raueta. Precompileja ei voi kutsua CPI:n kautta, joten instruktion on oltava transaktion ylimmällä tasolla.
+
+</Warning>
+
+### Ohjelma
+
+Tämä funktio korvaa `is_valid_signature`-tarkistuksen. Se lukee nykyistä instruktiota edeltävän Ed25519-instruktion ja tarkistaa jokaisen kentän. `anchor-lang` ei re-exporttaa näitä apufunktioita, joten lisää crate-paketit `solana-instructions-sysvar` ja `solana-sdk-ids`:
+
+```rust
+use solana_instructions_sysvar::get_instruction_relative;
+use solana_sdk_ids::ed25519_program;
+
+// Replaces an is_valid_signature check.
+// The runtime already verified the Ed25519 instruction placed right before
+// this one. Here the program checks what it verified.
+pub fn require_ed25519_signature(
+    instructions_sysvar: &AccountInfo,
+    expected_signer: &Pubkey,
+    expected_message: &[u8],
+) -> Result<()> {
+    let ix = get_instruction_relative(-1, instructions_sysvar)
+        .map_err(|_| SignatureError::MissingSignatureInstruction)?;
+    require_keys_eq!(ix.program_id, ed25519_program::ID, SignatureError::MissingSignatureInstruction);
+
+    let data = &ix.data;
+    // [num_signatures: u8, padding: u8, offsets: 7 x u16]
+    require!(data.len() >= 16, SignatureError::MalformedSignatureInstruction);
+    require!(data[0] == 1, SignatureError::MalformedSignatureInstruction);
+    let read_u16 = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let signature_offset = read_u16(2) as usize;
+    let signature_ix = read_u16(4);
+    let pubkey_offset = read_u16(6) as usize;
+    let pubkey_ix = read_u16(8);
+    let message_offset = read_u16(10) as usize;
+    let message_size = read_u16(12) as usize;
+    let message_ix = read_u16(14);
+
+    // Every offset must point into the Ed25519 instruction itself. Otherwise a
+    // caller could make it verify bytes taken from another instruction.
+    require!(
+        signature_ix == u16::MAX && pubkey_ix == u16::MAX && message_ix == u16::MAX,
+        SignatureError::MalformedSignatureInstruction
+    );
+    data.get(signature_offset..signature_offset + 64)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let pubkey = data
+        .get(pubkey_offset..pubkey_offset + 32)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+    let message = data
+        .get(message_offset..message_offset + message_size)
+        .ok_or(SignatureError::MalformedSignatureInstruction)?;
+
+    require!(pubkey == expected_signer.as_ref(), SignatureError::WrongSigner);
+    require!(message == expected_message, SignatureError::WrongMessage);
+    Ok(())
+}
+```
+
+Sitä käyttävä instruktio listaa Instructions sysvarin, joka tarkistetaan sen osoitteen perusteella. Se tarkistaa, että allekirjoittaja on omistaja, joka on tallennettu tiliin, johon permit vaikuttaa, ja että allekirjoitettu viesti nimeää kyseisen tilin. Lisäksi se luo yhden tilin kutakin omistajaa ja noncea kohden. `init` epäonnistuu, jos kyseinen tili on jo olemassa, joten jokainen allekirjoitettu viesti suoritetaan vain kerran:
+
+```rust
+pub const MESSAGE_DOMAIN: &[u8] = b"my_program:permit:v1";
+
+// The bytes the owner signs. They bind the program, the account the permit
+// acts on, the recipient, the amount, a nonce, and an expiry.
+pub fn permit_message(
+    account: &Pubkey,
+    recipient: &Pubkey,
+    amount: u64,
+    nonce: u64,
+    expiry: i64,
+) -> Vec<u8> {
+    [
+        MESSAGE_DOMAIN,
+        crate::ID.as_ref(),
+        account.as_ref(),
+        recipient.as_ref(),
+        &amount.to_le_bytes(),
+        &nonce.to_le_bytes(),
+        &expiry.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey, nonce: u64)]
+pub struct ExecutePermit<'info> {
+    // Submits the transaction and pays the fee and rent
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+
+    // Blocks replay: init fails if this owner already used this nonce
+    #[account(
+        init,
+        payer = relayer,
+        space = 8,
+        seeds = [b"nonce", owner.as_ref(), &nonce.to_le_bytes()],
+        bump
+    )]
+    pub used_nonce: Account<'info, UsedNonce>,
+
+    // The account the permit acts on. Its stored owner must be the signer.
+    #[account(mut, constraint = vault.owner == owner @ SignatureError::WrongSigner)]
+    pub vault: Account<'info, Vault>,
+
+    /// CHECK: checked by address and read with instruction introspection
+    #[account(address = solana_sdk_ids::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+    // The other accounts the permit uses follow
+}
+
+// An empty account. Its existence marks the nonce as used. Never close it:
+// closing it would let the same signed message run again, so its rent stays locked.
+#[account]
+pub struct UsedNonce {}
+
+// In the handler
+require!(Clock::get()?.unix_timestamp <= expiry, SignatureError::Expired);
+let message = permit_message(&ctx.accounts.vault.key(), &recipient, amount, nonce, expiry);
+require_ed25519_signature(&ctx.accounts.instructions.to_account_info(), &owner, &message)?;
+```
+
+### Asiakasohjelma
+
+Kitissä ei ole apufunktiota Ed25519-instruktioille, joten asiakasohjelma muodostaa tavut itse. Omistaja voi allekirjoittaa raakatavuja tai offchain-viestin. Raakatavuilla ohjelma vertaa viestiä suoraan, kuten yllä. Offchain-viestin kohdalla allekirjoitetut tavut sisältävät kehyksen, joten välitä koko viesti varmennusinstruktiolle ja jäsennä se ohjelmassa:
+
+```typescript
+const ED25519_PROGRAM = address("Ed25519SigVerify111111111111111111111111111");
+
+// [count = 1, padding] [7 x u16 offsets] [public key] [signature] [message]
+function ed25519Instruction(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): Instruction {
+  const HEADER = 16;
+  const THIS_INSTRUCTION = 0xffff;
+  const data = new Uint8Array(HEADER + 32 + 64 + message.length);
+  const view = new DataView(data.buffer);
+  data[0] = 1;
+  [
+    HEADER + 32, // signature offset
+    THIS_INSTRUCTION,
+    HEADER, // public key offset
+    THIS_INSTRUCTION,
+    HEADER + 96, // message offset
+    message.length,
+    THIS_INSTRUCTION,
+  ].forEach((value, i) => view.setUint16(2 + i * 2, value, true));
+  data.set(publicKey, HEADER);
+  data.set(signature, HEADER + 32);
+  data.set(message, HEADER + 96);
+  return { programAddress: ED25519_PROGRAM, accounts: [], data };
+}
+
+// The owner signs the same bytes as permit_message, once and offline
+const signature = new Uint8Array(await signBytes(owner.keyPair.privateKey, message));
+
+// Later, a relayer submits both instructions and pays the fee
+const ownerKey = new Uint8Array(getAddressEncoder().encode(owner.address));
+await client.sendTransaction([
+  ed25519Instruction(ownerKey, signature, message),
+  executePermitInstruction,
+]);
+```
+
+<Note>
+
+**Ota precompilet käyttöön LiteSVM:ssä**
+
+LiteSVM lataa Ed25519-, secp256k1- ja secp256r1-ohjelmat vain, kun sen `precompiles`-ominaisuus on päällä: `litesvm = { version = "0.18", features = ["precompiles"] }`. Ilman sitä transaktio, jossa on varmennusinstruktio, epäonnistuu virheeseen `InvalidProgramForExecution`, eikä ohjelmalokeja synny.
+
+</Note>
+
+## Viestien allekirjoittaminen offchain [#messages]
+
+SNIP-12-tyypitetystä datasta tulee Solanassa [offchain-viestin allekirjoitus](/developers/docs/frontend/messages-and-auth). Käytä sitä käyttäjien kirjaamiseen sisään, suostumuksen tallentamiseen tai offchain-toiminnon, kuten tilauksen, valtuuttamiseen.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Lompakko allekirjoittaa SNIP-12-tyypitetyn datan tiivisteen.
+- Varmentaminen vaatii RPC-kutsun tilin `is_valid_signature`-funktioon.
+- Allekirjoitus on kenttäelementtien taulukko, jonka rakenne riippuu tilistä.
+
+</Card>
+<Card title="Solana">
+
+- Lompakko allekirjoittaa offchain-viestin tai varavaihtoehtona raakatavuja.
+- Varmentaminen on paikallinen Ed25519-tarkistus ilman RPC-kutsua.
+- Allekirjoitus on aina 64 tavua.
+
+</Card>
+</Columns>
+
+## Starknet-allekirjoitukset Solanassa [#starknet-signatures]
+
+Migraation aikana saatat haluta, että Solana hyväksyy jotakin, minkä Starknet-tili on allekirjoittanut, kuten saldoa koskevan vaateen. Solanan ajoympäristö ei tue Stark-käyrää, ja Starknet-allekirjoituksella on merkitystä vain sen validoivalle tilisopimukselle. Älä varmenna sitä ohjelmassa.
+
+<Note>
+
+**Varmenna offchain, sitten todista**
+
+Tarkista allekirjoitus Starknet-tiliä vastaan `is_valid_signature`-funktiolla ja vie tulos Solanaan muodossa, jonka ohjelma voi tarkistaa: taustajärjestelmäsi Ed25519-allekirjoituksena tai varmennettujen vaateiden Merkle-juurena. Katso [tokenisi ja käyttäjiesi siirtäminen](/developers/docs/migrate-to-solana/starknet/complete-guide#move-token-and-users).
+
+</Note>
+
+## Tiivisteet [#hashes]
+
+Solanassa tiivisteet ovat [syscalleja](/developers/docs/core/programs/syscall-reference). Pedersen-syscallia ei ole, ja Poseidon käyttää eri kenttää, joten Starknetin Pedersen- ja Poseidon-tiivisteitä ei voi toistaa Solanan natiiveilla tiivisteillä. SHA-256 ja Keccak-256 antavat saman tuloksen samoille syötetavuille.
+
+| Tiiviste | Starknet | Solana | Rust-crate |
+| --- | --- | --- | --- |
+| Pedersen | Sopimusosoitteet ja tallennuspolut | Ei syscallia | Ei mitään Solana SDK:ssa |
+| Poseidon | Stark-kentän yli | `sol_poseidon`, BN254:n yli | `solana-poseidon` |
+| Keccak-256 | Syscall, ja `sn_keccak` selektoreille | `sol_keccak256` | `solana-keccak-hasher` |
+| SHA-256 | Syscall | `sol_sha256` | `solana-sha256-hasher` |
+| Blake | Blake2s | Blake3, `sol_blake3`-kutsulla | `solana-blake3-hasher` |
+
+<Warning>
+
+**Laske jokainen tiiviste uudelleen**
+
+Rakenna Merkle-puut, sitoumukset (commitments) ja nullifierit uudelleen Solanan tukemalla tiivistefunktiolla ja luo uudelleen jokainen julkaisemasi juuri. Jos piirin ja ohjelman on käytettävä samaa tiivistefunktiota, käytä molemmissa Poseidonia BN254-käyrällä.
+
+</Warning>
+
+## Käyrät ja todistejärjestelmät [#curves]
+
+Solana tarjoaa käyräoperaatiot syscalleina, minkä ansiosta todisteiden vahvistus on edullista. Osa niistä on piilotettu ominaisuuslipun taakse, joten tarkista klusterisi aktiiviset ominaisuudet [syscall-viitteestä](/developers/docs/core/programs/syscall-reference).
+
+| Käyrä | Solanassa | Käyttökohde |
+| --- | --- | --- |
+| BN254 (alt_bn128) | Syscallit pisteiden yhteenlaskuun, kertolaskuun ja pairing-tarkistuksiin | Groth16-vahvistus. Katso [Noir ja Sunspot](/developers/docs/migrate-to-solana/starknet/privacy#noir). |
+| Curve25519 ja Ristretto | Syscallit ryhmäoperaatioihin ja usean skalaarin kertolaskuun (multi-scalar multiplication) | ElGamal-salaus, jota Confidential Balances käyttää. |
+| secp256k1 | Palautussyscall ja precompile | Ethereum-tyylisten julkisten avainten palauttaminen. |
+| Stark-käyrä | Ei saatavilla | Katso [Starknet-allekirjoitukset Solanassa](#starknet-signatures). |
+
+## Siirron tarkistuslista [#checklist]
+
+Tarkista jokainen kohta sopimustesi ja asiakaskoodisi osalta.
+
+- Listaa kaikki kohdat, joissa sopimus tarkistaa allekirjoituksen, ja siirrä jokainen precompile-käskyyn.
+- Estä jokaisen ohjelman hyväksymän allekirjoitetun viestin toisto (replay) nonce-arvolla tai muulla tilalla, jonka ohjelma merkitsee käytetyksi. Lisää vanhenemisaika, jos valtuutuksen pitää raueta.
+- Varmista jokaisessa vahvistuskäskyssä, että kunkin offsetin käskyindeksi osoittaa kyseiseen käskyyn.
+- Korvaa sovelluksesi SNIP-12-allekirjoitus offchain-viestien allekirjoituksella.
+- Korvaa Pedersen ja Stark-kentän Poseidon ja luo tallennetut juuret ja sitoumukset uudelleen.
+- Päätä, tarvitsevatko käyttäjät avaimen vaihtoa tai passkeyt, ja valitse niiden tarvitessa lompakko-ohjelma.
+- Vahvista Starknet-allekirjoitukset siirron aikana offchain-tilassa, älä koskaan ohjelmassa.
+
+## Seuraavat vaiheet [#next-steps]
+
+<Columns cols={3}>
+<Card title="Täydellinen opas" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+Yhdistä sopimukset, tilit, maksut ja työkalut Solanaan.
+
+</Card>
+<Card title="Yksityisyys ja ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Siirrä Tongo-, STRK20- ja Garaga-integraatiot.
+
+</Card>
+<Card title="EIP-712 Solanassa" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Allekirjoita tyypitettyjä viestejä ja vahvista ne ohjelmassa.
+
+</Card>
+</Columns>
+
+## Solanan kryptografian viitteet [#resources]
+
+<Columns cols={3}>
+<Card title="Esikäännetyt ohjelmat" href="/developers/docs/core/programs/precompiles" arrow>
+
+Vahvista Ed25519-, secp256k1- ja secp256r1-allekirjoituksia.
+
+</Card>
+<Card title="Syscall-viite" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+Katso ohjelmien käytettävissä olevat tiviste- ja käyrä-syscallit.
+
+</Card>
+<Card title="Viestit ja todennus" href="/developers/docs/frontend/messages-and-auth" arrow>
+
+Allekirjoita ja vahvista offchain-viestejä lompakolla.
+
+</Card>
+</Columns>
