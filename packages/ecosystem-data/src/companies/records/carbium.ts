@@ -18,7 +18,8 @@ export const carbium = {
     sector: "Infrastructure",
     type: "Company",
     links: {
-      website: "https://www.carbium.io/",
+      website: "https://carbium.sh/",
+      docs: "https://carbium.sh/docs",
     },
     socials: {
       x: "https://x.com/carbiumio",
