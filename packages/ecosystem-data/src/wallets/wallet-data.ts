@@ -1163,12 +1163,18 @@ const walletRecords = {
     name: "FxWallet",
     category: "consumer",
     platforms: ["ios", "android"],
-    features: ["non_custodial", "hold_nfts", "hardware", "multi_chain"],
+    features: [
+      "non_custodial",
+      "hold_nfts",
+      "hardware",
+      "multi_chain",
+      "staking",
+    ],
     description:
-      "Self-custody mobile wallet for Solana and other networks, with hardware wallet integration, an offline signing mode, dApp access, and cross-chain swaps",
+      "Self-custody mobile wallet covering 70+ blockchains including Solana, with SOL staking, hardware wallet integration, an offline cold-wallet signing mode, a DApp browser and cross-chain swaps with MEV protection",
     website: "https://www.fxwallet.com/",
     icon: fxwalletIcon,
-    lastVerified: "2026-09-02",
+    lastVerified: "2026-11-11",
   },
   "galaxy-custody": {
     name: "Galaxy Custody Infrastructure",
