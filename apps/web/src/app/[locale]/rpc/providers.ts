@@ -15,6 +15,7 @@ const RPC_DATA_PROVIDERS: Partial<Record<string, string>> = {
   alchemy: "Alchemy",
   carbium: "Carbium",
   chainstack: "Chainstack",
+  erpc: "ERPC",
   fluxrpc: "FluxRPC",
   helius: "Helius",
   quicknode: "Quicknode",

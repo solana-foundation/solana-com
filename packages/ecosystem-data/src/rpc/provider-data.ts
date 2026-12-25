@@ -186,6 +186,50 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     companyId: "digital-energy",
   },
   {
+    id: "erpc",
+    name: "ERPC",
+    url: "https://erpc.global/en/chains/solana/",
+    features: {
+      free: {
+        sourceUrl: "https://erpc.global/en/price/",
+        checkedOn: "2026-12-21",
+      },
+      trial: {
+        sourceUrl: "https://erpc.global/en/price/",
+        checkedOn: "2026-12-21",
+      },
+      dedicated: {
+        sourceUrl: "https://erpc.global/en/doc/rpc/dedicated/",
+        checkedOn: "2026-12-23",
+      },
+      websocket: {
+        sourceUrl: "https://erpc.global/en/doc/rpc/enhanced-websocket/",
+        checkedOn: "2026-12-21",
+      },
+      grpc: {
+        sourceUrl: "https://erpc.global/en/grpc/",
+        checkedOn: "2026-12-21",
+      },
+      history: {
+        sourceUrl: "https://erpc.global/en/doc/rpc/general/",
+        checkedOn: "2026-12-21",
+      },
+      enhanced: {
+        sourceUrl: "https://erpc.global/en/doc/rpc/extended-apis/",
+        checkedOn: "2026-12-21",
+      },
+      regions: {
+        sourceUrl: "https://erpc.global/en/chains/solana/",
+        checkedOn: "2026-12-21",
+      },
+      sla: {
+        sourceUrl: "https://erpc.global/en/sla/",
+        checkedOn: "2026-12-21",
+      },
+    },
+    companyId: "erpc",
+  },
+  {
     id: "fluxrpc",
     name: "FluxRPC",
     url: "https://fluxrpc.com/",
